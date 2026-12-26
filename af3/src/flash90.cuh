@@ -246,7 +246,11 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #define LF_GATED_4X4 1
 #endif
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  constexpr int lo = 513;   // (H100: even at 400 tokens, -3 to -7% of a fold at 600, -7 to -13% at 1,000)
+  // (H100: -3 to -7% of a fold at 600 tokens, -7 to -13% at 1,000; OpenDDE's trunk --fp8 --approx -4.5% at 330, -6% at 400, -10% at
+  // 448, -17% at 512, --no-fp8 --approx -4, -2, -5, -12%; behind flash90K at 257 and below.) Never under 321: the kernel takes its query
+  // tiles in fours and threes, and five of them (257 to 320 tokens) are neither - rows went unwritten there, and no two folds agreed.
+  constexpr int lo = 321;
+  static_assert(lo > 5 * BQ, "streamRows4x4: one, two or five query tiles have no split into fours and threes");
   if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
