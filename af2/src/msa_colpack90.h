@@ -98,6 +98,8 @@ void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int s
 
 #if !defined(LF_COLPACK90_TU)
 
+// (the f16 form, H100: +0.7 to +12% of the fold at 70 to 400 rows, -0.7 to -1.1% at 508)
+constexpr int MIN_ROWS16 = 480;
 inline bool on() {
   static const bool hw = (LF_AF2_COLPACK90 != 0) && hopperKernels();
   return hw && lfmath::allowApprox();

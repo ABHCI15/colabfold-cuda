@@ -692,7 +692,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         using f8m::F8;
         // Hopper --approx: 1979 TFLOP/s E4M3 fused LN+QKVG -> fl90::runGated8<32> -> outLn90E8 (+ [N,L]->[L,N] transpose)
         if (msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
-            emitLn && !keep && rows > 2048) {
+            rowsN >= msa90::MIN_ROWS && emitLn && !keep && rows > 2048) {
           const float scale = 1.f / sqrtf((float)w.D);
           const float vs = fl90::gated4x4VScale(L, w.H, w.D);
           const msa90::W8Hacc& wq8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
@@ -791,7 +791,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         bool didTrans = false;
         if constexpr (BF) {
           const bool wantColPack16 = !keep && colpack90::on() && msa90::haccOk() && t.msaOnes &&
-                                     rowsN >= 64 && rowsN <= 512 && rows > 2048 && (!t.msaLive || t.msaLive > 2048) &&
+                                     rowsN >= colpack90::MIN_ROWS16 && rowsN <= 512 && rows > 2048 && (!t.msaLive || t.msaLive > 2048) &&
                                      C == 256 && Wp == 256 && w.H == 8 && w.D == 32;
           if (wantColPack16 && outln90::run(o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                             P(R + "/attention/output_b", blk), m16,
@@ -914,7 +914,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
       // Hopper --approx: contiguous [L,N,256] xn8 -> pre-packed 1979 TFLOP/s E4M3 ColAttn -> outLn90E8!
       if (em == xn8 && xnTrans && msa90::on() && msa90::haccOk() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
-          rowsN >= 64 && emit && live == rows && live > 2048) {
+          rowsN >= msa90::MIN_ROWS && emit && live == rows && live > 2048) {
         const msa90::W8Hacc& wq8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
         const msa90::W8Hacc& wo8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
         uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
@@ -983,7 +983,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     // Hopper --approx: contiguous [L,N,256] xn -> pre-packed 989 TFLOP/s F16 ColAttn + compact G8 -> outLn90!
     if constexpr (BF) {
       if (em == xn && xnTrans && colpack90::on() && msa90::haccOk() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
-          rowsN >= 64 && rowsN <= 512 && live == rows && live > 2048 && outln90::on() && C == oln::C && Wp == oln::C &&
+          rowsN >= colpack90::MIN_ROWS16 && rowsN <= 512 && live == rows && live > 2048 && outln90::on() && C == oln::C && Wp == oln::C &&
           fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
         uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colpack90::colPackF16Bytes(L, rowsN));
         B16* o = scratch<B16>("fatt.o16", rows * Wp);
@@ -2069,7 +2069,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
         const bool canEmit = t.opmFirst && S.find("extra_msa_stack") == std::string::npos;
         if (f8m::on()) {
           using f8m::F8;
-          const bool rowE8 = msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && rows > 2048;   // (it norms them itself)
+          const bool rowE8 = msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && rowsN >= msa90::MIN_ROWS && rows > 2048;   // (it norms them itself)
           const bool doEmit = canEmit && !rowE8 && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
           F8* xn8 = doEmit ? scratch<F8>(F8_ROW_LN, rows * 256) : nullptr;
           opm90Done = opm90::run<F8>(msa, rows, s0, o0,

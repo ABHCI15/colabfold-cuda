@@ -98,6 +98,8 @@ void tu_launchColFlashE8(const ColFlashParams* p, int sms, cudaStream_t stream);
 
 #if !defined(LF_MSA90_TU)
 
+// (H100: up to +10% of the fold at 70 and 200 rows, level at 128, -3 to -11% from 256)
+constexpr int MIN_ROWS = 256;
 inline bool on() {
   static const bool hw = (LF_AF2_MSA90 != 0) && hopperKernels();
   return hw && lfmath::allowApprox();
