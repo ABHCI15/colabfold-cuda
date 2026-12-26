@@ -1796,8 +1796,8 @@ struct Model {
     return s.device + e.devOffset;
   }
   // The resident codes off the device and back: a fold short of room parks a tower it has finished with (ESM-C 6B's
-  // 6.4 GB, idle once the language model has run), and the next fold reads it back from its shards - the bytes
-  // bundleUp copied, a tensor at a time through one pinned buffer
+  // 6.4 GB, idle once the language model has run), and the next fold reads it back from its shards - the
+  // same codes and scales bundleUp copied
   size_t parkResident() {
     size_t freed = 0;
     for (auto& s : segs) if (s.resident) { CK(lfFree(s.resident)); s.resident = nullptr; freed += s.residentBytes; ++MEM_GEN; }
@@ -1810,23 +1810,38 @@ struct Model {
       CK(devMalloc(&s.resident, s.residentBytes));
       size_t most = 0;
       for (const auto& r : s.residentRecs) most = std::max(most, r.b.elements + residentScaleBytes(r.b));
-      unsigned char* pin; CK(cudaHostAlloc(&pin, most, cudaHostAllocDefault));
+      // Overlap shard reads with the previous copies, as in bundleUp. Keep the old pin budget for small towers.
+      constexpr int NP = 4;
+      const size_t piece = std::min<size_t>(4 << 20, (most + NP - 1) / NP);
+      unsigned char* pin; CK(cudaHostAlloc(&pin, NP * piece, cudaHostAllocDefault));
+      cudaEvent_t freed[NP];
+      for (auto& ev : freed) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
       int file = -1, fd = -1;
-      for (const auto& r : s.residentRecs) {
-        if (r.b.file != file) { if (fd >= 0) close(fd); file = r.b.file; fd = open(shardPath(s, s.files[file]).c_str(), O_RDONLY); }
-        size_t cbytes = r.b.elements, sbytes = residentScaleBytes(r.b);
-        auto readAt = [&](unsigned char* to, size_t n, size_t at) {
-          for (size_t got = 0; got < n;) {
-            ssize_t k = pread(fd, to + got, n - got, (off_t)(at + got));
+      size_t i = 0;
+      auto upload = [&](size_t dst, size_t at, size_t n) {
+        for (size_t off = 0; off < n; off += piece, ++i) {
+          int b = (int)(i % NP);
+          if (i >= NP) CK(cudaEventSynchronize(freed[b]));
+          unsigned char* buf = pin + b * piece;
+          size_t len = std::min(piece, n - off);
+          for (size_t got = 0; got < len;) {
+            ssize_t k = pread(fd, buf + got, len - got, (off_t)(at + off + got));
+            if (k < 0 && errno == EINTR) continue;
             if (k <= 0) { fprintf(stderr, "cannot read %s\n", s.files[file].c_str()); lfExit(1); }
             got += (size_t)k;
           }
-        };
-        readAt(pin, cbytes, r.b.byteOffset); readAt(pin + cbytes, sbytes, r.b.scaleOffset);
-        CK(cudaMemcpy(s.resident + r.codes, pin, cbytes, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(s.resident + r.scales, pin + cbytes, sbytes, cudaMemcpyHostToDevice));
+          CK(cudaMemcpyAsync(s.resident + dst + off, buf, len, cudaMemcpyHostToDevice, STREAM));
+          CK(cudaEventRecord(freed[b], STREAM));
+        }
+      };
+      for (const auto& r : s.residentRecs) {
+        if (r.b.file != file) { if (fd >= 0) close(fd); file = r.b.file; fd = open(shardPath(s, s.files[file]).c_str(), O_RDONLY); }
+        upload(r.codes, r.b.byteOffset, r.b.elements);
+        upload(r.scales, r.b.scaleOffset, residentScaleBytes(r.b));
       }
       if (fd >= 0) close(fd);
+      CK(cudaStreamSynchronize(STREAM));
+      for (auto ev : freed) CK(cudaEventDestroy(ev));
       CK(lfFreeHost(pin));
     }
   }
