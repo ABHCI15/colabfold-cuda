@@ -20,6 +20,7 @@
 //   LF_SPARSE_GRID80             : 0 (default until scored: compiled out) or 1 (active under --approx)
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
+//   LF_SPARSE_GRID80_MIN_A100    : the same on an A100 (default 1100)
 //   LF_SPARSE_GRID80_SKIP_BLOCKS : leading blocks kept dense per pass/recycle (default 2)
 //   LF_SPARSE_GRID80_ALL_SM80    : 0 (default: Ampere/Ada sm_80..sm_89 16-bit when !f8),
 //                                  1 (also allow Hopper/Blackwell >= sm_80 when !f8 && !GATE_OUT.in)
@@ -32,6 +33,11 @@
 #endif
 #ifndef LF_SPARSE_GRID80_MIN_N
 #define LF_SPARSE_GRID80_MIN_N 600
+#endif
+// (an A100's dense kernel holds longer: with the sparse one OpenBind-0's trunk +14, +5, -1, -11% at 600, 800, 1,000, 1,400
+// tokens, Boltz-2's +10, +5, 0, -9%)
+#ifndef LF_SPARSE_GRID80_MIN_A100
+#define LF_SPARSE_GRID80_MIN_A100 1100
 #endif
 #ifndef LF_SPARSE_GRID80_SKIP_BLOCKS
 #define LF_SPARSE_GRID80_SKIP_BLOCKS 2
@@ -83,7 +89,7 @@ inline bool isEarlyBlock(const char* pre) {
 inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
   const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80) : (cc >= 80 && cc < 90);
   if (!archOk || heads != HEADS || d != D_HEAD || rows == 0) return false;
-  if (n < LF_SPARSE_GRID80_MIN_N || n <= K_KEEP + 64) return false;
+  if (n < (cc == 80 ? LF_SPARSE_GRID80_MIN_A100 : LF_SPARSE_GRID80_MIN_N) || n <= K_KEEP + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || NK_KEEP >= nkBlk) return false;
   if (isEarlyBlock(pre)) return false;
