@@ -2,7 +2,7 @@
 // E4M3 weight packing for Ada Lovelace (sm_89) wide-pair attention (--approx ONLY).
 //
 // License: Beer-Ware Rev. 42 (adapted from sokrypton/colabfold-cuda; Sergey Ovchinnikov et al.).
-// Compile-time opt-out: --define=LF_TRIATTN_ADA=0
+// On with --define=LF_TRIATTN_ADA=1
 #pragma once
 #include "triattn_ada.h"
 #if LF_TRIATTN_ADA

@@ -11,7 +11,7 @@
 // --no-fp8, C=128, Chai-1 (D=64), and all non-Ada architectures are 100% SHA-256 bit-exact untouched.
 //
 // License: Beer-Ware Rev. 42 (adapted from sokrypton/colabfold-cuda; Sergey Ovchinnikov et al.).
-// Compile-time opt-out: --define=LF_TRIATTN_ADA=0
+// On with --define=LF_TRIATTN_ADA=1
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -20,7 +20,7 @@
 #include <cstdint>
 
 #ifndef LF_TRIATTN_ADA
-#define LF_TRIATTN_ADA 1
+#define LF_TRIATTN_ADA 0      // (until FoldBench has passed it)
 #endif
 
 #if LF_TRIATTN_ADA

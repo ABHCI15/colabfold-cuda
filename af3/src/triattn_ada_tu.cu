@@ -2,7 +2,7 @@
 // Dedicated translation unit for fast incremental builds and zero register-pressure leakage.
 //
 // License: Beer-Ware Rev. 42 (adapted from sokrypton/colabfold-cuda; Sergey Ovchinnikov et al.).
-// Compile-time opt-out: --define=LF_TRIATTN_ADA=0
+// On with --define=LF_TRIATTN_ADA=1
 #include "triattn_ada.h"
 #if LF_TRIATTN_ADA
 #include <cuda_fp8.h>
