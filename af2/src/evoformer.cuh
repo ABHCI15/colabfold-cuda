@@ -13,12 +13,18 @@
 #include "msatr90_fp8.cuh" // (Hopper: FP8 MSA transition fused, from the emitted e4m3 LayerNorm)
 #include "colattn90.h"     // (Hopper: zero-bias resident-KV MSA column attention, LF_AF2_COLATTN90)
 #include "qkvg90.h"       // (Hopper: plain weight-resident MSA QKV+G projection, LF_AF2_QKVG90)
+#include "extra_msa90.h"   // (Hopper: BF16 Extra MSA Stack + SMEM-resident transition + extraFlashD8K, LF_AF2_EXTRA16)
+#include "opm90_af2.h"     // (Hopper: fused ExtraMSA opmIn64 + 3-WG --approx OPM, LF_AF2_OPM90)
+#include "msatr90_3wg.h"   // (Hopper --approx: 3-WG F16/FP8 Main MSA Transition, LF_AF2_MSATR3WG)
+#include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
+#include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
   int T = 0;                    // template rows appended to the MSA (their single features), after N
   float* msa;                   // [N, L, 256]
   float* extra;                 // [E, L, 64]
+  float* extra16 = nullptr;     // BF16 extra MSA while extra blocks run (extra90::EXTRA16), else null
   float* pair;                  // [L, L, 128]
   const float* msaMask;         // [N, L]
   const float* extraMask;       // [E, L]
@@ -684,6 +690,31 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
       if constexpr (BF) if (f8m::on()) {
         using f8m::F8;
+        // Hopper --approx: 1979 TFLOP/s E4M3 fused LN+QKVG -> fl90::runGated8<32> -> outLn90E8 (+ [N,L]->[L,N] transpose)
+        if (msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+            emitLn && !keep && rows > 2048) {
+          const float scale = 1.f / sqrtf((float)w.D);
+          const float vs = fl90::gated4x4VScale(L, w.H, w.D);
+          const msa90::W8Hacc& wq8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
+          const msa90::W8Hacc& wo8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
+          uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
+          uint8_t* qkvg8 = scratch<uint8_t>("fatt.qkvg", (rows + 128) * 4 * Wp * 2);
+          msa90::runRowQkvgE8(m16, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
+                              wq8, w.qkvgBias + 3 * Wp, qkvg8, rows, scale, vs);
+          fl90::GATE_OUT = fl90::GateOut{};
+          fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
+          fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
+          fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
+                              scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
+          fl90::GATE_OUT = fl90::GateOut{};
+          const bool transCol = (rowsN >= 64) && (!t.msaLive || t.msaLive > 2048);
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+          msa90::runOutLnE8(o8, wo8, P(R + "/attention/output_b", blk), m16,
+                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows,
+                            transCol ? 1 : 0, rowsN, L);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, transCol };
+          return;
+        }
         F8* xn8 = static_cast<F8*>(takeEmittedLn(R + "/query_norm", blk, msa, rows));
         if (!xn8) {
           xn8 = scratch<F8>("frow.xn8", rows * C);
@@ -757,9 +788,21 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       if (emitLn) {
         // the output projection writes the column attention's LayerNorm'd rows as well (outln.cuh): no LN pass there
         half* xn2 = scratch<half>("fcol.xn", rows * C);
-        outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
-                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
-        EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+        bool didTrans = false;
+        if constexpr (BF) {
+          const bool wantColPack16 = !keep && colpack90::on() && msa90::haccOk() && t.msaOnes &&
+                                     rowsN >= 64 && rowsN <= 512 && rows > 2048 && (!t.msaLive || t.msaLive > 2048) &&
+                                     C == 256 && Wp == 256 && w.H == 8 && w.D == 32;
+          if (wantColPack16 && outln90::run(o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                            P(R + "/attention/output_b", blk), m16,
+                                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
+            didTrans = true;
+          }
+        }
+        if (!didTrans)
+          outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
+                              P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, didTrans };
         return;
       }
       project(o);
@@ -772,9 +815,43 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
     if (C == ga::C && H == ga::H && D == ga::D) {
       const float* keyMask = ones ? nullptr : msaMask;
       const size_t need16 = (rows + 128) * 4 * (size_t)(ga::H * 16) * 2 + rows * (size_t)(ga::H * 16) * 2;
-      const bool hopD16 = LF_AF2_EXTRA_D16 && hopperKernels() && !keyMask && L >= LF_AF2_EXTRA_D16_MINL && rowsN >= 32
+      const bool d8All = (getenv("CF_EXTRA_D8_ALL") != nullptr);
+      const bool hopD16 = !d8All && LF_AF2_EXTRA_D16 && hopperKernels() && !keyMask && L >= LF_AF2_EXTRA_D16_MINL && rowsN >= 32
                           && need16 <= cardBytes() / 6
                           && (!AF2_TIGHT || roomFor(need16, { "fatt.qkvg", "fatt.o", "fatt.tmp" }));
+      if (extra90::EXTRA16 && msa == t.extra16 && !keep) {
+        if (hopD16) {
+          AttnW w = attnWeights(R + "/attention", blk, C, false);
+          const int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
+          if (Wp == ga::H * 16) {
+            half* xn = scratch<half>("frow.xn", rows * C);
+            extra90::tu_lnBf16_64(reinterpret_cast<const __nv_bfloat16*>(msa), xn, rows,
+                                  P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk), STREAM);
+            half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+            ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+            half* o = scratch<half>("fatt.o", rows * Wp);
+            flashGrid<half>(qkvg, bias, stride, keyMask, o, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
+            extra90::tu_projAdd128To64Bf16(o, w.out, P(R + "/attention/output_b", blk),
+                                           reinterpret_cast<__nv_bfloat16*>(msa), rows, STREAM);
+            return;
+          }
+        }
+        AttnW w = attnWeights(R + "/attention", blk, C, flashNarrow(keyMask));
+        const int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
+        const size_t need = (rows + 128) * 4 * Wp * 2 + rows * Wp * 2;
+        if (Wp == ga::H * ga::D && (!AF2_TIGHT || roomFor(need, { "fatt.qkvg", "fatt.o" }))) {
+          half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+          extra90::tu_lnQkvg64Bf16(reinterpret_cast<const __nv_bfloat16*>(msa),
+                                   P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
+                                   w.qkvg, w.qkvgBias, qkvg, rows, STREAM);
+          half* o = scratch<half>("fatt.o", rows * Wp);
+          if (!(!keyMask && extra90::extraD8On() && extra90::tu_extraFlashD8(qkvg, bias, stride, o, L, rowsN, 1.f / sqrtf((float)w.D), STREAM)))
+            flashGrid<half>(qkvg, bias, stride, keyMask, o, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
+          extra90::tu_projAdd64Bf16(o, w.out, P(R + "/attention/output_b", blk),
+                                    reinterpret_cast<__nv_bfloat16*>(msa), rows, STREAM);
+          return;
+        }
+      }
       AttnW w = attnWeights(R + "/attention", blk, C, hopD16 ? false : flashNarrow(keyMask));
       const int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
       const size_t need = (rows + 128) * 4 * Wp * 2 + rows * Wp * 2;
@@ -828,11 +905,34 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     if constexpr (BF) if (f8m::on()) {         // (fp8msa.cuh, as the row attention's)
       using f8m::F8;
       F8* xn8 = scratch<F8>(F8_COL_LN, rows * C);
-      if (takeEmittedLn(A + "/query_norm", blk, msa, rows) != xn8)
-        layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
-                                                                              P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
+      bool xnTrans = false;
+      void* em = takeEmittedLn(A + "/query_norm", blk, msa, rows, &xnTrans);
       const std::string ln = S + "msa_transition/input_layer_norm";
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
+      // Hopper --approx: contiguous [L,N,256] xn8 -> pre-packed 1979 TFLOP/s E4M3 ColAttn -> outLn90E8!
+      if (em == xn8 && xnTrans && msa90::on() && msa90::haccOk() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+          rowsN >= 64 && emit && live == rows && live > 2048) {
+        const msa90::W8Hacc& wq8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
+        const msa90::W8Hacc& wo8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
+        uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
+        const bool useColPack = colpack90::on() && rowsN <= 512;
+        if (useColPack) {
+          uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colpack90::colPackE8Bytes(L, rowsN));
+          colpack90::runColE8Packed(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
+        } else {
+          uint8_t* qkvg8 = scratch<uint8_t>("fatt.qkvg", (rows + 128) * 4 * Wp);
+          msa90::runColQkvgE8(xn8, wq8, w.qkvgBias + 3 * Wp, qkvg8, rows);
+          msa90::runColFlashE8(qkvg8, o8, L, rowsN, w.H, 1.f / sqrtf((float)w.D));
+        }
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        msa90::runOutLnE8(o8, wo8, P(A + "/attention/output_b", blk), m16,
+                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live, useColPack ? 0 : 2, rowsN, L);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+        return;
+      }
+      if (em != xn8 || xnTrans)
+        layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
+                                                                              P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
       if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
@@ -874,10 +974,35 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       return;
     }
     half* xn = scratch<half>("fcol.xn", rows * C);
-    if (takeEmittedLn(A + "/query_norm", blk, msa, rows) != xn)
+    bool xnTrans = false;
+    void* em = takeEmittedLn(A + "/query_norm", blk, msa, rows, &xnTrans);
+    const std::string ln = S + "msa_transition/input_layer_norm";
+    // Hopper --approx: contiguous [L,N,256] xn -> pre-packed 989 TFLOP/s F16 ColAttn + compact G8 -> outLn90!
+    if constexpr (BF) {
+      if (em == xn && xnTrans && colpack90::on() && msa90::haccOk() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+          rowsN >= 64 && rowsN <= 512 && live == rows && live > 2048 && outln90::on() && C == oln::C && Wp == oln::C &&
+          fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+        uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colpack90::colPackF16Bytes(L, rowsN));
+        B16* o = scratch<B16>("fatt.o16", rows * Wp);
+        colpack90::runColF16Packed(xn, w.qkvg, w.qkvgBias + 3 * Wp, colBuf, o, L, rowsN, 1.f / sqrtf((float)w.D), false);
+        const bool wantHalfTr = msatr90_3wg::on() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && live > 2048;
+        if (wantHalfTr) {
+          half* xt = scratch<half>(TR_LN, rows * C);
+          outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
+                              P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live, false, true };
+          return;
+        }
+        B16* xt = scratch<B16>(TR_LN, rows * C);
+        outLn256<B16, B16>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
+                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+        return;
+      }
+    }
+    if (em != xn || xnTrans)
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
                                                                                 P(A + "/query_norm/offset", blk));
-    const std::string ln = S + "msa_transition/input_layer_norm";
     if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
       if (C == 256 && Wp == 256 && sm::on(rows)) {
@@ -925,6 +1050,13 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                                                      (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+      if (msatr90_3wg::on() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && live > 2048) {
+        half* xt = scratch<half>(TR_LN, rows * C);
+        outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
+                            P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live, false, true };
+        return;
+      }
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
@@ -961,8 +1093,15 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   int L = t.L; size_t rows = (size_t)rowsN * L;
   std::string A = S + "msa_column_global_attention";
   int H = (int)dimW(A + "/attention/query_w", 2), D = (int)dimW(A + "/attention/query_w", 3), Wd = H * D;
-  // --fast at the extra stack's shape: fused, in the MSA's own layout (globalattn.cuh)
-  if (FAST && C == ga::C && H == ga::H && D == ga::D) { globalAttentionFused(msa, msaMask, L, rowsN, A, blk); return; }
+  // --fast at the extra stack's shape: fused, in the MSA's own layout (globalattn.cuh / extra_msa90.h)
+  if (FAST && C == ga::C && H == ga::H && D == ga::D) {
+    if (extra90::EXTRA16 && msa == t.extra16) {
+      extra90::globalAttentionBf16(reinterpret_cast<__nv_bfloat16*>(msa), msaMask, L, rowsN, A, blk);
+      return;
+    }
+    globalAttentionFused(msa, msaMask, L, rowsN, A, blk);
+    return;
+  }
   float* tr = scratch<float>("gcol.tr", rows * C); float* xn = scratch<float>("gcol.xn", rows * C);
   float* mt = scratch<float>("gcol.mask", rows);
   swap01(msa, tr, rowsN, L, C);
@@ -994,6 +1133,13 @@ inline size_t transitionChunk(int I) { return std::max<size_t>(32768, ((size_t)1
 #include "af2msatr12host.cuh" // (Blackwell: single-pass TMA C=256 ReLU+bias MSA transition, LF_AF2_MSATR12)
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
+  if (FAST && extra90::EXTRA16 && C == 64 && I == 256 && T.find("extra_msa_stack") != std::string::npos) {
+    extra90::tu_extraTransBf16(reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<__nv_bfloat16*>(x), rows,
+                               P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                               PH(T + "/transition1/weights", blk), P(T + "/transition1/bias", blk),
+                               PH(T + "/transition2/weights", blk), P(T + "/transition2/bias", blk), STREAM);
+    return;
+  }
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
   // rows and the widened ones never written
   // ...and on an FP8 card its e4m3 form (fp8pair.cuh), the f16 one where that does not apply
@@ -1082,6 +1228,11 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
         const F8* emitted = emittedF8;
         const f8m::W& w1 = f8m::weight(T + "#" + std::to_string(blk) + "/w1", PH(T + "/transition1/weights", blk), C, I);
         const f8m::W& w2 = f8m::weight(T + "#" + std::to_string(blk) + "/w2", PH(T + "/transition2/weights", blk), I, C);
+        if (msatr90_3wg::runE8(reinterpret_cast<__nv_bfloat16*>(x16), emitted, rows,
+                               T + "#" + std::to_string(blk),
+                               PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                               P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+          return;
         if (msatr90f8::run(reinterpret_cast<__nv_bfloat16*>(x16), emitted, rows, w1, w2,
                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
           return;
@@ -1118,7 +1269,16 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
           return;
         }
       }
-      const B16* emitted = (const B16*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+      bool emittedHalf = false;
+      const void* emittedPtr = takeEmittedLn(T + "/input_layer_norm", blk, x, rows, nullptr, &emittedHalf);
+      // (a Hopper card --approx: 3-WG F16 transition from emitted half rows, msatr90_3wg.h)
+      if constexpr (BF) {
+        if (emittedHalf && msatr90_3wg::runF16(reinterpret_cast<__nv_bfloat16*>(x16), reinterpret_cast<const half*>(emittedPtr), rows,
+                                               PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                               P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+          return;
+      }
+      const B16* emitted = emittedHalf ? nullptr : (const B16*)emittedPtr;
       // (a Hopper card: the whole transition in one kernel from the emitted rows, msatr90.cuh)
       if constexpr (BF) {
         if (msatr90::run(reinterpret_cast<__nv_bfloat16*>(x16), reinterpret_cast<const __nv_bfloat16*>(emitted), rows, PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
@@ -1297,7 +1457,7 @@ __global__ void opmFusedOperandK(const half* __restrict__ in, T* __restrict__ ou
   for (int y = threadIdx.y; y < 32; y += 8) {
     const int r = s0 + y;
     const half v = r < rowsN && tok < L ? in[((size_t)r * L + tok) * 32 + x] : __float2half(0.f);
-    if constexpr (std::is_same_v<T, half>) tile[y][x] = v; else tile[y][x] = T(__half2float(v) * s);
+    if constexpr (std::is_same_v<T, half>) tile[y][x] = (s == 1.f) ? v : __float2half(__half2float(v) * s); else tile[y][x] = T(__half2float(v) * s);
   }
   __syncthreads();
   for (int y = threadIdx.y; y < 32; y += 8) {
@@ -1801,16 +1961,103 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     return;
   }
   if (FAST) {
-    half* lt = scratch<half>("fopm.left", rows * O); half* rt = scratch<half>("fopm.right", rows * O);
     bool ones = isMsa ? t.msaOnes : t.extraOnes;
+    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); lfExit(1); }
+    const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
+    const float* msk = ones ? nullptr : msaMask;
+    const float one = 1.f, zero = 0.f;
+    float* norm = nullptr;
+    if (!ones) {
+      if (AF2_TIGHT) {
+        norm = scratch<float>("fopm.norm", (size_t)L * L);     // (its operands' family, so never in one of their slots)
+        CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
+      } else {
+        norm = scratch<float>(isMsa ? "mask.normMsa" : "mask.normExtra", (size_t)L * L);
+        if (blk == 0) CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
+      }
+    }
+    auto runHopperFusedOpm = [&](auto&& prepIn) -> bool {
+      if (!(hopperKernels() && PAIR16 && opmFused90::canRunShape(true, L, rowsN, 64, O, 128, false, false))) return false;
+      const bool e8 = fp8TriHopper(), p8 = e8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+      const bool use3Wg = opm90af2::onApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (L >= 128);
+      const int Sp = e8 ? (rowsN + 127) / 128 * 128 : (rowsN + 63) / 64 * 64;
+      const int Lp = use3Wg ? ((L + 23) / 24 * 24) : ((L + 15) / 16 * 16);
+      const size_t oneSz = (size_t)Lp * O * Sp;
+      // (what this form itself holds counted, not the product of the form below: every block of a fold decides alike - KITE's finding)
+      const size_t ask = oneSz * 2 * (e8 ? 1 : 2) + (norm ? 0 : (size_t)L * L * 4);
+      if (!(e8 ? (norm ? roomFor(ask, {"fopm.fl8", "fopm.fr8"}) : roomFor(ask, {"fopm.fl8", "fopm.fr8", "fopm.count"}))
+               : (norm ? roomFor(ask, {"fopm.fl16", "fopm.fr16"}) : roomFor(ask, {"fopm.fl16", "fopm.fr16", "fopm.count"}))))
+        return false;
+      const float* nm = norm;
+      if (!nm) {
+        float* c = scratch<float>("fopm.count", (size_t)L * L);
+        fillFloatK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(c, (size_t)L * L, (float)rowsN);
+        nm = c;
+      }
+      int k = 0; while ((64 << k) < rowsN) ++k;
+      const float down = ldexpf(1.f, -k), up = ldexpf(1.f, k);
+      const half* wo = PH(Op + "/output_w", blk); const float* ob = P(Op + "/output_b", blk);
+      if (e8) {
+        constexpr float P8 = 0.125f;      // (the product's scale into e4m3)
+        float scL8 = 8.f, scR8 = 8.f;
+        if (use3Wg) {
+          if (rowsN > 1024) { scL8 = 1.f; scR8 = 0.5f; }
+          else if (rowsN > 128) { scL8 = 1.f; scR8 = 1.f; }
+          else { scL8 = 2.f; scR8 = 2.f; }
+        }
+        using F8 = __nv_fp8_e4m3;
+        F8* l8 = scratch<F8>("fopm.fl8", oneSz); F8* r8 = scratch<F8>("fopm.fr8", oneSz);
+        prepIn(l8, r8, true, Lp, Sp, scL8, scR8);
+        const uint8_t *lu = reinterpret_cast<const uint8_t*>(l8), *ru = reinterpret_cast<const uint8_t*>(r8);
+        if (p8) {
+          fl90::PV_HACC_USED = true;
+          if (use3Wg) {
+            const msa90::W8Hacc& w8h = msa90::weightHacc(Op + "#" + std::to_string(blk) + "/output_w_hacc", wo, O * O, 128);
+            opm90af2::tu_runOpm8_3WgP8(lu, ru, reinterpret_cast<const uint8_t*>(w8h.wt), ob, nm, t.pair, L, Sp,
+                                       down * 0.5f * P8 / (scL8 * scR8), up * 2.f / P8 * w8h.inv, STREAM, fl90::pvOvfDev());
+          } else {
+            const f8m::W& w8 = f8m::weight(Op + "#" + std::to_string(blk) + "/output_w", wo, O * O, 128);
+            // (2^-k holds the sum at 32 rows' size here, half the 16-bit form's: the product is e4m3)
+            opmFused90::tu_runFused8P8(lu, ru, reinterpret_cast<const uint8_t*>(w8.wt), ob, nm, t.pair, L, Sp, down * 0.5f * P8 / (scL8 * scR8),
+                                       up * 2.f / P8 * w8.inv, false, STREAM, pdlUse(), fl90::pvOvfDev());
+          }
+        } else {
+          opmFused90::tu_runFused8(lu, ru, ptc::kMajor(wo, O * O, 128), ob, nm, t.pair, L, Sp, down / (scL8 * scR8), up, false, STREAM, pdlUse());
+        }
+      } else {
+        half* l16 = scratch<half>("fopm.fl16", oneSz); half* r16 = scratch<half>("fopm.fr16", oneSz);
+        if (use3Wg) {
+          const int shift3 = (rowsN > 32) ? (int)std::ceil(std::log2((double)rowsN / 32)) : 0;
+          const int shL = shift3 / 2, shR = shift3 - shL;
+          const float scL = ldexpf(1.f, -shL), scR = ldexpf(1.f, -shR);
+          const float dn3 = ldexpf(1.f, -shift3), up3 = ldexpf(1.f, shift3);
+          prepIn(l16, r16, false, Lp, Sp, scL, scR);
+          fl90::PV_HACC_USED = true;
+          opm90af2::tu_runOpm16_3WgAf2(l16, r16, ptc::kMajor(wo, O * O, 128), ob, nm, t.pair, L, Sp,
+                                       dn3, up3, STREAM, fl90::pvOvfDev());
+        } else {
+          prepIn(l16, r16, false, Lp, Sp, 1.f, 1.f);
+          opmFused90::tu_runFused(l16, r16, ptc::kMajor(wo, O * O, 128), ob, nm, t.pair, L, Sp, down, up, false, STREAM, pdlUse());
+        }
+      }
+      return true;
+    };
+    // Extra MSA (C=64) on Hopper: fused LN + left/right projection + transpose directly into Lt/Rt (eliminates fopm.left/right round-trip).
+    if (!isMsa && C == 64 && rowsN > OPM_SHALLOW && opm90af2::on()) {
+      if (runHopperFusedOpm([&](void* Lt, void* Rt, bool outE8, int Lp, int Sp, float scL, float scR) {
+            opm90af2::tu_runOpmIn64(msa, extra90::EXTRA16 && msa == t.extra16, s0, o0,
+                                    PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk),
+                                    P(Op + "/left_projection/bias", blk), P(Op + "/right_projection/bias", blk),
+                                    msk, Lt, Rt, rowsN, Sp, L, Lp, outE8, scL, scR, STREAM);
+          }))
+        return;
+    }
+    half* lt = scratch<half>("fopm.left", rows * O); half* rt = scratch<half>("fopm.right", rows * O);
     // the LayerNorm and both projections in one pass over the MSA (lnGemm): the LN'd MSA never written, read twice -
     // 5CAJ with its 7,907-row alignment 1382 -> 1354 ms of GPU a fold, 0.014 A. (The same kernel for the row
     // attention's q/k/v/gate, 1024 columns, loses - 130 ms against the LN's 31 and cuBLAS's 80: its two-tile warps
     // reach ~100 TFLOP/s where cuBLAS reaches 167, the transition's note below found the same)
-    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); lfExit(1); }
     auto ow = opmWeights(Op, blk, C, O);
-    const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
-    const float* msk = ones ? nullptr : msaMask;
     if (MSA16 && msa == t.msa16) {
       bool opm90Done = false;
 #if LF_OPM_LNGEMM90
@@ -1819,7 +2066,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
         const bool canEmit = t.opmFirst && S.find("extra_msa_stack") == std::string::npos;
         if (f8m::on()) {
           using f8m::F8;
-          const bool doEmit = canEmit && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
+          const bool doEmit = canEmit && !msa90::on() && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
           F8* xn8 = doEmit ? scratch<F8>(F8_ROW_LN, rows * 256) : nullptr;
           opm90Done = opm90::run<F8>(msa, rows, s0, o0,
                                      PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,
@@ -1840,19 +2087,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
       if (!opm90Done)
         withMsa16([&](auto tag) { lnGemm<256, decltype(tag)>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk); });
     }
+    else if (extra90::EXTRA16 && msa == t.extra16)
+      lnGemm<64, __nv_bfloat16>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     else if (C == 256) lnGemm<256>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     else lnGemm<64>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
-    const float one = 1.f, zero = 0.f;
-    float* norm = nullptr;
-    if (!ones) {
-      if (AF2_TIGHT) {
-        norm = scratch<float>("fopm.norm", (size_t)L * L);     // (its operands' family, so never in one of their slots)
-        CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
-      } else {
-        norm = scratch<float>(isMsa ? "mask.normMsa" : "mask.normExtra", (size_t)L * L);
-        if (blk == 0) CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
-      }
-    }
     if (rowsN <= OPM_SHALLOW) {
       const half* W = PH(Op + "/output_w", blk);           // [O*O][128] f16
       // (8 more rows, the bias rows' - see below - on sm_12x with an f32 pair, and wherever the bias vector is past 2^17
@@ -1971,47 +2209,17 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     // A Hopper card: the contraction, the output projection and the pair's update in af3's one kernel, the product never in memory
     // (opmfused90.cuh; its (bias + y) / (1e-3 + norm) is this model's). --fp8: the operands, the product and the weight e4m3 with
     // f16 sums, whose overflow flag the fold reads at its end as the attention's
-    if (hopperKernels() && PAIR16 && opmFused90::canRunShape(true, L, rowsN, 64, O, 128, false, false)) {
-      const bool e8 = fp8TriHopper(), p8 = e8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
-      const int Sp = e8 ? (rowsN + 127) / 128 * 128 : (rowsN + 63) / 64 * 64, Lp = (L + 15) / 16 * 16;
-      const size_t one = (size_t)Lp * O * Sp;
-      // (what this form itself holds counted, not the product of the form below: every block of a fold decides alike - KITE's finding)
-      const size_t ask = one * 2 * (e8 ? 1 : 2) + (norm ? 0 : (size_t)L * L * 4);
-      if (e8 ? (norm ? roomFor(ask, {"fopm.fl8", "fopm.fr8"}) : roomFor(ask, {"fopm.fl8", "fopm.fr8", "fopm.count"}))
-             : (norm ? roomFor(ask, {"fopm.fl16", "fopm.fr16"}) : roomFor(ask, {"fopm.fl16", "fopm.fr16", "fopm.count"}))) {
-        const float* nm = norm;
-        if (!nm) {
-          float* c = scratch<float>("fopm.count", (size_t)L * L);
-          fillFloatK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(c, (size_t)L * L, (float)rowsN);
-          nm = c;
-        }
-        const dim3 g(Lp, Sp / 32), b(32, 8);
-        const half* wo = PH(Op + "/output_w", blk); const float* ob = P(Op + "/output_b", blk);
-        if (e8) {
-          constexpr float X8 = 8.f, P8 = 0.125f;      // (the operands' scale into e4m3, and the product's)
-          using F8 = __nv_fp8_e4m3;
-          F8* l8 = scratch<F8>("fopm.fl8", one); F8* r8 = scratch<F8>("fopm.fr8", one);
-          opmFusedOperandK<F8, true><<<g, b, 0, STREAM>>>(lt, l8, rowsN, Sp, L, X8);
-          opmFusedOperandK<F8, false><<<g, b, 0, STREAM>>>(rt, r8, rowsN, Sp, L, X8);
-          const uint8_t *lu = reinterpret_cast<const uint8_t*>(l8), *ru = reinterpret_cast<const uint8_t*>(r8);
-          if (p8) {
-            const f8m::W& w8 = f8m::weight(Op + "#" + std::to_string(blk) + "/output_w", wo, O * O, 128);
-            fl90::PV_HACC_USED = true;
-            // (2^-k holds the sum at 32 rows' size here, half the 16-bit form's: the product is e4m3)
-            opmFused90::tu_runFused8P8(lu, ru, reinterpret_cast<const uint8_t*>(w8.wt), ob, nm, t.pair, L, Sp, down * 0.5f * P8 / (X8 * X8),
-                                       up * 2.f / P8 * w8.inv, false, STREAM, pdlUse(), fl90::pvOvfDev());
+    if (runHopperFusedOpm([&](void* Lt, void* Rt, bool outE8, int Lp, int Sp, float scL, float scR) {
+          const dim3 g(Lp, Sp / 32), b(32, 8);
+          if (outE8) {
+            opmFusedOperandK<__nv_fp8_e4m3, true><<<g, b, 0, STREAM>>>(lt, reinterpret_cast<__nv_fp8_e4m3*>(Lt), rowsN, Sp, L, scL);
+            opmFusedOperandK<__nv_fp8_e4m3, false><<<g, b, 0, STREAM>>>(rt, reinterpret_cast<__nv_fp8_e4m3*>(Rt), rowsN, Sp, L, scR);
           } else {
-            opmFused90::tu_runFused8(lu, ru, ptc::kMajor(wo, O * O, 128), ob, nm, t.pair, L, Sp, down / (X8 * X8), up, false, STREAM, pdlUse());
+            opmFusedOperandK<half, true><<<g, b, 0, STREAM>>>(lt, reinterpret_cast<half*>(Lt), rowsN, Sp, L, scL);
+            opmFusedOperandK<half, false><<<g, b, 0, STREAM>>>(rt, reinterpret_cast<half*>(Rt), rowsN, Sp, L, scR);
           }
-        } else {
-          half* l16 = scratch<half>("fopm.fl16", one); half* r16 = scratch<half>("fopm.fr16", one);
-          opmFusedOperandK<half, true><<<g, b, 0, STREAM>>>(lt, l16, rowsN, Sp, L, 1.f);
-          opmFusedOperandK<half, false><<<g, b, 0, STREAM>>>(rt, r16, rowsN, Sp, L, 1.f);
-          opmFused90::tu_runFused(l16, r16, ptc::kMajor(wo, O * O, 128), ob, nm, t.pair, L, Sp, down, up, false, STREAM, pdlUse());
-        }
-        return;
-      }
-    }
+        }))
+      return;
 #if LF_AF2_OPM12 && defined(LF_FLASH90_LINKED)
     if (af2opm12::runHost(Op + "#" + std::to_string(blk), lt, rt,
                           PH(Op + "/output_w", blk), P(Op + "/output_b", blk),
@@ -2940,6 +3148,9 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
     for (int b = 0; b < nblk; ++b) {
       if (!extra || !extraZeros) {
         opmWeights(S + "outer_product_mean", b, C);
+        if (opm90af2::onApprox() && fp8TriHopper())
+          msa90::weightHacc(S + "outer_product_mean#" + std::to_string(b) + "/output_w_hacc",
+                            PH(S + "outer_product_mean/output_w", b), 32 * 32, 128);
         paddedFeat2dWeight(P(S + "msa_row_attention_with_pair_bias/feat_2d_weights", b), 128, H);
         AttnW rw = attnWeights(S + "msa_row_attention_with_pair_bias/attention", b, C, extra);
         if (extra) {
@@ -2958,10 +3169,26 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
             bf16Of(PH(S + "msa_transition/transition1/weights", b), (size_t)C * I);
             bf16Of(w2, (size_t)(I + 8) * C);
             biasForBf16(P(S + "msa_transition/transition1/bias", b), I);
-            if (!f8m::on()) msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
-            else if (msatr90f8::on() && C == 256 && I == 1024) {
+            if (!f8m::on()) {
+              msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
+              if (C == 256 && I == 1024)
+                msatr90_3wg::warmF16(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
+              if (C == 256 && cw.H * cw.Dp == 256 && colpack90::on())
+                ptc::kMajor(cw.qkvg, 256, 1024);
+            } else if (msatr90f8::on() && C == 256 && I == 1024) {
               f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);
               msatr90f8::warm(f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w2", PH(S + "msa_transition/transition2/weights", b), I, C));
+              if (msatr90_3wg::on())
+                msatr90_3wg::warmE8(S + "msa_transition#" + std::to_string(b),
+                                    PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
+              if (msa90::on() && C == 256 && rw.H * rw.Dp == 256) {
+                msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/qkvg4", rw.qkvg, C, 4 * 256);
+                msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/out4", rw.out, 256, C);
+              }
+              if (msa90::on() && C == 256 && cw.H * cw.Dp == 256) {
+                msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/qkvg4", cw.qkvg, C, 4 * 256);
+                msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/out4", cw.out, 256, C);
+              }
             }
           }
         }
@@ -3070,7 +3297,7 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
 // one Evoformer iteration of a stack: S is "evoformer/evoformer_iteration/" or ".../extra_msa_stack/"
 inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep, bool last = false) {
   const std::string S = extraStack ? "evoformer/extra_msa_stack/" : "evoformer/evoformer_iteration/";
-  float* msa = extraStack ? t.extra : MSA16 ? t.msa16 : t.msa;
+  float* msa = extraStack ? (extra90::EXTRA16 ? t.extra16 : t.extra) : MSA16 ? t.msa16 : t.msa;
   int rowsN = extraStack ? t.E : t.N + t.T, C = extraStack ? 64 : 256;
   const float* mask = extraStack ? t.extraMask : t.msaMask;
   std::string R = S + "msa_row_attention_with_pair_bias/attention/query_w";

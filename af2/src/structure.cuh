@@ -4,6 +4,7 @@
 // translation.
 #pragma once
 #include "ops.cuh"
+#include "ipa90.h"
 
 __device__ inline void rapply(const float* r, const float* p, float* o) {      // R p + t
   for (int a = 0; a < 3; ++a) o[a] = r[a * 3] * p[0] + r[a * 3 + 1] * p[1] + r[a * 3 + 2] * p[2] + r[9 + a];
@@ -557,6 +558,9 @@ inline StructureOut structureModule(const float* single, const float* pair, int 
   }
   float* pw = scratch<float>("sm.pw", Hh);
   softplusScaleK<<<1, 32, 0, STREAM>>>(P(I + "trainable_point_weights"), pw, Hh, sqrtf(1.f / (Pq * 9.f / 2.f)));
+  const bool useIpa90 = FAST && ipa90::on() && !lean && act2d && Hh == 12 && Cs == 16 && Pq == 4 && Pv == 8 && C2 == 128;
+  float* b2dT = useIpa90 ? scratch<float>("sm.b2dT", pairs * Hh) : nullptr;
+  if (useIpa90) ipa90::tu_transposeB2d(b2d, b2dT, L, STREAM);
   float* rig = scratch<float>("sm.rigid", (size_t)L * 12);
   identityRigidK<<<blocks(L), 256, 0, STREAM>>>(rig, L);
   int Ws = Hh * Cs, Wqp = Hh * 3 * Pq, Wvp = Hh * 3 * Pv, Wipa = 3 * Ws + 2 * Wqp + Wvp;
@@ -598,22 +602,29 @@ inline StructureOut structureModule(const float* single, const float* pair, int 
   for (int it = 0; it < layers; ++it) {
     // IPA
     gemm(act, ipaIt->second.w, proj, L, C, Wipa);
-    ipaUnpackK<<<blocks((size_t)L * ipaWork), 256, 0, STREAM>>>(
-      proj, qs, ks, vs, ipaIt->second.b, rig, qp, kp, vp, L, Hh, Cs, Pq, Pv, sqrtf(1.f / Cs));
-    ipaWeightsK<<<(unsigned)(((size_t)L * Hh + 7) / 8), 256, 0, STREAM>>>(qs, ks, qp, kp, b2d, pw, seqMask, attn, L, Hh, Cs, Pq);
-    // (the pair term apart, a block a query: see ipaPairTermK)
-    const bool pairApart = act2d && Hh <= IPA_MAX_HEADS && C2 <= 1024;
-    if ((pairApart || lean) && Cs + Pv <= 32) {
-      // Keep the full grid on short inputs. At 512 residues and 12 heads even the paired grid has 384 blocks.
-      if (LF_AF2_IPA_2Q && Cs == 16 && Pv == 8 && Hh == 12 && L >= 512)
-        ipaOutputsFastK<2><<<blocks(((size_t)L + 1) / 2 * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
-      else
-        ipaOutputsFastK<1><<<blocks((size_t)L * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
-    } else
-      ipaOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, vs, vp, pairApart ? nullptr : act2d, rig, fin, L, Hh, Cs, Pv, C2);
-    if (pairApart) ipaPairTermK<<<L, (C2 == 128 && Hh == 12) ? 128 : (C2 + 31) / 32 * 32, 0, STREAM>>>(attn, act2d, fin, L, Hh, Cs, Pv, C2);
-    if (lean) ipaPairOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, pair, stats, P(S + "pair_layer_norm/scale"),
-                                                         P(S + "pair_layer_norm/offset"), fin, L, Hh, Cs, Pv, C2);
+    if (useIpa90) {
+      ipa90::tu_unpackHeadMajor(proj, qs, ks, vs, ipaIt->second.b, rig, qp, kp, vp, L, sqrtf(1.f / Cs), STREAM);
+      ipa90::tu_weightsTile(qs, ks, qp, kp, b2dT, pw, seqMask, attn, L, STREAM);
+      ipa90::tu_outputsTile(attn, vs, vp, rig, fin, L, C2, STREAM);
+      ipa90::tu_pairTermFast(attn, act2d, fin, L, STREAM);
+    } else {
+      ipaUnpackK<<<blocks((size_t)L * ipaWork), 256, 0, STREAM>>>(
+        proj, qs, ks, vs, ipaIt->second.b, rig, qp, kp, vp, L, Hh, Cs, Pq, Pv, sqrtf(1.f / Cs));
+      ipaWeightsK<<<(unsigned)(((size_t)L * Hh + 7) / 8), 256, 0, STREAM>>>(qs, ks, qp, kp, b2d, pw, seqMask, attn, L, Hh, Cs, Pq);
+      // (the pair term apart, a block a query: see ipaPairTermK)
+      const bool pairApart = act2d && Hh <= IPA_MAX_HEADS && C2 <= 1024;
+      if ((pairApart || lean) && Cs + Pv <= 32) {
+        // Keep the full grid on short inputs. At 512 residues and 12 heads even the paired grid has 384 blocks.
+        if (LF_AF2_IPA_2Q && Cs == 16 && Pv == 8 && Hh == 12 && L >= 512)
+          ipaOutputsFastK<2><<<blocks(((size_t)L + 1) / 2 * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
+        else
+          ipaOutputsFastK<1><<<blocks((size_t)L * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
+      } else
+        ipaOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, vs, vp, pairApart ? nullptr : act2d, rig, fin, L, Hh, Cs, Pv, C2);
+      if (pairApart) ipaPairTermK<<<L, (C2 == 128 && Hh == 12) ? 128 : (C2 + 31) / 32 * 32, 0, STREAM>>>(attn, act2d, fin, L, Hh, Cs, Pv, C2);
+      if (lean) ipaPairOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, pair, stats, P(S + "pair_layer_norm/scale"),
+                                                           P(S + "pair_layer_norm/offset"), fin, L, Hh, Cs, Pv, C2);
+    }
     gemm(fin, P(I + "output_projection/weights", -1), upd, L, Fw, C);
     addBiasLnK<<<(unsigned)((L + 7) / 8), 256, 0, STREAM>>>(act, upd, P(I + "output_projection/bias", -1), t1, L, C,
                                                             P(F + "attention_layer_norm/scale", -1), P(F + "attention_layer_norm/offset", -1));

@@ -45,6 +45,7 @@ struct Params {
   const float* lnS; const float* lnO;
   TO* xn;
   long long rows; int tiles;
+  int N, L;                  // when TRANS_MODE != 0: [N][L][256] <-> [L][N][256]
 };
 
 #if LF_OUTLN90_DEV
@@ -169,7 +170,7 @@ __global__ void transposeBf16_256K(const __nv_bfloat16* __restrict__ src, __nv_b
   for (int y = threadIdx.y; y < 32; y += 8) dst[(n0 + y) * C + (k0 + threadIdx.x)] = tile[threadIdx.x][y];
 }
 
-template <class TO>
+template <class TO, int TRANS_MODE = 0>
 __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Params<TO> p) {
 #if LF_OUTLN90_DEV
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -226,11 +227,20 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
     wgFence();
     gemmChain(out, doa, dwb);
     wgCommit();
+    auto msaRowOf = [&](long long r) __attribute__((always_inline)) -> size_t {
+      if constexpr (TRANS_MODE == 2) {
+        const size_t col = (size_t)r / (size_t)p.N;
+        const size_t rn  = (size_t)r - col * (size_t)p.N;
+        return rn * (size_t)p.L + col;
+      } else {
+        return (size_t)r;
+      }
+    };
     // Prefetch h=0 residual rows of msa into warp-private Vw while gemmChain runs on tensor cores
 #pragma unroll
     for (int r8 = 0; r8 < 8; ++r8) {
       const long long row = rowBase + r8;
-      if (row < p.rows) cpAsync16(Vw + r8 * LDV + c0, p.msa + (size_t)row * C + c0);
+      if (row < p.rows) cpAsync16(Vw + r8 * LDV + c0, p.msa + msaRowOf(row) * C + c0);
       else *reinterpret_cast<uint4*>(Vw + r8 * LDV + c0) = make_uint4(0, 0, 0, 0);
     }
     cpAsyncCommit();
@@ -272,10 +282,11 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
         const uint4 ob = *reinterpret_cast<const uint4*>(Vw + r8 * LDV + c0);
         if (h == 0) {
           const long long row1 = rowBase + 8 + r8;
-          if (row1 < p.rows) cpAsync16(Vw + r8 * LDV + c0, p.msa + (size_t)row1 * C + c0);
+          if (row1 < p.rows) cpAsync16(Vw + r8 * LDV + c0, p.msa + msaRowOf(row1) * C + c0);
           else *reinterpret_cast<uint4*>(Vw + r8 * LDV + c0) = make_uint4(0, 0, 0, 0);
         }
-        *reinterpret_cast<uint4*>(p.msa + (size_t)row * C + c0) = ob;
+        const size_t mRow = msaRowOf(row);
+        *reinterpret_cast<uint4*>(p.msa + mRow * C + c0) = ob;
         float v[8];
         const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&ob);
 #pragma unroll
@@ -297,7 +308,13 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
           const float k6 = (v[6] - mean) * inv * sc[6] + of[6], k7 = (v[7] - mean) * inv * sc[7] + of[7];
           const uint32_t p0 = e8x2(k0 * OLN_F8_SCALE, k1 * OLN_F8_SCALE) | (e8x2(k2 * OLN_F8_SCALE, k3 * OLN_F8_SCALE) << 16);
           const uint32_t p1 = e8x2(k4 * OLN_F8_SCALE, k5 * OLN_F8_SCALE) | (e8x2(k6 * OLN_F8_SCALE, k7 * OLN_F8_SCALE) << 16);
-          *reinterpret_cast<uint2*>(p.xn + (size_t)row * C + c0) = make_uint2(p0, p1);
+          size_t dstRow = mRow;
+          if constexpr (TRANS_MODE == 1) {
+            const size_t sr = (size_t)row / (size_t)p.L;
+            const size_t lr = (size_t)row - sr * (size_t)p.L;
+            dstRow = lr * (size_t)p.N + sr;
+          }
+          *reinterpret_cast<uint2*>(p.xn + dstRow * C + c0) = make_uint2(p0, p1);
         } else {
           uint4 xo;
 #pragma unroll
@@ -309,7 +326,13 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
             else
               reinterpret_cast<__nv_bfloat162*>(&xo)[e] = __floats2bfloat162_rn(a, b);
           }
-          *reinterpret_cast<uint4*>(p.xn + (size_t)row * C + c0) = xo;
+          size_t dstRow = mRow;
+          if constexpr (TRANS_MODE == 1) {
+            const size_t sr = (size_t)row / (size_t)p.L;
+            const size_t lr = (size_t)row - sr * (size_t)p.L;
+            dstRow = lr * (size_t)p.N + sr;
+          }
+          *reinterpret_cast<uint4*>(p.xn + dstRow * C + c0) = xo;
         }
       }
       if (h == 0) cpAsyncCommit();
@@ -339,7 +362,7 @@ inline void warm(const __nv_bfloat16* W) { if (on() && W) wKmOf(W); }
 
 template <class TO>
 inline bool run(const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bias, __nv_bfloat16* msa,
-                const float* lnS, const float* lnO, TO* xn, size_t rows) {
+                const float* lnS, const float* lnO, TO* xn, size_t rows, int transN = 0, int transL = 0, int transMode = -1) {
   if (!on() || !O || !W || !bias || !msa || !lnS || !lnO || !xn || rows <= 2048 || rows > (size_t)0x7fffffff) return false;
   Params<TO> p;
   const __nv_bfloat16* wk = wKmOf(W);
@@ -350,10 +373,22 @@ inline bool run(const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bia
                       { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias; p.msa = msa; p.lnS = lnS; p.lnO = lnO; p.xn = xn;
   p.rows = (long long)rows; p.tiles = (int)((rows + BM - 1) / BM);
+  p.N = transN; p.L = transL;
+  const int tm = (transMode >= 0) ? transMode : ((transN > 0 && transL > 0) ? 1 : 0);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(outLn90K<TO>, (size_t)SMEM, "outln90::outLn90K"); attr = true; }
-  outLn90K<TO><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  if (tm == 2) {
+    static LF_TLS bool attrTI = false;
+    if (!attrTI) { smemAttrNamed(outLn90K<TO, 2>, (size_t)SMEM, "outln90::outLn90K<TI>"); attrTI = true; }
+    outLn90K<TO, 2><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  } else if (tm == 1) {
+    static LF_TLS bool attrT = false;
+    if (!attrT) { smemAttrNamed(outLn90K<TO, 1>, (size_t)SMEM, "outln90::outLn90K<T>"); attrT = true; }
+    outLn90K<TO, 1><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed(outLn90K<TO, 0>, (size_t)SMEM, "outln90::outLn90K"); attr = true; }
+    outLn90K<TO, 0><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  }
   CK(cudaGetLastError());
   return true;
 }
