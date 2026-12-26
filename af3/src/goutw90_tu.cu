@@ -258,9 +258,28 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // is worse at every length (+32.6%, +19.4%, +14.1%), which is the occupancy story again.
   // The same build leaves the resident 320 path unchanged to within noise (+11.1%, +0.80%, +0.54%
   // against +10.8%, +0.8%, +0.2% measured separately), which is what says the two paths are
-  // independent. Re-enable these two lines only against a measurement that crosses zero.
+  // independent. Re-enable this line only against a measurement that crosses zero.
   // GOUTW_CASE(448, 448, 1, 1, false)
-  // GOUTW_CASE(512, 512, 1, 1, false)
+  //
+  // 512 (OpenDDE-v2, IntelliFold-2). The RG=1 arm that used to sit commented out here was the
+  // weak one the note above measured; this is the arm the ring produced instead, and it is the
+  // 448 winner's shape at the next width: RG=3, the shared block split four ways with a slot per
+  // stage, and the undivergent MMA.
+  //
+  // Chosen on two checks, not on symmetry with 448:
+  //   exactness - exactE8<512, 512, 3, 1, false, 4, 4, false, true> is bit-exact against the
+  //     integer host reference, including a dry trailing warpgroup, the transposed store and the
+  //     end-of-launch parity a real launch finishes on.
+  //   codegen - of the five 512 instantiations ptxas sees, the four with NDIV=0 or BOUS=1 are all
+  //     flagged C7520 (wgmma serialized on a compiler-inserted WG.AR in a divergent path). THIS
+  //     one is the only 512 arm that is not. Same split 448 showed: NDIV clears it, BOUS puts it
+  //     back, and the two do not combine.
+  //
+  // UNMEASURED, and that is not a formality: no input on the box this was written on is
+  // featurised for either 512 model, so this arm has never run on a fold. It is reachable only
+  // under LF_GOUTW90=1, which is off in a stock build. Anyone with an OpenDDE-v2 or IntelliFold-2
+  // input can now get the number that the commented-out line made impossible to get.
+  GOUTW_CASE_N(512, 512, 3, 1, false, 4, 4, false, true)
   #undef GOUTW_CASE
   #undef GOUTW_CASE_B
   #undef GOUTW_CASE_S

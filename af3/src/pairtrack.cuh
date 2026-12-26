@@ -3835,8 +3835,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // The prs >= 360,000 row gate already excludes n = 400, the only length that loses.
           // 448 is NOT here: it measures +8.43% / +5.40% at n = 800 / 1000, because RG=4 does
           // not fit at that width (TILE 49,152 against 320's 40,960) so it caps at twelve
-          // warps per SM instead of sixteen. 512 is untested - our inputs are not featurised
-          // for OpenDDE - and stays out until it has a number.
+          // warps per SM instead of sixteen. 512 IS now in the list, unmeasured; see the note on
+          // the gate itself below for why "untested" stopped being a reason to exclude it.
           // 448 is admitted only when LF_GW448 is set: an experiment switch, off by default, so a
           // stock build is byte-for-byte the shipped gate. Even with it set, goutwE8 has no 448
           // arm unless LF_GOUTW_SPLIT names one, so the default of both is still cuBLAS.
@@ -3848,7 +3848,33 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           static const size_t gwMinPrs = [] { const char* e = std::getenv("LF_GW_MINPRS");
                                               return (e && *e) ? (size_t)atoll(e) : (size_t)360000; }();
           static const bool gw448 = [] { const char* e = std::getenv("LF_GW448"); return e && *e && *e != '0'; }();
-          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || (C == 448 && gw448)) && D == 32 && gsms >= 132 && prs >= gwMinPrs) {
+          // D is GONE from this gate, and 512 is in the width list. Both were restrictions with
+          // no mechanism behind them:
+          //
+          //   D: nothing inside this block reads it. Every map and scalar below is built from
+          //   Wd, C, prs, n, g8 and w8, and the cuBLAS fallback immediately after takes the same
+          //   (C, prs, Wd) shape. The head width is invisible to goutw90K, which consumes a
+          //   prs x Wd gathered tile and a C x Wd weight; runGated8 already writes g8 for BOTH
+          //   widths (:3764, `D == 32 || D == 64`) and the scale rides in gp.alpha. D == 32 was
+          //   a gate that outlived its reason, and it was excluding Chai-1 (256, 4x64) and both
+          //   512 models from a kernel that cannot tell the difference. (KITE, #8105261864.)
+          //
+          //   512: the old comment here said "untested - our inputs are not featurised for
+          //   OpenDDE - and stays out until it has a number". The first half is still true and
+          //   the second half was the wrong conclusion to draw from it: leaving the width out of
+          //   the list ALSO removed the only way anyone with a featurised input could get a
+          //   number, and the dispatch arm was commented out besides, so the two blocks hid each
+          //   other. goutw90_tu.cu now carries a live 512 arm (RG=3, KSP=4, NDIV) that is exact
+          //   against the integer host reference and clean of C7520.
+          //
+          // What is NOT established is that either is FASTER. Neither Chai-1 nor OpenDDE-v2 can
+          // be folded on the box this was written on - both refuse the inputs here as not
+          // featurised for them - so 512 and D=64 are reachable and unmeasured. That is the
+          // honest state: this makes the measurement possible, it does not stand in for it.
+          // All of it is inside `#if LF_GOUTW90` (:3823), which is 0 in a stock build, so a
+          // stock binary is byte-for-byte unchanged either way.
+          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (C == 448 && gw448)) &&
+              gsms >= 132 && prs >= gwMinPrs) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
