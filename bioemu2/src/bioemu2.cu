@@ -266,8 +266,9 @@ static void writeStructure(const std::string& dir, const std::string& path, cons
   }
   std::vector<std::pair<size_t, size_t>> bonds;
   for (auto& pair : j.get("bonds")->arr) bonds.push_back({(size_t)pair.arr[0].num, (size_t)pair.arr[1].num});
-  try { writeCif(path, x, nullptr, atoms, bonds); }   // (a file it cannot write: named, and the job ends - #6)
-  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  // (a file it cannot write: it throws, and foldInput's catch frees the job and names it, so the job
+  // ends and the server does not - #6, #196 converted af2 and ef2 and missed this site)
+  writeCif(path, x, nullptr, atoms, bonds);
 }
 
 // <stem>_confidences.json and <stem>_summary_confidences.json, AlphaFold 3's layout as the other ports write it:
