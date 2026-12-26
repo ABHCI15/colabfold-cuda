@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 // tokens from which v is written transposed (vt8): gridInK's 240, where a grid row's last tile of 16 costs it less than the pass it saves. gridInPK pads
 // nothing and transposes on the way: from 96 (2-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
-inline int minTokens() { return ccMajor() == 12 && !lfmath::allowApprox() && (gemm16Sms() >= 150 || gridQ8Built()) ? 96 : 240; }
+inline int minTokens() { return ccMajor() == 12 && !lfmath::allowApprox() && (gemm16Sms() >= 150 || (gridQ8Built() && (ccOf() == 121 || gemm16Sms() < 114))) ? 96 : 240; }
 #elif LF_GRID_IN_P12
 inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() && gridQ8Built() ? 96 : 240; }
 #else
