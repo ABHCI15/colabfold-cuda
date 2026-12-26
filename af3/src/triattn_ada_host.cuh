@@ -125,7 +125,7 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (rawBias || !maskAllOnes || hasOutBias || residualUntransposed || splitting || gridJoin) return false;
   if ((C != 256 && C != 384) || Wd != C || D != 32 || heads * 32 != C) return false;
-  if (n < 64 || pairs > (size_t)UINT32_MAX) return false;
+  if (n < 128 || pairs > (size_t)UINT32_MAX) return false;      // (an L40S at 65 tokens: 8 to 13% slower)
   if (shortPair(pairs, C)) return false;
   const size_t nk = ((size_t)n + 63) / 64 * 64;
   const size_t need = pairs * (2 * (size_t)C * 2 + (size_t)C) + (size_t)n * (size_t)C * nk + pairs * (size_t)C * 2;
