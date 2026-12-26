@@ -1982,7 +1982,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     auto runHopperFusedOpm = [&](auto&& prepIn) -> bool {
       if (!(hopperKernels() && PAIR16 && opmFused90::canRunShape(true, L, rowsN, 64, O, 128, false, false))) return false;
       const bool e8 = fp8TriHopper(), p8 = e8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
-      const bool use3Wg = opm90af2::onApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (L >= 128);
+      const bool use3Wg = opm90af2::onApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && L >= opm90af2::MIN_L;
       const int Sp = e8 ? (rowsN + 127) / 128 * 128 : (rowsN + 63) / 64 * 64;
       const int Lp = use3Wg ? ((L + 23) / 24 * 24) : ((L + 15) / 16 * 16);
       const size_t oneSz = (size_t)Lp * O * Sp;
@@ -2046,7 +2046,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
       return true;
     };
     // Extra MSA (C=64) on Hopper: fused LN + left/right projection + transpose directly into Lt/Rt (eliminates fopm.left/right round-trip).
-    if (!isMsa && C == 64 && rowsN > OPM_SHALLOW && opm90af2::onApprox()) {
+    if (!isMsa && C == 64 && rowsN > OPM_SHALLOW && opm90af2::onApprox() && L >= opm90af2::MIN_L) {
       if (runHopperFusedOpm([&](void* Lt, void* Rt, bool outE8, int Lp, int Sp, float scL, float scR) {
             opm90af2::tu_runOpmIn64(msa, extra90::EXTRA16 && msa == t.extra16, s0, o0,
                                     PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk),

@@ -85,6 +85,8 @@ inline bool on() {
   static const bool v = (LF_AF2_OPM90 != 0) && hopperKernels();
   return v;
 }
+// (H100: -0.7 to -1% of the fold from 500 residues, up to +0.9% at 200 and 400)
+constexpr int MIN_L = 480;
 inline bool onApprox() {
   return on() && lfmath::allowApprox();
 }
