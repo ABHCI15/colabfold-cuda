@@ -242,7 +242,8 @@ template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, K
 // v1 is single-buffered on purpose. Byte identity with gout90K does not depend on the staging - only
 // on the MMA chain and the order the residual is added - so correctness is settled first and the
 // double buffering gout90K carries is put back afterwards, measured.
-template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1>
+template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
+          bool BOUS = false, bool NDIV = false>
 __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -304,17 +305,28 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
     }
     if (live) { barWait(full + wg, phase & 1); ++phase; barSync(1 + wg); }
 
+    // Boustrophedon (PLUMB, issue 5 #8101047006): walk the column blocks forward on one row tile
+    // and backward on the next. The block a tile ENDS on is then the block the next tile STARTS
+    // on, and its weight is already in the staging slots, so that staging is skipped outright -
+    // one column block's weight in every NBLK, which is 1 of 3 at 320 and 1 of 4 at 448. Column
+    // blocks are independent outputs, so visiting them in the other order changes nothing any
+    // element sees: the saving is bit-exact, not an approximation.
 #pragma unroll 1
-    for (int nb = 0; nb < L::NBLK; ++nb) {
+    for (int nbi = 0; nbi < L::NBLK; ++nbi) {
+      const int nb = (BOUS && (k & 1)) ? (L::NBLK - 1 - nbi) : nbi;
+      // uniform across the CTA: k and nbi are, and NBLK is a constant
+      const bool wreuse = BOUS && L::WSHARE && nbi == 0 && k > 0;
       if constexpr (L::WSHARE && KSP == 1) {  // ONE 128-column block for the whole CTA, per column
-        __syncthreads();            // every warpgroup has finished reading the previous block
-        if (tid == 0) {
-          barExpect(wBar, L::WSEG);
+        if (!wreuse) {
+          __syncthreads();          // every warpgroup has finished reading the previous block
+          if (tid == 0) {
+            barExpect(wBar, L::WSEG);
 #pragma unroll
-          for (int ks = 0; ks < L::KSL; ++ks)
-            tma3(su(sW) + ks * WSLAB, &p.mw, wBar, ks * L::KPS, nb * 128);
+            for (int ks = 0; ks < L::KSL; ++ks)
+              tma3(su(sW) + ks * WSLAB, &p.mw, wBar, ks * L::KPS, nb * 128);
+          }
+          barWait(wBar, wphase & 1); ++wphase;
         }
-        barWait(wBar, wphase & 1); ++wphase;
         __syncthreads();
         if (!live) continue;        // AFTER both barriers: a dry warpgroup still arrives at each
       } else if constexpr (L::WSHARE) {
@@ -324,15 +336,17 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         // the whole block's, so the reduction runs against the rest of its own weight landing.
         // PLUMB prices the weight path at ~23% of a 448 call (issue 5 #8101047006); this is the
         // part of it overlap can reach.
-        __syncthreads();            // every warpgroup has finished reading the previous block
-        if (tid == 0) {
+        if (!wreuse) {
+          __syncthreads();          // every warpgroup has finished reading the previous block
+          if (tid == 0) {
 #pragma unroll
-          for (int sg = 0; sg < KSP; ++sg) {
-            barExpect(wBar + sg, L::WSEG);
+            for (int sg = 0; sg < KSP; ++sg) {
+              barExpect(wBar + sg, L::WSEG);
 #pragma unroll
-            for (int ks = 0; ks < L::KSTG; ++ks)
-              tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
-                   (sg * L::KSTG + ks) * L::KPS, nb * 128);
+              for (int ks = 0; ks < L::KSTG; ++ks)
+                tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
+                     (sg * L::KSTG + ks) * L::KPS, nb * 128);
+            }
           }
         }
         // no `continue` for a dry warpgroup: it still waits on each slab's barrier below
@@ -375,25 +389,56 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         // chain's bit for bit.
         const uint64_t dx = desc(su(st));
         const uint32_t alo = (uint32_t)dx, ahi = (uint32_t)(dx >> 32);
-        if (live) wgFence();
-#pragma unroll
-        for (int sg = 0; sg < KSP; ++sg) {
-          barWait(wBar + sg, wphase & 1);
-          if (live) {
-            const uint64_t dw = desc(su(sW) + sg * L::WSEG);
-            const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
 #define GW_SEG(S)                                                                                  \
   if constexpr (KSP > (S))                                                                         \
     if (sg == (S))                                                                                 \
       Seg<OT, (S) * L::KSTG, (S) * L::KSTG + L::KSTG - 1, (S) == 0,                                \
           L::KHALF && (S) == KSP - 1, (S) * L::KSTG>::go(acc, alo, ahi, blo, bhi);
+        // NDIV: run the MMA on EVERY warpgroup, the dry ones included, so the wgmma sequence sits
+        // in a path the whole warpgroup takes. ptxas reports C7520 on the guarded form below -
+        // "wgmma.mma_async instructions are serialized due to program dependence on a
+        // compiler-inserted WG.AR in divergent path" - and serializing them is exactly what the
+        // split ring exists to avoid. A dry warpgroup multiplies whatever its tile happens to
+        // hold and drops the result at the `continue`: it loaded no rows and it stores none, so
+        // the numbers every live warpgroup writes are unchanged. Measured at 448, n=1000: the
+        // guarded form is 173.79 ms and this one 160.42, against cuBLAS's 170.47 on the same
+        // 175 calls - the warning was worth 3.5%, not a rounding error.
+        if constexpr (NDIV) {
+          wgFence();
+          // Wait on EVERY segment, retained block or not - the condition must not survive inside
+          // the wgmma loop or ptxas puts the MMA back in a dependent divergent path, and that
+          // cost 3.5%: the reversed walk ALONE beat the ring by 2.4%, but bolted into this loop
+          // behind an `if (!wreuse)` it gave half of that straight back. Only an armed block
+          // opens a phase, so a retained block re-waits the parity of the phase that already
+          // completed, and mbarrier.try_wait.parity passes it on the first try.
+          // (PLUMB, issue 5 #8102604622. wphase is never 0 here: nbi == 0 && k == 0 is no reuse.)
+          wphase += !wreuse;
+#pragma unroll
+          for (int sg = 0; sg < KSP; ++sg) {
+            barWait(wBar + sg, (wphase - 1) & 1);
+            const uint64_t dw = desc(su(sW) + sg * L::WSEG);
+            const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
             GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
-#undef GW_SEG
+          }
+          wgCommit();
+          wgWait0();
+          if (!live) continue;
+        } else {
+        if (live) wgFence();
+#pragma unroll
+        for (int sg = 0; sg < KSP; ++sg) {
+          if (!wreuse) barWait(wBar + sg, wphase & 1);
+          if (live) {
+            const uint64_t dw = desc(su(sW) + sg * L::WSEG);
+            const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
+            GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
           }
         }
-        ++wphase;                     // every slab of this block flipped together
+        if (!wreuse) ++wphase;        // every slab of this block flipped together
         if (live) { wgCommit(); wgWait0(); }
         if (!live) continue;          // AFTER every barrier the CTA shares
+        }
+#undef GW_SEG
       }
       fenceF(acc);
 
