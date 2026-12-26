@@ -27,7 +27,7 @@
 #define LF_ATOM80_S5 1
 #endif
 // (the sm_120 of an RTX PRO 4000 or an RTX 50 too)
-#define LF_ATOM80_S5_ARCH ((__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))) || __CUDA_ARCH__ == 1200)
+#define LF_ATOM80_S5_ARCH ((__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))) || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #ifndef LF_ATOM80_ATT2H
 #define LF_ATOM80_ATT2H 1
 #endif
@@ -36,6 +36,9 @@
 #endif
 #ifndef LF_ATOM80_SM89
 #define LF_ATOM80_SM89 1
+#endif
+#ifndef LF_ATOM80_ATT2H_SM12
+#define LF_ATOM80_ATT2H_SM12 1
 #endif
 
 namespace atom80 {
@@ -1288,7 +1291,7 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
                size_t q1, const half* __restrict__ pairLogitsH, half* __restrict__ out,
                int heads, float scale, int subsets, float outScale,
                const uint16_t* __restrict__ packedIds) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890) || (LF_ATOM80_ATT2H_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
   constexpr int D = 32, KEYS = 128, HALF_K = 64, LD = 32;
   __shared__ __align__(16) half Ks[2][KEYS * LD]; // 16 KB
   __shared__ __align__(16) half Vs[2][KEYS * LD]; // 16 KB
@@ -1636,13 +1639,28 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 #ifndef LF_ATOM80_S5_SM12
 #define LF_ATOM80_S5_SM12 1
 #endif
-inline bool smallSm120() { return LF_ATOM80_S5_SM12 && ccOf() == 120 && onThisCard() && tri90::smCount() < 114; }
+inline bool sm12Ready() {
+  const int cc = ccOf();
+  if (cc != 120 && cc != 121) return false;
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, atomQkvW10K<false, 1>) != cudaSuccess) { cudaGetLastError(); ready = 0; }
+    else ready = (a.ptxVersion == 120 || a.ptxVersion == 121) ? 1 : 0;
+  }
+  return ready == 1;
+}
+inline bool smallSm120() { return LF_ATOM80_S5_SM12 && onThisCard() && sm12Ready() && tri90::smCount() < 114; }
+inline bool bigSm120Fq(size_t q1) {
+  return LF_ATOM80_S5_SM12 && onThisCard() && sm12Ready() && tri90::smCount() >= 114 && ((q1 + 15) / 16) * 2 >= (size_t)gemm16Sms() * 3;
+}
 inline bool useFq80(size_t q1) {
 #if !LF_ATOM80 || !LF_ATOM80_S5
   (void)q1;
   return false;
 #else
-  return ((onAmpere() && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms())) || smallSm120()) && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
+  return ((onAmpere() && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms())) || smallSm120() || bigSm120Fq(q1)) && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
 #endif
 }
 
@@ -1754,7 +1772,9 @@ inline bool useAtt2H80(int heads, int subs) {
   (void)heads; (void)subs;
   return false;
 #else
-  return onAmpere() && heads >= 2 && (heads & 1) == 0 && subs > 0 && (ccOf() != 89 || subs >= 64);
+  if (heads < 2 || (heads & 1) != 0 || subs <= 0) return false;
+  if (onAmpere()) return ccOf() != 89 || subs >= 64;
+  return LF_ATOM80_ATT2H_SM12 && onThisCard() && sm12Ready() && subs >= 128;
 #endif
 }
 
