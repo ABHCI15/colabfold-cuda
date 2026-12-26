@@ -17,7 +17,7 @@
 #include <string>
 
 #ifndef LF_AF2_MSATR3WG
-#define LF_AF2_MSATR3WG 1
+#define LF_AF2_MSATR3WG 0      // (new --approx arithmetic: off until its accuracy score)
 #endif
 
 namespace msatr90_3wg {

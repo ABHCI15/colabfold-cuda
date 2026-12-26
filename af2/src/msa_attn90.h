@@ -21,7 +21,7 @@
 #include <string>
 
 #ifndef LF_AF2_MSA90
-#define LF_AF2_MSA90 1
+#define LF_AF2_MSA90 0      // (new --approx arithmetic: off until its accuracy score)
 #endif
 
 namespace msa90 {

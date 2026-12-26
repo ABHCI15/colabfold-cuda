@@ -18,7 +18,7 @@
 #include <cstdint>
 
 #ifndef LF_AF2_OPM90
-#define LF_AF2_OPM90 1
+#define LF_AF2_OPM90 0      // (new --approx arithmetic: off until its accuracy score)
 #endif
 
 namespace opm90af2 {

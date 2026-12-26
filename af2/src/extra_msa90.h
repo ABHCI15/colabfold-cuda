@@ -15,10 +15,10 @@
 #include <string>
 
 #ifndef LF_AF2_EXTRA16
-#define LF_AF2_EXTRA16 1
+#define LF_AF2_EXTRA16 0      // (new --approx arithmetic: off until its accuracy score)
 #endif
 #ifndef LF_AF2_EXTRA_D8
-#define LF_AF2_EXTRA_D8 1
+#define LF_AF2_EXTRA_D8 0      // (new --approx arithmetic: off until its accuracy score)
 #endif
 
 namespace extra90 {

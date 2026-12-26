@@ -250,7 +250,14 @@ static inline float gated4x4VScale(int n, int heads, int D) {
   // 448, -17% at 512, --no-fp8 --approx -4, -2, -5, -9%; without --approx +1% at 400 and 448, -9% at 480; behind flash90K at 257 and below.)
   // Never under 321: the kernel takes its query tiles in fours and threes, and five of them (257 to 320 tokens) are neither - rows went
   // unwritten there, and no two folds agreed.
-  constexpr int LO_APPROX = 321, LO = 449;
+  // (513 until the accuracy score is in: 321 and 449 are where it pays)
+#ifndef LF_GATED_4X4_LO_APPROX
+#define LF_GATED_4X4_LO_APPROX 513
+#endif
+#ifndef LF_GATED_4X4_LO
+#define LF_GATED_4X4_LO 513
+#endif
+  constexpr int LO_APPROX = LF_GATED_4X4_LO_APPROX, LO = LF_GATED_4X4_LO;
   static_assert(LO_APPROX > 5 * BQ && LO > 5 * BQ, "streamRows4x4: one, two or five query tiles have no split into fours and threes");
   const int lo = pv8ApproxOn() ? LO_APPROX : LO;
   if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
