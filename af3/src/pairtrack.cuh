@@ -3272,7 +3272,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_IN_WIDE
 #define LF_GRID_IN_WIDE 1
 #endif
-        const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
+#if LF_GATE_OUT_SM12
+        const bool wantGo12 = go12::GATE_OUT12.want;
+#else
+        const bool wantGo12 = false;
+#endif
+        const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
