@@ -3,13 +3,14 @@
 // --define=LF_MXFP8_TRANS_SM12=0 restores r3-base SASS 100% bit-exact.
 //
 // Scope control:
-//   -DLF_MXFP8_TRANS_SM12=0 : compiled out (the default until FoldBench has passed it). Needs --archs=120a (RTX 50) or
+//   -DLF_MXFP8_TRANS_SM12=0 : compiled out. The kernel needs --archs=120a (RTX 50) or
 //                             --archs=121a (DGX Spark GB10, CUDA 12.9+); plain sm_120/sm_121 safely probes off
-//   -DLF_MXFP8_TRANS_SM12=1 : active in BOTH `default` (--fp8) AND `--fp8 --approx` on sm_120a / sm_121a
+//   -DLF_MXFP8_TRANS_SM12=1 : (the default) on sm_120a / sm_121a without --approx, for OpenBind-0 and Boltz-2. FoldBench, RTX PRO 6000, two
+//                             seeds: those two passed; RosettaFold3 did not, twice, nor OpenBind-0 with --approx, where it is no faster
 //   -DLF_MXFP8_TRANS_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 #ifndef LF_MXFP8_TRANS_SM12
-#define LF_MXFP8_TRANS_SM12 0
+#define LF_MXFP8_TRANS_SM12 1
 #endif
 #if LF_MXFP8_TRANS_SM12
 #include <cstdint>
