@@ -10,7 +10,7 @@ The ESM-C and ESM2 towers run inside `cf-ef2` and `cf-af3` respectively, or on t
 - `esmcTower(e, ids, seq, onState)` runs ESM-C over the rows and hands every hidden state - the embedding, each
   block's, the last after the final LayerNorm - to `onState`; attention stays within a chain (`seq`). Its weights are
   the bundle entries named `c/...`; its float32 building blocks are ef2's `ops.cuh`.
-- `esm2::embedChain` processes one chain at a time as `[BOS, residues, EOS]` and can expose intermediate states to `cf-plm`.
+- `esm2::embedChain` wraps each chain as `[BOS, residues, EOS]` and can expose intermediate states to `cf-plm`.
   Chai-1 uses the final state, as in af3-any-model's `alphafold3/model/esm.py`. The weights are the entries named `e/...` and the kernels are af3's.
 
 Both are held to their references through the models that read them: ESM-C stage by stage in ESMFold2's oracle
@@ -37,6 +37,12 @@ Use `esmc-300m` (960 channels, 30 blocks), `esmc-600m` (1152, 36), `esmc-6b` (25
 record's rows in file order, `example_offsets.npy` (int64) each record's first row and then the total, and
 `example_ids.txt` each record's name (its header's first word); each record's rows are exactly what `--sequence`
 gives for it alone. Every record is checked before any weights are fetched.
+
+For consecutive equal-length ESM2 FASTA records, `cf-plm` expands each int8 matrix once for up to eight records
+(1,024 tokens including BOS and EOS across the group). Each chain keeps its own positions, attention and projection
+GEMM dimensions. When scratch is tight the tower falls back to one record at a time. Build with
+`--define=LF_PLM_ESM2_GROUP=0` to disable grouping. Check parity with
+`python3 plm/test_esm2_group.py /path/to/esm2`.
 
 For long runs of consecutive equal-length ESM-C FASTA records, `--graph` captures the tower on the second record and replays it until the length changes.
 Records stay in file order and run one at a time. Capture overhead can outweigh the savings on short runs.
