@@ -3091,7 +3091,7 @@ inline bool gridChainF8(int n) {
   return n >= from;
 }
 #include "triattn_ada.h"
-#if LF_TRIATTN_ADA && defined(LF_AF3_MAIN_TU)
+#if LF_TRIATTN_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "triattn_ada_host.cuh"
 #endif
 template <class T>
@@ -3421,7 +3421,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // copy, no bias layout pass, no transposed gather, no GEMM)
   bool g256 = false, gw90 = false;
   const bool rawBias = M.flag("trunk.dialect.bf16TriAttBias");     // (its bias is rounded before it is laid out: the raw one is wanted)
-#if LF_TRIATTN_ADA && defined(LF_AF3_MAIN_TU)
+#if LF_TRIATTN_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
     const bool hasOutBias = hasW(pre + ".outputProjectionBias");
     if (ada::tryGridInWide8H16(PAIR16, C, Wd, D, heads, n, pairs, rawBias, MASK_ALL_ONES, hasOutBias,
