@@ -330,6 +330,36 @@ int main(int argc, char** argv) {
   bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(61, 1, 0);       // production end parity
   bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(62, 1, 0);
 
+  // 384 is OpenDDE (heads=12, D=32), the one wide model that passes the caller's D == 32 head
+  // gate but is not yet in its width list. goutw90.cuh:64 states 320 and 384 pad to the same
+  // WDP and CP and are byte-identical layouts; checked here rather than taken on the comment's
+  // word. At e4m3, 384 gives WDP = 384, CP = 384, KSL = 3 - the same three slabs 320 gets - so
+  // the KSP = 3 ring is the same ring, and the only layout difference is the C * 4 bias array:
+  // 215,552 B against 320's 215,296, a 256-byte gap. If this block is exact, OpenDDE inherits
+  // the 320 result with no new kernel.
+  printf("\n-- 384 (OpenDDE), three-way ring: the 320 layout at a wider C --\n");
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, false>(n, sms, 0);
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(n, sms, 0);
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, false>(n, 4, 0);
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(n, 4, 0);
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(n + 64, 4, 0);   // dry trailing warpgroup
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(n, 4, 1);        // transposed store
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(61, 1, 0);       // production end parity
+  bad += exactE8<384, 384, 4, 1, false, 3, 3, false, true>(62, 1, 0);
+
+  // The 512 arm goutw90_tu.cu now dispatches (OpenDDE-v2, IntelliFold-2). The cases above cover
+  // 512 at WBUF=1, at KSP=2, at KSP=4 with NDIV=0, and at KSP=4 with BOUS=1 and NDIV=1 - every
+  // combination EXCEPT the one the launcher actually selects, BOUS=0 with NDIV=1. That gap was
+  // harmless while no 512 arm shipped. It is not harmless now, so it is closed here, with the
+  // same situations the 448 and 320 rings are held to.
+  printf("\n-- 512 (OpenDDE-v2, IntelliFold-2): the arm the launcher selects --\n");
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(n, sms, 0);
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(n, 4, 0);
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(n + 64, 4, 0);   // dry trailing warpgroup
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(n, 4, 1);        // transposed store
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(61, 1, 0);       // production end parity
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, false, true>(62, 1, 0);
+
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);
