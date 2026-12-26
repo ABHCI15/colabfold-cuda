@@ -1780,13 +1780,38 @@ __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, f
   const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
   s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
 }
-template <typename PT, bool AB = false, bool GO_E8 = false, bool W1H = false, bool W2RES = false, bool HACC_ALL = false>
+inline bool gt3Pnorm() { static const bool v = getenv("AF3_GT3_PNORM") && atoi(getenv("AF3_GT3_PNORM")) != 0; return v && lfmath::allowApprox2(); }
+#if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+// (#899: one LayerNorm row pair normalized, scaled and shifted as packed f16 and packed to e4m3 from f16. The shift comes from the ROUNDED
+//  reciprocal, so a mean that is large against the spread still cancels; the moments, the mean and the reciprocal stay f32. gm / bt: f16 pairs)
+__device__ __forceinline__ void pnorm16(uint32_t (&o)[4][4], const uint32_t (&x0)[16], const uint32_t (&x1)[16], float m0, float m1, float i0, float i1,
+                                        const float* gmS, const float* btS, int q, float& nMax) {
+  using namespace tr90;
+  const uint32_t i0h = packH(i0, i0), i1h = packH(i1, i1);
+  const float2 r0 = __half22float2(*reinterpret_cast<const __half2*>(&i0h)), r1 = __half22float2(*reinterpret_cast<const __half2*>(&i1h));
+  const float n0f = -m0 * r0.x, n1f = -m1 * r1.x;
+  const uint32_t n0h = packH(n0f, n0f), n1h = packH(n1f, n1f);
+  nMax = fmaxf(nMax, fmaxf(fabsf(n0f), fabsf(n1f)));
+#pragma unroll
+  for (int nb = 0; nb < 16; ++nb) {
+    const uint32_t gm = lds32(reinterpret_cast<const uint32_t*>(gmS) + 4 * nb + q), bt = lds32(reinterpret_cast<const uint32_t*>(btS) + 4 * nb + q);
+    uint32_t a, c;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(a) : "r"(x0[nb]), "r"(i0h), "r"(n0h)); asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(a) : "r"(a), "r"(gm), "r"(bt));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(c) : "r"(x1[nb]), "r"(i1h), "r"(n1h)); asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(c) : "r"(c), "r"(gm), "r"(bt));
+    const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
+    o[st][2 * hh] |= e8x2h(a) << sh;
+    o[st][2 * hh + 1] |= e8x2h(c) << sh;
+  }
+}
+#endif
+template <typename PT, bool AB = false, bool GO_E8 = false, bool W1H = false, bool W2RES = false, bool HACC_ALL = false, bool PN = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   static_assert(!W2RES || (GO_E8 && AB), "goutTrans3K W2RES requires GO_E8 && AB");
   static_assert(!HACC_ALL || (GO_E8 && AB && W1H && W2RES), "goutTrans3K HACC_ALL requires GO_E8 && AB && W1H && W2RES");
   using L = std::conditional_t<W2RES, LayT3W2, LayT3>;
+  constexpr bool PNORM = PN && zs::F16 && HACC_ALL;  // (#899, AF3_GT3_PNORM: both LayerNorms normalized as packed f16, see pnorm16)
   constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
   constexpr int NHW = (tr90::I / tr90::BH) / 2, PER = 3;     // (four 128-wide hidden steps a tile: W1 gate, W1 up, W2)
   static_assert(!W2RES || (NHW & 1) == 0, "goutTrans3K W2RES phase assumes even NHW");
@@ -1830,8 +1855,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   if (tid < gout90::C) {
     const float gSc = HACC_ALL ? 0.25f : (GO_E8 ? 4.f : 1.f);
     const float tSc = W1H ? 2.f : 16.f;
+    if constexpr (PNORM) {
+      reinterpret_cast<__half*>(sGmG)[tid] = __float2half_rn(gSc * p.gmG[tid]); reinterpret_cast<__half*>(sBtG)[tid] = __float2half_rn(gSc * p.btG[tid]);
+      reinterpret_cast<__half*>(sGmT)[tid] = __float2half_rn(tSc * p.gmT[tid]); reinterpret_cast<__half*>(sBtT)[tid] = __float2half_rn(tSc * p.btT[tid]);
+    } else {
     sGmG[tid] = gSc * p.gmG[tid]; sBtG[tid] = gSc * p.btG[tid];
     sGmT[tid] = tSc * p.gmT[tid]; sBtT[tid] = tSc * p.btT[tid];       // (GT_ALU: E8's x16, or x2 for W1H f16-accum headroom)
+    }
   }
   if (tid == 0) {
     for (int c = 0; c < L::NCWG; ++c) barInit(xFull + c, 1);
@@ -2017,6 +2047,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     constexpr bool KEEP_P8 = false;
     uint32_t af[8][4];
     uint32_t go8[4][4] = {};
+    float nMax = 0.f;                                  // (PNORM: the largest |mean| / sd of this lane's rows, both LayerNorms)
     uint32_t y0[KEEP_P8 ? 16 : 1], y1[KEEP_P8 ? 16 : 1];
     {
       uint32_t x0[16], x1[16];
@@ -2060,6 +2091,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       }
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
       const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
+      if constexpr (PNORM) { pnorm16(go8, x0, x1, m0, m1, i0, i1, sGmG, sBtG, q, nMax); } else {
       const float n0 = -m0 * i0, n1 = -m1 * i1;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -2074,6 +2106,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           af[nb >> 1][(nb & 1) * 2] = packH(a0, a1);
           af[nb >> 1][(nb & 1) * 2 + 1] = packH(c0, c1);
         }
+      }
       }
     }
     float acc[HACC_ALL ? 1 : 64];
@@ -2345,6 +2378,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       }
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
       const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
+      if constexpr (PNORM) { pnorm16(af8, x0, x1, m0, m1, i0, i1, sGmT, sBtT, q, nMax); } else {
       const float n0 = -m0 * i0, n1 = -m1 * i1;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -2354,6 +2388,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
         af8[st][2 * hh] |= e8x2(a0, a1) << sh;
         af8[st][2 * hh + 1] |= e8x2(c0, c1) << sh;
+      }
       }
     }
     // ---- Phase 2: the transition, W1 in 32-wide quarters, one W2 k32 step a quarter
@@ -2372,6 +2407,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       const uint32_t inv14U = *reinterpret_cast<const uint32_t*>(&inv14H2);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};
       uint32_t ab0[16], ab1[16];
+      // (#899: a shift errs by |mean| / sd / 2048 of an sd; a row past 8 raises the overflow flag as an Inf product does)
+      if constexpr (PNORM) { if (!(nMax <= 8.f)) mxAll0 = __float2half2_rn(__int_as_float(0x7f800000)); }
       __half2 mxPv0 = mxAll0, mxPv1 = mxAll1;
       auto runW1 = [&](uint32_t (&ab)[16], uint32_t lo, uint32_t hi, auto offTag) __attribute__((always_inline)) {
         constexpr int O = decltype(offTag)::value;
@@ -4396,6 +4433,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, false, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W2R");
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H_W2R");
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H_W2R_HA");
+        smemAttrNamed((goutTrans3K<ParamsTE, true, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H_W2R_HA_PN");
         attr3E = true;
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -4483,7 +4521,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               FUSE_TIN8.i8Able = true;
               FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
             } else {
-              trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
+              if (gt3Pnorm()) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
+              else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
             }
           }
           else
@@ -4552,6 +4591,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       smemAttrNamed((goutTrans3K<ParamsT, true, true, false, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W2R");
       smemAttrNamed((goutTrans3K<ParamsT, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W1H_W2R");
       smemAttrNamed((goutTrans3K<ParamsT, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W1H_W2R_HA");
+      smemAttrNamed((goutTrans3K<ParamsT, true, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W1H_W2R_HA_PN");
       attr3 = true;
     }
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -4633,7 +4673,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               FUSE_TIN8.i8Able = true;
               FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
             } else {
-              trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
+              if (gt3Pnorm()) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
+              else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
             }
           }
         else

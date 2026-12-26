@@ -2595,17 +2595,34 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, blk = (int)blockIdx.y;
 
-  // ChatGPT bias-minimal 3;3+2;2+2 cover (5-WG blocks first)
+  // With byte bias, five query tiles and one K/V fit alongside the two-by-two layout.
+  // Share one K/V for the first four samples' first five queries, then share bias for the last two.
+  constexpr bool compact = B8 && G8;
+  static_assert(!compact || 5 * L::B_STR + L::KV_SZ <= L::STAGE);
+  static_assert(!compact || 5 * L::B80_STR + L::KV80_SZ <= L::STAGE80);
   uint32_t pa, pb;
-  switch (blk) {
-    case 0: pa = r400PackA(3, 0,1,2,0,0, 2, 0,3, 5); pb = r400PackB(0,0,0,1,1, 0,1,2,1,2); break; // A012 / D12
-    case 1: pa = r400PackA(3, 0,1,6,0,0, 2, 1,3, 5); pb = r400PackB(0,0,0,1,1, 0,1,2,0,2); break; // B016 / D06
-    case 2: pa = r400PackA(3, 2,3,4,0,0, 2, 0,2, 5); pb = r400PackB(0,0,1,1,1, 1,2,0,1,2); break; // A34 / C234
-    case 3: pa = r400PackA(3, 3,4,5,0,0, 2, 1,3, 5); pb = r400PackB(0,0,1,1,1, 1,2,0,1,2); break; // B45 / D345
-    case 4: pa = r400PackA(2, 5,6,0,0,0, 2, 0,2, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // A56 / C56
-    case 5: pa = r400PackA(2, 2,3,0,0,0, 2, 1,4, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // B23 / E23
-    case 6: pa = r400PackA(2, 0,1,0,0,0, 2, 2,4, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // C01 / E01
-    default:pa = r400PackA(3, 4,5,6,0,0, 1, 4,0, 3); pb = r400PackB(0,0,0,0,0, 0,1,2,0,0); break; // E456
+  if constexpr (compact) {
+    switch (blk) {
+      case 0: pa = r400PackA(5,0,1,2,3,4,1,0,0,5); pb = r400PackB(0,0,0,0,0,0,1,2,3,4); break;
+      case 1: pa = r400PackA(5,0,1,2,3,4,1,1,0,5); pb = r400PackB(0,0,0,0,0,0,1,2,3,4); break;
+      case 2: pa = r400PackA(5,0,1,2,3,4,1,2,0,5); pb = r400PackB(0,0,0,0,0,0,1,2,3,4); break;
+      case 3: pa = r400PackA(5,0,1,2,3,4,1,3,0,5); pb = r400PackB(0,0,0,0,0,0,1,2,3,4); break;
+      case 4: pa = r400PackA(2,5,6,0,0,0,2,0,1,4); pb = r400PackB(0,0,1,1,0,0,1,0,1,0); break;
+      case 5: pa = r400PackA(2,5,6,0,0,0,2,2,3,4); pb = r400PackB(0,0,1,1,0,0,1,0,1,0); break;
+      case 6: pa = r400PackA(4,0,1,2,3,0,1,4,0,4); pb = r400PackB(0,0,0,0,0,0,1,2,3,0); break;
+      default: pa = r400PackA(3,4,5,6,0,0,1,4,0,3); pb = r400PackB(0,0,0,0,0,0,1,2,0,0); break;
+    }
+  } else {
+    switch (blk) {
+      case 0: pa = r400PackA(3, 0,1,2,0,0, 2, 0,3, 5); pb = r400PackB(0,0,0,1,1, 0,1,2,1,2); break; // A012 / D12
+      case 1: pa = r400PackA(3, 0,1,6,0,0, 2, 1,3, 5); pb = r400PackB(0,0,0,1,1, 0,1,2,0,2); break; // B016 / D06
+      case 2: pa = r400PackA(3, 2,3,4,0,0, 2, 0,2, 5); pb = r400PackB(0,0,1,1,1, 1,2,0,1,2); break; // A34 / C234
+      case 3: pa = r400PackA(3, 3,4,5,0,0, 2, 1,3, 5); pb = r400PackB(0,0,1,1,1, 1,2,0,1,2); break; // B45 / D345
+      case 4: pa = r400PackA(2, 5,6,0,0,0, 2, 0,2, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // A56 / C56
+      case 5: pa = r400PackA(2, 2,3,0,0,0, 2, 1,4, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // B23 / E23
+      case 6: pa = r400PackA(2, 0,1,0,0,0, 2, 2,4, 4); pb = r400PackB(0,0,1,1,0, 0,1,0,1,0); break; // C01 / E01
+      default:pa = r400PackA(3, 4,5,6,0,0, 1, 4,0, 3); pb = r400PackB(0,0,0,0,0, 0,1,2,0,0); break; // E456
+    }
   }
   const int nB   = (int)(pa & 7u);
   const int nS   = (int)((pa >> 18) & 3u);
