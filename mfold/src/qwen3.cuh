@@ -396,12 +396,11 @@ inline const float* blockW(int l, const std::string& name) {
 }
 
 // ------------------------------------------------------------------------------------------------------- the pass
-// One forward over `rows` tokens. The key/value cache K and V hold `cacheRows` slots; this call writes its own
-// tokens at [slot0, slot0 + rows) and attends by `limit` and `own` (see attnK). `logits`, if given, receives
-// [rows][vocab]; pass nullptr to run the blocks and keep only the cache (a prefix pass whose logits are read by
-// the caller through the row it asks for).
+// A separate pass writes slots [slot0, slot0 + rows) in each layer and returns [rows][vocab] if requested.
+// With prefix > 0 the rows are the full prefix followed by independent candidates at the same position.
+// They share one layer of K/V and return logits only from the last prefix row onward.
 inline void forward(const Config& c, const int* ids, int rows, float* K, float* V, int cacheRows, int slot0,
-                    const int* limit, const int* own, int pos0, int posStride, float* logits) {
+                    const int* limit, const int* own, int pos0, int posStride, float* logits, int prefix = 0) {
   int C = c.hidden, D = c.headDim, qkvCols = (c.heads + 2 * c.kvHeads) * D;
   float* x = scratch<float>("mfold.x", (size_t)rows * C);
   float* xn = scratch<float>("mfold.xn", (size_t)rows * C);
@@ -418,8 +417,14 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   { std::vector<float> h = invFreq(c); CK(cudaMemcpyAsync(inv, h.data(), half * sizeof(float),
                                                           cudaMemcpyHostToDevice, STREAM)); }
   float2* cosSin = scratch<float2>("mfold.cosSin", (size_t)rows * half);
-  ropeTableK<<<blocks((size_t)rows * half), 256, 0, STREAM>>>(inv, cosSin, rows, half, pos0, posStride);
+  int first = prefix ? prefix : rows;
+  ropeTableK<<<blocks((size_t)first * half), 256, 0, STREAM>>>(inv, cosSin, first, half, pos0, posStride);
+  if (prefix)
+    ropeTableK<<<blocks((size_t)(rows - prefix) * half), 256, 0, STREAM>>>(
+        inv, cosSin + (size_t)prefix * half, rows - prefix, half, prefix, 0);
 
+  // All readers of this layer's K/V finish on the same stream before the next layer overwrites them.
+  size_t layerStride = prefix ? 0 : (size_t)cacheRows * c.kvHeads * D;
   float scale = 1.f / sqrtf((float)D);
   // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
   const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
@@ -429,10 +434,20 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     dim3 g(rows, c.heads + c.kvHeads);
     qkNormRopeK<<<g, qkThreads, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, rows,
                                                              c.heads, c.kvHeads, D, c.rmsEps);
-    float* Kl = K + (size_t)l * cacheRows * c.kvHeads * D;
-    float* Vl = V + (size_t)l * cacheRows * c.kvHeads * D;
+    float* Kl = K + l * layerStride;
+    float* Vl = V + l * layerStride;
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
                                                                        slot0);
+    if (prefix && l + 1 == c.layers) {
+      // All keys are still visible. Only the contact row and the candidates need queries and residuals.
+      // Keep absolute cache indices and write ctx, the MLP temporaries and logits densely from row zero.
+      int skip = prefix - 1;
+      x += (size_t)skip * C;
+      qkv += (size_t)skip * qkvCols;
+      limit += skip;
+      own += skip;
+      rows -= skip;
+    }
     if (D == 64 && c.heads == 4 * c.kvHeads) {
 #if LF_MFOLD_GQA_2R
       // Keep the single-row grid for small jobs. Pair only if at least 512 blocks remain.
