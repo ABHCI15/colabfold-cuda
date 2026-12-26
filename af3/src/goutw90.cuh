@@ -112,14 +112,15 @@ struct LayW {
   static_assert(WD % 64 == 0, "goutw90: Wd is a multiple of 64 (the TMA box's k granularity)");
   static_assert(C % 64 == 0, "goutw90: C is a multiple of 64 (the pair store's column granularity)");
   static_assert(ROWS == 64, "goutw90 v1: 64-row tiles, as gout90K");
-  static_assert(WBUF <= 2, "goutw90: two staging slots are wired, not more");
+  static_assert(WBUF <= 4, "goutw90: four staging slots are wired, not more");
   static_assert(WBUF <= 1 || KSP > 1, "goutw90: a second slot pays only against a split reduction - "
                                       "two whole blocks cost what residency cost");
   static_assert(KSL % KSP == 0, "goutw90: KSP divides the slab count");
   static_assert(KSP == 1 || KSP == 2 || KSP == 4, "goutw90: the segment chain is expanded for 1, 2, 4");
   static_assert(KSP == 1 || WSHARE, "goutw90: the split reduction is wired for the shared block only");
-  static_assert(KSP == 1 || WBUF == 2, "goutw90: a split reduction without a second slot would expose "
-                                       "every stage behind the MMA it feeds");
+  static_assert(KSP == 1 || WBUF == KSP, "goutw90: the split ring gives every stage of a column block "
+                                         "its own slot, so a slot is never reused inside a block and "
+                                         "nothing has to drain between segments");
   static_assert(!WSHARE || STG == 1, "goutw90: the shared block steps the column loop in lockstep "
                                      "across warpgroups, which assumes one tile stage");
 };
@@ -288,7 +289,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
   uint8_t* st = smem + (size_t)wg * L::TILE;        // this warpgroup's tile: gathered then one pair block
   uint8_t* sP = st + L::XT;
   uint8_t* sWg = sW + ((WRES || L::WSHARE) ? 0 : wg * L::WONE);  // shared: one block for the CTA
-  uint32_t phase = 0, wphase = 0, wseq = 0;
+  uint32_t phase = 0, wphase = 0;
 
   for (int k = 0; k < nLoop; ++k) {
     const bool live = !L::WSHARE || (first + k * stride) < p.tiles;
@@ -317,17 +318,24 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         __syncthreads();
         if (!live) continue;        // AFTER both barriers: a dry warpgroup still arrives at each
       } else if constexpr (L::WSHARE) {
-        // Split reduction: open the ring with segment 0. Each segment below fetches the next, so
-        // only this first stage is ever exposed, and only once per column block.
-        __syncthreads();            // every warpgroup has finished reading the last slot
+        // Split ring: the same 128-column block as above and the same bytes, but issued as KSP
+        // transfers on KSP barriers instead of one on one. Nothing is saved and nothing is held
+        // longer; what changes is when the MMA may start - on the first slab's arrival rather than
+        // the whole block's, so the reduction runs against the rest of its own weight landing.
+        // PLUMB prices the weight path at ~23% of a 448 call (issue 5 #8101047006); this is the
+        // part of it overlap can reach.
+        __syncthreads();            // every warpgroup has finished reading the previous block
         if (tid == 0) {
-          const uint32_t s0 = wseq & 1u;
-          barExpect(wBar + s0, L::WSEG);
 #pragma unroll
-          for (int ks = 0; ks < L::KSTG; ++ks)
-            tma3(su(sW) + s0 * L::WSEG + ks * WSLAB, &p.mw, wBar + s0, ks * L::KPS, nb * 128);
+          for (int sg = 0; sg < KSP; ++sg) {
+            barExpect(wBar + sg, L::WSEG);
+#pragma unroll
+            for (int ks = 0; ks < L::KSTG; ++ks)
+              tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
+                   (sg * L::KSTG + ks) * L::KPS, nb * 128);
+          }
         }
-        // no `continue` for a dry warpgroup here: the segment loop carries __syncthreads()
+        // no `continue` for a dry warpgroup: it still waits on each slab's barrier below
       } else if constexpr (!WRES) { // this block's 128 output columns of weight, from L2
         if (issuer) {
           barExpect(wBar + wg, L::WONE);
@@ -360,28 +368,19 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         wgCommit();
         wgWait0();
       } else {
-        // The ring, one segment a turn: fetch the next slot, consume this one, release it. Slot and
-        // phase both come off wseq - slot = wseq & 1, phase bit = (wseq >> 1) & 1 - so a slot's
-        // parity flips only on its own refills, the pairing WARP sets out in issue 5 #8099483154.
-        // The trailing __syncthreads() is what lets the fetch above run against the MMA below: the
-        // slot being filled is the one released a segment ago, never the one being read.
+        // One slab a turn, in reduction order, each waited on its own barrier. No slot is reused
+        // inside a block, so there is nothing to drain between segments: the wgmma groups stay in
+        // flight and retire together at the end, as the undivided chain's do. The segments
+        // accumulate into the same registers in the same order, so the result is the undivided
+        // chain's bit for bit.
         const uint64_t dx = desc(su(st));
         const uint32_t alo = (uint32_t)dx, ahi = (uint32_t)(dx >> 32);
+        if (live) wgFence();
 #pragma unroll
         for (int sg = 0; sg < KSP; ++sg) {
-          if (sg + 1 < KSP && tid == 0) {
-            const uint32_t ns = (wseq + 1u) & 1u;
-            barExpect(wBar + ns, L::WSEG);
-#pragma unroll
-            for (int ks = 0; ks < L::KSTG; ++ks)
-              tma3(su(sW) + ns * L::WSEG + ks * WSLAB, &p.mw, wBar + ns,
-                   ((sg + 1) * L::KSTG + ks) * L::KPS, nb * 128);
-          }
-          const uint32_t sl = wseq & 1u;
-          barWait(wBar + sl, (wseq >> 1) & 1u); ++wseq;
+          barWait(wBar + sg, wphase & 1);
           if (live) {
-            wgFence();
-            const uint64_t dw = desc(su(sW) + sl * L::WSEG);
+            const uint64_t dw = desc(su(sW) + sg * L::WSEG);
             const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
 #define GW_SEG(S)                                                                                  \
   if constexpr (KSP > (S))                                                                         \
@@ -390,11 +389,10 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
           L::KHALF && (S) == KSP - 1, (S) * L::KSTG>::go(acc, alo, ahi, blo, bhi);
             GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
 #undef GW_SEG
-            wgCommit();
-            wgWait0();                // the slot must be free before it is refilled, below
           }
-          __syncthreads();            // nobody reads this slot again; it may be refilled now
         }
+        ++wphase;                     // every slab of this block flipped together
+        if (live) { wgCommit(); wgWait0(); }
         if (!live) continue;          // AFTER every barrier the CTA shares
       }
       fenceF(acc);
