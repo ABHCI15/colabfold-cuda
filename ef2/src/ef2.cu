@@ -577,7 +577,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       for (size_t i = 0; i < n; ++i) pair[i] = __bfloat162float(packed[i]);
     } else CK(cudaMemcpy(pair.data(), z, n * sizeof(float), cudaMemcpyDeviceToHost));
     writeNpy(stem + "_pair_embeddings.npy", pair, {(size_t)T, (size_t)T, (size_t)C});
-    if (o.embeddingsOnly) return 0;
+    if (o.embeddingsOnly) {
+      cleanupSplit();   // (a served job that stops at the trunk on the one-rank split form: its share and EF2_ZS are not left for the next fold)
+      return 0;
+    }
   }
   // the page's contact map off the trunk's distogram (webgpu/esmfold2/distogram.js: the softmax mass
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
