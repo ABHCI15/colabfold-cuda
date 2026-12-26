@@ -259,16 +259,15 @@ inline bool s16Hole() {
   static const int v = getenv("AF3_S16_HOLE") ? atoi(getenv("AF3_S16_HOLE")) : -1;
   return v >= 0 ? v != 0 : !lfmath::allowApprox();
 }
-// (off-grid, claude q270 / q276, 2026-12-20) AF3_S16_LO: the lower bound of the 16-bit stream window, 401 at level 2 (577
-// below, the 600 window's own bound), where the mixed (odd query tiles) and generic flash90K forms ran instead - GH200, C157 +
-// the stream gates above, 16a2 single-sequence crops, R2 S1, 2-pass trunk: 440 171.1 -> 154.6 ms (-10%), 449 195.3 -> 171.0
-// (-12%), 463 201.1 -> 178.5, 480 214.2 -> 189.9, 520 249.5 -> 231.6 (-7%), 560 300.2 -> 265.9, 575 316.9 -> 277.0 (-13%);
-// 0 warnings; 600 the same bytes. 401, not 385: at the 400 benchmark length the stream form is level and would change its
-// bytes (AF3_S16_LO=385 tries it). Level 2 only: the stream forms there are a kernel swap timed and checked at --approx=2.
-// AF3_S16_LO=577: the old window
+// (off-grid, claude q270 / q276, 2026-12-20; PR #482 tlpinney) AF3_S16_LO: the lower bound of the 16-bit stream window, 401
+// at levels 1 and 2 (577 at level 0, the 600 window's own bound), where the mixed (odd query tiles) and generic flash90K forms
+// ran instead - GH200, C157 + the stream gates above, 16a2 single-sequence crops, R2 S1, 2-pass trunk: 440 171.1 -> 154.6 ms
+// (-10%), 449 195.3 -> 171.0 (-12%), 463 201.1 -> 178.5, 480 214.2 -> 189.9, 520 249.5 -> 231.6 (-7%), 560 300.2 -> 265.9,
+// 575 316.9 -> 277.0 (-13%); 0 warnings; 600 the same bytes. 401, not 385: at the 400 benchmark length the stream form is level
+// and would change its bytes (AF3_S16_LO=385 tries it). Plain jobs keep 577 and their bytes. AF3_S16_LO=577: the old window
 inline int s16StreamLo() {
   static const int env = getenv("AF3_S16_LO") ? std::max(385, atoi(getenv("AF3_S16_LO"))) : 0;
-  return env ? env : (lfmath::allowApprox2() ? 401 : 577);
+  return env ? env : (lfmath::allowApprox() ? 401 : 577);
 }
 // (below the 600 window the resident / mixed 8-bit forms step aside for the stream forms, as they do at 400)
 inline bool s8LoWin(int n) { return s8NewRange(n) && n <= 576; }
@@ -298,6 +297,7 @@ inline bool fl90Hacc16(int n, int sms) {
   }();
   return okEnv && fl90Hacc16Cl2Ok(sms);
 }
+inline bool q6FoldReady();   // (flash90K_q6Fold can be launched here as the 385..400 window launches it: below, beside launchQ6FoldCl2)
 inline bool q8On16(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_QH", "AF3_S16_HOLE",
@@ -309,7 +309,17 @@ inline bool q8On16(int n) {
   if (q8_16Env() <= 0 || !ok || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD || n > flFastMax(false)) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (n >= 577) return !(n >= 705 && n <= 768 && s16Hole());
-  // Short window: L=200 (shortBias200, >=114 SM, runs across all slices and CONF_LAST_BLOCK)
+  // Short windows: L=400 (flash90K_q6Fold, >=132 SM, requires exact fl90Hacc16 gate incl. !CONF_LAST_BLOCK and !AF3_FL_PER)
+  // (ChatGPT: only flash90K_q6Fold reads the packed rows there - no switch that sends the slice to the generic mixed form may be set, and
+  //  the launch itself is checked before the producers are armed; mixedQueriesN stops if a packed slice reaches the generic form)
+  if (n >= 385 && n <= 400) {
+    static const bool q6Only = [] {
+      for (const char* e : { "AF3_FL_M132", "AF3_FL_CL2", "AF3_FL_PIPE", "AF3_FL_PEAKS", "AF3_FL_EREL" }) if (getenv(e)) return false;
+      return true;
+    }();
+    return q6Only && sms >= 132 && fl90Hacc16(n, sms) && q6FoldReady();
+  }
+  // L=200 (shortBias200, >=114 SM, runs across all slices and CONF_LAST_BLOCK)
   if (n >= 193 && n <= 256) return sms >= 114;
   return false;
 }
@@ -2162,6 +2172,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           }
         }
         warpPV16<N>(o, l, S, vS, lane);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#771 precedent, ChatGPT/Fable/Claude: generic LDSM -> TMA overwrite)
         __syncwarp();
         if (lane == 0) barArrive(empty + s);
         return;
@@ -3089,14 +3100,15 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           const int r0 = rowOf(kk);
           if (r0 < 0) return;
           if (kk > 0) barWait(qEmpty, (kk - 1) & 1);
-          barExpect(qFull, R * KV_B);
+          const uint32_t qRowB = p.q8_16 ? 2048u : (uint32_t)KV_B;
+          barExpect(qFull, R * qRowB);
           if (p.k8t) {
-            tma4(su(smem) + L::O_Q,            &p.mv8t, qFull, h * D, qt * BQ,       0, r0);
-            tma4(su(smem) + L::O_Q + 2 * KV_B, &p.mv8t, qFull, h * D, (qt + 1) * BQ, 0, r0);
+            tma4(su(smem) + L::O_Q,             &p.mv8t, qFull, h * D, qt * BQ,       0, r0);
+            tma4(su(smem) + L::O_Q + 2 * qRowB, &p.mv8t, qFull, h * D, (qt + 1) * BQ, 0, r0);
           } else {
 #pragma unroll
             for (int r = 0; r < R; ++r)
-              tma3(su(smem) + L::O_Q + r * KV_B, &p.mq, qFull, h * D, (qt + (r >> 1)) * BQ, r0 + (r & 1));
+              tma3(su(smem) + L::O_Q + r * qRowB, p.q8_16 ? &p.mg : &p.mq, qFull, h * D, (qt + (r >> 1)) * BQ, r0 + (r & 1));
           }
         };
         issueQ(0);
@@ -3127,9 +3139,10 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           const bool need6 = doQ6At(k);
           if (need6) {
             if (u6 > 0) barWait(q6Empty, (u6 - 1) & 1);
-            barExpect(q6Full, 2048);
-            tma3(su(smem) + L::O_Q6,        &p.mk8, q6Full, h * D, 384, row0);
-            tma3(su(smem) + L::O_Q6 + 1024, &p.mk8, q6Full, h * D, 384, row0 + 1);
+            const uint32_t q6B = p.q8_16 ? 512u : 1024u;
+            barExpect(q6Full, 2u * q6B);
+            tma3(su(smem) + L::O_Q6,       &p.mk8, q6Full, h * D, 384, row0);
+            tma3(su(smem) + L::O_Q6 + q6B, &p.mk8, q6Full, h * D, 384, row0 + 1);
           }
 #pragma unroll 1
           for (int t = 0; t < TILES; ++t) {
@@ -3188,22 +3201,29 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       if (!doQ6At(k)) { adv7(hS, hPh); continue; }
       const bool live = (row0 + wr) < p.rows;
       barWait(q6Full, q6k & 1); ++q6k;
-      const uint32_t qBase = su(smem) + L::O_Q6 + (uint32_t)wr * 1024u;
+      const uint32_t qBase = su(smem) + L::O_Q6 + (uint32_t)wr * (p.q8_16 ? 512u : 1024u);
       uint32_t qa[2][4];
-      const int rr = lane & 15, sw = (rr >> 1) & 3;
+      if (p.q8_16) {
+        const int rr = lane & 15, sw = (rr >> 2) & 1;
+        uint32_t q8[4];
+        ldsm4x(q8, qBase + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+        unpackQ8Reg(q8, qa, g, tig);
+      } else {
+        const int rr = lane & 15, sw = (rr >> 1) & 3;
 #pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        uint32_t v[4];
-        ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
-        if (p.qPre) {
-          qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
-        } else {
+        for (int ks = 0; ks < 2; ++ks) {
+          uint32_t v[4];
+          ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
+          if (p.qPre) {
+            qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
+          } else {
 #pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            float2 f = __half22float2(asH2(v[j]));
-            const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
-            if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
-            qa[ks][j] = pack2(f.x * qs, f.y * qs);
+            for (int j = 0; j < 4; ++j) {
+              float2 f = __half22float2(asH2(v[j]));
+              const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+              if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+              qa[ks][j] = pack2(f.x * qs, f.y * qs);
+            }
           }
         }
       }
@@ -3284,6 +3304,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           S[2 * nb + 1] = ex2h2Fold192s(S[2 * nb + 1], b1);
         }
         warpPV16<N>(o, l, S, vS, lane);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#771 precedent, ChatGPT/Fable/Claude: generic LDSM -> TMA overwrite)
         __syncwarp();
         if (lane == 0) barArrive(q6SlotE + s);
         adv1(hS, hPh);
@@ -3365,22 +3386,29 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     const int q0 = (qt + wq) * BQ;
     const bool live = (row0 + wr) < p.rows;
     barWait(qFull, k & 1);
-    const uint32_t qBase = su(smem) + L::O_Q + (uint32_t)wg * KV_B;
+    const uint32_t qBase = su(smem) + L::O_Q + (uint32_t)wg * (p.q8_16 ? 2048u : (uint32_t)KV_B);
     uint32_t qa[2][4];
-    const int rr = wiw * 16 + (lane & 15), sw = (rr >> 1) & 3;
+    if (p.q8_16) {
+      const int rr = wiw * 16 + (lane & 15), sw = (rr >> 2) & 1;
+      uint32_t q8[4];
+      ldsm4x(q8, qBase + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+      unpackQ8Reg(q8, qa, g, tig);
+    } else {
+      const int rr = wiw * 16 + (lane & 15), sw = (rr >> 1) & 3;
 #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-      uint32_t v[4];
-      ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
-      if (p.qPre) {
-        qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
-      } else {
+      for (int ks = 0; ks < 2; ++ks) {
+        uint32_t v[4];
+        ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
+        if (p.qPre) {
+          qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
+        } else {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          float2 f = __half22float2(asH2(v[j]));
-          const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
-          if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
-          qa[ks][j] = pack2(f.x * qs, f.y * qs);
+          for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(asH2(v[j]));
+            const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+            if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+            qa[ks][j] = pack2(f.x * qs, f.y * qs);
+          }
         }
       }
     }
@@ -3603,7 +3631,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 }
 
 template <int Q6_MODE, int NST = 5>
-inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
+inline bool q6FoldCl2Ok(unsigned blocks) {
   using L = LayQ6Fold<NST>;
   auto k = flash90K_q6Fold<Q6_MODE, NST>;
   static LF_TLS int ok = -1;
@@ -3624,7 +3652,16 @@ inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
       if (cudaOccupancyMaxActiveClusters(&active, k, &ocfg) == cudaSuccess && active >= (int)(blocks / 2)) ok = 1;
     }
   }
-  if (ok != 1) return false;
+  return ok == 1;
+}
+inline int q6NstEnv() { static const int v = getenv("AF3_FL_Q6_NST") ? atoi(getenv("AF3_FL_Q6_NST")) : 5; return v; }
+inline bool q6FoldReady() { return q6FoldEnv() != 0 && (q6NstEnv() == 4 ? q6FoldCl2Ok<2, 4>(132u) : q6FoldCl2Ok<2, 5>(132u)); }
+
+template <int Q6_MODE, int NST = 5>
+inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
+  using L = LayQ6Fold<NST>;
+  auto k = flash90K_q6Fold<Q6_MODE, NST>;
+  if (blocks != 132u || !q6FoldCl2Ok<Q6_MODE, NST>(blocks)) return false;
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(L::THREADS);
   cfg.dynamicSmemBytes = L::BYTES; cfg.stream = STREAM;
@@ -3686,6 +3723,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
                 cl2Ok = 1;
             }
           }
+          if (p.q8_16) { fprintf(stderr, "flash90: packed e4m3 queries reached the generic mixed form (n=%d)\n", p.n); lfExit(1); }
           if (cl2Ok != 1) return false;
           cudaLaunchConfig_t cfg{};
           cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(Layout::THREADS);
@@ -3708,8 +3746,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
               if constexpr (!E8 && TILES == 7 && LAST == 16 && usePipe) {
                 if (p.use195 && useErel) {
                   if (blocks == 132u && p.noGate && p.heads == 4 && p.n >= 385 && p.n <= 400) {
-                    static const int q6Nst = getenv("AF3_FL_Q6_NST") ? atoi(getenv("AF3_FL_Q6_NST")) : 5;
-                    if (q6FoldEnv() != 0 && (q6Nst == 4 ? launchQ6FoldCl2<2, 4>(p, blocks) : launchQ6FoldCl2<2, 5>(p, blocks))) return true;
+                    if (q6FoldEnv() != 0 && (q6NstEnv() == 4 ? launchQ6FoldCl2<2, 4>(p, blocks) : launchQ6FoldCl2<2, 5>(p, blocks))) return true;
                   }
                   return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::true_type{}, std::true_type{});
                 }
@@ -3734,6 +3771,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
         }
       }
     }
+    if (p.q8_16) { fprintf(stderr, "flash90: packed e4m3 queries reached the generic mixed form (n=%d)\n", p.n); lfExit(1); }
     if (p.use195) {
       fprintf(stderr, "flash90: HACC_PV_T CL2 launch unavailable for scaled V (n=%d)\n", p.n);
       lfExit(1);
@@ -10412,7 +10450,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.use195 = true; p.outSc = plM.outScale(); p.vsub = vShift;
             vsg.ok = true; vshg.ok = true;
             if (qt1 == 7 && sms >= 132 && n <= 400 && q6FoldEnv() != 0) {
-              p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2pGlob);
+              if (q8_16) {
+                const uint8_t* q8Base = reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 4 * W * 2;
+                p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8Base, { (uint64_t)4 * W * 2, (uint64_t)n, r },
+                                { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 }, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2pGlob);
+                p.mg  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8Base, { (uint64_t)4 * W * 2, (uint64_t)n, r },
+                                { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 }, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2pGlob);
+                p.q8_16 = true;
+                ++q8g.taken;
+              } else {
+                p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2pGlob);
+              }
               p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
               static const bool q6Tma4 = !(getenv("AF3_FL_Q6_TMA4") && !atoi(getenv("AF3_FL_Q6_TMA4")));
@@ -10426,10 +10474,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, boxK4, step4,
                     CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
                     qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-                const CUresult rQ = tc5a::encoder()(&p.mv8t, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-                    const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, boxQ4, step4,
-                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-                    qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                CUresult rQ;
+                if (q8_16) {
+                  const cuuint64_t shapeQ8[] = { 128u, (cuuint64_t)n, 1u, (cuuint64_t)r };
+                  const cuuint64_t pitchQ8[] = { (cuuint64_t)8 * W, (cuuint64_t)8 * W * n, (cuuint64_t)8 * W * n };
+                  rQ = tc5a::encoder()(&p.mv8t, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4,
+                      const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 4 * W * 2), shapeQ8, pitchQ8, boxQ4, step4,
+                      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_32B,
+                      qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                } else {
+                  rQ = tc5a::encoder()(&p.mv8t, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                      const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, boxQ4, step4,
+                      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                      qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                }
                 if (rK == CUDA_SUCCESS && rQ == CUDA_SUCCESS) p.k8t = true;
               }
             }
@@ -10776,7 +10834,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const bool use4x3_8 = pl8.use4x3;
               const int pvHaccMode8 = pl8.mode;
               const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : (use4x3_8 || n <= 1280);
-              const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
+              const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 0));
               const auto qL2  = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh8 ? 3 : 0));
               const auto bL2  = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3));
               p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, kvL2);

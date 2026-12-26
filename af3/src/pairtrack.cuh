@@ -2901,6 +2901,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       // 0 = force off, 1 = force on.
       static const int gtTinEnv = getenv("AF3_GT_TIN") ? atoi(getenv("AF3_GT_TIN")) : -1;
       auto gtTinAuto = [&](int L) -> bool {
+        if (gout90::gtTinEdgeOn(L)) return true;
         if (L < 832) return false;
         const int sms = tri90::smCount();
         const int rem = L & 63;
