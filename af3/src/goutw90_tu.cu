@@ -120,10 +120,6 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // tiling. Below the cutoff keep the GEMM. The cutoff lives here rather than in pairtrack.cuh so
   // that changing it is a 5-second rebuild of this unit instead of a 29-minute rebuild of all 23.
   if (p.n < 256) return false;
-  // Experiment selector for the widths that are not wired on yet. 0 = shipped behaviour.
-  // Lives in this unit so that changing an arm is a 40-second rebuild, not a 29-minute one.
-  static const int split = [] { const char* e = std::getenv("LF_GOUTW_SPLIT"); return e && *e ? atoi(e) : 0; }();
-  (void)split;
   auto go = [&](auto cc, auto ww, auto rr, auto ss, auto wr, auto wb, auto kp, auto bo, auto nd) {
     constexpr int CV = decltype(cc)::value, WV = decltype(ww)::value;
     constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, WBV = decltype(wb)::value;
@@ -178,28 +174,18 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // needed. Whole fold at n=1000, warm ABBA ctl/sh/sh/ctl, 3 folds an arm, fold 1 discarded:
   // 14501.53 -> 14473.65, -0.192%, against a measured 0.172% null floor, with every treated fold
   // faster than every control fold and within-arm spreads of 0.083% and 0.070%.
-  // Boustrophedon arms, off by default (LF_GOUTW_SPLIT). The column-block walk reverses on every
-  // other row tile so a tile opens on the block the previous tile closed on, whose weight is still
-  // in the staging slots - one staging in every NBLK is then skipped outright. Bit-exact: column
-  // blocks are independent outputs. 320 has NBLK == 3, so it skips one load in three, and it is
-  // KSP == 1 so it carries no C7520 and needs no undivergent MMA. Measured, Mol-1, 1,600 calls,
-  // same md5: n=1000 1070.41 -> 1048.91 ms (-2.01%), n=800 681.30 -> 673.21 (-1.19%).
-  if (split == 7) GOUTW_CASE_S(320, 320, 4, 1, false, 1, 1, true)
-  GOUTW_CASE_B(320, 320, 4, 1, false, 1)
-  // 448, the split ring (KSP == 4, one slab a stage on its own barrier) at twelve warps/SM, with
-  // the undivergent MMA. cuBLAS does the same 175 calls in 170.47 ms @1000 / 108.85 @800:
-  //   arm                              n=1000            n=800        C7520
-  //    1 undivided shared block      179.48  +5.29%    118.30 +8.68%    -
-  //    3 split ring                  173.79  +1.95%    114.36 +5.06%   yes
-  //    5 ring + boustrophedon        169.61  -0.50%    112.17 +3.05%   yes
-  //    6 ring + undivergent MMA      160.42  -5.90%    105.01 -3.53%   CLEARED
-  //    8 ring + boustrophedon + und  166.32  -2.43%    110.13 +1.18%   yes
-  // Arm 8 was built before PLUMB's phase fix (#8102604622) and is re-measured with it.
-  if (split == 1) GOUTW_CASE_N(448, 448, 3, 1, false, 1, 1, false, false)
-  if (split == 3) GOUTW_CASE_N(448, 448, 3, 1, false, 4, 4, false, false)
-  if (split == 5) GOUTW_CASE_N(448, 448, 3, 1, false, 4, 4, true,  false)
-  if (split == 6) GOUTW_CASE_N(448, 448, 3, 1, false, 4, 4, false, true)
-  if (split == 8) GOUTW_CASE_N(448, 448, 3, 1, false, 4, 4, true,  true)
+  // LF_GOUTW_WALK: the column blocks forward on one row tile and backward on the next, so that a tile opens on the block the last one
+  // closed on, whose weight is still there: one load in three less at 320. Column blocks are independent outputs, so the bytes are the
+  // same. GENIE, an H100, Mol-1, 1,600 calls: 1,070.4 -> 1,048.9 ms at 1,000 tokens (-2.0%), 681.3 -> 673.2 at 800 (-1.2%).
+  GOUTW_CASE_S(320, 320, 4, 1, false, 1, 1, LF_GOUTW_WALK)
+  // LF_GOUTW448: 448 with its weight block in four slabs, a barrier each, so that the products start on the first; every warpgroup
+  // multiplies, the ones with no rows too, or ptxas puts the products in line (C7520: 3.5% of the kernel). GENIE, 175 calls a fold:
+  //   cuBLAS 170.5 ms at 1,000 tokens, 108.9 at 800; the undivided block 179.5, 118.3; the slabs 173.8, 114.4; and every group
+  //   multiplying 159.5 to 160.4, 104.8 to 105.0. With the walk as well it gains less (166.3, 110.1): the branch round the refill
+  //   brings C7520 back.
+#if LF_GOUTW448
+  GOUTW_CASE_N(448, 448, 3, 1, false, 4, 4, false, true)
+#endif
   // 448 and 512 are OFF until the weight block is shared across warpgroups. Measured, paired
   // profiles with 1:1 launch matching, Mol-1, bench flags (175 calls at 448 in every arm):
   //   n=400   cuBLAS  26.64 ms -> goutw90  52.63 ms   +97.6%

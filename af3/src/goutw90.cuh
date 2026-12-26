@@ -37,6 +37,12 @@
 #define LF_GOUTW_KTAIL 1
 #endif
 
+#ifndef LF_GOUTW_WALK
+#define LF_GOUTW_WALK 0      // (320 channels: the column blocks there and back; same bytes, a load in three less)
+#endif
+#ifndef LF_GOUTW448
+#define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)
+#endif
 namespace goutw90 {
 
 constexpr int WSLAB = 64 * 128 * 2;        // one weight slab: 64 k x 128 n f16 (gout90's TMA box)
