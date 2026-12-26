@@ -154,6 +154,24 @@ static const char* USAGE =
   "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
   "              record's first row and then the total) and PREFIX_ids.txt (each header's first word)\n";
 
+#ifndef LF_PLM_ESM2_GROUP
+#define LF_PLM_ESM2_GROUP 8
+#endif
+// Share each int8 expansion across a short run of equal-length records. Bound all per-row scratch
+// to 1024 wrapped tokens. Leave room for the largest half matrix and one chain's attention scores.
+static int esm2Group(const std::vector<Record>& records, size_t first, int width) {
+  const size_t n = records[first].sequence.size(), rows = n + 2;
+  int chains = 1;
+  while (chains < LF_PLM_ESM2_GROUP && first + chains < records.size() && (chains + 1) * rows <= 1024 &&
+         records[first + chains].sequence.size() == n) ++chains;
+  if (chains > 1) {
+    // x, xn, qkv, ctx, h and output (11C floats), xh (4C halves), ids and rotation table.
+    const size_t scratchBytes = chains * rows * (13 * width + 65) * sizeof(float);
+    if (!roomFor(scratchBytes + 4 * width * width * sizeof(__half) + (width / 64) * rows * rows * sizeof(float))) return 1;
+  }
+  return chains;
+}
+
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool graph = false, normalize = false;
@@ -250,13 +268,20 @@ static int run(int argc, char** argv) {
   FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
   FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
   EsmcReplay replay;
-  for (auto& r : records) {
+  for (size_t first = 0; first < records.size(); ) {
+    auto& r = records[first];
+    const int chains = esm2Model && layer > 0 ? esm2Group(records, first, width) : 1;
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
     const int n = (int)r.sequence.size();
-    std::vector<int> tokens{0};
-    for (char c : r.sequence) tokens.push_back(4 + (int)ALPHABET.find(c));
-    tokens.push_back(2);
-    int* ids = scratch<int>("plm.ids", n + 2);
+    std::vector<int> tokens;
+    tokens.reserve(chains * (n + 2));
+    for (int i = 0; i < chains; ++i) {
+      tokens.push_back(0);
+      for (char c : records[first + i].sequence) tokens.push_back(4 + (int)ALPHABET.find(c));
+      tokens.push_back(2);
+    }
+    first += chains;
+    int* ids = scratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;
     auto save = [&](int k, const float* x) {
@@ -272,9 +297,9 @@ static int run(int argc, char** argv) {
       else save(k, x);
     };
     if (esm2Model) {
-      float* x = scratch<float>("plm.last", (size_t)n * width);
-      esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1, earlier);
-      save(layer, x);
+      float* x = scratch<float>("plm.last", chains * count);
+      esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1, earlier, chains);
+      for (int i = 0; i < chains; ++i) save(layer, x + i * count);
     } else {
       Esmc e{n + 2, width, width/64, ffn, layers, 0, (float)sqrt(layers/36.)};
       int* chain = scratch<int>("plm.chain", n + 2);

@@ -265,7 +265,7 @@ inline Tower tower() {
 }
 // Y [rows, out] = X [rows, in] W (+ beta Y), W the resident [in, out] matrices named, side by side: f16 inputs, f32
 // accumulation
-inline void gemm(const float* X, const std::vector<std::string>& names, float* Y, int rows, int in, int out, float beta) {
+inline void gemm(const float* X, const std::vector<std::string>& names, float* Y, int rows, int in, int out, float beta, int chains) {
   __half* w = scratch<__half>("esm2.w16", (size_t)in * out);
   int col0 = 0;
   for (const std::string& name : names) {
@@ -282,8 +282,13 @@ inline void gemm(const float* X, const std::vector<std::string>& names, float* Y
   size_t nIn = (size_t)rows * in;
   toHalfRowsK<<<blocks((nIn & 3) == 0 ? (nIn >> 2) : nIn), 256, 0, STREAM>>>(X, xh, nIn);
   const float one = 1.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, w, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta, Y,
-                  CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  // Expand W once. Preserve the single-chain GEMM shape: changing it can change cuBLAS's reduction order.
+  const int stride = rows / chains;
+  for (int i = 0; i < chains; ++i) {
+    const size_t offset = (size_t)i * stride;
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, stride, in, &one, w, CUDA_R_16F, out, xh + offset * in,
+                    CUDA_R_16F, in, &beta, Y + offset * out, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
 }
 inline const float* Wf(const std::string& name) { return W("e/" + name); }
 // q | k | v's biases as one [3C], once a layer
@@ -301,12 +306,12 @@ inline const float* qkvBias(int layer, int C) {
   return b;
 }
 
-// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm - or, with
+// Equal-length chains: ids [chains, n+2] (each with BOS/EOS) -> out [chains, n, C] after the final LayerNorm, or with
 // state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
 // earlier receives the residue rows for each preceding state before the next block overwrites them.
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
-                       const std::function<void(int, const float*)>& earlier = {}) {
-  int R = n + 2, C = t.C;
+                       const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
+  const int N = n + 2, R = N * chains, C = t.C;
   float* x = scratch<float>("esm2.x", (size_t)R * C);
   float* xn = scratch<float>("esm2.xn", (size_t)R * C);
   float* qkv = scratch<float>("esm2.qkv", (size_t)R * 3 * C);
@@ -319,48 +324,57 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   {
     size_t f, tt; deviceMemInfo(&f, &tt);
     for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
-    const size_t perHead = (size_t)R * R * 4, keep = spareKept(tt, 20);
+    const size_t perHead = (size_t)N * N * 4, keep = spareKept(tt, 20);
     const size_t room = f > keep ? f - keep : 0;
     group = (int)std::max<size_t>(1, std::min<size_t>(t.heads, room / 2 / perHead));
   }
-  float* S = scratch<float>("esm2.scores", (size_t)group * R * R);
-  float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esm2.rope", (size_t)R * 64));
-  esm2RopeTableK<<<blocks((size_t)R * 32), 256, 0, STREAM>>>(cosSin, R);
+  float* S = scratch<float>("esm2.scores", (size_t)group * N * N);
+  float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esm2.rope", (size_t)N * 64));
+  esm2RopeTableK<<<blocks((size_t)N * 32), 256, 0, STREAM>>>(cosSin, N);
   embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
   const float one = 1.f, zero = 0.f;
   size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
   size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
   auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
-    CK(cudaMemcpyAsync(out, x + C, (size_t)n * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    for (int i = 0; i < chains; ++i)
+      CK(cudaMemcpyAsync(out + (size_t)i * n * C, x + ((size_t)i * N + 1) * C, (size_t)n * C * sizeof(float),
+                         cudaMemcpyDeviceToDevice, STREAM));
   };
   if (state == 0) { stateOut(); return; }
   for (int l = 0; l < t.layers; ++l) {
-    if (earlier) earlier(l, x + C);
-    auto N = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
-    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("attn_norm", "scale")), Wf(N("attn_norm", "offset")));
-    gemm(xn, { N("q", "weights"), N("k", "weights"), N("v", "weights") }, qkv, R, C, 3 * C, 0.f);
+    if (earlier) for (int i = 0; i < chains; ++i) earlier(l, x + ((size_t)i * N + 1) * C);
+    auto weight = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
+    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
+    gemm(xn, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
     biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, C), R, 3 * C);
-    ropeK<<<blocks((size_t)R * t.heads * 32), 256, 0, STREAM>>>(qkv, cosSin, R, t.heads, C);
-    // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
-    for (int h0 = 0; h0 < t.heads; h0 += group) {
-      const int g = std::min(group, t.heads - h0), o = h0 * 64;
-      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C + o, 3 * C, 64, qkv + o, 3 * C, 64, &zero,
-                                   S, R, (long long)R * R, g));
-      softmax(S, R, (unsigned)(g * R), 0.125f);
-      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C + o, 3 * C, 64, S, R,
-                                   (long long)R * R, &zero, ctx + o, C, 64, g));
+    // Position numbers and the softmax restart at every BOS. Reuse one chain's score buffer.
+    for (int i = 0; i < chains; ++i) {
+      float* qkvChain = qkv + (size_t)i * N * 3 * C;
+      float* ctxChain = ctx + (size_t)i * N * C;
+      ropeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, cosSin, N, t.heads, C);
+      // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
+      for (int h0 = 0; h0 < t.heads; h0 += group) {
+        const int g = std::min(group, t.heads - h0), o = h0 * 64;
+        CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, N, N, 64, &one, qkvChain + C + o, 3 * C, 64, qkvChain + o, 3 * C, 64, &zero,
+                                     S, N, (long long)N * N, g));
+        softmax(S, N, (unsigned)(g * N), 0.125f);
+        CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, N, N, &one, qkvChain + 2 * C + o, 3 * C, 64, S, N,
+                                     (long long)N * N, &zero, ctxChain + o, C, 64, g));
+      }
     }
-    gemm(ctx, { N("attn_out", "weights") }, x, R, C, C, 1.f);
-    biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("attn_out", "bias")), R, C);
-    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("ffn_norm", "scale")), Wf(N("ffn_norm", "offset")));
-    gemm(xn, { N("fc1", "weights") }, h, R, C, t.ffn, 0.f);
-    biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(N("fc1", "bias")), R, t.ffn);
-    gemm(h, { N("fc2", "weights") }, x, R, t.ffn, C, 1.f);
-    biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("fc2", "bias")), R, C);
+    gemm(ctx, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
+    biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("attn_out", "bias")), R, C);
+    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")));
+    gemm(xn, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
+    biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), R, t.ffn);
+    gemm(h, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
+    biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("fc2", "bias")), R, C);
     if (l + 1 == state) { stateOut(); return; }
   }
   // the final LayerNorm over the residues only (BOS and EOS dropped)
-  layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + C, out, n, C, Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));
+  for (int i = 0; i < chains; ++i)
+    layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + ((size_t)i * N + 1) * C, out + (size_t)i * n * C, n, C,
+                                                Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));
 }
 }  // namespace esm2
