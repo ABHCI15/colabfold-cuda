@@ -17,7 +17,7 @@
 // (stateless check on module prefix; no cross-recycle skipping).
 //
 // Compile-time switches (pass via build.sh --define=NAME=VALUE):
-//   LF_SPARSE_GRID80             : 1 (default, active under --approx) or 0 (compiled out)
+//   LF_SPARSE_GRID80             : 0 (default until scored: compiled out) or 1 (active under --approx)
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
 //   LF_SPARSE_GRID80_SKIP_BLOCKS : leading blocks kept dense per pass/recycle (default 2)
@@ -25,7 +25,7 @@
 //                                  1 (also allow Hopper/Blackwell >= sm_80 when !f8 && !GATE_OUT.in)
 #pragma once
 #ifndef LF_SPARSE_GRID80
-#define LF_SPARSE_GRID80 1
+#define LF_SPARSE_GRID80 0
 #endif
 #ifndef LF_SPARSE_GRID80_K
 #define LF_SPARSE_GRID80_K 128
