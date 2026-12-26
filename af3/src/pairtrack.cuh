@@ -3,6 +3,7 @@
 // cpu/af3/trunk/pairformer.js; generic in channels, heads and head width.
 #pragma once
 #include "q16bytes.h"
+#include "sparsegrid80.h"
 #if LF_O16_BYTES == 2
 #include "o16bprobe.h"
 #endif
@@ -3355,6 +3356,32 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool q8 = GRID_Q8.done;
         GRID_Q8 = GridQ8{};
         if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+        else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
+#if LF_GATE_OUT_SM12
+                 && !go12::GATE_OUT12.in
+#endif
+                 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str()) &&
+                 [&]() {
+                   static LF_TLS int spState = -1;
+                   if (spState < 0) {
+                     if (capturingNow()) return false;
+                     spState = sparsegrid80::ready() ? 1 : 0;
+                     if (spState) {
+                       printf("sparsegrid80: evolved O(N^2 K) grid attention active under --approx "
+                              "(K=%d, min_n=%d, skip_blocks=%d, BK=%d, RB=%d)\n",
+                              sparsegrid80::K_KEEP, LF_SPARSE_GRID80_MIN_N, LF_SPARSE_GRID80_SKIP_BLOCKS,
+                              sparsegrid80::BK, sparsegrid80::RB);
+                     }
+                   }
+                   return spState == 1;
+                 }()) {
+          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytes(n, rows));
+          half* spBias = scratch<half>("grid.sp.pbsel", sparsegrid80::biasSelElements(n, rows));
+          sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias, STREAM);
+          CK(cudaGetLastError());
+        }
+#endif
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
 #if LF_O16_BYTES == 2
         if (o16b && fl90::GATE_OUT.att) {
@@ -3403,7 +3430,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
-      if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });
+      if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
       if (mg::splitting(pair)) mg::exchange(tr, n, C, PAIR16 ? 2 : 4, n, 1);
       return;
     }
