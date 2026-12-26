@@ -132,6 +132,25 @@ grep -q "code=compute_90" "$SB3/bin/nvcc.log" || { echo "FAIL: --archs=90a after
 build3 --archs=90a
 if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twice compiled twice" >&2; exit 1; fi
 
+# Hide even a system nvcc. A stamped binary still works, but adding a fresh port must
+# report the missing compiler before g++ rebuilds the missing standalone object.
+(
+  mkdir "$SB3/no-cuda"
+  for tool in bash dirname head tr readlink sed sort cat sha256sum cut ln rm mv chmod; do
+    ln -s "$(command -v "$tool")" "$SB3/no-cuda/$tool"
+  done
+  ln -s "$SB3/bin/g++" "$SB3/no-cuda/g++"
+  export PATH="$SB3/no-cuda"
+  bash "$SB3/build.sh" --archs=90a af3 >/dev/null
+  rm "$SB3/cpp/featurise/standalone.o"
+  if bash "$SB3/build.sh" --archs=90a af3 plm 2>"$SB3/err"; then
+    echo "FAIL: a fresh port built without nvcc" >&2; exit 1
+  fi
+  if [[ $(cat "$SB3/err") != *"nvcc not found"* || -e "$SB3/cpp/featurise/standalone.o" ]]; then
+    echo "FAIL: expected missing nvcc before host compilation" >&2; exit 1
+  fi
+)
+
 # 5. A stamp that cannot be written must not leave the old stamp beside the new binary (native, then 90a without its
 # stamp, then native again: the last must compile).
 build3
