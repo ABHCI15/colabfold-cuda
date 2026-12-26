@@ -2101,7 +2101,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (LF_O16_BYTES && go.gatherE8)
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (LF_Q16_BYTES && p.q16s != 0.f && lfmath::allowApprox()) {
+    if (LF_Q16_BYTES && bytes16::MODEL && p.q16s != 0.f && lfmath::allowApprox()) {
       p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
                          { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
       p.q16b = true; fl90::Q_BYTES = true;

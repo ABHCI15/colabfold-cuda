@@ -43,7 +43,7 @@ inline bool willUseFp8T2E8() {
 // (t2bytes16.h: run<320, 384, 448>'s 16-bit forms with 16-bit sums)
 inline bool willUseBytes16() {
   static const bool on = LF_T2_BYTES16 && hopperKernels() && !fp8Asked90() && haccAllowed();
-  return on && PAIR16;      // (asked every time: OpenDDE's confidence head holds a 32-bit pair)
+  return on && bytes16::MODEL && PAIR16;      // (asked every time: OpenDDE's confidence head holds a 32-bit pair)
 }
 #endif
 

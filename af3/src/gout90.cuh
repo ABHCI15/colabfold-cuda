@@ -4079,7 +4079,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 // map: computed, never stored.)
 // (q16bytes.h, LF_O16_BYTES: the 16-bit mode's row attention, whose K, V go packed)
 inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
-  return LF_O16_BYTES && !tr && !hasOb && !hasQb && lfmath::allowApprox() && haccAllowed() && hopperKernels() && !fp8TriHopper() &&
+  return LF_O16_BYTES && bytes16::MODEL && !tr && !hasOb && !hasQb && lfmath::allowApprox() && haccAllowed() && hopperKernels() && !fp8TriHopper() &&
          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 && fl90::kv16PackWillConsume(n, 4, 32);
 }
 inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {

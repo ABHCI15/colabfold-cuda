@@ -2428,7 +2428,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       const int T = (L + 63) / 64;
       const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~1023u;
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
-      if (LF_Q16_BYTES && q16Pre && lfmath::allowApprox()) {
+      if (LF_Q16_BYTES && bytes16::MODEL && q16Pre && lfmath::allowApprox()) {
         p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
                            { 32, (uint64_t)L * 32, (uint64_t)L * L * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
         p.q16b = true; fl90::Q_BYTES = true;
