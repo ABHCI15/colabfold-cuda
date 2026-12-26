@@ -1,0 +1,51 @@
+// triattn_ada.h - Ada Lovelace (sm_89) fused wide-pair attention kernels (--approx ONLY, R02-compliant):
+//   1. ada::gridInWide8H16AdaK (sm_89, C in {256, 384}, --approx ONLY):
+//      Single-kernel fused LayerNorm + exact FP16 Gate + exact FP32 Pair Bias + 733 TFLOPS
+//      E4M3-FP16acc Q/K/V + inline VT16 transpose (48 KB 2 blk/SM for C=256; 96 KB 6w for C=384),
+//      mathematically overflow-bounded (scalesOfQkv <= 16384) with pvOvf sticky fallback.
+//   2. ada::flash8hAdaV2K      (sm_89, D=32, --approx ONLY):
+//      733 TFLOPS FP8-FP16acc Flash Attention with swizzled ldsm4 bias, every-4-tile overflow guard,
+//      0-spill RR=3/4, hybrid 75% FMA-pipe minimax exp2 + 25% SFU, and direct transposed bf16 output.
+//
+// Strictly gated behind lfmath::allowApprox() (--approx) and ccOf() == 89; default mode, --f32,
+// --no-fp8, C=128, Chai-1 (D=64), and all non-Ada architectures are 100% SHA-256 bit-exact untouched.
+//
+// License: Beer-Ware Rev. 42 (adapted from sokrypton/colabfold-cuda; Sergey Ovchinnikov et al.).
+// Compile-time opt-out: --define=LF_TRIATTN_ADA=0
+#pragma once
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cstddef>
+#include <cstdint>
+
+#ifndef LF_TRIATTN_ADA
+#define LF_TRIATTN_ADA 1
+#endif
+
+#if LF_TRIATTN_ADA
+namespace ada {
+
+// Pack [C, 4*C] FP16 QKVG weights -> [3*C, C] row-major E4M3 Q, K, V with scales inv0, inv1, inv2.
+void launchPackQkvE4(int C, const half* Wqkvg, uint8_t* W8,
+                     float inv0, float inv1, float inv2, cudaStream_t stream);
+
+// --approx ONLY (sm_89): fused LN + exact FP16 Gate + exact FP32 Bias + mma8h Q/K/V + inline VT16.
+void launchGridInWide8H16(int C,
+                          const float* pair, const float* lnScale, const float* lnOffset,
+                          const uint8_t* W8, const half* Wq, float inv0, float inv1, float inv2,
+                          const half* Wb, const float* qb,
+                          half* qgOut, uint8_t* k8, uint8_t* vt8, half* bias,
+                          int n, int heads, int stride,
+                          unsigned q0, unsigned rows, bool tr, bool swap,
+                          unsigned wlo, unsigned wRows, unsigned* pvOvf, cudaStream_t stream);
+
+// --approx ONLY (sm_89): FP8-FP16acc D=32 Flash Attention (RR=3 or 4, hybrid SFU+FMA exp2, bf16 out).
+void launchFlash8hAdaV2(bool trOut, int rr, bool fmaExp,
+                        const half* qg, const uint8_t* K8, const uint8_t* Vt8,
+                        const half* bias, int biasStride, __nv_bfloat16* out,
+                        int n, int NK, int heads, size_t rows, float scale,
+                        int sw, unsigned* pvOvf, cudaStream_t stream);
+
+}  // namespace ada
+#endif

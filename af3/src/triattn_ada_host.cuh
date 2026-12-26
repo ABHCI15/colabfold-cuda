@@ -1,0 +1,137 @@
+// triattn_ada_host.cuh - R02-compliant host dispatch and capture-safe overflow-bounded
+// E4M3 weight packing for Ada Lovelace (sm_89) wide-pair attention (--approx ONLY).
+//
+// License: Beer-Ware Rev. 42 (adapted from sokrypton/colabfold-cuda; Sergey Ovchinnikov et al.).
+// Compile-time opt-out: --define=LF_TRIATTN_ADA=0
+#pragma once
+#include "triattn_ada.h"
+#if LF_TRIATTN_ADA
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ada {
+
+struct PackedQkvE4 {
+  uint8_t* w8 = nullptr;
+  float inv[3] = {1.f, 1.f, 1.f};
+  bool ok = false;
+};
+
+template <int C>
+inline bool computeSafeQkvScales(const half* WqkvgDev, const float* lnScaleDev, const float* lnOffsetDev,
+                                 float invOut[3]) {
+  constexpr size_t NW = (size_t)C * (size_t)(4 * C);
+  std::vector<uint16_t> wh(NW);
+  std::vector<float> gs(C), bo(C);
+  {
+    CaptureRelaxed scope;
+    CK(cudaMemcpy(wh.data(), WqkvgDev, NW * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(gs.data(), lnScaleDev, (size_t)C * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bo.data(), lnOffsetDev, (size_t)C * sizeof(float), cudaMemcpyDeviceToHost));
+  }
+  double xL2 = 0.0;
+  for (int k = 0; k < C; ++k) {
+    const double s = std::fabs((double)gs[k]);
+    const double b = std::fabs((double)bo[k]);
+    xL2 += (std::sqrt((double)C) * s + b) * (std::sqrt((double)C) * s + b);
+  }
+  const double xMax = std::min(448.0, std::sqrt(xL2) + 1e-6);
+  const double safeCeiling = 16384.0;
+  for (int q = 0; q < 3; ++q) {
+    double maxAbs = 0.0, maxColL2 = 0.0;
+    for (int col = 0; col < C; ++col) {
+      double colL2 = 0.0;
+      for (int k = 0; k < C; ++k) {
+        const half h = *reinterpret_cast<const half*>(&wh[(size_t)k * (4 * C) + (size_t)q * C + col]);
+        const float fw = __half2float(h);
+        if (!std::isfinite(fw)) return false;
+        const double af = std::fabs((double)fw);
+        if (af > maxAbs) maxAbs = af;
+        colL2 += (double)fw * (double)fw;
+      }
+      if (colL2 > maxColL2) maxColL2 = colL2;
+    }
+    const double sQuant = (maxAbs > 0.0) ? (maxAbs / 448.0) : 1.0;
+    const double prodBound = xMax * std::sqrt(maxColL2);
+    const double sSafe = (prodBound > safeCeiling) ? (prodBound / safeCeiling) : 0.0;
+    const double sc = std::max(sQuant, sSafe);
+    invOut[q] = (sc > 0.0) ? (float)sc : 1.f;
+  }
+  return true;
+}
+
+template <class Fn>
+inline void runPackSafe(Fn fn) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) {
+    fn(STREAM);
+  } else {
+    ::CaptureRelaxed scope;
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    fn(side);
+    CK(cudaStreamSynchronize(side));
+  }
+}
+
+template <int C>
+inline const PackedQkvE4* getPackedQkvE4(const std::string& key, const half* Wqkvg,
+                                         const float* lnScale, const float* lnOffset) {
+  static LF_TLS std::map<std::string, PackedQkvE4> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) {
+        if (kv.second.w8) CK(cudaFreeAsync(kv.second.w8, STREAM));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second.ok ? &it->second : nullptr;
+  PackedQkvE4 entry;
+  if (!computeSafeQkvScales<C>(Wqkvg, lnScale, lnOffset, entry.inv)) {
+    cache[key] = entry;
+    return nullptr;
+  }
+  CK(keptMalloc(&entry.w8, (size_t)3 * C * C));
+  runPackSafe([&](cudaStream_t st) {
+    launchPackQkvE4(C, Wqkvg, entry.w8, entry.inv[0], entry.inv[1], entry.inv[2], st);
+  });
+  entry.ok = true;
+  cache[key] = entry;
+  return &cache[key];
+}
+
+inline int pickFlash8hRR(int n, int heads, size_t rows) {
+  const int kTiles = (n + 63) / 64;
+  if (kTiles <= 4) return 4;
+  const size_t blks4 = (size_t)((n + 63) / 64) * ((rows + 3) / 4) * (size_t)heads;
+  const size_t sms = (size_t)gemm16Sms();
+  if (blks4 >= 2 * sms && (kTiles >= 13 || rows >= 256)) return 4;
+  return 3;
+}
+
+inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
+                              bool rawBias, bool maskAllOnes, bool hasOutBias,
+                              bool residualUntransposed, bool splitting, bool gridJoin) {
+  if (ccOf() != 89 || !pair16) return false;
+  if (!lfmath::allowApprox() || !fp8Attn() || !haccAllowed()) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (rawBias || !maskAllOnes || hasOutBias || residualUntransposed || splitting || gridJoin) return false;
+  if ((C != 256 && C != 384) || Wd != C || D != 32 || heads * 32 != C) return false;
+  if (n < 64 || pairs > (size_t)UINT32_MAX) return false;
+  if (shortPair(pairs, C)) return false;
+  const size_t nk = ((size_t)n + 63) / 64 * 64;
+  const size_t need = pairs * (2 * (size_t)C * 2 + (size_t)C) + (size_t)n * (size_t)C * nk + pairs * (size_t)C * 2;
+  if (need > cardBytes() / 3) return false;
+  return fitsSmem(C == 256 ? 49152 : 98304);
+}
+
+}  // namespace ada
+#endif
