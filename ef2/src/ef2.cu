@@ -37,6 +37,7 @@
 #include "msa.cuh"
 #include "sampler.cuh"
 #include "confidence.cuh"
+#include "rescore.cuh"
 #include "../../af3/src/profile.cuh"
 #include "mgtrunk.cuh"      // (--gpus=N: the trunk across several GPUs)
 
@@ -100,7 +101,7 @@ static std::string writeWarmInput(int T, int A) {
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
               int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false;     // (--passes=N: the trunk's passes; 0 defaults to RUN_DEFAULT_PASSES=21 on released Parcae models, or meta/loops + 1 on experimental models and --oracle)
-              int samples = 1; bool saveEmbeddings = false; bool embeddingsOnly = false; std::string loadPairPath; };   // (--samples=N: diffusion samples from the one trunk, foldInput)
+              int samples = 1; bool saveEmbeddings = false; bool embeddingsOnly = false; std::string loadPairPath, scoreList; };   // (--samples=N: diffusion samples from the one trunk, foldInput)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -167,7 +168,17 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       parcaeRecycle(), M.has("meta/lmDropout") ? M.meta("meta/lmDropout") : 0.0, EF2_FOLD_LM_DROPOUT);
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
   // the one-sample fold (to rounding: the samples are one batch, sampleBatch); each is scored by the whole confidence head (below), the best written as --out
-  const int NSAMP = warm ? 1 : o.samples;
+  const bool external = !o.scoreList.empty();
+  std::vector<rescore::Pose> poses;
+  std::unique_ptr<rescore::Output> scores;
+  if (external) {
+    if (lf::unscored(opts.confidenceMode) || !M.has("f/confidence/pae"))
+      throw std::runtime_error("--score-structures requires confidence");
+    const int tokens = (int)M.meta("meta/tokens"), atoms = (int)M.meta("meta/atoms");
+    scores = std::make_unique<rescore::Output>(out);
+    poses = rescore::read(o.scoreList, o.dir, OutputFeatures(tokens, atoms), atoms);
+  }
+  const int NSAMP = external ? (int)poses.size() : warm ? 1 : o.samples;
   auto sampleOut = [&](int k) {
     const auto stem = confidenceStem(out);
     return stem + "_sample" + std::to_string(k) + out.substr(stem.size());
@@ -175,7 +186,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   bool writeFailed = false;
   const bool noConfidence = lf::unscored(opts.confidenceMode);
   auto native = [&](const std::string& path) { return nativePath(opts.confidenceMode, o.dir, path); };
-  if (opts.confidenceMode != lf::ConfidenceMode::Full && !warm) {
+  if (!external && opts.confidenceMode != lf::ConfidenceMode::Full && !warm) {
     if (o.embeddingsOnly || !oracle.empty() || (noConfidence && (opts.scores || mg::WORLD > 1))) {
       fprintf(stderr, "--confidence excludes --embeddings-only and --oracle. --confidence=none requires one GPU and excludes --confidence-arrays\n");
       return 1;
@@ -686,7 +697,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     CK(cudaFree(dg)); if (tight) releaseScratch();
   }
   if (EF2_ZS) { int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi); EF2_QLO = lo; EF2_QROWS = sh::storedRows(T, mg::RANK); }
-  Denoiser dn = makeDenoiser(T, A, z, sInputs, check);
+  Denoiser dn = external ? Denoiser{} : makeDenoiser(T, A, z, sInputs, check);
   // (a bf16 trunk pair waits in host memory through the sampler, which never reads it: the confidence head takes it
   // back, widened)
   bool shareKept = false; __nv_bfloat16* z16Kept = nullptr;
@@ -697,6 +708,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
     else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; }
   }
+  std::vector<std::vector<float>> moreCoords;
+  if (external) {
+    for (auto& pose : poses) moreCoords.push_back(std::move(pose.xyz));
+  } else {
   mem("denoiser built");
   if (check && M.has("o/step0/x_noisy")) {
     float* xn0 = upload(M.f("o/step0/x_noisy"), (size_t)A * 3); float* xd0 = dalloc((size_t)A * 3);
@@ -754,10 +769,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   for (int k = 0; k < NSAMP; ++k) sampleSeeds.push_back(seed + ((uint64_t)k << 32));
   prof::Window samplerTrace;      // (--profile: the sampler's kernels too, a table of their own)
   if (profile) samplerTrace.start();
-  std::vector<std::vector<float>> moreCoords = sampleBatch(dn, sampler, sampleSeeds, &stepsRun);
+  moreCoords = sampleBatch(dn, sampler, sampleSeeds, &stepsRun);
   if (profile) samplerTrace.stop(40);
-  std::vector<float> coords = std::move(moreCoords[0]);
-  moreCoords.erase(moreCoords.begin());
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
   mem("sampler");
@@ -768,6 +781,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("sampler %.1f ms (%d steps", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (NSAMP > 1) say(" x %d samples", NSAMP);
   say(")\n");
+  }
+  std::vector<float> coords = std::move(moreCoords[0]);
+  moreCoords.erase(moreCoords.begin());
   auto finishSplit = [&]() {
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
@@ -846,6 +862,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   };
   auto scored = [&](int k, Confidence&& scoredNow) {   // (sample k's confidences: written beside --out, the best kept as conf)
+    if (external) {
+      scores->add(k, poses[k].path, rankScore(scoredNow), scoredNow, chains);
+      writeConfidences(scores->pose(k), T, scoredNow, contactText, outFt, "", detail);
+      return;
+    }
     if (NSAMP == 1) { conf = std::move(scoredNow); return; }
     auto held = std::make_shared<Confidence>(std::move(scoredNow)); const Confidence& c = *held;
     say("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
@@ -883,6 +904,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
                                keepPair && EF2_Z16, shared.pair ? &shared : nullptr));   // (z is read by nothing after)
     }
   }
+  if (external) {
+    mem("confidence");
+    scores->publish();
+    say("scored %d structures -> %sranking_scores.csv\n", NSAMP, scores->stem.c_str());
+  } else {
   if (NSAMP > 1) {
     written();
     conf = std::move(*bestConf);
@@ -903,7 +929,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     }
   } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   }
-  if (!writeFailed && !stagedOutput(opts.confidenceMode)) say("-> %s\n", out.c_str());
+  }
+  if (!external && !writeFailed && !stagedOutput(opts.confidenceMode)) say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
   if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; }
@@ -932,6 +959,7 @@ static int foldMain(int argc, char** argv) {
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   bool savePlm = false, saveEmbeddings = false, embeddingsOnly = false;
+  std::string scoreList;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb", loadPairPath; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false; int samples = 1;
   // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
   { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
@@ -939,6 +967,7 @@ static int foldMain(int argc, char** argv) {
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's esmfold2/, or a float32 export
+    else if (!strncmp(argv[i], "--score-structures=", 19)) scoreList = argv[i] + 19;
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--esmc-weights=", 15)) esmcBundle = argv[i] + 15;   // ...and its ESM-C tower
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
@@ -1079,12 +1108,12 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
     return 1;
   }
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm, seedGiven, samples, saveEmbeddings, embeddingsOnly, loadPairPath};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm, seedGiven, samples, saveEmbeddings, embeddingsOnly, loadPairPath, scoreList};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
   // cuBLAS plan. 6MRR's cold trunk is 128 ms against 39 warm.
-  bool warming = !warmShape.empty();
+  bool warming = !warmShape.empty() && scoreList.empty();   // --sequence can inject a warm-up
   // ...and only while there is something to hide behind: an input already written (a sequence featurises in
   // milliseconds, beside ~200 ms of CUDA context) folds now, its own first fold doing what the warm-up would - the
   // warm-up's ~175 ms cost more than the cold kernels it saves (6MRR 0.78 -> 0.74 s command to structure, 5CAJ
@@ -1212,7 +1241,7 @@ static int foldMain(int argc, char** argv) {
   if (!oracle.empty()) M.load(oracle);
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   // Let the standalone frontend clean up its staging directory on a failed write.
-  if (stagedOutput(o.options.confidenceMode)) lfdone::failThrows = true;
+  if (!scoreList.empty() || stagedOutput(o.options.confidenceMode)) lfdone::failThrows = true;
   int rc = foldInput(o, false);
   if (DETACH && rc == 0) { printf("ef2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   return rc;
@@ -1222,6 +1251,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
+  if (!rescore::validRequest(argc, argv)) return 1;
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)

@@ -70,6 +70,7 @@ inline int resolvedDefaultPasses(int explicitPasses, bool defaults, bool parcae,
 
 inline void inferenceHelp() {
   printf("\nESMFold2 inference options:\n"
+         "  --score-structures=LIST  score existing mmCIFs for one sequence or JSON job instead of sampling\n"
          "  --lm-mask-rate=P         mask residue tokens before ESM-C (default 0)\n"
          "  --lm-dropout=P           language-model pair dropout (default 0.3 per pass on released models, 0 on experimental\n"
          "                           ones; explicit value overrides either tier)\n"

@@ -131,6 +131,34 @@ Advanced options:
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
 
+### Score existing structures
+
+Give one target and a text file listing its predicted mmCIFs, one path per line.
+Paths are relative to the list unless absolute. Blank lines and lines starting with `#` are ignored. Spaces in paths are preserved.
+
+```bash
+printf '%s\n' pose1.cif pose2.cif > poses.list
+./cf-ef2 --model=ef2 --job=target.json --score-structures=poses.list --out=ranked
+```
+
+The target supplies the chemistry and alignment. All poses share one language model run and one trunk run with the requested number of passes.
+The confidence head scores each set of coordinates without running diffusion.
+Use a sequence or a JSON job on one GPU. Batch, server, sampler and trajectory options are unavailable in this mode.
+
+Provide one `_atom_site` loop per file with exactly the live atoms of the target. If present, `_atom_site.pdbx_PDB_model_num` must be 1 throughout.
+Atom order may differ. Matching uses `label_asym_id` (the target's chain IDs), `auth_seq_id`, `label_comp_id`, `label_atom_id` and `type_symbol`.
+The confidence JSON uses the same model residue indices as a generated fold, which may differ from authored residue numbers.
+Use consistent ligand atom names. Alternate locations and insertion codes are unsupported.
+Coordinate rounding can move distances across bin boundaries and change scores.
+
+`ranked_pose_1_confidences.json` and `ranked_pose_1_summary_confidences.json` describe the first input, and so on in list order.
+`--confidence-arrays` also saves the per-pose arrays below.
+`ranked_pose_ranking_scores.csv` orders complexes by `0.8 * ipTM + 0.2 * pTM` and single chains by pTM, highest first, preserving input order for ties.
+Use `--confidence=summary` to omit detailed JSON while retaining the ranking and any requested arrays. Rescoring requires confidence.
+No coordinates are written. Rescoring reserves `<stem>_pose_` for scores. Feature exports are unavailable in this mode.
+Give concurrent jobs distinct `--out` prefixes. Existing CSV, JSON or NumPy scores under that prefix are refused.
+The ranking CSV is published last. The output filesystem must support hard links. If publication fails, use a fresh prefix for the retry because some scores may already exist.
+
 ### Inference options
 
 The draw and output flags work for a single fold on one GPU or across `--gpus=N`.
