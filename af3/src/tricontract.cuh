@@ -97,6 +97,8 @@ inline int tri16Ld(int n, int np) {
 inline int bf16TileBig(bool nt, int m) {
   if (LF_TC_BIG12_TILES && ccOf() == 120 && gemm16Sms() >= 150 && m >= 200 && m <= 1408) {
     if (m < 696) return 15;
+    // (an RTX 5090, 170 SMs, loses with 19 there: OpenBind-0's trunk +0.6% at 700 tokens, +2.5% at 800; -0.7% at 900, -2.0% at 1,000. R's timings)
+    if (gemm16Sms() < 180 && m <= 880) return 0;
     if (m > 1152 && m <= 1240) return 20;
     return nt && m > 1344 ? 21 : 19;
   }
