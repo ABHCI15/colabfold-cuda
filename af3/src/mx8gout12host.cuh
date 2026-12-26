@@ -106,7 +106,7 @@ inline const Packed* packedWeights(const std::string& key, const float* Wsrc, in
 
 inline bool runContig(const std::string& pre, const P16* g16,
                       P16* pairDst, size_t prs, int Wd, int C) {
-  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_GOUT_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_GOUT_SM12 == 2
   if (!lfmath::allowApprox()) return false;
 #endif

@@ -6,13 +6,13 @@
 // Scope control:
 //   -DLF_MXFP8_GOUT_SM12=0 : compiled out (0-diff pure-SASS opt-out)
 //   -DLF_MXFP8_GOUT_SM12=1 : active on sm_120a / sm_121a in `default` (--fp8) and `--fp8 --approx`
-//                            for MXFP8_WIDE_MODEL with Wd in {256..512} and C >= LF_MXFP8_GOUT_MIN_C (default 256);
+//                            for MXFP8_GOUT_MODEL with Wd in {256..512} and C >= LF_MXFP8_GOUT_MIN_C (default 256);
 //                            excludes confidence.*, ddeConfidence.*, affinity.*, C=128, --no-fp8*, --f32.
 //   -DLF_MXFP8_GOUT_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 // (off until FoldBench has scored it: the column path's product alone is, with #401)
 #ifndef LF_MXFP8_GOUT_SM12
-#define LF_MXFP8_GOUT_SM12 0
+#define LF_MXFP8_GOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the three models that passed, MXFP8_GOUT_MODEL; IntelliFold-2 did not)
 #endif
 #ifndef LF_MXFP8_GOUT_MIN_C
 #define LF_MXFP8_GOUT_MIN_C 256
