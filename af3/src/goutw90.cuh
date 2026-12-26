@@ -164,9 +164,11 @@ namespace goutw90 {
 // accumulator. HALF emits only the first two steps - k 0..63 of the slab - which is all that is
 // live when the width was padded up to this slab, the rest being TMA zero fill whose product is
 // exactly 0. Skipping it is bit-exact, not an approximation.
-template <class OT, int KS, bool SD0, bool HALF> struct Slab {
+// BK0 is the reduction slab the staging slot starts at: the gathered tile always holds the whole
+// reduction, so A keeps the absolute index, while B is relative to whatever segment is resident.
+template <class OT, int KS, bool SD0, bool HALF, int BK0 = 0> struct Slab {
   static __device__ __forceinline__ void go(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-    constexpr int A = KS * XSLAB, B = KS * WSLAB;
+    constexpr int A = KS * XSLAB, B = (KS - BK0) * WSLAB;
     if constexpr (std::is_same_v<OT, __nv_fp8_e4m3>) {
       if constexpr (SD0) gin90e8::mmaSS<A, B, 0>(acc, alo, ahi, blo, bhi);
       else               gin90e8::mmaSS<A, B>(acc, alo, ahi, blo, bhi);
@@ -205,6 +207,21 @@ template <class OT, int KS, bool KHALF = false> struct Chain {
 template <class OT, bool KHALF> struct Chain<OT, 0, KHALF> {
   static __device__ __forceinline__ void go(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
     Slab<OT, 0, true, KHALF>::go(acc, alo, ahi, blo, bhi);
+  }
+};
+// One staging segment: reduction slabs KLO..KS, whose weight sits at slab KS - BK0 of the resident
+// slot. SD0 opens the accumulator and belongs to segment 0 alone; HALF trims the top slab and so
+// belongs to the last segment alone. Emission order inside a segment is Chain's, so the slabs still
+// reach the accumulator in reduction order and the result is the undivided chain's, bit for bit.
+template <class OT, int KLO, int KS, bool SD0, bool HALF, int BK0> struct Seg {
+  static __device__ __forceinline__ void go(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+    Seg<OT, KLO, KS - 1, SD0, false, BK0>::go(acc, alo, ahi, blo, bhi);
+    Slab<OT, KS, false, HALF, BK0>::go(acc, alo, ahi, blo, bhi);
+  }
+};
+template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, KLO, SD0, HALF, BK0> {
+  static __device__ __forceinline__ void go(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+    Slab<OT, KLO, SD0, HALF, BK0>::go(acc, alo, ahi, blo, bhi);
   }
 };
 #endif
