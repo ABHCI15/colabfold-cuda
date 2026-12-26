@@ -707,7 +707,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed msa", t.msa, (size_t)t.N * L * 256, "o/embed/msa");
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
-    extra90::EXTRA16 = FAST && !check && !dropout.enabled && !t.extraZeros && !AF2_TIGHT &&
+    // (with --approx alone: held in bf16 the default fold's output changes, and its time does not)
+    extra90::EXTRA16 = lfmath::allowApprox() && FAST && !check && !dropout.enabled && !t.extraZeros && !AF2_TIGHT &&
                        AF2_P16 && extra90::on() && t.extraOnes && t.E > 0 && L >= 64;
     if (extra90::EXTRA16) {
       const size_t en = (size_t)t.E * L * 64;

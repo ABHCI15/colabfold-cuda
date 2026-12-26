@@ -2046,7 +2046,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
       return true;
     };
     // Extra MSA (C=64) on Hopper: fused LN + left/right projection + transpose directly into Lt/Rt (eliminates fopm.left/right round-trip).
-    if (!isMsa && C == 64 && rowsN > OPM_SHALLOW && opm90af2::on()) {
+    if (!isMsa && C == 64 && rowsN > OPM_SHALLOW && opm90af2::onApprox()) {
       if (runHopperFusedOpm([&](void* Lt, void* Rt, bool outE8, int Lp, int Sp, float scL, float scR) {
             opm90af2::tu_runOpmIn64(msa, extra90::EXTRA16 && msa == t.extra16, s0, o0,
                                     PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk),

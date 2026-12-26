@@ -3209,6 +3209,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           R = best;
         }
       }
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+      // (the sparse form chooses its keys for eight rows together: a chunk ends between two such groups, or the room at hand
+      // would change the choice - KITE's finding)
+      if (lfmath::allowApprox() && R < (size_t)n && R > (size_t)sparsegrid80::RB) R -= R % sparsegrid80::RB;
+#endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
@@ -3365,7 +3370,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
-                 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str()) &&
+                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str()) &&
                  [&]() {
                    static LF_TLS int spState = -1;
                    if (spState < 0) {
