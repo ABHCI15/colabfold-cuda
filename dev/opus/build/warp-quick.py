@@ -1066,7 +1066,10 @@ def route_gt_calls(wd, main, externals, resident, output, flash=False):
         if not flash:
             return name(i) == b".text." + GT_LAUNCHER.encode()
         nm = name(i).decode("ascii", "replace")
-        return nm.startswith(".text.") and bool(FLASH_LAUNCHER.match(nm[6:]))
+        # C295 can query occupancy and set the per-kernel SMEM limit in a separate helper.
+        return nm.startswith(".text.") and (
+            FLASH_LAUNCHER.match(nm[6:]) or re.fullmatch(r"_ZN4fl9011q6FoldCl2OkILi2ELi[45]EEEbj", nm[6:])
+        )
 
     sections = [v for i,v in enumerate(table) if v[1] == 4 and 0 < v[7] < count and launcher(v[7])
                 and name(i) == b".rela"+name(v[7])]
@@ -2747,6 +2750,20 @@ def tok_epi_decl(s, fun):
     return "bool tokH2EpiOn();\n"
 
 
+def tok_g8_decls(s, fun, src):
+    ret = ""
+    if "tokG8ShortOn(" in fun:
+        # C290's tk90 prefix already includes tokG8Env. Copy only missing one-line predicates.
+        for key in ("tokG8Env", "tokG8ShortOn"):
+            decl = "inline bool " + key + "()"
+            require(s.count(decl) == 1, "Unknown token gate predicate " + key)
+            line = block(s, decl, "\n").rstrip()
+            require(re.fullmatch(re.escape(decl) + r"[ \t]*\{[^{}\n]*\}", line), "Expected one-line " + key)
+            if decl not in src:
+                ret += line + "\n"
+    return ret
+
+
 def tok_expand(files, short=False, vt=False, r4=False, full=False):
     s = get(files, "tok90")
     c = get(files, "common")
@@ -2785,21 +2802,23 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     if not short and not vt and not r4:
         require(s.count("inline LF_TLS bool TOK90_BIASPRE = false;") == 1, "Unexpected token bias readiness flag")
         src += "extern bool TOK90_BIASPRE;\n"
-    if not vt and not r4 and "TOK90_QK8" in s:
+    r4e8 = r4 and "tok90R4_128E8K<" in guards
+    byte_state = not vt and (not r4 or r4e8)
+    if byte_state and "TOK90_QK8" in s:
         for declaration in ("const uint8_t* TOK90_QK8 = nullptr", "bool TOK90_QK8_RAN = false"):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
                 "Unexpected storage or type for the E4M3 token state",
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
-    if not vt and not r4 and "TOK90_BIAS8" in s:
+    if byte_state and "TOK90_BIAS8" in s:
         for declaration in ("const uint8_t* TOK90_BIAS8 = nullptr", "int TOK90_BIAS8_STRIDE = 0"):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
                 "Unexpected storage or type for the 8-bit bias token state",
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
-    if not vt and not r4 and "TOK90_G8" in s:
+    if byte_state and "TOK90_G8" in s:
         for declaration in ("const uint8_t* TOK90_G8 = nullptr", "bool TOK90_G8_RAN = false"):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
@@ -2848,7 +2867,7 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         return src, fp(clean)
     if r4:
         # Keep the 80-CTA fallback and its layout bound to the original split.
-        # Allow the launcher body and the existing ten R4_128 bodies. Keep their signatures.
+        # Keep the signature and layout of every R4 body, including C295 QK8.
         src += "extern bool TOK90_BIASPRE;\nbool useTokShortApprox();\nbool tokS192ShortOn();\n"
         if "inline bool tokR4LongTail(" in s:
             src += block(s, "inline bool tokR4LongTail(", "}").replace("inline bool tokR4LongTail(", "static inline bool tokR4LongTail(", 1)
@@ -2860,6 +2879,10 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         require("using LayR4_128 = LayR4_128T<false>;" in s[la:i] and "__global__" not in s[la:i],
                 "Unsupported R4 layout")
         src += s[la:j].rstrip() + ";\n"
+        if r4e8:
+            src += tok_g8_decls(s, guards, src)
+            ea, eb, _ = span(s, "tok90R4_128E8K")
+            src += s[ea:eb].rstrip() + ";\n"
         fun = block(s, "inline void runR4OneWave(", "\n}")
         src += tok_epi_decl(s, fun)
         proto = fun.split("{",1)[0].removeprefix("inline ").rstrip()
@@ -2869,6 +2892,9 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         clean = files.copy()
         decl = fun.partition("{")[0] + ";\n"
         edited = (s[:j] + s[z:]).replace(fun, decl, 1)
+        if r4e8:
+            _, eb, ez = span(edited, "tok90R4_128E8K")
+            edited = edited[:eb] + ";" + edited[ez:]
         clean["af3/src/tok90.cuh"] = tok_pv_signature(edited).encode()
         return src, fp(clean)
     if short:
@@ -2882,15 +2908,7 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         proto = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
         require(h + fun in s and s.count(fun) == 1 and proto.count("(") == 1, "Unknown short dispatcher")
         src += tok_epi_decl(s, fun)
-        if "tokG8ShortOn(" in fun:
-            # C290's tk90 prefix already includes tokG8Env. Copy only missing one-line predicates.
-            for key in ("tokG8Env", "tokG8ShortOn"):
-                decl = "inline bool " + key + "()"
-                require(s.count(decl) == 1, "Unknown token gate predicate " + key)
-                line = block(s, decl, "\n").rstrip()
-                require(re.fullmatch(re.escape(decl) + r"[ \t]*\{[^{}\n]*\}", line), "Expected one-line " + key)
-                if decl not in src:
-                    src += line + "\n"
+        src += tok_g8_decls(s, fun, src)
         if "tok90R400_128ctaK" in fun:
             # tok3 retains the original R400 kernels. tok400 uses the same launcher and replaces them.
             signature = "__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)"
@@ -2995,6 +3013,7 @@ def tok_headers(files, n, s, k):
         "tok90_6wgK",
         "tok90_7wg600K",
         "tok90R4_128ctaK",
+        "tok90R4_128E8K",
         "tok90R400_128ctaK",
         "tok90R400_128E8K",
         "tok90R3OneWaveK",
@@ -4525,6 +4544,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         return tin_list(base, inp, p0, exe, args, flags, wd, bank)
     route = args.dispatcher
     n, ns, functions, families = STAGE_ROUTES[route]
+    if route == "tok4" and "tok90R4_128E8K(" in get(base, n):
+        families = families + ["tok90R4_128E8K"]
     if route == "flash8":
         _, old_decl, _, old = flash8_addition(get(base, n))
         _, new_decl, _, new = flash8_addition(get(inp, n))
@@ -4648,10 +4669,13 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     labels = {signature(x) for vs in specs.values() for x in vs}
     require(set(symbols) == labels, "Could not enumerate launch references")
     if route == "tok400":
+        # C290 added a G8 template argument independently of the B8 bias path.
+        expected = {"tok90R400_128ctaK"} | {
+            f"tok90R400_128E8K<{b8},{g8}>" for b8 in ("false", "true") for g8 in ("false", "true")
+        }
         require(
-            labels == {"tok90R400_128ctaK", "tok90R400_128E8K<false>", "tok90R400_128E8K<true>"}
-            and all(name in resources for name in symbols.values()),
-            "Expected the three R400 controls in this split",
+            labels == expected and all(name in resources for name in symbols.values()),
+            "Expected the five R400 controls in this split",
         )
     missing = {k for k, v in symbols.items() if v not in resources}
     body = {v for v in labels if v.split("<")[0] in changed}
@@ -5122,9 +5146,11 @@ def relink(args):
                 q6 = re.fullmatch(r"flash90K_q6Fold<2,([45])>", v["label"])
                 if q6:
                     caller = f"_ZN4fl9015launchQ6FoldCl2ILi2ELi{q6[1]}EEEbRKNS_6ParamsEj"
-                    require(set(v["host_references"]) == {caller}, "Unexpected q6Fold caller")
-                require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
-                        "Unexpected flash90K caller")
+                    setup = f"_ZN4fl9011q6FoldCl2OkILi2ELi{q6[1]}EEEbj"
+                    require({caller} <= set(v["host_references"]) <= {caller, setup}, "Unexpected q6Fold caller")
+                else:
+                    require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
+                            "Unexpected flash90K caller")
                 require(any(h != "_ZN4fl9015fl90Hacc16Cl2OkEi" for h in v["host_references"]),
                         "Found only the CL2 occupancy check, missing flash90K launch")
                 v["in_main"] = v["old"] in gates
