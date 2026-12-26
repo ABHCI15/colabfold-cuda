@@ -1,4 +1,4 @@
-"""Verify strict integer flag parsing (--steps, --passes, --inputs-window, --recycles) across cf-af3, cf-bioemu2, cf-ef2.
+"""Verify strict integer flag parsing (--steps, --passes, --inputs-window, --recycles) across cf-af3, cf-af2, cf-bioemu2, cf-ef2.
 
 Malformed or out-of-range values must exit 1 with an explicit diagnostic before loading weights or touching disk.
 
@@ -35,6 +35,10 @@ def main():
     if af3.exists():
         check_rejected(af3, ["nonexistent_input_dir"], "--steps", (*common_bad, "0", "100001"))
         check_rejected(af3, ["nonexistent_input_dir"], "--recycles", (*common_bad, "1001"))
+
+    af2 = root / "cf-af2"
+    if af2.exists():
+        check_rejected(af2, ["nonexistent_input_dir"], "--recycles", (*common_bad, "1025"))
 
     print("strict_number_flags: ok")
 
