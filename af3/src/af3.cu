@@ -227,8 +227,14 @@ static int foldMain(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
-    else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) loadPairPath = argv[i] + 22;
-    else if (!strncmp(argv[i], "--load-single-embedding=", 24)) loadSinglePath = argv[i] + 24;
+    else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) {
+      if (!argv[i][22]) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
+      loadPairPath = argv[i] + 22;
+    }
+    else if (!strncmp(argv[i], "--load-single-embedding=", 24)) {
+      if (!argv[i][24]) { fprintf(stderr, "--load-single-embedding requires a path\n"); return 1; }
+      loadSinglePath = argv[i] + 24;
+    }
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!seedFlag(argv[i] + 7, seed)) return 1; }
@@ -253,6 +259,9 @@ static int foldMain(int argc, char** argv) {
   if (pairFp32 && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
   }
+  if (pairFp32 && !serveDir.empty()) {
+    fprintf(stderr, "--pair-precision is a job's flag, not the server's\n"); return 1;
+  }
   if (savePlm && !serveDir.empty()) {     // (refused here, not by every job the server is handed)
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower: not --serve\n"); return 1;
   }
@@ -262,11 +271,11 @@ static int foldMain(int argc, char** argv) {
   if (!loadPairPath.empty() && !serveDir.empty()) {
     fprintf(stderr, "--load-pair-embedding is a job's flag, not the server's\n"); return 1;
   }
-  if (!loadPairPath.empty() && (embeddingsOnly || mg::WORLD > 1 || !affinityChain.empty())) {
-    fprintf(stderr, "--load-pair-embedding cannot be combined with --embeddings-only, --affinity, or multi-GPU\n"); return 1;
+  if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || mg::WORLD > 1 || !affinityChain.empty())) {
+    fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, --affinity, or multi-GPU\n"); return 1;
   }
-  if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty() || saveDistogram)) {
-    fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
+  if (embeddingsOnly && (!framesDir.empty() || saveDistogram)) {
+    fprintf(stderr, "--embeddings-only requires no frames and no distogram\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (fastAffinity && !serveDir.empty()) {
@@ -294,16 +303,22 @@ static int foldMain(int argc, char** argv) {
     return parts;
   };
   std::vector<std::string> inputs = splitList(argv[1]), outs = splitList(out);
-  if (embeddingsOnly) {
+  if (embeddingsOnly && serveDir.empty()) {
     if (inputs.empty() || outs.size() != inputs.size()) {
       fprintf(stderr, "--embeddings-only needs one output per input\n"); return 1;
     }
     std::set<std::string> bases;
-    for (auto path : outs) {
-      if (path.size() > 4 && (path.substr(path.size()-4) == ".pdb" || path.substr(path.size()-4) == ".cif"))
-        path.resize(path.size()-4);
-      if (path == "/dev/null" || !bases.insert(path).second) {
+    for (const auto& path : outs) {
+      const std::string base = outStem(path);
+      if (base == "/dev/null" || !bases.insert(base).second) {
         fprintf(stderr, "--embeddings-only needs unique output paths on disk\n"); return 1;
+      }
+    }
+  }
+  if (saveEmbeddings && !embeddingsOnly && serveDir.empty()) {
+    for (const auto& path : outs) {
+      if (outStem(path) == "/dev/null") {
+        fprintf(stderr, "--save-embeddings requires an output path\n"); return 1;
       }
     }
   }
@@ -640,8 +655,12 @@ static int foldMain(int argc, char** argv) {
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
   const bool loadEmbeddings = !loadPairPath.empty();
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
-  if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                                  !saveEmbeddings && !loadEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  const int pairCh = (int)M.meta("trunk.embedder.pairChannels");
+  Trunk pairProbe{}; pairProbe.n = tokens; pairProbe.C = pairCh;
+  const bool pairKeeps16 = !loadEmbeddings &&
+                           ((embeddingsOnly && !pairFp32 && fast && pair16Eligible(pairProbe)) ||
+                            (!saveEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
+  if (mg::WORLD == 1 && !foldFits(tokens, pairCh, pairKeeps16)) return 1;
   if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null" || inputs.size() != 1 ||
@@ -675,8 +694,7 @@ static int foldMain(int argc, char** argv) {
     }
   }
   if (repl) sh::ON = false;
-  if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairKeeps16)) return 1;
   // (an input featurised for another model has none of the structural tokens OpenDDE folds on past its trunk)
   if (M.flag("trunk.dialect.structuralTokens") && !embeddingsOnly && !M.has("sbatch.tokens")) {
     fprintf(stderr, "this input was prepared for another model: it has no structural tokens (sbatch.*), which OpenDDE "
@@ -813,8 +831,10 @@ static int foldMain(int argc, char** argv) {
     if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
-      usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
-      CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
+      if (!loadEmbeddings) {
+        usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
+        if (t.prevSingle) CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
+      }
       t.pass = 0;
     }
     // (what the groups before this one left, which a group thrown away goes back to: empty for a fold's first)
@@ -890,6 +910,10 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+    LEVERS.clear(); MEM_PHASE = "trunk";
+    SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
+    LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
+    ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     if (loadEmbeddings) {
       if (!readNpyToDevice(loadSinglePath, t.single, {(size_t)t.n, (size_t)t.Cs}) ||
           !readNpyToDevice(loadPairPath, t.pair, {(size_t)t.n, (size_t)t.n, (size_t)t.C}))
@@ -899,10 +923,6 @@ static int foldMain(int argc, char** argv) {
       printf("trunk: bypassed (loaded %s, %s)\n", loadSinglePath.c_str(), loadPairPath.c_str());
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
-    LEVERS.clear(); MEM_PHASE = "trunk";
-    SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
-    LEVER_FLOOR = SCRATCH_DIRECT ? blockedTriBFloor(t.n, t.C, fast) : 0;
-    ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
@@ -1007,7 +1027,7 @@ static int foldMain(int argc, char** argv) {
       t.pair = whole; t.shardLo = -1; t.shardRows = 0;        // (the whole pair's view; the slab stays in t.zS)
       GRAPHS = true;
     }
-    TRUNK_PAIR16 = t.p16 && !saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t));
+    TRUNK_PAIR16 = t.p16 && ((!saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t))) || embeddingsOnly);
     if (sharded(t) && (saveEmbeddings || saveDistogram)) { fprintf(stderr, "a sharded pair: no --save-embeddings or --save-distogram yet\n"); return 1; }
     if (!TRUNK_PAIR16) pairToF32(t);  // (a bf16 trunk's pair, for the heads, the sampler and the confidence head)
     else if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }   // (pairToF32's other half)
@@ -1079,13 +1099,13 @@ static int foldMain(int argc, char** argv) {
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
     std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
     auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
-    if ((!noConfidence || !gi) && (saveEmbeddings || saveDistogram) && out != "/dev/null") {
-      std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
-        ? out.substr(0, out.size() - 4) : out;
+    if ((!noConfidence || !gi) && (saveEmbeddings || saveDistogram) && outStem(out) != "/dev/null") {
+      const std::string base = outStem(out);
       size_t n = t.n;
       if (saveEmbeddings) {
-        writeNpy(npyPath(base + "_single_embeddings.npy"), download(t.single, n * t.Cs), { n, (size_t)t.Cs });
-        writeNpy(npyPath(base + "_pair_embeddings.npy"), download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
+        writeNpyFromDevice<float>(npyPath(base + "_single_embeddings.npy"), t.single, { n, (size_t)t.Cs });
+        if (t.p16) writeNpyFromDevice<P16>(npyPath(base + "_pair_embeddings.npy"), t.pair, { n, n, (size_t)t.C });
+        else writeNpyFromDevice<float>(npyPath(base + "_pair_embeddings.npy"), t.pair, { n, n, (size_t)t.C });
       }
       if (saveDistogram) {
         int bins = (int)M.meta("trunk.distogram.bins");
@@ -1746,7 +1766,7 @@ static int foldMain(int argc, char** argv) {
     for (auto& name : pending) {
       if (pvOverflow || bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
       else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
-        fprintf(stderr, "Error: cannot write %s: %s\n", name.c_str(), strerror(errno)); lfExit(1);
+        lfFailJob("Error: cannot write " + name + ": " + strerror(errno));
       }
     }
     trunkMs += ms(f0, f1);
@@ -1961,8 +1981,14 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--embeddings-only") { embeddingsOnly = true; saveEmbeddings = true; }
         else if (f == "--pair-precision=fp32") pairFp32 = true;
-        else if (!f.compare(0, 22, "--load-pair-embedding=")) loadPairPath = f.substr(22);
-        else if (!f.compare(0, 24, "--load-single-embedding=")) loadSinglePath = f.substr(24);
+        else if (!f.compare(0, 22, "--load-pair-embedding=")) {
+          if (f.size() == 22) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
+          loadPairPath = f.substr(22);
+        }
+        else if (!f.compare(0, 24, "--load-single-embedding=")) {
+          if (f.size() == 24) { fprintf(stderr, "--load-single-embedding requires a path\n"); return 1; }
+          loadSinglePath = f.substr(24);
+        }
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (f == "--fast-affinity") fastAffinity = true;
@@ -1972,7 +1998,8 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --confidence, --affinity, --fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
+                          "--embeddings-only, --pair-precision=fp32, --load-pair-embedding, --load-single-embedding, --chai-second-order, --confidence, --affinity, "
+                          "--fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
@@ -1987,10 +2014,13 @@ static int foldMain(int argc, char** argv) {
       seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
       if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
       if (loadPairPath.empty() != loadSinglePath.empty()) { fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1; }
-      if (!loadPairPath.empty() && (embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --embeddings-only or --affinity\n"); return 1; }
+      if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, or --affinity\n"); return 1; }
       if (pairFp32 && !embeddingsOnly) { fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1; }
-      if (embeddingsOnly && (!framesDir.empty() || saveDistogram || !affinityChain.empty() || out == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
+      if (embeddingsOnly && (!framesDir.empty() || saveDistogram || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
         fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/distogram/affinity\n"); return 1;
+      }
+      if (saveEmbeddings && outStem(out) == "/dev/null") {
+        fprintf(stderr, "--save-embeddings requires an output path\n"); return 1;
       }
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};

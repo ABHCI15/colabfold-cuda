@@ -233,24 +233,50 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (*eOwned && *e) { cudaFree(*e); *e = nullptr; *eOwned = false; }
     }
   } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd, &zOwned};
+  EF2_ZS = nullptr; EF2_QLO = EF2_QROWS = 0; EF2_SPLIT = false;
+  EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0; EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
+  bool splitCleaned = false;
   auto cleanupSplit = [&] {
-    CK(cudaStreamSynchronize(STREAM));
+    if (splitCleaned) return;
+    splitCleaned = true;
+    cudaStreamSynchronize(STREAM);
     if (split) {
       mg::release({ "" }, mg::FREE);
+      if (!zOwned) z = nullptr;
       SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
       EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0;
     }
   };
+  struct SplitGuard {
+    decltype(cleanupSplit)& fn;
+    ~SplitGuard() { fn(); }
+  } splitGuard{cleanupSplit};
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   std::chrono::steady_clock::time_point t0;
+  INT8_HELD = M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;      // (int8Fast's rule, for the shared kernels that ask int8Asked themselves)
   if (loadPair) {
     EF2_Z16 = false; EF2_SPLIT = false; EF2_ZS = nullptr; EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
+    EF2_QLO = EF2_QROWS = 0;
+    if (mg::WORLD == 1 && !check && !SHORT_PAIR_ROOM && FAST && C == 256 && residentLimit) {
+      SHORT_PAIR_OWN = std::max<size_t>(1, std::min(residentLimit, shortPairRoomHere()));
+    }
+    {
+      size_t f, tt; deviceMemInfo(&f, &tt);
+      const double need = (double)T * T * C * 4.0 + (double)T * Si * 4.0 + (double)spareKept(tt, 20);
+      if (need > (double)f && !SCRATCH.empty()) { releaseScratch(); deviceMemInfo(&f, &tt); }
+      if (need > (double)f) {
+        fprintf(stderr, "%d tokens do not fit this card for --load-pair-embedding: needs ~%.1f GB and %.1f GB is free\n",
+                T, need / 1e9, f / 1e9);
+        return 1;
+      }
+    }
     say("ESMFold2: %d tokens, %d atoms (trunk bypassed)\n", T, A);
     sInputs = dalloc((size_t)T * Si);
     t0 = std::chrono::steady_clock::now();
     inputsEmbedder(T, A, sInputs, Si, false);
     CK(cudaStreamSynchronize(STREAM));
     say("inputs embedder %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (tight) releaseScratch();
     z = dalloc((size_t)T * T * C); zOwned = true;
     if (!readNpyToDevice(o.loadPairPath, z, {(size_t)T, (size_t)T, (size_t)C})) return 1;   // (freeAll gives both back)
     say("trunk bypassed (loaded %s)\n", o.loadPairPath.c_str());
@@ -314,7 +340,6 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const bool splitOne = mg::WORLD == 1 && FAST && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
 #endif
   split = mg::WORLD > 1 || splitOne;
-  INT8_HELD = M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;      // (int8Fast's rule, for the shared kernels that ask int8Asked themselves)
   EF2_SPLIT = split;
   if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
@@ -566,19 +591,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
   if (o.saveEmbeddings && !warm) {
     // The EF2 trunk updates only z. Export s_inputs under its own name.
-    size_t n = (size_t)T * T * C;
-    std::string stem = out.size() > 4 && (out.substr(out.size()-4) == ".pdb" || out.substr(out.size()-4) == ".cif")
-      ? out.substr(0, out.size()-4) : out;
-    writeNpy(stem + "_single_inputs.npy", download(sInputs, (size_t)T * Si), {(size_t)T, (size_t)Si});
-    std::vector<float> pair(n);
-    if (EF2_Z16) {
-      std::vector<__nv_bfloat16> packed(n);
-      CK(cudaMemcpy(packed.data(), z, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-      for (size_t i = 0; i < n; ++i) pair[i] = __bfloat162float(packed[i]);
-    } else CK(cudaMemcpy(pair.data(), z, n * sizeof(float), cudaMemcpyDeviceToHost));
-    writeNpy(stem + "_pair_embeddings.npy", pair, {(size_t)T, (size_t)T, (size_t)C});
+    const std::string stem = outStem(out);
+    writeNpyFromDevice<float>(stem + "_single_inputs.npy", sInputs, {(size_t)T, (size_t)Si});
+    if (EF2_Z16) writeNpyFromDevice<__nv_bfloat16>(stem + "_pair_embeddings.npy", z, {(size_t)T, (size_t)T, (size_t)C});
+    else writeNpyFromDevice<float>(stem + "_pair_embeddings.npy", z, {(size_t)T, (size_t)T, (size_t)C});
     if (o.embeddingsOnly) {
       cleanupSplit();   // (a served job that stops at the trunk on the one-rank split form: its share and EF2_ZS are not left for the next fold)
+      if (tight) releaseScratch();
       return 0;
     }
   }
@@ -772,7 +791,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
+    splitCleaned = true;
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
+    EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0;
   };
   const OutputFeatures outFt(T, A);
   if (noConfidence || writeFailed) {
@@ -944,7 +965,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
-    else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) loadPairPath = argv[i] + 22;
+    else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) {
+      if (!argv[i][22]) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
+      loadPairPath = argv[i] + 22;
+    }
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
@@ -970,17 +994,22 @@ static int foldMain(int argc, char** argv) {
   if (!loadPairPath.empty() && !serveDir.empty()) {
     fprintf(stderr, "--load-pair-embedding is a job's flag, not the server's\n"); return 1;
   }
-  if (!loadPairPath.empty() && (mg::WORLD > 1 || embeddingsOnly || !oracle.empty())) {
-    fprintf(stderr, "--load-pair-embedding cannot be combined with multi-GPU, --embeddings-only, or --oracle\n");
+  if (!loadPairPath.empty() && (mg::WORLD > 1 || saveEmbeddings || embeddingsOnly || !oracle.empty() || savePlm)) {
+    fprintf(stderr, "--load-pair-embedding cannot be combined with multi-GPU, --save-embeddings, --embeddings-only, --save-plm-embeddings, or --oracle\n");
     return 1;
   }
-  if (saveEmbeddings && (mg::WORLD > 1 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
+  if (saveEmbeddings && (mg::WORLD > 1 || (!serveDir.empty() && !embeddingsOnly) || !FRAMES_DIR.empty() || !oracle.empty() ||
+                         (serveDir.empty() && outStem(out) == "/dev/null"))) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
     return 1;
   }
-  if (embeddingsOnly && (options.distogram || options.distogramProbs || options.scores || savePlm)) {   // (it stops at the trunk)
-    fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head: no --distogram-logits, "
-                    "--save-distogram, --confidence-arrays or --save-plm-embeddings\n");
+  if (embeddingsOnly && options.confidenceMode != lf::ConfidenceMode::Full) {
+    fprintf(stderr, "--confidence excludes --embeddings-only and --oracle. --confidence=none requires one GPU and excludes --confidence-arrays\n");
+    return 1;
+  }
+  if (embeddingsOnly && (options.distogram || options.distogramProbs || options.scores || savePlm || samples != 1)) {   // (it stops at the trunk)
+    fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head and takes one sample: "
+                    "no --distogram-logits, --save-distogram, --confidence-arrays, --save-plm-embeddings or --samples!=1\n");
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
@@ -990,7 +1019,8 @@ static int foldMain(int argc, char** argv) {
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
   // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
-  if (weights.empty() ? foldBundle.empty() || esmcBundle.empty() : !esmcBundle.empty()) {
+  const bool needEsmc = loadPairPath.empty();
+  if (weights.empty() ? foldBundle.empty() || (needEsmc && esmcBundle.empty()) : !esmcBundle.empty()) {
     fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;
   }
@@ -1018,7 +1048,7 @@ static int foldMain(int argc, char** argv) {
         return walk_esmfold2_for_base(base, shapes);
       });
     }
-    M.loadBundle(esmcBundle, "c", nullptr, "esmc/blocks/");
+    if (needEsmc) M.loadBundle(esmcBundle, "c", nullptr, "esmc/blocks/");
   }
   const int weightSegs = (int)M.segs.size();
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
@@ -1084,7 +1114,7 @@ static int foldMain(int argc, char** argv) {
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
   // cuBLAS plan. 6MRR's cold trunk is 128 ms against 39 warm.
-  bool warming = !warmShape.empty();
+  bool warming = !warmShape.empty() && needEsmc;
   // ...and only while there is something to hide behind: an input already written (a sequence featurises in
   // milliseconds, beside ~200 ms of CUDA context) folds now, its own first fold doing what the warm-up would - the
   // warm-up's ~175 ms cost more than the cold kernels it saves (6MRR 0.78 -> 0.74 s command to structure, 5CAJ
@@ -1163,19 +1193,26 @@ static int foldMain(int argc, char** argv) {
         else if (msaDrawFlag(f.c_str())) {}
         else if (f == "--save-embeddings") j.saveEmbeddings = true;
         else if (f == "--embeddings-only") { j.saveEmbeddings = true; j.embeddingsOnly = true; }
-        else if (!f.compare(0, 22, "--load-pair-embedding=")) j.loadPairPath = f.substr(22);
+        else if (!f.compare(0, 22, "--load-pair-embedding=")) {
+          if (f.size() == 22) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
+          j.loadPairPath = f.substr(22);
+        }
         else if (f == "--profile") j.profile = true;
         else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, --samples, "
-                          "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --profile); the rest are the server's, given "
-                          "when it starts\n", f.c_str());
+                          "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --save-embeddings, --embeddings-only, "
+                          "--load-pair-embedding, --profile); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
       if (jobDefaults && !jobPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
-      if (!j.loadPairPath.empty() && j.embeddingsOnly) { fprintf(stderr, "--load-pair-embedding cannot be combined with --embeddings-only\n"); return 1; }
-      if (j.saveEmbeddings && (!FRAMES_DIR.empty() || j.out == "/dev/null")) { fprintf(stderr, "embedding export requires an output prefix and no --frames\n"); return 1; }
+      if (!j.loadPairPath.empty() && (j.saveEmbeddings || j.embeddingsOnly)) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings or --embeddings-only\n"); return 1; }
+      if (j.saveEmbeddings && (!FRAMES_DIR.empty() || outStem(j.out) == "/dev/null")) { fprintf(stderr, "embedding export requires an output prefix and no --frames\n"); return 1; }
+      if (j.embeddingsOnly && j.options.confidenceMode != lf::ConfidenceMode::Full) {
+        fprintf(stderr, "--confidence excludes --embeddings-only and --oracle. --confidence=none requires one GPU and excludes --confidence-arrays\n");
+        return 1;
+      }
       if (j.embeddingsOnly && (j.options.distogram || j.options.distogramProbs || j.options.scores || j.samples != 1)) {
         fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head and takes one sample\n"); return 1;
       }
@@ -1227,7 +1264,9 @@ int main(int argc, char** argv) {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
     if (world > 1)
       for (int i = 1; i < argc; ++i)
-        if (!strncmp(argv[i], "--serve", 7) || !strncmp(argv[i], "--warm", 6) || !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--load-", 7)) {
+        if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) || !strncmp(argv[i], "--warm", 6) ||
+            !strncmp(argv[i], "--frames", 8) || !strcmp(argv[i], "--save-embeddings") ||
+            !strcmp(argv[i], "--save-plm-embeddings") || !strncmp(argv[i], "--load-", 7)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }
     mg::launch(world);

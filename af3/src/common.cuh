@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -120,6 +121,7 @@ inline cudaError_t lfFree(void* p) { std::lock_guard<std::recursive_mutex> l(CAP
 inline cudaError_t lfDeviceSynchronize() { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaDeviceSynchronize(); }
 template <class T> inline cudaError_t lfMalloc(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMalloc(p, n); }
 template <class T> inline cudaError_t lfMallocHost(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMallocHost(p, n); }
+inline cudaError_t lfHostAlloc(void** p, size_t n, unsigned int flags) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaHostAlloc(p, n, flags); }
 inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaFreeHost(p); }
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
@@ -803,57 +805,245 @@ inline void writeNpy(const std::string& path, const std::vector<float>& data, co
   fwrite(data.data(), sizeof(float), data.size(), f);
   closeNpy(f, path);
 }
-// Stream a C-order float32 .npy file directly into device memory in fixed 16 MiB chunks so peak host RAM stays O(1).
+// Strip trailing .pdb / .cif extension to obtain the output prefix stem.
+inline std::string outStem(const std::string& out) {
+  return out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
+    ? out.substr(0, out.size() - 4) : out;
+}
+// Double-buffered pinned host staging for O(1)-RAM overlapped disk I/O + PCIe DMA (.npy export and import).
+struct NpyPinnedPair {
+  void* ptr[2] = {nullptr, nullptr};
+  bool pinned = false;
+  cudaStream_t stream = nullptr;
+  bool active = false;
+  NpyPinnedPair() = default;
+  NpyPinnedPair(const NpyPinnedPair&) = delete;
+  NpyPinnedPair& operator=(const NpyPinnedPair&) = delete;
+  NpyPinnedPair(NpyPinnedPair&&) = delete;
+  NpyPinnedPair& operator=(NpyPinnedPair&&) = delete;
+  bool alloc(size_t slotBytes, unsigned int flags, cudaStream_t s, int slots = 2) {
+    stream = s;
+    const int n = slots < 2 ? 1 : 2;
+    if (lfHostAlloc(&ptr[0], slotBytes, flags) == cudaSuccess) {
+      if (n == 1 || lfHostAlloc(&ptr[1], slotBytes, flags) == cudaSuccess) {
+        pinned = true;
+        return true;
+      }
+      cudaGetLastError();
+      lfFreeHost(ptr[0]); ptr[0] = nullptr;
+    } else {
+      cudaGetLastError();
+    }
+    ptr[0] = malloc(slotBytes);
+    ptr[1] = n == 2 ? malloc(slotBytes) : nullptr;
+    if (!ptr[0] || (n == 2 && !ptr[1])) {
+      free(ptr[0]); free(ptr[1]);
+      ptr[0] = ptr[1] = nullptr;
+      return false;
+    }
+    return true;
+  }
+  ~NpyPinnedPair() {
+    if (active) cudaStreamSynchronize(stream);
+    for (int i = 0; i < 2; ++i) {
+      if (!ptr[i]) continue;
+      if (pinned) lfFreeHost(ptr[i]); else free(ptr[i]);
+      ptr[i] = nullptr;
+    }
+  }
+};
+struct NpyEventPair {
+  cudaEvent_t ev[2] = {nullptr, nullptr};
+  explicit NpyEventPair(int slots = 2) {
+    const int n = slots < 2 ? 1 : 2;
+    for (int i = 0; i < n; ++i) CK(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
+  }
+  NpyEventPair(const NpyEventPair&) = delete;
+  NpyEventPair& operator=(const NpyEventPair&) = delete;
+  ~NpyEventPair() {
+    for (int i = 0; i < 2; ++i) if (ev[i]) cudaEventDestroy(ev[i]);
+  }
+};
+inline float npyToFloat(float v) { return v; }
+inline float npyToFloat(__nv_bfloat16 v) { return __bfloat162float(v); }
+inline float npyToFloat(__half v) { return __half2float(v); }
+// Stream a device tensor directly to a C-order float32 .npy file using double-buffered pinned host memory.
+// Supports float32, __nv_bfloat16, or __half device storage (widening on host overlapped with D2H DMA and fwrite).
+template <class SrcT = float>
+inline void writeNpyFromDevice(const std::string& path, const void* devSrc, const std::vector<size_t>& shape,
+                               cudaStream_t stream = STREAM) {
+  size_t total = 1;
+  for (size_t d : shape) {
+    if (d && total > SIZE_MAX / d) lfFailJob("shape overflow writing " + path);
+    total *= d;
+  }
+  FILE* f = openNpy(path, shape);
+  struct FileGuard { FILE* f; ~FileGuard() { if (f) fclose(f); } } fg{f};
+  if (total == 0) { fg.f = nullptr; closeNpy(f, path); return; }
+  constexpr size_t kChunk = 2u << 20;  // 2M elements/slot (16 MiB total for fp32, 8 MiB for bf16/fp16)
+  const size_t slotElems = std::min(total, kChunk);
+  const int slots = total > slotElems ? 2 : 1;
+  NpyPinnedPair stage;
+  if (!stage.alloc(slotElems * sizeof(SrcT), cudaHostAllocDefault, stream, slots)) {
+    lfFailJob("out of host memory writing " + path);
+  }
+  NpyEventPair ev(slots);
+  std::vector<float> widened;
+  if constexpr (!std::is_same_v<SrcT, float>) widened.resize(slotElems);
+  const auto* src = reinterpret_cast<const SrcT*>(devSrc);
+  size_t first = std::min(slotElems, total);
+  stage.active = true;
+  CK(cudaMemcpyAsync(stage.ptr[0], src, first * sizeof(SrcT), cudaMemcpyDeviceToHost, stream));
+  CK(cudaEventRecord(ev.ev[0], stream));
+  size_t offset = 0;
+  int cur = 0;
+  bool writeOk = true;
+  while (offset < total) {
+    const size_t want = std::min(slotElems, total - offset);
+    const size_t nextOff = offset + want;
+    const int nxt = cur ^ 1;
+    if (nextOff < total) {
+      const size_t nextWant = std::min(slotElems, total - nextOff);
+      CK(cudaMemcpyAsync(stage.ptr[nxt], src + nextOff, nextWant * sizeof(SrcT), cudaMemcpyDeviceToHost, stream));
+      CK(cudaEventRecord(ev.ev[nxt], stream));
+    }
+    CK(cudaEventSynchronize(ev.ev[cur]));
+    size_t written = 0;
+    if constexpr (std::is_same_v<SrcT, float>) {
+      written = fwrite(stage.ptr[cur], sizeof(float), want, f);
+    } else {
+      const auto* h = reinterpret_cast<const SrcT*>(stage.ptr[cur]);
+      for (size_t i = 0; i < want; ++i) widened[i] = npyToFloat(h[i]);
+      written = fwrite(widened.data(), sizeof(float), want, f);
+    }
+    if (written != want) { writeOk = false; break; }
+    offset = nextOff;
+    cur = nxt;
+  }
+  if (!writeOk) {
+    cudaStreamSynchronize(stream);
+    stage.active = false;
+    fg.f = nullptr;
+    fclose(f);
+    lfFailJob("cannot finish writing " + path);
+  }
+  stage.active = false;
+  fg.f = nullptr;
+  closeNpy(f, path);
+}
+// Stream a C-order float32 .npy file directly into device memory using double-buffered pinned DMA.
 inline bool readNpyToDevice(const std::string& path, float* dst, const std::vector<size_t>& expectedShape,
                             cudaStream_t stream = STREAM) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) { fprintf(stderr, "cannot open %s\n", path.c_str()); return false; }
+  struct FileGuard { FILE* f; ~FileGuard() { if (f) fclose(f); } } fg{f};
   unsigned char magic[8];
   if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "\x93NUMPY", 6) != 0) {
-    fprintf(stderr, "%s: not a .npy file\n", path.c_str()); fclose(f); return false;
+    fprintf(stderr, "%s: not a .npy file\n", path.c_str()); return false;
   }
   uint32_t headerLen = 0;
-  if (magic[6] == 1) {
+  if (magic[6] == 1 && magic[7] == 0) {
     uint16_t h16 = 0;
-    if (fread(&h16, 2, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+    if (fread(&h16, 2, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); return false; }
     headerLen = h16;
-  } else if (magic[6] == 2 || magic[6] == 3) {
-    if (fread(&headerLen, 4, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+  } else if ((magic[6] == 2 || magic[6] == 3) && magic[7] == 0) {
+    if (fread(&headerLen, 4, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); return false; }
   } else {
     fprintf(stderr, "%s: unsupported .npy version %u.%u\n", path.c_str(), (unsigned)magic[6], (unsigned)magic[7]);
-    fclose(f); return false;
+    return false;
+  }
+  constexpr uint32_t kMaxHeader = 1u << 20;
+  if (headerLen == 0 || headerLen > kMaxHeader) {
+    fprintf(stderr, "%s: invalid .npy header length %u\n", path.c_str(), headerLen); return false;
   }
   std::string hdr(headerLen, '\0');
   if (fread(hdr.data(), 1, headerLen, f) != headerLen) {
-    fprintf(stderr, "%s: truncated header\n", path.c_str()); fclose(f); return false;
+    fprintf(stderr, "%s: truncated header\n", path.c_str()); return false;
   }
-  const bool f32 = hdr.find("'<f4'") != std::string::npos || hdr.find("\"<f4\"") != std::string::npos ||
-                   hdr.find("'=f4'") != std::string::npos || hdr.find("\"=f4\"") != std::string::npos ||
-                   hdr.find("'|f4'") != std::string::npos || hdr.find("\"|f4\"") != std::string::npos;
-  if (!f32) {
-    fprintf(stderr, "%s: expected float32 (<f4) .npy, got header: %s\n", path.c_str(), hdr.c_str());
-    fclose(f); return false;
+  // Structural Python dict parser for .npy header: {'descr': '<f4', 'fortran_order': False, 'shape': (...)}
+  size_t pos = 0;
+  auto skipWs = [&] { while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t' || hdr[pos] == '\r' || hdr[pos] == '\n')) ++pos; };
+  auto parseStr = [&](std::string& out) -> bool {
+    skipWs();
+    if (pos >= hdr.size() || (hdr[pos] != '\'' && hdr[pos] != '"')) return false;
+    char q = hdr[pos++];
+    out.clear();
+    while (pos < hdr.size() && hdr[pos] != q) {
+      if (hdr[pos] == '\\' && pos + 1 < hdr.size()) ++pos;
+      out.push_back(hdr[pos++]);
+    }
+    if (pos >= hdr.size() || hdr[pos] != q) return false;
+    ++pos;
+    return true;
+  };
+  skipWs();
+  if (pos >= hdr.size() || hdr[pos++] != '{') {
+    fprintf(stderr, "%s: malformed .npy header\n", path.c_str()); return false;
   }
-  if (hdr.find("'fortran_order': False") == std::string::npos && hdr.find("\"fortran_order\": False") == std::string::npos) {
-    fprintf(stderr, "%s: expected C-order (fortran_order: False) .npy\n", path.c_str()); fclose(f); return false;
-  }
-  size_t sp = hdr.find("'shape'");
-  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-  size_t lp = sp == std::string::npos ? std::string::npos : hdr.find('(', sp);
-  size_t rp = lp == std::string::npos ? std::string::npos : hdr.find(')', lp);
-  if (lp == std::string::npos || rp == std::string::npos) {
-    fprintf(stderr, "%s: cannot parse shape from header\n", path.c_str()); fclose(f); return false;
-  }
+  bool seenDescr = false, seenOrder = false, seenShape = false;
+  std::string descr;
+  bool fortranOrder = true;
   std::vector<size_t> got;
-  std::string body = hdr.substr(lp + 1, rp - lp - 1);
-  for (size_t pos = 0; pos < body.size(); ) {
-    while (pos < body.size() && (body[pos] == ' ' || body[pos] == ',' || body[pos] == '\t')) ++pos;
-    if (pos >= body.size()) break;
-    char* end = nullptr;
-    unsigned long long d = strtoull(body.c_str() + pos, &end, 10);
-    if (end == body.c_str() + pos) { fprintf(stderr, "%s: invalid shape tuple\n", path.c_str()); fclose(f); return false; }
-    got.push_back((size_t)d);
-    pos = (size_t)(end - body.c_str());
+  for (;;) {
+    skipWs();
+    if (pos < hdr.size() && hdr[pos] == '}') { ++pos; break; }
+    std::string key;
+    if (!parseStr(key)) { fprintf(stderr, "%s: malformed .npy header key\n", path.c_str()); return false; }
+    skipWs();
+    if (pos >= hdr.size() || hdr[pos++] != ':') { fprintf(stderr, "%s: malformed .npy header\n", path.c_str()); return false; }
+    skipWs();
+    if (key == "descr") {
+      if (seenDescr || !parseStr(descr)) { fprintf(stderr, "%s: invalid descr in .npy header\n", path.c_str()); return false; }
+      seenDescr = true;
+    } else if (key == "fortran_order") {
+      if (seenOrder) { fprintf(stderr, "%s: duplicate fortran_order in .npy header\n", path.c_str()); return false; }
+      if (hdr.compare(pos, 5, "False") == 0) { fortranOrder = false; pos += 5; }
+      else if (hdr.compare(pos, 4, "True") == 0) { fortranOrder = true; pos += 4; }
+      else { fprintf(stderr, "%s: invalid fortran_order in .npy header\n", path.c_str()); return false; }
+      seenOrder = true;
+    } else if (key == "shape") {
+      if (seenShape || pos >= hdr.size() || hdr[pos++] != '(') {
+        fprintf(stderr, "%s: invalid shape in .npy header\n", path.c_str()); return false;
+      }
+      got.clear();
+      for (;;) {
+        skipWs();
+        if (pos < hdr.size() && hdr[pos] == ')') { ++pos; break; }
+        if (pos >= hdr.size() || hdr[pos] < '0' || hdr[pos] > '9') {
+          fprintf(stderr, "%s: invalid shape tuple\n", path.c_str()); return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long d = strtoull(hdr.c_str() + pos, &end, 10);
+        if (errno == ERANGE || end == hdr.c_str() + pos || static_cast<unsigned long long>(static_cast<size_t>(d)) != d) {
+          fprintf(stderr, "%s: shape dimension overflow\n", path.c_str()); return false;
+        }
+        got.push_back((size_t)d);
+        pos = (size_t)(end - hdr.c_str());
+        skipWs();
+        if (pos < hdr.size() && hdr[pos] == ',') { ++pos; continue; }
+        if (pos < hdr.size() && hdr[pos] == ')') { ++pos; break; }
+        fprintf(stderr, "%s: invalid shape tuple\n", path.c_str()); return false;
+      }
+      seenShape = true;
+    } else {
+      fprintf(stderr, "%s: unexpected key '%s' in .npy header\n", path.c_str(), key.c_str()); return false;
+    }
+    skipWs();
+    if (pos < hdr.size() && hdr[pos] == ',') { ++pos; continue; }
+    if (pos < hdr.size() && hdr[pos] == '}') { ++pos; break; }
+    fprintf(stderr, "%s: malformed .npy header\n", path.c_str()); return false;
+  }
+  skipWs();
+  if (pos != hdr.size() || !seenDescr || !seenOrder || !seenShape) {
+    fprintf(stderr, "%s: incomplete or malformed .npy header\n", path.c_str()); return false;
+  }
+  if (descr != "<f4" && descr != "=f4") {
+    fprintf(stderr, "%s: expected float32 (<f4) .npy, got descr '%s'\n", path.c_str(), descr.c_str());
+    return false;
+  }
+  if (fortranOrder) {
+    fprintf(stderr, "%s: expected C-order (fortran_order: False) .npy\n", path.c_str()); return false;
   }
   if (got != expectedShape) {
     auto fmt = [](const std::vector<size_t>& v) {
@@ -862,32 +1052,52 @@ inline bool readNpyToDevice(const std::string& path, float* dst, const std::vect
       return r + ")";
     };
     fprintf(stderr, "%s: shape mismatch, got %s expected %s\n", path.c_str(), fmt(got).c_str(), fmt(expectedShape).c_str());
-    fclose(f); return false;
+    return false;
   }
   size_t total = 1;
   for (size_t d : expectedShape) {
-    if (d && total > SIZE_MAX / d) { fprintf(stderr, "%s: shape overflow\n", path.c_str()); fclose(f); return false; }
+    if (d && total > SIZE_MAX / d) { fprintf(stderr, "%s: shape overflow\n", path.c_str()); return false; }
     total *= d;
   }
-  constexpr size_t kChunk = 4u << 20;  // 4M floats = 16 MiB
-  std::vector<float> buf(std::min(total, kChunk));
+  if (total == 0) {
+    if (fgetc(f) != EOF) { fprintf(stderr, "%s: unexpected trailing bytes after 0 floats\n", path.c_str()); return false; }
+    return true;
+  }
+  constexpr size_t kChunk = 2u << 20;  // 2M floats/slot = 16 MiB total double-buffered pinned host RAM
+  const size_t slotElems = std::min(total, kChunk);
+  const int slots = total > slotElems ? 2 : 1;
+  NpyPinnedPair stage;
+  if (!stage.alloc(slotElems * sizeof(float), cudaHostAllocDefault, stream, slots)) {
+    fprintf(stderr, "%s: out of host memory\n", path.c_str()); return false;
+  }
+  NpyEventPair ev(slots);
+  bool used[2] = {false, false};
   size_t offset = 0;
+  int slot = 0;
+  bool readOk = true;
+  stage.active = true;
   while (offset < total) {
-    size_t want = std::min(buf.size(), total - offset);
-    size_t gotN = fread(buf.data(), sizeof(float), want, f);
+    if (used[slot]) CK(cudaEventSynchronize(ev.ev[slot]));
+    const size_t want = std::min(slotElems, total - offset);
+    const size_t gotN = fread(stage.ptr[slot], sizeof(float), want, f);
     if (gotN != want) {
       fprintf(stderr, "%s: truncated data (read %zu of %zu floats)\n", path.c_str(), offset + gotN, total);
-      fclose(f); return false;
+      readOk = false;
+      break;
     }
-    CK(cudaMemcpyAsync(dst + offset, buf.data(), want * sizeof(float), cudaMemcpyHostToDevice, stream));
-    CK(cudaStreamSynchronize(stream));
+    CK(cudaMemcpyAsync(dst + offset, stage.ptr[slot], want * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CK(cudaEventRecord(ev.ev[slot], stream));
+    used[slot] = true;
     offset += want;
+    slot ^= 1;
   }
+  for (int i = 0; i < 2; ++i) if (used[i]) CK(cudaEventSynchronize(ev.ev[i]));
+  stage.active = false;
+  if (!readOk) return false;
   if (fgetc(f) != EOF) {
     fprintf(stderr, "%s: unexpected trailing bytes after %zu floats\n", path.c_str(), total);
-    fclose(f); return false;
+    return false;
   }
-  fclose(f);
   return true;
 }
 // ---------------------------------------------------------------- af3-any-model's published blobs
