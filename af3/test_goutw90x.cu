@@ -165,7 +165,8 @@ static int transposeConsistent(int n, int sms) {
 // E4M3 operands. Same exact-integer trick: {0,+-1} is exactly representable in e4m3 too, and the f32
 // accumulation of small integers is exact, so bit equality is still the right demand. The TMA boxes
 // differ: a 128-byte swizzle row is 128 e4m3 elements, not 64 f16 ones.
-template <int C, int WD, int RG, int STG, bool WRES = true, int WBUF = 0>
+template <int C, int WD, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1, bool BOUS = false,
+          bool NDIV = false>
 static int exactE8(int n, int sms, int tr) {
   const size_t rows = (size_t)n * n;
   uint64_t s = 4242 + C + tr; auto u = [&] { s = s * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(s >> 33); };
@@ -180,7 +181,7 @@ static int exactE8(int n, int sms, int tr) {
   cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
   cudaMemcpy(ob, hob.data(), C * 4, cudaMemcpyHostToDevice);
   cudaMemcpy(pr, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice);
-  using L = goutw90::LayW<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF>;
+  using L = goutw90::LayW<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP>;
   goutw90::Params p{};
   p.mx = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x, {(uint64_t)WD, rows, 1}, {(uint64_t)WD, rows * WD}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pr, {(uint64_t)C, (uint64_t)n, (uint64_t)n}, {(uint64_t)C * 2, (uint64_t)n * C * 2},
@@ -189,8 +190,8 @@ static int exactE8(int n, int sms, int tr) {
   p.ob = ob; p.n = n; p.a0 = 0; p.tilesRow = (n + 63) / 64; p.tiles = n * p.tilesRow; p.tr = (bool)tr;
   static bool at = false;
   if (WBUF) printf("   [shared] C=%-4d Wd=%-4d RG=%d WBUF=%d  smem %7d  warps/SM %2d\n", C, WD, RG, WBUF, (int)L::SMEM, 4 * RG);
-  lf_tu::setSmemOnce((goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF>), at, (size_t)L::SMEM, "goutw90K<e4m3>");
-  goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF><<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
+  lf_tu::setSmemOnce((goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP, BOUS, NDIV>), at, (size_t)L::SMEM, "goutw90K<e4m3>");
+  goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP, BOUS, NDIV><<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
   cudaStreamSynchronize(cudaStreamPerThread);
   if (cudaError_t e = cudaGetLastError()) { printf("e4m3 C=%-4d tr=%d CUDA %s\n", C, tr, cudaGetErrorString(e)); return 1; }
   std::vector<__nv_bfloat16> got(hp.size());
@@ -268,6 +269,54 @@ int main(int argc, char** argv) {
   bad += exactE8<320, 320, 4, 1, false, 1>(n + 64, sms, 0);
   bad += exactE8<448, 448, 3, 1, false, 1>(n + 64, sms, 0);   // Mol-1's dominant width, padded to 384
   bad += exactE8<448, 448, 1, 1, false>(n, sms, 0);
+  printf("\n-- split ring: one slab a stage, a barrier each (WBUF == KSP) --\n");
+  bad += exactE8<256, 256, 3, 1, false, 2, 2>(n, sms, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4>(n, sms, 0);
+  bad += exactE8<512, 512, 3, 1, false, 4, 4>(n, sms, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4>(n + 64, sms, 0);
+  bad += exactE8<512, 512, 2, 1, false, 2, 2>(n, sms, 0);
+
+  // Boustrophedon. The reversal only pays from the SECOND row tile a CTA runs, so a grid wide
+  // enough to give every CTA a single tile would pass these vacuously - the small sms below is
+  // the point of the cases, not an accident. At n=128 the tile count is n*ceil(n/64) = 256, so
+  // sms=4 with RG=3 gives a stride of 12 and 22 iterations a CTA: 21 tile boundaries, each one a
+  // reuse, and the odd iterations walk the column blocks backwards.
+  printf("\n-- boustrophedon: reversed column walk, weight reused across the tile boundary --\n");
+  bad += exactE8<320, 320, 4, 1, false, 1, 1, true>(n, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true>(n, 4, 0);
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, true>(n, 4, 0);
+  bad += exactE8<320, 320, 4, 1, false, 1, 1, true>(n + 64, 4, 0);   // + a dry trailing warpgroup
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true>(n + 64, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true>(n, 4, 1);        // + the transposed store
+  bad += exactE8<320, 320, 4, 1, false, 1, 1, true>(n, 1, 0);        // one CTA, many reuses
+  // the same shapes with the walk NOT reversed, same small grid: isolates the reversal itself
+  bad += exactE8<320, 320, 4, 1, false, 1, 1, false>(n, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false>(n, 4, 0);
+
+  // Undivergent MMA: a dry warpgroup runs the wgmma too and drops the result. The cases that
+  // matter are the ones with a dry warpgroup (n + 64) and a small grid, since that is the only
+  // time a warpgroup is dry at all.
+  printf("\n-- undivergent MMA: every warpgroup multiplies, dry ones included --\n");
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(n, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(n + 64, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true,  true>(n + 64, 4, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true,  true>(n, 4, 1);
+  bad += exactE8<512, 512, 3, 1, false, 4, 4, true,  true>(n + 64, 4, 0);
+
+  // KITE's final-round coverage (issue 5 #8103065911). The cases above do exercise a dry
+  // warpgroup, but NOT the parity production ends on. For a whole 448 launch at RG=3 on 132 SMs
+  // the last round holding inactive warpgroups is k = floor((tiles-1)/(3*G)): n=800 gives k=26
+  // with two live groups and n=1000 gives k=40 with one, and BOTH re-wait panel 0 on parity 0.
+  // At the test grid G=4 the n=64 and n=128 cases end at k=5 and k=21, both one live group on
+  // panel 3, parity 1 - the other parity. These two one-CTA cases end at k=20 with one and two
+  // live groups and so reach the parity a real launch ends on; four first-round fills and three
+  // a round after make the retained wait parity (3*k)&1.
+  printf("\n-- final-round parity a whole launch ends on (KITE #8103065911) --\n");
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true, true>(61, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true, true>(62, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(61, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(62, 1, 0);
+
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);

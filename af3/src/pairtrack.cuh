@@ -3837,7 +3837,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // not fit at that width (TILE 49,152 against 320's 40,960) so it caps at twelve
           // warps per SM instead of sixteen. 512 is untested - our inputs are not featurised
           // for OpenDDE - and stays out until it has a number.
-          if (!trOutChunk && Wd == C && (C == 256 || C == 320) && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
+          // 448 is admitted only when LF_GW448 is set: an experiment switch, off by default, so a
+          // stock build is byte-for-byte the shipped gate. Even with it set, goutwE8 has no 448
+          // arm unless LF_GOUTW_SPLIT names one, so the default of both is still cuBLAS.
+          static const bool gw448 = [] { const char* e = std::getenv("LF_GW448"); return e && *e && *e != '0'; }();
+          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || (C == 448 && gw448)) && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
