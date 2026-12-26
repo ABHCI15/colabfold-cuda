@@ -8,11 +8,14 @@
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -46,24 +49,31 @@ inline Alignment readA3m(const std::string& path) {
     if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2[\t ]card1,card2"
       if (a.rows.empty() && !inRecord && !sawHeader) {
         sawHeader = true;
+        auto parsePosList = [](const char*& p, std::vector<int>& out) -> bool {
+          out.clear();
+          for (;;) {
+            if (*p < '0' || *p > '9') return false;
+            errno = 0;
+            char* end = nullptr;
+            long val = strtol(p, &end, 10);
+            if (end == p || errno == ERANGE || val <= 0 || val > INT_MAX) return false;
+            out.push_back((int)val);
+            p = end;
+            if (*p == ',') { ++p; continue; }
+            return *p == '\0' || *p == ' ' || *p == '\t';
+          }
+        };
         const char* p = line.c_str() + 1;
-        while (*p && *p != ' ' && *p != '\t') {
-          char* end = nullptr;
-          int n = (int)strtol(p, &end, 10);
-          if (end == p) break;
-          if (n > 0) lens.push_back(n);
-          p = end;
-          if (*p == ',') ++p; else break;
+        bool ok = parsePosList(p, lens);
+        if (ok) {
+          while (*p == ' ' || *p == '\t') ++p;
+          if (*p) {
+            ok = parsePosList(p, cards) && cards.size() == lens.size();
+            while (ok && (*p == ' ' || *p == '\t')) ++p;
+            if (*p) ok = false;
+          }
         }
-        while (*p == ' ' || *p == '\t') ++p;
-        while (*p && *p != ' ' && *p != '\t') {
-          char* end = nullptr;
-          int c = (int)strtol(p, &end, 10);
-          if (end == p) break;
-          if (c > 0) cards.push_back(c);
-          p = end;
-          if (*p == ',') ++p; else break;
-        }
+        if (!ok) { lens.clear(); cards.clear(); }
       }
       continue;
     }
@@ -77,13 +87,41 @@ inline Alignment readA3m(const std::string& path) {
   if (a.rows.empty() || a.rows[0].empty()) { fprintf(stderr, "%s holds no non-empty query sequence\n", path.c_str()); lfExit(1); }
   // Where each chain after the first starts. ColabFold's own rows hold every distinct chain once whatever the header's copies
   // say (msa_to_str); an alignment written out copy by copy is told by its length
-  size_t whole = 0;
-  for (size_t i = 0; i < lens.size(); ++i) whole += (size_t)lens[i] * (i < cards.size() ? cards[i] : 1);
-  const bool copied = whole == a.rows[0].size();
-  int at = 0;
-  for (size_t i = 0; i < lens.size(); ++i)
-    for (int k = 0; k < (copied && i < cards.size() ? cards[i] : 1); ++k, at += lens[i])
-      if (at > 0) a.chainBreaks.push_back(at);
+  const size_t L = a.rows[0].size();
+  if (!lens.empty()) {
+    auto checkedAdd = [](size_t& acc, size_t v) {
+      if (v > std::numeric_limits<size_t>::max() - acc) return false;
+      acc += v;
+      return true;
+    };
+    auto checkedMul = [](size_t x, size_t y, size_t& out) {
+      if (x != 0 && y > std::numeric_limits<size_t>::max() / x) return false;
+      out = x * y;
+      return true;
+    };
+    size_t singleSum = 0, whole = 0;
+    bool singleOk = true, wholeOk = !cards.empty();
+    for (size_t i = 0; i < lens.size(); ++i) {
+      const size_t len = (size_t)lens[i];
+      singleOk = singleOk && checkedAdd(singleSum, len);
+      if (wholeOk) {
+        size_t prod = 0;
+        wholeOk = checkedMul(len, (size_t)cards[i], prod) && checkedAdd(whole, prod);
+      }
+    }
+    const bool copied = wholeOk && whole == L;
+    const bool distinct = singleOk && singleSum == L;
+    if (copied || distinct) {
+      size_t at = 0;
+      for (size_t i = 0; i < lens.size(); ++i) {
+        const int reps = copied ? cards[i] : 1;
+        for (int k = 0; k < reps; ++k) {
+          if (at > 0 && at < L && at <= (size_t)INT_MAX) a.chainBreaks.push_back((int)at);
+          at += (size_t)lens[i];
+        }
+      }
+    }
+  }
   return a;
 }
 
@@ -124,11 +162,13 @@ struct RowPercent {
 // greedy stage does the selecting, and a redundancy cut before it is quadratic in the depth (10,836 rows of 1TIM's
 // 16,469 kept, 134 s in numpy)
 inline std::vector<int> filterRows(const std::vector<std::string>& rows, RowPercent cov, RowPercent qid) {
+  if (rows.empty()) return {};
   const int n = (int)rows.size(), L = (int)rows[0].size();
   const std::string& q = rows[0];
   std::vector<int> keep{0};
   for (int k = 1; k < n; ++k) {
     const std::string& s = rows[k];
+    if (s.size() != q.size()) continue;
     int nongap = 0, same = 0;
     for (int i = 0; i < L; ++i) {
       if (s[i] == '-') continue;
