@@ -222,11 +222,11 @@ SAMPLES_CASES = ("6mrr", "1brs-complex")
 def samples_arm():
     """--samples=N against the one-sample fold: what a sample must keep whatever N is, and whatever process folds it."""
     sys.path.insert(0, os.path.dirname(HERE))
-    from served import batch_arm as batch, served, split, weights
+    from served import batch_arm as batch, same_bytes, served, split, weights
     os.makedirs(TMP, exist_ok=True)
     problems = []
     side = lambda pdb: [pdb, pdb[:-4] + "_confidences.json", pdb[:-4] + "_summary_confidences.json"]
-    same = lambda a, b: all(os.path.exists(x) and os.path.exists(y) and open(x, "rb").read() == open(y, "rb").read()
+    same = lambda a, b: all(os.path.exists(x) and os.path.exists(y) and same_bytes(x, y)
                             for x, y in zip(side(a), side(b)))
     sample = lambda pdb, k: pdb[:-4] + f"_sample{k}.pdb"
     # the samples are one batch, and cuBLAS picks its kernels by the batch's rows: across N a sample moves by rounding
