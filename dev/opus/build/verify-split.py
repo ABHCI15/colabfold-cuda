@@ -170,6 +170,29 @@ def check_header_order(tmp):
         check(True)
 
 
+def check_scan(folder):
+    """A non-owner cannot stand in for a missing entry, even with a successful exit."""
+    from unittest.mock import patch
+
+    scan = runpy.run_path(str(script))["scan"]
+    (folder / "part1.syms").write_text("_Z1av\n_Z1bv\n")
+    with patch.object(sp, "Popen") as popen:
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        for probe in (False, True):
+            proc.stdout = [b"Function : _Z1av\n", b"Function : _Z1cv\n", b"c[0x3]\n"]
+            try:
+                scan(folder, 1, probe)
+            except ValueError as exc:
+                if "_Z1bv" not in str(exc):
+                    raise
+            else:
+                raise RuntimeError("Missing assigned kernel passed the scan")
+            proc.stdout.extend([b"Function : _Z1bv\n", b"c[0x4]\n"])
+            if scan(folder, 1, probe) != {"_Z1bv"}:
+                raise RuntimeError("Incorrect device-global ownership")
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -228,6 +251,7 @@ def test():
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
         check_header_order(tmp.resolve())
+        check_scan(tmp)
         src = tmp / "input"
         p = src / "af3/src"
         for name in ("af3/src", "cpp/featurise", "ef2/src", "af2/src", "plm"):
@@ -288,7 +312,7 @@ void launch(Param a) {
         if (same / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
             raise RuntimeError("Different pin set")
 
-        def instructions(root):
+        def instructions(root, count=12):
             text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
             result = {}
             for part in text.split("Function : ")[1:]:
@@ -297,8 +321,8 @@ void launch(Param a) {
                 if not body or len(body) % 2 or name in result:
                     raise RuntimeError("Bad instruction sequence for " + name)
                 result[name] = tuple(body)
-            if len(result) != 12:
-                raise RuntimeError("Expected 12 CUDA functions")
+            if len(result) != count:
+                raise RuntimeError(f"Expected {count} CUDA functions")
             return result
 
         discovery = tmp / "discovery"
@@ -373,6 +397,35 @@ void launch(Param a) {
             raise RuntimeError("Need to discard stale assignment")
         if "13 template declarations" not in call("--replay", changed):
             raise RuntimeError("New specialization was skipped")
+
+        # demo<3> was pinned. Its new sibling demo<12> also uses the device global.
+        added = (p / "af3.cu").read_text().replace("C==3", "C==3 || C==12")
+        (p / "af3.cu").write_text(added)
+        hints.write_bytes(exported)
+        family = tmp / "family.json"
+        family.write_bytes(sp.check_output([sys.executable, "-B", here / "export-family.py", base]))
+        reference = None
+        for label, args, expected in (
+            ("plain", [], [0, 2]),
+            ("text", ["--pin-hints", hints], [1, 2]),
+            ("family", ["--family-hints", family], [2]),
+        ):
+            slot = tmp / ("fresh-" + label)
+            out = call(*opts, "--slot", slot, *args)
+            counts = re.findall(r"13 template declarations, (\d+) assigned to main", out)
+            if list(map(int, counts)) != expected or out.count("Repeating with") != len(expected) - 1:
+                raise RuntimeError(f"Unexpected {label} placement or retries\n{out}")
+            if label == "family" and out.count("Compiled part") != 3:
+                raise RuntimeError("Expected a single complete object pass with family hints")
+            call("--replay", slot)
+            main = (slot / ".sp/part0.syms").read_text()
+            if set(re.findall(r"demoILi(\d+)E", main)) != {"3", "12"}:
+                raise RuntimeError(f"Unexpected {label} owners: {main}")
+            image = instructions(slot, 13)
+            if reference is not None and image != reference:
+                raise RuntimeError(f"Different linked instructions with {label} hints")
+            reference = image
+        print("Family hints avoided a retry. All three replays and 13 linked instruction sequences match.")
 
         # CRC32 assigns demo<8> and <9> to one part and <10> to the other.
         for label, added, expected in [
