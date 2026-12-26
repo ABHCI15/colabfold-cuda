@@ -2632,8 +2632,13 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   auto go2 = [&](auto pt, auto H) {
     if constexpr (NG && std::is_same_v<decltype(pt), P16>) if (noGate) {
 #if LF_GRID_IN_P12
-      if constexpr (V16 && !decltype(H)::value)
+      if constexpr (V16 && !decltype(H)::value) {
+#if LF_GRID_IN_P12_Q16
+        if (vt16 && gp12::run(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs)) { if (GRID_Q8.qs != 0.f) GRID_Q8.done = true; return; }
+#else
         if (vt16 && GRID_Q8.qs != 0.f && gp12::run(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs)) { GRID_Q8.done = true; return; }
+#endif
+      }
 #endif
       if constexpr (V16) if (vt16) { go1(pt, H, T{}, T{}); return; }
       go1(pt, H, F{}, T{});
