@@ -28,8 +28,16 @@ inline float pdbRoundFast(float v) {
   return (float)(std::nearbyint((double)v * 1000.0) / 1000.0);
 }
 
-inline uint64_t cellKey64(long a, long b, long c) {
-  return ((uint64_t)(a & 0x1FFFFF) << 42) | ((uint64_t)(b & 0x1FFFFF) << 21) | (uint64_t)(c & 0x1FFFFF);
+inline int64_t cellCoord(float v, float w) {
+  constexpr double kMaxCell = 1e15;
+  const double q = std::floor((double)v / (double)w);
+  if (q >= kMaxCell) return (int64_t)kMaxCell;
+  if (q <= -kMaxCell) return -(int64_t)kMaxCell;
+  return (int64_t)q;
+}
+
+inline uint64_t cellKey64(int64_t a, int64_t b, int64_t c) {
+  return (((uint64_t)a & 0x1FFFFFULL) << 42) | (((uint64_t)b & 0x1FFFFFULL) << 21) | ((uint64_t)c & 0x1FFFFFULL);
 }
 
 inline uint32_t hashKey64(uint64_t k) {
@@ -56,13 +64,15 @@ AF3_HOST_O3 inline bool hasClashFast(const std::vector<ScoreAtom>& atoms, const 
   if (!n) return false;
   const float R = 1.1f;
   const double R2 = (double)R * R;
-  auto cell = [&](float v) { return (long)std::floor(v / R); };
+  auto finitePt = [](const P& p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+  auto cell = [&](float v) { return cellCoord(v, R); };
   int hSize = 1;
   while (hSize < n * 2) hSize <<= 1;
   const uint32_t hMask = (uint32_t)(hSize - 1);
   std::vector<uint64_t> cellKey(hSize, ~0ULL);
   std::vector<int> head(hSize, -1), next(n, -1);
   for (int i = 0; i < n; ++i) {
+    if (!finitePt(pts[i])) continue;
     const uint64_t k = cellKey64(cell(pts[i].x), cell(pts[i].y), cell(pts[i].z));
     uint32_t h = hashKey64(k) & hMask;
     while (cellKey[h] != ~0ULL && cellKey[h] != k) h = (h + 1) & hMask;
@@ -73,10 +83,11 @@ AF3_HOST_O3 inline bool hasClashFast(const std::vector<ScoreAtom>& atoms, const 
   std::vector<char> clash(n, 0);
   for (int i = 0; i < n; ++i) {
     const P& pi = pts[i];
-    const long cx = cell(pi.x), cy = cell(pi.y), cz = cell(pi.z);
-    for (long dx = -1; dx <= 1 && !clash[i]; ++dx)
-      for (long dy = -1; dy <= 1 && !clash[i]; ++dy)
-        for (long dz = -1; dz <= 1 && !clash[i]; ++dz) {
+    if (!finitePt(pi)) continue;
+    const int64_t cx = cell(pi.x), cy = cell(pi.y), cz = cell(pi.z);
+    for (int64_t dx = -1; dx <= 1 && !clash[i]; ++dx)
+      for (int64_t dy = -1; dy <= 1 && !clash[i]; ++dy)
+        for (int64_t dz = -1; dz <= 1 && !clash[i]; ++dz) {
           const uint64_t k = cellKey64(cx + dx, cy + dy, cz + dz);
           uint32_t h = hashKey64(k) & hMask;
           while (cellKey[h] != ~0ULL && cellKey[h] != k) h = (h + 1) & hMask;
@@ -84,8 +95,9 @@ AF3_HOST_O3 inline bool hasClashFast(const std::vector<ScoreAtom>& atoms, const 
           for (int j = head[h]; j != -1; j = next[j]) {
             const P& pj = pts[j];
             const double ex = (double)pi.x - pj.x, ey = (double)pi.y - pj.y, ez = (double)pi.z - pj.z;
-            if (ex * ex + ey * ey + ez * ez > R2) continue;
-            if (std::abs(pi.seq - pj.seq) > 1 || pi.chain != pj.chain) { clash[i] = 1; break; }
+            const double d2 = ex * ex + ey * ey + ez * ez;
+            if (!(d2 <= R2)) continue;
+            if (std::abs((int64_t)pi.seq - (int64_t)pj.seq) > 1 || pi.chain != pj.chain) { clash[i] = 1; break; }
           }
         }
   }
@@ -196,16 +208,21 @@ AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, 
   }();
 #endif
   const float kWater = 1.4f;
-  auto cell = [&](float v) { return (long)std::floor(v / cellW); };
+  auto finiteAtom = [](const DsspAtom& a) { return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z); };
+  auto cell = [&](float v) { return cellCoord(v, cellW); };
   std::vector<DsspCand> cands;
   cands.reserve(64);
   for (int i = lo; i < hi; ++i) {
     const DsspAtom& a = pts[i];
+    if (!finiteAtom(a)) {
+      surface[i] = 0.f;
+      continue;
+    }
     cands.clear();
-    const long cx = cell(a.x), cy = cell(a.y), cz = cell(a.z);
-    for (long dx = -1; dx <= 1; ++dx)
-      for (long dy = -1; dy <= 1; ++dy)
-        for (long dz = -1; dz <= 1; ++dz) {
+    const int64_t cx = cell(a.x), cy = cell(a.y), cz = cell(a.z);
+    for (int64_t dx = -1; dx <= 1; ++dx)
+      for (int64_t dy = -1; dy <= 1; ++dy)
+        for (int64_t dz = -1; dz <= 1; ++dz) {
           const uint64_t k = cellKey64(cx + dx, cy + dy, cz + dz);
           uint32_t h = hashKey64(k) & hMask;
           while (cellKey[h] != ~0ULL && cellKey[h] != k) h = (h + 1) & hMask;
@@ -319,13 +336,15 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
     }
   const int n = (int)pts.size();
   const float cellW = 2 * (1.87f + kWater);
-  auto cell = [&](float v) { return (long)std::floor(v / cellW); };
+  auto finiteAtom = [](const DsspAtom& a) { return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z); };
+  auto cell = [&](float v) { return cellCoord(v, cellW); };
   int hSize = 1;
   while (hSize < n * 2) hSize <<= 1;
   const uint32_t hMask = (uint32_t)(hSize - 1);
   std::vector<uint64_t> cellKey(hSize, ~0ULL);
   std::vector<int> head(hSize, -1), next(n, -1);
   for (int i = 0; i < n; ++i) {
+    if (!finiteAtom(pts[i])) continue;
     const uint64_t k = cellKey64(cell(pts[i].x), cell(pts[i].y), cell(pts[i].z));
     uint32_t h = hashKey64(k) & hMask;
     while (cellKey[h] != ~0ULL && cellKey[h] != k) h = (h + 1) & hMask;
