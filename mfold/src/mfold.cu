@@ -12,9 +12,8 @@
 //   lp2[i, j] = log P(<p_j> | prefix, <contact>, <p_i>)
 //   P(contact)[i, j] = exp(lp1[i] + lp2[i, j]) + exp(lp1[j] + lp2[j, i])
 //
-// symmetric because the training documents randomise each pair's orientation. So one prefill of 2L + 8 tokens,
-// then ONE batched step of L rows that each append their own <p_i> to the shared cache - the whole model is run
-// twice, not L times.
+// symmetric because the training documents randomise each pair's orientation. The 2L + 8 prefix tokens and
+// the L independent next tokens are all known up front, so their projections can run together in each layer.
 //
 // The document's two nuisances - where the residue numbering starts in the 2000-index ring, and the order of the
 // sequence statements - are randomised per realisation, as they were in training. --ensemble=K averages
@@ -79,7 +78,7 @@ static Prompt buildPrompt(const mfold::Config& c, const std::vector<int>& aa, st
   stmt.push_back({c.tokCTerm, pos[L - 1]});
   for (size_t i = stmt.size(); i > 1; --i) std::swap(stmt[i - 1], stmt[rng() % i]);
   Prompt p;
-  p.ids.reserve(2 * (size_t)L + 8);
+  p.ids.reserve(3 * (size_t)L + 8);      // room to append the candidates after checking the prefix length
   p.ids.push_back(c.tokContactsV1);
   p.ids.push_back(c.tokBeginSequence);
   for (auto& s : stmt) { p.ids.push_back(s.first); p.ids.push_back(s.second); }
@@ -220,6 +219,10 @@ static std::string jsonEscape(const std::string& s) {
   return out;
 }
 
+#ifndef LF_MFOLD_JOINT
+#define LF_MFOLD_JOINT 1
+#endif
+
 // One protein: the prefill, the batched step, the accumulation over realisations, and the two files. Every
 // device buffer comes from the named scratch pool, which grows but is never freed - so folding a second protein in
 // the same process reuses them and pays no allocation.
@@ -228,14 +231,15 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   int L = (int)aa.size();
   int P = 2 * L + 8;                 // the prefix, ending at <contact>
   int cacheRows = P + L;             // the prefix's slots, then one a row of the step
-  size_t kvPerLayer = (size_t)cacheRows * c.kvHeads * c.headDim;
-  float* K = scratch<float>("mfold.K", (size_t)c.layers * kvPerLayer);
-  float* V = scratch<float>("mfold.V", (size_t)c.layers * kvPerLayer);
-  int* ids = scratch<int>("mfold.ids", std::max(P, L));
-  int* limit = scratch<int>("mfold.limit", std::max(P, L));
-  int* own = scratch<int>("mfold.own", L);
-  int* cols = scratch<int>("mfold.cols", L);
-  float* logits = scratch<float>("mfold.logits", (size_t)std::max(P, L) * c.vocab);      // (the prefill writes P rows)
+  const bool joint = LF_MFOLD_JOINT && FAST && c.layers > 0;
+  size_t kv = (size_t)cacheRows * c.kvHeads * c.headDim * (joint ? 1 : c.layers);
+  float* K = scratch<float>("mfold.K", kv);
+  float* V = scratch<float>("mfold.V", kv);
+  int* ids = scratch<int>("mfold.ids", cacheRows);
+  int* limit = scratch<int>("mfold.limit", cacheRows);
+  int* own = scratch<int>("mfold.own", cacheRows);
+  const int* cols = ids + P;      // the candidate ids are also the gather columns
+  float* logits = scratch<float>("mfold.logits", (size_t)(joint ? L + 1 : P) * c.vocab);
   float* lp1 = scratch<float>("mfold.lp1", L);
   float* lp2 = scratch<float>("mfold.lp2", (size_t)L * L);
   float* Pacc = scratch<float>("mfold.Pacc", (size_t)L * L);
@@ -243,27 +247,25 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
 
   std::mt19937_64 rng(seed);
   auto t0 = std::chrono::steady_clock::now();
+  // Only the ids change between realisations. The prefix is causal. Each candidate sees exactly
+  // the P prefix keys and its private slot, never an earlier candidate.
+  std::vector<int> lim(cacheRows, P), ow(cacheRows, -1);
+  for (int r = 0; r < P; ++r) lim[r] = r + 1;
+  for (int r = P; r < cacheRows; ++r) ow[r] = r;
+  CK(cudaMemcpyAsync(limit, lim.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(own, ow.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
   for (int e = 0; e < ensemble; ++e) {
     Prompt pr = buildPrompt(c, aa, rng);
     if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
 
-    // the prefix, causal: row r sees 0..r
-    { std::vector<int> h(P);
-      for (int r = 0; r < P; ++r) h[r] = r + 1;
-      CK(cudaMemcpyAsync(ids, pr.ids.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(limit, h.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
-    mfold::forward(c, ids, P, K, V, cacheRows, 0, limit, nullptr, 0, 1, logits);
-    CK(cudaMemcpyAsync(cols, pr.posToken.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(logits + (size_t)(P - 1) * c.vocab, cols, 1, c.vocab, L, lp1);
-
-    // one step, L rows: row i is <p_i> at position P, seeing the whole prefix and itself
-    { std::vector<int> h(L), lim(L), ow(L);
-      for (int i = 0; i < L; ++i) { h[i] = pr.posToken[i]; lim[i] = P; ow[i] = P + i; }
-      CK(cudaMemcpyAsync(ids, h.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(limit, lim.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(own, ow.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
-    mfold::forward(c, ids, L, K, V, cacheRows, P, limit, own, P, 0, logits);
-    gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(logits, cols, L, c.vocab, L, lp2);
+    pr.ids.insert(pr.ids.end(), pr.posToken.begin(), pr.posToken.end());
+    CK(cudaMemcpyAsync(ids, pr.ids.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    mfold::forward(c, ids, joint ? cacheRows : P, K, V, cacheRows, 0, limit, joint ? own : nullptr,
+                   0, 1, logits, joint ? P : 0);
+    const float* contact = joint ? logits : logits + (size_t)(P - 1) * c.vocab;
+    gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(contact, cols, 1, c.vocab, L, lp1);
+    if (!joint) mfold::forward(c, cols, L, K, V, cacheRows, P, limit + P, own + P, P, 0, logits);
+    gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(joint ? logits + c.vocab : logits, cols, L, c.vocab, L, lp2);
 
     accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
   }
