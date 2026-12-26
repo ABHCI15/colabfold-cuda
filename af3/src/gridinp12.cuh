@@ -17,7 +17,8 @@ namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
 static_assert(STAGE + (size_t)WARPS * 16 * C * 2 <= SMEM && 2 * STAGE + (size_t)WARPS * 16 * NC * 2 <= SMEM, "gridInPK: 48 KB");
-// out: the queries, WQ bytes at the head of each position's NQ halves; k8 [position][WQ]; vt8 [grid row][WQ][NK]; q0, rows: whole grid rows
+// out: the queries, k8, vt8: in LF_GRID_LINES's order (flash.cuh). Without it: q WQ bytes at the head of each position's NQ halves, k8
+// [position][WQ], vt8 [grid row][WQ][NK]. q0, rows: whole grid rows
 template <bool BIAS>
 __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, uint8_t* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
@@ -107,12 +108,18 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
           *reinterpret_cast<uint16_t*>(Ys + yAt(g + 8, c)) = (uint16_t)e2(acc[nt][2], acc[nt][3]);
         }
         __syncwarp();
-        uint8_t* dst = j * NC < WQ ? out + pos * NQ * 2 : k8 + pos * WQ;
-        const size_t ld = j * NC < WQ ? NQ * 2 : WQ;
+        const int c16 = cc + tig * 16; const bool isQ = j * NC < WQ;
+#if LF_GRID_LINES
+        const size_t ld = isQ ? WQ : 32;
+        uint8_t* dst = isQ ? out + pos * WQ + c16 : k8 + ((size_t)gr * WQ + (c16 & ~31)) * nk + p0 * 32 + (c16 & 31);
+#else
+        const size_t ld = isQ ? NQ * 2 : WQ;
+        uint8_t* dst = (isQ ? out : k8) + pos * ld + c16;
+#endif
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
           const int r = i * 8 + g;
-          if (r < len) *reinterpret_cast<uint4*>(dst + r * ld + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt(r, tig * 16));
+          if (r < len) *reinterpret_cast<uint4*>(dst + r * ld) = *reinterpret_cast<const uint4*>(Ys + yAt(r, tig * 16));
         }
       } else {                                           // v: [column][16 keys], word i of a column its keys 2i, 2i + 1, 2i + 8, 2i + 9
         const bool odd = g & 1, a = g < len, b = g + 8 < len;
@@ -138,7 +145,11 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
         if (live) {
 #pragma unroll
           for (int i = 0; i < 2; ++i) {
+#if LF_GRID_LINES
+            uint8_t* col = vt8 + ((size_t)gr * WQ + cc + i * 32) * nk + (p0 & ~63u) * 32 + lane * 64 + (p0 & 63) - p0;
+#else
             uint8_t* col = vt8 + ((size_t)gr * WQ + cc + i * 32 + lane) * nk;
+#endif
             *reinterpret_cast<uint4*>(col + p0) = *reinterpret_cast<const uint4*>(Ys + (i * 32 + lane) * 16);
             if (p0 + 16 >= (unsigned)n)                  // (a grid row's last tile zeroes the padding)
               for (unsigned q = p0 + 16; q < nk; q += 16) *reinterpret_cast<uint4*>(col + q) = make_uint4(0, 0, 0, 0);
@@ -398,6 +409,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
   if (ccOf() != 120 || gemm16Sms() >= 114 || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
+#if LF_GRID_LINES
+  if (!GRID_Q8.takesLines || !flash8LinesReady(n, 4)) return false;
+#endif
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
   static LF_TLS int ptx = -1;
   if (ptx < 0) {
@@ -411,6 +425,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     gridInPK<decltype(B)::value><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
       reinterpret_cast<uint8_t*>(out), kv8, vt8, n, (int)(q0 / n), (int)g, tr, Wb, bias, heads, stride, swap, qs); };
   if (bias) go(std::true_type{}); else go(std::false_type{});
+  GRID_Q8.lines = LF_GRID_LINES;
   return true;
 }
 #endif
