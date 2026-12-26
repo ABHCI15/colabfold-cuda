@@ -99,6 +99,18 @@ for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
 command -v g++ >/dev/null || { echo "g++ not found: install a C++17 compiler (g++ 9 or newer)" >&2; exit 1; }
+missing_nvcc() {
+  echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2
+  exit 1
+}
+# Fail before starting the host compilers when a port must be built. A stamped
+# executable may still be usable without nvcc: check its full stamp below.
+if [ -n "$cc" ] && [ -z "$nvcc_bin" ]; then
+  for port in "${ports[@]}"; do
+    [ "$port" = featurise ] && continue
+    [ -z "$incremental" ] && [ -x "$here/cf-$port" ] && [ -s "$here/cf-$port.arch" ] || missing_nvcc
+  done
+fi
 marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
 echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
 : > "$log"
@@ -299,8 +311,7 @@ for port in "${ports[@]}"; do
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
   if [ -z "$incremental" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
-  if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
-    echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
+  if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
   # - and host -O3 was 40% of AF3's compile for no measurable run time; -O0 costs a fold 7%)
