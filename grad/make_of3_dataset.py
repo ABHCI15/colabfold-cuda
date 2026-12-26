@@ -17,10 +17,12 @@ greedily against cluster representatives, longest
 first - the same threshold, a simpler aligner. An interface's cluster is the pair of its chains' clusters, unordered.
 """
 import argparse
+import datetime
 import gzip
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,10 +43,33 @@ def fetch(pdb, raw):
     return path
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_iso_date(value, *, unquote=False):
+    s = str(value)
+    if unquote:
+        s = s.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+            s = s[1:-1]
+    if not _ISO_DATE_RE.match(s):
+        return None
+    try:
+        datetime.date.fromisoformat(s)
+    except ValueError:
+        return None
+    return s
+
+
 def release_date(path):
     block = gemmi.cif.read(path).sole_block()
     dates = block.find_values("_pdbx_audit_revision_history.revision_date")
-    return min(dates) if dates else None
+    valid = []
+    for v in dates:
+        d = _parse_iso_date(v, unquote=True)
+        if d is not None:
+            valid.append(d)
+    return min(valid) if valid else None
 
 
 def identity(a, b):
@@ -92,6 +117,10 @@ def main():
                     "(clustering.py: easy-cluster --min-seq-id 0.4 -c 0.8 --cov-mode 0 -s 8 --max-seqs 1000 --cluster-mode 0) "
                     "instead of this script's aligner")
     a = ap.parse_args()
+    if not (math.isfinite(a.max_resolution) and a.max_resolution > 0):
+        sys.exit(f"--max-resolution must be finite and > 0 (got {a.max_resolution})")
+    if a.released_before and _parse_iso_date(a.released_before) is None:
+        sys.exit(f"--released-before must be a valid YYYY-MM-DD date (got {a.released_before!r})")
     ids = open(a.ids).read().split() if os.path.exists(a.ids) else [x for x in a.ids.split(",") if x]
     val = [x for x in a.val.split(",") if x]
     raw = os.path.join(a.out, "raw"); os.makedirs(raw, exist_ok=True)
