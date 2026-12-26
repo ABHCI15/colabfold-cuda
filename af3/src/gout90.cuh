@@ -1780,7 +1780,10 @@ __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, f
   const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
   s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
 }
-inline bool gt3Pnorm() { static const bool v = getenv("AF3_GT3_PNORM") && atoi(getenv("AF3_GT3_PNORM")) != 0; return v && lfmath::allowApprox2(); }
+inline bool gt3Pnorm(int n) {   // (#899: on by default where it was gated and pays, 257..768 tokens; AF3_GT3_PNORM=0 off, 1 at every length)
+  static const int v = getenv("AF3_GT3_PNORM") ? atoi(getenv("AF3_GT3_PNORM")) : -1;
+  return v != 0 && (v > 0 || (n >= 257 && n <= 768)) && lfmath::allowApprox2();
+}
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
 // (#899: one LayerNorm row pair normalized, scaled and shifted as packed f16 and packed to e4m3 from f16. The shift comes from the ROUNDED
 //  reciprocal, so a mean that is large against the spread still cancels; the moments, the mean and the reciprocal stay f32. gm / bt: f16 pairs)
@@ -4521,7 +4524,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               FUSE_TIN8.i8Able = true;
               FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
             } else {
-              if (gt3Pnorm()) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
+              if (gt3Pnorm(n)) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
               else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
             }
           }
@@ -4673,7 +4676,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               FUSE_TIN8.i8Able = true;
               FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
             } else {
-              if (gt3Pnorm()) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
+              if (gt3Pnorm(n)) { q.bfStats = 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q); }   // (PNORM: f32 row moments)
               else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
             }
           }
