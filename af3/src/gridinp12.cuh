@@ -5,14 +5,18 @@
 // store, the tensor cores stand still. This one takes 48 KB - the stages and rows unpadded and swizzled, the results narrowed to
 // e4m3 before the shared memory and v transposed on the way - so two blocks, out of step, share an SM.
 // -DLF_GRID_IN_P12=0: gridInK
+// -DLF_GRID_IN_P12_Q16=0: disable the 16-bit-query (Q16) & sm_121a 2-CTA/SM extension (pure-SASS identical to pre-Q16)
 #pragma once
 #ifndef LF_GRID_IN_P12
 #define LF_GRID_IN_P12 1
 #endif
+#ifndef LF_GRID_IN_P12_Q16
+#define LF_GRID_IN_P12_Q16 1
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
-constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store, a KB a warp - or, first, the rows over the last two
-static_assert(STAGE + (size_t)WARPS * 16 * C * 2 <= SMEM && 2 * STAGE + (size_t)WARPS * 16 * NC <= SMEM, "gridInPK: 48 KB");
+constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
+static_assert(STAGE + (size_t)WARPS * 16 * C * 2 <= SMEM && 2 * STAGE + (size_t)WARPS * 16 * NC * 2 <= SMEM, "gridInPK: 48 KB");
 // out: the queries, WQ bytes at the head of each position's NQ halves; k8 [position][WQ]; vt8 [grid row][WQ][NK]; q0, rows: whole grid rows
 template <bool BIAS>
 __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
@@ -175,17 +179,223 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
   }
 #endif
 }
+#if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
+// 16-bit-query (Q16) 2-CTA/SM (48 KB) form for sm_120a / sm_121a: bit-exact to gridInK<128, 512, 8, bf16, 64, 1, 2, false, true, true>
+// (q16 uses 2 KB/warp = 16 KB swizzled Ys inside the same 48 KB = 3 * STAGE budget; supports chunked wlo == 0 && whi <= rows)
+__global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
+    const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
+    int n, int row0, int rows, int wRows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = 3 * WQ / NC;
+  const bool hasBias = bias != nullptr;
+  const int items = CHUNKS + (hasBias ? 1 : 0);
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  unsigned char* Xs = smem + STAGE + warp * 16 * C * 2;
+  unsigned char* Ys = smem + 2 * STAGE + warp * 16 * NC * 2;
+  auto xAt = [](int r, int c) { return r * C * 2 + (((c >> 3) ^ (r & 7)) << 4) + (c & 7) * 2; };
+  auto wAt = [](int k, int c) { return k * NC * 2 + (((c >> 3) ^ (k & 7)) << 4); };
+  auto yAt16 = [](int r, int c) { return r * NC * 2 + (((c >> 3) ^ (r & 7)) << 4) + (c & 7) * 2; };
+  auto yAt8 = [](int r, int c) { return r * NC + (((c >> 4) ^ ((r >> 1) & 3)) << 4) + (c & 15); };
+  const unsigned per = ((unsigned)n + 15u) / 16u, tiles = per * (unsigned)rows, nk = ((unsigned)n + 63u) & ~63u;
+  const bool biasOnlyBlk = ((blockIdx.x * (unsigned)WARPS) / per) >= (unsigned)wRows;
+  if (!hasBias && biasOnlyBlk) return;
+  const int k0 = (int)threadIdx.x / (NC / 8), c0 = ((int)threadIdx.x % (NC / 8)) * 8;
+  static_assert(C * (NC / 8) % NTH == 0 && C * 2 == NTH, "whole stages");
+  auto issueW = [&](int j, int st) {
+    unsigned char* d = smem + st * STAGE;
+    if (hasBias && j == CHUNKS) {
+      const int k = (int)threadIdx.x >> 1, c = ((int)threadIdx.x & 1) * 8;
+      cpAsync16(d + k * 48 + c * 2, Wb + k * 16 + c, true);
+    } else {
+#pragma unroll
+      for (int it = 0; it < C * (NC / 8) / NTH; ++it) {
+        const int k = k0 + it * (NTH / (NC / 8));
+        cpAsync16(d + wAt(k, c0), Wq + k * NQ + j * NC + c0, true);
+      }
+    }
+    cpCommit();
+  };
+  const unsigned t = blockIdx.x * WARPS + warp;
+  const bool live = t < tiles;
+  const unsigned gr = live ? t / per : 0u, p0 = live ? (t - gr * per) * 16u : 0u, G = (unsigned)row0 + gr;
+  const int len = !live ? 0 : p0 + 16u > (unsigned)n ? n - (int)p0 : 16;
+  const bool inW = live && gr < (unsigned)wRows;
+  const int wlen = inW ? len : 0;
+  int st = 0;
+  issueW(biasOnlyBlk ? CHUNKS : 0, 0);
+  {
+    {
+      float4 sc[8], of[8];
+      ln8Weights(lnScale, lnOffset, lane, sc, of);
+      ln8Rows8<16, 1>([&](int r) {
+          const bool ok = r < len;
+          const __nv_bfloat16* x = pair + (!ok ? 0 : tr ? (size_t)(p0 + r) * n + G : (size_t)G * n + p0 + r) * C;
+          return [=](int c) { return ok ? *reinterpret_cast<const uint2*>(x + c) : make_uint2(0u, 0u); };
+        }, sc, of, 0, lane,
+        [&](int r, int c, float4 y) {
+          const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
+          *reinterpret_cast<uint2*>(Xs + xAt(r, c)) = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+        });
+    }
+    __syncwarp();
+    uint32_t xa[KS][4];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + xAt(lane & 15, ks * 16 + (lane >> 4) * 8));
+    const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+    const size_t pos = (size_t)gr * n + p0;
+    if (!biasOnlyBlk) {
+#pragma unroll 1
+      for (int j = 0; j < CHUNKS; ++j, st ^= 1) {
+        cpWait<0>();
+        __syncthreads();
+        if (j + 1 < items) issueW(j + 1, st ^ 1);
+        const unsigned char* w = smem + st * STAGE;
+        float acc[NC / 8][4] = {};
+        uint32_t f[2][4];
+        ldsm4t(f[0], w + wAt(kl, cl));
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+          for (int n2 = 0; n2 < NC / 16; ++n2) {
+            const int cur = (ks * (NC / 16) + n2) & 1;
+            if (n2 + 1 < NC / 16) ldsm4t(f[cur ^ 1], w + wAt(ks * 16 + kl, (n2 + 1) * 16 + cl));
+            else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], w + wAt((ks + 1) * 16 + kl, cl));
+            mma16816(acc[2 * n2], xa[ks], f[cur][0], f[cur][1]);
+            mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
+          }
+        }
+        auto e2 = [](float a, float b) -> uint32_t {
+          half2 h = __floats2half2_rn(a, b);
+          return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3) & 0xFFFFu;
+        };
+        const int cc = (j * NC) % WQ;
+        if (j * NC < WQ) {
+          const int r_base = lane >> 3, c_out = (lane & 7) * 8;
+#pragma unroll
+          for (int nt = 0; nt < NC / 8; ++nt) {
+            const int c = nt * 8 + tig * 2;
+            *reinterpret_cast<half2*>(Ys + yAt16(g, c)) = __floats2half2_rn(acc[nt][0], acc[nt][1]);
+            *reinterpret_cast<half2*>(Ys + yAt16(g + 8, c)) = __floats2half2_rn(acc[nt][2], acc[nt][3]);
+          }
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int r = i * 4 + r_base;
+            if (r < wlen) *reinterpret_cast<uint4*>(out + (pos + r) * NQ + cc + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
+          }
+        } else if (j * NC < 2 * WQ) {
+#pragma unroll
+          for (int nt = 0; nt < NC / 8; ++nt) {
+            const int c = nt * 8 + tig * 2;
+            *reinterpret_cast<uint16_t*>(Ys + yAt8(g, c)) = (uint16_t)e2(acc[nt][0], acc[nt][1]);
+            *reinterpret_cast<uint16_t*>(Ys + yAt8(g + 8, c)) = (uint16_t)e2(acc[nt][2], acc[nt][3]);
+          }
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int r = i * 8 + g;
+            if (r < wlen) *reinterpret_cast<uint4*>(k8 + (pos + r) * WQ + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
+          }
+        } else {
+          const bool odd = g & 1, a = g < wlen, b = g + 8 < wlen;
+          uint32_t m[NC / 8];
+#pragma unroll
+          for (int nt = 0; nt < NC / 8; ++nt) {
+            const uint32_t x = a ? e2(acc[nt][0], acc[nt][1]) : 0u, y = b ? e2(acc[nt][2], acc[nt][3]) : 0u;
+            m[nt] = (x & 0xFFu) | (y & 0xFFu) << 8 | (x & 0xFF00u) << 8 | (y & 0xFF00u) << 16;
+          }
+#pragma unroll
+          for (int nt = 0; nt < NC / 8; nt += 2) {
+            const uint32_t give = odd ? (m[nt] & 0xFFFFu) | m[nt + 1] << 16 : m[nt] >> 16 | (m[nt + 1] & 0xFFFF0000u);
+            const uint32_t got = __shfl_xor_sync(~0u, give, 4);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const uint32_t mine = odd ? m[nt + e] >> 16 : m[nt + e] & 0xFFFFu, his = e ? got >> 16 : got & 0xFFFFu;
+              const uint32_t lo = odd ? his : mine, hi = odd ? mine : his;
+              const uint32_t wd = (lo & 0xFFu) | (hi & 0xFFu) << 8 | (lo & 0xFF00u) << 8 | (hi & 0xFF00u) << 16;
+              *reinterpret_cast<uint32_t*>(Ys + ((nt + e) * 8 + tig * 2 + odd) * 16 + (g >> 1) * 4) = wd;
+            }
+          }
+          __syncwarp();
+          if (inW) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+              uint8_t* col = vt8 + ((size_t)gr * WQ + cc + i * 32 + lane) * nk;
+              *reinterpret_cast<uint4*>(col + p0) = *reinterpret_cast<const uint4*>(Ys + (i * 32 + lane) * 16);
+              if (p0 + 16u >= (unsigned)n)
+                for (unsigned q = p0 + 16u; q < nk; q += 16u) *reinterpret_cast<uint4*>(col + q) = make_uint4(0, 0, 0, 0);
+            }
+          }
+        }
+        __syncwarp();
+      }
+    }
+    if (hasBias) {
+      cpWait<0>();
+      __syncthreads();
+      const half* w = reinterpret_cast<const half*>(smem + st * STAGE);
+      float acc[2][4] = {};
+      uint32_t f[2][4];
+      ldsm4t(f[0], w + kl * 24 + cl);
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        const int cur = ks & 1;
+        if (ks + 1 < KS) ldsm4t(f[cur ^ 1], w + ((ks + 1) * 16 + kl) * 24 + cl);
+        mma16816(acc[0], xa[ks], f[cur][0], f[cur][1]);
+      }
+      if (swap == tr) {
+        half* Bs = reinterpret_cast<half*>(Ys);
+        Bs[tig * 40 + g] = __float2half(LOG2E * acc[0][0]); Bs[tig * 40 + 20 + g] = __float2half(LOG2E * acc[0][1]);
+        Bs[tig * 40 + g + 8] = __float2half(LOG2E * acc[0][2]); Bs[tig * 40 + 20 + g + 8] = __float2half(LOG2E * acc[0][3]);
+        __syncwarp();
+        const int h = lane & 7, e = (lane >> 3) * 4;
+        if (h < heads && e < len)
+          *reinterpret_cast<uint2*>(bias + ((size_t)h * n + G) * stride + p0 + e) = *reinterpret_cast<const uint2*>(Bs + h * 20 + e);
+      } else {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int h = tig * 2 + (e & 1), r = g + (e >> 1) * 8;
+          if (h < heads && r < len) bias[((size_t)h * n + p0 + r) * stride + G] = __float2half(LOG2E * acc[0][e]);
+        }
+      }
+    }
+  }
+#endif
+}
+#endif
 // tokens from which v is written transposed (vt8): gridInK's 240, where a grid row's last tile of 16 costs it less than the pass it saves. gridInPK pads
 // nothing and transposes on the way: from 96 (2-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
-#if LF_GRID_IN_P12
+#if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
+inline int minTokens() { return ccMajor() == 12 && !lfmath::allowApprox() && (gemm16Sms() >= 150 || gridQ8Built()) ? 96 : 240; }
+#elif LF_GRID_IN_P12
 inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() && gridQ8Built() ? 96 : 240; }
 #else
 inline int minTokens() { return 240; }
 #endif
 #if LF_GRID_IN_P12
-// the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 queries, f32 sums
+// the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 or f16 queries, f32 sums
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                 const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs) {
+#if LF_GRID_IN_P12_Q16
+  if (qs == 0.f) {
+    if (ccMajor() != 12 || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+    if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
+    if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
+    static LF_TLS int ptx16 = -1;
+    if (ptx16 < 0) {
+      if (capturingNow()) return false;
+      cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K)); ptx16 = a.ptxVersion;
+      if (ptx16 == 120 || ptx16 == 121) smemAttr(gridInP16K, SMEM);
+    }
+    if (ptx16 != 120 && ptx16 != 121) return false;
+    const unsigned g = (unsigned)(rows / n), wg = (unsigned)((whi < rows ? whi : rows) / n);
+    const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
+    gridInP16K<<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
+      out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap);
+    return true;
+  }
+#endif
   if (ccOf() != 120 || gemm16Sms() >= 114 || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
