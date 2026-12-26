@@ -1,0 +1,59 @@
+// Direct-QKVg zero-copy sparse triangle attention kernel for colabfold-cuda (sm_80+).
+// Consumes gridIn128's native [B, N, 16, 32] FP16 QKVg buffer and writes [B, N, 4, 32]
+// gated FP16 output directly, reading contiguous pre-gathered PairBias[G, H, N, KB] and
+// sorted block indices BlkIdx[G, H, NQ_BLK, NK_BLK] (QB=32, BK=8, RB=8, H=4, D=32).
+//
+// Exact emission command (bean-lang==0.5.3, verified byte-exact sha256 070b1d8ab1917179;
+// compiles to 128 regs, 0 B spills, 8192 B dynamic smem on sm_86):
+//
+//   python -c '
+//   from pathlib import Path
+//   from bean_ast import parse_bean_source
+//   from bean_typecheck import typecheck_program
+//   from bean_sched import derive_schedule_schema
+//   from bean_lower import lower_typed_program
+//   from bean_emit import emit_cuda
+//   src = Path("af3/src/bean/pf_tri_dqkvg_cbias_rb8_bk8.bean").read_text()
+//   tp = typecheck_program(parse_bean_source(src))
+//   schema = derive_schedule_schema(tp, "cuda")
+//   q = [1, 2, 0, 2, 1, 1, 0, 2, 0, 0, 2, 1, 0]
+//   # Schedule unpacked from q:
+//   #   p0.block_size=128, p0.tile_q=32, p0.cta_order=row, p0.launch_min_ctas=0,
+//   #   f0.tile_chunk=64, f0.math_mode=ieee, f0.mma_mode=tc_mma, f0.smem_prec=native,
+//   #   f0.pipe_stages=1, f0.q_resident=reg, f0.p_reuse=smem, f0.head_dim_tile=32,
+//   #   f0.kv_buf_mode=sync_2slab
+//   km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
+//   Path("pf_tri_dqkvg_cbias_rb8_bk8.cu").write_text(emit_cuda(km, km.name))
+//   '
+
+bean pf_tri_dqkvg_cbias_rb8_bk8(
+    QKVg: f16[B, N, FH, D],
+    PairBias: f16[G, H, N, KB],
+    BlkIdx: i32[G, H, NQ_BLK, NK_BLK],
+    eff_scale: f32
+) -> (O: f16[B, N, H, D]) {
+  par h in 0..H {
+    par b in 0..B {
+      par q in 0..N {
+        let g = clamp_idx(b / 8, G)
+        let qblk = clamp_idx(q / 32, NQ_BLK)
+        let hq = clamp_idx(h, FH)
+        let hk = clamp_idx(4 + h, FH)
+        let hv = clamp_idx(8 + h, FH)
+        let hg = clamp_idx(12 + h, FH)
+        let (m, l, O_vec) = tile_fold kv in 0..KB using OnlineSoftmax(D) {
+          let kb = clamp_idx(kv / 8, NK_BLK)
+          let off = kv % 8
+          let phys_k = clamp_idx(BlkIdx[g, h, qblk, kb] * 8 + off, N)
+          let sc = contract(QKVg[b, q, hq, :], QKVg[b, phys_k, hk, :]^T) * eff_scale + f32(PairBias[g, h, q, kv]) * 0.69314718
+          (lift_lse(sc), QKVg[b, phys_k, hv, :])
+        }
+        par d in 0..D {
+          let gv = f32(QKVg[b, q, hg, d])
+          let sig = 1.0 / (1.0 + exp(-gv))
+          O[b, q, h, d] := f16(mask(l > 0.0, (O_vec[d] / l) * sig, 0.0))
+        }
+      }
+    }
+  }
+}
