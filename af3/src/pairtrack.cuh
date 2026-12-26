@@ -4217,7 +4217,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
       }
     }
-    if (pairfuse80::onAmpere() && PAIR16 && !fp8Tensor() && !fp8TriHopper() && C == 128 &&
+    if (pairfuse80::onAmpere() && !((ccOf() == 120 || ccOf() == 121) && LF_TRICONTRACT_H16_SM12 && lfmath::allowApprox() && haccAllowed() && n >= 256) &&
+        PAIR16 && !fp8Tensor() && !fp8TriHopper() && C == 128 &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         !triangleBiased(pre + ".triangleMultiplicationIncoming") &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK &&
@@ -4289,7 +4290,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
     }
-    if (pairfuse80::onAmpere() && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && !fp8Tensor() && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+    if (pairfuse80::onAmpere() && ccOf() != 120 && ccOf() != 121 && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && !fp8Tensor() && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
         !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK && !shortPair(pairs, C) && gridFusedFits() &&
         !triangleBiased(pre + ".triangleMultiplicationIncoming") && !M.flag("trunk.dialect.bf16TriAttBias") &&
         !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && !isDeadGridAttention(pre + ".pairAttention1") &&
@@ -4358,7 +4359,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.WbCol = Wh(colWb);
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
       }
-      if (pairfuse80::onAmpere() && ccOf() != 89 && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && C == 128 && heads <= 16 && heads * D == 128 &&
+      if (pairfuse80::onAmpere() && ccOf() != 89 && ccOf() != 120 && ccOf() != 121 && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && C == 128 && heads <= 16 && heads * D == 128 &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !M.flag("trunk.dialect.bf16TriAttBias") && !mg::splitting(pair) && !RESIDUAL_INTO &&
           !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK && !shortPair((size_t)n * n, C) && gridFusedFits() &&
@@ -4388,7 +4389,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
       }
-      if (pairfuse80::onAmpere() && !((LF_GRID128_I8_SM80 || LF_TRANS128_I8_SM80) && int8Asked()) &&
+      if (pairfuse80::onAmpere() && ccOf() != 120 && ccOf() != 121 && !((LF_GRID128_I8_SM80 || LF_TRANS128_I8_SM80) && int8Asked()) &&
           !(ccOf() == 89 && (n < 256 || (fp8Tensor() && haccAllowed()))) && PAIR16 && C == 128 && heads * D == 128 &&
           !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
           !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
