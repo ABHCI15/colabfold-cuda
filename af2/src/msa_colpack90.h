@@ -99,7 +99,7 @@ void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int s
 #if !defined(LF_COLPACK90_TU)
 
 inline bool on() {
-  static const bool hw = (LF_AF2_COLPACK90 != 0) && hopperKernels() && (getenv("CF_NO_COLPACK") == nullptr);
+  static const bool hw = (LF_AF2_COLPACK90 != 0) && hopperKernels();
   return hw && lfmath::allowApprox();
 }
 

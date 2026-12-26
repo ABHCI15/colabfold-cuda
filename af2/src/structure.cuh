@@ -558,7 +558,7 @@ inline StructureOut structureModule(const float* single, const float* pair, int 
   }
   float* pw = scratch<float>("sm.pw", Hh);
   softplusScaleK<<<1, 32, 0, STREAM>>>(P(I + "trainable_point_weights"), pw, Hh, sqrtf(1.f / (Pq * 9.f / 2.f)));
-  const bool useIpa90 = FAST && ipa90::on() && !lean && act2d && Hh == 12 && Cs == 16 && Pq == 4 && Pv == 8 && C2 == 128;
+  const bool useIpa90 = FAST && ipa90::on() && !lean && !AF2_TIGHT && act2d && Hh == 12 && Cs == 16 && Pq == 4 && Pv == 8 && C2 == 128;
   float* b2dT = useIpa90 ? scratch<float>("sm.b2dT", pairs * Hh) : nullptr;
   if (useIpa90) ipa90::tu_transposeB2d(b2d, b2dT, L, STREAM);
   float* rig = scratch<float>("sm.rigid", (size_t)L * 12);

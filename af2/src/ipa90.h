@@ -30,7 +30,7 @@ void tu_pairTermFast(const float* attn, const float* act2d, float* final_,
 
 #if !defined(LF_IPA90_TU)
 inline bool on() {
-  static const bool v = (LF_AF2_IPA90 != 0) && hopperKernels() && (getenv("CF_NO_IPA90") == nullptr);
+  static const bool v = (LF_AF2_IPA90 != 0) && hopperKernels();
   return v;
 }
 #endif

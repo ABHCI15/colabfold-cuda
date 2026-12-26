@@ -59,6 +59,7 @@ E90_DEVI uint32_t packH(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 
 // 1. f32ToBf16K & lnBf16_64K
 // =================================================================================================
 __global__ void f32ToBf16K(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (t + 3 < n) {
     const float4 v = *reinterpret_cast<const float4*>(src + t);
@@ -71,11 +72,15 @@ __global__ void f32ToBf16K(const float* __restrict__ src, __nv_bfloat16* __restr
   } else {
     for (size_t i = t; i < n && i < t + 4; ++i) dst[i] = __float2bfloat16_rn(src[i]);
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 __global__ void __launch_bounds__(256)
 lnBf16_64K(const __nv_bfloat16* __restrict__ src, half* __restrict__ dst, size_t rows,
            const float* __restrict__ lnS, const float* __restrict__ lnO) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   __shared__ float sS[64], sO[64];
   if (threadIdx.x < 64) { sS[threadIdx.x] = lnS[threadIdx.x]; sO[threadIdx.x] = lnO[threadIdx.x]; }
   __syncthreads();
@@ -111,6 +116,9 @@ lnBf16_64K(const __nv_bfloat16* __restrict__ src, half* __restrict__ dst, size_t
     hp[e] = __floats2half2_rn((v[2 * e] - mean) * inv * sS[c0 + 2 * e] + sO[c0 + 2 * e],
                               (v[2 * e + 1] - mean) * inv * sS[c0 + 2 * e + 1] + sO[c0 + 2 * e + 1]);
   *reinterpret_cast<uint4*>(dst + row * 64 + c0) = out;
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // =================================================================================================
@@ -127,6 +135,7 @@ extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __rest
                 const float* __restrict__ lnS, const float* __restrict__ lnO,
                 const half* __restrict__ w1, const float* __restrict__ b1,
                 const half* __restrict__ w2, const float* __restrict__ b2) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(16) uint8_t sm[];
   half* sW1 = reinterpret_cast<half*>(sm);
   half* sW2 = sW1 + (size_t)ET_C * ET_LDW1;
@@ -251,6 +260,9 @@ extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __rest
       }
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // =================================================================================================
@@ -260,6 +272,7 @@ extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __rest
 __global__ void __launch_bounds__(128, 4)
 projAdd128To64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
                     const float* __restrict__ bo, __nv_bfloat16* __restrict__ y, size_t rows) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int K = 128, C = 64, WARPS = 4, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -311,6 +324,9 @@ projAdd128To64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
       }
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // =================================================================================================
@@ -323,6 +339,7 @@ gaInBf16K(const __nv_bfloat16* __restrict__ msa, const float* __restrict__ mask,
           const half* __restrict__ wk, const half* __restrict__ wv, const half* __restrict__ wg,
           const float* __restrict__ gb, float* __restrict__ kv, half* __restrict__ gate,
           float* __restrict__ qsum, float* __restrict__ msum, int L, int N, int rowsPerBlock) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int C = 64, H = 8, D = 8, NIN = 80;
   constexpr int LDW = NIN + 8, LDX = C + 8;
   __shared__ __align__(16) union {
@@ -443,6 +460,9 @@ gaInBf16K(const __nv_bfloat16* __restrict__ msa, const float* __restrict__ mask,
     for (int w = 0; w < WARPS; ++w) a += sm.mred[w][t];
     msum[b0 + t] = a;
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 template <int WARPS>
@@ -450,6 +470,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4)
 gaOutBf16K(const half* __restrict__ gate, const float* __restrict__ avg,
            const half* __restrict__ wo, const float* __restrict__ bo,
            __nv_bfloat16* __restrict__ msa, int L, int N, int rowsPerBlock) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int C = 64, K = 64, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -531,6 +552,9 @@ gaOutBf16K(const half* __restrict__ gate, const float* __restrict__ avg,
       }
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // =================================================================================================
@@ -546,6 +570,7 @@ __global__ void __launch_bounds__(LQ_WARPS * 32, 2)
 lnQkvg64Bf16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ lnS,
               const float* __restrict__ lnO, const half* __restrict__ W,
               const float* __restrict__ qb, half* __restrict__ out, size_t rows) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(16) uint8_t sm[];
   half* sW = reinterpret_cast<half*>(sm);
   half* sX = sW + (size_t)64 * LQ_LDW;
@@ -658,11 +683,15 @@ lnQkvg64Bf16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ lnS
       __syncwarp();
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 __global__ void __launch_bounds__(128, 4)
 projAdd64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
                const float* __restrict__ bo, __nv_bfloat16* __restrict__ y, size_t rows) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int K = 64, C = 64, WARPS = 4, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -730,11 +759,15 @@ projAdd64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
       }
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 __global__ void __launch_bounds__(256, 2)
 extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
-              half* __restrict__ out, int n, size_t rows, float scale) {
+              half* __restrict__ out, int n, size_t rows, float scale, unsigned* pvOvf) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BK = 64, BQ = 32, RR = 4;
   constexpr size_t KV_BYTES = (size_t)BK * 32 * 2;  // 4096 B (4 heads x 8 halves x 64 keys)
   constexpr size_t STAGE = 2 * KV_BYTES;            // 8192 B; 2 stages = 16384 B (16 KB)
@@ -916,6 +949,8 @@ extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int 
       const float2 ga = (i0 < n) ? __half22float2(*reinterpret_cast<const half2*>(gBase + (size_t)i0 * posStride)) : make_float2(0.f, 0.f);
       const float2 gb = (i1 < n) ? __half22float2(*reinterpret_cast<const half2*>(gBase + (size_t)i1 * posStride)) : make_float2(0.f, 0.f);
       const float2 f0 = __half22float2(asH2(o[r][0])), f1 = __half22float2(asH2(o[r][1]));
+      // (the 16-bit sum of the values left its range: the fold is run again without this kernel)
+      if (!(isfinite(f0.x) && isfinite(f0.y) && isfinite(f1.x) && isfinite(f1.y))) atomicExch(pvOvf, 1u);
       const float s0x = 1.f / (1.f + __expf(-ga.x)), s0y = 1.f / (1.f + __expf(-ga.y));
       const float s1x = 1.f / (1.f + __expf(-gb.x)), s1y = 1.f / (1.f + __expf(-gb.y));
       *reinterpret_cast<half2*>(Ys + (wq * 16 + g) * 32 + lh * 8 + tig * 2) =
@@ -929,6 +964,9 @@ extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int 
           *reinterpret_cast<const uint4*>(Ys + stQ * 32 + stC8);
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // =================================================================================================
@@ -1006,10 +1044,10 @@ void tu_projAdd64Bf16(const half* x, const half* wo, const float* bo,
 }
 
 bool tu_extraFlashD8(const half* qkvg, const half* bias, int biasStride,
-                     half* out, int n, size_t rows, float scale, cudaStream_t stream) {
+                     half* out, int n, size_t rows, float scale, cudaStream_t stream, unsigned* pvOvf) {
   if (n < 32 || rows < 4 || (biasStride & 7) != 0) return false;
   dim3 grid((unsigned)((n + 31) / 32), (unsigned)(((rows + 3) / 4) * 2));
-  extraFlashD8K<<<grid, 256, 0, stream>>>(qkvg, bias, biasStride, out, n, rows, scale);
+  extraFlashD8K<<<grid, 256, 0, stream>>>(qkvg, bias, biasStride, out, n, rows, scale, pvOvf);
   return true;
 }
 

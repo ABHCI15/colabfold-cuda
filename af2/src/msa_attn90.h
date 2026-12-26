@@ -99,7 +99,7 @@ void tu_launchColFlashE8(const ColFlashParams* p, int sms, cudaStream_t stream);
 #if !defined(LF_MSA90_TU)
 
 inline bool on() {
-  static const bool hw = (LF_AF2_MSA90 != 0) && hopperKernels() && (getenv("CF_NO_MSA90") == nullptr);
+  static const bool hw = (LF_AF2_MSA90 != 0) && hopperKernels();
   return hw && lfmath::allowApprox();
 }
 

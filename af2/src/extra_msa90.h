@@ -38,7 +38,7 @@ void tu_lnQkvg64Bf16(const __nv_bfloat16* x, const float* lnS, const float* lnO,
 void tu_projAdd64Bf16(const half* x, const half* wo, const float* bo,
                       __nv_bfloat16* y, size_t rows, cudaStream_t stream);
 bool tu_extraFlashD8(const half* qkvg, const half* bias, int biasStride,
-                     half* out, int n, size_t rows, float scale, cudaStream_t stream);
+                     half* out, int n, size_t rows, float scale, cudaStream_t stream, unsigned* pvOvf);
 void tu_gaInBf16(const __nv_bfloat16* msa, const float* mask,
                  const float* lnS, const float* lnO,
                  const half* wk, const half* wv, const half* wg, const float* gb,
@@ -56,8 +56,8 @@ inline bool on() {
   return v;
 }
 inline bool extraD8On() {
-  static const bool v = (LF_AF2_EXTRA_D8 != 0) && hopperKernels() && (getenv("CF_NO_EXTRA_D8") == nullptr);
-  return v;
+  static const bool v = (LF_AF2_EXTRA_D8 != 0) && hopperKernels();
+  return v && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 
 inline void globalAttentionBf16(__nv_bfloat16* msa, const float* msaMask, int L, int N,

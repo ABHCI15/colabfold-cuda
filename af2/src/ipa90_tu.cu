@@ -29,6 +29,7 @@ __device__ __forceinline__ void rapplyInv(const float* r, const float* p, float*
 //    Grid: (ceil(L/32), L), Block: 128 threads.
 __global__ void __launch_bounds__(128, 4)
 ipaTransposeB2dK(const float* __restrict__ b2d, float* __restrict__ b2dT, int L) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   __shared__ float tile[32][HH + 1];
   const int k0 = (int)blockIdx.x * 32;
   const int q  = (int)blockIdx.y;
@@ -47,6 +48,9 @@ ipaTransposeB2dK(const float* __restrict__ b2d, float* __restrict__ b2dT, int L)
       b2dT[((size_t)h * L + q) * L + k0 + lane] = tile[lane][h];
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // 2. Unpack IPA projection into head-major [Hh, L, D] layout for unit-stride coalesced key/value loads.
@@ -56,6 +60,7 @@ ipaUnpackHeadMajorK(const float* __restrict__ proj,
                     const float* __restrict__ bias, const float* __restrict__ rig,
                     float* __restrict__ qp, float* __restrict__ kp, float* __restrict__ vp,
                     int L, float qScale) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int Ws = HH * CS;          // 192
   constexpr int Wqp = HH * 3 * PQ;     // 144
   constexpr int Wvp = HH * 3 * PV;     // 288
@@ -110,6 +115,9 @@ ipaUnpackHeadMajorK(const float* __restrict__ proj,
       dst[0] = g[0]; dst[1] = g[1]; dst[2] = g[2];
     }
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // 3. Tiled-SMEM IPA weights + softmax: 8 warps = 8 queries of the SAME head h share BK=64 keys in SMEM,
@@ -124,6 +132,7 @@ ipaWeightsTileK(const float* __restrict__ qs, const float* __restrict__ ks,
                 const float* __restrict__ b2dT, const float* __restrict__ pw,
                 const float* __restrict__ seqMask, float* __restrict__ attn,
                 int L, int srowStride) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(16) uint8_t smem[];
   float* sKs   = reinterpret_cast<float*>(smem);                        // 64 * 16 = 4096 B
   float* sKp   = sKs + W_BK * CS;                                       // 64 * 12 = 3072 B
@@ -215,6 +224,9 @@ ipaWeightsTileK(const float* __restrict__ qs, const float* __restrict__ ks,
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   const float invSum = 1.f / sum;
   for (int k = lane; k < L; k += 32) row[k] = sr[k] * invSum;
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // 4. Tiled-SMEM IPA scalar & point outputs: 8 warps = 8 queries of the SAME head h share BK=64 vs/vp in SMEM!
@@ -223,6 +235,7 @@ __global__ void __launch_bounds__(256, 4)
 ipaOutputsTileK(const float* __restrict__ attn, const float* __restrict__ vs,
                 const float* __restrict__ vp, const float* __restrict__ rig,
                 float* __restrict__ final_, int L, int C2in) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   __shared__ float sVs[W_BK][CS];       // 4096 B
   __shared__ float sVp[W_BK][3 * PV];   // 6144 B
   __shared__ float sA[8][W_BK];         // 2048 B
@@ -299,6 +312,9 @@ ipaOutputsTileK(const float* __restrict__ attn, const float* __restrict__ vs,
     f[base + 2 * HH * PV + idx] = loc[2];
     f[base + 3 * HH * PV + idx] = sqrtf(fmaxf(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f));
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 // 5. Vectorized float4 + 4-warp K-split IPA pair term (Hh=12, C2=128):
@@ -307,6 +323,7 @@ constexpr int PT_KT = 256;
 __global__ void __launch_bounds__(128, 4)
 ipaPairTermFastK(const float* __restrict__ attn, const float* __restrict__ act2d,
                  float* __restrict__ final_, int L) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   __shared__ float as[HH][PT_KT];
   __shared__ float4 red[4][4][32];  // 4 warps x 4 heads x 32 float4 = 8 KB
 
@@ -361,6 +378,9 @@ ipaPairTermFastK(const float* __restrict__ attn, const float* __restrict__ act2d
     }
     if (hg < 2) __syncthreads();
   }
+#else
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+#endif
 }
 
 }  // namespace

@@ -82,7 +82,7 @@ void tu_runOpmIn64(const void* msa, bool msaBf16, const float* lnS, const float*
 inline LF_TLS OpmBiasFuse FUSE_BIAS{};
 
 inline bool on() {
-  static const bool v = (LF_AF2_OPM90 != 0) && hopperKernels() && (getenv("CF_NO_OPM90") == nullptr);
+  static const bool v = (LF_AF2_OPM90 != 0) && hopperKernels();
   return v;
 }
 inline bool onApprox() {

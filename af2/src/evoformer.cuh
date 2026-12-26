@@ -815,8 +815,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
     if (C == ga::C && H == ga::H && D == ga::D) {
       const float* keyMask = ones ? nullptr : msaMask;
       const size_t need16 = (rows + 128) * 4 * (size_t)(ga::H * 16) * 2 + rows * (size_t)(ga::H * 16) * 2;
-      const bool d8All = (getenv("CF_EXTRA_D8_ALL") != nullptr);
-      const bool hopD16 = !d8All && LF_AF2_EXTRA_D16 && hopperKernels() && !keyMask && L >= LF_AF2_EXTRA_D16_MINL && rowsN >= 32
+      const bool hopD16 = LF_AF2_EXTRA_D16 && hopperKernels() && !keyMask && L >= LF_AF2_EXTRA_D16_MINL && rowsN >= 32
                           && need16 <= cardBytes() / 6
                           && (!AF2_TIGHT || roomFor(need16, { "fatt.qkvg", "fatt.o", "fatt.tmp" }));
       if (extra90::EXTRA16 && msa == t.extra16 && !keep) {
@@ -845,12 +844,16 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
                                    P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
                                    w.qkvg, w.qkvgBias, qkvg, rows, STREAM);
           half* o = scratch<half>("fatt.o", rows * Wp);
-          if (!(!keyMask && extra90::extraD8On() && extra90::tu_extraFlashD8(qkvg, bias, stride, o, L, rowsN, 1.f / sqrtf((float)w.D), STREAM)))
+          bool d8 = false;
+          if (!keyMask && extra90::extraD8On() && extra90::tu_extraFlashD8(qkvg, bias, stride, o, L, rowsN, 1.f / sqrtf((float)w.D), STREAM, fl90::pvOvfDev()))
+            d8 = fl90::PV_HACC_USED = true;
+          if (!d8)
             flashGrid<half>(qkvg, bias, stride, keyMask, o, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
           extra90::tu_projAdd64Bf16(o, w.out, P(R + "/attention/output_b", blk),
                                     reinterpret_cast<__nv_bfloat16*>(msa), rows, STREAM);
           return;
         }
+        fprintf(stderr, "extra MSA row attention: no 16-bit form for %d heads of %d\n", w.H, w.Dp); lfExit(1);
       }
       AttnW w = attnWeights(R + "/attention", blk, C, hopD16 ? false : flashNarrow(keyMask));
       const int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
@@ -2066,7 +2069,8 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
         const bool canEmit = t.opmFirst && S.find("extra_msa_stack") == std::string::npos;
         if (f8m::on()) {
           using f8m::F8;
-          const bool doEmit = canEmit && !msa90::on() && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
+          const bool rowE8 = msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && rows > 2048;   // (it norms them itself)
+          const bool doEmit = canEmit && !rowE8 && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
           F8* xn8 = doEmit ? scratch<F8>(F8_ROW_LN, rows * 256) : nullptr;
           opm90Done = opm90::run<F8>(msa, rows, s0, o0,
                                      PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,

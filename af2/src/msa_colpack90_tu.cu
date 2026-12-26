@@ -835,6 +835,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
                      :: "l"(&p.mo), "r"(myOstgU + 2048u), "r"(h * 32), "r"(col), "r"(qTile1 * 64) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
+    ++oPending;      // (the next item waits for this store before it fills the staging buffer again)
   }
   if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
   if ((hOvfBad(ovfH) || ovfBad) && p.pvOvf) atomicExch(p.pvOvf, 1u);

@@ -53,7 +53,7 @@ void tu_launchE8(const ParamsE8* p, int sms, cudaStream_t stream);
 #if !defined(LF_MSATR3WG_TU)
 
 inline bool on() {
-  static const bool hw = (LF_AF2_MSATR3WG != 0) && hopperKernels() && (getenv("CF_NO_MSATR3WG") == nullptr);
+  static const bool hw = (LF_AF2_MSATR3WG != 0) && hopperKernels();
   return hw && lfmath::allowApprox();
 }
 
