@@ -228,7 +228,8 @@ objstamp() {
   done
   [ -n "$found" ] || return 1
   {
-    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "$src" "$@" &&
+    # nvcc can also get defines from the environment without changing its dependency list.
+    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}" "$src" "$@" &&
     sha256sum -- "$obj" "${files[@]}"
   } | sha256sum | cut -d' ' -f1
 }

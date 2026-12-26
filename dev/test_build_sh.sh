@@ -232,6 +232,7 @@ fi
 # 10. --incremental: per-object stamps must rebuild exactly the units an edit reaches, and nothing else.
 #    The stub nvcc honours -MD, so the dependency list under test is the compiler's own, not a guess.
 SB4="$TMP/sb4"
+unset NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 make_sandbox "$SB4"
 mkdir -p "$SB4/af3/src" "$SB4/ef2/src" "$SB4/cpp/af3/src" "$SB4/cpp/bioemu2/src" "$SB4/plm"
 printf '// shared\n'                                 > "$SB4/af3/src/shared.cuh"
@@ -249,6 +250,7 @@ set -eu
 if [ "${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
 echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
 out="" src="" mf="" mt="" dep="" link="" hdr="" has_b=""
+if [ "${NVCC_PREPEND_FLAGS-}" = -DB=2 ] || [ "${NVCC_APPEND_FLAGS-}" = -DB=2 ]; then has_b=1; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -DB=2) has_b=1 ;;
@@ -406,6 +408,23 @@ for mode in --incremental ""; do
   run4 ${mode:+"$mode"} --define=A=1 --define=B=2
   want4 "two definitions" 1 1 1
   grep -qx has-b "$SB4/cf-af3" || { echo "FAIL: stale output after changing arguments" >&2; exit 1; }
+done
+
+# 13. The same arguments and dependency list can hide a changed implicit define.
+for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
+  export "$flags=-DB=1"
+  run4 --incremental
+  want4 "set $flags" 1 1 1
+  export "$flags=-DB=2"
+  run4 --incremental
+  want4 "changed $flags" 1 1 1
+  grep -qx has-b "$SB4/cf-af3" || { echo "FAIL: stale output after changing $flags" >&2; exit 1; }
+  run4 --incremental
+  want4 "unchanged $flags" 0 0 0
+  unset "$flags"
+  run4 --incremental
+  want4 "removed $flags" 1 1 1
+  if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
 
 echo "PASS test_build_sh"
