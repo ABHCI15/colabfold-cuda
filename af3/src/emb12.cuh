@@ -196,8 +196,10 @@ queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float*
 }
 
 __device__ __forceinline__ void mmaTf32(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800      // (an sm_75 build compiles this file too)
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // cuBLAS rounds a TF32 product's f32 inputs to the nearest, ties to even; the instruction alone cuts the low 13 bits off
 __device__ __forceinline__ float tf32(float x) {
