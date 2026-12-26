@@ -3077,6 +3077,10 @@ inline bool gridChainF8(int n) {
   }();
   return n >= from;
 }
+#include "triattn_ada.h"
+#if LF_TRIATTN_ADA && defined(LF_AF3_MAIN_TU)
+#include "triattn_ada_host.cuh"
+#endif
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
@@ -3389,6 +3393,48 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // copy, no bias layout pass, no transposed gather, no GEMM)
   bool g256 = false, gw90 = false;
   const bool rawBias = M.flag("trunk.dialect.bf16TriAttBias");     // (its bias is rounded before it is laid out: the raw one is wanted)
+#if LF_TRIATTN_ADA && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    const bool hasOutBias = hasW(pre + ".outputProjectionBias");
+    if (ada::tryGridInWide8H16(PAIR16, C, Wd, D, heads, n, pairs, rawBias, MASK_ALL_ONES, hasOutBias,
+                               RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
+      static LF_TLS unsigned* ovfA = nullptr;
+      if (!ovfA && !capturingNow()) ovfA = fl90::pvOvfDev();
+      if (ovfA) {
+        const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
+        const std::string wbName = pre + ".pairBiasProjection";
+        const half* WqA = Wh(qkvgName);
+        const float *lnSA = W(pre + ".actNormScale"), *lnOA = W(pre + ".actNormOffset");
+        const ada::PackedQkvE4* w8 = (C == 256)
+            ? ada::getPackedQkvE4<256>(pre + "|" + qkvgName, WqA, lnSA, lnOA)
+            : ada::getPackedQkvE4<384>(pre + "|" + qkvgName, WqA, lnSA, lnOA);
+        if (w8) {
+          fl90::PV_HACC_USED = true;
+          const int strideA = gridBiasStride(n);
+          const int nkA = (n + 63) / 64 * 64;
+          half* biasA = scratch<half>("grid.bias", (size_t)heads * n * strideA);
+          half* qgA = scratch<half>("grid.adaQg", pairs * 2 * (size_t)C);
+          uint8_t* k8A = scratch<uint8_t>("grid.adaK8", pairs * (size_t)C);
+          uint8_t* vt8A = scratch<uint8_t>("attn.vt8", (size_t)n * (size_t)C * (size_t)nkA);
+          P16* g16A = scratch<P16>("grid.gathered", pairs * (size_t)Wd);
+          const float* gateBiasA = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
+          CK(cudaMemsetAsync(biasA, 0, (size_t)heads * n * strideA * 2, STREAM));
+          ada::launchGridInWide8H16(C, pair, lnSA, lnOA,
+                                    w8->w8, WqA, w8->inv[0], w8->inv[1], w8->inv[2],
+                                    Wh(wbName), gateBiasA, qgA, k8A, vt8A, biasA, n, heads, strideA,
+                                    0u, (unsigned)pairs, tr, tr && swapBias, 0u, (unsigned)pairs, ovfA, STREAM);
+          const int rrA = ada::pickFlash8hRR(n, heads, (size_t)n);
+          const bool fmaA = (rrA == 4);
+          const int swA = n >= 3500 ? 4 : 0;
+          ada::launchFlash8hAdaV2(tr, rrA, fmaA, qgA, k8A, vt8A, biasA, strideA, g16A,
+                                  n, nkA, heads, (size_t)n, 1.f / sqrtf((float)D), swA, ovfA, STREAM);
+          linear<P16, P16>(g16A, reinterpret_cast<P16*>(into(pair)), pairs, Wd, C, pre + ".outputProjection", false, 1.f);
+          return;
+        }
+      }
+    }
+  }
+#endif
   // (...short of room too: it needs no normed copy at all and already takes its rows a chunk, so the chunked LayerNorm and
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
