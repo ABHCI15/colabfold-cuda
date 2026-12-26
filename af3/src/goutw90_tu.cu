@@ -149,7 +149,18 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   #define GOUTW_CASE_S(CC, WW, RGV, STGV, WRV, WBV, KPV, BOV) GOUTW_CASE_N(CC, WW, RGV, STGV, WRV, WBV, KPV, BOV, false)
   #define GOUTW_CASE_B(CC, WW, RGV, STGV, WRV, WBV) GOUTW_CASE_S(CC, WW, RGV, STGV, WRV, WBV, 1, false)
   #define GOUTW_CASE(CC, WW, RGV, STGV, WRV) GOUTW_CASE_B(CC, WW, RGV, STGV, WRV, 0)
+  // cuBLAS controls. Returning false here leaves the caller on its cuBLAS GEMM, so these give a
+  // paired control at a width the gate admits unconditionally, without touching pairtrack.
+  //   12 = force cuBLAS at 320      14 = force cuBLAS at 256
+  // The 320-vs-cuBLAS sweep recorded further down (+11.1%, +0.6%, +0.2%) PREDATES the shared
+  // weight block and the ring and must not be quoted for the current kernel; measure it again.
+  if (split == 12 && C == 320) return false;
+  if (split == 14 && C == 256) return false;
   GOUTW_CASE(128, 128, 3, 2, true)
+  // 256 as shipped is WRES=1 (resident weights), WBUF=0, KSP=1, NDIV=0 - it carries the same
+  // dry-warpgroup guard that cost 448 eight points, and it serves Protenix-2 and Chai-1.
+  //   13 = NDIV alone at 256, everything else as shipped
+  if (split == 13) GOUTW_CASE_N(256, 256, 5, 1, true, 0, 1, false, true)
   GOUTW_CASE(256, 256, 5, 1, true)
   GOUTW_CASE(256, 128, 5, 1, true)
   GOUTW_CASE(256, 384, 3, 1, true)
@@ -185,6 +196,28 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // KSP == 1 so it carries no C7520 and needs no undivergent MMA. Measured, Mol-1, 1,600 calls,
   // same md5: n=1000 1070.41 -> 1048.91 ms (-2.01%), n=800 681.30 -> 673.21 (-1.19%).
   if (split == 7) GOUTW_CASE_S(320, 320, 4, 1, false, 1, 1, true)
+  // 320 is where Mol-1's goutw90 time actually is. Profile, n=1000, bench flags: goutw90K<320>
+  // is 1,070.17 ms over 1,600 calls and 6.7% of GPU time; goutw90K<448> is 159.50 ms over 175
+  // calls and 1.0%. 320 CAN take a ring, three ways, which the allowlist at goutw90.cuh:119 was
+  // alone in excluding - KITE's arithmetic, issue 5 #8104067750. KSL is 3 at this width, so
+  // KSP=3 gives KSTG=1 at 215,296 B, no more weight bytes than the unsplit block. The compiler
+  // agrees: the kernel reports smem 215296.
+  //   9  = NDIV alone at KSP=1. INERT - KITE: at KSP=1 the kernel takes the Chain branch
+  //        (goutw90.cuh:379) and NDIV is only read in the discarded else. Kept as a null control.
+  //   15 = split ring, KSP=3
+  //   16 = split ring, KSP=3, + the undivergent MMA (NDIV is live once KSP > 1)
+  // Measured, Mol-1, one H100 SXM, 1,600 calls, launch-matched against all cuBLAS kernels:
+  //                   n=400            n=600            n=1000
+  //   cuBLAS         396.38 ms        978.22 ms       2633.64 ms
+  //   as shipped     410.38  +3.53%   951.47  -2.74%  2572.35  -2.33%
+  //   15 ring        409.44  +3.30%   939.04  -4.01%  2526.29  -4.08%
+  //   16 ring+NDIV   398.55  +0.55%   919.91  -5.96%  2474.38  -6.05%
+  // The +3.53% at n=400 is the loss the prs >= 360,000 floor was built to exclude; arm 16 takes
+  // it to parity. Every case bit-exact against the host reference, dry trailing warpgroup and
+  // transposed store included.
+  if (split == 9)  GOUTW_CASE_N(320, 320, 4, 1, false, 1, 1, false, true)
+  if (split == 15) GOUTW_CASE_N(320, 320, 4, 1, false, 3, 3, false, false)
+  if (split == 16) GOUTW_CASE_N(320, 320, 4, 1, false, 3, 3, false, true)
   GOUTW_CASE_B(320, 320, 4, 1, false, 1)
   // 448, the split ring (KSP == 4, one slab a stage on its own barrier) at twelve warps/SM, with
   // the undivergent MMA. cuBLAS does the same 175 calls in 170.47 ms @1000 / 108.85 @800:

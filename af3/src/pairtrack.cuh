@@ -3840,8 +3840,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // 448 is admitted only when LF_GW448 is set: an experiment switch, off by default, so a
           // stock build is byte-for-byte the shipped gate. Even with it set, goutwE8 has no 448
           // arm unless LF_GOUTW_SPLIT names one, so the default of both is still cuBLAS.
+          // The 360,000 floor is n >= 600, and the comment above says why: 320 is the only width
+          // admitted here and it LOSES at n = 400. That is an amortization loss - one weight load
+          // spread over fewer row tiles - which is exactly what the split ring attacks, so the
+          // floor needs to be measurable rather than fixed before anyone can argue about moving
+          // it. Overriding it does not change a stock build: unset, it is the shipped 360,000.
+          static const size_t gwMinPrs = [] { const char* e = std::getenv("LF_GW_MINPRS");
+                                              return (e && *e) ? (size_t)atoll(e) : (size_t)360000; }();
           static const bool gw448 = [] { const char* e = std::getenv("LF_GW448"); return e && *e && *e != '0'; }();
-          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || (C == 448 && gw448)) && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
+          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || (C == 448 && gw448)) && D == 32 && gsms >= 132 && prs >= gwMinPrs) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
