@@ -4,6 +4,7 @@
 #include <optional>
 #include "pairtrack.cuh"
 #include "tmpl90.cuh"
+#include "emb12.cuh"
 #define TMPL64_AF3_HOST
 #include "tmpl64.cuh"
 #include "upswiglu90.cuh"
@@ -1104,6 +1105,8 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     ConstraintTable ct = chai1ConstraintTable("chai.trunk", E + "chaiRestraintTrunk", 0, C);
     WITH_PT(t.p16, addConstraintTable<PT>(t.pair, ct, 0, pairs, C));
   };
+  bool recycle12 = false, relDone = false;      // (emb12.cuh)
+  if constexpr (std::is_same_v<T, half>) recycle12 = !chai && emb12::on(t.p16, C, n) && lenW(E + "prevEmbedding") == (size_t)C * C;
   if (chai && t.pass == 0) {
     // chai's first pass recycles z_init itself (chai1.py seeds the carry with the initial representation):
     // z = z_init + prev_embedding(LN(z_init)), z_init = left + right + the relative encoding - row by row in place
@@ -1162,6 +1165,12 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
       WITH_PT(t.p16, pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
         reinterpret_cast<float*>(reinterpret_cast<PT*>(t.pair) + r0 * C), prev, elems));
     }
+  } else if (t.pass > 0 && !tight && recycleFromPair(t) && recycle12) {      // (emb12.cuh, the relative encoding with it)
+    emb12::recycle(t.pair, W(E + "prevEmbeddingNormScale"), W(E + "prevEmbeddingNormOffset"), Wh(E + "prevEmbedding"), left, right,
+                   Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
+                   Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"), n,
+                   M.flag("trunk.dialect.relposSameResidue"));
+    relDone = true;
   } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
     // (the last pass's pair is t.pair until the outer sum below: its LN first, then the sum, then the projection added)
     layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
@@ -1192,7 +1201,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   onSeam("z_after_prev", t.pair, pairs * C);
   if (chai) { if (t.pass > 0) chaiRelEnc(); }      // (the first pass added it before the recycle term)
-  else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
+  else if (!relDone) WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
     base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue")));
@@ -1719,7 +1728,11 @@ void templateEmbedding(Trunk& t, float* out) {
                              queryDirect && Cq == 128 && Ct == 64 && simpleEntryBase &&
                              lenW(P + "templatePairEmbedding8") == (size_t)Cq * Ct;
     const bool simpleEntry = !doProjEntry && tmplFuseIo && canUseC128 && simpleEntryBase;
-    if (!doProjEntry) {
+    bool entry12 = false;      // (emb12.cuh: the query, its LayerNorm and the aatype terms in one kernel)
+    if constexpr (std::is_same_v<T, half>)
+      entry12 = !doProjEntry && !simpleEntry && !fused && !parked && queryDirect && emb12::on(t.p16, Cq, n) && Ct == 64 &&
+                lenW(P + "templatePairEmbedding8") == (size_t)Cq * Ct;
+    if (!doProjEntry && !entry12) {
       if (tight || queryDirect) queryInto(act);
       else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     }
@@ -1737,7 +1750,8 @@ void templateEmbedding(Trunk& t, float* out) {
       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
       linear<float, float>(oh, col, n, 31, Ct, P + "templatePairEmbedding3");
       if (!doProjEntry && !simpleEntry) {
-        addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
+        if (entry12) emb12::query(pairSrc, W(P + "queryEmbeddingNormScale"), W(P + "queryEmbeddingNormOffset"), Wh(P + "templatePairEmbedding8"), row, col, act, n);
+        else addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
         if (M.has(S + "distogramBin")) {
           int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
           if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
@@ -1864,6 +1878,12 @@ void templateEmbedding(Trunk& t, float* out) {
           Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(out), pairs, repeat, divisor);
       fusedExitProj = true;
       fusedExit = true;
+      continue;
+    }
+    if (LF_EMB12_EXIT && std::is_same_v<T, half> && canFuseExit && !usedC128 && !usedTmpl64 && F32_TF32 && out == t.pair && emb12::on(t.p16, Cq, n) &&
+        lenW(P + "outputLinear") == (size_t)Ct * Cq) {
+      emb12::exit(act, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), W(P + "outputLinear"), out, n, repeat, divisor);
+      fusedExitProj = fusedExit = true;
       continue;
     }
     if (canFuseExit) {
