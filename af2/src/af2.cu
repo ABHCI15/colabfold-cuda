@@ -627,6 +627,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       graph = nullptr;
       if (!unwinding) CK(e);
     }
+    extra90::EXTRA16 = false; t.extra16 = nullptr;
     SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
     // (and the template pair stack's result, the one large buffer no other module's scratch shares: 1 GB at 1,000 residues with four
     // templates, which a served process would hold through every later fold, whether that one reads it or not)
@@ -706,10 +707,18 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed msa", t.msa, (size_t)t.N * L * 256, "o/embed/msa");
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
+    extra90::EXTRA16 = FAST && !check && !dropout.enabled && !t.extraZeros && !AF2_TIGHT &&
+                       AF2_P16 && extra90::on() && t.extraOnes && t.E > 0 && L >= 64;
+    if (extra90::EXTRA16) {
+      const size_t en = (size_t)t.E * L * 64;
+      t.extra16 = reinterpret_cast<float*>(scratch<__nv_bfloat16>("extra16", en));
+      extra90::tu_f32ToBf16(t.extra, reinterpret_cast<__nv_bfloat16*>(t.extra16), en, STREAM);
+    }
     for (int b = 0; b < extraBlocks; ++b) {
       evoformerBlock(t, true, b, extra.block(b), b + 1 == extraBlocks);
       if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
     }
+    extra90::EXTRA16 = false; t.extra16 = nullptr;
     if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");
     memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)

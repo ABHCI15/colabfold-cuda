@@ -371,10 +371,15 @@ inline const char* const ROW_LN = "ln.row.xn";         // 16-bit outer_product_m
 // are nested and nothing runs between the two modules - proved by the same scribble.)
 inline const char* const TR_LN = "ln.tr.xnfull";
 // the LN'd rows a projection emitted for the next module: that module's LN prefix, its block, the MSA it normalised
-struct EmittedLn { std::string ln; int blk = -1; const void* msa = nullptr; void* xn = nullptr; size_t rows = 0; };
+struct EmittedLn { std::string ln; int blk = -1; const void* msa = nullptr; void* xn = nullptr; size_t rows = 0; bool transposed = false; bool isHalf = false; };
 inline LF_TLS EmittedLn EMITTED_LN;
 // the next module's: its rows if they were emitted for exactly this LN of exactly this MSA, else null (and forgotten)
-inline void* takeEmittedLn(const std::string& ln, int blk, const void* msa, size_t rows) {
+inline void* takeEmittedLn(const std::string& ln, int blk, const void* msa, size_t rows, bool* transposed = nullptr, bool* isHalf = nullptr) {
   EmittedLn e = EMITTED_LN; EMITTED_LN = EmittedLn{};
-  return e.ln == ln && e.blk == blk && e.msa == msa && e.rows == rows ? e.xn : nullptr;
+  if (e.ln == ln && e.blk == blk && e.msa == msa && e.rows == rows) {
+    if (transposed) *transposed = e.transposed;
+    if (isHalf) *isHalf = e.isHalf;
+    return e.xn;
+  }
+  return nullptr;
 }
