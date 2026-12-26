@@ -9,6 +9,7 @@
 // straight into A fragments of the second GEMM (the flash kernel's P trick), and accumulated into
 // the 16 x C output. The weights stream through shared memory, double-buffered.
 #pragma once
+#include <functional>
 #include "fusedtriangle.cuh"
 #include "trans128_80.cuh"
 
@@ -336,7 +337,7 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
 // NST 1: ONE weight stage, a barrier before each chunk's store into it - for a T4, whose register-staged prefetch (LF_REG_STAGES)
 // holds the next chunk in registers anyway: the second stage was 12 KB that kept its 64 KB SM to ONE block (4 warps)
 template <int C, int WARPS, bool RELU = false, int MT = 1, int NC = FT_NC, class PT = float, int NST = 2,
-          int MINB = ((C == 128 || C == 64) && WARPS == 4 && MT == 1 && NC == 16 && NST == 2) ? (LF_ACC16 && RELU && C == 128 ? 4 : 3) : 1>
+          int MINB = ((C == 128 || C == 64) && WARPS == 4 && MT == 1 && NC == 16 && NST == 2) ? (LF_ACC16 && RELU && C == 128 ? 4 : 3) : 1, int NH = 0>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C == 64 && WARPS == 4 && MT == 1 && NC == 16) ? 3 : 1)
 #else
@@ -344,7 +345,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
-    const float* __restrict__ b1 = nullptr, const float* __restrict__ b2 = nullptr) {
+    const float* __restrict__ b1 = nullptr, const float* __restrict__ b2 = nullptr,
+    const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr, const half* __restrict__ Wh = nullptr,
+    float* __restrict__ hOut = nullptr) {
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, KS = C / 16, NT = C / 8;
   constexpr size_t STAGE = ftStage<C, NC, RELU>();
@@ -515,6 +518,7 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
   float* Ys = reinterpret_cast<float*>(Xs + warp * RW * LDX);
   const int rl0 = lane / (C / 8), cl = (lane % (C / 8)) * 4;
   const size_t baseRow = row0 + warp * RW + rl0;
+  uint2 kept[NH ? 2 : 1][NH ? RW / LPR : 1];      // (NH: the rows as stored, for the epilogue)
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const int c = hh * (C / 2) + cl;
@@ -553,6 +557,10 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
           a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
         }
         v.x += a4.x; v.y += a4.y; v.z += a4.z; v.w += a4.w; pairSt4<PT>(x, row * C + c, v);
+        if constexpr (NH > 0) {
+          const P162 lo = f2p(v.x, v.y), hi = f2p(v.z, v.w);
+          kept[hh][i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+        }
       }
     } else {
 #pragma unroll
@@ -569,6 +577,87 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
       }
     }
     if (hh == 0) __syncwarp();
+  }
+  if constexpr (NH > 0) {
+    // lnHeadsK<128, NH> on the rows just written (the next reader's pair logits), without reading them back: its LayerNorm in
+    // the warp's own Xs rows, its weight in the stages, which every warp has left at the barrier
+    static_assert(C == 128 && MT == 1 && NH % 16 == 0 && std::is_same_v<PT, P16> && (NH + 8) * 2 * C <= 2 * STAGE && NH * 16 * 4 <= 16 * LDX * 2, "");
+    constexpr int LDH = NH + 8;
+    half *Xw = Xs + warp * 16 * LDX, *Hs = reinterpret_cast<half*>(stages);
+    __syncwarp();
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh)
+#pragma unroll
+      for (int i = 0; i < 16 / LPR; ++i) *reinterpret_cast<uint2*>(Xw + (rl0 + i * LPR) * LDX + hh * (C / 2) + cl) = kept[hh][i];
+    __syncthreads();
+    for (int t = threadIdx.x; t < C * (NH / 8); t += NTH) cpAsync16(Hs + (t / (NH / 8)) * LDH + (t % (NH / 8)) * 8, Wh + t * 8, true);
+    cpCommit();
+    // (eight rows at once, four lanes a row, along the add tree of a warp a row: ln8.cuh's, with lnHeadsK's two-pass variance)
+    auto tree = [&](const float4& a, const float4& b) {
+      float u[4] = { a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w };
+#pragma unroll
+      for (int o = 2; o; o >>= 1)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) u[k] += __shfl_xor_sync(~0u, u[k], o);
+      return (u[0] + u[2]) + (u[1] + u[3]);
+    };
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      half* y = Xw + (b * 8 + g) * LDX + tig * 4;
+      float4 v[C / 16], t[2] = {}, q[2] = {};
+#pragma unroll
+      for (int i = 0; i < C / 16; ++i) {
+        const uint2 w = *reinterpret_cast<const uint2*>(y + (i & 1) * 16 + (i >> 1) * 32);
+        const float2 lo = p2f(*reinterpret_cast<const P162*>(&w.x)), hi = p2f(*reinterpret_cast<const P162*>(&w.y));
+        v[i] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        float4& a = t[i & 1]; a.x += v[i].x; a.y += v[i].y; a.z += v[i].z; a.w += v[i].w;
+      }
+      const float mean = tree(t[0], t[1]) / C;
+#pragma unroll
+      for (int i = 0; i < C / 16; ++i) {
+        v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+        float4& a = q[i & 1];
+        a.x = fmaf(v[i].x, v[i].x, a.x); a.y = fmaf(v[i].y, v[i].y, a.y); a.z = fmaf(v[i].z, v[i].z, a.z); a.w = fmaf(v[i].w, v[i].w, a.w);
+      }
+      const float inv = rsqrtf(tree(q[0], q[1]) / C + 1e-5f);
+#pragma unroll
+      for (int i = 0; i < C / 16; ++i) {
+        const int c = tig * 4 + (i & 1) * 16 + (i >> 1) * 32;
+        const float4 sc = *reinterpret_cast<const float4*>(hScale + c), of = *reinterpret_cast<const float4*>(hOffset + c);
+        const half2 h[2] = { __floats2half2_rn(v[i].x * inv * sc.x + of.x, v[i].y * inv * sc.y + of.y),
+                             __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w) };
+        *reinterpret_cast<uint2*>(y + c - tig * 4) = *reinterpret_cast<const uint2*>(h);
+      }
+    }
+    cpWait<0>();
+    __syncthreads();
+    float ho[NH / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      uint32_t a[4];
+      ldsm4(a, Xw + (lane & 15) * LDX + ks * 16 + (lane >> 4) * 8);
+#pragma unroll
+      for (int n2 = 0; n2 < NH / 16; ++n2) {
+        uint32_t f[4];
+        ldsm4t(f, Hs + (ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LDH + n2 * 16 + (lane >> 4) * 8);
+        mma16816(ho[2 * n2], a, f[0], f[1]); mma16816(ho[2 * n2 + 1], a, f[2], f[3]);
+      }
+    }
+    __syncwarp();
+    float* Os = reinterpret_cast<float*>(Xw);      // [NH][16 rows]
+#pragma unroll
+    for (int nt = 0; nt < NH / 8; ++nt) {
+      const int h = nt * 8 + tig * 2;
+      Os[h * 16 + g] = ho[nt][0]; Os[(h + 1) * 16 + g] = ho[nt][1]; Os[h * 16 + g + 8] = ho[nt][2]; Os[(h + 1) * 16 + g + 8] = ho[nt][3];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int it = 0; it < NH * 4 / 32; ++it) {
+      const int e = lane + it * 32, h = e >> 2, r4 = (e & 3) * 4;
+      const size_t row = row0 + warp * 16 + r4;
+      if (row + 4 <= rows && !(rows & 3)) *reinterpret_cast<float4*>(hOut + (size_t)h * rows + row) = *reinterpret_cast<const float4*>(Os + h * 16 + r4);
+      else for (int k = 0; k < 4; ++k) if (row + k < rows) hOut[(size_t)h * rows + row + k] = Os[h * 16 + r4 + k];
+    }
   }
 }
 
@@ -1037,6 +1126,14 @@ inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS
   return true;
 }
 
+// the transition's pair logits for the single track of the same block, written by the transition itself (sm_120's 16-warp form
+// alone): asked for before it, `made` if it was
+#ifndef LF_TRANS_HEADS
+#define LF_TRANS_HEADS 1      // 0: lnHeadsK reads the pair again
+#endif
+// arm(): called where the kernel is about to run, to give the buffer (trunk.cuh, pairformerBlockAt)
+struct TransHeads { std::function<void()> arm; size_t rows = 0; const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; bool made = false; };
+inline LF_TLS TransHeads TRANS_HEADS;
 // one launch of a given form (the bench's arms; fusedTransitionRaw picks the form)
 template <int WARPS, bool RELU = false, int MT = 1, int NC = FT_NC, int NST = 2, int C = 128>
 void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const float* lnOffset, const half* W1,
@@ -1059,6 +1156,16 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
   }
   size_t smem = (size_t)R * (C + 8) * 2 + NST * ftStage<C, NC, RELU>();
   const half* w1t = transitionW1Tiles<RELU>(W1, C, I, NC);
+  if constexpr (LF_TRANS_HEADS && !RELU && C == 128 && MT == 1 && NC == 16 && NST == 2 && (WARPS == 4 || WARPS == 16)) if (PAIR16 && TRANS_HEADS.arm && rows == TRANS_HEADS.rows && !TRANS_HEADS.made) {
+    TRANS_HEADS.arm();
+    constexpr int MINB = WARPS == 4 ? 3 : 1;
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16>), (int)smem); attr = true; }
+    fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+      x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2, TRANS_HEADS.scale, TRANS_HEADS.offset, TRANS_HEADS.w, TRANS_HEADS.out);
+    TRANS_HEADS.made = true;
+    return;
+  }
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, PT, NST>), (int)smem); attr = true; }

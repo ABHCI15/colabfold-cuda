@@ -4232,7 +4232,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   const size_t plElemsF32 = useSt90 ? ((plStride * heads + 1) >> 1) : (plStride * heads);
   static const bool stForkLong = true;
   const bool ownLogits = stForkLong && (phase == 1 || phase == 3) && sharedFamily("st.pl", plElemsF32 * sizeof(float));
-  float* pl = phase == 2 ? plGiven : ownLogits ? scratchNamed<float>("st.pl.side", plElemsF32)
+  const bool made12 = TRANS_HEADS.made && phase < 2;      // (this block's transition wrote them, in a buffer phase 3 chose)
+  float* pl = phase == 2 ? plGiven : made12 ? TRANS_HEADS.out : ownLogits ? scratchNamed<float>("st.pl.side", plElemsF32)
                                                : scratch<float>("st.pl", plElemsF32);
   if (phase == 3) {
     stPlStride = plStride == pairs ? 0 : plStride;
@@ -4257,7 +4258,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
         stPlStride = plStride == pairs ? 0 : plStride;
       } else {
         PAIR16 = pair16;
-        lnHeadsRaw<16, 128>(pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
+        if (made12) TRANS_HEADS.made = false;
+        else lnHeadsRaw<16, 128>(pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
                             Wh(B + ".singlePairLogitsProjection"), pl, pairs, nullptr, 0, 0, 0, false, 0, nullptr, extraBias);
         PAIR16 = false;
       }
@@ -4501,8 +4503,23 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
                    extraBias); stage("single");
     return;
   }
+  // (a small sm_120 card: the transition's kernel makes the single track's pair logits off the rows it writes. Their buffer is
+  // the previous block's until its single track, on the second stream, is done with it: joined before the kernel, not after)
+  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && C == 128 && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
+                       ccOf() == 120 && tri90::smCount() < 114 && !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
+  if (heads12) {
+    TRANS_HEADS.rows = (size_t)n * n; TRANS_HEADS.made = false;
+    TRANS_HEADS.arm = [=] {
+      singleTrackJoin();
+      TRANS_HEADS.scale = W(B + ".singlePairLogitsNormScale"); TRANS_HEADS.offset = W(B + ".singlePairLogitsNormOffset");
+      TRANS_HEADS.w = Wh(B + ".singlePairLogitsProjection");
+      TRANS_HEADS.out = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, nullptr, -1, 3);
+    };
+  }
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
+  if (heads12) TRANS_HEADS.arm = nullptr;
   scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
+  if (heads12 && TRANS_HEADS.made) { fprintf(stderr, "a transition's pair logits were made and not read\n"); lfExit(1); }
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k) {
