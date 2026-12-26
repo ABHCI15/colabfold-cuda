@@ -79,6 +79,17 @@ def compare(cold, warm):
     return math.sqrt(sum(v * v for v in d) / len(d)), max(d)
 
 
+def same_bytes(left, right):
+    """Compare even quadratic confidence matrices with bounded host memory."""
+    with open(left, "rb") as a, open(right, "rb") as b:
+        while True:
+            block = a.read(1024 * 1024)
+            if block != b.read(1024 * 1024):
+                return False
+            if not block:
+                return True
+
+
 def check_outputs(port, flags, cold, out):
     """Check the main fold and every requested sample against the cold fold in both modes."""
     problems = []
@@ -99,9 +110,8 @@ def check_outputs(port, flags, cold, out):
 
     def identical(suffix):
         try:
-            with open(cold[:-4] + suffix, "rb") as a, open(out[:-4] + suffix, "rb") as b:
-                if a.read() != b.read():
-                    problems.append(f"{suffix} differs from its cold fold")
+            if not same_bytes(cold[:-4] + suffix, out[:-4] + suffix):
+                problems.append(f"{suffix} differs from its cold fold")
         except OSError as e:
             problems.append(f"{suffix}: {e}")
 
@@ -139,13 +149,18 @@ def check_outputs(port, flags, cold, out):
     # BioEmu2's gate compares the first sample only, written directly to --out.
     # AF3 writes numbered files when seeds > 1 OR samples > 1 (af3/src/af3.cu); EF2 when samples > 1.
     if port != "bioemu2" and (len(seeds) > 1 or samples > 1):
+        confidence = options.get("--confidence", "full")
+        if port == "af3" and confidence != "none":
+            identical("_ranking_scores.csv")
         for seed in seeds:
             prefix = f"_seed{seed}" if len(seeds) > 1 else ""
             for k in range(samples):
                 stem = f"{prefix}_sample{k}"
                 structure(stem + ".pdb")
-                identical(stem + "_confidences.json")
-                identical(stem + "_summary_confidences.json")
+                if confidence == "full":
+                    identical(stem + "_confidences.json")
+                if confidence != "none":
+                    identical(stem + "_summary_confidences.json")
     if "--affinity" in options or os.path.exists(cold[:-4] + "_affinity.json"):
         identical("_affinity.json")
         if not problems:
