@@ -3996,9 +3996,10 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     fl90::PV_HACC_USED = true;
 #if LF_TOK_PACK12
     static LF_TLS int pack = -1;      // (the packed form where it takes fewer waves: tokpack12.cuh; two blocks an SM, both)
-    if (cc == 120 && sms < 114 && pack < 0 && !capturingNow()) pack = fg2r48l2::readyPack();
+    const bool packCard = (cc == 120 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150);
+    if (packCard && pack < 0 && !capturingNow()) pack = fg2r48l2::readyPack(cc);
     const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
-    if (cc == 120 && sms < 114 && pack > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
+    if (packCard && pack > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
       fg2r48l2::launchPack<OT>(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);
       return true;
     }
