@@ -317,6 +317,19 @@ int main(int argc, char** argv) {
   bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(61, 1, 0);
   bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(62, 1, 0);
 
+  // The 3-way ring at 320. KSL is 3 at this width, so this is the ONLY split it can take:
+  // KSP must divide the slab count and must be in the expanded set, and 2 and 4 fail the first.
+  // Small grids on purpose - a ring only shows across tile boundaries a CTA actually crosses.
+  printf("\n-- 320, three-way ring (KSP == KSL == 3) --\n");
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, false>(n, sms, 0);
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(n, sms, 0);
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, false>(n, 4, 0);
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(n, 4, 0);
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(n + 64, 4, 0);   // dry trailing warpgroup
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(n, 4, 1);        // transposed store
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(61, 1, 0);       // production end parity
+  bad += exactE8<320, 320, 4, 1, false, 3, 3, false, true>(62, 1, 0);
+
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);

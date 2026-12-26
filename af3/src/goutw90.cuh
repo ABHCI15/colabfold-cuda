@@ -40,6 +40,12 @@
 #ifndef LF_GOUTW_WALK
 #define LF_GOUTW_WALK 0      // (320 channels: the column blocks there and back; same bytes, a load in three less)
 #endif
+#ifndef LF_GOUTW_RING320
+#define LF_GOUTW_RING320 1   // (320 channels, the weights a slab at a time; same bytes, LF_GOUTW_WALK is for the undivided block)
+#endif
+#ifndef LF_GOUTW_MINPRS
+#define LF_GOUTW_MINPRS 360000   // (rows of the output product from which this kernel is asked for: 600 tokens)
+#endif
 #ifndef LF_GOUTW448
 #define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)
 #endif
@@ -122,7 +128,15 @@ struct LayW {
   static_assert(WBUF <= 1 || KSP > 1, "goutw90: a second slot pays only against a split reduction - "
                                       "two whole blocks cost what residency cost");
   static_assert(KSL % KSP == 0, "goutw90: KSP divides the slab count");
-  static_assert(KSP == 1 || KSP == 2 || KSP == 4, "goutw90: the segment chain is expanded for 1, 2, 4");
+  // 3 is admitted for C == 320, whose slab count is odd and so cannot take 2 or 4 at all.
+  // KITE's arithmetic (issue 5 #8104067750), checked here: at 320 e4m3 WDP = 384 and KSL = 3, so
+  // WBUF = KSP = 3 gives KSTG = 1, WSEG = 16,384 B and WBYTES = 49,152 B - the same weight bytes
+  // the unsplit block already costs - for 215,296 B total at RG=4, STG=1, inside the 232,448
+  // budget. It splits arrival times without freeing any weight bytes. GW_SEG below already
+  // expands 0..3 behind `if constexpr (KSP > S)`, so the chain needs no new code for a 3-way
+  // split; this allowlist was the only thing excluding it.
+  static_assert(KSP == 1 || KSP == 2 || KSP == 3 || KSP == 4,
+                "goutw90: the segment chain is expanded for 1, 2, 3, 4");
   static_assert(KSP == 1 || WSHARE, "goutw90: the split reduction is wired for the shared block only");
   static_assert(KSP == 1 || WBUF == KSP, "goutw90: the split ring gives every stage of a column block "
                                          "its own slot, so a slot is never reused inside a block and "

@@ -177,7 +177,14 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // LF_GOUTW_WALK: the column blocks forward on one row tile and backward on the next, so that a tile opens on the block the last one
   // closed on, whose weight is still there: one load in three less at 320. Column blocks are independent outputs, so the bytes are the
   // same. GENIE, an H100, Mol-1, 1,600 calls: 1,070.4 -> 1,048.9 ms at 1,000 tokens (-2.0%), 681.3 -> 673.2 at 800 (-1.2%).
+  // LF_GOUTW_RING320: the block's three slabs a barrier each, so that the products start on the first, and every warpgroup multiplies.
+  // The shared memory is the undivided block's (215,296 B). GENIE, KITE's sizes, an H100, Mol-1, 1,600 calls, against cuBLAS:
+  //   400 tokens 396.4 ms: undivided +3.5%, slabs +0.6%; 600, 978.2: -2.7%, -6.0%; 1,000, 2,633.6: -2.3%, -6.1%.
+#if LF_GOUTW_RING320
+  GOUTW_CASE_N(320, 320, 4, 1, false, 3, 3, false, true)
+#else
   GOUTW_CASE_S(320, 320, 4, 1, false, 1, 1, LF_GOUTW_WALK)
+#endif
   // LF_GOUTW448: 448 with its weight block in four slabs, a barrier each, so that the products start on the first; every warpgroup
   // multiplies, the ones with no rows too, or ptxas puts the products in line (C7520: 3.5% of the kernel). GENIE, 175 calls a fold:
   //   cuBLAS 170.5 ms at 1,000 tokens, 108.9 at 800; the undivided block 179.5, 118.3; the slabs 173.8, 114.4; and every group
