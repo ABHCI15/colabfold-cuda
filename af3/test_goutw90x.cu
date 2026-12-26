@@ -303,6 +303,20 @@ int main(int argc, char** argv) {
   bad += exactE8<448, 448, 3, 1, false, 4, 4, true,  true>(n, 4, 1);
   bad += exactE8<512, 512, 3, 1, false, 4, 4, true,  true>(n + 64, 4, 0);
 
+  // KITE's final-round coverage (issue 5 #8103065911). The cases above do exercise a dry
+  // warpgroup, but NOT the parity production ends on. For a whole 448 launch at RG=3 on 132 SMs
+  // the last round holding inactive warpgroups is k = floor((tiles-1)/(3*G)): n=800 gives k=26
+  // with two live groups and n=1000 gives k=40 with one, and BOTH re-wait panel 0 on parity 0.
+  // At the test grid G=4 the n=64 and n=128 cases end at k=5 and k=21, both one live group on
+  // panel 3, parity 1 - the other parity. These two one-CTA cases end at k=20 with one and two
+  // live groups and so reach the parity a real launch ends on; four first-round fills and three
+  // a round after make the retained wait parity (3*k)&1.
+  printf("\n-- final-round parity a whole launch ends on (KITE #8103065911) --\n");
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true, true>(61, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, true, true>(62, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(61, 1, 0);
+  bad += exactE8<448, 448, 3, 1, false, 4, 4, false, true>(62, 1, 0);
+
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);

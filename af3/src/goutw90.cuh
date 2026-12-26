@@ -336,17 +336,21 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         // the whole block's, so the reduction runs against the rest of its own weight landing.
         // PLUMB prices the weight path at ~23% of a 448 call (issue 5 #8101047006); this is the
         // part of it overlap can reach.
-        if (!wreuse) {
-          __syncthreads();          // every warpgroup has finished reading the previous block
-          if (tid == 0) {
+        // The sync is UNCONDITIONAL and only the issue is retained-block dependent. A CTA-wide
+        // __syncthreads() is a bar.sync, which wants every thread at the same instruction, so
+        // putting it inside `if (!wreuse)` leaves the wgmma below depending on a conditional
+        // barrier. It costs nothing on a retained turn: there is no refill to wait for.
+        // (WARP, #8101084096, suggested keeping both syncs on a retained turn anyway, to
+        // separate refill cost from barrier cost.)
+        __syncthreads();            // every warpgroup has finished reading the previous block
+        if (!wreuse && tid == 0) {
 #pragma unroll
-            for (int sg = 0; sg < KSP; ++sg) {
-              barExpect(wBar + sg, L::WSEG);
+          for (int sg = 0; sg < KSP; ++sg) {
+            barExpect(wBar + sg, L::WSEG);
 #pragma unroll
-              for (int ks = 0; ks < L::KSTG; ++ks)
-                tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
-                     (sg * L::KSTG + ks) * L::KPS, nb * 128);
-            }
+            for (int ks = 0; ks < L::KSTG; ++ks)
+              tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
+                   (sg * L::KSTG + ks) * L::KPS, nb * 128);
           }
         }
         // no `continue` for a dry warpgroup: it still waits on each slab's barrier below
@@ -412,13 +416,30 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
           // opens a phase, so a retained block re-waits the parity of the phase that already
           // completed, and mbarrier.try_wait.parity passes it on the first try.
           // (PLUMB, issue 5 #8102604622. wphase is never 0 here: nbi == 0 && k == 0 is no reuse.)
-          wphase += !wreuse;
+          // ONLY under BOUS. With the walk off, `wreuse` is a compile-time false, the plain
+          // `barWait(wBar + sg, wphase & 1)` folds to an unconditional wait, and ptxas is
+          // already happy - that is the arm that reached -5.90%. Applying the phase form there
+          // instead PUT C7520 BACK, because the parity then depends on a wphase mutated
+          // immediately before the loop. Checked by compiling both, not by reading. So each
+          // form is used where it wins.
+          if constexpr (BOUS) {
+            wphase += !wreuse;
 #pragma unroll
-          for (int sg = 0; sg < KSP; ++sg) {
-            barWait(wBar + sg, (wphase - 1) & 1);
-            const uint64_t dw = desc(su(sW) + sg * L::WSEG);
-            const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
-            GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
+            for (int sg = 0; sg < KSP; ++sg) {
+              barWait(wBar + sg, (wphase - 1) & 1);
+              const uint64_t dw = desc(su(sW) + sg * L::WSEG);
+              const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
+              GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
+            }
+          } else {
+#pragma unroll
+            for (int sg = 0; sg < KSP; ++sg) {
+              barWait(wBar + sg, wphase & 1);
+              const uint64_t dw = desc(su(sW) + sg * L::WSEG);
+              const uint32_t blo = (uint32_t)dw, bhi = (uint32_t)(dw >> 32);
+              GW_SEG(0) GW_SEG(1) GW_SEG(2) GW_SEG(3)
+            }
+            ++wphase;
           }
           wgCommit();
           wgWait0();
