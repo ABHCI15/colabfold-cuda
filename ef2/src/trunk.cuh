@@ -240,7 +240,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr(kern, (int)smem); attr = true; }
       kern<<<(unsigned)((R + RB - 1) / RB), 32 * WARPS, smem, STREAM>>>(reinterpret_cast<float*>(m), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
-                                                                     w1t, Fh(Tn + "transition2"), R, I, nullptr, nullptr);
+                                                                     w1t, Fh(Tn + "transition2"), R, I, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     };
     if ((R + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) { run(std::integral_constant<int, 2>{}, sm2); return; }
     if (fitsSmem(sm1)) { run(std::integral_constant<int, 1>{}, sm1); return; }
