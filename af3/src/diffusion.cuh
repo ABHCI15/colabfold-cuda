@@ -5547,7 +5547,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
         if (!tok && dgemm90::useF16Out((int)grows, Wd, C, ADA_RAW)) {
-          dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
+          if (dgemm90::out16Takes((int)grows, Wd, C, at(att, C), ADA_RAW ? 2.f : 1.f))
+            dgemm90::runOut16(at(o, Wd), ptc::kMajor<true>(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, Wd);
+          else
+            dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
           oDone = true;
         }
 #if (LF_MXFP8_DIFF2_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -5886,7 +5889,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       (dgemm90::out1w400On() && grows > 1536 && grows <= 2160) ||
                       (true && grows >= 64 && grows <= 1216)) &&
                      !tok && hopperKernels() && C == 768 && I % 64 == 0 && (((uintptr_t)at(proj, C) & 15) == 0)) {
-            dgemm90::launchF16ZeroY192Out(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
+            if (dgemm90::out16Takes((int)grows, I, C, at(proj, C), 1.f))
+              dgemm90::runOut16(at(gated, I), ptc::kMajor<true>(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, I);
+            else
+              dgemm90::launchF16ZeroY192Out(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           } else if (dgemm90::f16Exact144() && !tok && hopperKernels() && grows > 2160 && grows <= 2736 && C == 768 && I % 64 == 0) {
             // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=1536 unrolled, full PDL!

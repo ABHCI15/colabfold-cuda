@@ -361,10 +361,10 @@ inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const
 // The 16-bit Q, K, V and G projection in the same shape (WARP's f16Tile192ZeroYK and f16Tile192x256_3WgZeroYK, e149e7ab): X [M][768] and
 // W [3072][768] f16, W's rows permuted inside each 32 (kMajor<true>), 64 of K a stage. HACC: f16 sums, else f32: in both the
 // products and their order are those of f16CtK and launchF16ZeroY192, so the bytes are too.
-template <int NW, int BN, int ST, bool HACC>
+template <int NW, int BN, int ST, bool HACC, int K = 768>
 __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = 768 / BK, PRE = ZyPre<NW, ST, true>::V;
+  constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = K / BK, PRE = ZyPre<NW, ST, true>::V;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
@@ -392,6 +392,7 @@ __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P 
 #pragma unroll
     for (int s = 0; s < PRE; ++s) { mbar_expect(bars + s, SB); loadB(s, s); }
   }
+  static_assert(K == 768 || K == 1536, "qkv16 K");
   static_assert((NW > 1 ? 2 : 1) * ST * 8 <= 96, "qkv16 spare word");
   if (tid == 128 * NW - 1) {
     uint32_t w, t = (uint32_t)p.M;
@@ -477,17 +478,28 @@ __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P 
 #endif
 }
 
-template <int NW, int BN, int ST, bool HACC>
+template <int NW, int BN, int ST, bool HACC, int K = 768, int N = 3072>
 inline void launchQkv16(const half* x, const half* w, half* out, int M) {
-  constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 128 + 128, K = 768, N = 3072;
+  constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 128 + 128;
   static_assert(smem <= 232448, "qkv16 smem");
   static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(qkv16K<NW, BN, ST, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  if (!attr) { CK(cudaFuncSetAttribute(qkv16K<NW, BN, ST, HACC, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, BM > 128 ? BM / 2 : BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, N, (size_t)K * 2, 64, BN > 128 ? BN / 2 : BN);
   p.out = out; p.warm = reinterpret_cast<const uint8_t*>(w); p.M = M; p.N = N;
-  pdlLaunch(qkv16K<NW, BN, ST, HACC>, dim3((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN)), dim3(128 * NW), smem, p);
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  // (the output projections: two blocks of the same rows on neighbouring SMs, as launchF16ZeroYTile has them)
+  if constexpr (N == 768) clusterLaunch2D(qkv16K<NW, BN, ST, HACC, K>, gr, dim3(128 * NW), smem, 1, (zyCl12Mask() & 2) && (gr.y & 1u) == 0 ? 2 : 1, true, p);
+  else pdlLaunch(qkv16K<NW, BN, ST, HACC, K>, gr, dim3(128 * NW), smem, p);
+}
+// The 16-bit output and down projections, [M][768] from K = 768 or 1536, on the same kernel (the caller has asked out16Takes)
+template <bool HACC, int K>
+inline void runOut16(const half* x, const half* w, half* out, int M, int sms) {
+  if ((M + 63) / 64 * 8 <= sms)        launchQkv16<1, 96, 8, HACC, K, 768>(x, w, out, M);
+  else if ((M + 127) / 128 * 8 <= sms) launchQkv16<2, 96, 6, HACC, K, 768>(x, w, out, M);
+  else if ((M + 127) / 128 * 4 <= sms) launchQkv16<2, 192, 5, HACC, K, 768>(x, w, out, M);
+  else                                 launchQkv16<3, 192, 4, HACC, K, 768>(x, w, out, M);
 }
 // (the caller has asked qkv16Takes: the largest tile gives every tile its own SM)
 template <bool HACC>
