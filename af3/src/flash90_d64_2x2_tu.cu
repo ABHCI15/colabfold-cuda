@@ -214,6 +214,9 @@ FL90_DEVI float2 e4pair(uint32_t u16) {
 #ifndef LF_FL64_2X2_ROT
 #define LF_FL64_2X2_ROT 1
 #endif
+#ifndef LF_FL64_GATE16_SWZ
+#define LF_FL64_GATE16_SWZ 1
+#endif
 
 template <bool F8, bool HACCQ, int LAST, bool ROT = false>
 __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ Params p) {
@@ -285,8 +288,10 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
             if (k >= 1) barWait(gEmpty, (uint32_t)(k - 1) & 1u);
             barExpect(gFull, (uint32_t)(kind * Q_TILE));
             const int gOff = F8 ? (6 * W + h * 64) : (3 * W + h * 64);
-            tma3(gd, &p.mg, gFull, gOff, q0, row0);
-            if (kind > 1) tma3(gd + Q_TILE, &p.mg, gFull, gOff, q0 + BQ, row0);
+            // The f16 Q and G maps differ only in swizzle. O_G is also 1024-byte aligned.
+            const auto* gm = (LF_FL64_GATE16_SWZ && !F8) ? &p.mq : &p.mg;
+            tma3(gd, gm, gFull, gOff, q0, row0);
+            if (kind > 1) tma3(gd + Q_TILE, gm, gFull, gOff, q0 + BQ, row0);
           }
         }
       }
@@ -402,7 +407,21 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
     const int ql = warp * 16 + g;
     uint32_t bad = 0u;
     if constexpr (!F8) {
+#if LF_FL64_GATE16_SWZ
+      // Each warp owns 16 rows. Four 8x8 matrices across a row strip give
+      // each lane the same four pairs as the corresponding accumulator.
+      uint8_t* Gs = smem + O_G + wgU * KROW + warp * 2048;
+      const uint32_t ga = su(Gs) + (lane & 7) * 128 + (((lane >> 3) ^ (lane & 7)) << 4);
+      uint32_t gate[2][2][4];
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        ldsm4x(gate[side][0], ga + side * 1024);
+        ldsm4x(gate[side][1], (ga ^ 64u) + side * 1024);
+      }
+      __syncwarp();  // finish reading G before reusing this warp's slice
+#else
       const half* Gs = reinterpret_cast<const half*>(smem + O_G + (uint32_t)wgU * KROW);
+#endif
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int i = qOut + ql + side * 8;
@@ -415,8 +434,12 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
           uint32_t r[4];
 #pragma unroll
           for (int et = 0; et < 4; ++et) {
+#if LF_FL64_GATE16_SWZ
+            const uint32_t gu = gate[side][hf][et];
+#else
             const int e = (hf * 4 + et) * 8 + tig * 2;
             const uint32_t gu = *reinterpret_cast<const uint32_t*>(Gs + (ql + side * 8) * 64 + e);
+#endif
             const float2 gv = __half22float2(asH2(gu));
             float2 fv;
             if constexpr (HACCQ) {
@@ -429,14 +452,30 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
             const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gate1f(gv.x), fv.y * inv * gate1f(gv.y));
             r[et] = *reinterpret_cast<const uint32_t*>(&b);
           }
+#if LF_FL64_GATE16_SWZ
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"((ga ^ (hf * 64u)) + side * 1024u), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
+#else
           lanes4w(tig, r);
           const size_t col = (size_t)h * 64 + hf * 32 + tig * 8;
           if (on) *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.out) + (size_t)outRow * p.outRowStride + (size_t)i * p.outPosStride + col) = make_uint4(r[0], r[1], r[2], r[3]);
+#endif
         }
         if constexpr (HACCQ) {
           if (on) { bad |= expCarry(mx); if (!isfinite(inv) || (ovf & (1u << side))) bad |= 0x80008000u; }
         }
       }
+#if LF_FL64_GATE16_SWZ
+      __syncwarp();  // matrix stores -> vector reads, four rows at a time
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const int r = kk * 4 + (lane >> 3), c = lane & 7, i = qOut + warp * 16 + r;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.out) + (size_t)outRow * p.outRowStride +
+                                    (size_t)i * p.outPosStride + h * 64 + c * 8) =
+              *reinterpret_cast<const uint4*>(Gs + r * 128 + ((c ^ (r & 7)) << 4));
+      }
+#endif
       readsDone(); if (lane == 0) barArrive(gEmpty);
     } else {
       // Read E4M3 gate from O_G SMEM, stage E4M3 output in-place in warp's 16x64B slice, then coalesced uint4 (16B) global store.
