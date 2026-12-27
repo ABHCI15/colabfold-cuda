@@ -3228,6 +3228,10 @@ inline bool gridChainF8(int n) {
 #if (LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16) && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "triattn_ada_host.cuh"
 #endif
+#include "gridin_wide_ada.h"
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#include "gridin_wide_ada_host.cuh"
+#endif
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
@@ -3674,9 +3678,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                 RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
       unsigned* const ovfA16 = fl90::pvOvfDev();      // (allocated at the model's load, af3.cu)
       if (ovfA16) {
-        const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
         const std::string wbName = pre + ".pairBiasProjection";
-        const half* WqA = Wh(qkvgName);
         const float *lnSA = W(pre + ".actNormScale"), *lnOA = W(pre + ".actNormOffset");
         fl90::PV_HACC_USED = true;
         const int strideA = gridBiasStride(n);
@@ -3687,11 +3689,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         uint8_t* vt8A = scratch<uint8_t>("attn.vt8", (size_t)n * (size_t)C * (size_t)nkA);
         P16* g16A = scratch<P16>("grid.gathered", pairs * (size_t)Wd);
         const float* gateBiasA = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
-        CK(cudaMemsetAsync(biasA, 0, (size_t)heads * n * strideA * 2, STREAM));
-        constexpr bool qkvF32A = LF_TRIATTN_ADA_FP16IN != 0;
-        ada::launchGridInWide16Ada(qkvF32A, C, pair, lnSA, lnOA,
-                                   WqA, Wh(wbName), gateBiasA, qgA, k8A, vt8A, biasA, n, heads, strideA,
-                                   0u, (unsigned)pairs, tr, tr && swapBias, 0u, (unsigned)pairs, ovfA16, STREAM);
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        const bool didGridWa = gridwa::runCompact(pre, C, pair, lnSA, lnOA, Wh(wbName), gateBiasA,
+                                                  qgA, k8A, vt8A, biasA, n, heads, strideA, tr, tr && swapBias, ovfA16);
+#else
+        constexpr bool didGridWa = false;
+#endif
+        if (!didGridWa) {
+          const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
+          const half* WqA = Wh(qkvgName);
+          CK(cudaMemsetAsync(biasA, 0, (size_t)heads * n * strideA * 2, STREAM));
+          constexpr bool qkvF32A = LF_TRIATTN_ADA_FP16IN != 0;
+          ada::launchGridInWide16Ada(qkvF32A, C, pair, lnSA, lnOA,
+                                     WqA, Wh(wbName), gateBiasA, qgA, k8A, vt8A, biasA, n, heads, strideA,
+                                     0u, (unsigned)pairs, tr, tr && swapBias, 0u, (unsigned)pairs, ovfA16, STREAM);
+        }
         const int swA = n >= 3500 ? 4 : 0;
 #if LF_TRIATTN_ADA_F32
         if (ada::F32_READY) {
@@ -3804,10 +3816,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
                 mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs);
   }
-  T* norm = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : scratch<T>("grid.norm", pairs * C);
 #else
-  T* norm = streamNorm || gFused || anyI8 ? nullptr : scratch<T>("grid.norm", pairs * C);
+  constexpr bool mx8PairIn = false;
 #endif
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+  bool gridWaFull = false;
+  if constexpr (std::is_same_v<T, half>) {
+    gridWaFull = !rawBias && !gFused && !anyI8 && !mx8PairIn && !mg::splitting(pair) && !GRID_JOIN.want &&
+                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
+                 gridwa::canFull(pre, pair, n, C, Wd, heads, pairs);
+  }
+#else
+  constexpr bool gridWaFull = false;
+#endif
+  T* norm = streamNorm || gFused || anyI8 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
   int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
@@ -3836,7 +3858,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (mx8PairIn) {
   } else
 #endif
-  if (gFused || g80I8) {
+  if (gridWaFull) {
+    biasFused = true;
+  } else if (gFused || g80I8) {
   } else if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
     gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
@@ -3887,12 +3911,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (!gFused && !anyI8 && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
   bool g80F16 = false;
   if constexpr (std::is_same_v<T, half>)
-#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-    g80F16 = !gFused && !anyI8 && !mx8PairIn && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
-#else
-    g80F16 = !gFused && !anyI8 && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
-#endif
-  std::string qkvg = (g80I8 || g80F16) ? std::string() : qkvgWeight(pre, C, Wd, true);
+    g80F16 = !gFused && !anyI8 && !mx8PairIn && !gridWaFull && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
+  std::string qkvg = (g80I8 || g80F16 || gridWaFull) ? std::string() : qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
   size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
@@ -3906,11 +3926,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t minDirectRows = (std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES)
     ? flashGrid2RDirectMinRows(n, heads, D) : SIZE_MAX;
   const bool directOut = (size_t)n >= minDirectRows;
-#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-  const bool needAct = !mx8PairIn && ((streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8));
-#else
-  const bool needAct = (streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8);
-#endif
+  const bool needAct = !mx8PairIn && !gridWaFull && ((streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8));
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
   const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
@@ -4013,13 +4029,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
     rows = chunkRows((size_t)ghi - r0);
     const size_t prs = rows * n;
-#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-    const T* act = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused && !anyI8 && !mx8PairIn) {
-#else
-    const T* act = streamNorm || gFused || anyI8 ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused && !anyI8) {
-#endif
+    const T* act = streamNorm || gFused || anyI8 || mx8PairIn || gridWaFull ? nullptr : norm + r0 * n * C;
+    if (streamNorm && !gFused && !anyI8 && !mx8PairIn && !gridWaFull) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -4041,11 +4052,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8 && !mx8PairIn) {
-#else
-    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8) {
-#endif
+    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8 && !mx8PairIn && !gridWaFull) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -4119,9 +4126,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (g256K8 || fl90::GATE_OUT.vScale != 1.f) fl90::GATE_OUT = fl90::GateOut{};
     };
     if (!made) {
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      if constexpr (std::is_same_v<T, half>) {
+        if (gridWaFull) {
+          made = gridwa::runFull(pre, C, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                 Wh(pre + ".pairBiasProjection"), gateBias, qkvgOut,
+                                 r0 == 0 ? bias : nullptr, n, heads, stride, (int)r0, (int)rows, tr, tr && swapBias);
+          if (!made) { fprintf(stderr, "grid attention: gridwa::runFull refused a chunk it had taken\n"); lfExit(1); }
+        }
+      }
+#endif
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
       if constexpr (std::is_same_v<T, half>) {
-        if (mx8PairIn) {
+        if (!made && mx8PairIn) {
 #if LF_MXFP8_GRID_BIAS_SM12
           if (mx8FuseBias && r0 == 0) {
             made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
@@ -4145,7 +4162,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
       }
-      if (!made)
+#endif
+#if (LF_MXFP8_GRID_SM12 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16)) && defined(LF_AF3_MAIN_TU)
+      if (!made) {
 #endif
       if (g80I8) {
         if constexpr (std::is_same_v<T, half>) {
@@ -4187,6 +4206,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
       }
+#if (LF_MXFP8_GRID_SM12 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16)) && defined(LF_AF3_MAIN_TU)
+      }
+#endif
     }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
