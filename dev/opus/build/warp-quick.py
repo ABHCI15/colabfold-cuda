@@ -951,7 +951,8 @@ def grid_headers(files, n, s, k):
     return h
 
 
-GT_KERNELS = ("goutTrans3F16K", "goutTrans3K")
+GT_PROBE_KERNELS = ("goutTrans3F16K", "goutTrans3K")
+GT_KERNELS = GT_PROBE_KERNELS + ("goutTrans3TinE8K",)
 GT_LAUNCHER = "_ZN6gout9012runGateTransEPK6__halfS2_PKfPfimmb"
 
 
@@ -1139,16 +1140,24 @@ def route_gt_calls(wd, main, externals, resident, output, flash=False):
 def gt_pinned_stubs(p0, specs):
     """List the weak launch wrappers for the variants owned by the main CUDA module."""
     raw = capture(["nm", "--defined-only", str(p0)])
-    names = [m[1] for m in re.finditer(r"(?m)^[0-9a-f]+ W (_ZN6gout90(?:14goutTrans3F16K|11goutTrans3K)I\w+)$", raw)]
+    names = [m[1] for m in re.finditer(r"(?m)^[0-9a-f]+ W (_ZN6gout90(?:14goutTrans3F16K|11goutTrans3K|16goutTrans3TinE8K)I\w+)$", raw)]
     if not names or (" W " + GT_LAUNCHER + "\n") not in raw:
         return {}
     out = {}
     for symbol, row in zip(names, capture(["c++filt", *names]).splitlines()):
-        f = re.fullmatch(r"void gout90::(goutTrans3F16K|goutTrans3K)<(gout90::ParamsTE?)((?:, (?:true|false))+?)>\((gout90::ParamsTE?)\)", row)
-        if not f or f[2] != f[4]:
-            continue
-        k, pt, args, _ = f.groups()
-        line = f"template __global__ void gout90::{k}<{pt}{args}>(const __grid_constant__ {pt});"
+        f = re.fullmatch(r"void gout90::(goutTrans3F16K|goutTrans3K)<(gout90::ParamsTE?)((?:, (?:true|false))+?)>\(\2\)", row)
+        if f:
+            k, pt, rest = f.groups()
+            args = pt + rest
+        else:
+            f = re.fullmatch(
+                r"void gout90::(goutTrans3TinE8K)<((?:true|false), (?:true|false)), (gout90::ParamsTTin8E?)>\(\3\)", row
+            )
+            if not f:
+                continue
+            k, flags, pt = f.groups()
+            args = flags + ", " + pt
+        line = f"template __global__ void gout90::{k}<{args}>(const __grid_constant__ {pt});"
         require(line not in specs.get(k, []) and signature(line) not in out, "Ambiguous split wrapper " + row)
         specs.setdefault(k, []).append(line)
         out[signature(line)] = symbol
@@ -1175,6 +1184,10 @@ def body_jobs(files, active, specs):
             if n == "tok90" or k in ("streamRows16_D16_4x3K", "streamRows16_D16_4x4K"):
                 prefix = variant_headers
             code = prefix(files, n, s, k) + kernel(s, k) + ("}\n" if n not in ("atom", "diffusion") else "")
+            if "DTrim16 " in code:
+                mark = "#include <cstdint>\n"
+                require(mark in code, "Missing type header for DTrim16")
+                code = code.replace(mark, mark + block(get(files, "common"), "struct DTrim16 {"), 1)
             placeholder = "__QBUILD_BIND_TOKEN__"
             require(placeholder not in code, "Reserved qbuild identifier")
             code, wired = wire(code, placeholder)
@@ -1796,7 +1809,7 @@ def probe(args):
         "tout90": ["toutGin90K"],
         "tin90": ["tin90K"],
         "goutggin90": ["goutgGin90K"],
-        "gout90": list(GT_KERNELS),
+        "gout90": list(GT_PROBE_KERNELS),
         "upswiglu90": [UP_EXTRA, "upSwigluE8ZeroY128x256PersistK"],
         "denoisegemm90": [
             "fp8ZeroYTileK",
@@ -2795,6 +2808,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         src += level2_guard(c)
     if not vt and "fp8TriHopper(" in guards:
         src += "bool fp8TriHopper();\n"
+    if not (short or vt or r4 or full) and "dTrim16(" in s:
+        src += block(c, "inline int dTrim16(", "\n}")
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace tc5a {\n" + block(tc, "using EncodeFn =", ";") + "EncodeFn encoder();\n}\n"
