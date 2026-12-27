@@ -2133,6 +2133,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                    n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
         }
 #endif
+#if LF_FLASH90_GATED_MED && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
+        if (rb && sms >= 114 && n >= 257 && n <= 512 && !irs && posS == 4 * W && rowS == (size_t)n * posS && !GATE_OUT.kvPack) {
+#if defined(LF_FLASH90_TU)
+          const bool mgPdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+          const bool mgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
+          const int okind = std::is_same_v<OT, half> ? 1 : (std::is_same_v<OT, __nv_bfloat16> ? 2 : 0);
+          if (launchMedGated32TU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                 n, heads, r, scale, ors, ops, 1.f, sms, STREAM, mgPdl3)) continue;
+        }
+#endif
         const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
         const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -2213,6 +2225,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const int okind = std::is_same_v<OT, half> ? 1 : 2;
           if (launchShortGated32TU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
                                    n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
+        }
+#endif
+#if LF_FLASH90_GATED_MED && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
+        if (rb && sms >= 114 && !p.noGate && !GATE_OUT.k8 && !qBias && !qPreIn && !qBytes &&
+            n >= 257 && n <= 512 && !irs && posS == 4 * W && rowS == (size_t)n * posS && !GATE_OUT.kvPack) {
+#if defined(LF_FLASH90_TU)
+          const bool mgPdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+          const bool mgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
+          const int okind = std::is_same_v<OT, half> ? 1 : 2;
+          if (launchMedGated32TU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                 n, heads, r, scale, ors, ops, 1.f, sms, STREAM, mgPdl3)) continue;
         }
 #endif
         static const bool mixedGOn16 = true;
@@ -2672,6 +2697,13 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
       if (rb && sms >= 114 && n >= 129 && n <= 256 && !GATE_OUT.kvPack) {
         if (launchShortGated32TU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
                                  n, heads, r, scale, ors, ops, outSc, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0))
+          continue;
+      }
+#endif
+#if LF_FLASH90_GATED_MED
+      if (rb && sms >= 114 && n >= 257 && n <= 512 && !GATE_OUT.kvPack) {
+        if (launchMedGated32TU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
+                               n, heads, r, scale, ors, ops, outSc, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0))
           continue;
       }
 #endif
