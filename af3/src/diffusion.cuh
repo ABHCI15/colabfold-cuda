@@ -14,6 +14,7 @@
 
 inline LF_TLS int DC_STEP_CALL = -1;
 inline LF_TLS bool DC_FORCE_REFRESH = false;
+inline LF_TLS bool DC_ROOM_OK = false;
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -5296,21 +5297,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       } else if (!shardedQ || sh::DROWS) {
         bool dcDone = false;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-        if (lfmath::allowApprox() && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+        if (lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
             diffcluster80::eligible(ccOf(), n, heads, D) && DC_STEP_CALL >= 0) {
           static LF_TLS int dcState = -1;
           if (dcState < 0 && !capturingNow()) {
             dcState = diffcluster80::ready() ? 1 : 0;
-            if (dcState) {
-              printf("diffcluster80: evolved DiffCluster48 diffusion attention active under --approx "
-                     "(N=%d, S=%d, refresh=%d, M=%d, QB=%d, BK=%d)\n",
-                     n, (int)NS, diffcluster80::REFRESH_CADENCE, diffcluster80::M_CLUST,
-                     diffcluster80::QB, diffcluster80::BK_SUB);
-            }
           }
           if (dcState == 1) {
-            uint8_t* dcPersist = scratch<uint8_t>("dc.persist", diffcluster80::persistBytes(tc.nblocks, n));
-            uint8_t* dcTmp     = scratch<uint8_t>("dc.tmp", diffcluster80::tmpBytes((int)NS, n));
+            const size_t needPersist = diffcluster80::persistBytes(tc.nblocks, n);
+            const size_t needTmp     = diffcluster80::tmpBytes((int)NS, n);
+            uint8_t* dcPersist = scratch<uint8_t>("dc.persist", needPersist);
+            uint8_t* dcTmp     = scratch<uint8_t>("dc.tmp", needTmp);
             const float* qbPtr = (kqNorm || rope) ? nullptr : W(B + ".qBias");
             const bool isRef = DC_FORCE_REFRESH || (DC_STEP_CALL % diffcluster80::REFRESH_CADENCE == 0);
             if (isRef) {
@@ -6293,6 +6290,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -7110,19 +7108,33 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
-  const int dcCurCall = f.calls++;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-  DC_STEP_CALL = dcCurCall;
-  DC_FORCE_REFRESH = (dcCurCall == 0) || newShape;
-  const bool dcNeedRef = lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48) &&
-                         (DC_FORCE_REFRESH || (dcCurCall % diffcluster80::REFRESH_CADENCE == 0));
-#else
-  const bool dcNeedRef = false;
-#endif
-  if (!GRAPHS || STAGES || dcCurCall == 0 || dcNeedRef || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+  bool dcNeedRef = false;
+  if (lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
+    const int dcCurCall = f.dcCalls++;
+    if (!f.dcRoomChecked || newShape) {
+      const int nBlocks = M.has("diffusion.transformer.blocks") ? (int)M.meta("diffusion.transformer.blocks") : 24;
+      const size_t needBytes = diffcluster80::persistBytes(nBlocks, f.n) + diffcluster80::tmpBytes((int)NS, f.n);
+      f.dcRoomOk = roomFor(needBytes);
+      f.dcRoomChecked = true;
+    }
+    DC_STEP_CALL = dcCurCall;
+    DC_FORCE_REFRESH = (dcCurCall == 0) || newShape;
+    DC_ROOM_OK = f.dcRoomOk;
+    dcNeedRef = f.dcRoomOk && (DC_FORCE_REFRESH || (dcCurCall % diffcluster80::REFRESH_CADENCE == 0));
+  } else {
+    DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
+  }
+  if (!GRAPHS || STAGES || f.calls++ == 0 || dcNeedRef || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
+#else
+  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
+#endif
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
     cudaGraph_t g;

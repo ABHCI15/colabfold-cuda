@@ -1,17 +1,19 @@
-// diffcluster80.h - Evolved DiffCluster48 O(N * K) diffusion token attention (D=48, H=16) for Ampere/Ada (sm_80+).
+// diffcluster80.h - Evolved DiffCluster48 O(N * K) diffusion token attention (D=48, H=16) for Ampere/Ada (sm_80..89).
 //
-// Opt-in ONLY under --approx (lfmath::allowApprox()); default --approx=0 is completely untouched.
+// Off by default (LF_DIFF_CLUSTER80=0); build with --define=LF_DIFF_CLUSTER80=1 to enable opt-in under --approx
+// (lfmath::allowApprox()). Default --approx=0 and --f32 are completely untouched.
 // Separate translation unit (diffcluster80_tu.cu) with zero runtime env vars, zero dlopen, and zero global pointer maps.
-// All persistent & scratch memory lives inside cf-af3's scratch arena (automatically freed between jobs/batches).
+// All persistent & scratch memory lives inside cf-af3's scratch arena (gated by upfront roomFor() check).
 //
 // Algorithm (discovered by open-ended evolution in CuBeans/pfkernels/open_ended_diff_v2.py):
 //   - Refresh steps (step % 40 == 0, 5 out of 200 steps, run eagerly outside CUDA Graph):
-//       1. Exact Tensor-Core multi-sample block mass stats (averaged across all S samples for multi-pocket safety)
-//          ranked by p_sum + 0.30 * pv_sum (value-weighted mass, ignoring zero-V sinks) at QB=16, BK=8.
-//       2. 3-iter parallel weighted k-means on [K/stdK, 0.5*V/stdV] (w = p_key^0.75) -> M=48 super-tokens.
+//       1. Exact Tensor-Core multi-sample block mass stats & V norms averaged symmetrically across ALL S samples
+//          (permutation-invariant across all samples!) ranked by p_sum + 0.30 * pv_sum at QB=16, BK=8.
+//       2. 3-iter parallel weighted k-means on [K/stdK, 0.5*V/stdV] (w = p_key^0.75) -> M=48 super-tokens
+//          (cluster assignment cid uses sample 0's K/V geometry; per-step fast pooling computes each sample's own Kc/Vc).
 //       3. Static mean cluster bias Bc_eff[h, q, c] = mean_{j in c}(Bias_log2[h, q, j]) + log2(unm_cnt[qt, c]).
 //   - Fast steps (195 out of 200 steps, captured inside cf-af3's CUDA Graph):
-//       1. Zero-atomic vectorized half2 SMEM scatter-pool of Kc, Vc weighted by pre-normalized sqrt(p_key).
+//       1. Zero-atomic vectorized half2 SMEM scatter-pool of Kc[s], Vc[s] per sample weighted by sqrt(p_key).
 //       2. RS=5/4/1 zero-waste Shared-Bias Tensor Core kernel (1..2 fine tiles + 0..1 contiguous super-token tile).
 #pragma once
 
@@ -21,7 +23,7 @@
 #include <cstdint>
 
 #ifndef LF_DIFF_CLUSTER80
-#define LF_DIFF_CLUSTER80 1
+#define LF_DIFF_CLUSTER80 0
 #endif
 
 #ifndef LF_DIFF_CLUSTER80_MIN_N

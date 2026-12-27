@@ -55,11 +55,11 @@ __global__ void dc_vnorm_std_k(
     float* __restrict__ vn_blk,
     int* __restrict__ p_blk_fp,
     float* __restrict__ head_inv,
-    int N, int NK) {
+    int S, int N, int NK) {
   const int h = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
   const int Wd = HEADS * D_HEAD, W4 = 4 * Wd;
-  const half* base = qkvg + h * D_HEAD;
+  const float inv_s = 1.0f / (float)max(S, 1);
 
   __shared__ float s_red[8][5];
   float ks = 0, k2 = 0, vs = 0, v2 = 0, vns = 0;
@@ -67,20 +67,24 @@ __global__ void dc_vnorm_std_k(
   for (int kb = tid; kb < NK; kb += blockDim.x) {
     int k0 = kb * BK_SUB, k1 = min(N, k0 + BK_SUB);
     float bvn = 0.0f;
-    for (int k = k0; k < k1; ++k) {
-      const half2* kp = reinterpret_cast<const half2*>(base + (size_t)k * W4 + Wd);
-      const half2* vp = reinterpret_cast<const half2*>(base + (size_t)k * W4 + 2 * Wd);
-      float n2 = 0.0f;
-      #pragma unroll
-      for (int d = 0; d < 24; ++d) {
-        float2 kf = __half22float2(kp[d]);
-        float2 vf = __half22float2(vp[d]);
-        ks += kf.x + kf.y; k2 += kf.x * kf.x + kf.y * kf.y;
-        vs += vf.x + vf.y; v2 += vf.x * vf.x + vf.y * vf.y;
-        n2 += vf.x * vf.x + vf.y * vf.y;
+    for (int s = 0; s < S; ++s) {
+      const half* base = qkvg + (size_t)s * N * W4 + h * D_HEAD;
+      for (int k = k0; k < k1; ++k) {
+        const half2* kp = reinterpret_cast<const half2*>(base + (size_t)k * W4 + Wd);
+        const half2* vp = reinterpret_cast<const half2*>(base + (size_t)k * W4 + 2 * Wd);
+        float n2 = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 24; ++d) {
+          float2 kf = __half22float2(kp[d]);
+          float2 vf = __half22float2(vp[d]);
+          ks += kf.x + kf.y; k2 += kf.x * kf.x + kf.y * kf.y;
+          vs += vf.x + vf.y; v2 += vf.x * vf.x + vf.y * vf.y;
+          n2 += vf.x * vf.x + vf.y * vf.y;
+        }
+        bvn += sqrtf(n2 + 1e-8f);
       }
-      bvn += sqrtf(n2 + 1e-8f);
     }
+    bvn *= inv_s;
     vn_blk[(size_t)h * NK + kb] = bvn / (float)max(k1 - k0, 1);
     p_blk_fp[(size_t)h * NK + kb] = 0;
     vns += bvn;
@@ -102,7 +106,7 @@ __global__ void dc_vnorm_std_k(
   float inv_m = 1.0f / fmaxf(tvns / (float)max(N, 1), 1e-6f);
   for (int kb = tid; kb < NK; kb += blockDim.x) vn_blk[(size_t)h * NK + kb] *= inv_m;
   if (tid == 0) {
-    float inv_nd = 1.0f / (float)(N * D_HEAD);
+    float inv_nd = 1.0f / (float)((size_t)max(S, 1) * N * D_HEAD);
     float stdK = sqrtf(fmaxf(tk2 * inv_nd - (tks * inv_nd) * (tks * inv_nd), 1e-8f)) + 1e-6f;
     float stdV = sqrtf(fmaxf(tv2 * inv_nd - (tvs * inv_nd) * (tvs * inv_nd), 1e-8f)) + 1e-6f;
     head_inv[h * 2 + 0] = 1.0f / stdK;
@@ -153,7 +157,7 @@ dc_stats_tc_k(
   const uint32_t kRdA = sb + (uint32_t)(offA32(lane & 7, lane >> 3) * 2);
   const uint32_t kRdB = sb + 3072u + (uint32_t)(offB16((lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1) * 2);
   const int nTiles = (N + 47) / 48;
-  const int sCheck = min(S, 2); // check up to 2 samples (covers multi-pocket/multi-pose diversity at ~0.35s total!)
+  const int sCheck = max(S, 1);  // all S samples vote symmetrically on kept blocks (permutation-invariant!)
   const float inv_s = 1.0f / (float)sCheck;
   const float inv_qcnt = 1.0f / (float)q_cnt;
   const float inv_nq   = 1.0f / (float)NQ;
@@ -916,7 +920,7 @@ void refresh(const half* qkvg, const half* bias, int stride, int n, int rows,
   int*   d_Cnew     = reinterpret_cast<int*>(tb + tl.offCnew);
   int*   d_wsum     = reinterpret_cast<int*>(tb + tl.offWsum);
 
-  dc_vnorm_std_k<<<HEADS, 256, 0, stream>>>(qkvg, d_vn_blk, d_p_blk, d_head_inv, n, nk);
+  dc_vnorm_std_k<<<HEADS, 256, 0, stream>>>(qkvg, d_vn_blk, d_p_blk, d_head_inv, rows, n, nk);
   dc_stats_tc_k<<<dim3(nq, HEADS), 32, 0, stream>>>(
       qkvg, bias, qBias, d_vn_blk, d_p_blk, d_bidx, d_mode, rows, n, stride, nq, nk, scale);
   dc_km_init_k<<<HEADS, 256, 0, stream>>>(qkvg, d_head_inv, d_C, d_Cnew, d_wsum, d_cnt, n);
