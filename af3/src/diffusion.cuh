@@ -4063,6 +4063,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     for (int b = 0; b < tc.nblocks; ++b) {
       tc.biasI8[b] = scratch<int8_t>("dt.bh8." + std::to_string(b), blkB, false);
       if (!tc.biasI8[b]) {
+        LEVERS["diff.biasI8"].taken = false;     // (a later batch of the fold's samples keeps the answer - CODEX)
         releaseScratch({ "dt.bh8." });
         tc.biasI8.clear();
         return;
