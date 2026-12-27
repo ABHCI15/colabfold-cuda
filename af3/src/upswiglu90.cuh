@@ -3272,7 +3272,7 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
 }
 
 inline bool use(int T, int K, int Hd) {
-  static const bool on = fp8Denoiser();
+  const bool on = fp8Denoiser();
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
@@ -4131,7 +4131,7 @@ inline bool useCtF16(int T, int K, int Hd) {
   return on && T >= 960 && K >= 64 && (K & 63) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct);
 }
 inline bool useCtE8(int T, int K, int Hd) {
-  static const bool on = fp8Denoiser();
+  const bool on = fp8Denoiser();
   static const int minPct = 75;
   return on && (oneWaveE8(T, K, Hd) || (T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct)));
 }

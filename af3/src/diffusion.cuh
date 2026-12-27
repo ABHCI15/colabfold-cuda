@@ -4972,9 +4972,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool blk16 = std::is_same_v<T, half> && !tok && !shardedQ && C == 768 && diffBlk16Active();
     bool useO8 = false, useO8Lt = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool on = fp8Denoiser() && true && true
+      const bool on = fp8Denoiser() && true && true
                              && true;
-      static const bool o8on = fp8Denoiser();
+      const bool o8on = fp8Denoiser();
       static const int hybMode = 2;
       static const bool hybChai = true;
       static const int q8m = 0;
@@ -5532,8 +5532,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
     [[maybe_unused]] bool tnMx2 = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool on = fp8Denoiser();
-      static const bool dOn = fp8Denoiser();
+      const bool on = fp8Denoiser();
+      const bool dOn = fp8Denoiser();
       static const bool fuseOn = true;
       if ((on || diffE8Lt()) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
@@ -5790,7 +5790,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
       bool down8 = sp24Done;
       if constexpr (std::is_same_v<T, half>) {
-        static const bool on = fp8Denoiser();
+        const bool on = fp8Denoiser();
         if ((on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           const bool zy8 = dgemm90::zy8Takes((int)grows, I, C, proj);
           const auto w8 = denW8(Wh(B + ".ffwTransition2"), I, C, zy8);
