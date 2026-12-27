@@ -124,7 +124,8 @@ inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std:
 // the whole entry (P: its tokens' asym and entity, truth, mask and atom names), the crop (keep: whole-entry tokens),
 // one sample's prediction over the crop's dense slots (x); writes the crop's truth and mask (xt, gm)
 inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& x, std::vector<double>& xt,
-                     std::vector<double>& gm) {
+                     std::vector<double>& gm, std::map<int, int>* assigned = nullptr) {
+  if (assigned) assigned->clear();
   const int D = P.dense;
   // each instance's atoms in order (token, slot), and where each sits in the crop (-1 out)
   std::vector<int> cropAt((size_t)P.n * D, -1);
@@ -234,6 +235,7 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     }
     if (!haveBest || cost < bestCost) { haveBest = true; bestCost = cost; best = asg; }      // (the cost alone, as RF3 does)
   }
+  if (assigned) *assigned = best;
   // the relabelled truth over the crop
   std::fill(xt.begin(), xt.end(), 0.0); std::fill(gm.begin(), gm.end(), 0.0);
   for (auto& [i, si] : best)
@@ -246,21 +248,59 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
 }
 
 // the automorphism groups of the crop (each a list of permutations, each the crop slots in the identity's order), from
-// P.perms by (asym, residue index): a component instance's atoms by name within its tokens of the crop
-inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P, const std::vector<int>& keep) {
+// P.perms by (asym, residue index): a component instance's atoms by name within its tokens of the crop.
+// When `assigned` is provided (from subunits(), mapping predicted asym -> matched truth asym), P.perms is looked up
+// under the matched truth copy's file chain (keyAsym when sized to P.n, else asym).
+inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P, const std::vector<int>& keep,
+                                                         const std::map<int, int>* assigned = nullptr) {
   const int D = P.dense;
+  if (D <= 0 || P.n <= 0) return {};
+  std::map<int, std::vector<size_t>> atomsOf;
+  std::vector<size_t> posInChain;
+  if (assigned && !assigned->empty()) {
+    posInChain.assign((size_t)P.n * D, 0);
+    for (int t = 0; t < P.n; ++t)
+      for (int k = 0; k < D; ++k) {
+        const size_t s = (size_t)t * D + k;
+        if (!P.name[s].empty()) {
+          auto& v = atomsOf[P.asym[t]];
+          posInChain[s] = v.size();
+          v.push_back(s);
+        }
+      }
+  }
+  auto matchedSlot = [&](size_t s) -> size_t {
+    if (!assigned || assigned->empty()) return s;
+    const int pa = P.asym[s / D];
+    auto it = assigned->find(pa);
+    if (it == assigned->end() || it->second == pa) return s;
+    auto gt = atomsOf.find(it->second);
+    if (gt == atomsOf.end() || posInChain[s] >= gt->second.size()) return s;
+    return gt->second[posInChain[s]];
+  };
   std::map<std::pair<int, int>, std::vector<int>> toks;
-  const auto& ka = P.keyAsym.empty() ? P.asym : P.keyAsym;
+  const auto& ka = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
   for (size_t a = 0; a < keep.size(); ++a) toks[{ka[keep[a]], P.ri[keep[a]]}].push_back((int)a);
   std::vector<std::vector<std::vector<int>>> out;
   for (auto& [key, ts] : toks) {
-    auto it = P.perms.find(key);
-    if (it == P.perms.end() || it->second.size() < 2) continue;
     std::map<std::string, int> slot;
-    for (int a : ts) for (int k = 0; k < D; ++k) { const auto& nm = P.name[(size_t)keep[a] * D + k]; if (!nm.empty()) slot[nm] = a * D + k; }
-    // Project the identity once, omitting absent atoms (e.g. OXT). Each
-    // alternative must permute exactly these slots in the crop.
+    int gtTok = -1;
+    for (int a : ts)
+      for (int k = 0; k < D; ++k) {
+        const size_t orig = (size_t)keep[a] * D + k;
+        if (P.name[orig].empty()) continue;
+        const size_t src = matchedSlot(orig);
+        if (gtTok < 0) gtTok = (int)(src / D);
+        slot[P.name[src]] = a * D + k;
+      }
+    if (gtTok < 0) continue;
+    auto it = P.perms.find({ka[gtTok], P.ri[gtTok]});
+    if (it == P.perms.end() || it->second.size() < 2) continue;
+    // Validate full-row bijectivity on the component naming before projecting onto crop slots.
     const auto& base = it->second.front();
+    std::map<std::string, size_t> seen;
+    for (const auto& nm : base) seen.emplace(nm, 0);
+    if (seen.size() != base.size()) continue;
     std::vector<size_t> cols;
     std::vector<std::vector<int>> g(1);
     for (size_t q = 0; q < base.size(); ++q) {
@@ -273,6 +313,13 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
     for (size_t j = 1; j < it->second.size(); ++j) {
       const auto& naming = it->second[j];
       if (naming.size() != base.size()) continue;
+      bool bijective = true;
+      for (size_t q = 0; q < base.size(); ++q) {
+        auto target = seen.find(naming[q]);
+        if (target == seen.end() || target->second == j) { bijective = false; break; }
+        target->second = j;
+      }
+      if (!bijective) continue;
       auto remaining = members;
       std::vector<int> row;
       for (size_t q : cols) {
