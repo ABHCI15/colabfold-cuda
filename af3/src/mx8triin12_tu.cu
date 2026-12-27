@@ -157,23 +157,28 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
   for (int sub = 0; sub < 2; ++sub) {
     const int k0 = kb * 64 + sub * 32;
     bool bad = false;
-    for (int i = 0; i < 32; ++i) {
-      const float v = __half2float(srcBase[(size_t)(k0 + i) * srcLd + srcCol]);
-      bad |= !isfinite(v);
-    }
-    if (bad && ovf) atomicExch(ovf, 1u);
     float am = 0.f;
     for (int i = 0; i < 32; ++i) {
       const float v = __half2float(srcBase[(size_t)(k0 + i) * srcLd + srcCol]);
+      bad |= !isfinite(v);
       am = fmaxf(am, fabsf(v));
     }
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
-    for (int i = 0; i < 32; ++i) {
-      const float v = __half2float(srcBase[(size_t)(k0 + i) * srcLd + srcCol]);
-      dst[sub * 32 + i] = (uint8_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    if (bad) {
+      if (ovf) atomicExch(ovf, 1u);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(srcBase[(size_t)(k0 + i) * srcLd + srcCol]);
+        dst[sub * 32 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+      }
+      sfPair |= (uint16_t)(0xFFu << (8 * sub));
+    } else {
+      const uint32_t code = ue8m0Of(am);
+      const float inv = ue8m0Inv(code);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(srcBase[(size_t)(k0 + i) * srcLd + srcCol]);
+        dst[sub * 32 + i] = (uint8_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+      }
+      sfPair |= (uint16_t)(code << (8 * sub));
     }
-    sfPair |= (uint16_t)(code << (8 * sub));
   }
   sfW[sfIdx] = sfPair;
 #else
