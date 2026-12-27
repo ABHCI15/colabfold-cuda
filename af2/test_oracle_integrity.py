@@ -110,7 +110,8 @@ class NativeDumpTests(unittest.TestCase):
         backup = attempts[-1].parent
         self.assertTrue(backup.is_dir())
         self.assertEqual(list(self.root.iterdir()), [backup])
-        self.assertIn(str(backup), str(error.exception))
+        # (the message, not the path alone: rmdir on the backups raises an OSError naming the same folder)
+        self.assertIn(f"oracle rollback failed. Remaining backups are in {backup}", str(error.exception))
         self.assertEqual(((backup / "model.idx").read_bytes(), (backup / "model.bin").read_bytes()), before)
         np.testing.assert_array_equal(oracle.read_native(backup)["old"], [1, 2])
 
