@@ -7,9 +7,14 @@
 #define LF_TLS
 #endif
 namespace live {
-inline LF_TLS std::map<std::string, int> PLANES;      // a triangle's name -> the planes to contract, a multiple of 64
+struct PlaneCount { int padded, products; };
+inline LF_TLS std::map<std::string, PlaneCount> PLANES;
 inline int planes(const std::string& pre, int C) {
   auto it = PLANES.find(pre);
-  return it == PLANES.end() ? C : it->second;
+  return it == PLANES.end() ? C : it->second.padded;
+}
+inline int products(const std::string& pre, int C) {
+  auto it = PLANES.find(pre);
+  return it == PLANES.end() ? C : it->second.products;
 }
 }  // namespace live

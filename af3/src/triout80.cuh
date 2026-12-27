@@ -41,6 +41,10 @@
 #define LF_TRIOUT80_F16 1
 #endif
 
+#ifndef LF_TRIOUT80_COMPACT
+#define LF_TRIOUT80_COMPACT 1
+#endif
+
 namespace triout80 {
 
 // ============================================================================
@@ -290,14 +294,19 @@ __global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ 
   if (k == 0) reinterpret_cast<float*>(dst + (size_t)C * C)[realCol] = mx * (1.f / 127.f);
 }
 
-template <class PT, int C, bool LIVE, int MINB = I8Cfg<C>::MINB>
+template <class PT, int C, bool LIVE, int MINB = I8Cfg<C>::MINB, int FIXED = 0>
 __global__ void __launch_bounds__(128, MINB)
 triOutI8K80(const __nv_bfloat16* __restrict__ prod,
             const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
             const unsigned char* __restrict__ Wq, const half* __restrict__ t2,
             PT* __restrict__ pair, int L, int Lp, RectMap rm, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
-  using Cfg = I8Cfg<C>;
+  // Mol-1's most compact products have one or two slabs. Stage only those
+  // slabs, keeping C as the global weight stride and the norm denominator.
+  constexpr int WIDTH = FIXED ? FIXED : C;
+  using Cfg = I8Cfg<WIDTH>;
+  const int products = FIXED ? K : C;
+  if constexpr (FIXED) K = FIXED;
   constexpr int MT = 2, R = 128, XR = 64, BN = 32, BK = 64, KS = C / 32, KB_TOT = C >> 6;
   const int kbLim = LIVE ? (K >> 6) : KB_TOT;
 
@@ -339,7 +348,7 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
           const int c = kb * 64 + s * 16 + cLoad0;
-          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL);
+          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && (!FIXED || c < products));
         }
       }
     } else {
@@ -474,11 +483,11 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
   const int mLd   = lane >> 3;
   const int nLd   = (mLd >> 1) * 8 + (lane & 7);
   const int k16Ld = mLd & 1;
-  constexpr size_t STAGE_BYTES = (size_t)BN * C;
+  constexpr size_t STAGE_BYTES = (size_t)BN * WIDTH;
 
   auto issueN = [&](int nb, int st) {
     unsigned char* dst = smem + (size_t)st * STAGE_BYTES;
-    const unsigned char* base = Wq + (size_t)nb * STAGE_BYTES;
+    const unsigned char* base = Wq + (size_t)nb * BN * C;
     if constexpr (LIVE) {
       for (int kb = 0; kb < kbLim; ++kb)
         to80_cp16(dst + (size_t)kb * (32 * BK) + to80_sw64b(wRow0, wK16),
@@ -587,14 +596,17 @@ __global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst) {
   dst[e] = W[(size_t)realK * C + realCol];
 }
 
-template <class PT, int C, int WARPS, int STAGES, bool LIVE, int MINB = F16Cfg<C, WARPS, STAGES>::MINB>
+template <class PT, int C, int WARPS, int STAGES, bool LIVE, int MINB = F16Cfg<C, WARPS, STAGES>::MINB, int FIXED = 0>
 __global__ void __launch_bounds__(32 * WARPS, MINB)
 triOutF16K80(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
              const half* __restrict__ Wp, const half* __restrict__ t2,
              PT* __restrict__ pair, int L, int Lp, RectMap rm, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  using Cfg = F16Cfg<C, WARPS, STAGES>;
+  constexpr int WIDTH = FIXED ? FIXED : C;
+  using Cfg = F16Cfg<WIDTH, WARPS, STAGES>;
+  const int products = FIXED ? K : C;
+  if constexpr (FIXED) K = FIXED;
   static_assert(WARPS == 4 || WARPS == 8);
   static_assert(STAGES == 2 || STAGES == 3);
   constexpr int R = 16 * WARPS, XR = 64, NTH = 32 * WARPS, BN = 32, KS = C / 16, KB32 = C >> 5, KB64 = C >> 6;
@@ -642,7 +654,7 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
         for (int s = 0; s < 64 / C_STEP; ++s) {
           const int c = kb64 * 64 + s * C_STEP + cLoad0;
-          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL);
+          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && (!FIXED || c < products));
         }
       }
     } else {
@@ -758,7 +770,7 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
   const int k8Ld  = mLd & 1;
 
   auto issueN = [&](int nb, int st) {
-    half* dst = reinterpret_cast<half*>(smem + (size_t)st * ((size_t)BN * C * 2));
+    half* dst = reinterpret_cast<half*>(smem + (size_t)st * ((size_t)BN * WIDTH * 2));
     const half* base = Wp + (size_t)nb * ((size_t)BN * C);
     if constexpr (WARPS == 8) {
       const int kbOff = wRow0 >> 5;
@@ -819,7 +831,7 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
     } else {
       if (nb + 1 < NSTEPS) issueN(nb + 1, st ^ 1);
     }
-    const half* Wst = reinterpret_cast<const half*>(smem + (size_t)st * ((size_t)BN * C * 2));
+    const half* Wst = reinterpret_cast<const half*>(smem + (size_t)st * ((size_t)BN * WIDTH * 2));
 
     float acc[4][4] = {};
     uint32_t fb[2][4];
@@ -965,6 +977,30 @@ inline const half* packedF16(const half* Wout) {
 // ============================================================================
 // Host Dispatchers (Explicit CUDA 12.8 Kernel Types — Zero Local Aliases!)
 // ============================================================================
+
+// A compact triangle has two different widths. Only the first products
+// planes need contracting. The rest of the slab is constant zero before
+// center norm but contributes through its scale, offset and output rows.
+// cp.async supplies those zeros directly in shared memory.
+template <int C>
+inline void runCompact(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout,
+                       const half* t2, float* pair, int L, int Lp, int K, int products) {
+  const size_t plane = (size_t)Lp * Lp;
+  auto launch = [&](auto width) {
+    constexpr int S = decltype(width)::value;
+    if (int8Asked()) {
+      const unsigned char* Wq = packedI8<C>(Wout);
+      triOutI8K80<P16, C, true, 3, S><<<(unsigned)((plane + 127) / 128), 128, I8Cfg<S>::SMEM, STREAM>>>(
+          prod, sc, of, Wq, t2, reinterpret_cast<P16*>(pair), L, Lp, {}, products);
+    } else {
+      const half* Wp = packedF16<C>(Wout);
+      triOutF16K80<P16, C, 4, 2, true, 4, S><<<(unsigned)((plane + 63) / 64), 128, F16Cfg<S, 4, 2>::SMEM, STREAM>>>(
+          prod, sc, of, Wp, t2, reinterpret_cast<P16*>(pair), L, Lp, {}, products);
+    }
+  };
+  if (K == 64) launch(std::integral_constant<int, 64>{});
+  else launch(std::integral_constant<int, 128>{});
+}
 
 template <int C, bool LIVE>
 inline bool ensureI8Attr() {
