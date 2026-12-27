@@ -9,11 +9,15 @@
 //
 // The weights are af3-any-model's own lm/esm2.bin.zst, read as published (common.cuh's blob reader): its matrices
 // [in, out] int8 with a float32 scale per output channel, kept RESIDENT as their codes (2.7 GB, not 11) and each
-// expanded to float16 for its GEMM; biases and norms float16. q, k and v are three matrices there, expanded side
+// expanded to float16 for its GEMM (cf-plm can retain these expansions); biases and norms float16. q, k and v are three matrices there, expanded side
 // by side into one [in, 3C] so the attention's projection stays one GEMM.
 // Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "esm2/blocks/")).
 #pragma once
 #include "../af3/src/common.cuh"
+
+#ifndef LF_PLM_PERSIST_W16_CACHE
+#define LF_PLM_PERSIST_W16_CACHE 1
+#endif
 
 namespace esm2 {
 // a resident [in, out] int8 matrix (a blob's: a float32 scale per channel of `out` and per block of rows) expanded
@@ -252,6 +256,134 @@ __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y,
 }
 
 struct Tower { int layers, C, heads, ffn; float embedScale; };
+#if LF_PLM_PERSIST_W16_CACHE
+// Names cannot be replaced by Model::loadBundle until unload removes them. Both resident unload/park
+// and forgetDerivedWeights advance this epoch, including a reload with identical names and addresses.
+// The ordered parts encode each column offset, width and row-scale layout; no device address is a key.
+using W16Part = std::tuple<std::string, int, int, int>;  // name, col0, block, rowBlocks
+using W16Key = std::tuple<uint64_t, int, int, std::vector<W16Part>>;  // generation, in, out, parts
+struct W16Cache {
+  uint64_t generation = 1;
+  std::map<W16Key, __half*> weights;
+  size_t bytes = 0;
+  bool enabled = false, admit = true;
+  cudaStream_t stream = nullptr;
+};
+inline W16Cache& w16Cache() { static LF_TLS W16Cache cache; return cache; }
+inline void clearW16Cache() {
+  auto& c = w16Cache();
+  if (!c.weights.empty()) {
+    // All users are eager. Never publish a cache pointer into a CUDA graph.
+    CK(lfDeviceSynchronize());
+    for (auto& [key, p] : c.weights) CK(lfFree(p));
+    c.weights.clear(); c.bytes = 0; ++MEM_GEN;
+  }
+  // Fail closed rather than wrap an identity (not reachable in a practical process lifetime).
+  if (c.generation == UINT64_MAX) { fprintf(stderr, "ESM2 weight-cache generation exhausted\n"); lfExit(1); }
+  ++c.generation;
+  c.admit = false;
+}
+// cf-plm owns the cache across its entire FASTA loop. Other consumers of this shared header keep
+// their existing memory policy unless they explicitly open this scope. Destroy it before the CUDA context.
+struct PersistW16Scope {
+  bool active;
+  explicit PersistW16Scope(bool enable = true) : active(enable && !w16Cache().enabled) {
+    if (!active) return;
+    static LF_TLS const bool hooked = [] {
+      FORGET_HOOKS.push_back([] { clearW16Cache(); });
+      M.residentForgetHooks.push_back([] { clearW16Cache(); });
+      return true;
+    }();
+    (void)hooked;
+    auto& c = w16Cache(); c.enabled = true; c.admit = true; c.stream = STREAM;
+  }
+  ~PersistW16Scope() { if (active) { clearW16Cache(); w16Cache().enabled = false; } }
+  PersistW16Scope(const PersistW16Scope&) = delete;
+  PersistW16Scope& operator=(const PersistW16Scope&) = delete;
+};
+#else
+struct PersistW16Scope { explicit PersistW16Scope(bool = true) {} };
+#endif
+
+// A later, longer group must be able to reclaim the optional cache before a mandatory buffer fails.
+// Only use the nonfatal/retry path when there is cache storage to reclaim, and never during capture.
+template<class T> inline T* cacheScratch(const std::string& name, size_t n) {
+#if LF_PLM_PERSIST_W16_CACHE
+  if (w16Cache().bytes && !capturingNow()) {
+    if (T* p = scratch<T>(name, n, false)) return p;
+    clearW16Cache();
+  }
+#endif
+  return scratch<T>(name, n);
+}
+inline bool groupRoom(size_t bytes) {
+  if (roomFor(bytes)) return true;
+#if LF_PLM_PERSIST_W16_CACHE
+  if (w16Cache().bytes && !capturingNow()) { clearW16Cache(); return roomFor(bytes); }
+#endif
+  return false;
+}
+
+#if LF_PLM_PERSIST_W16_CACHE
+inline __half* persistentW16(const std::vector<std::string>& names, int in, int out, __half* fallback) {
+  auto& c = w16Cache();
+  // No captured pointer can outlive an eviction. Async-upload warm-up must never populate the cache.
+  const bool eager = !capturingNow();
+  const bool usable = c.enabled && eager && M.pending.empty();
+  if (usable && c.stream != STREAM) { clearW16Cache(); c.stream = STREAM; }
+  std::vector<ResidentInt8> resident;
+  std::vector<W16Part> parts;
+  int col0 = 0;
+  for (const auto& name : names) {
+    ResidentInt8 r = M.residentInt8("e/" + name);
+    if (!r.codes || !r.scales32 || r.rows != (size_t)in || r.block <= 0 || r.block > out - col0 ||
+        r.rowBlocks <= 0 || (size_t)r.rowBlocks > r.rows) {
+      fprintf(stderr, "e/%s is not a [%d, *] int8 matrix of the blob's\n", name.c_str(), in); lfExit(1);
+    }
+    resident.push_back(r);
+    parts.emplace_back("e/" + name, col0, r.block, r.rowBlocks);
+    col0 += r.block;
+  }
+  if (names.empty() || in <= 0 || out <= 0 || col0 != out || (size_t)in > SIZE_MAX / sizeof(__half) / (size_t)out) {
+    fprintf(stderr, "ESM2 weight-cache: invalid concatenated matrix shape\n"); lfExit(1);
+  }
+  W16Key key{c.generation, in, out, std::move(parts)};
+  if (usable) {
+    auto it = c.weights.find(key);
+    if (it != c.weights.end()) return it->second;
+  }
+  __half* w = fallback;
+  const size_t bytes = (size_t)in * out * sizeof(__half);
+  if (usable && c.admit) {
+    size_t freeB, totalB;
+    // Fresh driver headroom, not deviceMemInfo's memoized/idle-pool credit. Keep at least 1 GiB,
+    // an eighth of the card, and any explicit reserve. Scratch w16/xh already exist at this point.
+    CK(cudaMemGetInfo(&freeB, &totalB));
+    const size_t keep = std::max(std::max((size_t)1 << 30, totalB / 8), MEM_RESERVE);
+    if (freeB > keep && bytes <= freeB - keep) {
+      __half* fresh = nullptr;
+      cudaError_t status = lfMalloc(&fresh, bytes);  // optional: never CK an allocation refusal
+      if (status == cudaSuccess) { w = fresh; ++MEM_GEN; }
+      else if (status == cudaErrorMemoryAllocation) { cudaGetLastError(); c.admit = false; }
+      else CK(status);  // a real CUDA failure is not a memory-pressure fallback
+    } else c.admit = false;  // retry admission at the next length group, not every layer
+  }
+  col0 = 0;
+  for (const auto& r : resident) {
+    int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+    expandColumns(r.codes, r.scales32, w, (int)r.rows, r.block, g, out, col0);
+    col0 += r.block;
+  }
+  if (w != fallback) {
+    CK(cudaPeekAtLastError());
+    try { c.weights.emplace(std::move(key), w); }
+    catch (...) { CK(lfFree(w)); ++MEM_GEN; throw; }
+    c.bytes += bytes;
+  }
+  return w;
+}
+#endif
+
 // a block's tensor: esm2/blocks/<module>/<layer>/<leaf>, the blob's own naming
 inline std::string blockName(int layer, const std::string& module, const std::string& leaf) {
   return "esm2/blocks/" + module + "/" + std::to_string(layer) + "/" + leaf;
@@ -266,7 +398,15 @@ inline Tower tower() {
 // Y [rows, out] = X [rows, in] W (+ beta Y), W the resident [in, out] matrices named, side by side: f16 inputs, f32
 // accumulation
 inline void gemm(const float* X, const std::vector<std::string>& names, float* Y, int rows, int in, int out, float beta, int chains) {
-  __half* w = scratch<__half>("esm2.w16", (size_t)in * out);
+  __half* w = cacheScratch<__half>("esm2.w16", (size_t)in * out);
+#if LF_PLM_PERSIST_W16_CACHE
+  __half* xh = nullptr;
+  if (w16Cache().enabled) {
+    // Allocate before obtaining a cache pointer: a scratch retry can evict every cached weight.
+    xh = cacheScratch<__half>("esm2.xh", (size_t)rows * in);
+    w = persistentW16(names, in, out, w);
+  } else {
+#endif
   int col0 = 0;
   for (const std::string& name : names) {
     ResidentInt8 r = M.residentInt8("e/" + name);
@@ -278,7 +418,12 @@ inline void gemm(const float* X, const std::vector<std::string>& names, float* Y
     col0 += r.block;
   }
   if (col0 != out) { fprintf(stderr, "e/%s...: %d columns, not %d\n", names[0].c_str(), col0, out); exit(1); }
+#if LF_PLM_PERSIST_W16_CACHE
+  }
+  if (!xh) xh = scratch<__half>("esm2.xh", (size_t)rows * in);
+#else
   __half* xh = scratch<__half>("esm2.xh", (size_t)rows * in);
+#endif
   size_t nIn = (size_t)rows * in;
   toHalfRowsK<<<blocks((nIn & 3) == 0 ? (nIn >> 2) : nIn), 256, 0, STREAM>>>(X, xh, nIn);
   const float one = 1.f;
@@ -312,24 +457,39 @@ inline const float* qkvBias(int layer, int C) {
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
                        const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
   const int N = n + 2, R = N * chains, C = t.C;
-  float* x = scratch<float>("esm2.x", (size_t)R * C);
-  float* xn = scratch<float>("esm2.xn", (size_t)R * C);
-  float* qkv = scratch<float>("esm2.qkv", (size_t)R * 3 * C);
-  float* ctx = scratch<float>("esm2.ctx", (size_t)R * C);
-  float* h = scratch<float>("esm2.h", (size_t)R * t.ffn);
+#if LF_PLM_PERSIST_W16_CACHE
+  if (w16Cache().enabled) w16Cache().admit = true;
+#endif
+  float* x = cacheScratch<float>("esm2.x", (size_t)R * C);
+  float* xn = cacheScratch<float>("esm2.xn", (size_t)R * C);
+  float* qkv = cacheScratch<float>("esm2.qkv", (size_t)R * 3 * C);
+  float* ctx = cacheScratch<float>("esm2.ctx", (size_t)R * C);
+  float* h = cacheScratch<float>("esm2.h", (size_t)R * t.ffn);
   // 🔴 the attention scores a GROUP of heads at a time, as many as fit what is free (each head's arithmetic is the same
   // either way): all forty at once are 160 bytes a residue pair, 64 GB for one 20,000-residue chain, and chai-1's fold
   // ran out there before the fit check could refuse it - a 4,000-residue chain is 2.6 GB of them (2026-12-01)
   int group = t.heads;
   {
-    size_t f, tt; deviceMemInfo(&f, &tt);
-    for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
-    const size_t perHead = (size_t)N * N * 4, keep = spareKept(tt, 20);
-    const size_t room = f > keep ? f - keep : 0;
-    group = (int)std::max<size_t>(1, std::min<size_t>(t.heads, room / 2 / perHead));
+    auto calcGroup = [&]() -> int {
+      size_t f, tt; deviceMemInfo(&f, &tt);
+      for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
+      const size_t perHead = (size_t)N * N * 4, keep = spareKept(tt, 20);
+      const size_t room = f > keep ? f - keep : 0;
+      return (int)std::max<size_t>(1, std::min<size_t>(t.heads, room / 2 / perHead));
+    };
+    group = calcGroup();
+#if LF_PLM_PERSIST_W16_CACHE
+    // Preserve the exact baseline attention head-group count: whenever cached weights are held
+    // and we did not already fit all heads, evict and re-measure fresh free memory (also leaving
+    // admit=false for this call to avoid refill/evict churn on long chains).
+    if (group < t.heads && w16Cache().bytes && !capturingNow()) {
+      clearW16Cache();
+      group = calcGroup();
+    }
+#endif
   }
-  float* S = scratch<float>("esm2.scores", (size_t)group * N * N);
-  float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esm2.rope", (size_t)N * 64));
+  float* S = cacheScratch<float>("esm2.scores", (size_t)group * N * N);
+  float2* cosSin = reinterpret_cast<float2*>(cacheScratch<float>("esm2.rope", (size_t)N * 64));
   esm2RopeTableK<<<blocks((size_t)N * 32), 256, 0, STREAM>>>(cosSin, N);
   embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
   const float one = 1.f, zero = 0.f;
