@@ -1090,12 +1090,12 @@ static int foldMain(int argc, char** argv) {
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   // cuBLAS and cuBLASLt load each kernel family lazily on its first GEMM in the process - 53 ms of an H100's first trunk for the
   // recycle's f16-in f32-out cuBLASLt projection alone (ESMFold2.1 at 261 residues: 135 ms cold against 78 warm), a few ms on an
-  // A100 - so a thread runs a few small GEMMs of the kinds a fold runs while this one puts the weights on the device (af3.cu's
+  // A100 - so three threads run a few small GEMMs of the kinds a fold runs while this one puts the weights on the device (af3.cu's
   // cublasWarm). Its own handles, stream and buffer: nothing a fold reads. --define=LF_EF2_CUBLAS_WARM=0: none
 #ifndef LF_EF2_CUBLAS_WARM
 #define LF_EF2_CUBLAS_WARM 1
 #endif
-  std::thread cublasWarm([] {
+  auto warm = [](int part) {
     if (!LF_EF2_CUBLAS_WARM) return;
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0)
     // (whatever could not be made - a card with no room left - skips the warm-up and gives back what was)
@@ -1109,7 +1109,7 @@ static int foldMain(int argc, char** argv) {
     cublasSetStream(h, s);
     char* b = (char*)buf; const float one = 1.f, zero = 0.f;
     // cuBLASLt, f16 operands, f32 and f16 outputs (ops.cuh's ltGemm: the trunk's recycle and the projections' gemmHPre)
-    for (cudaDataType yt : {CUDA_R_32F, CUDA_R_16F}) {
+    if (part == 1) for (cudaDataType yt : {CUDA_R_32F, CUDA_R_16F}) {
       cublasLtMatmulDesc_t op = nullptr; cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
       cublasLtMatmulPreference_t pref = nullptr;
       const bool made = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
@@ -1125,19 +1125,20 @@ static int foldMain(int argc, char** argv) {
       if (op) cublasLtMatmulDescDestroy(op);
     }
     // cuBLAS: f16 into f16 and f32, f32 on TF32, and the bf16 batched contraction
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
+    if (part == 0) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
                  b + (2 << 20), CUDA_R_16F, 512, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
+    if (part == 1) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
                  b + (2 << 20), CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
+    if (part == 1) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
                  b + (2 << 20), CUDA_R_32F, 512, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (ccMajor() >= 8)
+    if (part == 2)
       cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 96, 96, 96, &one, b, CUDA_R_16BF, 96, 9216, b + (1 << 20),
                                  CUDA_R_16BF, 96, 9216, &zero, b + (2 << 20), CUDA_R_16BF, 96, 9216, 8, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaStreamSynchronize(s);
-  });
-  struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
+  };
+  struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
+  for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   auto tCtx = std::chrono::steady_clock::now();
   passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
@@ -1156,7 +1157,7 @@ static int foldMain(int argc, char** argv) {
   // 1.08 -> 1.01, 1TIM 1.56 -> 1.52, byte-identical). A search or a dictionary fetch still in flight keeps it
   if (warming && waitInput && serveDir.empty() && access((std::string(argv[1]) + "/model.idx").c_str(), R_OK) == 0) warming = false;
   for (int sgi = 0; sgi < weightSegs; ++sgi) { if (warming) M.uploadAsync(sgi); else M.upload(sgi); }
-  if (cublasWarm.joinable()) cublasWarm.join();     // (beside the upload: both before any fold)
+  cublasWarm.join();     // (beside the upload: both before any fold)
   if (warming) {
     int wt = 0, wa = 0;
     if (sscanf(warmShape.c_str(), "%d,%d", &wt, &wa) != 2 || wt < 1 || wa < 1) { fprintf(stderr, "--warm=T,A\n"); return 1; }
