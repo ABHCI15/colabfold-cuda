@@ -303,6 +303,9 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
       bad = __any_sync(0xFFFFFFFFu, bad);
 #pragma unroll
       for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+      // The compact packer multiplies by 448/mx in half. An infinite multiplier
+      // can turn every nonzero lane into +/-448 without leaving a nonfinite output.
+      if (mx > 1e-30f && mx < (448.f / 65504.f)) bad = true;
       if (bad) ovf = true;
       if (lane == 0) {
         sRowInv[(warp * MT + mt) * 16 + r] = bad ? __uint_as_float(0x7FC00000u)
@@ -363,7 +366,9 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
       }
     }
 
-    if (mLen > 0u) {
+    // Both strips feed MMA, including an empty strip on the last CTA.
+    // Its Xs16 and sRowInv were zeroed above.
+    {
       __syncwarp();
       const float ri0 = sRowInv[(warp * MT + mt) * 16 + g];
       const float ri1 = sRowInv[(warp * MT + mt) * 16 + g + 8];
