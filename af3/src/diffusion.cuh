@@ -291,7 +291,8 @@ pairCondLnFusedK(const P16* __restrict__ trunkPair16,
 }
 inline LF_TLS bool PAIR_MEGA_SKIP = false;
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
-                                          const float* targetFeat, float noiseLevel, int n) {
+                                          const float* targetFeat, float noiseLevel, int n,
+                                          bool baseOnly = false) {   // (baseOnly: the parts every step shares; no step's single)
   const std::string P = "diffusion.conditioning";
   int Cz = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".seqChannels");
   int Czt = (int)M.meta(P + ".trunkPairChannels"), Cst = (int)M.meta(P + ".trunkSingleChannels");
@@ -415,6 +416,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       addVectorK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, W(P + ".singleCondInitialProjectionBias"), n, Cs);
     DCACHE.ready = true;
   }
+  if (baseOnly) return { nullptr, DCACHE.pair };
   // the Fourier noise embedding, on the device off the step's noise level (a graph replays it)
   size_t nc = lenW(P + ".fourierWeight");
   float* e = scratch<float>("dc.emb", nc);
@@ -6295,7 +6297,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       else
         pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
       PAIR_MEGA_SKIP = true;
-      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
       PAIR_MEGA_SKIP = false;
       ENC_TP_GIVEN = tp;
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
@@ -6322,7 +6324,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       layerNormSlowHalfK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, pn16 + (p0 - pnFirst) * Cz, r, Cz,
                                                                       W(T + ".pairInputLayerNormScale"));
     };
-    diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+    diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
     PAIR_CHUNK_SINK = nullptr;
     if (shardedPair) {          // every rank's rows of tp, where the encoder reads them
       mg::fence();
@@ -6348,7 +6350,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     PN16_GIVEN = nullptr;
     return f;
   }
-  Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);  // builds the pair
+  Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
   prepareTransformer(cond.pair, n);
@@ -6554,7 +6556,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   int S = (int)levels.size(), n = f.n;
   int Cs = (int)M.meta(P + ".seqChannels"), Cse = (int)M.meta("diffusion.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
   if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); lfExit(1); }
-  if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n);   // the base
+  if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n, true);   // the base
   // every step's at once is steps x tokens rows - 1.8 GB at 100 steps and 2900 tokens - so where that does
   // not fit with room to spare each step makes its own (denoiseCore's !usePre path; a few small kernels)
   f.preSingle = f.preSnProj = nullptr;

@@ -5016,10 +5016,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     for (int k = 0; k < blocks_; ++k)
       pairformerBlockAt<T>(narrow, t.single, t.pairMask, t.seqMask, t.n, Cn, t.Cs,
                            "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
+    // (the last block's single track may still be on the second stream: joined here, as the other models' is below)
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    ST_FORK = false; singleTrackJoin();
     onSeam("trunk_out_pair", narrow, pairs * Cn);
     pairWidthLinear<T>(narrow, t.pair, t.p16, pairs, Cn, t.C, "trunk.trunkPairOut");
     PAIR16 = false;
-    ST_FORK = false;
     memReport("  trunk: pairformer");
     // (given back only where a pass gives its stages' scratch back: a recycle pass may be a captured graph)
     if (tight) releaseScratch({ "trunk.narrowPair", "pw.", "tri.", "trib.", "grid.", "tr.", "st." });
