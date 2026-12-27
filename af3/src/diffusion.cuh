@@ -4450,7 +4450,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
       } else if (!prevFused) {
-        if (qkvg8) ADALN_E8 = 16.f;
+        const float x8ScQ = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
+        if (qkvg8) ADALN_E8 = x8ScQ;
         if (vg8) { ADALN_X8 = x8; ADALN_X8_DONE = false; }
         bool lnDone = false;
         if constexpr (std::is_same_v<T, half>) {
@@ -4560,7 +4561,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 for (int q = 0; q < 4; ++q) {
                   const float mx = tri90::absMaxH(km + q * e, e);
                   const float sc = mx > 0 ? exp2f(floorf(log2f(topQ / mx))) : 1.f;
-                  e8.a[q] = 1.f / (16.f * sc); CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
+                  const float x8ScQa = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
+                  e8.a[q] = 1.f / (x8ScQa * sc); CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
                   packMark();
                   tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.w + q * e, sc, e, tr);
                 }
@@ -4636,7 +4638,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 if (!wvp) {
                   wvp = tri90_wpool8((size_t)Wd * C);
                   packMark();
-                  vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, STREAM>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (16.f * w8.a[2]));
+                  const float x8ScQv = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
+                  vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, STREAM>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (x8ScQv * w8.a[2]));
                 }
                 wv = wvp;
                 const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
@@ -5082,7 +5085,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // Chai-1 has large SwiGLU outliers on long inputs. At x4, e4m3 clips above 112. Use x1/4 (range to 1792)
     // for both producers and undo it in the down projection. ADA_RAW follows the current model.
-    const float downScale = ADA_RAW ? 0.25f : 4.f;
+    const float downScale = (ADA_RAW ? 0.25f : 4.f) * (ADA_RAW ? 1.f : exp2f(-(float)diffH8Sh()));
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
     bool up8 = false, upSw90Done = false;
@@ -5093,7 +5096,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
-        ADALN_E8 = 16.f;
+        const float x8ScU = !ADA_RAW ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
+        ADALN_E8 = x8ScU;
         if (attResFused) {
           launchAdaLnNoRes<true>(pdl8Fuse, reinterpret_cast<const half*>(DT_ACT_BF16), g + 2 * C, g + 3 * C,
                                  (int)ldn, reinterpret_cast<half*>(tn8), n, ADALN_E8, aPropFuse);
@@ -5105,11 +5109,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
           const int dropU = (pm == 3) ? tri90::w8DropUp((int)krows) : 0;
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, dropU, -1, b);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (x8ScU * wUp.second), downScale, true, pm);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
-          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
+          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (x8ScU * wUp.second), downScale);
           upSw90Done = true;
         } else {
           const int N = up ? 3 * I : 2 * I;
@@ -5134,7 +5138,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           };
           if (const int lt = w8TrimDiffPrimeLate(trU); lt >= 0) (void)getU8f(lt);
           auto& w8 = getU8f(trU);
-          fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+          fp8GemmTN(N, (int)grows, C, 1.f / (x8ScU * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
         }
         up8 = true;
       }

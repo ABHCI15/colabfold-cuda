@@ -1486,10 +1486,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          af[ks][0] = PK(fmaf(zs::lo(af[ks][0]), rA, mArA), fmaf(zs::hi(af[ks][0]), rA, mArA));
-          af[ks][1] = PK(fmaf(zs::lo(af[ks][1]), rB, mBrB), fmaf(zs::hi(af[ks][1]), rB, mBrB));
-          af[ks][2] = PK(fmaf(zs::lo(af[ks][2]), rA, mArA), fmaf(zs::hi(af[ks][2]), rA, mArA));
-          af[ks][3] = PK(fmaf(zs::lo(af[ks][3]), rB, mBrB), fmaf(zs::hi(af[ks][3]), rB, mBrB));
+          af[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(af[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+          af[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(af[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
+          af[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(af[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+          af[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(af[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
         }
         if (k == 0) barWait(wBarG, 0);
         if constexpr (E8) {
@@ -1546,10 +1546,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           const float mArAP = -mAP * rAP, mBrBP = -mBP * rBP;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            fa[ks][0] = PK(fmaf(bflo(fa[ks][0]), rAP, mArAP), fmaf(bfhi(fa[ks][0]), rAP, mArAP));
-            fa[ks][1] = PK(fmaf(bflo(fa[ks][1]), rBP, mBrBP), fmaf(bfhi(fa[ks][1]), rBP, mBrBP));
-            fa[ks][2] = PK(fmaf(bflo(fa[ks][2]), rAP, mArAP), fmaf(bfhi(fa[ks][2]), rAP, mArAP));
-            fa[ks][3] = PK(fmaf(bflo(fa[ks][3]), rBP, mBrBP), fmaf(bfhi(fa[ks][3]), rBP, mBrBP));
+            fa[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rAP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArAP)), fmaf(bfhi(fa[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rAP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArAP))));
+            fa[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rBP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrBP)), fmaf(bfhi(fa[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rBP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrBP))));
+            fa[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rAP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArAP)), fmaf(bfhi(fa[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rAP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArAP))));
+            fa[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rBP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrBP)), fmaf(bfhi(fa[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rBP), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrBP))));
           }
         }
         // 3) Finish Wg -> g16; run Wo WGMMA overlapped with f16x2 sigmoid
@@ -2477,10 +2477,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       if constexpr (LM >= 2) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        af[ks][0] = PK(fmaf(zs::lo(af[ks][0]), rA, mArA), fmaf(zs::hi(af[ks][0]), rA, mArA));
-        af[ks][1] = PK(fmaf(zs::lo(af[ks][1]), rB, mBrB), fmaf(zs::hi(af[ks][1]), rB, mBrB));
-        af[ks][2] = PK(fmaf(zs::lo(af[ks][2]), rA, mArA), fmaf(zs::hi(af[ks][2]), rA, mArA));
-        af[ks][3] = PK(fmaf(zs::lo(af[ks][3]), rB, mBrB), fmaf(zs::hi(af[ks][3]), rB, mBrB));
+        af[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(af[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        af[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(af[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
+        af[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(af[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        af[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(zs::lo(af[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(af[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
       }
       } else {
 #pragma unroll
@@ -2585,10 +2585,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       if constexpr (LM >= 2) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        fa[ks][0] = PK(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-        fa[ks][1] = PK(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-        fa[ks][2] = PK(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-        fa[ks][3] = PK(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        fa[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(bfhi(fa[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        fa[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(bfhi(fa[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
+        fa[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(bfhi(fa[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        fa[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(PK(fmaf(bflo(fa[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(bfhi(fa[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
       }
       } else {
 #pragma unroll
@@ -4478,10 +4478,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-            af[ks][1] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
-            af[ks][2] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-            af[ks][3] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+            af[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(srcP[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(srcP[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+            af[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(srcP[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(srcP[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -4578,10 +4578,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(bfhi(af[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-            af[ks][1] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(bfhi(af[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
-            af[ks][2] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(bfhi(af[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-            af[ks][3] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(bfhi(af[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+            af[ks][0] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][1] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+            af[ks][2] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][3] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }

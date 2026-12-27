@@ -520,8 +520,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             go8[st][2 * hh]     |= e8x2(fmaf(zs::lo(x0[nb]), i0, mi0), fmaf(zs::hi(x0[nb]), i0, mi0)) << sh;
             go8[st][2 * hh + 1] |= e8x2(fmaf(zs::lo(x1[nb]), i1, mi1), fmaf(zs::hi(x1[nb]), i1, mi1)) << sh;
           } else {
-            af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(zs::lo(x0[nb]), i0, mi0), fmaf(zs::hi(x0[nb]), i0, mi0));
-            af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(zs::lo(x1[nb]), i1, mi1), fmaf(zs::hi(x1[nb]), i1, mi1));
+            af[nb >> 1][(nb & 1) * 2]     = lnQ16<KVRND && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(x0[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i0), lnM<KVRND && AF3_LNTRIM16_KV>(mi0)), fmaf(zs::hi(x0[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i0), lnM<KVRND && AF3_LNTRIM16_KV>(mi0))));
+            af[nb >> 1][(nb & 1) * 2 + 1] = lnQ16<KVRND && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(x1[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i1), lnM<KVRND && AF3_LNTRIM16_KV>(mi1)), fmaf(zs::hi(x1[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i1), lnM<KVRND && AF3_LNTRIM16_KV>(mi1))));
           }
         }
       } else {

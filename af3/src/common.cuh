@@ -2903,6 +2903,48 @@ __device__ __forceinline__ uint32_t lnTr16(uint32_t w) {
   if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;
   else { constexpr uint32_t m = (0xffffu << AF3_LNTRIM16_T) & 0xffffu; return w & (m | (m << 16)); }
 }
+// (#1175, fable; arithmetic checked by ChatGPT) FXQ: the unit-variance LN rows of LNTRIM16 take a UNIFORM step instead of a mantissa
+// mask. The row offset carries C = 1.5 * 2^E, the f32 -> f16 conversion rounds the shifted f32 value to nearest-even at C's binade
+// (step 2^(E - 10) while v + C stays in that binade: |v| < 2^(E - 1); a layer-norm value is <= sqrt(127) with exact moments), and
+// one packed f16 subtract takes C off exactly. Small values keep few bits and |v| < step / 2 is an exact zero: fewer one-bits than a
+// mask at equal error (N(0,1): E 6 = 1.22 mantissa one-bits at rms .018, mask T5 = 2.33 at .007, T7 = 1.35 at .028). Unbiased, so
+// no scale to fold; NaN / Inf pass through; nothing finite can become nonfinite (|v + C| << 65504). SwiGLU rows keep the mask
+// (no fixed scale). AF3_LNTRIM16_FXE = E (compile time; 0 = the mask form on the LN rows too).
+// (#1175 part 2) the same on the LN rows of toutGin90K / goutgGin90K, under their existing KVRND instances (AF3_KVRND16=0 turns it off
+// with the Q / K / V rounding). Compile time; 0 = those rows untouched.
+#ifndef AF3_LNTRIM16_KV
+#define AF3_LNTRIM16_KV 1
+#endif
+#ifndef AF3_LNTRIM16_FXE
+#define AF3_LNTRIM16_FXE 6
+#endif
+template <bool ON>
+__device__ __forceinline__ float lnR(float v) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0 || AF3_LNTRIM16_FXE > 0) return v;
+  else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
+}
+template <bool ON>
+__device__ __forceinline__ float lnM(float v) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return v;
+  else if constexpr (AF3_LNTRIM16_FXE > 0) { return v + 1.5f * (float)(1u << AF3_LNTRIM16_FXE); }
+  else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
+}
+template <bool ON>
+__device__ __forceinline__ uint32_t lnQ16(uint32_t w) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;
+  else if constexpr (AF3_LNTRIM16_FXE > 0) {
+    constexpr uint32_t c = (uint32_t)((AF3_LNTRIM16_FXE + 15) << 10) | 0x200u;   // 1.5 * 2^E as f16
+    uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(w), "r"(c | (c << 16)));
+#else
+    const uint32_t cc = c | (c << 16);
+    const __half2 d = __hsub2(*reinterpret_cast<const __half2*>(&w), *reinterpret_cast<const __half2*>(&cc));
+    r = *reinterpret_cast<const uint32_t*>(&d);
+#endif
+    return r;
+  } else { constexpr uint32_t m = (0xffffu << AF3_LNTRIM16_T) & 0xffffu; return w & (m | (m << 16)); }
+}
 template <bool ON>
 __device__ __forceinline__ float lnS(float v) {
   if constexpr (!ON || AF3_LNTRIM16_T <= 0) return v;
@@ -2932,22 +2974,70 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
 // STORES it as f16 - fewer switching bits at the power cap, products and sums unchanged. site 1: AdaLN rows (X of QKVG / Up),
 // 2: K, V (and Q where it is f16), 4: SwiGLU rows (X of Down), 8: the token attention's output (X of Out), 16: Q after its bias. AF3_DTRIM16 = T (0 off), AF3_DTRIM16_SITES a mask.
 // Values are far below the f16 limit where these kernels accept them (their own overflow check reads the unrounded sums and adds the
-// rounding: dgTrimCarry2). DTrim16 itself has no exception for NaN/Inf, so never check the trimmed words.
+// rounding: dgTrimCarry2). Legacy T=1..7 masks have no NaN/Inf exception, so never check the trimmed words; FXQ codes 8..15 propagate NaN/Inf.
 // The noise is far above any rounding in the early steps and the damage of a coarse operand is made below ~8 A (#1114), so the full T
 // holds while a step ends at AF3_DTRIM16_SIGMA (default 8.2 A) or above, and AF3_DTRIM16_LATE (default 3) after it.
-inline int dTrimLateT() { static const int v = [] { const char* e = getenv("AF3_DTRIM16_LATE"); const int x = e ? atoi(e) : 3; return x >= 0 && x <= 7 ? x : 0; }(); return v; }
+inline bool dTrimFxqOn() { static const bool on = !(getenv("AF3_DTRIM16_FXQ") && !atoi(getenv("AF3_DTRIM16_FXQ"))); return on; }
+inline int dTrimFxqEarly() { static const int v = getenv("AF3_DTRIM16_FXE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE")), 3, 10) : 8; return v; }
+inline int dTrimFxqLate()  { static const int v = getenv("AF3_DTRIM16_FXE_LATE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_LATE")), 3, 10) : 5; return v; }
+inline int dTrimFxqS1()     { static const int v = getenv("AF3_DTRIM16_FXE_S1") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_S1")), 3, 10) : std::max(3, dTrimFxqEarly() - 3); return v; }
+inline int dTrimFxqS1Late() { static const int v = getenv("AF3_DTRIM16_FXE_S1_LATE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_S1_LATE")), 3, 10) : std::max(3, dTrimFxqLate() - 2); return v; }
+inline int dTrimLateT() {
+  static const int v = [] {
+    if (dTrimFxqOn()) return dTrimFxqLate() + 5;
+    const char* e = getenv("AF3_DTRIM16_LATE"); const int x = e ? atoi(e) : 3; return x >= 0 && x <= 7 ? x : 0;
+  }();
+  return v;
+}
 inline double dTrimSigma() { static const double v = getenv("AF3_DTRIM16_SIGMA") ? atof(getenv("AF3_DTRIM16_SIGMA")) : 8.2; return v; }
 inline int dTrim16(int site) {
   static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 7; return v >= 0 && v <= 7 ? v : 0; }();
   static const int sites = getenv("AF3_DTRIM16_SITES") ? atoi(getenv("AF3_DTRIM16_SITES")) : 31;
-  return ((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) ? (lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t) : 0;
+  if (!((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) || t == 0) return 0;
+  if (dTrimFxqOn()) {
+    const int e = (site == 1) ? (lfmath::DTRIM_LATE ? dTrimFxqS1Late() : dTrimFxqS1())
+                              : (lfmath::DTRIM_LATE ? dTrimFxqLate()   : dTrimFxqEarly());
+    return e + 5;
+  }
+  return lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t;
 }
+// (#1179) 16a2 diffusion FXQ (codes 8..15 -> E = code - 5 in 3..10, C = 1.5*2^E; add+sub f16x2 propagates 0x7fff NaN & Inf,
+// fixing #1131's 0x7fff -> -0, and snaps sparse small channels to exact 0.0; v256 shifts C by 1/256 for V cols 1536..2303)
+// + legacy bit-mask rollback (codes 1..7, FXQ=0).
 struct DTrim16 {
-  uint32_t add, mask;
-  __device__ __forceinline__ explicit DTrim16(uint32_t t)
-      : add(t ? 0x00010001u << (t - 1u) : 0u), mask(((0xffffu << t) & 0xffffu) * 0x00010001u) {}
-  __device__ __forceinline__ uint32_t operator()(uint32_t w) const { return (w + add) & mask; }
+  uint32_t add, mask, c;
+  __device__ __forceinline__ explicit DTrim16(uint32_t t, bool v256 = false) {
+    if (t >= 8u) {
+      const uint32_t e = t - 5u;
+      const uint32_t ch = ((e + 15u) << 10) | 0x200u;
+      c = (ch | (ch << 16)) - (v256 ? 0x20002000u : 0u);
+      const uint32_t inc = v256 ? 0u : (((3u << (e - 1u)) + 16u) >> 5);
+      add = inc * 0x00010001u;
+      mask = 0xffffffffu;
+    } else {
+      c = 0u;
+      add = t ? (0x00010001u << (t - 1u)) : 0u;
+      mask = ((0xffffu << t) & 0xffffu) * 0x00010001u;
+    }
+  }
+  __device__ __forceinline__ uint32_t operator()(uint32_t w) const {
+    if (c) {
+      uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      asm("add.rn.f16x2 %0, %1, %2;\n sub.rn.f16x2 %0, %0, %2;\n" : "=r"(r) : "r"(w), "r"(c));
+#else
+      const __half2 cc = *reinterpret_cast<const __half2*>(&c);
+      const __half2 d = __hsub2(__hadd2(*reinterpret_cast<const __half2*>(&w), cc), cc);
+      r = *reinterpret_cast<const uint32_t*>(&d);
+#endif
+      return r;
+    }
+    return (w + add) & mask;
+  }
 };
+// (#1176-diff) Zero-instruction 8a2 diffusion E4M3 subnormal deadzone (host scales only; default X8=6, H8=7; 0 = bit-exact off)
+inline int diffX8Sh() { static const int v = getenv("AF3_DIFF_X8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH")), 0, 12) : 6; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffH8Sh() { static const int v = getenv("AF3_DIFF_H8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH")), 0, 12) : 7; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int wRoundEarlyT(int t) { static const int v = getenv("AF3_WROUND16_EARLY") ? std::clamp(atoi(getenv("AF3_WROUND16_EARLY")), 0, 8) : 8; return v ? v : t; }
 // (the late packs made beside the early ones by the eager first step: a pack made inside the captured loop would be replayed with it)
 inline int wRoundPrimeLate(int rnd) {

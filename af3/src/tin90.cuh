@@ -405,10 +405,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         } else {
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          fa[ks][0] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(fa[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-          fa[ks][1] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
-          fa[ks][2] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(fa[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
-          fa[ks][3] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+          fa[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(fa[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(fa[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+          fa[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(fa[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+          fa[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(fa[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(fa[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+          fa[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(fa[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
         }
         }
       } else {

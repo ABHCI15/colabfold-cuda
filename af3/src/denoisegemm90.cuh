@@ -418,7 +418,7 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n256(float (&d)[128]
 __device__ __forceinline__ uint32_t dgExpCarry2(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 // (#1131 follow-up) the check of a trimmed store, read from the RAW max-abs m: bit 15 of a lane is set when the raw value is
 // NaN/Inf or when trimming rounds it up to Inf ((m + add) >= 0x7c00). With add = 0 this is dgExpCarry2. Each lane tops out at
-// 0x7fff + 0x0400 + 0x0040 = 0x843f, so nothing carries between lanes. (KITE, BIO-RAT; every bit pattern checked on the CPU for t = 0..7)
+// 0x7fff + 0x0400 + 0x0040 = 0x843f (legacy t=7; FXQ E<=10 tops at 0x842f), so nothing carries between lanes. (KITE, BIO-RAT)
 __device__ __forceinline__ uint32_t dgTrimCarry2(uint32_t m, uint32_t add) { return (m & 0x7fff7fffu) + 0x04000400u + add; }
 __device__ __forceinline__ void dgMarkOvf(uint32_t bad) {
 #ifdef LF_FL90
@@ -436,8 +436,8 @@ __device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_
   return __hmax2_nan(__hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&a)), __habs2(*reinterpret_cast<const __half2*>(&b))), acc);
 }
 template <int NG>
-__device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
-  const DTrim16 xt(trim);                        // (#1131; the checks below read the raw words, dgTrimCarry2 adds the rounding)
+__device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u, bool v256 = false) {
+  const DTrim16 xt(trim, v256);                  // (#1131/#1179; checks read raw words, dgTrimCarry2 adds conservative carry)
   static_assert(NG == 3 || NG == 6 || NG == 8, "dgStoreAndCheck supports NG=3 (N=96), NG=6 (N=192), or NG=8 (N=256)");
   __half2 m0{}, m1{}, m2{};
 #pragma unroll
@@ -549,8 +549,8 @@ __device__ __forceinline__ void dgStoreQg8AndCheck(uint8_t* dst, const uint32_t*
 
 // (claude #1070) one column slice of a tile: 32 * NG columns stored and checked like dgStoreAndCheck
 template <int NG>
-__device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
-  const DTrim16 xt(trim);
+__device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u, bool v256 = false) {
+  const DTrim16 xt(trim, v256);
   __half2 m{};
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
@@ -2898,7 +2898,7 @@ __device__ __forceinline__ void qkvStripStoreH(const P& p, const uint32_t (&acc)
         }
       }
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreAndCheck<8>(dst, acc, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131: p.K is free where KFIX > 0)
+      dgStoreAndCheck<8>(dst, acc, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16), n0 >= 1536 && n0 < 2304);   // (#1131/#1179)
     }
   }
 }
@@ -4207,7 +4207,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
       if constexpr (HACC) {
-        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
+        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld, n0 >= 1536 && n0 < 2304);
       } else {
         const int o = side ? 2 : 0;
 #pragma unroll
@@ -4349,7 +4349,7 @@ f16Tile192x256_3WgZeroYFinK(const __grid_constant__ F16N256P p) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreSlice<4>(dst + 0, s1, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
+      dgStoreSlice<4>(dst + 0, s1, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld, n0 >= 1536 && n0 < 2304);
     }
   }
   wgmma_wait<0>();
@@ -4358,7 +4358,7 @@ f16Tile192x256_3WgZeroYFinK(const __grid_constant__ F16N256P p) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreSlice<4>(dst + 128, s2, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
+      dgStoreSlice<4>(dst + 128, s2, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld, n0 >= 1536 && n0 < 2304);
     }
   }
 #endif
@@ -4575,7 +4575,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
                 }
               }
               half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
-              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, (LD || isG) ? 0u : (uint32_t)p.ld);   // (#1131)
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, (LD || isG) ? 0u : (uint32_t)p.ld, n0 >= 1536 && n0 < 2304);   // (#1131/#1179)
             }
           }
           if (hasNext) barSync256(myBar);
@@ -4899,7 +4899,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
           if (row < p.M) {
             half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
             if constexpr (HACC) {
-              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, (LD || n0 >= 2304) ? 0u : (uint32_t)p.ld);   // (#1131)
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, (LD || n0 >= 2304) ? 0u : (uint32_t)p.ld, n0 >= 1536 && n0 < 2304);   // (#1131/#1179)
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll
@@ -5135,7 +5135,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ std::conditional_t<QG8, F16H
                 }
               }
               half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131)
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16), n0 >= 1536 && n0 < 2304);   // (#1131/#1179)
             }
           }
           if (hasNext) barSync256(myBar);
@@ -5265,7 +5265,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ std::conditional_t<QG8, F16H
             }
             half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
             if constexpr (HACC) {
-              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131)
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16), n0 >= 1536 && n0 < 2304);   // (#1131/#1179)
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll

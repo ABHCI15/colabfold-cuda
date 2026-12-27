@@ -9,6 +9,20 @@
 #include "gin90.cuh"
 
 namespace gout90 {
+// ---- (fable #1176: the LN rows of the HACC_ALL transition kernels in e4m3's SUBNORMAL range) ----
+// e4m3 keeps three mantissa bits on a value of .01 as on a value of 3; below 2^-6 its codes are subnormal: a uniform grid of step
+// 2^-9 with a zero exponent field. With the rows scaled DOWN by a power of two the conversion itself rounds the small channels to a
+// uniform step (at 1/32: a 1/16 grid for |v| < 1, the zero code for |v| < 1/32; larger values keep their normal three bits) - fewer
+// one-bits on the tensor operand at ZERO instructions: the scale sits in the gain / offset tables the rows already use, and is undone in
+// the two constants that already multiplied the accumulators (16 e8hg -> (4 / GSC) e8hg, 8 inv1 -> (16 / TSC) inv1). The f16
+// accumulators get more headroom. Compile time; the old forms are AF3_GT3_GSC 0.25f (gate rows) and AF3_GT3_TSC 2.f (W1 rows).
+// The values must be powers of two. HACC_ALL instances only (goutTrans3K HACC_ALL, goutTrans3TinE8K).
+#ifndef AF3_GT3_GSC
+#define AF3_GT3_GSC 0.03125f
+#endif
+#ifndef AF3_GT3_TSC
+#define AF3_GT3_TSC 0.03125f
+#endif
 inline int goutL2Mask() {
   static const int m = getenv("AF3_GOUT_L2") ? atoi(getenv("AF3_GOUT_L2")) : 3;
   return m;
@@ -1861,8 +1875,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   };
 
   if (tid < gout90::C) {
-    const float gSc = HACC_ALL ? 0.25f : (GO_E8 ? 4.f : 1.f);
-    const float tSc = W1H ? 2.f : 16.f;
+    const float gSc = HACC_ALL ? AF3_GT3_GSC : (GO_E8 ? 4.f : 1.f);
+    const float tSc = W1H ? (HACC_ALL ? AF3_GT3_TSC : 2.f) : 16.f;
     if constexpr (PNORM) {
       reinterpret_cast<__half*>(sGmG)[tid] = __float2half_rn(gSc * p.gmG[tid]); reinterpret_cast<__half*>(sBtG)[tid] = __float2half_rn(gSc * p.btG[tid]);
       reinterpret_cast<__half*>(sGmT)[tid] = __float2half_rn(tSc * p.gmT[tid]); reinterpret_cast<__half*>(sBtT)[tid] = __float2half_rn(tSc * p.btT[tid]);
@@ -2178,7 +2192,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       // Pack + tanh 64 gate accumulators -> 32 f16x2 BEFORE barWait(xFull).
       uint32_t th0[16], th1[16];
       if constexpr (HACC_ALL) {
-        const __half2 e8hgH2 = __float2half2_rn(16.f * p.e8hg);
+        const __half2 e8hgH2 = __float2half2_rn((4.f / AF3_GT3_GSC) * p.e8hg);
         const uint32_t e8hgU = *reinterpret_cast<const uint32_t*>(&e8hgH2);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -2407,7 +2421,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     if constexpr (W1H) {
       // AF3_GT3_W1H: m64n64k32.f16.e4m3.e4m3 (2x16 half accum regs) with q0..q3 single-hf8 overlap,
       // split-power packed tanh.approx.f16x2 SwiGLU, and ChatGPT's pv-only HMNMX2.NAN(|pv|) nonfinite guard.
-      const float inv1Eff = 8.f * p.inv1;
+      const float inv1Eff = (HACC_ALL ? 16.f / AF3_GT3_TSC : 8.f) * p.inv1;
       const float w2Sc = fminf(0.125f, 8.f * p.inv2);
       const __half2 hinv1H2 = __float2half2_rn(0.5f * inv1Eff);
       const __half2 inv14H2 = __float2half2_rn((HACC_ALL ? w2Sc : 4.f) * inv1Eff);
@@ -2800,13 +2814,13 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
 
   if (tid < gout90::C) {
     if constexpr (PNORM) {
-      reinterpret_cast<__half*>(sGmG)[tid] = __float2half_rn(0.25f * p.gmG[tid]);
-      reinterpret_cast<__half*>(sBtG)[tid] = __float2half_rn(0.25f * p.btG[tid]);
-      reinterpret_cast<__half*>(sGmT)[tid] = __float2half_rn(2.f * p.gmT[tid]);
-      reinterpret_cast<__half*>(sBtT)[tid] = __float2half_rn(2.f * p.btT[tid]);
+      reinterpret_cast<__half*>(sGmG)[tid] = __float2half_rn(AF3_GT3_GSC * p.gmG[tid]);
+      reinterpret_cast<__half*>(sBtG)[tid] = __float2half_rn(AF3_GT3_GSC * p.btG[tid]);
+      reinterpret_cast<__half*>(sGmT)[tid] = __float2half_rn(AF3_GT3_TSC * p.gmT[tid]);
+      reinterpret_cast<__half*>(sBtT)[tid] = __float2half_rn(AF3_GT3_TSC * p.btT[tid]);
     } else {
-      sGmG[tid] = 0.25f * p.gmG[tid]; sBtG[tid] = 0.25f * p.btG[tid];   // HACC_ALL gSc = 0.25f
-      sGmT[tid] = 2.f * p.gmT[tid];   sBtT[tid] = 2.f * p.btT[tid];
+      sGmG[tid] = AF3_GT3_GSC * p.gmG[tid]; sBtG[tid] = AF3_GT3_GSC * p.btG[tid];   // HACC_ALL gSc
+      sGmT[tid] = AF3_GT3_TSC * p.gmT[tid];   sBtT[tid] = AF3_GT3_TSC * p.btT[tid];
     }
     if constexpr (I8) sHs[tid] = packH((0.5f / 252.875f) * p.i8A[tid], (0.5f / 252.875f) * p.i8B[tid]);
   }
@@ -3056,7 +3070,7 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
 
       // ---- Phase 1b: gate gathered tile -> Wout (HACC_ALL; tanh in-place in accH to avoid register spills)
       {
-        const __half2 e8hgH2 = __float2half2_rn(16.f * p.e8hg);
+        const __half2 e8hgH2 = __float2half2_rn((4.f / AF3_GT3_GSC) * p.e8hg);
         const uint32_t e8hgU = *reinterpret_cast<const uint32_t*>(&e8hgH2);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -3207,7 +3221,7 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
 
     // ---- Phase 2: PairTransition (HACC_ALL: W1 2x m64n128k32.f16 + resident W2 -> accH[32])
     {
-      const float inv1Eff = 8.f * p.inv1;
+      const float inv1Eff = (16.f / AF3_GT3_TSC) * p.inv1;
       const float w2Sc = fminf(0.125f, 8.f * p.inv2);
       const __half2 hinv1H2 = __float2half2_rn(0.5f * inv1Eff);
       const __half2 inv14H2 = __float2half2_rn(w2Sc * inv1Eff);
@@ -3849,8 +3863,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (GFOLD) {
-          af[nb >> 1][(nb & 1) * 2]     = lnTr16<LNTR>(packH(fmaf(zs::lo(x0[nb]), lnS<LNTR>(i0), lnS<LNTR>(n0 + 0.25f)), fmaf(zs::hi(x0[nb]), lnS<LNTR>(i0), lnS<LNTR>(n0 + 0.25f))));
-          af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(packH(fmaf(zs::lo(x1[nb]), lnS<LNTR>(i1), lnS<LNTR>(n1 + 0.25f)), fmaf(zs::hi(x1[nb]), lnS<LNTR>(i1), lnS<LNTR>(n1 + 0.25f))));
+          af[nb >> 1][(nb & 1) * 2]     = lnQ16<LNTR>(packH(fmaf(zs::lo(x0[nb]), lnR<LNTR>(i0), lnM<LNTR>(n0 + 0.25f)), fmaf(zs::hi(x0[nb]), lnR<LNTR>(i0), lnM<LNTR>(n0 + 0.25f))));
+          af[nb >> 1][(nb & 1) * 2 + 1] = lnQ16<LNTR>(packH(fmaf(zs::lo(x1[nb]), lnR<LNTR>(i1), lnM<LNTR>(n1 + 0.25f)), fmaf(zs::hi(x1[nb]), lnR<LNTR>(i1), lnM<LNTR>(n1 + 0.25f))));
         } else {
         const float2 gm = ldsF2(sGmG + 8 * nb + 2 * q), bt = ldsF2(sBtG + 8 * nb + 2 * q);
         af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y));
@@ -3995,8 +4009,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const float n0 = fmaf(-m0, i0, 0.25f), n1 = fmaf(-m1, i1, 0.25f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        af[nb >> 1][(nb & 1) * 2]     = lnTr16<LNTR>(packH(fmaf(zs::lo(x0[nb]), lnS<LNTR>(i0), lnS<LNTR>(n0)), fmaf(zs::hi(x0[nb]), lnS<LNTR>(i0), lnS<LNTR>(n0))));
-        af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(packH(fmaf(zs::lo(x1[nb]), lnS<LNTR>(i1), lnS<LNTR>(n1)), fmaf(zs::hi(x1[nb]), lnS<LNTR>(i1), lnS<LNTR>(n1))));
+        af[nb >> 1][(nb & 1) * 2]     = lnQ16<LNTR>(packH(fmaf(zs::lo(x0[nb]), lnR<LNTR>(i0), lnM<LNTR>(n0)), fmaf(zs::hi(x0[nb]), lnR<LNTR>(i0), lnM<LNTR>(n0))));
+        af[nb >> 1][(nb & 1) * 2 + 1] = lnQ16<LNTR>(packH(fmaf(zs::lo(x1[nb]), lnR<LNTR>(i1), lnM<LNTR>(n1)), fmaf(zs::hi(x1[nb]), lnR<LNTR>(i1), lnM<LNTR>(n1))));
       }
     }
 #pragma unroll
@@ -4562,7 +4576,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         fl90::PV_HACC_USED = true;
         if (w2Res) {
           p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
-          if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f)
+          if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f
+              && (4.f / AF3_GT3_GSC) * p.e8hg <= 16384.f && (8.f / AF3_GT3_TSC) * p.inv1 <= 16384.f)   // (#1176: the two enlarged f16 constants stay finite)
             {
             // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
             auto q = p; q.inv2 = 4.f * p.inv2;
@@ -4740,7 +4755,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       fl90::PV_HACC_USED = true;
       if (w2Res) {
         p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
-        if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f)
+        if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f
+              && (4.f / AF3_GT3_GSC) * p.e8hg <= 16384.f && (8.f / AF3_GT3_TSC) * p.inv1 <= 16384.f)   // (#1176: the two enlarged f16 constants stay finite)
           {
             // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
             auto q = p; q.inv2 = 4.f * p.inv2;
