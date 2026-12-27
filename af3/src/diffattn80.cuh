@@ -24,6 +24,9 @@
 #ifndef LF_DIFF_TAIL80
 #define LF_DIFF_TAIL80 1
 #endif
+#ifndef LF_DIFF_TAIL80_SM89
+#define LF_DIFF_TAIL80_SM89 1
+#endif
 #ifndef LF_DIFF_ATTN80_SM89
 #define LF_DIFF_ATTN80_SM89 1
 #endif
@@ -479,7 +482,7 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
     uint32_t sh[MT][6][2];
     const uint32_t stBase = sb + (st ? ST : 0u);
     if constexpr (KV2B1) {
-      if (warpLive) loadBias(sb + OFF_B_FIXED, sh);
+      if (warpLive) loadBias(sb + OFF_B_FIXED, sh, LAST);
       __syncthreads();
     }
     issueGate(st ^ 1);
@@ -940,33 +943,35 @@ inline LF_TLS const half*   CUR_BIAS8_SC     = nullptr;
 inline LF_TLS int           CUR_BIAS8_STRIDE = 0;
 #endif
 
-template <int MT, int LAST>
+template <int MT, int LAST, bool KV2B1 = false>
 inline bool launchFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
                        int nq, size_t rows, float scale, const float* qBias) {
-  constexpr int bytes = (int)smem48(MT, false);
+  constexpr int bytes = (int)smem48(MT, KV2B1);
   if ((size_t)nq * heads > 65535u || !fitsSmem(bytes)) return false;
   static LF_TLS bool attr = false;
   if (!attr) {
     if (capturingNow()) return false;
-    smemAttr((diffAttn48K<MT, false, LAST>), bytes);
+    smemAttr((diffAttn48K<MT, KV2B1, LAST>), bytes);
     attr = true;
   }
-  diffAttn48K<MT, false, LAST><<<dim3((unsigned)rows, (unsigned)(nq * heads)), 128, bytes, STREAM>>>(
+  diffAttn48K<MT, KV2B1, LAST><<<dim3((unsigned)rows, (unsigned)(nq * heads)), 128, bytes, STREAM>>>(
       qkvg, bias, stride, out, n, heads, nq, scale, qBias);
   return true;
 }
 
-template <int MT>
+template <int MT, bool KV2B1 = false>
 inline bool runFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
                     int nq, size_t rows, float scale, const float* qBias) {
 #if LF_DIFF_TAIL80
-  if (ccOf() == 80) {
-    const int live = (n - 1) % 48 + 1;
-    if (live <= 16) return launchFull<MT, 16>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
-    if (live <= 32) return launchFull<MT, 32>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  if constexpr (!KV2B1 || LF_DIFF_TAIL80_SM89) {
+    if (ccOf() == 80 || (LF_DIFF_TAIL80_SM89 && ccOf() == 89)) {
+      const int live = (n - 1) % 48 + 1;
+      if (live <= 16) return launchFull<MT, 16, KV2B1>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
+      if (live <= 32) return launchFull<MT, 32, KV2B1>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
+    }
   }
 #endif
-  return launchFull<MT, 48>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  return launchFull<MT, 48, KV2B1>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
 }
 
 inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
@@ -1017,18 +1022,8 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   const bool fits3Full2S = (3u * (smem48(2, false) + 1024u) <= smSmem);
   if (fits3Full2S) return runFull<2>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
 
-  // 100 KB SMEM Ampere GPUs (sm_86): KV[2]+B[1] BK=48 (30.0 KB, 2 BAR/tile) seats 3 CTAs/SM (12 warps/SM).
-  constexpr int BYTES_KV2B1 = (int)smem48(2, true);
-  if (!fitsSmem(BYTES_KV2B1)) return false;
-  static LF_TLS bool attrKv = false;
-  if (!attrKv) {
-    if (capturingNow()) return false;
-    smemAttr((diffAttn48K<2, true>), BYTES_KV2B1);
-    attrKv = true;
-  }
-  diffAttn48K<2, true><<<dim3((unsigned)rows, (unsigned)(nq128 * heads)), 128, BYTES_KV2B1, STREAM>>>(
-      qkvg, bias, stride, out, n, heads, nq128, scale, qBias);
-  return true;
+  // 100 KB SMEM GPUs (sm_86, sm_89): KV[2]+B[1] BK=48 (30.0 KB, 2 BAR/tile) seats 3 CTAs/SM (12 warps/SM).
+  return runFull<2, true>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
 }
 
 }  // namespace diffattn80
