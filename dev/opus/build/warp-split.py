@@ -144,6 +144,10 @@ def prepare(src, root, previous):
         with dest.open("xb") as f:
             f.write(data)
     ensure(stage["snapshot"](root) == initial == stage["snapshot"](src), "Source changed during copy")
+    return len(initial)
+
+
+def build_host(root, count):
     host = root / stage["HOST"]
     sp.run(
         [
@@ -159,9 +163,7 @@ def prepare(src, root, previous):
         ],
         check=True,
     )
-    print(
-        len(initial), "source files, host SHA256", hashlib.sha256(host.read_bytes()).hexdigest(), flush=True
-    )
+    return f"{count} source files, host SHA256 {hashlib.sha256(host.read_bytes()).hexdigest()}"
 
 
 _INTERNAL_MOD_RE = re.compile(rb"_INTERNAL_[0-9a-fA-F]{8}_(\d+_[A-Za-z0-9_]+_)[0-9a-fA-F]{8}")
@@ -175,6 +177,29 @@ def normalized_gpu_sha256(path):
             continue
         h.update(_INTERNAL_MOD_RE.sub(rb"_INTERNAL_<MOD>_\1<MOD>", line))
     return h.hexdigest()
+
+
+def save_part_zero(keep_dir, folder):
+    # Never pair a retry's object with an earlier attempt's metadata.
+    stub, stamp = folder / "p0.stub.c", folder / "p0.gpu.sha256"
+    stub.unlink(missing_ok=True)
+    stamp.unlink(missing_ok=True)
+    registration = keep_dir / "af3_sp.cudafe1.stub.c"
+    ir = keep_dir / "af3_sp.cudafe1.gpu"
+    if all(p.is_file() and p.stat().st_size for p in (registration, ir)):
+        shutil.copyfile(registration, stub)
+        stamp.write_text(normalized_gpu_sha256(ir) + "\n")
+
+
+def verify_part_zero(prev_sp, folder, gpu_out):
+    # The split wrapper adds a header search path and defines SP_LIST. Its device
+    # code can change without changing the standalone IR or any kernel names.
+    saved = pins["text"](prev_sp / "p0.gpu.sha256")
+    ensure(re.fullmatch(r"[0-9a-f]{64}\n?", saved), "Invalid part 0 digest. Rebuild the split.")
+    ensure(gpu_out.is_file() and gpu_out.stat().st_size, "Missing part 0 device IR")
+    current = normalized_gpu_sha256(gpu_out)
+    ensure(current == saved.strip(), "Part 0 device IR changed. Rebuild the split.")
+    (folder / "p0.gpu.sha256").write_text(current + "\n")
 
 
 def run(cmd, cwd, log):
@@ -339,6 +364,8 @@ def split_build(
     workers = n + 3 if jobs is None else min(jobs, n + 3)
     ensure(workers >= 1, "Use at least one worker")
     ensure(nvcc_threads >= 0 and split_compile >= 0, "CUDA compiler thread counts cannot be negative")
+    if previous is None:
+        ensure(shutil.which("g++"), "Put g++ on PATH for a cold split")
     nvcc = shutil.which("nvcc")
     ensure(
         nvcc and shutil.which("cuobjdump") and shutil.which("objcopy"),
@@ -368,7 +395,11 @@ def split_build(
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
     flags += ["-diag-suppress", "20279"]
-    prepare(src, root, previous)
+    source_count = prepare(src, root, previous)
+    # A previous slot already supplied the host object. Keep small cold builds serial here.
+    if source_count is not None and workers < 3:
+        print(build_host(root, source_count), flush=True)
+        source_count = None
     start = time.monotonic()
     work = root / "af3"
     folder = root / ".sp"
@@ -384,7 +415,7 @@ def split_build(
         keep_dir = (folder / "p0keep") if (i == 0 and not probe) else None
         if keep_dir is not None:
             shutil.rmtree(keep_dir, ignore_errors=True)
-            keep_dir.mkdir(exist_ok=True)
+            keep_dir.mkdir()
         cmd = [
             *flags,
             *(["--keep", "--keep-dir", str(keep_dir)] if keep_dir is not None else []),
@@ -409,9 +440,7 @@ def split_build(
                         return
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
         if keep_dir is not None:
-            p0_stub = keep_dir / "af3_sp.cudafe1.stub.c"
-            if p0_stub.is_file():
-                shutil.copyfile(p0_stub, folder / "p0.stub.c")
+            save_part_zero(keep_dir, folder)
             shutil.rmtree(keep_dir, ignore_errors=True)
         print("Probed part" if probe else "Compiled part", i, flush=True)
 
@@ -427,10 +456,13 @@ def split_build(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             front = pool.submit(frontend, work, flags, folder)
             extra = pool.submit(build_extra)
+            host = pool.submit(build_host, root, source_count) if source_count is not None else None
             front.result()
             print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
             keep = pins["preflight"](previous, folder / "stub.c", True) if previous else (hints or set())
             extra.result()
+            if host is not None:
+                print(host.result(), flush=True)
 
     # Use device images only to suggest initial pins. Never link them.
     # The ordinary object builds, scans and validation below are mandatory.
@@ -535,8 +567,8 @@ def host_only_build(src, root, previous):
     prev_p0_stub = prev_sp / "p0.stub.c"
     prev_full_sha_file = prev_sp / "af3.gpu.sha256"
     ensure(
-        prev_p0_stub.is_file() and prev_full_sha_file.is_file(),
-        "Reference split lacks p0.stub.c / af3.gpu.sha256 (build it with this warp-split.py first)",
+        prev_p0_stub.is_file() and prev_full_sha_file.is_file() and (prev_sp / "p0.gpu.sha256").is_file(),
+        "Reference split lacks p0.stub.c, af3.gpu.sha256 or p0.gpu.sha256. Rebuild with this warp-split.py.",
     )
     target = ["-gencode", "arch=compute_90a,code=sm_90a"]
     base_nvcc = [
@@ -675,14 +707,14 @@ def host_only_build(src, root, previous):
             run_stage("cudafe_host", cudafe_host)
 
         t_fe0 = time.monotonic()
-        # Verify unpartitioned src/af3.cu device IR (covers all side-owned template specializations),
+        # Check the unpartitioned source (including templates omitted from part 0),
         # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
         frontend(work, flags, folder)
         run_host_pass()
         run_dev_gpu_pass()
         t_fe = time.monotonic() - t_fe0
 
-        # Fail closed if any unpartitioned device IR or registered kernel set changed (p0 or side parts).
+        # Check both views. Split-only code emitted exclusively on a side part remains out of scope.
         prev_full_sha = prev_full_sha_file.read_text().strip()
         cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
         ensure(
@@ -697,6 +729,8 @@ def host_only_build(src, root, previous):
             pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
             "Part 0 registered kernel set changed; run a full split build instead of --host-only",
         )
+
+        verify_part_zero(prev_sp, folder, gpu_out)
 
         # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
         stub_txt = dev_stub.read_text()
@@ -755,7 +789,7 @@ def main():
     parser.add_argument("--slot", type=Path, help="New directory for all build artifacts")
     parser.add_argument("--previous", type=Path, help="Previously checked split on this host")
     parser.add_argument("--parts", type=int, default=10, help="Number of side units in the layout (default 10)")
-    parser.add_argument("--jobs", type=int, help="Concurrent build tasks, including the front end and fp8pair (default parts + 3)")
+    parser.add_argument("--jobs", type=int, help="Concurrent build tasks, including the front end, fp8pair and cold host compile (default parts + 3)")
     parser.add_argument("--nvcc-threads", type=int, default=0, help="Pass --threads to nvcc (default 0)")
     parser.add_argument("--split-compile", type=int, default=4, help="Pass --split-compile to nvcc (default 4)")
     parser.add_argument(
