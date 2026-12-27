@@ -420,10 +420,10 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __rest
         const int idx = tid + q * NTH;
         if (idx < RA * CP) {
           const int r = idx / CP, k16 = (idx % CP) * 16, k = s * KC + k16;
-          if (r < mLive) f8k::cpAsync16(A + sw(r, k16), ap + (size_t)r * ld + k, k < np);
+          if (r < mLive) f8k::cpAsync16(A + sw(r, k16), ap + (size_t)r * ld + (k < np ? k : 0), k < np);
         } else if (idx < NCH) {
           const int r = (idx - RA * CP) / CP, k16 = (idx % CP) * 16, k = s * KC + k16;
-          if (r < nLive) f8k::cpAsync16(B + sw(r, k16), bp + (size_t)r * ld + k, k < np);
+          if (r < nLive) f8k::cpAsync16(B + sw(r, k16), bp + (size_t)r * ld + (k < np ? k : 0), k < np);
         }
       }
     }

@@ -504,6 +504,7 @@ static int foldMain(int argc, char** argv) {
     forgetDerivedWeights();
     CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)
+    pdlClearPack();                         // (a pack marked on the stream just given back: all of it has finished)
     if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
 #if LF_GLU256_80
     if (fast) glu256_80::prepare();
