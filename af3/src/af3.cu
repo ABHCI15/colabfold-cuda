@@ -464,6 +464,37 @@ static int foldMain(int argc, char** argv) {
     return used;
   };
   const uint64_t initialHeld = heldBytes();
+  // SHORT OF MEMORY, A JOB FOLDS AS IT WOULD ALONE. The packed weights earlier jobs left are free speed on a card with room, but where
+  // the paths are chosen by what is free they chose: OpenBind-0 at 1,000 tokens under 14 GB had 9.52 GB alone, 8.74 GB after another
+  // job, and the line is at 9.22 - other files (DAYLIT saw OpenDDE's change between two equal calls). So an input whose ordinary paths
+  // may not fit beside them starts with what a new process has: the packs go, and are made again as it runs.
+  // The ordinary paths peak at 18 x the f32 pair (SHORT_PAIR_TIMES); 4 more and 2 GB are the input's own tensors and what is kept spare.
+  // --define=LF_COLD_IF_TIGHT=0: the packs always stay
+#ifndef LF_COLD_IF_TIGHT
+#define LF_COLD_IF_TIGHT 1
+#endif
+  auto roomNow = [] { size_t f, t; ++MEM_GEN; deviceMemInfo(&f, &t); for (auto& [name, slot] : SCRATCH) f += slot.second; return f; };
+  const size_t roomAtStart = roomNow();
+  bool anotherJobRan = false, startedAfresh = false;
+  auto foldsAlone = [&] {
+    startedAfresh = false; LASTING_BYTES = 0;
+    if (!LF_COLD_IF_TIGHT || !haveWeights || mg::WORLD > 1 || !anotherJobRan) { anotherJobRan = true; return; }
+    const double n = M.meta("batch.tokens"); double pair = n * n * M.meta("trunk.embedder.pairChannels") * 4;
+    if (M.has("sbatch.tokens") && M.has("ddeConfidence.pairChannels")) {
+      const double s = M.meta("sbatch.tokens"); pair = std::max(pair, s * s * std::max(M.meta("trunk.embedder.pairChannels"), M.meta("ddeConfidence.pairChannels")) * 4);
+    }
+    if (22 * pair + 2e9 < (double)roomNow()) return;
+    forgetDerivedWeights();
+    CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
+    if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
+#if LF_GLU256_80
+    if (fast) glu256_80::prepare();
+#endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    if (fast) diff_ada_fp8::prepareModel();
+#endif
+    startedAfresh = true;
+  };
   auto runInput = [&](size_t which) -> int {
     LEVER_FLOOR = 0;      // (the confidence head of the input before this one leaves its own: KITE)
   if (waitInput) {          // the exporter writes model.idx last, by a rename
@@ -492,6 +523,7 @@ static int foldMain(int argc, char** argv) {
   if (!hadTemplate)      // (an older exporter's input, or an incomplete copy of one)
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
+  foldsAlone();
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   if (fast) {
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
@@ -504,6 +536,10 @@ static int foldMain(int argc, char** argv) {
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
+  if (startedAfresh) {     // (at most 256 MB: another process's memory is not ours to count)
+    const size_t now = roomNow(); LASTING_BYTES = roomAtStart > now ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
+    if (proc().mem) fprintf(stderr, "  short of memory: the packed weights of earlier jobs given back (%.2f GB free, %.2f at the start)\n", now / 1e9, roomAtStart / 1e9);
+  }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;

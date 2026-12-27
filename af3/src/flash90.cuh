@@ -278,10 +278,10 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 }
 // 64-wide heads under --fp8 --approx (Chai-1): whether flash90_d64v8_tu.cu's kernel folds them, so that gin256 packs its keys and
 // transposed e4m3 values for it. Asked once, by the writer; the attention follows GATE_OUT.kvPack.
-// Off: Chai-1 on FoldBench, two seeds, mean DockQ held (-0.08 x100 [-1.30, +1.07]) and the share of acceptable interfaces did
-// not (-0.72 points [-3.28, +1.63], the limit being -2); the f16 form below likewise (-0.55 [-1.58, +0.22]; -0.72 [-2.26, +0.68]).
+// On: Chai-1 on FoldBench, 150 complexes, six seeds, against the default mode: mean DockQ +0.43 x100 [-0.52, +1.85], share of
+// acceptable interfaces +0.85 points [-0.64, +2.86] (FASTER.md). The f16 form below stays off: its share was not held (-0.72 [-2.26, +0.68]).
 #ifndef LF_FLASH64_V8T
-#define LF_FLASH64_V8T 0
+#define LF_FLASH64_V8T 1
 #endif
 #ifndef LF_FLASH64_V8T_MIN
 #define LF_FLASH64_V8T_MIN 577    // (H100 trunk: +4.0% at 200 tokens, +1.6% at 400, -2.0% at 600, -3.3% at 800)

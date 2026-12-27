@@ -2191,6 +2191,9 @@ inline LF_TLS size_t LEVER_FLOOR = 0;
 // working set is its share's, so asked of the whole pair a 2,964-token fold on 4 x 48 GB took every short-of-room path
 // (the triangle in rounds, the stacks' buffers given back each pass, no graph): 43.0 against 40.5 s
 inline LF_TLS int SHORT_PAIR_SHARE = 1;
+// what a process keeps after its first job whatever is forgotten (the second stream's workspace, code loaded on first use):
+// a job alone measures its room before any of it is there, so a later job counts it as free too (af3.cu, foldsAlone)
+inline LF_TLS size_t LASTING_BYTES = 0;
 // Free memory already excludes weight caches kept by previous inputs.
 inline size_t pendingCacheBytes() {
   return FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
@@ -2198,6 +2201,7 @@ inline size_t pendingCacheBytes() {
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
+  f += LASTING_BYTES;
   const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
