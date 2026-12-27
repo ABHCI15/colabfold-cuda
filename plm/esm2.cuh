@@ -210,7 +210,8 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
     }
     return;
   }
-  if (t < rows * C) { float v = y[t] + b[t % C]; y[t] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
+  const size_t stride = (size_t)gridDim.x * blockDim.x;     // (a quarter of the grid where C is a multiple of four)
+  for (size_t i = t; i < rows * (size_t)C; i += stride) { float v = y[i] + b[i % C]; y[i] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
 }
 __global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin, int rows, int heads, int C) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;

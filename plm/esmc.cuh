@@ -30,7 +30,9 @@ __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ ta
     }
     return;
   }
-  if (t < (size_t)rows * C) x[t] = table[(size_t)ids[t / C] * C + t % C];
+  // (launched on a quarter of the grid where C is a multiple of four: each thread takes every grid-th value)
+  const size_t total = (size_t)rows * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < total; i += stride) x[i] = table[(size_t)ids[i / C] * C + i % C];
 }
 // Precomputed exact pow(10000.0, -(2*d)/64.0) for d = 0..31 (avoids libdevice pow(double, double) in ropeK).
 __device__ __constant__ double ESMC_INV_FREQ[32] = {
