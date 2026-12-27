@@ -645,7 +645,11 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #include "tc5ef2trhost.cuh"
 #endif
 #ifndef LF_EF2_TF8_H16
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define LF_EF2_TF8_H16 1
+#else
+#define LF_EF2_TF8_H16 0
+#endif
 #endif
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
@@ -780,7 +784,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
         if (w1q.w) {
-#if LF_EF2_TF8_H16
+#if LF_EF2_TF8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
           if (ccOf() == 120 && lfmath::allowApprox())
             tf8::transitionUpF8K<B16, true><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
               reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS / tf8::XN_SCALE_H, gm, r, I);
