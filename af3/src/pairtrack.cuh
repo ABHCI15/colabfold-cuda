@@ -3611,14 +3611,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool hasOutBias = hasW(pre + ".outputProjectionBias");
     if (ada::tryGridInWide16Ada(PAIR16, C, Wd, D, heads, n, pairs, rawBias, MASK_ALL_ONES, hasOutBias,
                                 RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
-      static LF_TLS unsigned* ovfA16 = nullptr;
-      if (!ovfA16 && !capturingNow()) ovfA16 = fl90::pvOvfDev();
 #if LF_TRIATTN_ADA_F32
-      static LF_TLS int f32Ready = -1;
-      if (f32Ready < 0) f32Ready = ada_f32::ready() ? 1 : 0;
-      const bool useF32Attn = (f32Ready > 0) && ada::F32_MODEL && !ada::FP16IN_MODEL;
+      unsigned* ovfA16 = ada::OVF_DEV;
+      if (!ovfA16 && !capturingNow()) ovfA16 = ada::OVF_DEV = fl90::pvOvfDev();
+      if (ada::F32_READY < 0) ada::F32_READY = ada_f32::ready() ? 1 : 0;
+      const bool useF32Attn = (ada::F32_READY > 0) && ada::F32_MODEL && !ada::FP16IN_MODEL;
       const bool canRunA16 = (ovfA16 != nullptr) && (ada::FP16IN_MODEL || useF32Attn);
 #else
+      static LF_TLS unsigned* ovfA16 = nullptr;
+      if (!ovfA16 && !capturingNow()) ovfA16 = fl90::pvOvfDev();
       const bool canRunA16 = (ovfA16 != nullptr);
 #endif
       if (canRunA16) {

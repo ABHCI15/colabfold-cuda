@@ -659,8 +659,9 @@ static int foldMain(int argc, char** argv) {
     ada::FP16IN_MODEL = m == "opendde";
 #if LF_TRIATTN_ADA_F32
     ada::F32_MODEL = (m == "protenix2");
-    if (ada::F32_MODEL && ccOf() == 89 && gemm16Sms() == 142) {
-      if (ada_f32::ready()) (void)fl90::pvOvfDev();
+    if ((ada::F32_MODEL || ada::FP16IN_MODEL) && ccOf() == 89 && gemm16Sms() == 142) {
+      if (ada::F32_MODEL) ada::F32_READY = ada_f32::ready() ? 1 : 0;
+      if (!ada::F32_MODEL || ada::F32_READY > 0) ada::OVF_DEV = fl90::pvOvfDev();
     }
 #endif
 #endif

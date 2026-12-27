@@ -143,6 +143,8 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
 inline bool FP16IN_MODEL = false;      // (af3.cu, at the model's load: OpenDDE, scored on #648 flash8hAdaV2)
 #if LF_TRIATTN_ADA_F32
 inline bool F32_MODEL = false;         // (af3.cu, at the model's load: Protenix-2 for exact-FP32-PV flash8AdaF32)
+inline LF_TLS unsigned* OVF_DEV = nullptr;
+inline LF_TLS int F32_READY = -1;
 #endif
 // Strictly gated on 142-SM Ada (L40/L40S) before any buffer allocation (negative control: 128-SM sm_89 takes baseline).
 inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
