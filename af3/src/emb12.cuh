@@ -307,9 +307,9 @@ inline void query(const float* pair, const float* lnS, const float* lnO, const h
   queryK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(reinterpret_cast<const P16*>(pair), lnS, lnO, W, row, col, act, n);
   CK(cudaGetLastError());
 }
-inline void exit(const float* act, const float* lnS, const float* lnO, const float* W, float* pair, int n, float repeat, float divisor) {
+inline void exit(const float* act, const float* lnS, const float* lnO, const float* W, float* pair, size_t rows, float repeat, float divisor) {
   static LF_TLS bool a = false; constexpr size_t S = smem(128, LDW3, NW); attrOnce(exitK<NW>, S, a);
-  exitK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(act, lnS, lnO, W, reinterpret_cast<P16*>(pair), (size_t)n * n, repeat, divisor);
+  exitK<NW><<<grid(rows), NW * 32, S, STREAM>>>(act, lnS, lnO, W, reinterpret_cast<P16*>(pair), rows, repeat, divisor);
   CK(cudaGetLastError());
 }
 }  // namespace emb12

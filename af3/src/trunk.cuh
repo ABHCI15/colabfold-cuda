@@ -1882,7 +1882,7 @@ void templateEmbedding(Trunk& t, float* out) {
     }
     if (LF_EMB12_EXIT && std::is_same_v<T, half> && canFuseExit && !usedC128 && !usedTmpl64 && F32_TF32 && out == t.pair && emb12::on(t.p16, Cq, n) &&
         lenW(P + "outputLinear") == (size_t)Ct * Cq) {
-      emb12::exit(act, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), W(P + "outputLinear"), out, n, repeat, divisor);
+      emb12::exit(act, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), W(P + "outputLinear"), out, pairs, repeat, divisor);      // (a sharded pair: the rows this card holds)
       fusedExitProj = fusedExit = true;
       continue;
     }
