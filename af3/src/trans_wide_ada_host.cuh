@@ -16,6 +16,7 @@
 namespace trans_wide_ada {
 
 struct Packed {
+  wide_ada_slab::HeldSlab slab{};
   uint8_t* w1_8 = nullptr;
   float*   w1Inv = nullptr;
   uint8_t* w2_8 = nullptr;
@@ -39,19 +40,15 @@ inline State& state() {
   return s;
 }
 
-inline void clearCache() {
+inline void clearCache(bool trimPoolAfter = false) {
   State& s = state();
-  CaptureRelaxed scope;
-  for (auto& kv : s.cache) {
-    if (kv.second.w1_8)  CK(lfFree(kv.second.w1_8));
-    if (kv.second.w1Inv) CK(lfFree(kv.second.w1Inv));
-    if (kv.second.w2_8)  CK(lfFree(kv.second.w2_8));
-    if (kv.second.w2Inv) CK(lfFree(kv.second.w2Inv));
-  }
-  s.cache.clear();
   s.prepared = s.declined = false;
+  wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    for (auto& kv : s.cache) fn(kv.second.slab);
+  }, trimPoolAfter);
+  s.cache.clear();
 }
-inline void decline() { clearCache(); state().declined = true; }
+inline void decline() { clearCache(/*trimPoolAfter=*/true); state().declined = true; }
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence pairTransition (W1 + W2) weights once at load
 // (and again after any FORGET_HOOKS clear). Must be called outside CUDA graph capture.
@@ -98,13 +95,15 @@ inline void prepareModel() {
   }
 
   // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
-  // before calling Wh() or keptMalloc(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
+  // before calling Wh() or allocHeldSlab(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
   size_t needBytes = 0;
   std::vector<std::string> cold;
   for (const Target& t : targets) {
     if (s.cache.find(t.pre + ".twa32") == s.cache.end()) {
-      needBytes += w1Bytes(t.C, t.I) + w1InvCount(t.I) * sizeof(float)
-                 + w2Bytes(t.C, t.I) + w2InvCount(t.C, t.I) * sizeof(float);
+      needBytes += wide_ada_slab::alignUp256(w1Bytes(t.C, t.I))
+                 + wide_ada_slab::alignUp256(w1InvCount(t.I) * sizeof(float))
+                 + wide_ada_slab::alignUp256(w2Bytes(t.C, t.I))
+                 + wide_ada_slab::alignUp256(w2InvCount(t.C, t.I) * sizeof(float));
       cold.push_back(t.pre + ".transition1");
       cold.push_back(t.pre + ".transition2");
     }
@@ -112,45 +111,48 @@ inline void prepareModel() {
   needBytes += coldHalfBytes(cold);
   if (needBytes > 0 && !roomFor(needBytes)) { decline(); return; }
 
+  struct Rollback {
+    bool committed = false;
+    ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
+  } rb;
+
   bool packedAny = false;
   for (const Target& t : targets) {
     const half* W1 = Wh(t.pre + ".transition1");
     const half* W2 = Wh(t.pre + ".transition2");
-    if (!W1 || !W2) { decline(); return; }
+    if (!W1 || !W2) { rb.committed = true; decline(); return; }
     const std::string key = t.pre + ".twa32";
     auto it = s.cache.find(key);
     if (it != s.cache.end() && it->second.w1 == W1 && it->second.w2 == W2 &&
         it->second.C == t.C && it->second.I == t.I)
       continue;
     if (it != s.cache.end()) {
-      if (it->second.w1_8)  CK(lfFree(it->second.w1_8));
-      if (it->second.w1Inv) CK(lfFree(it->second.w1Inv));
-      if (it->second.w2_8)  CK(lfFree(it->second.w2_8));
-      if (it->second.w2Inv) CK(lfFree(it->second.w2Inv));
+      wide_ada_slab::HeldSlab old = it->second.slab;
       s.cache.erase(it);
+      wide_ada_slab::freeHeldSlabOne(old, false);
     }
+    const size_t o1 = 0;
+    const size_t o2 = wide_ada_slab::alignUp256(w1Bytes(t.C, t.I));
+    const size_t o3 = o2 + wide_ada_slab::alignUp256(w1InvCount(t.I) * sizeof(float));
+    const size_t o4 = o3 + wide_ada_slab::alignUp256(w2Bytes(t.C, t.I));
+    const size_t total = o4 + wide_ada_slab::alignUp256(w2InvCount(t.C, t.I) * sizeof(float));
+    wide_ada_slab::HeldSlabGuard guard;
+    if (!wide_ada_slab::allocHeldSlab(guard.slab, total)) { rb.committed = true; decline(); return; }
     Packed e{};
     e.w1 = W1; e.w2 = W2; e.C = t.C; e.I = t.I;
-    if (keptMalloc(&e.w1_8, w1Bytes(t.C, t.I)) != cudaSuccess) {
-      cudaGetLastError(); decline(); return;
-    }
-    if (keptMalloc(&e.w1Inv, w1InvCount(t.I) * sizeof(float)) != cudaSuccess) {
-      cudaGetLastError(); CK(lfFree(e.w1_8)); decline(); return;
-    }
-    if (keptMalloc(&e.w2_8, w2Bytes(t.C, t.I)) != cudaSuccess) {
-      cudaGetLastError(); CK(lfFree(e.w1_8)); CK(lfFree(e.w1Inv)); decline(); return;
-    }
-    if (keptMalloc(&e.w2Inv, w2InvCount(t.C, t.I) * sizeof(float)) != cudaSuccess) {
-      cudaGetLastError(); CK(lfFree(e.w1_8)); CK(lfFree(e.w1Inv)); CK(lfFree(e.w2_8)); decline(); return;
-    }
+    e.w1_8  = guard.slab.ptr + o1;
+    e.w1Inv = reinterpret_cast<float*>(guard.slab.ptr + o2);
+    e.w2_8  = guard.slab.ptr + o3;
+    e.w2Inv = reinterpret_cast<float*>(guard.slab.ptr + o4);
     // Pass nullptr for ovf at load time: nonfinite weights still poison w1Inv/w2Inv=NaN & w1_8/w2_8=0x7F
     // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
     packWeights(W1, W2, e.w1_8, e.w1Inv, e.w2_8, e.w2Inv, t.C, t.I, nullptr, STREAM);
     CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-    s.cache[key] = e;
+    s.cache.emplace(key, e).first->second.slab = guard.release();
     packedAny = true;
   }
   if (packedAny) pdlMarkPack();
+  rb.committed = true;
   s.prepared = true;
 }
 

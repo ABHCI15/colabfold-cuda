@@ -28,6 +28,7 @@ struct Conf16Scope {
 };
 
 struct PackedIn {
+  wide_ada_slab::HeldSlab slab{};
   uint8_t* w8 = nullptr;
   float* colInv = nullptr;
   const half *wp = nullptr, *wgate = nullptr, *wgl = nullptr;
@@ -35,6 +36,7 @@ struct PackedIn {
 };
 
 struct PackedOut {
+  wide_ada_slab::HeldSlab slab{};
   uint8_t* w8 = nullptr;
   float* colInv = nullptr;
 };
@@ -54,22 +56,17 @@ inline State& state() {
   return s;
 }
 
-inline void clearCache() {
+inline void clearCache(bool trimPoolAfter = false) {
   State& s = state();
-  CaptureRelaxed scope;
-  for (auto& [k, v] : s.inCache) {
-    if (v.w8) CK(lfFree(v.w8));
-    if (v.colInv) CK(lfFree(v.colInv));
-  }
-  s.inCache.clear();
-  for (auto& [k, v] : s.outCache) {
-    if (v.w8) CK(lfFree(v.w8));
-    if (v.colInv) CK(lfFree(v.colInv));
-  }
-  s.outCache.clear();
   s.prepared = s.declined = false;
+  wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    for (auto& [k, v] : s.inCache) fn(v.slab);
+    for (auto& [k, v] : s.outCache) fn(v.slab);
+  }, trimPoolAfter);
+  s.inCache.clear();
+  s.outCache.clear();
 }
-inline void decline() { clearCache(); state().declined = true; }
+inline void decline() { clearCache(/*trimPoolAfter=*/true); state().declined = true; }
 
 inline bool isWideC(int C) {
   return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
@@ -124,25 +121,32 @@ inline void prepareModel() {
 
   const bool smemInOk = fitsSmem(TRIIN_SMEM);
   // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
-  // before calling Wh() or keptMalloc(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
+  // before calling Wh() or allocHeldSlab(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
   size_t needBytes = 0;
   std::vector<std::string> cold;
   for (const Target& t : targets) {
     const int C = t.C;
     if (smemInOk && s.inCache.find(t.pre + ".triwa") == s.inCache.end()) {
       const int ntot = (C >> 5) + ((C + 127) >> 7);
-      needBytes += (size_t)ntot * 128u * (size_t)C + (size_t)ntot * 128u * sizeof(float);
+      needBytes += wide_ada_slab::alignUp256((size_t)ntot * 128u * (size_t)C)
+                 + wide_ada_slab::alignUp256((size_t)ntot * 128u * sizeof(float));
       cold.push_back(t.pre + ".projection");
       cold.push_back(t.pre + ".gate");
       cold.push_back(t.pre + ".gatingLinear");
     }
     if (fitsSmem(triOutSmem(C))) {
-      needBytes += (size_t)C * (size_t)C + (size_t)C * sizeof(float);
+      needBytes += wide_ada_slab::alignUp256((size_t)C * (size_t)C)
+                 + wide_ada_slab::alignUp256((size_t)C * sizeof(float));
       cold.push_back(t.pre + ".outputProjection");
     }
   }
   needBytes += coldHalfBytes(cold);
   if (needBytes > 0 && !roomFor(needBytes)) { decline(); return; }
+
+  struct Rollback {
+    bool committed = false;
+    ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
+  } rb;
 
   bool packedAny = false;
   for (const Target& t : targets) {
@@ -151,53 +155,54 @@ inline void prepareModel() {
       const half* Wp = Wh(t.pre + ".projection");
       const half* Wgate = Wh(t.pre + ".gate");
       const half* Wgl = Wh(t.pre + ".gatingLinear");
-      if (!Wp || !Wgate || !Wgl) { decline(); return; }
+      if (!Wp || !Wgate || !Wgl) { rb.committed = true; decline(); return; }
       const std::string key = t.pre + ".triwa";
       auto it = s.inCache.find(key);
       if (it == s.inCache.end() || it->second.wp != Wp || it->second.wgate != Wgate ||
           it->second.wgl != Wgl || it->second.C != C) {
         if (it != s.inCache.end()) {
-          if (it->second.w8) CK(lfFree(it->second.w8));
-          if (it->second.colInv) CK(lfFree(it->second.colInv));
+          wide_ada_slab::HeldSlab old = it->second.slab;
           s.inCache.erase(it);
+          wide_ada_slab::freeHeldSlabOne(old, false);
         }
         const int ntot = (C >> 5) + ((C + 127) >> 7);
+        const size_t wBytes = wide_ada_slab::alignUp256((size_t)ntot * 128u * (size_t)C);
+        const size_t scBytes = wide_ada_slab::alignUp256((size_t)ntot * 128u * sizeof(float));
+        wide_ada_slab::HeldSlabGuard guard;
+        if (!wide_ada_slab::allocHeldSlab(guard.slab, wBytes + scBytes)) { rb.committed = true; decline(); return; }
         PackedIn p{};
         p.wp = Wp; p.wgate = Wgate; p.wgl = Wgl; p.C = C;
-        if (keptMalloc(&p.w8, (size_t)ntot * 128u * (size_t)C) != cudaSuccess) {
-          cudaGetLastError(); decline(); return;
-        }
-        if (keptMalloc(&p.colInv, (size_t)ntot * 128u * sizeof(float)) != cudaSuccess) {
-          cudaGetLastError(); CK(lfFree(p.w8)); decline(); return;
-        }
+        p.w8 = guard.slab.ptr;
+        p.colInv = reinterpret_cast<float*>(guard.slab.ptr + wBytes);
         // Pass nullptr for ovf at load time: nonfinite weights still poison colInv=NaN & w8=0x7F
         // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
         packTriIn(Wp, Wgate, Wgl, p.w8, p.colInv, C, nullptr, STREAM);
         CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-        s.inCache[key] = p;
+        s.inCache.emplace(key, p).first->second.slab = guard.release();
         packedAny = true;
       }
     }
     if (fitsSmem(triOutSmem(C))) {
       const half* Wout = Wh(t.pre + ".outputProjection");
-      if (!Wout) { decline(); return; }
+      if (!Wout) { rb.committed = true; decline(); return; }
       const std::pair<const half*, int> outKey{Wout, C};
       if (s.outCache.find(outKey) == s.outCache.end()) {
+        const size_t wBytes = wide_ada_slab::alignUp256((size_t)C * (size_t)C);
+        const size_t scBytes = wide_ada_slab::alignUp256((size_t)C * sizeof(float));
+        wide_ada_slab::HeldSlabGuard guard;
+        if (!wide_ada_slab::allocHeldSlab(guard.slab, wBytes + scBytes)) { rb.committed = true; decline(); return; }
         PackedOut p{};
-        if (keptMalloc(&p.w8, (size_t)C * (size_t)C) != cudaSuccess) {
-          cudaGetLastError(); decline(); return;
-        }
-        if (keptMalloc(&p.colInv, (size_t)C * sizeof(float)) != cudaSuccess) {
-          cudaGetLastError(); CK(lfFree(p.w8)); decline(); return;
-        }
+        p.w8 = guard.slab.ptr;
+        p.colInv = reinterpret_cast<float*>(guard.slab.ptr + wBytes);
         packTriOut(Wout, p.w8, p.colInv, C, nullptr, STREAM);
         CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-        s.outCache[outKey] = p;
+        s.outCache.emplace(outKey, p).first->second.slab = guard.release();
         packedAny = true;
       }
     }
   }
   if (packedAny) pdlMarkPack();
+  rb.committed = true;
   s.prepared = true;
 }
 
