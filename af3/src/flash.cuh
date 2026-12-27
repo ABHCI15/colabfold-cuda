@@ -2597,10 +2597,18 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
   return true;
 }
 #endif
+#include "flash80_v2.cuh"
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
                     size_t outPosStride = 0) {
+#if LF_FLASH80_V2
+  if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+                (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+    if (flash80v2::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+  }
+#endif
 #if LF_FLASH64_SM80
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
