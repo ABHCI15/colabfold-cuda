@@ -1201,7 +1201,8 @@ def tt8_pinned_stubs(p0, specs):
 
 def ln_trim_device(files, code):
     """Only the 16-bit projection variants consume this piece of common.cuh."""
-    if "lnTr16<" not in code:
+    fxq = any(sym in code for sym in ("lnR<", "lnM<", "lnQ16<"))
+    if not fxq and "lnTr16<" not in code:
         return code
     c = get(files, "common")
     mark = "#include <cstdint>\n"
@@ -1212,6 +1213,10 @@ def ln_trim_device(files, code):
     deps += block(c, "template <bool ON>\n__device__ __forceinline__ uint32_t lnTr16(", "\n}")
     if "lnS<" in code:
         deps += block(c, "template <bool ON>\n__device__ __forceinline__ float lnS(", "\n}")
+    if fxq:
+        deps += block(c, "#ifndef AF3_LNTRIM16_FXE", "#endif")
+        for signature in ("float lnR", "float lnM", "uint32_t lnQ16"):
+            deps += block(c, f"template <bool ON>\n__device__ __forceinline__ {signature}(", "\n}")
     return code.replace(mark, mark + deps, 1)
 
 
@@ -2164,7 +2169,22 @@ def diffusion_trim_host(c):
     if "lfmath::DTRIM_LATE" in trim:
         require("inline LF_TLS bool DTRIM_LATE = false;" in c, "Unexpected diffusion phase state")
         src += "namespace lfmath { extern bool DTRIM_LATE; }\n"
-        late = block(c, "inline int dTrimLateT()", "\n")
+        if "dTrimFxqOn(" in trim:
+            # FXQ has separate early, late and optional AdaLN switches.
+            switches = ["bool dTrimFxqOn", "int dTrimFxqEarly", "int dTrimFxqLate"]
+            if "dTrimFxqS1" in trim:
+                switches += ["int dTrimFxqS1", "int dTrimFxqS1Late"]
+            for signature in switches:
+                key = f"inline {signature}()"
+                require(c.count(key) == 1, f"Expected one {key} helper")
+                helper = block(c, key, "\n")
+                require(helper.rstrip().endswith("}"), f"Unexpected {key} helper")
+                src += helper
+            late = block(c, "inline int dTrimLateT()", "\n}")
+            require("dTrimFxqLate()" in late and late.count("inline ") == 1,
+                    "Unexpected late FXQ selector")
+        else:
+            late = block(c, "inline int dTrimLateT()", "\n")
         require(late.rstrip().endswith("}"), "Unexpected late diffusion trim helper")
         src += late
     return src + trim
