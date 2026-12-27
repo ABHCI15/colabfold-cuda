@@ -95,8 +95,13 @@ constexpr int STREAM_4X4_QT = 8;       // (the 4 x 4 form from this many query t
 #ifndef LF_KEEPKV_TAIL
 #define LF_KEEPKV_TAIL 1
 #endif
+#ifndef LF_STREAM16_288_APPROX
+#define LF_STREAM16_288_APPROX 1
+#endif
 inline bool stream8(int n) { return n >= STREAM_MIN8; }
-inline bool stream16(int n) { return n >= STREAM_MIN16; }
+static inline bool stream16(int n) {
+  return n >= STREAM_MIN16 || (LF_STREAM16_288_APPROX && n >= 288 && approxExpAllowed() && pv8ApproxOn());
+}
 static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
@@ -2959,7 +2964,7 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 #if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
   PV8_APPROX = lfmath::allowApprox();
 #else
-  PV8_APPROX = ap;
+  PV8_APPROX = (!GATE_OUT.k8 && n >= 288 && n < STREAM_MIN16) ? lfmath::allowApprox() : ap;
 #endif
   if constexpr (D == 32) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
