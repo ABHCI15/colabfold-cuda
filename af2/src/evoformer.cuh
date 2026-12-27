@@ -2472,6 +2472,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 }
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
+#include "af2triout12host.cuh" // (Blackwell: 4-CTA/SM NC=32 VST C=128 triangleOut with AF2 bias, LF_AF2_TRIOUT12)
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -2576,10 +2577,21 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       }
       if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
-      if (t28) triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                         PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
-      else triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                 PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      if (t28) {
+#if LF_AF2_TRIOUT12
+        if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                              PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk)))
+#endif
+        triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                                  PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      } else {
+#if LF_AF2_TRIOUT12
+        if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                              PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk)))
+#endif
+        triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                              PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      }
       return;
     }
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
@@ -2593,6 +2605,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
         pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias));
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+#if LF_AF2_TRIOUT12
+    if (!af2triout12::run(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                          PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk)))
+#endif
     triangleOutRun<128, 4, __nv_bfloat16>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                           PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
