@@ -22,10 +22,17 @@
 #ifndef LF_TRIATTN_ADA
 #define LF_TRIATTN_ADA 0      // (until FoldBench has passed it)
 #endif
+#ifndef LF_TRIATTN_ADA_FP16IN
+#define LF_TRIATTN_ADA_FP16IN 0      // (142-SM Ada, --approx: FP16-input/weight FP32-accum mma16816 QKV + FP8 flash8hAdaV2)
+#endif
+#ifndef LF_TRIATTN_ADA_FP16IN_H16
+#define LF_TRIATTN_ADA_FP16IN_H16 0  // (142-SM Ada, --approx: FP16-input/weight FP16-accum mma16816h QKV + FP8 flash8hAdaV2)
+#endif
 
-#if LF_TRIATTN_ADA
+#if LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
 namespace ada {
 
+#if LF_TRIATTN_ADA
 // Pack [C, 4*C] FP16 QKVG weights -> [3*C, C] row-major E4M3 Q, K, V with scales inv0, inv1, inv2.
 void launchPackQkvE4(int C, const half* Wqkvg, uint8_t* W8,
                      float inv0, float inv1, float inv2, cudaStream_t stream);
@@ -39,6 +46,19 @@ void launchGridInWide8H16(int C,
                           int n, int heads, int stride,
                           unsigned q0, unsigned rows, bool tr, bool swap,
                           unsigned wlo, unsigned wRows, unsigned* pvOvf, cudaStream_t stream);
+#endif
+
+#if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+// --approx ONLY (142-SM sm_89): fused LN + exact FP16 Gate + exact FP32 Bias + FP16-input/weight Q/K/V
+// (qkvF32=true: exact FP32-accum mma16816; qkvF32=false: FP16-accum mma16816h) + inline E4M3 K/VT16.
+void launchGridInWide16Ada(bool qkvF32, int C,
+                           const float* pair, const float* lnScale, const float* lnOffset,
+                           const half* Wq, const half* Wb, const float* qb,
+                           half* qgOut, uint8_t* k8, uint8_t* vt8, half* bias,
+                           int n, int heads, int stride,
+                           unsigned q0, unsigned rows, bool tr, bool swap,
+                           unsigned wlo, unsigned wRows, unsigned* pvOvf, cudaStream_t stream);
+#endif
 
 // --approx ONLY (sm_89): FP8-FP16acc D=32 Flash Attention (RR=3 or 4, hybrid SFU+FMA exp2, bf16 out).
 void launchFlash8hAdaV2(bool trOut, int rr, bool fmaExp,
