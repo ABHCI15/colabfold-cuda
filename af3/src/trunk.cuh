@@ -5087,7 +5087,8 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
         if (didDualTri) {
           if (fp8TriHopper()) {
             const std::string trPre = B + ".pairTransition";
-            const bool canFuseTr = triDualTransOn && t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
+            const bool canFuseTr = triDualTransOn && t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C &&
+                                   !lastTrunkTransition(trPre);
             didDualTriTrans = triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
                                               B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
           } else {

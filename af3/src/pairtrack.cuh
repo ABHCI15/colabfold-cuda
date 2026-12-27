@@ -2349,7 +2349,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     tri90::transition(x, rows, pre + ".", !lastTrunkTransition(pre), into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
     return;
   }
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows)) {
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows) && !lastTrunkTransition(pre)) {
     // Hopper float MSA track (Mol-1 C=192 I=768, optional Chai-1 C=256): LN->e4m3 + glu90Fp8K + FP8->FP32 residual down-proj.
     const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>((size_t)65536, ((size_t)1 << 29) / I / glu90::BM * glu90::BM));
     const size_t chunk = std::min(rowsPer, rows);
@@ -2405,22 +2405,30 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  // The preceding 8-bit transitions finish with tr.x8 and tr.gated8 on this
+  // stream. Give the last 16-bit transition at most half as many rows in
+  // the same bytes. Distinct tr.* names would take distinct scratch slots.
+  auto lastChunk = [rows, I](size_t tile) {
+    const size_t bound = std::min(rows / 2, (size_t(1) << 27) / I);
+    return std::max(tile, bound / tile * tile);
+  };
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use16Hacc(C, I, rows)) {
     using B16 = __nv_bfloat16;
     if (glu90::tryFusedWide16(reinterpret_cast<const B16*>(pairRow(x, 0, C)), reinterpret_cast<B16*>(pairRow(into(x), 0, C)), rows, C, I, pre)) return;
     static const bool useDown = false;
-    const size_t rowsPer = std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
+    const bool reuse = fp8Asked90() && lastTrunkTransition(pre);
+    const size_t rowsPer = reuse ? lastChunk(128) : std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
     const size_t chunk = std::min(rowsPer, rows);
-    half* x16 = scratch<half>("tr.x16", chunk * C);
+    half* x16 = scratch<half>(reuse ? "tr.x8" : "tr.x16", chunk * C);
     if (useDown) {
-      half* gated16 = scratch<half>("tr.gated16", chunk * I);
+      half* gated16 = scratch<half>(reuse ? "tr.gated8" : "tr.gated16", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);
         glu90::upDown16Hacc(reinterpret_cast<const B16*>(pairRow(x, r0, C)), reinterpret_cast<B16*>(pairRow(into(x), r0, C)),
                             r, C, I, pre, x16, gated16);
       }
     } else {
-      B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
+      B16* gated = scratch<B16>(reuse ? "tr.gated8" : "tr.gatedbf", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);
         glu90::up16HaccBf16(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, x16, gated);
@@ -2435,10 +2443,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     using B16 = __nv_bfloat16;
     // (all the rows in one chunk where they fit the budget: rounding a single chunk down to BM rows launched every
     // transition twice, the second for a tail of fewer than BM rows - NEON's 450aa28a)
-    // (in an 8-bit fold this is one block's, beside the 8-bit blocks' own scratch: smaller chunks)
-    const size_t budget = ((size_t)1 << (fp8Asked90() ? 27 : 29)) / I;
-    const size_t rowsPer = rows <= budget ? rows : std::max<size_t>(glu90::BM, budget / glu90::BM * glu90::BM);
-    B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+    const bool reuse = fp8Asked90() && lastTrunkTransition(pre);
+    const size_t budget = ((size_t)1 << 29) / I;
+    const size_t rowsPer = reuse ? lastChunk(glu90::BM) :
+        (rows <= budget ? rows : std::max<size_t>(glu90::BM, budget / glu90::BM * glu90::BM));
+    B16* gated = scratch<B16>(reuse ? "tr.gated8" : "tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
       glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
