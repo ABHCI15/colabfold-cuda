@@ -105,9 +105,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
   uint8_t* x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
   uint32_t* sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
-  const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
-                  X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  bool qkDone = false;
+#if LF_DT_F16_SM12
+  qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);
+#endif
+  if (!qkDone) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
+                    X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
   fl90::PV_HACC_USED = true;
   quantF16(X, x8, sfX, M, Mp, C, ovf, STREAM);
   return launchGemm(x8, sfX, weVG->w8, weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, weVG->Np, ldy, 1.f, ovf, STREAM);

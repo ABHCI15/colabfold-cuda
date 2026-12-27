@@ -112,9 +112,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   uint8_t* x8 = scratch<uint8_t>("dt.mx8x", (size_t)M * C);
   uint32_t* sfX = scratch<uint32_t>("dt.mx8sfx", (size_t)(C >> 7) * Mp);
   // 1) Exact FP16-F32 Q+K directly into qkvg[:, 0..2*Wd)
-  const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
-                  X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  bool qkDone = false;
+#if LF_DT_F16_SM12
+  qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);
+#endif
+  if (!qkDone) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
+                    X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
   // 2) MXFP8 V+G directly into qkvg[:, 2*Wd..4*Wd)
   fl90::PV_HACC_USED = true;
   quantF16(X, x8, sfX, M, Mp, C, ovf, STREAM);
