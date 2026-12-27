@@ -20,8 +20,13 @@
 #ifndef LF_AF2_EXTRA_D8
 #define LF_AF2_EXTRA_D8 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
+#ifndef LF_AF2_EXTRAMSA_NONHOPPER
+#define LF_AF2_EXTRAMSA_NONHOPPER 1
+#endif
 
 namespace extra90 {
+
+bool tu_nonHopperOk();
 
 void tu_f32ToBf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream);
 void tu_lnBf16_64(const __nv_bfloat16* src, half* dst, size_t rows,
@@ -52,11 +57,19 @@ void tu_gaOutBf16(const half* gate, const float* avg, const half* wo, const floa
 inline LF_TLS bool EXTRA16 = false;
 
 inline bool on() {
+#if LF_AF2_EXTRAMSA_NONHOPPER
+  static const bool v = (LF_AF2_EXTRA16 != 0) && (hopperKernels() || (ccMajor() >= 8 && tu_nonHopperOk()));
+#else
   static const bool v = (LF_AF2_EXTRA16 != 0) && hopperKernels();
+#endif
   return v;
 }
 inline bool extraD8On() {
+#if LF_AF2_EXTRAMSA_NONHOPPER
+  static const bool v = (LF_AF2_EXTRA_D8 != 0) && (hopperKernels() || (ccMajor() >= 8 && tu_nonHopperOk()));
+#else
   static const bool v = (LF_AF2_EXTRA_D8 != 0) && hopperKernels();
+#endif
   return v && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 

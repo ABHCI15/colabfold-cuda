@@ -12,9 +12,13 @@
 #ifndef LF_AF2_IPA90
 #define LF_AF2_IPA90 1
 #endif
+#ifndef LF_AF2_IPA_NONHOPPER
+#define LF_AF2_IPA_NONHOPPER 0
+#endif
 
 namespace ipa90 {
 
+bool tu_nonHopperOk();
 void tu_transposeB2d(const float* b2d, float* b2dT, int L, cudaStream_t stream);
 void tu_unpackHeadMajor(const float* proj, float* qs, float* ks, float* vs,
                         const float* bias, const float* rig,
@@ -30,7 +34,11 @@ void tu_pairTermFast(const float* attn, const float* act2d, float* final_,
 
 #if !defined(LF_IPA90_TU)
 inline bool on() {
+#if LF_AF2_IPA_NONHOPPER
+  static const bool v = (LF_AF2_IPA90 != 0) && (hopperKernels() || (ccMajor() >= 8 && tu_nonHopperOk()));
+#else
   static const bool v = (LF_AF2_IPA90 != 0) && hopperKernels();
+#endif
   return v;
 }
 #endif
