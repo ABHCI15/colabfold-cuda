@@ -8,6 +8,10 @@
 // 64-column block of the gate followed by the same block of the value - and gated [rows][I] f16 (I a multiple of 64)
 #pragma once
 
+#ifndef LF_MSAP_SG464
+#define LF_MSAP_SG464 1
+#endif
+
 constexpr int SG_BM = 128, SG_BN = 64, SG_KT = 32, SG_NTH = 128;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 constexpr int SG_STAGES = 4;      // (a T4 allows a block only 64 KB)
@@ -22,8 +26,13 @@ __device__ __forceinline__ int sgA(int r, int c) { return r * SG_KT + ((((c >> 3
 // B tile [32][128]: 16 chunks a row, chunk ^ (row & 7)
 __device__ __forceinline__ int sgB(int r, int c) { return r * 2 * SG_BN + ((((c >> 3) ^ r) & 7) | ((c >> 3) & 8)) * 8 + (c & 7); }
 
+// Full row tiles in the 464 -> 2 x 1856 transition have a fixed copy schedule,
+// fourteen whole K tiles and one half tile. Keep the last zero MMA and the gate as is.
+constexpr int SG_C = 464, SG_I = 1856;
+template <bool Full>
 __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ xn, const half* __restrict__ W1i,
-                                                        half* __restrict__ gated, int rows, int C, int I) {
+                                                        half* __restrict__ gated, int rows, int width, int inner) {
+  const int C = Full ? SG_C : width, I = Full ? SG_I : inner;
   extern __shared__ __align__(16) unsigned char smem[];
   auto As = [&](int s) { return (half*)(smem + s * SG_STAGE); };
   auto Bs = [&](int s) { return As(s) + SG_BM * SG_KT; };
@@ -37,7 +46,8 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
 #pragma unroll
   for (int it = 0; it < AIT; ++it) {
     const int q = it * SG_NTH + threadIdx.x, r = q / SG_ACH, c = (q % SG_ACH) * 8;
-    aDst[it] = sgA(r, c); aCol[it] = c; aRow[it] = row0 + r < rows; aSrc[it] = xn + (size_t)(aRow[it] ? row0 + r : 0) * C + c;
+    aDst[it] = sgA(r, c); aCol[it] = c; aRow[it] = Full || row0 + r < rows;
+    aSrc[it] = xn + (size_t)(aRow[it] ? row0 + r : 0) * C + c;
   }
   const half* bSrc0 = W1i + (size_t)2 * n0;
   int bOffs[BIT];
@@ -50,16 +60,36 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
     const int k0 = t * SG_KT;
     half *a = As(st), *b = Bs(st);
     const bool tail = k0 + SG_KT > C;
+    if constexpr (Full) {
+      // Each copy advances by 32 A rows or 8 B rows. Neither changes the XOR swizzle.
+      // All four A copies share a column. Only the first two B copies survive the
+      // half tile. Redirect zero-fill sources to live chunks before forming pointers.
+      constexpr int DA = SG_NTH / SG_ACH, DB = SG_NTH / SG_BCH;
+      static_assert(SG_C % SG_KT == SG_KT / 2 && DA % 8 == 0 && DB % 8 == 0 && BIT == 4);
+      const bool liveA = !tail || aCol[0] < SG_KT / 2;
+      const half* ax = aSrc[0] + (liveA ? k0 : 0);
+      const half* bx = bSrc0 + bOffs[0] + k0 * (2 * SG_I);
 #pragma unroll
-    for (int it = 0; it < AIT; ++it) {
-      const bool ok = aRow[it] && (!tail || k0 + aCol[it] < C);
-      cpAsync16(a + aDst[it], ok ? aSrc[it] + k0 : xn, ok);
-    }
-    const half* bk = bSrc0 + (size_t)k0 * 2 * I;
+      for (int it = 0; it < AIT; ++it)
+        cpAsync16(a + aDst[0] + it * DA * SG_KT, ax + it * DA * SG_C, liveA);
 #pragma unroll
-    for (int it = 0; it < BIT; ++it) {
-      const bool ok = !tail || k0 + bRow[it] < C;
-      cpAsync16(b + bDst[it], ok ? bk + bOffs[it] : W1i, ok);
+      for (int it = 0; it < BIT; ++it) {
+        const bool liveB = !tail || it < BIT / 2;
+        const int src = (liveB ? it : it - BIT / 2) * DB * (2 * SG_I);
+        cpAsync16(b + bDst[0] + it * DB * (2 * SG_BN), bx + src, liveB);
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < AIT; ++it) {
+        const bool ok = aRow[it] && (!tail || k0 + aCol[it] < C);
+        cpAsync16(a + aDst[it], ok ? aSrc[it] + k0 : xn, ok);
+      }
+      const half* bk = bSrc0 + (size_t)k0 * 2 * I;
+#pragma unroll
+      for (int it = 0; it < BIT; ++it) {
+        const bool ok = !tail || k0 + bRow[it] < C;
+        cpAsync16(b + bDst[it], ok ? bk + bOffs[it] : W1i, ok);
+      }
     }
     cpCommit();
   };
@@ -96,6 +126,7 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
       for (int n2 = 0; n2 < 2; ++n2) ldsm4t(fb[buf][v][n2], stage + bFr[ks][v][n2]);
   };
   int st = 0, nst = SG_STAGES - 1;
+#pragma unroll 1
   for (int t = 0; t < tiles; ++t) {
     cpWait<SG_STAGES - 2>();
     __syncthreads();
@@ -136,8 +167,18 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
   __syncthreads();
 #pragma unroll
   for (int it = 0; it < SG_BM * SG_BN / 8 / SG_NTH; ++it) {
-    const int q = it * SG_NTH + threadIdx.x, r = q / (SG_BN / 8), c = (q % (SG_BN / 8)) * 8;
-    if (row0 + r < rows) *reinterpret_cast<uint4*>(gated + (size_t)(row0 + r) * I + n0 + c) = *reinterpret_cast<const uint4*>(out + r * LDO + c);
+    // The full tile writes eight vectors per thread at a fixed row stride.
+    constexpr int V = SG_BN / 8;
+    int r, c;
+    if constexpr (Full) {
+      r = threadIdx.x / V + it * (SG_NTH / V);
+      c = threadIdx.x % V * 8;
+    } else {
+      const int q = it * SG_NTH + threadIdx.x;
+      r = q / V; c = (q % V) * 8;
+    }
+    if (Full || row0 + r < rows)
+      *reinterpret_cast<uint4*>(gated + (size_t)(row0 + r) * I + n0 + c) = *reinterpret_cast<const uint4*>(out + r * LDO + c);
   }
 }
 // W1 [C][2I] (the gate's I columns, then the value's) -> [C][2I] in 64-column blocks: gate block j, value block j, ...
@@ -149,6 +190,19 @@ __global__ void swigluInterleaveK(const half* W1, half* out, int C, int I) {
 }
 inline void swigluUp(const half* xn, const half* W1i, half* g, size_t rows, int C, int I) {
   static bool attr = false;
-  if (!attr) { smemAttr(swigluUpK, (int)sgSmem()); attr = true; }
-  swigluUpK<<<dim3(I / SG_BN, (unsigned)((rows + SG_BM - 1) / SG_BM)), SG_NTH, sgSmem(), STREAM>>>(xn, W1i, g, (int)rows, C, I);
+  if (!attr) {
+    smemAttr(swigluUpK<false>, (int)sgSmem());
+#if LF_MSAP_SG464
+    smemAttr(swigluUpK<true>, (int)sgSmem());
+#endif
+    attr = true;
+  }
+  const dim3 grid(I / SG_BN, (unsigned)((rows + SG_BM - 1) / SG_BM));
+#if LF_MSAP_SG464
+  if (C == SG_C && I == SG_I && rows % SG_BM == 0) {
+    swigluUpK<true><<<grid, SG_NTH, sgSmem(), STREAM>>>(xn, W1i, g, (int)rows, C, I);
+    return;
+  }
+#endif
+  swigluUpK<false><<<grid, SG_NTH, sgSmem(), STREAM>>>(xn, W1i, g, (int)rows, C, I);
 }
