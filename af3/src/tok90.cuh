@@ -9088,6 +9088,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   constexpr bool C468_1112 = (AP_MODE == 5);
   constexpr bool ONE_FENCE = C468 || (S192 && LAST_W == 64);
   static_assert(!APPROX || PV_HACC, "tok90_5s2qK APPROX requires PV_HACC");
+  const uint32_t dtr = QG8 ? (uint32_t)p.e8 : 0u;   // (#1131: e8 is free where E8 = false: trims of O (low 4 bits) and of the biased Q)
+  const DTrim16 xtO(dtr & 15u), xtQ(dtr >> 4);
 #if LF_FL90
   using L = std::conditional_t<B8, Lay5s2qB8, Lay5s2q>;
   constexpr bool BS = !C468;
@@ -9461,7 +9463,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
           float2 f = __half22float2(asH2(tokUnpackE8H2(e[k])));
           f.x *= 0.25f; f.y *= 0.25f;
           if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
-          u4[k] = pack2(f.x * qs, f.y * qs);
+          u4[k] = xtQ(pack2(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(qpDst + r * 128 + (pChunk << 4)) = v;
       }
@@ -9899,8 +9901,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
         const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
         const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
+        { const __half2 y = __hmul2(__hmul2(opA, inv0h), sA); *reinterpret_cast<uint32_t*>(Ys + g * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+        { const __half2 y = __hmul2(__hmul2(opB, inv1h), sB); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
       }
     } else {
 #pragma unroll
@@ -10723,6 +10725,8 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = S192;
   static_assert(!APPROX || PV_HACC, "tok90_5s3qK APPROX requires PV_HACC");
+  const uint32_t dtr = QG8 ? (uint32_t)p.e8 : 0u;   // (#1131: e8 is free where E8 = false: trims of O (low 4 bits) and of the biased Q)
+  const DTrim16 xtO(dtr & 15u), xtQ(dtr >> 4);
 #if LF_FL90
   using L = std::conditional_t<B8, Lay5s3qB8, Lay5s3q>;
   constexpr int NB = L::NB, NKV = L::NKV;
@@ -10926,7 +10930,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
             float2 f = __half22float2(asH2(tokUnpackE8H2(e[j])));
             f.x *= 0.25f; f.y *= 0.25f;
             if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
-            u4[j] = pack2(f.x * qs, f.y * qs);
+            u4[j] = xtQ(pack2(f.x * qs, f.y * qs));
           }
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(base + c * L::QCHUNK) + r * 16 + ch * 8) = v;
         }
@@ -11117,8 +11121,8 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
         const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
         const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
         const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
+        { const __half2 y = __hmul2(__hmul2(opA, inv0h), sA); *reinterpret_cast<uint32_t*>(Ys + g * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+        { const __half2 y = __hmul2(__hmul2(opB, inv1h), sB); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
       }
     } else { auto epiF32 = [&]() __attribute__((always_inline)) {
 #pragma unroll
@@ -11228,6 +11232,8 @@ static_assert(Lay6Wg2qB8::BYTES <= 232448, "Lay6Wg2qB8 smem");
 
 template <int LAST_W, bool B8 = false, bool QG8 = false>
 __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __grid_constant__ Params6Wg2q p) {
+  const uint32_t dtr = QG8 ? (uint32_t)p.e8 : 0u;   // (#1131: e8 is free where E8 = false: trims of O (low 4 bits) and of the biased Q)
+  const DTrim16 xtO(dtr & 15u), xtQ(dtr >> 4);
 #if LF_FL90
   using L = std::conditional_t<B8, Lay6Wg2qB8, Lay6Wg2q>;
   constexpr int NB = L::NB, NKV = L::NKV;
@@ -11498,7 +11504,7 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
           float2 f = __half22float2(asH2(tokUnpackE8H2(e[j])));
           f.x *= 0.25f; f.y *= 0.25f;
           if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
-          u4[j] = pack2(f.x * qs, f.y * qs);
+          u4[j] = xtQ(pack2(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(reinterpret_cast<half*>(base + c * 2048u) + r * 16 + ch * 8) = v;
       }
@@ -11705,8 +11711,8 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
         const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
         const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
         const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
+        { const __half2 y = __hmul2(__hmul2(opA, inv0h), sA); *reinterpret_cast<uint32_t*>(Ys + g * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+        { const __half2 y = __hmul2(__hmul2(opB, inv1h), sB); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
       }
     } else if (p.halfEpi) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
@@ -12527,6 +12533,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const uint64_t w8 = (uint64_t)heads * D;
       pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      pq.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));   // (#1131)
       TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
       auto go468bQg = [&](auto lwTag) {
         auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 5, true, true>;
@@ -12573,6 +12580,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         const uint64_t w8 = (uint64_t)heads * D;
         pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
         pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+        pq.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));   // (#1131)
         TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
         auto go468Qg = [&](auto lwTag) {
           auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 4, true, true>;
@@ -12613,6 +12621,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const uint64_t w8 = (uint64_t)heads * D;
       pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      pq.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));   // (#1131)
       TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
       auto go5s2Qg = [&](auto lwTag) {
         auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 2, true, true>;
@@ -12663,6 +12672,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const uint64_t w8 = (uint64_t)heads * D;
       p62.mq = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       p62.mg = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      p62.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));   // (#1131)
       TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
       disp62(std::true_type{}, std::true_type{});
     } else if (can16B8) { set16B8Map(p62); disp62(std::true_type{}, std::false_type{}); }
@@ -12695,6 +12705,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const uint64_t w8 = (uint64_t)heads * D;
       p.mq = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       p.mg = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      p.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));   // (#1131)
       TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
       disp5s3_16(std::true_type{}, std::true_type{});
     } else if (can16B8) { set16B8Map(p); disp5s3_16(std::true_type{}, std::false_type{}); }

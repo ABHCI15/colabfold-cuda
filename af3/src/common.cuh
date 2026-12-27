@@ -2861,6 +2861,21 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
   const uint32_t x = (w + a + ((w >> T) & 0x00010001u)) & mk;
   return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
 }
+// (#1131) the 16-bit diffusion products' other operand: low mantissa bits rounded away (half up in magnitude) where a kernel
+// STORES it as f16 - fewer switching bits at the power cap, products and sums unchanged. site 1: AdaLN rows (X of QKVG / Up),
+// 2: K, V (and Q where it is f16), 4: SwiGLU rows (X of Down), 8: the token attention's output (X of Out), 16: Q after its bias. AF3_DTRIM16 = T (0 off), AF3_DTRIM16_SITES a mask.
+// Values are far below the f16 limit where these kernels accept them (their own overflow check reads the unrounded sums).
+inline int dTrim16(int site) {
+  static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 7 ? v : 0; }();
+  static const int sites = getenv("AF3_DTRIM16_SITES") ? atoi(getenv("AF3_DTRIM16_SITES")) : 31;
+  return ((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) ? t : 0;
+}
+struct DTrim16 {
+  uint32_t add, mask;
+  __device__ __forceinline__ explicit DTrim16(uint32_t t)
+      : add(t ? 0x00010001u << (t - 1u) : 0u), mask(((0xffffu << t) & 0xffffu) * 0x00010001u) {}
+  __device__ __forceinline__ uint32_t operator()(uint32_t w) const { return (w + add) & mask; }
+};
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();

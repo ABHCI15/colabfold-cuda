@@ -1705,6 +1705,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         } else {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
           p2[0] = y01; p2[1] = y23; p2[2] = y45; p2[3] = y67;
+          if constexpr (!E8X) { const DTrim16 xt((uint32_t)e8); packed = make_uint4(xt(packed.x), xt(packed.y), xt(packed.z), xt(packed.w)); }   // (#1131)
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
         }
       }
@@ -1831,6 +1832,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         } else {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
           p2[0] = y01; p2[1] = y23; p2[2] = y45; p2[3] = y67;
+          { const DTrim16 xt((uint32_t)e8); packed = make_uint4(xt(packed.x), xt(packed.y), xt(packed.z), xt(packed.w)); }   // (#1131)
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
         }
       }
@@ -2723,6 +2725,7 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
   }
   const float mean = s * (1.f / 768.f);
   const float inv = rsqrtf(fmaxf(ss * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f * (1.f / 4096.f));
+  const DTrim16 xt(E8 ? 0u : (uint32_t)e8);     // (#1131: e8 is free where E8 = false)
   const __half2 invH2 = __float2half2_rn(inv), meanH2 = __float2half2_rn(mean), e8h2 = __float2half2_rn(e8);
   auto cvtE8x4 = [](__half2 x, __half2 y) __attribute__((always_inline)) -> uint32_t {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -2749,10 +2752,10 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
       *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + off) = packed8;
     } else {
       uint4 packed;
-      packed.x = *reinterpret_cast<const uint32_t*>(&y01);
-      packed.y = *reinterpret_cast<const uint32_t*>(&y23);
-      packed.z = *reinterpret_cast<const uint32_t*>(&y45);
-      packed.w = *reinterpret_cast<const uint32_t*>(&y67);
+      packed.x = xt(*reinterpret_cast<const uint32_t*>(&y01));
+      packed.y = xt(*reinterpret_cast<const uint32_t*>(&y23));
+      packed.z = xt(*reinterpret_cast<const uint32_t*>(&y45));
+      packed.w = xt(*reinterpret_cast<const uint32_t*>(&y67));
       *reinterpret_cast<uint4*>(out + off) = packed;
     }
   };
@@ -2964,6 +2967,7 @@ adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, 
 template <bool E8>
 inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, const half* shift,
                              int lds, half* out, int period, float e8, uint64_t aProp) {
+  if constexpr (!E8) e8 = (float)dTrim16(1);
   static const int shEnv = getenv("AF3_FUSE_SHCOND") ? atoi(getenv("AF3_FUSE_SHCOND")) : 1;
   static const int lb11Env = getenv("AF3_FUSE_LB11") ? atoi(getenv("AF3_FUSE_LB11")) : 1;
   static const int lb12E8Env = getenv("AF3_FUSE_LB12_E8") ? atoi(getenv("AF3_FUSE_LB12_E8")) : 1;
@@ -3210,8 +3214,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     auto ks = gatedAddAdaLnW32K<false, 1, false, true, true, true, true, false, true, true, false, true>;
                     static LF_TLS bool c16 = false;
                     if (!c16 && gaaShCond16Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c16 = true; }
-                    if (!fp8TriHopper() || pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
-                    else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
+                    if (!fp8TriHopper() || pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, DT_ACT_F16 ? (float)dTrim16(1) : 0.f, aProp, (uint8_t*)nullptr);
+                    else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, DT_ACT_F16 ? (float)dTrim16(1) : 0.f, aProp, (uint8_t*)nullptr);
                     return;
                   }
                   auto k = DT_ACT_F16
@@ -3235,8 +3239,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     ADALN_X8_DONE = true;
                     return;
                   }
-                  if (!fp8TriHopper() || pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
-                  else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
+                  if (!fp8TriHopper() || pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, DT_ACT_F16 ? (float)dTrim16(1) : 0.f, aProp, (uint8_t*)nullptr);
+                  else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, DT_ACT_F16 ? (float)dTrim16(1) : 0.f, aProp, (uint8_t*)nullptr);
                   return;
                 }
               }

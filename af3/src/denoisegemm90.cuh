@@ -432,14 +432,15 @@ __device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_
   return __hmax2_nan(__hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&a)), __habs2(*reinterpret_cast<const __half2*>(&b))), acc);
 }
 template <int NG>
-__device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM) {
+__device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
+  const DTrim16 xt(trim);                        // (#1131; the checks below read the unrounded words)
   static_assert(NG == 3 || NG == 6 || NG == 8, "dgStoreAndCheck supports NG=3 (N=96), NG=6 (N=192), or NG=8 (N=256)");
   __half2 m0{}, m1{}, m2{};
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
     const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
-    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
     if constexpr (NG == 3) {
       // 4 + 4 + 4 packed words = 6 ops + 2 final HMNMX2.NAN (depth 3)
       if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
@@ -2891,7 +2892,7 @@ __device__ __forceinline__ void qkvStripStoreH(const P& p, const uint32_t (&acc)
         }
       }
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreAndCheck<8>(dst, acc, o, row, p.liveM);
+      dgStoreAndCheck<8>(dst, acc, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131: p.K is free where KFIX > 0)
     }
   }
 }
@@ -3152,7 +3153,7 @@ inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* ou
       makeMap2D(&ps.tmX96, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x,       K, M, (size_t)K * 2, BK, 96);
       makeMap2D(&ps.tmX64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x,       K, M, (size_t)K * 2, BK, 64);
       makeMap2D(&ps.tmW,   CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
-      ps.out = out; ps.M = M; ps.N = N; ps.K = K; ps.liveM = p.liveM;
+      ps.out = out; ps.M = M; ps.N = N; ps.K = K | (dTrim16(2) << 16); ps.liveM = p.liveM;
       if (q8 && g8) {
         QkvStrip16Qg8P psq{};
         psq.tmX96 = ps.tmX96; psq.tmX64 = ps.tmX64; psq.tmW = ps.tmW;
@@ -4568,7 +4569,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
                 }
               }
               half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
-              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM);
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, (LD || isG) ? 0u : (uint32_t)p.ld);   // (#1131)
             }
           }
           if (hasNext) barSync256(myBar);
@@ -4696,7 +4697,7 @@ inline void launchF16Tile192x256WsPersist(const half* x, const half* wKMajorPerm
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
-  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = N == 3072 ? dTrim16(2) : 0;
   const int total = p.mTiles * (N / BN);
   if (dgHaccOn(M)) {
     if (q8 && g8 && N == 3072) {
@@ -4892,7 +4893,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
           if (row < p.M) {
             half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
             if constexpr (HACC) {
-              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, (LD || n0 >= 2304) ? 0u : (uint32_t)p.ld);   // (#1131)
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll
@@ -4923,7 +4924,7 @@ inline void launchF16Tile192_3WgWsPersist(const half* x, const half* wKMajorPerm
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
-  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = N == 3072 ? dTrim16(2) : 0;
   const int total = p.mTiles * (N / BN);
   if (dgHaccOn(M)) {
     static LF_TLS bool aH = false;
@@ -5128,7 +5129,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ std::conditional_t<QG8, F16H
                 }
               }
               half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM);
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131)
             }
           }
           if (hasNext) barSync256(myBar);
@@ -5258,7 +5259,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ std::conditional_t<QG8, F16H
             }
             half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
             if constexpr (HACC) {
-              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM, isG ? 0u : ((uint32_t)p.K >> 16));   // (#1131)
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll
@@ -5290,7 +5291,7 @@ inline void launchF16TileHyb192_256(const half* x, const half* wKMajorPerm32, ha
   makeMap2D(&p.tmX,    CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW256, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   makeMap2D(&p.tmW192, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
-  p.out = out; p.M = M; p.N = N; p.K = K; p.wideRows = wideRows; p.narRows = narRows; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+  p.out = out; p.M = M; p.N = N; p.K = K | (N == 3072 && KFIX > 0 ? dTrim16(2) << 16 : 0); p.wideRows = wideRows; p.narRows = narRows; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   if (dgHaccOn(M)) {
     if (q8 && g8 && N == 3072) {
       F16HybQg8P pq{};

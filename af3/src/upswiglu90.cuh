@@ -3073,6 +3073,7 @@ upSwigluF16_192WsPersistK(const __grid_constant__ PParams p) {
   uint64_t* empty = full + ST;
 
   const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const DTrim16 xt((uint32_t)p.K >> 16);         // (#1131: p.K is free where KFIX > 0)
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int totalTiles = p.numTiles;
 
@@ -3203,8 +3204,8 @@ upSwigluF16_192WsPersistK(const __grid_constant__ PParams p) {
             for (int gg = 0; gg < 3; ++gg) {
               const int b = gg * 16, v = b + 8;
               *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-                swH(accH[b+o+0], accH[v+o+0]), swH(accH[b+o+2], accH[v+o+2]),
-                swH(accH[b+o+4], accH[v+o+4]), swH(accH[b+o+6], accH[v+o+6]));
+                xt(swH(accH[b+o+0], accH[v+o+0])), xt(swH(accH[b+o+2], accH[v+o+2])),
+                xt(swH(accH[b+o+4], accH[v+o+4])), xt(swH(accH[b+o+6], accH[v+o+6])));
             }
           }
         }
@@ -3236,6 +3237,7 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
   uint64_t* empty = full + ST;
 
   const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const DTrim16 xt((uint32_t)p.K >> 16);         // (#1131: p.K is free where KFIX > 0)
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int b = (int)blockIdx.x, sms = (int)gridDim.x;
   const int nWide = p.wideRows * 12, nNar = p.narRows * 16;
@@ -3378,8 +3380,8 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
             for (int gg = 0; gg < 4; ++gg) {
               const int bb = gg * 16, v = bb + 8;
               *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-                swH(accH[bb+o+0], accH[v+o+0]), swH(accH[bb+o+2], accH[v+o+2]),
-                swH(accH[bb+o+4], accH[v+o+4]), swH(accH[bb+o+6], accH[v+o+6]));
+                xt(swH(accH[bb+o+0], accH[v+o+0])), xt(swH(accH[bb+o+2], accH[v+o+2])),
+                xt(swH(accH[bb+o+4], accH[v+o+4])), xt(swH(accH[bb+o+6], accH[v+o+6])));
             }
           }
         }
@@ -3433,8 +3435,8 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
             for (int gg = 0; gg < 3; ++gg) {
               const int bb = gg * 16, v = bb + 8;
               *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-                swH(accH[bb+o+0], accH[v+o+0]), swH(accH[bb+o+2], accH[v+o+2]),
-                swH(accH[bb+o+4], accH[v+o+4]), swH(accH[bb+o+6], accH[v+o+6]));
+                xt(swH(accH[bb+o+0], accH[v+o+0])), xt(swH(accH[bb+o+2], accH[v+o+2])),
+                xt(swH(accH[bb+o+4], accH[v+o+4])), xt(swH(accH[bb+o+6], accH[v+o+6])));
             }
           }
         }
@@ -3461,6 +3463,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   uint64_t* empty = full + ST;
 
   const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const DTrim16 xt((uint32_t)p.K >> 16);         // (#1131: p.K is free where KFIX > 0)
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int totalTiles = p.numTiles;
 
@@ -3560,7 +3563,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
           const uint32_t w1 = swH(acc[b+o+2], acc[v+o+2]);
           const uint32_t w2 = swH(acc[b+o+4], acc[v+o+4]);
           const uint32_t w3 = swH(acc[b+o+6], acc[v+o+6]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
         }
       }
     }
@@ -3664,6 +3667,7 @@ upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p) {
   uint64_t* empty = full + ST;
 
   const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const DTrim16 xt((uint32_t)p.K >> 16);         // (#1131: p.K is free where KFIX > 0)
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int b = (int)blockIdx.x;
   const int nt = b / p.strips, strip = b - nt * p.strips;
@@ -3772,7 +3776,7 @@ upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p) {
           const uint32_t w1 = swH(acc[b0+o+2], acc[v0+o+2]);
           const uint32_t w2 = swH(acc[b0+o+4], acc[v0+o+4]);
           const uint32_t w3 = swH(acc[b0+o+6], acc[v0+o+6]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
         }
       }
     }
@@ -4810,6 +4814,7 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
         if (ws192 && KFIX == 768 && (af3W192Three() ? w192 >= 2 : w192 == 2)) {
           static LF_TLS bool aw192 = false;
           if (!aw192) { CK(cudaFuncSetAttribute(upSwigluF16_192WsPersistK<4, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); aw192 = true; }
+          p3.K |= dTrim16(4) << 16;
           pdlLaunch(upSwigluF16_192WsPersistK<4, KFIX>, dim3((unsigned)std::min(p3.numTiles, sms)), dim3(512), smem3, p3);
           return;
         }
@@ -4831,7 +4836,8 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
         p3.mTiles = m192; p3.nTiles = n256; p3.numTiles = m192 * n256;
         static LF_TLS bool aw1 = false;
         if (!aw1) { CK(cudaFuncSetAttribute(upSwigluF16_192x256WsPersistK<4, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); aw1 = true; }
-        pdlLaunch(upSwigluF16_192x256WsPersistK<4, KFIX, true>, dim3((unsigned)std::min(p3.numTiles, sms)), dim3(512), smem3, p3);
+        p3.K |= dTrim16(4) << 16;
+          pdlLaunch(upSwigluF16_192x256WsPersistK<4, KFIX, true>, dim3((unsigned)std::min(p3.numTiles, sms)), dim3(512), smem3, p3);
         return;
       }
     }
@@ -4849,7 +4855,8 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
         ph.out = out; ph.T = T; ph.Hd = Hd; ph.K = K; ph.wideRows = wideRows; ph.narRows = m192 - wideRows;
         static LF_TLS bool ah = false;
         if (!ah) { CK(cudaFuncSetAttribute(upSwigluF16_Hyb192_256WsPersistK<4, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); ah = true; }
-        pdlLaunch(upSwigluF16_Hyb192_256WsPersistK<4, KFIX>, dim3((unsigned)sms), dim3(512), smem3, ph);
+        ph.K |= dTrim16(4) << 16;
+          pdlLaunch(upSwigluF16_Hyb192_256WsPersistK<4, KFIX>, dim3((unsigned)sms), dim3(512), smem3, ph);
         return;
       }
     }
@@ -4867,6 +4874,7 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
           ps.out = out; ps.T = T; ps.Hd = Hd; ps.K = K; ps.strips = strips;
           static LF_TLS bool as = false;
           if (!as) { CK(cudaFuncSetAttribute(upSwigluF16_Strip192_128WsPersistK<4, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); as = true; }
+          ps.K |= dTrim16(4) << 16;
           pdlLaunch(upSwigluF16_Strip192_128WsPersistK<4, 768>, dim3((unsigned)(strips * 12)), dim3(512), smem3, ps);
           return;
         }
