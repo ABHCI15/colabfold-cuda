@@ -86,10 +86,12 @@ inline bool isEarlyBlock(const char* pre) {
   return *p == '.' && idx < LF_SPARSE_GRID80_SKIP_BLOCKS;
 }
 
+inline int minTokens(int cc) { return cc == 80 ? LF_SPARSE_GRID80_MIN_A100 : LF_SPARSE_GRID80_MIN_N; }
+
 inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
   const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80) : (cc >= 80 && cc < 90);
   if (!archOk || heads != HEADS || d != D_HEAD || rows == 0) return false;
-  if (n < (cc == 80 ? LF_SPARSE_GRID80_MIN_A100 : LF_SPARSE_GRID80_MIN_N) || n <= K_KEEP + 64) return false;
+  if (n < minTokens(cc) || n <= K_KEEP + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || NK_KEEP >= nkBlk) return false;
   if (isEarlyBlock(pre)) return false;
