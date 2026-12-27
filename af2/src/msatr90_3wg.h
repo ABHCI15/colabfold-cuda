@@ -25,7 +25,7 @@
 #endif
 
 #ifndef LF_AF2_MSATR_AHEAD
-#define LF_AF2_MSATR_AHEAD 1   // (8-bit form: the old msa's rows read before the last product ends, not after it; same bytes)
+#define LF_AF2_MSATR_AHEAD 1   // (the old msa's rows read before the last product ends, not after it; same bytes)
 #endif
 
 namespace msatr90_3wg {

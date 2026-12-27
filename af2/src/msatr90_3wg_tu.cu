@@ -353,28 +353,42 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
       reluHalf(hf, up1, hc + 1);
       issueW2(outH, hf, s2Prev);
     };
-    runPairF16(0, std::integral_constant<bool, false>{});
-#pragma unroll 1
-    for (int hc = 2; hc < L::NHC; hc += 2) {
-      runPairF16(hc, std::integral_constant<bool, true>{});
-    }
-
-    // Prefetch first 8 rows x 128 cols (256B coalesced) of p.msa while final W2(15) runs on tensor cores!
+    // The msa's rows as they were: rows 8 (piece & 1) on, channels 128 (piece >> 1) on, 256 bytes a row at a time.
     const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
     __nv_bfloat16* sM = reinterpret_cast<__nv_bfloat16*>(stg);
     constexpr int MLD = 136;
     const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
     const int remRows = (int)min(16ll, max(0ll, p.rows - rowBase));
-    {
-      const __nv_bfloat16* src0 = p.msa + (size_t)rowBase * L::C + cpCol;
+    auto oldRow = [&](int piece, int r2) __attribute__((always_inline)) {
+      return p.msa + (size_t)(rowBase + (piece & 1) * 8 + r2 + cpRow) * L::C + (piece >> 1) * 128 + cpCol;
+    };
+    auto fetchPiece = [&](int piece) __attribute__((always_inline)) {
+#pragma unroll
+      for (int r2 = 0; r2 < 8; r2 += 2)
+        if ((piece & 1) * 8 + r2 + cpRow < remRows)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + (r2 + cpRow) * MLD + cpCol)), "l"(oldRow(piece, r2)) : "memory");
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    // (no room beside the first piece in shared memory: the next two wait in the registers W1's products have left)
+    uint4 saved[2][4];
+    auto savePiece = [&](int piece, uint4 (&d)[4]) __attribute__((always_inline)) {
 #pragma unroll
       for (int r2 = 0; r2 < 8; r2 += 2) {
-        const int rl = r2 + cpRow;
-        if (rl < remRows)
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(src0 + (size_t)rl * L::C) : "memory");
+        const bool in = (piece & 1) * 8 + r2 + cpRow < remRows;
+        d[r2 >> 1] = in ? *reinterpret_cast<const uint4*>(oldRow(piece, r2)) : make_uint4(0u, 0u, 0u, 0u);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    runPairF16(0, std::integral_constant<bool, false>{});
+#pragma unroll 1
+    for (int hc = 2; hc < L::NHC - 2 * LF_AF2_MSATR_AHEAD; hc += 2) {
+      runPairF16(hc, std::integral_constant<bool, true>{});
     }
+    fetchPiece(0);
+#if LF_AF2_MSATR_AHEAD
+    runPairF16(L::NHC - 2, std::integral_constant<bool, true>{});
+    savePiece(1, saved[0]);
+    savePiece(2, saved[1]);
+#endif
 
     wgWait0();
     fenceU(outH);
@@ -385,11 +399,11 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
 #pragma unroll
     for (int i = 0; i < 64; ++i) ovfH = habsMax2(ovfH, outH[i]);
 
-    // 4-pass 256B-coalesced overlapped cp.async.cg RMW (zero bank conflicts, 4x fewer DRAM transactions!)
+    // Four pieces: add, round, write back; each piece's place in shared memory takes the next as soon as it is read out.
 #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
       const int ch = pass >> 1, rh = pass & 1, cBase = ch * 128;
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      if (!LF_AF2_MSATR_AHEAD || pass == 0) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
       __syncwarp();
 #pragma unroll
       for (int c8 = 0; c8 < 16; ++c8) {
@@ -401,19 +415,25 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
         *mp = __floats2bfloat162_rn(ov.x + yv.x + bv.x, ov.y + yv.y + bv.y);
       }
       __syncwarp();
-      const int nCh = (pass + 1) >> 1, nRh = (pass + 1) & 1, nCBase = nCh * 128;
       __nv_bfloat16* dstCur = p.msa + (size_t)(rowBase + rh * 8) * L::C + cBase + cpCol;
-      const __nv_bfloat16* srcNxt = p.msa + (size_t)(rowBase + nRh * 8) * L::C + nCBase + cpCol;
 #pragma unroll
       for (int r2 = 0; r2 < 8; r2 += 2) {
         const int rl = r2 + cpRow;
-        const uint4 ob = *reinterpret_cast<const uint4*>(sM + rl * MLD + cpCol);
-        if (pass < 3 && (nRh * 8 + rl) < remRows)
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(srcNxt + (size_t)rl * L::C) : "memory");
-        if ((rh * 8 + rl) < remRows)
-          *reinterpret_cast<uint4*>(dstCur + (size_t)rl * L::C) = ob;
+        uint4* at = reinterpret_cast<uint4*>(sM + rl * MLD + cpCol);
+        const uint4 ob = *at;
+#if LF_AF2_MSATR_AHEAD
+        if (pass < 3) *at = saved[pass & 1][r2 >> 1];
+#else
+        if (pass < 3 && ((pass + 1) & 1) * 8 + rl < remRows)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(at)), "l"(oldRow(pass + 1, r2)) : "memory");
+#endif
+        if ((rh * 8 + rl) < remRows) *reinterpret_cast<uint4*>(dstCur + (size_t)rl * L::C) = ob;
       }
+#if LF_AF2_MSATR_AHEAD
+      if (pass == 0) savePiece(3, saved[0]);
+#else
       if (pass < 3) asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     }
   }
   const uint32_t hBad = ((ovfH & 0x7c00u) == 0x7c00u || (ovfH & 0x7c000000u) == 0x7c000000u) ? 1u : 0u;
