@@ -4692,6 +4692,10 @@ inline LF_TLS bool DT_FORK = false;
 #ifndef LF_DIFF_BLK16_SM89
 #define LF_DIFF_BLK16_SM89 0
 #endif
+#include "dtf16_12.h"
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "dtf16_12host.cuh"
+#endif
 #include "mx8diff12.h"
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
@@ -4755,6 +4759,11 @@ inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int ou
   }
 #else
   (void)on;
+#endif
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if constexpr (std::is_same_v<T, half>) {
+    if (!on && !transposed && beta == 0.f && dtf16_12::run(X, Y, rows, in, out, w, alpha)) return;
+  }
 #endif
   linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
 }
@@ -5070,6 +5079,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    dtf16_12::ForkGuard dtF16Fork(bfork);
+#endif
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool qkvEarly = false;
 #ifndef LF_TOK_V512_KQNORM

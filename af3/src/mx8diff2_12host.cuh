@@ -124,9 +124,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   const half* wPtr = Wh(wqName);
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
-  const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
-                  X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  bool qkDone = false;
+#if LF_DT_F16_SM12
+  qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);
+#endif
+  if (!qkDone) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
+                    X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
   fl90::PV_HACC_USED = true;
   if (!quantized) quantF16(X, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
   return launchGemm(p.x8, p.sfX, p.weVG->w8, p.weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, p.weVG->Np, ldy, 1.f, p.ovf, STREAM);
