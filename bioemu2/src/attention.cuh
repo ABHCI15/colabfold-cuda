@@ -177,6 +177,9 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
 
 // Tensor Core m16n8k16 sliding-window atom attention for HD == 32, WQ == 32, WK == 128:
 // 2 warps (64 threads, 16 queries per warp) per (window, head), Ks[128*32] and Vs[128*32] in XOR-swizzled half smem.
+#ifndef LF_BE2_WINDOW_BIAS_SMEM
+#define LF_BE2_WINDOW_BIAS_SMEM 1
+#endif
 __global__ void __launch_bounds__(64, 6)
 windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
                     const float* __restrict__ bias, const int* __restrict__ pad,
@@ -184,6 +187,13 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
   constexpr int LD = 32;
   __shared__ __align__(16) half Ks[WK * LD];
   __shared__ __align__(16) half Vs[WK * LD];
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // Keep the bias in FP32. XOR the eight-float column groups by row so the
+  // four-lane query quads read float2s at the two-pass minimum for 64-bit loads.
+  static_assert(WQ == 32 && WK == 128 && (CTX & 1) == 0, "windowAttentionMMAK bias SMEM layout");
+  __shared__ __align__(16) float Bs[WQ * WK];
+  __shared__ __align__(16) int keyLive[WK];
+#endif
   const int wg = blockIdx.x, h = blockIdx.y, D = H * 32;
   const unsigned NW = (unsigned)(N / WQ), smp = (unsigned)wg / NW, w = (unsigned)wg - smp * NW;
   const size_t base = (size_t)smp * N;
@@ -196,10 +206,23 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     int key = i * 16 + (threadIdx.x >> 2), c = (threadIdx.x & 3) * 8, cs = c ^ ((key & 3) * 8);
     int ka = kaBase + key;
     bool live = ((unsigned)ka < (unsigned)N && __ldg(pad + ka) != 0);
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if (c == 0) keyLive[key] = live;
+#endif
     const half* kv = qkvg + (base + (live ? ka : 0)) * 4 * D + h * 32 + c;
     cpAsync16(Ks + key * LD + cs, kv + D, live);
     cpAsync16(Vs + key * LD + cs, kv + 2 * D, live);
   }
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // A warp copies one contiguous bias row per iteration: 16-byte copies
+  // replace the QK loop's scattered 8-byte global reads. Reuse the K/V wait.
+  const float* biasTile = bias + ((size_t)w * H + h) * WQ * WK;
+  #pragma unroll
+  for (int p = threadIdx.x; p < WQ * (WK / 4); p += 64) {
+    const int row = p / (WK / 4), col = (p % (WK / 4)) * 4;
+    cpAsync16(Bs + row * WK + (col ^ ((row & 3) * 8)), biasTile + row * WK + col, true);
+  }
+#endif
   cpCommit();
   const int q0 = warp * 16, r0 = q0 + g, r1 = r0 + 8;
   const size_t i0 = base + w * WQ + r0, i1 = base + w * WQ + r1;
@@ -219,6 +242,16 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     qa[ks][2] = packCl2((q01.x + qb1.x) * qs, (q01.y + qb1.y) * qs);
     qa[ks][3] = packCl2((q11.x + qb1.x) * qs, (q11.y + qb1.y) * qs);
   }
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  cpWait<0>();
+  __syncthreads();
+  const float* pl0 = Bs + r0 * WK;
+  const float* pl1 = Bs + r1 * WK;
+  const int biasXor = (g & 3) * 8;  // r0 and r1 have the same low two bits
+  float2 b0 = *reinterpret_cast<const float2*>(pl0 + ((tig * 2) ^ biasXor));
+  float2 b1 = *reinterpret_cast<const float2*>(pl1 + ((tig * 2) ^ biasXor));
+  int2 pm = *reinterpret_cast<const int2*>(keyLive + tig * 2);
+#else
   const float* pl0 = bias + (((size_t)w * H + h) * WQ + r0) * WK;
   const float* pl1 = bias + (((size_t)w * H + h) * WQ + r1) * WK;
   float2 b0 = __ldg(reinterpret_cast<const float2*>(pl0 + tig * 2));
@@ -227,6 +260,7 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
   int2 pm = ((unsigned)ka0 < (unsigned)N) ? __ldg(reinterpret_cast<const int2*>(pad + ka0)) : make_int2(0, 0);
   cpWait<0>();
   __syncthreads();
+#endif
   float sv[WK / 8][4];
   float m0 = -1e30f, m1 = -1e30f;
   uint32_t kb[2][4];
@@ -241,10 +275,16 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     if (nt + 1 < WK / 8) {
       ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
       int nkNext = (nt + 1) * 8 + tig * 2;
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      b0 = *reinterpret_cast<const float2*>(pl0 + (nkNext ^ biasXor));
+      b1 = *reinterpret_cast<const float2*>(pl1 + (nkNext ^ biasXor));
+      pm = *reinterpret_cast<const int2*>(keyLive + nkNext);
+#else
       b0 = __ldg(reinterpret_cast<const float2*>(pl0 + nkNext));
       b1 = __ldg(reinterpret_cast<const float2*>(pl1 + nkNext));
       int kaNext = kaBase + nkNext;
       pm = ((unsigned)kaNext < (unsigned)N) ? __ldg(reinterpret_cast<const int2*>(pad + kaNext)) : make_int2(0, 0);
+#endif
     }
     mma16816(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
     mma16816(sv[nt], qa[1], kb[cur][2], kb[cur][3]);
