@@ -722,7 +722,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
                                                                                 P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
         }
-        // Hopper --fp8 (non-approx, opt-in LF_AF2_ROW_FP8=1): FP32-accum E4M3 QKVG (Q8/K8/V16/G8) ->
+        // Hopper --fp8 (non-approx, LF_AF2_ROW_FP8): FP32-accum E4M3 QKVG (Q8/K8/V16/G8) ->
         // fl90::runGated8<32> (same approxExpAllowed() as baseline msaFlash) -> FP32-accum E4M3 outLn90E8F32K -> F8_COL_LN.
         if (rowfp8_90::on() && t.msaOnes && fl90::use(L, rowsN) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
             emitLn && !keep && rows > 2048 && rowfp8_90::smCount() >= 4) {

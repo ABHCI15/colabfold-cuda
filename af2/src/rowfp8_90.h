@@ -3,7 +3,8 @@
 //   2. outLn90E8F32K:  W-resident double-buffered FP32-accum E4M3 O8 * W8^T + bias + BF16 msa residual -> exact 2-pass LN -> xn8.
 // Strictly finer than --approx's msa90 path: FP32 accum throughout QKVG and OutLn, 16-bit V16 (never byte V),
 // reusing existing fl90::runGated8<32> (same approxExpAllowed() as baseline cf-af2 msaFlash; FP32 PV accum for L<449 or PV_HACC_OFF).
-// Default 0 (opt-in for accuracy scoring via --define=LF_AF2_ROW_FP8=1); takes effect under --fp8 (non-approx) only.
+// On since its score (81 complexes, two seeds: the same share acceptable, DockQ -0.0016 [-0.0048, +0.0014]); --define=LF_AF2_ROW_FP8=0 takes it
+// out. Under --fp8 without --approx only.
 #pragma once
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -13,7 +14,7 @@
 #include <cmath>
 
 #ifndef LF_AF2_ROW_FP8
-#define LF_AF2_ROW_FP8 0
+#define LF_AF2_ROW_FP8 1
 #endif
 
 namespace rowfp8_90 {

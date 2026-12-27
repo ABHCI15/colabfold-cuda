@@ -573,7 +573,7 @@ af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alph
 #endif
 }
 
-static int g_sms = 1;
+static thread_local int g_sms = 1;      // (--multi: each lane asks ready() for its own card)
 
 bool ready() {
   RelaxedCaptureGuard guard;

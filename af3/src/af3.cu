@@ -472,6 +472,7 @@ static int foldMain(int argc, char** argv) {
   holdFiles(inputs[which], {"template.pdb", "components.txt", "chain_ids.txt"});     // (read again when the structure is written: structure.h)
   const bool hadTemplate = heldFiles().count(inputs[which] + "/template.pdb") > 0;
   { std::string err; if (!M.tryLoad(inputs[which], err)) lfFailJob(err); }   // (a served job's input it cannot read: the job ends, not the server)
+  if (!M.has("batch.seqMask")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.seqMask");
   if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "af3: the input %s was removed while it was being read\n", inputs[which].c_str()); return 1;
   }
