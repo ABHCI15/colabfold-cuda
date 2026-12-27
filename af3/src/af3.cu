@@ -843,10 +843,25 @@ static int foldMain(int argc, char** argv) {
   if (repl) sh::ON = false;
   if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairKeeps16)) return 1;
   // (an input featurised for another model has none of the structural tokens OpenDDE folds on past its trunk)
-  if (M.flag("trunk.dialect.structuralTokens") && !embeddingsOnly && !M.has("sbatch.tokens")) {
-    fprintf(stderr, "this input was prepared for another model: it has no structural tokens (sbatch.*), which OpenDDE "
-                    "folds on. Prepare it again for this model\n");
-    return 1;
+  if (M.flag("trunk.dialect.structuralTokens") && !embeddingsOnly) {
+    if (!M.has("sbatch.tokens")) {
+      fprintf(stderr, "this input was prepared for another model: it has no structural tokens (sbatch.*), which OpenDDE "
+                      "folds on. Prepare it again for this model\n");
+      return 1;
+    }
+    // Frames and final coordinates both gather from the structural slots. Check the map once, before sampling.
+    const int ns = (int)M.meta("sbatch.tokens"), dense = (int)M.meta("batch.dense", 0);
+    if (tokens <= 0 || ns <= 0 || dense <= 0 || M.meta("sbatch.dense", dense) != dense)
+      lfFailJob("the residue and structural batches need positive token counts and the same number of slots per token");
+    const size_t count = (size_t)tokens * dense, slots = (size_t)ns * dense;
+    const char* mask = M.has("sbatch.predDenseAtomMask") ? "sbatch.predDenseAtomMask" : "batch.predDenseAtomMask";
+    if (!M.has(mask) || M.len(mask) < slots) lfFailJob("the structural atom mask is shorter than the structural slots");
+    const char* key = "structural.residueAtomGather";
+    if (!M.has(key) || M.len(key) < count) lfFailJob("the structural atom map is shorter than the residue slots");
+    const int* gather = M.i(key);
+    for (size_t a = 0; a < count; ++a)
+      if (gather[a] >= 0 && (size_t)gather[a] >= slots)
+        lfFailJob("residue slot " + std::to_string(a) + " points past the structural slots");
   }
   if (!embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one

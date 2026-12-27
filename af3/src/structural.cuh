@@ -244,7 +244,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
                                    bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0, cudaEvent_t expanded = nullptr) {
   const std::string E = "expander.";
   Structural s;
-  s.n = (int)M.meta("sbatch.tokens");
+  s.n = (int)M.meta("sbatch.tokens", 0);
   int n = s.n;
   int F = (int)M.meta(E + "singleInputChannels"), Cs = (int)M.meta(E + "singleChannels"), C = (int)M.meta(E + "pairChannels");
   if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); lfExit(1); }
@@ -252,9 +252,10 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   // the seven roles' counts, each matrix's first pair and a token's rank among its role's: the pairs are sorted from these on the card
   // (sorting n^2 of them here and sending them up kept it waiting). Checked before any kernel reads through them
   constexpr int NK = DDE_ROLES * DDE_ROLES;
-  const int *hr = M.i("structural.role"), *hp = M.i("structural.parent");
-  if (n <= 0 || pairs > (size_t)INT_MAX || M.len("structural.role") < (size_t)n || M.len("structural.parent") < (size_t)n)
+  if (n <= 0 || pairs > (size_t)INT_MAX || !M.has("structural.role") || !M.has("structural.parent") ||
+      M.len("structural.role") < (size_t)n || M.len("structural.parent") < (size_t)n)
     lfFailJob("the structural tokens (" + std::to_string(n) + ") do not fit their roles and parents");
+  const int *hr = M.i("structural.role"), *hp = M.i("structural.parent");
   if (!M.has("sbatch.seqMask") || M.len("sbatch.seqMask") < (size_t)n) lfFailJob("the structural tokens have no mask of their length");
   for (const char* k : { "sameParent", "twin", "prevBackbone", "nextBackbone", "rolePairType" })
     if (!M.has(std::string("structural.") + k) || M.len(std::string("structural.") + k) < pairs)
