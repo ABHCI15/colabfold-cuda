@@ -1593,12 +1593,182 @@ pf_tri_dqkvg_cbias_rb8_bk8(
 }  // namespace bean_emitted
 #pragma nv_diag_default 177
 
+#ifndef LF_SPARSE_GRID80_FIXED
+#define LF_SPARSE_GRID80_FIXED 0
+#endif
+#if LF_SPARSE_GRID80_FIXED && LF_SPARSE_GRID80_K == 128
+namespace {
+thread_local bool fixed80 = false;
+
+#if SPARSEGRID80_DEV
+__device__ __forceinline__ void sparseMma(float* x, const unsigned* a, const unsigned* b) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(x[0]), "+f"(x[1]), "+f"(x[2]), "+f"(x[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#endif
+
+// Two warps compute the two halves of one 32-query block. The same 64-key
+// slabs, FP32 reductions and half probability fragments as the emitted kernel.
+__global__ void __launch_bounds__(64, 8)
+sparseFixed128K(const half* __restrict__ qkvg, const half* __restrict__ selected,
+                const int* __restrict__ indices, half* __restrict__ out, int n, float scale) {
+#if SPARSEGRID80_DEV
+  using namespace bean_emitted;
+  static_assert(HEADS == 4 && D_HEAD == 32 && QB == 32 && BK == 8 && RB == 8);
+  const int b = blockIdx.y >> 2, h = blockIdx.y & 3;
+  const int gh = (b >> 3) * 4 + h;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int q0 = blockIdx.x * 32 + warp * 16 + (lane >> 2);
+  const int pair = (lane & 3) * 2;
+  const half* base = qkvg + (size_t)b * n * 512 + h * 32;
+  const int* ids = indices + ((size_t)gh * gridDim.x + blockIdx.x) * 16;
+  extern __shared__ __align__(16) half sm[];
+  // Each warp fetches a single block index per 8x32 strip. Stage both
+  // slabs before the first wait, with K and V sharing the gather address.
+#pragma unroll
+  for (int s = 0; s < 2; ++s) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int row = 16 * i + (tid >> 2);
+      int phys = min(ids[8 * s + 2 * i + warp] * 8 + (row & 7), n - 1);
+      const half* k = base + phys * 512 + 128 + (tid & 3) * 8;
+      half* dst = sm + s * 4096 + row * 32 + (((tid & 3) ^ (row & 3)) * 8);
+      bean_cp_async_cg_16_unpred(dst, k);
+      bean_cp_async_cg_16_unpred(dst + 2048, k + 128);
+    }
+    bean_cp_async_commit();
+  }
+
+  unsigned q[2][4];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    // Padded queries use a live row for the shared MMA and never store.
+    int pos = min(q0 + 8 * j, n - 1);
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      q[k >> 1][2 * (k & 1) + j] = *reinterpret_cast<const unsigned*>(base + pos * 512 + k * 8 + pair);
+  }
+  float acc[4][4] = {}, mx[2] = {-INFINITY, -INFINITY}, denom[2] = {};
+  // Keep just one slab of scores and bias live at a time.
+#pragma unroll 1
+  for (int s = 0; s < 2; ++s) {
+    const half* k = sm + s * 4096;
+    const half* v = k + 2048;
+    half2 bias[2][8];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int pos = min(q0 + j * 8, n - 1);
+      const half* ptr = selected + ((size_t)gh * n + pos) * 128 + s * 64 + pair;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) bias[j][t] = *reinterpret_cast<const half2*>(ptr + t * 8);
+    }
+    if (s == 0) bean_cp_async_wait<1>();
+    else bean_cp_async_wait<0>();
+    __syncthreads();
+    float score[8][4] = {};
+#pragma unroll
+    for (int d = 0; d < 2; ++d) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        unsigned frag[4];
+        int r = t * 16 + (lane >> 4) * 8 + (lane & 7);
+        int c = 2 * d + ((lane >> 3) & 1);
+        bean_ldmatrix_x4(frag, k + r * 32 + (c ^ (r & 3)) * 8);
+        sparseMma(score[2 * t], q[d], frag);
+        sparseMma(score[2 * t + 1], q[d], frag + 2);
+      }
+    }
+
+    unsigned prob[8][2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float peak = -INFINITY;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        float2 y = __half22float2(bias[j][t]);
+        float* x = &score[t][2 * j];
+        x[0] = fmaf(x[0], scale, y.x * 0.69314718f);
+        x[1] = fmaf(x[1], scale, y.y * 0.69314718f);
+        peak = fmaxf(fmaxf(peak, x[0]), x[1]);
+      }
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+      float next = fmaxf(mx[j], peak);
+      float ref = next > -1e38f ? next : 0.f;
+      if (s && next > mx[j] && denom[j] > 0.f) {
+        float rescale = expf(mx[j] - ref);
+        denom[j] *= rescale;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          acc[d][2 * j] *= rescale;
+          acc[d][2 * j + 1] *= rescale;
+        }
+      }
+      mx[j] = next;
+      float sum = 0.f;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        float p0 = expf(score[t][2 * j] - ref);
+        float p1 = expf(score[t][2 * j + 1] - ref);
+        sum += p0 + p1;
+        prob[t][j] = bean_pack_f16x2(p0, p1);
+      }
+      sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+      denom[j] += sum;
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      unsigned p[4] = {prob[2*t][0], prob[2*t][1], prob[2*t+1][0], prob[2*t+1][1]};
+#pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        unsigned frag[4];
+        int r = t * 16 + (lane & 15), c = 2 * d + (lane >> 4);
+        bean_ldmatrix_x4_trans(frag, v + r * 32 + (c ^ (r & 3)) * 8);
+        sparseMma(acc[2 * d], p, frag);
+        sparseMma(acc[2 * d + 1], p, frag + 2);
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int pos = q0 + j * 8;
+    if (pos >= n) continue;
+    const half* gate = base + pos * 512 + 384 + pair;
+    half* dst = out + ((size_t)b * n + pos) * 128 + h * 32 + pair;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+      float2 gv = __half22float2(*reinterpret_cast<const half2*>(gate + 8*d));
+      float x = 1.f / (1.f + expf(-gv.x)), y = 1.f / (1.f + expf(-gv.y));
+      *reinterpret_cast<half2*>(dst + 8*d) = __floats2half2_rn(
+          denom[j] > 0.f ? (acc[d][2*j] / denom[j]) * x : 0.f,
+          denom[j] > 0.f ? (acc[d][2*j+1] / denom[j]) * y : 0.f);
+    }
+  }
+#else
+  (void)qkvg; (void)selected; (void)indices; (void)out; (void)n; (void)scale;
+#endif
+}
+}  // namespace
+#endif
+
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8) != cudaSuccess || a.ptxVersion < 80) {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_SPARSE_GRID80_FIXED && LF_SPARSE_GRID80_K == 128
+  // A later Ampere device can load an SM80 cubin. Only select this tile
+  // on the device family it was measured on. ready() runs before capture.
+  int dev = -1, major = -1, minor = -1;
+  fixed80 = a.binaryVersion == 80 && a.ptxVersion == 80 &&
+            cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            major == 8 && minor == 0;
+#endif
   return true;
 }
 
@@ -1631,6 +1801,12 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
       n, stride, nqBlk, nkBlk, scale);
 
   const dim3 beanGrid((unsigned)((n + 31) / 32), (unsigned)(HEADS * B), 1u);
+#if LF_SPARSE_GRID80_FIXED && LF_SPARSE_GRID80_K == 128
+  if (fixed80 && !(((uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)biasSelBuf) & 15)) {
+    sparseFixed128K<<<beanGrid, 64, 16384, stream>>>(qkvg, biasSelBuf, BlkIdx, out, n, scale);
+    return;
+  }
+#endif
   bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8<<<beanGrid, 64, SMEM_BYTES, stream>>>(
       reinterpret_cast<const unsigned short*>(qkvg),
       reinterpret_cast<const unsigned short*>(biasSelBuf),
