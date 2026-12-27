@@ -927,6 +927,8 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   // (contractK) 1251 -> 1235 / 1256 -> 1244 ms on two cards; 400 (contract528K) 3851 -> 3827 / 3856 -> 3836; 450 4942 -> 4912;
   // 500 5930 -> 5920; 250 level (+4), and every cif byte-identical. 544 (contract544NK) still wins (530: 6332 against 6347) and
   // stays, as do all other channel counts, which were not measured. LF_TC8_LT_MOL1=0: the kernels as before)
+  // (four blocks of 64 rows, two to each of its warp groups: with three, the group on slot 0 would wait for a hand-over that never comes)
+  static_assert((193 + 63) / 64 == 4 && (PP8_NB + 63) / 64 == 4, "contractPP8K takes exactly four row blocks");
   const bool pp200 = LF_TC8_PP200 && np == PP8_NB && L > 192 && L <= np && !((uintptr_t)p & 15);
   if (LF_TC8_LT_MOL1 && (C == 320 || C == 448) && np <= 528 && !pp200) return false;
   static const int sms = [] {
