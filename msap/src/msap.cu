@@ -23,6 +23,7 @@
 #include <chrono>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../../cpp/featurise/run_flags.h"
 #include "select.cuh"
 #include "swiglu.cuh"
 
@@ -799,7 +800,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--a3m=", 6)) a3m = argv[i] + 6;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--depth=", 8)) maxDepth = atoi(argv[i] + 8);
+    else if (!strncmp(argv[i], "--depth=", 8)) { if (!lf::intFlag("--depth", argv[i] + 8, maxDepth, 1)) return 1; }
     else if (!strncmp(argv[i], "--chain-breaks=", 15)) breaksArg = argv[i] + 15;
     else if (!strcmp(argv[i], "--embeddings")) embeddings = true;
     else if (!strcmp(argv[i], "--contacts-only")) contactsOnly = true;
@@ -811,7 +812,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--jacobian")) jacobian = "ARNDCEQGHILKMFPSTWYV", jacobianAll = true;
     else if (!strncmp(argv[i], "--jacobian=", 11)) jacobian = argv[i] + 11;
     else if (!strcmp(argv[i], "--jacobian-full")) jacobianFull = true;
-    else if (!strncmp(argv[i], "--batch=", 8)) batchArg = atoi(argv[i] + 8);
+    else if (!strncmp(argv[i], "--batch=", 8)) { if (!lf::intFlag("--batch", argv[i] + 8, batchArg, 0)) return 1; }
     else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for --check; processSettings
                                                         //  turns --exact into --f32 and drops --fast)
     else if (!strcmp(argv[i], "--check")) checking = true;
