@@ -1050,6 +1050,11 @@ inline void packDenW8(std::pair<uint8_t*, float>& w8, const half* w, int K, int 
   else if (perm) denW8PermK<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, K, N);
   else tri90::transW1e4K<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, e);
   pdlMarkPack();
+  if (direct) {
+    static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { DIRECT_DEN_W8_BYTES = 0; }), true);
+    (void)hook;
+    DIRECT_DEN_W8_BYTES += e;
+  }
 }
 inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
   static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
