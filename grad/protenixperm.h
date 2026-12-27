@@ -526,6 +526,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       std::vector<char> inCandEnt((size_t)numKinds + 1, 0);
       for (int e = 1; e <= numKinds; ++e) {
         if (labelEntAsyms[e].empty() || !labelEntHas4Resolved[e]) continue;
+        if (pdEntMolIdx[e].empty()) throw std::out_of_range("pdEntAsyms");
         for (int pi : pdEntMolIdx[e]) {
           if (predMols[pi].repK.size() >= 4) {
             validEA.push_back({e, pi});
@@ -619,6 +620,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
         for (int pi2 : todoPi) {
           const int a2 = predMols[pi2].asym;
           const int e2 = predMols[pi2].ent;
+          if (labelEntAsyms[e2].empty()) throw std::out_of_range("labelEntAsyms");
           cands.clear();
           for (int g : labelEntAsyms[e2]) {
             const int gi = labelAsymToIdx.get(detail::packPairKey(g, 0));
@@ -711,8 +713,11 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       int u = t;
       if (!isIdentity) {
         int ga = P.asym[t];
-        bestMapTab.find(detail::packPairKey(P.asym[t], 0), ga);
-        if (ga != P.asym[t]) u = labelTokTab.get(detail::packPairKey(ga, P.molTok[t]));
+        if (!bestMapTab.find(detail::packPairKey(P.asym[t], 0), ga)) throw std::out_of_range("best");
+        if (ga != P.asym[t]) {
+          u = labelTokTab.get(detail::packPairKey(ga, P.molTok[t]));
+          if (u < 0) throw std::out_of_range("labelTok");
+        }
       }
       x[i] = gtAt(u, atoms[i].s);
       g[i] = P.gm[(size_t)u * D + atoms[i].s];
@@ -749,8 +754,11 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
   auto matchedTok = [&](int t) {
     int g = P.asym[t];
-    bestMapTab.find(detail::packPairKey(P.asym[t], 0), g);
-    return g == P.asym[t] ? t : labelTokTab.get(detail::packPairKey(g, P.molTok[t]));
+    if (!bestMapTab.find(detail::packPairKey(P.asym[t], 0), g)) throw std::out_of_range("best");
+    if (g == P.asym[t]) return t;
+    const int u = labelTokTab.get(detail::packPairKey(g, P.molTok[t]));
+    if (u < 0) throw std::out_of_range("labelTok");
+    return u;
   };
 
   struct Sym { size_t lo, hi; std::vector<std::vector<int>> perms; };   // perms[0] the identity
