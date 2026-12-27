@@ -7,7 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #ifndef LF_ADA384
-#define LF_ADA384 1      // 0: the pair's updates one by one (pairtrack.cuh)
+#define LF_ADA384 0      // 0: the pair's updates one by one (pairtrack.cuh)
 #endif
 namespace ada384 {
 using half = __half;
