@@ -3012,8 +3012,11 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!A16)
             if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2 && !ADALN_I8_DUAL_OUT))) {
-                if (out2)
+              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
+                if (out2 && LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
+                  gatedAddAdaLnSamples80I8K<R, true, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, out);
+                else if (out2)
                   gatedAddAdaLnSamples80I8K<R, true, false><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
                       ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, nullptr);
                 else if (LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
@@ -3035,7 +3038,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!A16)
             if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f) &&
                 (!y || gate != nullptr) && (!y2 || (y != nullptr && gate2 != nullptr)) && ((ldg | lds) & 7) == 0 &&
-                (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2 && !ADALN_I8_DUAL_OUT))) {
+                (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
               const uintptr_t alignBits =
                   reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift) |
                   reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) |
@@ -3044,7 +3047,10 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   (ADALN_I8_DUAL_OUT ? reinterpret_cast<uintptr_t>(out) : 0u);
               const uintptr_t out8Bits = reinterpret_cast<uintptr_t>(ADALN_I8_OUT) | (out2 ? reinterpret_cast<uintptr_t>(ADALN_I8_OUT2) : 0u);
               if ((alignBits & 15u) == 0u && (out8Bits & 7u) == 0u) {
-                if (out2)
+                if (out2 && ADALN_I8_DUAL_OUT)
+                  gatedAddAdaLnVec80I8K<R, true, true><<<(unsigned)rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, out);
+                else if (out2)
                   gatedAddAdaLnVec80I8K<R, true, false><<<(unsigned)rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
                       ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, nullptr);
                 else if (ADALN_I8_DUAL_OUT)
@@ -4646,12 +4652,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
+    const bool diffI8Hyb = anyUp || DIFF_I8_HYB_QK;
     if constexpr (std::is_same_v<T, half>) {
-      if (useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !anyUp && grows) {
+      if (useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvI8 = diffi8::prepareLinear(Wh(wqI8), krows, C, 4 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd));
       }
-      if (LF_DIFF_I8_V2 && useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && anyUp && !noResidual &&
+      if (LF_DIFF_I8_V2 && useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && diffI8Hyb &&
           grows && krows >= 512 && (Wd & 63) == 0) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvVgI8 = diffi8::prepareLinearSlice(Wh(wqI8), krows, C, 4 * Wd, 2 * Wd, 2 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd) + 2 * Wd);
@@ -4673,10 +4680,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (qkv8) ADALN_E8 = qkv8Sc;
         if (nr8) ADALN_E8B = adaln8Scale();
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
-        if (wQkvI8 && wNrUpI8 && !qkv8 && !nr8 && !qkvHyb) {
+        if ((wQkvI8 || wQkvVgI8) && wNrUpI8 && !qkv8 && !nr8 && !qkvHyb) {
           ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
           ADALN_I8_OUT2 = i8T; ADALN_I8_SC2 = i8TSc;
-          ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
+          ADALN_I8_DUAL_OUT = (wQkvVgI8 != nullptr); ADALN_I8_DONE = false;
         }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false,
@@ -4937,7 +4944,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             diffi8::launchLinear(wQkvI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd), krows, C, 4 * Wd, 1.f);
             qDone = true;
           } else if (!qDone && wQkvVgI8 && !useTokV512) {
-            // Boltz-2 Hybrid QKVg: exact FP16 for Q,K [0..2*Wd) + INT8 IMMA for V,G [2*Wd..4*Wd), zero extra scratch.
+            // Hybrid QKVg (Boltz-2, OpenBind-0, RF3, Mol-1): exact FP16 for Q,K [0..2*Wd) + INT8 IMMA for V,G [2*Wd..4*Wd), zero extra scratch.
             CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, 2 * Wd, (int)grows, C, &one, Wh(wq), CUDA_R_16F, 4 * Wd,
                             at(x, C), CUDA_R_16F, C, &zero, at(qkvg, 4 * Wd), CUDA_R_16F, 4 * Wd,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));

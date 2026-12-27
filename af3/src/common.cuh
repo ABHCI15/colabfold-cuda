@@ -2611,6 +2611,8 @@ inline bool MXFP8_WIDE_MODEL = false;
 inline bool MXFP8_GOUT_MODEL = false;      // (mx8gout12.h: those of them that passed with it)
 // (the models whose denoiser may run in INT8 on an A100 with --fp8: those FoldBench has passed. diffi8.cuh active())
 inline bool DIFF_I8_MODEL = false;
+// (when set, keep Q and K projections in exact FP16 and run V and G in INT8 IMMA, as Boltz-2 and OpenBind-0 do)
+inline bool DIFF_I8_HYB_QK = false;
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

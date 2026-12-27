@@ -534,7 +534,16 @@ static int foldMain(int argc, char** argv) {
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
     bytes16::MODEL = m == "openbind0" || m == "boltz2" || m == "mol1" || m == "opendde";
-    DIFF_I8_MODEL = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
+    const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
+    const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
+    const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
+    const bool i8Mol1 = (LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1";
+    const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
+    DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8Extra;
+    DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
+                     (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
+                     (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||
+                     (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
     const auto* dr = family.empty() ? nullptr : lf::weights::dialectNamed(family).t;
     const std::string mb = dr ? (dr->base.empty() ? dr->name : dr->base) : "";
