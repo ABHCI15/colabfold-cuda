@@ -68,7 +68,7 @@ class Rfd4pGateTests(unittest.TestCase):
 
             argv = ["gate.py", "--write", "--only=chains", f"--weights={tmp}"]
             with mock.patch.object(gate, "BASELINE", baseline), mock.patch.object(gate, "TMP", tmp), \
-                    mock.patch.object(gate, "BINARY", "/bin/true"), mock.patch.object(gate, "design", fake_design), \
+                    mock.patch.object(gate, "BINARY", sys.executable), mock.patch.object(gate, "design", fake_design), \
                     mock.patch.object(gate, "job_path", lambda job: job), mock.patch.object(gate.sys, "argv", argv):
                 with self.assertRaises(SystemExit) as e:
                     gate.main()
