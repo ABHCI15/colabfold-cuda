@@ -9,6 +9,10 @@
 #include <map>
 #include <utility>
 
+#ifndef LF_AF2_QKVG90_DIRECT
+#define LF_AF2_QKVG90_DIRECT 1
+#endif
+
 namespace qkvg90 {
 #if LF_AF2_QKVG90
 namespace {
@@ -61,10 +65,10 @@ Q90_DEVI void barWait(uint64_t* b, uint32_t phase) {
                  : "=r"(done) : "r"(su(b)), "r"(phase) : "memory");
   } while (!done);
 }
-Q90_DEVI void tma3(uint32_t dst, const CUtensorMap* map, uint64_t* bar, int k, int row) {
+Q90_DEVI void tma3(uint32_t dst, const CUtensorMap* map, uint64_t* bar, int k, int row, int group = 0) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
                "[%0], [%1, {%3, %4, %5}], [%2];\n"
-               :: "r"(dst), "l"(map), "r"(su(bar)), "r"(k), "r"(row), "r"(0) : "memory");
+               :: "r"(dst), "l"(map), "r"(su(bar)), "r"(k), "r"(row), "r"(group) : "memory");
 }
 Q90_DEVI uint64_t desc(uint32_t addr) {
   // K-major SWIZZLE_128B: LBO=16B, SBO=8*128B, base offset=0.
@@ -196,11 +200,20 @@ __global__ void __launch_bounds__(384, 1) qkvg90WResK(const __grid_constant__ Pa
     for (int s = 0; s < 2; ++s) { barInit(full + s, 1); barInit(empty + s, 2); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     asm volatile("prefetch.tensormap [%0];\nprefetch.tensormap [%1];\n" :: "l"(&p.mx), "l"(&p.mw) : "memory");
-    // The only W transfers in this CTA's lifetime: 4 FP16 or 2 FP8 slabs.
+    // Load W once per persistent CTA. Each slab still contributes 32 KiB.
     barExpect(wReady, L::W_BYTES);
 #pragma unroll
-    for (int kc = 0; kc < K / L::SLAB_K; ++kc)
+    for (int kc = 0; kc < K / L::SLAB_K; ++kc) {
+#if LF_AF2_QKVG90_DIRECT
+      // Box j takes pair j of every eight columns. In shared memory the
+      // four 64-row panels start on the same 128B swizzle phase.
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        tma3(su(smem) + kc * 32768 + j * 8192, &p.mw, wReady, kc * L::SLAB_K, 2 * j, n0 / 8);
+#else
       tma3(su(smem) + kc * 32768, &p.mw, wReady, kc * L::SLAB_K, n0);
+#endif
+    }
   }
   __syncthreads();
 
@@ -243,11 +256,18 @@ __global__ void __launch_bounds__(384, 1) qkvg90WResK(const __grid_constant__ Pa
         uint32_t r[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
+#if LF_AF2_QKVG90_DIRECT
+          // Lane q owns pair 4*b+q in panel j. Its four pairs now cover
+          // one contiguous uint4 in the original bias and output order.
+          const int cc = j * 8 + b, col = b * 32 + q * 8 + j * 2;
+#else
           const int cc = b * 4 + j, col = cc * 8 + q * 2;
+#endif
           const float lo = __fadd_rn(__fmul_rn(p.alpha, acc[4 * cc + 2 * side]), sb[col]);
           const float hi = __fadd_rn(__fmul_rn(p.alpha, acc[4 * cc + 2 * side + 1]), sb[col + 1]);
           r[j] = pack(lo, hi);
         }
+#if !LF_AF2_QKVG90_DIRECT
         // Transpose four lanes' 4x half2 fragments into aligned uint4s.
         // Every lane stores eight adjacent columns; no output SMEM needed.
         uint32_t a = __shfl_xor_sync(0xffffffffu, (q & 1) ? r[0] : r[1], 1);
@@ -256,6 +276,7 @@ __global__ void __launch_bounds__(384, 1) qkvg90WResK(const __grid_constant__ Pa
         a = __shfl_xor_sync(0xffffffffu, (q & 2) ? r[0] : r[2], 2);
         b1 = __shfl_xor_sync(0xffffffffu, (q & 2) ? r[1] : r[3], 2);
         if (q & 2) { r[0] = a; r[1] = b1; } else { r[2] = a; r[3] = b1; }
+#endif
         if (row < p.rows)
           *reinterpret_cast<uint4*>(p.y + (size_t)row * N + n0 + b * 32 + q * 8) = make_uint4(r[0], r[1], r[2], r[3]);
       }
@@ -311,11 +332,15 @@ bool shape(size_t rows, int in, int out) {
   // mTiles < 4 stays on the existing path. Bound coordinates to signed TMA int32.
   return in == K && out == N && rows > 3 * BM && rows <= (size_t)std::numeric_limits<int>::max();
 }
-bool makeMap(CUtensorMap* map, const void* ptr, size_t rows, int boxRows, bool fp8, const DeviceState& s) {
+template <bool WEIGHT>
+bool makeMap(CUtensorMap* map, const void* ptr, size_t rows, bool fp8, const DeviceState& s) {
+  // View the same [N,K] weight as [N/8,8,K]. A box gathers two rows
+  // from each of BN/8 groups, preserving the full K order within a row.
+  constexpr bool split = WEIGHT && LF_AF2_QKVG90_DIRECT;
   const cuuint64_t e = fp8 ? 1 : 2;
-  const cuuint64_t dims[3] = {K, (cuuint64_t)rows, 1};
-  const cuuint64_t strides[2] = {K * e, rows * K * e};
-  const cuuint32_t box[3] = {(cuuint32_t)(128 / e), (cuuint32_t)boxRows, 1};
+  const cuuint64_t dims[3] = {K, split ? 8 : (cuuint64_t)rows, split ? N / 8 : 1};
+  const cuuint64_t strides[2] = {K * e, dims[1] * K * e};
+  const cuuint32_t box[3] = {(cuuint32_t)(128 / e), split ? 2 : (WEIGHT ? BN : BM), split ? BN / 8 : 1};
   const cuuint32_t elementStrides[3] = {1, 1, 1};
   return s.encode(map, fp8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                   3, const_cast<void*>(ptr), dims, strides, box, elementStrides,
@@ -339,7 +364,7 @@ bool run(const void* x, const void* wk, const half* bias, half* y,
   const DeviceState& s = *state(stream);
   Params p{};
   // TMA zero-fills out-of-bounds input rows; stores independently check row < M.
-  if (!makeMap(&p.mx, x, rows, BM, fp8, s) || !makeMap(&p.mw, wk, N, BN, fp8, s)) return false;
+  if (!makeMap<false>(&p.mx, x, rows, fp8, s) || !makeMap<true>(&p.mw, wk, N, fp8, s)) return false;
   p.bias = bias; p.y = y; p.rows = (int)rows; p.tiles = (int)((rows + BM - 1) / BM); p.alpha = alpha;
   p.ctasPerGrp = std::min(p.tiles, s.sms / 4);
   const unsigned grid = 4 * p.ctasPerGrp;
