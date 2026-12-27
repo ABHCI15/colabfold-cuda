@@ -1206,8 +1206,12 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   // of room in row chunks
   bool tight = shortPair(pairs, C);
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
-  T* ln = scratch<T>("emb.prevln", per * C);
-  if (t.p16 && !tight) scratch<float>("p16.tmp", std::max<size_t>(1, std::min(per, CHUNK / C)) * C);
+  // With a single zero carry, only pass 0 reads ln. Each later pass, including capture, goes through recycleK.
+  // MC dropout uses its own chunk buffers below.
+  const bool fuseCarry = recycle12 && !tight && recycleFromPair(t);
+  const bool oneRow = fuseCarry && t.prevRow;
+  T* ln = t.mcOn ? nullptr : scratch<T>("emb.prevln", (oneRow ? 1 : per) * C);
+  if (t.p16 && !tight && !oneRow && !t.mcOn) scratch<float>("p16.tmp", std::max<size_t>(1, std::min(per, CHUNK / C)) * C);
   if (t.mcOn) {
     // protenix's MC dropout masks the projected term element by element, so it is projected into its own rows,
     // dropped, then added - not the first pass's broadcast row, nor projected straight into the pair
@@ -1224,7 +1228,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
       WITH_PT(t.p16, pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
         reinterpret_cast<float*>(reinterpret_cast<PT*>(t.pair) + r0 * C), prev, elems));
     }
-  } else if (t.pass > 0 && !tight && recycleFromPair(t) && recycle12) {      // (emb12.cuh, the relative encoding with it)
+  } else if (t.pass > 0 && fuseCarry) {      // (emb12.cuh, the relative encoding with it)
     emb12::recycle(t.pair, W(E + "prevEmbeddingNormScale"), W(E + "prevEmbeddingNormOffset"), Wh(E + "prevEmbedding"), left, right,
                    Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
                    Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"), n,
@@ -1681,10 +1685,17 @@ void templateEmbedding(Trunk& t, float* out) {
   // never short of room and kept its query and LayerNorm whole, 12.4 GB of a simulated rank of 8's 13,832 tokens)
   bool tight = shortPair(allPairs, Cq);
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / Cq)) : pairs;
-  T* ln = scratch<T>("tmpl.ln", per * Cq);
   // one pass that counts (no templates, or one): its normalised activation IS the sum, scaled in place by
   // its repeat - the same products in the same order as adding it to a zeroed sum, without the sum
   int live = 0; for (int k = 0; k < passes; ++k) live += M.meta("template." + std::to_string(k) + ".repeat") != 0.;
+  // (opus, warp 8832b630: one pass that counts - the query projected straight into its activation in the loop, never kept
+  // and copied; pairs x Ct f32 less and a copy a pass. Several: kept and copied into each. --define=LF_TMPL_QDIRECT=0: kept)
+#ifndef LF_TMPL_QDIRECT
+#define LF_TMPL_QDIRECT 1
+#endif
+  const bool queryDirect = LF_TMPL_QDIRECT && !tight && live == 1 && !sharded(t);
+  // A direct query may fuse its LayerNorm. Keep the original reservation before parking on the tight path.
+  T* ln = queryDirect ? nullptr : scratch<T>("tmpl.ln", per * Cq);
   // with one pass the trunk's pair is read before the stack (the query) and after it (the output) and not in between: on
   // a card short of room it waits in host memory while the stack runs - parked BEFORE the activation is made, the query
   // read from the parked copy (pinned, a kernel reads it over the bus, once): made beside the pair, the f32 activation
@@ -1693,18 +1704,13 @@ void templateEmbedding(Trunk& t, float* out) {
   if (parked) { parkToHost(t.pair, pairs * Cq * (t.p16 ? 2 : 4)); out = nullptr; }
   const float* pairSrc = parked ? PARK_HOST : t.pair;
   auto queryInto = [&](float* dst) {
+    if (!ln) ln = scratch<T>("tmpl.ln", per * Cq);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
       size_t r = std::min(per, pairs - r0);
       layerNormPairRows<T>(pairSrc, t.p16, r0, ln, r, Cq, P + "queryEmbeddingNormScale", P + "queryEmbeddingNormOffset");
       linear<T, float>(ln, dst + r0 * Ct, r, Cq, Ct, P + (fused ? "zProjection" : "templatePairEmbedding8"));
     }
   };
-  // (opus, warp 8832b630: one pass that counts - the query projected straight into its activation in the loop, never kept
-  // and copied; pairs x Ct f32 less and a copy a pass. Several: kept and copied into each. --define=LF_TMPL_QDIRECT=0: kept)
-#ifndef LF_TMPL_QDIRECT
-#define LF_TMPL_QDIRECT 1
-#endif
-  const bool queryDirect = LF_TMPL_QDIRECT && !tight && live == 1 && !sharded(t);
   float* query = tight || queryDirect ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
   if (!tight && !queryDirect) queryInto(query);
   // (sharded: act and its z^T twin in shared buffers, for the stack's transposes)
