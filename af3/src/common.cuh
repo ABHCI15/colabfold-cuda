@@ -2163,7 +2163,8 @@ inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
 // ...and what the fold will make of its weights once it runs (the caches modules build on first use - af3's trunk.cuh,
 // familyCacheBytes): not yet held when the room is measured, so taken off it here and kept back by the fit check
 inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
-inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;     // growth of the held pool between served AF3 jobs, before this input
+inline LF_TLS size_t DIRECT_DEN_W8_BYTES = 0;     // direct e4m3 diffusion packs in wpool, outside heldPool
+inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;    // held pool growth and direct packs, measured before this input
 // ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
 // its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
 // 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free
