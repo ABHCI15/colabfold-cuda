@@ -1,4 +1,5 @@
-// tri64e.cuh - the 64-channel triangle (OpenBind-0's template stack) in three launches for eight on a small sm_120 card, to the byte:
+// tri64e.cuh - the 64-channel triangle (OpenBind-0's template stack) in three launches for eight on sm_120 and Ampere sm_80..sm_87
+// (@Poko18 #549), to the byte:
 // in: the pair's LayerNorm, [projection | gate] on the tensor cores, the gate and the channel-major a and b (triangle()'s
 // layerNormK<float, half, 64>, cuBLAS product and triGateK); out: the centre norm, the output projection, the gate made again from
 // the pair, and the residual (centerNormK<half, 64>, two products, gatedAddK<half, float>). The four planes between them, 768 B a
@@ -7,6 +8,9 @@
 #pragma once
 #ifndef LF_TRI64_E12
 #define LF_TRI64_E12 1      // 0: the unfused kernels
+#endif
+#ifndef LF_TRI64E_SM80
+#define LF_TRI64E_SM80 1    // 0: off on Ampere (sm_80..sm_87)
 #endif
 namespace tri64e {
 constexpr int C = 64, R = 64, LDA = 144, NG = 4 * C, LDG = 2 * NG, LDT = 144;
@@ -216,25 +220,40 @@ outK(const float* __restrict__ prod, const float* __restrict__ cnS, const float*
     __syncthreads();
   }
 }
+// Graph-capture-safe one-time SMEM opt-in + PTX>=80 check for inK and outK.
+inline bool ready() {
+  static LF_TLS int st = 0;      // 0: unchecked, 1: ready, -1: unavailable
+  if (st) return st > 0;
+  if (capturingNow()) return false;
+  if (!fitsSmem(SM_IN) || !fitsSmem(SM_OUT)) { st = -1; return false; }
+  cudaFuncAttributes a1{}, a2{};
+  if (cudaFuncGetAttributes(&a1, inK)  != cudaSuccess || a1.ptxVersion < 80 ||
+      cudaFuncGetAttributes(&a2, outK) != cudaSuccess || a2.ptxVersion < 80) {
+    (void)cudaGetLastError();
+    st = -1; return false;
+  }
+  smemAttr(inK, SM_IN);
+  smemAttr(outK, SM_OUT);
+  st = 1;
+  return true;
+}
 // (cs: a and b are written 16 bytes at a time; 32-bit pair indices)
 inline bool on(int Cz, int HW, bool biased, int n, size_t cs) {
-  return LF_TRI64_E12 && Cz == C && HW == C && !biased && !PAIR16 && ccOf() == 120 && (cs & 7) == 0 && cs < (1ull << 32);
+  const int cc = ccOf();
+  const bool archOk = cc == 120 || (LF_TRI64E_SM80 && cc >= 80 && cc < 89);
+  return LF_TRI64_E12 && Cz == C && HW == C && !biased && !PAIR16 && archOk && (cs & 7) == 0 && cs < (1ull << 32) && ready();
 }
 // tiles a block, one after another under one copy of the weights: up to four, as leave every SM eight blocks
 inline LF_TLS int TILES = 0;      // (a test's own choice)
 inline int tiles(size_t rows) { return TILES ? TILES : (int)std::max<size_t>(1, std::min<size_t>(4, rows / R / ((size_t)tri90::smCount() * 8))); }
-inline void smemOnce() {
-  static LF_TLS bool set = false;
-  if (!set) { smemAttr(inK, (int)SM_IN); smemAttr(outK, (int)SM_OUT); set = true; }
-}
 inline void runIn(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt, half* a, half* b, size_t cs, int n, int np) {
-  smemOnce();
+  (void)ready();
   const int nt = tiles(cs);
   inK<<<(unsigned)((cs + R * nt - 1) / (R * nt)), 128, SM_IN, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, cs, n, np, nt);
 }
 inline void runOut(const float* prod, const float* cnS, const float* cnO, const float* lnS, const float* lnO, const half* wo, const half* wg,
                    float* pair, size_t cs, int n, int np) {
-  smemOnce();
+  (void)ready();
   const int nt = tiles((size_t)n * n);
   outK<<<(unsigned)(((size_t)n * n + R * nt - 1) / (R * nt)), 128, SM_OUT, STREAM>>>(prod, cnS, cnO, lnS, lnO, wo, wg, pair, cs, n, np, nt);
 }

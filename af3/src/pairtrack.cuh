@@ -3452,10 +3452,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         ) {
           if (!tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
-          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want)
+          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
+            const int cc = ccOf();
+            if (LF_TRANS_HEADS && LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 &&
+                pairfuse80::FUSE_TRANS.doneRows == 0 && !pairfuse80::FUSE_TRANS.hOut &&
+                TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made && pairfuse80::canRunGoutTrans()) {
+              TRANS_HEADS.arm();
+              pairfuse80::FUSE_TRANS.hScale = TRANS_HEADS.scale;
+              pairfuse80::FUSE_TRANS.hOffset = TRANS_HEADS.offset;
+              pairfuse80::FUSE_TRANS.Wh = TRANS_HEADS.w;
+              pairfuse80::FUSE_TRANS.hOut = TRANS_HEADS.out;
+            }
             outFused80 = pairfuse80::runGoutTrans(gathered, Wh(pre + ".outputProjection"), outBias, pair,
                                                  [&] { return transitionW1Tiles<false>(pairfuse80::FUSE_TRANS.W1, 128, pairfuse80::FUSE_TRANS.I, 16); },
                                                  n, r0, rows);
+          }
         }
         if (outFused80) {}
         else if (g128I8) grid128_80::runOut(gathered, pre, outBias, into(pair), n, r0 * n, prs, tr);
@@ -4447,6 +4458,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gout90::FUSE_TRANS = {};
     const bool transDone80 = pairfuse80::FUSE_TRANS.doneRows == (size_t)n * n;
     if (pairfuse80::FUSE_TRANS.doneRows && !transDone80) { fprintf(stderr, "pairUpdates: partial goutTrans80 fusion\n"); lfExit(1); }
+    if (transDone80 && pairfuse80::FUSE_TRANS.hOut) TRANS_HEADS.made = true;
     transDone = transDone || transDone80;
     pairfuse80::FUSE_TRANS = {};
     if (releaseBetween) releaseScratch({ "grid." });
