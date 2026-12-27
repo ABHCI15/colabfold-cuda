@@ -212,6 +212,7 @@ static int foldMain(int argc, char** argv) {
   bool confidenceSeen = false;
   lf::ConfidenceMode confidenceMode = lf::ConfidenceMode::Full;
   bool af3Defaults = false, modelDefaults = false, nativeSampler = false, saveEmbeddings = false, saveDistogram = false;
+  bool saveInterchainEmbeddings = false, saveInterchainDistogram = false;
   std::string loadPairPath, loadSinglePath;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, framesDir, esmBundle;
   std::vector<uint64_t> seedsArg;
@@ -252,7 +253,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--confidence=", 13)) {
       if (!lf::parseFoldConfidence(argv[i] + 13, confidenceMode, confidenceSeen)) return 1;
     }
-    else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
+    else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) {
       if (!argv[i][22]) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
@@ -263,6 +264,8 @@ static int foldMain(int argc, char** argv) {
       loadSinglePath = argv[i] + 24;
     }
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
+    else if (!strcmp(argv[i], "--save-interchain-embeddings")) saveInterchainEmbeddings = true;
+    else if (!strcmp(argv[i], "--save-interchain-distogram")) saveInterchainDistogram = true;
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!seedFlag(argv[i] + 7, seed)) return 1; }
     else if (!strncmp(argv[i], "--seeds=", 8)) { if (!uniqueSeedsFlag(argv[i] + 8, seedsArg)) return 1; }
@@ -285,6 +288,8 @@ static int foldMain(int argc, char** argv) {
 #endif
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
+  // --embeddings-only writes the whole arrays, unless the command asked for the pair's inter-chain blocks instead
+  if (embeddingsOnly && !saveInterchainEmbeddings) saveEmbeddings = true;
   if ((confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) ||
       (lf::unscored(confidenceMode) && mg::WORLD > 1)) {
     fprintf(stderr, "--confidence requires diffusion sampling and --confidence=none requires one GPU\n"); return 1;
@@ -1383,7 +1388,7 @@ static int foldMain(int argc, char** argv) {
     const int pc = (int)M.meta("trunk.embedder.pairChannels");
     // (not with --save-embeddings, whose pair is widened after the trunk, nor a pair loaded from a file)
     // (nor an affinity job: its head holds nine f32 pairs of its own - CODEX)
-    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && affinityChain.empty() &&
+    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !saveInterchainEmbeddings && !embeddingsOnly && loadPairPath.empty() && affinityChain.empty() &&
                            ((pc == 128 && (m == "openbind0" || m == "boltz2" || m == "rosettafold3" || m == "alphafold3")) || (pc == 256 && LF_SHORT_PAIR_FAST_256 && m == "protenix2")) && pairStays16(tokens, pc, fast, keep16);
     size_t atoms = 0;
     if (qualifies && M.has("batch.predDenseAtomMask")) {
@@ -1413,7 +1418,7 @@ static int foldMain(int argc, char** argv) {
   Trunk pairProbe{}; pairProbe.n = tokens; pairProbe.C = pairCh;
   const bool pairKeeps16 = !loadEmbeddings &&
                            ((embeddingsOnly && !pairFp32 && fast && pair16Eligible(pairProbe)) ||
-                            (!saveEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
+                            (!saveEmbeddings && !saveInterchainEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
   if (mg::WORLD == 1 && !foldFits(tokens, pairCh, pairKeeps16)) return 1;
   // Keep foldFits() ahead of deepMsaFits() so token-count refusals take precedence; under keep16==false
   // pre-clamp pairKeeps16 is conservatively stricter and TRUNK_PAIR16 re-evaluates after clamping.
@@ -2516,8 +2521,9 @@ static int foldMain(int argc, char** argv) {
       t.pair = whole; t.shardLo = -1; t.shardRows = 0;        // (the whole pair's view; the slab stays in t.zS)
       GRAPHS = true;
     }
-    TRUNK_PAIR16 = t.p16 && ((!saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t))) || embeddingsOnly);
-    if (sharded(t) && (saveEmbeddings || saveDistogram)) { fprintf(stderr, "a sharded pair: no --save-embeddings or --save-distogram yet\n"); return 1; }
+    const bool savePair = saveEmbeddings || saveInterchainEmbeddings, saveDisto = saveDistogram || saveInterchainDistogram;
+    TRUNK_PAIR16 = t.p16 && ((!savePair && (pairStays16(t.n, t.C, fast, keep16) || sharded(t))) || embeddingsOnly);
+    if (sharded(t) && (savePair || saveDisto)) { fprintf(stderr, "a sharded pair: no --save-embeddings, --save-distogram or their --save-interchain forms yet\n"); return 1; }
     if (!TRUNK_PAIR16) pairToF32(t);  // (a bf16 trunk's pair, for the heads, the sampler and the confidence head)
     else if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }   // (pairToF32's other half)
     releaseConcatCopies(); memReport("trunk");
@@ -2613,29 +2619,82 @@ static int foldMain(int argc, char** argv) {
         }
       }
     };
-    if ((!noConfidence || !gi) && (saveEmbeddings || saveDistogram) && outStem(out) != "/dev/null") {
+    if ((!noConfidence || !gi) && (savePair || saveDisto) && outStem(out) != "/dev/null") {
       const std::string base = outStem(out);
       size_t n = t.n;
+      // --save-interchain-embeddings / --save-interchain-distogram: the blocks between two chains only, a file each,
+      // <stem>_pair_embeddings_<A>-<B>.npy (A's tokens x B's tokens x pair width) under the chains' labels in the
+      // structure. The pair is not symmetric, so both orders are written; the distogram is, so one.
+      std::vector<std::pair<std::string, std::vector<size_t>>> chains;      // (a label and its tokens, in the input's order)
+      if (saveInterchainEmbeddings || saveInterchainDistogram) {
+        const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+        std::map<int, size_t> at;
+        for (size_t i = 0; i < n; ++i) {
+          auto [it, fresh] = at.emplace(asym[i], chains.size());
+          if (fresh) chains.push_back({ chainLabel(asym[i]), {} });
+          chains[it->second].second.push_back(i);
+        }
+        for (auto& [label, tokens] : chains)
+          for (char c : label)
+            if (!std::isalnum((unsigned char)c)) {      // (it names a file)
+              fprintf(stderr, "--save-interchain-*: chain id \"%s\" is not letters and digits\n", label.c_str()); return 1;
+            }
+        if (chains.size() < 2) printf("--save-interchain-*: one chain, so no inter-chain blocks\n");
+      }
+      // (a row of tokens at a time from the device, as writeNpyFromDevice keeps the host's memory small: one chain's
+      // rows go to its files, one for each other chain)
+      auto writeBlocks = [&](const std::string& name, const auto* dev, size_t width, bool bothOrders,
+                             void (*transform)(float*, size_t, size_t) = nullptr) {
+        std::vector<std::decay_t<decltype(*dev)>> staged(n * width);
+        std::vector<float> row(n * width), block;
+        for (size_t a = 0; a < chains.size(); ++a) {
+          std::vector<size_t> others; std::vector<std::string> paths; std::vector<FILE*> files;
+          for (size_t b = bothOrders ? 0 : a + 1; b < chains.size(); ++b) {
+            if (b == a) continue;
+            others.push_back(b);
+            paths.push_back(npyPath(base + "_" + name + "_" + chains[a].first + "-" + chains[b].first + ".npy"));
+            files.push_back(openNpy(paths.back(), { chains[a].second.size(), chains[b].second.size(), width }));
+          }
+          if (files.empty()) continue;
+          for (size_t i : chains[a].second) {
+            CK(cudaMemcpyAsync(staged.data(), dev + i * n * width, staged.size() * sizeof(staged[0]), cudaMemcpyDeviceToHost, STREAM));
+            CK(cudaStreamSynchronize(STREAM));
+            for (size_t k = 0; k < row.size(); ++k) row[k] = npyToFloat(staged[k]);
+            if (transform) transform(row.data(), n, width);
+            for (size_t f = 0; f < files.size(); ++f) {
+              block.clear();
+              for (size_t j : chains[others[f]].second) block.insert(block.end(), row.begin() + j * width, row.begin() + (j + 1) * width);
+              fwrite(block.data(), sizeof(float), block.size(), files[f]);
+            }
+          }
+          for (size_t f = 0; f < files.size(); ++f) closeNpy(files[f], paths[f]);
+        }
+      };
+      if (savePair) writeNpyFromDevice<float>(npyPath(base + "_single_embeddings.npy"), t.single, { n, (size_t)t.Cs });
       if (saveEmbeddings) {
-        writeNpyFromDevice<float>(npyPath(base + "_single_embeddings.npy"), t.single, { n, (size_t)t.Cs });
         if (t.p16) writeNpyFromDevice<P16>(npyPath(base + "_pair_embeddings.npy"), t.pair, { n, n, (size_t)t.C });
         else writeNpyFromDevice<float>(npyPath(base + "_pair_embeddings.npy"), t.pair, { n, n, (size_t)t.C });
       }
-      if (saveDistogram) {
+      if (saveInterchainEmbeddings) {
+        if (t.p16) writeBlocks("pair_embeddings", reinterpret_cast<const P16*>(t.pair), t.C, true);
+        else writeBlocks("pair_embeddings", t.pair, t.C, true);
+      }
+      if (saveDisto) {
         int bins = (int)M.meta("trunk.distogram.bins");
         float* logits = scratch<float>("disto.logits", n * n * bins);
         distogram(t, logits);
         // Keep the original host softmax, overlapping the next slab's copy with this one.
-        writeNpyFromDevice<float>(npyPath(base + "_distogram.npy"), logits, { n, n, (size_t)bins }, STREAM,
-            [](float* p, size_t rows, size_t width) {
-              const int nb = (int)width;
-              for (size_t q = 0; q < rows; ++q) {
-                float* r = p + q * nb; float mx = r[0];
-                for (int b = 1; b < nb; ++b) mx = std::max(mx, r[b]);
-                double sum = 0; for (int b = 0; b < nb; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
-                for (int b = 0; b < nb; ++b) r[b] = (float)(r[b] / sum);
-              }
-            });
+        void (*softmax)(float*, size_t, size_t) = [](float* p, size_t rows, size_t width) {
+          const int nb = (int)width;
+          for (size_t q = 0; q < rows; ++q) {
+            float* r = p + q * nb; float mx = r[0];
+            for (int b = 1; b < nb; ++b) mx = std::max(mx, r[b]);
+            double sum = 0; for (int b = 0; b < nb; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
+            for (int b = 0; b < nb; ++b) r[b] = (float)(r[b] / sum);
+          }
+        };
+        if (saveDistogram) writeNpyFromDevice<float>(npyPath(base + "_distogram.npy"), logits, { n, n, (size_t)bins }, STREAM, softmax);
+        if (saveInterchainDistogram) writeBlocks("distogram", logits, bins, false, softmax);
       }
     }
     // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
@@ -3567,10 +3626,11 @@ static int foldMain(int argc, char** argv) {
     const auto seeds0 = seedsArg;
     const std::string frames0 = framesDir;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram;
+    const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
     const bool fast0 = fast, diff0 = DIFF_HALF, atom0 = ATOM_HALF, conf0 = CONF_HALF, tf320 = F32_TF32;
     inputs = {first, again}; outs = {firstOut, "/dev/null"};
     recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
-    framesDir.clear(); saveEmbeddings = saveDistogram = false;     // (the pass streams and saves nothing)
+    framesDir.clear(); saveEmbeddings = saveDistogram = saveInterchainEmbeddings = saveInterchainDistogram = false;     // (the pass streams and saves nothing)
     // ...in float32 by default: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
     // f16 products) moved it ~5% from genuine Boltz-2's where the float32 trunk's is ~1% - streptavidin-biotin over six
     // conformer draws, log10 IC50 -0.50..-0.63 float32 against -0.27..+0.70 fast; genuine -0.51..-0.59 over six draws,
@@ -3582,6 +3642,7 @@ static int foldMain(int argc, char** argv) {
     auto restore = [&] {
       recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0;
+      saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
       fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
       inputs = {first}; outs = {firstOut}; out = firstOut;
       done = affinityDone;
@@ -3629,6 +3690,7 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const auto confidence0 = confidenceMode;
     const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
+    const bool interEmbeddings0 = saveInterchainEmbeddings, interDistogram0 = saveInterchainDistogram;
     const std::string loadPair0 = loadPairPath, loadSingle0 = loadSinglePath;
     const std::string msaDraw0 = MSA_DRAW;
     // 🔴 THE SERVER'S OWN --seed IS AN EXPLICIT SEED, AND AN EXPLICIT SEED WINS OVER A JOB'S modelSeeds - as a cold
@@ -3642,6 +3704,7 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       confidenceSeen = false; confidenceMode = confidence0;
       saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
+      saveInterchainEmbeddings = interEmbeddings0; saveInterchainDistogram = interDistogram0;
       loadPairPath = loadPair0; loadSinglePath = loadSingle0;
       framesDir.clear(); affinityChain.clear(); fastAffinity = false;
       bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, jobNativeSampler = false, setR = false, setS = false, setSteps = false, setUpdate = false, setSchedule = false, setMsaDraw = false; seed = seedArg; seedsArg = seedsArg0;
@@ -3668,7 +3731,7 @@ static int foldMain(int argc, char** argv) {
           if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
         }
         else if (f == "--save-embeddings") saveEmbeddings = true;
-        else if (f == "--embeddings-only") { embeddingsOnly = true; saveEmbeddings = true; }
+        else if (f == "--embeddings-only") embeddingsOnly = true;
         else if (f == "--pair-precision=fp32") pairFp32 = true;
         else if (!f.compare(0, 22, "--load-pair-embedding=")) {
           if (f.size() == 22) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
@@ -3679,6 +3742,8 @@ static int foldMain(int argc, char** argv) {
           loadSinglePath = f.substr(24);
         }
         else if (f == "--save-distogram") saveDistogram = true;
+        else if (f == "--save-interchain-embeddings") saveInterchainEmbeddings = true;
+        else if (f == "--save-interchain-distogram") saveInterchainDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (f == "--fast-affinity") fastAffinity = true;
         else if (!f.compare(0, 11, "--affinity=")) affinityChain = f.substr(11);
@@ -3692,6 +3757,7 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
+      if (embeddingsOnly && !saveInterchainEmbeddings) saveEmbeddings = true;     // (as the command's above)
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR || cmdSetR, setS || cmdSetS, setSteps || cmdSetSteps, recycles, samples, steps)) return 1;
