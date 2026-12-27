@@ -161,6 +161,20 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   int F = (int)M.meta(E + "singleInputChannels"), Cs = (int)M.meta(E + "singleChannels"), C = (int)M.meta(E + "pairChannels");
   if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); lfExit(1); }
   size_t pairs = (size_t)n * n;
+  // the seven roles' counts, each matrix's first pair and a token's rank among its role's: the pairs are sorted from these on the card
+  // (sorting n^2 of them here and sending them up kept it waiting). Checked before any kernel reads through them
+  constexpr int NK = DDE_ROLES * DDE_ROLES;
+  const int *hr = M.i("structural.role"), *hp = M.i("structural.parent");
+  if (n <= 0 || pairs > (size_t)INT_MAX || M.len("structural.role") < (size_t)n || M.len("structural.parent") < (size_t)n)
+    lfFailJob("the structural tokens (" + std::to_string(n) + ") do not fit their roles and parents");
+  std::vector<int> table(DDE_ROLES + NK + 1 + (size_t)n, 0);
+  int *count = table.data(), *start = count + DDE_ROLES, *rank = start + NK + 1;
+  for (int i = 0; i < n; ++i) {
+    if (hr[i] < 0 || hr[i] >= DDE_ROLES || hp[i] < 0 || hp[i] >= nRes)
+      lfFailJob("structural token " + std::to_string(i) + ": role " + std::to_string(hr[i]) + ", parent " + std::to_string(hp[i]) + " of " + std::to_string(nRes));
+    rank[i] = count[hr[i]]++;
+  }
+  for (int k = 0; k < NK; ++k) start[k + 1] = start[k] + count[k / DDE_ROLES] * count[k % DDE_ROLES];
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
   // s_inputs and the single
@@ -182,16 +196,6 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   structuralTap("expander.single", s.single, n, Cs);
   // the pair: each structural pair through the matrix its two roles name (49 of them), as one
   // GEMM per matrix over the pairs sorted by it
-  const int* hr = M.i("structural.role");
-  // (the order made on the card from the seven roles' counts: sorting its n^2 pairs here and sending them up kept the card waiting)
-  constexpr int NK = DDE_ROLES * DDE_ROLES;
-  std::vector<int> table(DDE_ROLES + NK + 1 + (size_t)n, 0);      // [tokens of each role | each matrix's first pair | a token's rank in its role]
-  int *count = table.data(), *start = count + DDE_ROLES, *rank = start + NK + 1;
-  for (int i = 0; i < n; ++i) {
-    if (hr[i] < 0 || hr[i] >= DDE_ROLES) lfFailJob("structural token " + std::to_string(i) + " has role " + std::to_string(hr[i]) + " of " + std::to_string(DDE_ROLES));
-    rank[i] = count[hr[i]]++;
-  }
-  for (int k = 0; k < NK; ++k) start[k + 1] = start[k] + count[k / DDE_ROLES] * count[k % DDE_ROLES];
   int* dOrder = scratch<int>("st.order", pairs);
   int* dTable = scratch<int>("st.table", table.size());
   CK(cudaMemcpyAsync(dTable, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
