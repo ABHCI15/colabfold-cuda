@@ -562,6 +562,9 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
+#if LF_FG2R_SM86
+    if (LF_FA2_A16) fg2r86::warm();
+#endif
 #if LF_FLASH80_64K
     flash80_64k::warm();
 #endif

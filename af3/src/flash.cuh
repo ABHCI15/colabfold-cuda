@@ -11,6 +11,29 @@
 #include "common.cuh"
 #include <cstdint>
 #include "fg2rl2.h"
+#include "fg2r86.h"
+#if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
+template <class OT>
+inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, OT* out,
+                               int n, int heads, size_t rows, float scale, const float* qBias,
+                               size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
+  else {
+    if (ccOf() != 86 || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
+      return false;
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
+    if (qBias && ((uintptr_t)qBias & 3u)) return false;
+    if (!fitsSmem(fg2r86::SMEM)) return false;
+    if (!fg2r86::ready(capturingNow())) return false;
+    if constexpr (std::is_same_v<OT, half>)
+      fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    else
+      fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    return true;
+  }
+}
+#endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4048,6 +4071,14 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     }
     // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
+#if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
+      if (LF_FA2_A16) {
+        const size_t W = (size_t)heads * D;
+        if (flashGrid2RSm86Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                     (size_t)n * 4 * W, 4 * W, (size_t)n * W, W, n >= 3500 ? 4 : FA2_SW_SMALL))
+          return;
+      }
+#endif
       if (flash2RA16()) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         {
@@ -4548,6 +4579,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // 2,048 33.9 / 31.9, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 / 1.8e-3 at 256 to 3.7e-3 at 4,096
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
+#if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
+      if (LF_FA2_A16 && flashGrid2RSm86Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                               rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
+        return true;
+#endif
       if (flash2RA16()) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
