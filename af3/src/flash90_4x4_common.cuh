@@ -26,9 +26,15 @@ FL90_DEVI void mmaOL_H4(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, u
                  "+r"(l[0]), "+r"(l[1])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+#ifndef LF_FL8_4X4_TAILS
+#define LF_FL8_4X4_TAILS 0
+#endif
 FL90_DEVI uint32_t foldBpv8(uint32_t c) {
+  // In units of 2^-24, use the half exponent bias instead of the e4m3
+  // bias when packing via half. Both encode the same weight at d = 0.
+  constexpr uint32_t bias = LF_FL8_4X4_TAILS ? 0x00800080u : 0x00400040u;
   uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00400040u));
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(bias));
   return b;
 }
 FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
@@ -36,10 +42,20 @@ FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b));
   return r;
 }
-FL90_DEVI uint32_t prmt6420(uint32_t a, uint32_t b) {
+FL90_DEVI uint32_t packPV8(uint32_t a, uint32_t b) {
+#if LF_FL8_4X4_TAILS
+  // d = score - center. The low byte of each lane is max(0, rn(128 + 8*d)).
+  // Shift the three mantissa bits into half position, then let cvt round
+  // subnormals (d = -8, -9, -10 give 4, 2, 1). Normal bytes are unchanged.
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(lo) : "r"((a & 0x00ff00ffu) << 7));
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(hi) : "r"((b & 0x00ff00ffu) << 7));
+  return uint32_t(lo) | (uint32_t(hi) << 16);
+#else
   uint32_t r;
   asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b));
   return r;
+#endif
 }
 FL90_DEVI void mmaOL_H8(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 "
@@ -503,10 +519,10 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
   for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
-    w[2] = (N >= 32) ? prmt6420(S[4], S[6]) : 0u; w[3] = (N >= 32) ? prmt6420(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? prmt6420(S[8], S[10]) : 0u; w[5] = (N >= 48) ? prmt6420(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? prmt6420(S[12], S[14]) : 0u; w[7] = (N >= 64) ? prmt6420(S[13], S[15]) : 0u;
+    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
@@ -702,10 +718,10 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
   for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
-    w[2] = (N >= 32) ? prmt6420(S[4], S[6]) : 0u; w[3] = (N >= 32) ? prmt6420(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? prmt6420(S[8], S[10]) : 0u; w[5] = (N >= 48) ? prmt6420(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? prmt6420(S[12], S[14]) : 0u; w[7] = (N >= 64) ? prmt6420(S[13], S[15]) : 0u;
+    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
@@ -786,10 +802,10 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
   for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
-    w[2] = (N >= 32) ? prmt6420(S[4], S[6]) : 0u; w[3] = (N >= 32) ? prmt6420(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? prmt6420(S[8], S[10]) : 0u; w[5] = (N >= 48) ? prmt6420(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? prmt6420(S[12], S[14]) : 0u; w[7] = (N >= 64) ? prmt6420(S[13], S[15]) : 0u;
+    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
