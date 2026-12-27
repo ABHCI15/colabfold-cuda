@@ -55,6 +55,9 @@
 #ifndef LF_GRID80_F16
 #define LF_GRID80_F16 1
 #endif
+#ifndef LF_GRID80_I8_SM89
+#define LF_GRID80_I8_SM89 0
+#endif
 
 namespace grid80 {
 
@@ -264,7 +267,7 @@ gridInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     half* __restrict__ qkvgOut, half* __restrict__ bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
                     uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C multiple of 64");
   constexpr int KS = C / 32, KC = C / 64;
   constexpr int WARP_X = 16 * C;
@@ -699,7 +702,7 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
                   const uint8_t* __restrict__ packedW, half* __restrict__ bias,
                   int n, int stride, int heads, int Wd, bool swapBias,
                   uint32_t q0, uint32_t count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");
   constexpr int KS = C / 32;
   constexpr int WARP_X = 16 * C;
@@ -1181,6 +1184,11 @@ inline bool eligibleAmpereCard() {
   return ok;
 }
 
+inline bool eligibleI8Card() {
+  static const bool ok = bf16Kernels() && ((LF_GRID80_I8 && ccOf() >= 80 && ccOf() < 89) || (LF_GRID80_I8_SM89 && ccOf() == 89));
+  return ok;
+}
+
 template <class Fn>
 inline void runPackSafe(Fn fn) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -1273,8 +1281,10 @@ inline bool i8Fills(int C, size_t pairs) {
 }
 
 inline bool canRunI8(int C, int Wd, int heads, size_t pairs) {
-#if LF_GRID80_I8
-  if (!eligibleAmpereCard() || !int8Asked() || !PAIR16) return false;
+#if LF_GRID80_I8 || LF_GRID80_I8_SM89
+  const bool modeOk = (ccOf() == 89) ? (LF_GRID80_I8_SM89 && fp8Tensor() && !lfmath::allowApprox())
+                                     : (LF_GRID80_I8 && int8Asked());
+  if (!eligibleI8Card() || !modeOk || !PAIR16) return false;
   if (!width(C) || heads < 1 || heads > 16 || Wd <= 0 || (Wd & 31) != 0) return false;
   if (pairs == 0 || pairs > (size_t)UINT32_MAX - 256u) return false;
   return i8Fills(C, pairs);
@@ -1300,7 +1310,7 @@ inline const uint8_t* lookupPackedI8W(const std::string& pre, int Wd, int heads)
 // never exceeds max(old, new)). Refused allocation is fatal OOM — never silently falls back to a
 // differently-rounded path based on fluctuating free VRAM or cold half mirrors.
 inline bool preparePackedI8(const std::string& reqPre, int reqC, int reqWd, int reqHeads) {
-#if LF_GRID80_I8
+#if LF_GRID80_I8 || LF_GRID80_I8_SM89
   I8_CACHE.ensureHook();
   if (capturingNow()) return false;
 
@@ -1425,10 +1435,11 @@ inline bool ensureI8Attr() {
     const cudaError_t e2 = cudaFuncGetAttributes(&b0, (gridBiasI8Tail80K<C, __nv_bfloat16, false>));
     const cudaError_t e3 = cudaFuncGetAttributes(&b1, (gridBiasI8Tail80K<C, __nv_bfloat16, true>));
 #endif
-    const bool ok = (e0 == cudaSuccess && a0.ptxVersion >= 80 && a0.ptxVersion < 89) &&
-                    (e1 == cudaSuccess && a1.ptxVersion >= 80 && a1.ptxVersion < 89) &&
-                    (e2 == cudaSuccess && b0.ptxVersion >= 80 && b0.ptxVersion < 89) &&
-                    (e3 == cudaSuccess && b1.ptxVersion >= 80 && b1.ptxVersion < 89);
+    const bool sm89 = (ccOf() == 89);
+    auto ptxOk = [sm89](cudaError_t e, const cudaFuncAttributes& a) {
+      return e == cudaSuccess && (sm89 ? (a.ptxVersion >= 89) : (a.ptxVersion >= 80 && a.ptxVersion < 89));
+    };
+    const bool ok = ptxOk(e0, a0) && ptxOk(e1, a1) && ptxOk(e2, b0) && ptxOk(e3, b1);
     if (!ok) {
       cudaGetLastError();
       state = -1;
@@ -1498,7 +1509,7 @@ inline bool prepareI8Width(const std::string& pre, int Wd, int heads, bool tr) {
 }
 
 inline bool prepareI8(const std::string& pre, int C, int Wd, int heads, size_t pairs, bool tr) {
-#if LF_GRID80_I8
+#if LF_GRID80_I8 || LF_GRID80_I8_SM89
   if (!canRunI8(C, Wd, heads, pairs)) return false;
   switch (C) {
     case 256: return prepareI8Width<256>(pre, Wd, heads, tr);
@@ -1533,7 +1544,7 @@ inline void runI8Width(const float* pair, const std::string& pre, const float* g
 inline void runI8(const float* pair, const std::string& pre, const float* gateBias,
                   half* qkvgOut, half* bias, int n, int C, int stride, int heads, int Wd,
                   bool tr, bool biasSwap, size_t q0, size_t count, size_t w0, size_t w1) {
-#if LF_GRID80_I8
+#if LF_GRID80_I8 || LF_GRID80_I8_SM89
   switch (C) {
     case 256: runI8Width<256>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
     case 320: runI8Width<320>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
