@@ -137,10 +137,13 @@ includes() {
 # sources changed - g++, the host's only compiler need
 # (and every header those reach outside that folder: cpp/structure.h, rfd4p's cif.h)
 mapfile -t host_files < <(includes "$here"/cpp/featurise/*.cpp)
-fstamp="$(cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp ${host_files[@]+"${host_files[@]}"} | sha256sum | cut -c1-16)"
+# (--define reaches the featurisers too - a host switch such as LF_BOLTZ2_FORCE is read in cpp/featurise - so the
+#  stamp carries the defines as the ports' does through $define_key, or a second build with other defines would keep
+#  the first one's binary)
+fstamp="$( { cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp ${host_files[@]+"${host_files[@]}"}; printf '%s\0' ${defines[@]+"${defines[@]}"}; } | sha256sum | cut -c1-16)"
 fbin="$here/cpp/featurise/featurise"
 if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
+  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
     && : > "$fbin.stamp" && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
     || { echo "FAILED the featurisers" >> "$log"; exit 1; } ) &
   pids+=($!)
@@ -151,7 +154,7 @@ sobj="$here/cpp/featurise/standalone.o"
 spid=""
 if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   rm -f "$sobj.stamp" || { wait; exit 1; }
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$here/cpp/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
+  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$here/cpp/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
     && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
     || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; } ) &
   spid=$!; pids+=("$spid")
