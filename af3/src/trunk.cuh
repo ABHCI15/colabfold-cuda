@@ -545,6 +545,18 @@ constexpr double CONF_FIT_TIMES = 1.19;
 // error before stage single": the scratch pages had taken the card's last free memory, not this line - common.cuh,
 // CARD_FREE_KEPT - and it folds since, in 558 s at OpenFold3's settings)
 constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.53, MOL1_FIT_TIMES = 1.97;
+#ifndef LF_TMPL_FEAT_CHUNK
+#define LF_TMPL_FEAT_CHUNK 1
+#endif
+#ifndef LF_FOLD_FITS_V2
+#define LF_FOLD_FITS_V2 1
+#endif
+#if LF_FOLD_FITS_V2
+// Under stays16 with LF_TMPL_FEAT_CHUNK=1, tmpl.features is capped at <=64 MiB instead of 432 B/pair,
+// and un-uploaded input model.bin (including template.<k>.*) is added via M.pendingInputBytes().
+// Keep !stays16 (--f32), non-chunked, and unfused paths on the conservative stock constants above.
+constexpr double PROTENIX2_STAY16_FIT_TIMES = 1.22, MOL1_STAY16_FIT_TIMES = 1.25;
+#endif
 // 🔴 ...AND THE WEIGHT CACHES THE FOLD MAKES AFTER IT IS ASKED: the modules build their half, bf16 and fused copies of
 // the weights on first use, so they are not yet held when the check measures free memory - the same bytes at every
 // length, by family. Measured on a 40 GB A100, from the trunk built to the fold's end at 512 and 1,024 tokens alike
@@ -574,6 +586,22 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
+#if LF_FOLD_FITS_V2
+  const bool tmplChunked = (LF_TMPL_FEAT_CHUNK != 0);
+  const bool protenix16 = stays16 && tmplChunked && M.flag("trunk.dialect.protenixScores");
+  const bool mol116 = stays16 && tmplChunked && M.flag("trunk.dialect.pairMixer") && blockedFused(n, C);
+  const double famPair = protenix16 ? PROTENIX2_STAY16_FIT_TIMES
+                       : mol116 ? MOL1_STAY16_FIT_TIMES
+                       : familyFitTimes();
+  const double famTok = (protenix16 || mol116) ? 1.0 : famPair;
+  double perPair = famPair * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
+                                              M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+  // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
+  const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
+  const double perToken = famTok * MSA_FIT_BYTES * msaRows;
+  const size_t tmplChunkBuf = (protenix16 || mol116) && M.flag("trunk.template.fused") ? (size_t(64) << 20) : 0;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + M.pendingInputBytes() + tmplChunkBuf;
+#else
   const double fam = familyFitTimes();
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
@@ -581,6 +609,7 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
   const double perToken = fam * MSA_FIT_BYTES * msaRows;
   const size_t keep = spareKept(t, 20) + pendingCacheBytes();
+#endif
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
   // (the longest n with perPair n^2 + perToken n within what is free)
