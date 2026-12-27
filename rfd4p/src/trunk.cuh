@@ -1096,6 +1096,8 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
         toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
       }
     }
+  } else {
+    emit("o/zInit", nullptr, 0);
   }
 
   CK(cudaMemsetAsync(t.s, 0, n * D * sizeof(float), STREAM));
@@ -1173,6 +1175,7 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
       if (last) {
         emit(("o/s" + std::to_string(i)).c_str(), t.s, n * D);
         if (hasPairTrack) emitPair("o/z" + std::to_string(i), z, pairs * P);
+        else emit(("o/z" + std::to_string(i)).c_str(), nullptr, 0);
       }
     }
   }
@@ -1194,6 +1197,7 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
   }
 
   if (hasPairTrack) emitPair("o/z", z, pairs * P);
+  else emit("o/z", nullptr, 0);
 
   // The insertion head: plain projections of s, no norm, logits q k^T / sqrt(D).
   if (wantInsertion && t.insertion && hasW(wn("nn.insertion_q_proj.weight")) && hasW(wn("nn.insertion_k_proj.weight"))) {

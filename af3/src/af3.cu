@@ -920,10 +920,23 @@ static int foldMain(int argc, char** argv) {
     ST_EAGER_LOOP = CUDART_VERSION >= 12040 && hopperKernels() && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() &&
                     !diffusion.multistep && !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1;
     cudaGraphExec_t trunkGraph = nullptr;
+    struct GraphExecGuard {
+      cudaGraphExec_t& g;
+      ~GraphExecGuard() noexcept {
+        if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+      }
+    } trunkGraphGuard{trunkGraph};
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
     const bool tapContacts = !framesDir.empty() && M.has("batch.contactClasses");
+    struct ContactTapGuard {
+      bool active = false;
+      ~ContactTapGuard() noexcept {
+        if (!active) return;
+        try { TAP().drain(); } catch (...) {}
+      }
+    } contactTapGuard{tapContacts};
     // chai-1 counts its recycles as TOTAL passes (chai-lab's num_trunk_recycles, af3-any-model's num_trunk_passes),
     // where AlphaFold 3's are passes after the first: the page's 3 is chai-lab's own default of 3 passes
     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
@@ -1028,7 +1041,7 @@ static int foldMain(int argc, char** argv) {
       afterPass(pass); if (converged(pass)) break;
     }
     TRI_PROD8.end();
-    if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
+    if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
@@ -1788,11 +1801,13 @@ static int foldMain(int argc, char** argv) {
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     std::string hostErr;
+    int hostCode = 1;
     for (auto& w : hostWork) {
       try { w.get(); }
-      catch (const std::exception& e) { if (hostErr.empty()) hostErr = e.what(); }
+      catch (const JobFailure& e) { if (hostErr.empty()) { hostErr = e.what(); hostCode = e.code; } }
+      catch (const std::exception& e) { if (hostErr.empty()) hostErr = std::string("Error: ") + e.what(); }
     }
-    if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
+    if (!hostErr.empty()) lfFailJob(hostErr, hostCode);
     if (retryGroup()) break;
     if (!kept && c0 + cn < runs.size()) kept = Kept{ bestScore, best, bestSeed, bestSS, ranking.size(), conf, x, bestContact, affinityX, affinityIptm, bestPath };
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
@@ -1832,6 +1847,7 @@ static int foldMain(int argc, char** argv) {
       }
     }
     trunkMs += ms(f0, f1);
+    if (contactTapGuard.active) { contactTapGuard.active = false; TAP().drain(); }   // (a contact map not written is this job's error)
     if (lastGroup && !pvOverflow && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);

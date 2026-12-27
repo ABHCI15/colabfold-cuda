@@ -128,7 +128,7 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
 // printf through it (af2/src/af2.cu). Elsewhere nothing reads it
 #ifndef LF_LOG_DECLARED
-namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
+namespace lfio { inline thread_local FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
 // 🔴 A FATAL ERROR ENDS THE PROCESS WITH _exit, AND A SERVED JOB'S .done SAYS SO FIRST. exit() runs the static
 // destructors and the CUDA runtime's teardown while other threads - a background weight upload, the frame tap, --multi's
@@ -4012,6 +4012,13 @@ struct AsyncTap {
       slots.push_back(sl);
     }
   }
+  static void propagateError(std::exception_ptr err) {
+    if (!err) return;
+    if (lfdone::failThrows || !lfdone::path.empty()) std::rethrow_exception(err);
+    try { std::rethrow_exception(err); }
+    catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); lfExit(e.code); }
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  }
   bool offer(const std::vector<std::pair<const void*, size_t>>& parts,
              std::function<void(const char*, const std::vector<size_t>&)> done) {
     {
@@ -4024,7 +4031,7 @@ struct AsyncTap {
           error = nullptr;
         }
       }
-      if (err) std::rethrow_exception(err);
+      propagateError(err);
     }
     size_t total = 0; std::vector<size_t> offsets;
     for (auto& p : parts) { offsets.push_back(total); total += (p.second + 255) / 256 * 256; }
@@ -4033,6 +4040,16 @@ struct AsyncTap {
       for (size_t j = 0; j < slots.size(); ++j) if (!slots[j].busy && slots[j].cap >= total) { k = (int)j; slots[j].busy = true; ++pending; break; } }
     if (k < 0) { ++dropped; return false; }
     Slot& sl = slots[k];
+    // a throw before the worker has the job gives the slot back, or every later drain() would wait for it for good (CODEX)
+    struct Rollback {
+      AsyncTap& tap; int slot; bool live = true;
+      ~Rollback() noexcept {
+        if (!live) return;
+        cudaStreamSynchronize(STREAM); cudaStreamSynchronize(tap.copy);
+        { std::lock_guard<std::mutex> lock(tap.mu); tap.slots[slot].busy = false; --tap.pending; }
+        tap.cv.notify_all();
+      }
+    } rollback{*this, k};
     for (size_t q = 0; q < parts.size(); ++q)
       CK(cudaMemcpyAsync(sl.dev + offsets[q], parts[q].first, parts[q].second, cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaEventRecord(sl.ready, STREAM));
@@ -4040,7 +4057,8 @@ struct AsyncTap {
     CK(cudaMemcpyAsync(sl.host, sl.dev, total, cudaMemcpyDeviceToHost, copy));
     CK(cudaEventRecord(sl.copied, copy));
     const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log, failThrows}); }   // (the offering thread's log)
+    Job job{k, std::move(offsets), std::move(done), lfio::log, failThrows};                                            // (the offering thread's log)
+    { std::lock_guard<std::mutex> lock(mu); queue.push_back(std::move(job)); rollback.live = false; }
     cv.notify_one();
     return true;
   }
@@ -4065,7 +4083,7 @@ struct AsyncTap {
       err = error;
       error = nullptr;
     }
-    if (err) std::rethrow_exception(err);
+    propagateError(err);
   }
   void loop() {
     for (;;) {
@@ -4077,11 +4095,17 @@ struct AsyncTap {
         skip = (error != nullptr); }
       Slot& sl = slots[job.slot];
       std::exception_ptr caught;
-      if (!skip) {
-        cudaError_t se = cudaEventSynchronize(sl.copied);     // (this thread waits; the fold does not)
+      cudaError_t se = cudaEventSynchronize(sl.copied);       // (this thread waits; the fold does not. After an error too:
+      if (!skip) {                                            // the slot is given back below, and its copy may still run)
         if (se != cudaSuccess) {
           caught = std::make_exception_ptr(JobFailure(std::string("AsyncTap CUDA error: ") + cudaGetErrorString(se)));
         } else {
+          struct WorkerTlsGuard {
+            ~WorkerTlsGuard() noexcept {
+              lfio::log = nullptr;
+              lfdone::failThrows = false;
+            }
+          } tlsGuard;
           lfio::log = job.log;                                // (its lines in the job's log: --multi's threads each have one)
           lfdone::failThrows = job.failThrows;
           try {
@@ -4089,8 +4113,6 @@ struct AsyncTap {
           } catch (...) {
             caught = std::current_exception();
           }
-          lfio::log = nullptr;
-          lfdone::failThrows = false;
         }
       }
       { std::lock_guard<std::mutex> lock(mu);

@@ -616,6 +616,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
+  struct ContactTapGuard {                       // (from the contact map's offer to the drain after the sampler, a failure included)
+    bool active = false;
+    ~ContactTapGuard() noexcept { if (active) try { TAP().drain(); } catch (...) {} }
+  } contactTapGuard{!FRAMES_DIR.empty() && !warm};
   // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
   const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
   const bool haveBins = givenBins && (opts.confidenceMode == lf::ConfidenceMode::Full || !FRAMES_DIR.empty());
@@ -721,6 +725,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
   if (EF2_ZS) { int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi); EF2_QLO = lo; EF2_QROWS = sh::storedRows(T, mg::RANK); }
   Denoiser dn = external ? Denoiser{} : makeDenoiser(T, A, z, sInputs, check);
+  struct DenoiserGuard {
+    Denoiser& dn;
+    bool owned = false;
+    ~DenoiserGuard() noexcept {
+      if (owned) { freeDenoiser(dn); owned = false; }
+    }
+  } dnGuard{dn, !external};
   // (a bf16 trunk pair waits in host memory through the sampler, which never reads it: the confidence head takes it
   // back, widened)
   bool shareKept = false; __nv_bfloat16* z16Kept = nullptr;
@@ -754,6 +765,14 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // written off the fold's path by the tap's thread
   std::vector<double> frameRef; double frameCentre[3] = {};
   std::vector<float> frameMask;
+  struct FrameHookGuard {
+    bool active = false;
+    ~FrameHookGuard() noexcept {
+      if (!active) return;
+      FRAME_HOOK = nullptr;
+      try { TAP().drain(); } catch (...) {}
+    }
+  } frameGuard{!FRAMES_DIR.empty() && !warm};
   if (!FRAMES_DIR.empty() && !warm) {
     frameMask = download(dn.atoms.ctx.mask, A);
     TAP().reserve(64, (size_t)A * 12);
@@ -796,9 +815,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   moreCoords = sampleBatch(dn, sampler, sampleSeeds, &stepsRun);
   if (profile) samplerTrace.stop(40);
   FRAME_HOOK = nullptr;
+  frameGuard.active = contactTapGuard.active = false;
   if (!FRAMES_DIR.empty()) TAP().drain();
   mem("sampler");
-  freeDenoiser(dn); if (tight) releaseScratch();
+  freeDenoiser(dn); dnGuard.owned = false; if (tight) releaseScratch();
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
   if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
