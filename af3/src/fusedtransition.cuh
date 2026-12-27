@@ -1167,8 +1167,8 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
     if (PAIR16 && TRANS_HEADS.arm && rows == TRANS_HEADS.rows && !TRANS_HEADS.made && (attr || !capturingNow())) {
       TRANS_HEADS.arm();
       constexpr int MINB = WARPS == 4 ? 3 : 1;
-      if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, __nv_bfloat16, NST, MINB, 16>), (int)smem); attr = true; }
-      fusedTransitionK<C, WARPS, RELU, MT, NC, __nv_bfloat16, NST, MINB, 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+      if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16>), (int)smem); attr = true; }
+      fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
         x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2, TRANS_HEADS.scale, TRANS_HEADS.offset, TRANS_HEADS.w, TRANS_HEADS.out);
       TRANS_HEADS.made = true;
       return;

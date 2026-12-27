@@ -956,6 +956,7 @@ static int foldMain(int argc, char** argv) {
     };
     auto trunkRoom = [&] {     // (after trunkMsa where there is a trunk: the room is what its MSA leaves)
       LEVERS.clear(); MEM_PHASE = "trunk";
+      TRANS_HEADS = {};      // (a served job that threw inside a block leaves it armed with its own buffers)
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
