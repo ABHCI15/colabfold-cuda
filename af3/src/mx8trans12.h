@@ -12,6 +12,9 @@
 #ifndef LF_MXFP8_TRANS_SM12
 #define LF_MXFP8_TRANS_SM12 1
 #endif
+#ifndef LF_MXFP8_TRANS_HEADS
+#define LF_MXFP8_TRANS_HEADS 1      // the kernel writes the single track's pair logits too, as the f16 one (LF_TRANS_HEADS); 0: lnHeadsK reads the pair again
+#endif
 #if LF_MXFP8_TRANS_SM12
 #include <cstdint>
 #include <cstddef>
@@ -22,6 +25,9 @@ namespace mx8tr12 {
 constexpr int C = 128, NC = 32;
 constexpr int STG = 12672;          // one NC=32 chunk image: W1a(4096) + W1b(4096) + W2(4096) + s1a/s1b/s2(384)
 constexpr size_t SMEM = 38016;      // NST=3 stages overlaid with 16,896 B LN & 16,384 B epilogue (<= 50,176 B -> 2 CTAs/SM!)
+constexpr int HEADS = 16;
+// the pair logits' LayerNorm and weight [C][HEADS] (lnHeadsK's), and where they go, [HEADS][rows]
+struct Heads { const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; };
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS for mx8Trans12K (verified via runtime probe launch-bound == 32),
 // AND raises dynamic SMEM for both P16 and float instantiations. Called once eagerly (never during capture).
@@ -32,7 +38,8 @@ bool ready();
 void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream);
 
 // Launches mx8Trans12K<PT>: x += SwiGLU(LN(x) W1) W2 (rows, C=128, I%32==0). Traps any non-finite LN/SwiGLU/acc to *ovf.
+// heads (a bf16 pair only): the rows' pair logits as well, lnHeadsK's bytes.
 void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const uint8_t* wimg,
-            size_t rows, int I, unsigned* pvOvf, cudaStream_t stream);
+            size_t rows, int I, unsigned* pvOvf, cudaStream_t stream, const Heads* heads = nullptr);
 }  // namespace mx8tr12
 #endif
