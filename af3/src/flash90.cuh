@@ -282,6 +282,9 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_FL64_2X2
 #define LF_FL64_2X2 1
 #endif
+#ifndef LF_FL64_2X2_ROT
+#define LF_FL64_2X2_ROT 1
+#endif
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 static inline bool d64v8Takes(int n, int heads) {
@@ -2697,7 +2700,17 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }
-      if (LF_FL64_2X2 && !p.noGate && sms >= 114 && qt1 >= 8 && (int)r >= 4) {
+      bool canHaccq2x2 = false;
+      uint32_t* pvOvf2x2 = nullptr;
+      if (LF_FL64_2X2 && !p.noGate && sms >= 114 && qt1 >= 7 && (int)r >= 4) {
+#ifdef LF_D16_PVOVF
+        pvOvf2x2 = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+        if (p.approx && !PV_HACC_OFF && !PV_HACC_HOLD) pvOvf2x2 = pvOvfDev();
+#endif
+        canHaccq2x2 = LF_FLASH64_PVHACC && p.approx && pvOvf2x2 != nullptr;
+      }
+      if (LF_FL64_2X2 && !p.noGate && sms >= 114 && (qt1 >= 8 || (LF_FL64_2X2_ROT && qt1 == 7 && canHaccq2x2)) && (int)r >= 4) {
         Params q = p;
         q.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 64, 64, 2 },
                         CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
@@ -2709,13 +2722,11 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         q.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                         n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
-#ifdef LF_D16_PVOVF
-        q.pvOvf = d16PvOvf();
-#elif !defined(LF_FLASH90_TU)
-        if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+        q.pvOvf = pvOvf2x2;
+#if !defined(LF_D16_PVOVF) && !defined(LF_FLASH90_TU)
+        if (pvOvf2x2) PV_HACC_USED = true;
 #endif
-        const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
-        launchStream64x2x2TU(q, true, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        launchStream64x2x2TU(q, true, canHaccq2x2, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }
       static const bool m64 = true;
