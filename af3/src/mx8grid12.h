@@ -16,6 +16,9 @@
 #ifndef LF_MXFP8_GRID_MIN_C
 #define LF_MXFP8_GRID_MIN_C 256
 #endif
+#ifndef LF_MXFP8_GRID_BIAS_SM12
+#define LF_MXFP8_GRID_BIAS_SM12 1
+#endif
 #if LF_MXFP8_GRID_SM12
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -60,5 +63,18 @@ bool launchGridInPair(int C, bool tr, const void* pairP16, const float* lnScale,
 bool launchGridOutTrChunk(int Wd, const void* g16P16, const CUtensorMap* tmW, const uint16_t* sfW,
                           void* pairP16, uint8_t* x8, uint16_t* sfX, int C, int n, size_t r0, size_t rows,
                           int rChunk, unsigned* ovf, cudaStream_t stream);
+
+#if LF_MXFP8_GRID_BIAS_SM12
+// Packs row-major half Wb[C, heads] -> transposed half WbT[hPad, C] (rows >= heads zeroed, hPad in {4, 8, 12, 16}).
+void packBiasWeights(const half* Wb, half* wbT, int C, int heads, int hPad, unsigned* ovf, cudaStream_t stream);
+
+// Fused wide gridIn from BF16 pair (whole-pair R == n): computes exact FP32-accum bias alongside MXFP8 x8/sfX
+// in a single pair read, then runs mx8GridInGemm2PK. Eliminates the separate lnNormHeadsK pass over pair.
+bool launchGridInPairBias(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                          const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
+                          const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                          uint8_t* x8, uint16_t* sfX, int n, int N, int Wd, int rChunk,
+                          unsigned* ovf, cudaStream_t stream);
+#endif
 }  // namespace mx8g12
 #endif

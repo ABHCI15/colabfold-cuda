@@ -280,6 +280,253 @@ lnQuantPairGridInK(const P16* pair, uint8_t* __restrict__ x8, uint16_t* __restri
 #endif
 }
 
+#if LF_MXFP8_GRID_BIAS_SM12
+// One-time bias weight packer: row-major half Wb[C, heads] -> transposed half wbT[hPad, C] (rows >= heads zeroed).
+static __global__ void __launch_bounds__(256)
+packBiasWeightsK(const half* __restrict__ Wb, half* __restrict__ wbT, int C, int heads, int hPad,
+                 unsigned* __restrict__ ovf) {
+#if MX8G12_DEV
+  const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int total = hPad * C;
+  if (idx >= total) return;
+  const int h = idx / C, c = idx - h * C;
+  if (h >= heads) {
+    wbT[idx] = __float2half(0.f);
+    return;
+  }
+  const half hv = Wb[(size_t)c * (size_t)heads + (size_t)h];
+  const float v = __half2float(hv);
+  if (!isfinite(v) && ovf) atomicExch(ovf, 1u);
+  wbT[idx] = isfinite(v) ? hv : __float2half(0.f);
+#else
+  (void)Wb; (void)wbT; (void)C; (void)heads; (void)hPad; (void)ovf;
+#endif
+}
+
+// Butterfly reduction of HMAX head accumulators in registers -> lane h (< HMAX) receives sum_over_warp(bAcc[h]).
+template <int HMAX>
+__device__ __forceinline__ float reduceBiasHeads(const float* bAcc, int lane) {
+  if constexpr (HMAX == 4) {
+    const bool b0 = (lane & 1) != 0;
+    float q0 = (b0 ? bAcc[1] : bAcc[0]) + __shfl_xor_sync(~0u, b0 ? bAcc[0] : bAcc[1], 1);
+    float q1 = (b0 ? bAcc[3] : bAcc[2]) + __shfl_xor_sync(~0u, b0 ? bAcc[2] : bAcc[3], 1);
+    const bool b1 = (lane & 2) != 0;
+    float myB = (b1 ? q1 : q0) + __shfl_xor_sync(~0u, b1 ? q0 : q1, 2);
+    myB += __shfl_xor_sync(~0u, myB, 4);
+    myB += __shfl_xor_sync(~0u, myB, 8);
+    myB += __shfl_xor_sync(~0u, myB, 16);
+    return myB;
+  } else if constexpr (HMAX == 8) {
+    const bool b0 = (lane & 1) != 0;
+    float q0 = (b0 ? bAcc[1] : bAcc[0]) + __shfl_xor_sync(~0u, b0 ? bAcc[0] : bAcc[1], 1);
+    float q1 = (b0 ? bAcc[3] : bAcc[2]) + __shfl_xor_sync(~0u, b0 ? bAcc[2] : bAcc[3], 1);
+    float q2 = (b0 ? bAcc[5] : bAcc[4]) + __shfl_xor_sync(~0u, b0 ? bAcc[4] : bAcc[5], 1);
+    float q3 = (b0 ? bAcc[7] : bAcc[6]) + __shfl_xor_sync(~0u, b0 ? bAcc[6] : bAcc[7], 1);
+    const bool b1 = (lane & 2) != 0;
+    float r0 = (b1 ? q1 : q0) + __shfl_xor_sync(~0u, b1 ? q0 : q1, 2);
+    float r1 = (b1 ? q3 : q2) + __shfl_xor_sync(~0u, b1 ? q2 : q3, 2);
+    const bool b2 = (lane & 4) != 0;
+    float myB = (b2 ? r1 : r0) + __shfl_xor_sync(~0u, b2 ? r0 : r1, 4);
+    myB += __shfl_xor_sync(~0u, myB, 8);
+    myB += __shfl_xor_sync(~0u, myB, 16);
+    return myB;
+  } else {
+    float myB = 0.f;
+#pragma unroll
+    for (int h = 0; h < HMAX; ++h) {
+      float s = bAcc[h];
+#pragma unroll
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      if (lane == h) myB = s;
+    }
+    return myB;
+  }
+}
+
+// Coalesced bias store epilogue for 8 warps (8 consecutive loc = blkLoc0 .. blkLoc0+7).
+// Uniform barrier: all 256 threads in the CTA execute __syncthreads() unconditionally.
+template <bool TR>
+__device__ __forceinline__ void storeCoalescedBias(const half* sB, half* __restrict__ biasOut,
+                                                   int heads, int n, int biasStride, bool biasSwap,
+                                                   size_t qBase, int blkLoc0, int cnt) {
+  __syncthreads();
+  const int tid = (int)threadIdx.x;
+  const unsigned nu = (unsigned)n;
+  if (biasSwap == TR) {
+    const size_t idx0 = qBase + (size_t)blkLoc0;
+    const unsigned u0 = (unsigned)idx0, rl0 = u0 / nu, j0 = u0 - rl0 * nu;
+    const bool fast16B = (blkLoc0 + 8 <= cnt) && (j0 + 8u <= nu) && ((j0 & 7u) == 0u);
+    if (fast16B) {
+      if (tid < heads) {
+        half* dstB = biasOut + ((size_t)tid * (size_t)nu + (size_t)rl0) * (size_t)biasStride + j0;
+        *reinterpret_cast<uint4*>(dstB) = *reinterpret_cast<const uint4*>(sB + tid * 8);
+        if (biasStride > n && j0 + 8u == nu) {
+          for (int pk = n; pk < biasStride; ++pk) dstB[pk - j0] = __float2half(0.f);
+        }
+      }
+    } else {
+      const int h = tid >> 3, w = tid & 7;
+      if (h < heads && blkLoc0 + w < cnt) {
+        const size_t idxw = qBase + (size_t)(blkLoc0 + w);
+        const unsigned uw = (unsigned)idxw, rlw = uw / nu, jw = uw - rlw * nu;
+        half* dstB = biasOut + ((size_t)h * (size_t)nu + (size_t)rlw) * (size_t)biasStride;
+        dstB[jw] = sB[h * 8 + w];
+        if (biasStride > n && jw + 1u == nu) {
+          for (int pk = n; pk < biasStride; ++pk) dstB[pk] = __float2half(0.f);
+        }
+      }
+    }
+  } else {
+    const int h = tid >> 3, w = tid & 7;
+    if (h < heads && blkLoc0 + w < cnt) {
+      const size_t idxw = qBase + (size_t)(blkLoc0 + w);
+      const unsigned uw = (unsigned)idxw, rlw = uw / nu, jw = uw - rlw * nu;
+      const unsigned piw = TR ? jw : rlw, pjw = TR ? rlw : jw;
+      const unsigned biw = biasSwap ? pjw : piw, bjw = biasSwap ? piw : pjw;
+      half* dstB = biasOut + ((size_t)h * (size_t)nu + (size_t)biw) * (size_t)biasStride;
+      dstB[bjw] = sB[h * 8 + w];
+      if (biasStride > n && bjw + 1u == nu) {
+        for (int pk = n; pk < biasStride; ++pk) dstB[pk] = __float2half(0.f);
+      }
+    }
+  }
+}
+
+// Pass 1B+Bias (whole-pair R == n): Fused P16 pair -> 2-pass FP32 LN -> exact FP32-accum bias + bit-identical
+// MXFP8 x8/sfX. wbT[HMAX, C] halves stay L1-resident (<= 16 KB, zero SMEM weight reload, 0 B spills).
+// For HMAX in {12, 16}, a second pass (H2 = HMAX - 8 heads) reuses v0/v1 in registers (zero extra DRAM reads).
+template <int C, bool TR, int HMAX>
+static __global__ void __launch_bounds__(256, (C <= 320 && HMAX <= 8) ? 4 : ((C <= 320 && HMAX == 12) ? 3 : 2))
+lnQuantBiasPairGridInK(const P16* pair, uint8_t* __restrict__ x8, uint16_t* __restrict__ sfX,
+                       const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                       const half* __restrict__ wbT, half* __restrict__ biasOut,
+                       int heads, int n, int biasStride, bool biasSwap, float biasScale,
+                       size_t qBase, int cnt, int cntPad, unsigned* __restrict__ ovf) {
+#if MX8G12_DEV
+  constexpr int NK64 = C / 64;
+  constexpr int H1 = HMAX <= 8 ? HMAX : 8;
+  constexpr int H2 = HMAX > 8 ? (HMAX - 8) : 0;
+  __shared__ __align__(16) half sB[HMAX * 8];
+  const int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+  const int blkLoc0 = (int)(blockIdx.x * 8);
+  const int loc = blkLoc0 + warp;
+  bool badWarp = false;
+
+  if (loc < cnt) {
+    const size_t idx = qBase + (size_t)loc;
+    size_t srcRow;
+    if constexpr (!TR) {
+      srcRow = idx;
+    } else {
+      const unsigned u = (unsigned)idx, nu = (unsigned)n;
+      const unsigned rl = u / nu, j = u - rl * nu;
+      srcRow = (size_t)j * (size_t)n + (size_t)rl;
+    }
+    const uint32_t* xp = reinterpret_cast<const uint32_t*>(pair + srcRow * (size_t)C);
+    float v0[NK64], v1[NK64], sum = 0.f;
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const uint32_t raw = ldCsU32(xp + kb * 32 + lane);
+      const float2 f = p2f(*reinterpret_cast<const P162*>(&raw));
+      badWarp |= !(isfinite(f.x) && isfinite(f.y));
+      v0[kb] = f.x; v1[kb] = f.y;
+      sum += f.x + f.y;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+    const float mean = sum * (1.f / (float)C);
+    float var = 0.f;
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const float d0 = v0[kb] - mean, d1 = v1[kb] - mean;
+      v0[kb] = d0; v1[kb] = d1;
+      var = fmaf(d0, d0, var);
+      var = fmaf(d1, d1, var);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+    badWarp |= !(isfinite(mean) && isfinite(var));
+    const float inv = (var == 0.f && isfinite(mean)) ? rsqrtf(1e-5f) : rsqrtf(var * (1.f / (float)C) + 1e-5f);
+
+    float bAcc[H1];
+#pragma unroll
+    for (int h = 0; h < H1; ++h) bAcc[h] = 0.f;
+
+    uint8_t* dstRow = x8 + (size_t)loc * (size_t)C;
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const int c = kb * 64 + lane * 2;
+      const float2 s2 = __ldg(reinterpret_cast<const float2*>(lnScale + c));
+      const float2 o2 = __ldg(reinterpret_cast<const float2*>(lnOffset + c));
+      const float y0 = fmaf(v0[kb] * inv, s2.x, o2.x);
+      const float y1 = fmaf(v1[kb] * inv, s2.y, o2.y);
+      badWarp |= !(isfinite(y0) && isfinite(y1));
+#pragma unroll
+      for (int h = 0; h < H1; ++h) {
+        const __half2 wh = __ldg(reinterpret_cast<const __half2*>(wbT + h * C + c));
+        const float2 wf = __half22float2(wh);
+        bAcc[h] = fmaf(y0, wf.x, fmaf(y1, wf.y, bAcc[h]));
+      }
+      float m = fmaxf(fabsf(y0), fabsf(y1));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 8));
+      const uint32_t code = ue8m0Of(m);
+      const float invS = ue8m0Inv(code);
+      const uint32_t q16 = e4x2(y0 * invS, y1 * invS);
+      const uint32_t peer = __shfl_xor_sync(~0u, q16, 1);
+      if ((lane & 1) == 0) *reinterpret_cast<uint32_t*>(dstRow + c) = q16 | (peer << 16);
+      const uint32_t c0 = __shfl_sync(~0u, code, 0), c1 = __shfl_sync(~0u, code, 16);
+      if (lane == 0) sfX[(size_t)kb * cntPad + loc] = (uint16_t)(c0 | (c1 << 8));
+    }
+    const float myB = reduceBiasHeads<H1>(bAcc, lane);
+    const int hLim = heads < H1 ? heads : H1;
+    if (lane < hLim) {
+      const float sb = biasScale * myB;
+      const half hb = __float2half(sb);
+      badWarp |= !isfinite(__half2float(hb));
+      sB[lane * 8 + warp] = hb;
+    }
+    if constexpr (H2 > 0) {
+#pragma unroll
+      for (int h = 0; h < H2; ++h) bAcc[h] = 0.f;
+#pragma unroll
+      for (int kb = 0; kb < NK64; ++kb) {
+        const int c = kb * 64 + lane * 2;
+        const float2 s2 = __ldg(reinterpret_cast<const float2*>(lnScale + c));
+        const float2 o2 = __ldg(reinterpret_cast<const float2*>(lnOffset + c));
+        const float y0 = fmaf(v0[kb] * inv, s2.x, o2.x);
+        const float y1 = fmaf(v1[kb] * inv, s2.y, o2.y);
+#pragma unroll
+        for (int h = 0; h < H2; ++h) {
+          const __half2 wh = __ldg(reinterpret_cast<const __half2*>(wbT + (8 + h) * C + c));
+          const float2 wf = __half22float2(wh);
+          bAcc[h] = fmaf(y0, wf.x, fmaf(y1, wf.y, bAcc[h]));
+        }
+      }
+      const float myB2 = reduceBiasHeads<H2>(bAcc, lane);
+      if (lane < H2 && 8 + lane < heads) {
+        const float sb = biasScale * myB2;
+        const half hb = __float2half(sb);
+        badWarp |= !isfinite(__half2float(hb));
+        sB[(8 + lane) * 8 + warp] = hb;
+      }
+    }
+  } else if (loc < cntPad && lane == 0) {
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) sfX[(size_t)kb * cntPad + loc] = 0x7F7Fu;
+  }
+  storeCoalescedBias<TR>(sB, biasOut, heads, n, biasStride, biasSwap, qBase, blkLoc0, cnt);
+  if (__any_sync(~0u, badWarp) && lane == 0 && ovf) atomicExch(ovf, 1u);
+#else
+  (void)pair; (void)x8; (void)sfX; (void)lnScale; (void)lnOffset;
+  (void)wbT; (void)biasOut; (void)heads; (void)n; (void)biasStride; (void)biasSwap; (void)biasScale;
+  (void)qBase; (void)cnt; (void)cntPad; (void)ovf;
+#endif
+}
+#endif
+
 // Pass 2 (gridIn): 2-CTA/SM 128x128x64 2D-TMA SWIZZLE_64B MXFP8 GEMM -> half qkvgOut[prs, N] (+ optional gateBias).
 template <int K>
 static __global__ void __launch_bounds__(128, 2)
@@ -833,5 +1080,77 @@ bool launchGridOutTrChunk(int Wd, const void* g16P16, const CUtensorMap* tmW, co
     default:  return false;
   }
 }
+
+#if LF_MXFP8_GRID_BIAS_SM12
+void packBiasWeights(const half* Wb, half* wbT, int C, int heads, int hPad, unsigned* ovf, cudaStream_t stream) {
+  const int total = hPad * C;
+  if (total <= 0) return;
+  packBiasWeightsK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(Wb, wbT, C, heads, hPad, ovf);
+}
+
+template <int C, bool TR, int HMAX>
+static bool launchInPairBiasW(const P16* pair, const float* lnScale, const float* lnOffset,
+                              const CUtensorMap& tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
+                              const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                              uint8_t* x8, uint16_t* sfX, int n, int N, int Wd, int rChunk,
+                              unsigned* ovf, cudaStream_t st) {
+  const size_t prs = (size_t)n * (size_t)n;
+  if (prs == 0) return true;
+  const int fullCnt = (int)std::min<size_t>((size_t)rChunk, prs);
+  const int tailCnt = (int)(prs % (size_t)rChunk);
+  CUtensorMap tmFull{}, tmTail{};
+  if (!encode2D(&tmFull, x8, C, fullCnt)) return false;
+  if (tailCnt > 0 && tailCnt != fullCnt) {
+    if (!encode2D(&tmTail, x8, C, tailCnt)) return false;
+  }
+  const int nT = (N + 127) >> 7;
+  for (size_t q0 = 0; q0 < prs; q0 += (size_t)rChunk) {
+    const int cnt = (int)std::min<size_t>((size_t)rChunk, prs - q0);
+    const int cntPad = (cnt + 127) & ~127;
+    const CUtensorMap& tmX = (cnt == fullCnt) ? tmFull : tmTail;
+    lnQuantBiasPairGridInK<C, TR, HMAX><<<(unsigned)((cntPad + 7) / 8), 256, 0, st>>>(
+        pair, x8, sfX, lnScale, lnOffset, wbT, biasOut, heads, n, biasStride, biasSwap, biasScale,
+        q0, cnt, cntPad, ovf);
+    mx8GridInGemm2PK<C><<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, SMEM, st>>>(
+        tmX, tmW, sfX, sfW, gateBias, qkvgOut, N, Wd, q0, cnt, cntPad, ovf);
+  }
+  return true;
+}
+
+bool launchGridInPairBias(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                          const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
+                          const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                          uint8_t* x8, uint16_t* sfX, int n, int N, int Wd, int rChunk,
+                          unsigned* ovf, cudaStream_t stream) {
+  if (!tmW || !wbT || !biasOut || heads <= 0 || heads > 16 || n <= 0) return false;
+  const P16* pair = reinterpret_cast<const P16*>(pairP16);
+  auto goH = [&](auto cTag, auto trTag) -> bool {
+    constexpr int CC = decltype(cTag)::value;
+    constexpr bool TRV = decltype(trTag)::value;
+    if (heads <= 4)
+      return launchInPairBiasW<CC, TRV, 4>(pair, lnScale, lnOffset, *tmW, sfW, gateBias, qkvgOut, wbT, biasOut,
+                                           heads, biasStride, biasSwap, biasScale, x8, sfX, n, N, Wd, rChunk, ovf, stream);
+    if (heads <= 8)
+      return launchInPairBiasW<CC, TRV, 8>(pair, lnScale, lnOffset, *tmW, sfW, gateBias, qkvgOut, wbT, biasOut,
+                                           heads, biasStride, biasSwap, biasScale, x8, sfX, n, N, Wd, rChunk, ovf, stream);
+    if (heads <= 12)
+      return launchInPairBiasW<CC, TRV, 12>(pair, lnScale, lnOffset, *tmW, sfW, gateBias, qkvgOut, wbT, biasOut,
+                                            heads, biasStride, biasSwap, biasScale, x8, sfX, n, N, Wd, rChunk, ovf, stream);
+    return launchInPairBiasW<CC, TRV, 16>(pair, lnScale, lnOffset, *tmW, sfW, gateBias, qkvgOut, wbT, biasOut,
+                                          heads, biasStride, biasSwap, biasScale, x8, sfX, n, N, Wd, rChunk, ovf, stream);
+  };
+  auto go = [&](auto cTag) -> bool {
+    return tr ? goH(cTag, std::true_type{}) : goH(cTag, std::false_type{});
+  };
+  switch (C) {
+    case 256: return go(std::integral_constant<int, 256>{});
+    case 320: return go(std::integral_constant<int, 320>{});
+    case 384: return go(std::integral_constant<int, 384>{});
+    case 448: return go(std::integral_constant<int, 448>{});
+    case 512: return go(std::integral_constant<int, 512>{});
+    default:  return false;
+  }
+}
+#endif
 }  // namespace mx8g12
 #endif

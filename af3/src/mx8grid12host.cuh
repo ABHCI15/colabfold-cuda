@@ -202,5 +202,99 @@ inline bool runGridOutTrChunk(const std::string& pre, const P16* g16, const half
   return ok;
 }
 
+#if LF_MXFP8_GRID_BIAS_SM12
+struct PackedBias {
+  half* wbT = nullptr;
+  const half* wSrc = nullptr;
+  int C = 0, heads = 0, hPad = 0;
+};
+
+inline const PackedBias* packedBiasWeights(const std::string& key, const half* Wb, int C, int heads, unsigned* ovf) {
+  static LF_TLS std::map<std::string, PackedBias> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) {
+        if (v.wbT) CK(cudaFree(v.wbT));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.wSrc == Wb && it->second.C == C && it->second.heads == heads)
+    return &it->second;
+  if (it != cache.end()) {
+    CaptureRelaxed scope;
+    if (it->second.wbT) CK(cudaFree(it->second.wbT));
+    cache.erase(it);
+  }
+  const int hPad = heads <= 4 ? 4 : (heads <= 8 ? 8 : (heads <= 12 ? 12 : 16));
+  PackedBias p{};
+  p.wSrc = Wb; p.C = C; p.heads = heads; p.hPad = hPad;
+  CK(keptMalloc(&p.wbT, (size_t)hPad * (size_t)C * sizeof(half)));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) {
+    packBiasWeights(Wb, p.wbT, C, heads, hPad, ovf, STREAM);
+    pdlMarkPack();
+  } else {
+    CaptureRelaxed scope;
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    packBiasWeights(Wb, p.wbT, C, heads, hPad, ovf, side);
+    CK(cudaStreamSynchronize(side));
+  }
+  return &(cache[key] = p);
+}
+
+inline bool canFuseBias(const std::string& pre, int C, int heads, int n, int stride, const half* bias) {
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
+  if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || heads <= 0 || heads > 16) return false;
+  if (n <= 0 || stride < n || (stride & 7) != 0 || !bias || (((uintptr_t)bias) & 15u) != 0) return false;
+  const std::string bp = pre + ".pairBiasProjection";
+  if (!hasW(bp) || lenW(bp) != (size_t)C * (size_t)heads) return false;
+  unsigned* ovf = nullptr;
+  if (!ensureReady(ovf)) return false;
+  return packedBiasWeights(pre + ".mx8gb12", Wh(bp), C, heads, ovf) != nullptr;
+}
+
+inline bool runGridInPairBias(const std::string& pre, const float* pair,
+                              const float* lnScale, const float* lnOffset,
+                              const half* Wqkvg, const float* gateBias, half* qkvgOut,
+                              const half* Wb, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                              int n, size_t rows, int C, int Wd, bool tr) {
+  const size_t prs = rows * (size_t)n;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
+  if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || Wd <= 0 || (4 * Wd) % 64 != 0) return false;
+  if (!pair || !lnScale || !lnOffset || !Wqkvg || !qkvgOut || !Wb || !biasOut) return false;
+  if (heads <= 0 || heads > 16 || n <= 0 || biasStride < n || (biasStride & 7) != 0) return false;
+  if (rows != (size_t)n || prs > (size_t)UINT32_MAX) return false;
+  if ((((uintptr_t)pair | (uintptr_t)qkvgOut | (uintptr_t)biasOut) & 15u) != 0) return false;
+  if ((((uintptr_t)lnScale | (uintptr_t)lnOffset) & 7u) != 0) return false;
+  if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
+  unsigned* ovf = nullptr;
+  if (!ensureReady(ovf)) return false;
+  const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
+  const PackedBias* pb = packedBiasWeights(pre + ".mx8gb12", Wb, C, heads, ovf);
+  if (!p || !pb) return false;
+
+  const int N = 4 * Wd;
+  const int rChunk = chunkRows(prs, C, N, false);
+  const int allocPad = (rChunk + 127) & ~127;
+  uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
+  uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
+  if ((((uintptr_t)x8) & 15u) != 0) return false;
+
+  const bool ok = launchGridInPairBias(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
+                                       pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                       x8, sfX, n, N, Wd, rChunk, ovf, STREAM);
+  if (ok) fl90::PV_HACC_USED = true;
+  return ok;
+}
+#endif
+
 }  // namespace mx8g12
 #endif
