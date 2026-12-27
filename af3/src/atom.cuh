@@ -1754,10 +1754,15 @@ inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& bl
   }
 #if LF_ATOM80 && LF_ATOM80_S5
   if (!atom80::useFq80(q1)) return false;
+  const bool allowUp = atom80::boltzW10Ready();
   for (size_t b = 0; b < blocks.size(); ++b) {
     const std::string B = E + ".blocks." + std::to_string(b);
     int I = C * 2; bool up; upGatedTransition1(B, C, I, up);
-    if (up || I < 32 || (I % 32) != 0 || !hasW(B + ".Transition2")) return false;
+    if (up) {
+      if (!allowUp || I < 16 || (I % 16) != 0 || !hasW(B + ".Transition2")) return false;
+    } else {
+      if (I < 32 || (I % 32) != 0 || !hasW(B + ".Transition2")) return false;
+    }
     if (blocks[b].chained && (!LF_ATOM80_CHAINED || !atom80::onAmpere())) return false;
   }
   return true;
@@ -1842,11 +1847,11 @@ inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCac
                           fq.next->qScale, fq.next->qShift, fq.next->kScale, fq.next->kShift,
                           Wh(fq.nextB + ".qProjection"), Wh(fq.nextB + ".gatingQuery"),
                           Wh(fq.nextB + ".kProjection"), Wh(fq.nextB + ".vProjection"),
-                          qg, qg + A * 2 * 128, (int)q1, I, fq.next->chained);
+                          qg, qg + A * 2 * 128, (int)q1, I, fq.next->chained, up);
     } else {
       atom80::runFfnLast80(act, gathered, bc.zg, bc.ffwScale, bc.ffwShift,
                            Wh(B + ".Transition2"), Wh(w1), Wh(B + ".ffwTransition2"), bc.tg, mask,
-                           act16Out, (int)q1, I, deferAdd);
+                           act16Out, (int)q1, I, deferAdd, up);
     }
     return;
   }
