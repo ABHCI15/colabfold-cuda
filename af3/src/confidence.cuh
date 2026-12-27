@@ -946,7 +946,9 @@ __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* 
       for (int lane = 0; lane < 32; ++lane) {
         const float v = __shfl_sync(0xffffffffu, x, lane);
         if (tid == 0 && (liveMask & (1u << lane))) {
-          const double dv = (double)v;
+          // (the build's fast math makes a plain cast flush a subnormal to zero before it is widened)
+          double dv;
+          asm("cvt.f64.f32 %0, %1;\n" : "=d"(dv) : "f"(v));
           st = __dadd_rn(st, dv);
           ++sc;
           if (interMask & (1u << lane)) {
