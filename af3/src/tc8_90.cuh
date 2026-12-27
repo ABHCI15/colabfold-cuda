@@ -532,6 +532,174 @@ inline CUtensorMap map3L544(const void* ptr, int np, int ldA, size_t csA, int C,
 inline bool contract400_1ctaLaunch(int np, size_t cs, int C, float alpha, const void* a, const void* b,
                                    void* p, int L, bool outE4M3, const float* dScale, bool warmOnly = false);
 
+
+// (#1144) Ping-pong FP8 contraction for np == 208 (193..208 tokens, e.g. L=200): 2 consumer WGs (m64n208k32.f32.e4m3.e4m3,
+// 232 regs, whole 64-row blocks, 7 k32 steps via two 128B-swizzled maps, stmatrix x4 SW128/SW32 TMA stores) + 1 producer WG
+// (384 threads, 0 C7520). Exact same FP8 contraction math as tc8::contractK, -36.8% fewer MACs. AF3_TC8_PP200=0 off.
+constexpr int PP8_NB = 208, PP8_KT = 2, PP8_NST = 4;
+constexpr int PP8_BT = PP8_NB * 128;                          // 26,624 B
+constexpr int PP8_BALL = PP8_KT * PP8_BT;                     // 53,248 B
+constexpr int PP8_AT = 64 * 128;                              // 8,192 B
+constexpr int PP8_CT = 64 * 64 * 2, PP8_CT4 = 64 * 16 * 2, PP8_CALL = 3 * PP8_CT + PP8_CT4;   // 26,624 B
+constexpr int PP8_OFFA = PP8_BALL;                            // 53,248
+constexpr int PP8_OFFC = PP8_OFFA + 2 * PP8_NST * PP8_AT;     // 118,784
+constexpr int PP8_OFFBAR = PP8_OFFC + 2 * PP8_CALL;           // 172,032
+constexpr int PP8_NBAR = 4 * PP8_NST + PP8_KT + 3;
+constexpr int PP8_SMEM = PP8_OFFBAR + PP8_NBAR * 8 + 1024;
+static_assert(PP8_SMEM <= 232448 && (PP8_BT % 1024) == 0 && (PP8_OFFC % 1024) == 0, "tc8::contractPP8K smem");
+struct ParamsPP8 { CUtensorMap ma, mb, mpA, mpC; int items, R, trig, order; float alpha; };
+#if LF_TC8
+TC8_DEVI void m208e0(float (&d)[104], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n208k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,%96,%97,%98,%99,%100,%101,%102,%103}, %104, %105, 0, 1, 1;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63]), "=f"(d[64]), "=f"(d[65]), "=f"(d[66]), "=f"(d[67]), "=f"(d[68]), "=f"(d[69]), "=f"(d[70]), "=f"(d[71]), "=f"(d[72]), "=f"(d[73]), "=f"(d[74]), "=f"(d[75]), "=f"(d[76]), "=f"(d[77]), "=f"(d[78]), "=f"(d[79]), "=f"(d[80]), "=f"(d[81]), "=f"(d[82]), "=f"(d[83]), "=f"(d[84]), "=f"(d[85]), "=f"(d[86]), "=f"(d[87]), "=f"(d[88]), "=f"(d[89]), "=f"(d[90]), "=f"(d[91]), "=f"(d[92]), "=f"(d[93]), "=f"(d[94]), "=f"(d[95]), "=f"(d[96]), "=f"(d[97]), "=f"(d[98]), "=f"(d[99]), "=f"(d[100]), "=f"(d[101]), "=f"(d[102]), "=f"(d[103]) : "l"(da), "l"(db));
+}
+TC8_DEVI void m208e1(float (&d)[104], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n208k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,%96,%97,%98,%99,%100,%101,%102,%103}, %104, %105, 1, 1, 1;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]) : "l"(da), "l"(db));
+}
+#endif
+__global__ void __launch_bounds__(384, 1) contractPP8K(const __grid_constant__ ParamsPP8 p) {
+#if LF_TC8
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + PP8_OFFBAR);
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  if (tid == 0) {
+    pfTmaps(&p.ma, &p.mb, &p.mpA, &p.mpC);
+    for (int i = 0; i < 4 * PP8_NST; ++i) barInit(bars + i, 1);
+    for (int i = 0; i < PP8_KT; ++i) barInit(bars + 4 * PP8_NST + i, 1);
+    barInit(bars + 4 * PP8_NST + PP8_KT, 2);
+    barInit(bars + 4 * PP8_NST + PP8_KT + 1, 1);
+    barInit(bars + 4 * PP8_NST + PP8_KT + 2, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  if (p.trig == 1) { PDL_TRIGGER(); }
+  if (wg == 2) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 256) {
+      uint64_t* bFull = bars + 4 * PP8_NST;
+      uint64_t* bFree = bFull + PP8_KT;
+      const uint32_t sB = su(smem), sA0 = su(smem + PP8_OFFA);
+      const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
+      const int nItems = (p.items - bid + gridN - 1) / gridN;
+      int slot[2] = {0, 0}, lap[2] = {0, 0}, cnt[2] = {0, 0};
+      for (int it = 0; it < nItems; ++it) {
+        const int c = bid + it * gridN;
+        if (it > 0) barWait(bFree, (uint32_t)((it - 1) & 1));
+        for (int pr = 0; 2 * pr < p.R; ++pr) {
+          for (int kt = 0; kt < PP8_KT; ++kt) {
+            if (pr == 0) {
+              barExpect(bFull + kt, PP8_BT);
+              tma3(sB + (uint32_t)(kt * PP8_BT), &p.mb, bFull + kt, kt * 128, 0, c);
+            }
+            for (int w = 0; w < 2; ++w) {
+              const int rb = 2 * pr + w;
+              if (rb >= p.R) continue;
+              uint64_t* aFull = bars + w * 2 * PP8_NST;
+              uint64_t* aEmpty = aFull + PP8_NST;
+              if (cnt[w] >= PP8_NST) barWait(aEmpty + slot[w], (uint32_t)((lap[w] - 1) & 1));
+              const uint32_t dst = sA0 + (uint32_t)((w * PP8_NST + slot[w]) * PP8_AT);
+              barExpect(aFull + slot[w], PP8_AT);
+              tma3(dst, &p.ma, aFull + slot[w], kt * 128, rb * 64, c);
+              ++cnt[w];
+              slot[w] = (slot[w] + 1 == PP8_NST) ? 0 : slot[w] + 1; lap[w] += (slot[w] == 0);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  const int w = wg, g = lane >> 2, q = lane & 3;
+  const bool lead = (wiw == 0 && lane == 0);
+  const uint32_t sB = su(smem), sA = su(smem + PP8_OFFA) + (uint32_t)(w * PP8_NST * PP8_AT);
+  uint8_t* myC = smem + PP8_OFFC + w * PP8_CALL;
+  uint64_t* aFull = bars + w * 2 * PP8_NST;
+  uint64_t* aEmpty = aFull + PP8_NST;
+  uint64_t* bFull = bars + 4 * PP8_NST;
+  uint64_t* bFree = bFull + PP8_KT;
+  uint64_t* turn = bFree + 1;
+  const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
+  const int nItems = (p.items - bid + gridN - 1) / gridN;
+  const float al = p.alpha;
+  int slot = 0, lap = 0, j = 0;
+  bool stored = false;
+  for (int it = 0; it < nItems; ++it) {
+    const int c = bid + it * gridN;
+    bool first = true;
+    for (int rb = w; rb < p.R; rb += 2) {
+      float d[104];
+      if (p.order) { if (w == 1) barWait(turn + 1, (uint32_t)(j & 1)); else if (j > 0) barWait(turn, (uint32_t)((j - 1) & 1)); }
+      if (first) barWait(bFull + 0, (uint32_t)(it & 1));
+      barWait(aFull + slot, (uint32_t)(lap & 1));
+      const uint32_t a0 = sA + (uint32_t)(slot * PP8_AT);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      m208e0(d, desc128(a0), desc128(sB));
+#pragma unroll
+      for (int ks = 1; ks < 4; ++ks) m208e1(d, desc128(a0 + ks * 32), desc128(sB + ks * 32));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      const int slot0 = slot;
+      slot = (slot + 1 == PP8_NST) ? 0 : slot + 1; lap += (slot == 0);
+      if (first) barWait(bFull + 1, (uint32_t)(it & 1));
+      barWait(aFull + slot, (uint32_t)(lap & 1));
+      const uint32_t a1 = sA + (uint32_t)(slot * PP8_AT);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+      for (int ks = 0; ks < 3; ++ks) m208e1(d, desc128(a1 + ks * 32), desc128(sB + PP8_BT + ks * 32));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      if (lead) barArrive(aEmpty + slot0);
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      if (lead) barArrive(aEmpty + slot);
+      slot = (slot + 1 == PP8_NST) ? 0 : slot + 1; lap += (slot == 0);
+      if (p.order && lead) barArrive(turn + (1 - w));
+      ++j;
+      first = false;
+      const bool lastOfItem = rb + 2 >= p.R;
+      if (lastOfItem && lead) barArrive(bFree);
+      if (p.trig == 2 && lastOfItem && it + 1 == nItems) { PDL_TRIGGER(); }
+#pragma unroll
+      for (int i = 0; i < 104; ++i) asm volatile("" : "+f"(d[i]) :: "memory");
+      if (stored && lead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+      {
+        const int L = 4 * g + q, mi = L & 7, mj = L >> 4;
+        const uint32_t row = (uint32_t)(16 * wiw + 8 * ((L >> 3) & 1) + mi);
+        const uint32_t cBase = su(myC);
+#pragma unroll
+        for (int jj0 = 0; jj0 < PP8_NB / 8; jj0 += 2) {
+          const int jj = jj0 + mj;
+          uint32_t addr;
+          if (jj0 < 24) addr = cBase + (uint32_t)((jj >> 3) * PP8_CT) + row * 128u + (uint32_t)(((jj & 7) ^ mi) << 4);
+          else addr = cBase + (uint32_t)(3 * PP8_CT) + row * 32u + (uint32_t)(((jj & 1) ^ (mi >> 2)) << 4);
+          float v[8];
+#pragma unroll
+          for (int e = 0; e < 8; ++e) v[e] = al * d[4 * jj0 + e];
+          const uint32_t r0 = packB(v[0], v[1]), r1 = packB(v[2], v[3]), r2 = packB(v[4], v[5]), r3 = packB(v[6], v[7]);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+        }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+      if (lead) {
+#pragma unroll
+        for (int bx = 0; bx < 3; ++bx)
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mpA), "r"(su(myC) + (uint32_t)(bx * PP8_CT)), "r"(64 * bx), "r"(rb * 64), "r"(c) : "memory");
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mpC), "r"(su(myC) + (uint32_t)(3 * PP8_CT)), "r"(192), "r"(rb * 64), "r"(c) : "memory");
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      stored = true;
+    }
+  }
+  if (lead) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+#endif
+}
+
 // p = alpha a b^T per channel, as triContractTN(fp8) - false where it does not apply (then cuBLASLt)
 // (L: the tokens, where the caller knows that rows of a and b from L up are padding - 0: every row is read)
 inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, int L = 0) {
@@ -628,6 +796,31 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   // was -0.40 ms of kernel time. contract544NK's maps, where it measured flat, stay with tc5a::map3 (256 B then, 128 B since
   // #932). AF3_TC8_L2P = 1 | 2 | 3: 64 | 128 | 256 B here (128 B at 200 on the SXM, 12-25: level, -0.08 +- 0.10 ms).
   static const int l2p = getenv("AF3_TC8_L2P") ? atoi(getenv("AF3_TC8_L2P")) : 0;
+  static const int envPP200 = getenv("AF3_TC8_PP200") ? atoi(getenv("AF3_TC8_PP200")) : 1;
+  static const int ordPP200 = getenv("AF3_TC8_PP200_ORD") ? atoi(getenv("AF3_TC8_PP200_ORD")) : 1;
+  if (envPP200 && np > 192 && np <= PP8_NB && (((uintptr_t)p & 15) == 0)) {
+    const int rowsPP = (envL8 && L > 192 && L < np) ? L : np;
+    const int pdrPP = (envLS && rowsPP < np) ? rowsPP : np;
+    const int pdcPP = std::min(np, (pdrPP + 15) / 16 * 16);
+    if (pdcPP >= 193 && pdrPP >= 193) {
+      ParamsPP8 q{};
+      const std::array<uint64_t, 3> dimsPP = { (uint64_t)np, (uint64_t)rowsPP, (uint64_t)C };
+      const std::array<uint64_t, 3> dimsP = { (uint64_t)pdcPP, (uint64_t)pdrPP, (uint64_t)C };
+      const std::array<uint64_t, 2> strP = { (uint64_t)np * 2, (uint64_t)cs * 2 };
+      q.ma = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dimsPP, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
+      q.mb = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dimsPP, str, { 128, (uint32_t)PP8_NB, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
+      q.mpA = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dimsP, strP, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
+      q.mpC = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dimsP, strP, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, l2p);
+      q.items = C; q.R = (rowsPP + 63) / 64; q.trig = getenv("AF3_TC8_PP200_TRIG") ? atoi(getenv("AF3_TC8_PP200_TRIG")) : (getenv("AF3_TC8_TRIG") ? atoi(getenv("AF3_TC8_TRIG")) : 2); q.order = ordPP200; q.alpha = alpha;
+      static const int sms = [] { int dev = 0, s = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+      static LF_TLS bool attrPP = false;
+      if (!attrPP) { smemAttrNamed(contractPP8K, (size_t)PP8_SMEM, "tc8::contractPP8K"); attrPP = true; }
+      const dim3 gr((unsigned)std::min(C, sms));
+      if (env == 2) contractPP8K<<<gr, 384, (size_t)PP8_SMEM, STREAM>>>(q);
+      else pdlLaunch(contractPP8K, gr, dim3(384), (size_t)PP8_SMEM, q);
+      return true;
+    }
+  }
   pr.ma = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
   pr.ma2 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, l2p);
   pr.mb = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);

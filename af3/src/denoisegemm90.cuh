@@ -545,12 +545,13 @@ __device__ __forceinline__ void dgStoreQg8AndCheck(uint8_t* dst, const uint32_t*
 
 // (claude #1070) one column slice of a tile: 32 * NG columns stored and checked like dgStoreAndCheck
 template <int NG>
-__device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int o, int row, int liveM) {
+__device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
+  const DTrim16 xt(trim);
   __half2 m{};
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
-    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+    const uint32_t w0 = xt(acc[b + o + 0]), w1 = xt(acc[b + o + 2]), w2 = xt(acc[b + o + 4]), w3 = xt(acc[b + o + 6]);
     *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
     m = gg == 0 ? dgLeafMaxAbs(w0, w1) : dgStepMaxAbs(m, w0, w1);
     m = dgStepMaxAbs(m, w2, w3);
@@ -4202,7 +4203,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
       if constexpr (HACC) {
-        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM);
+        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
       } else {
         const int o = side ? 2 : 0;
 #pragma unroll
@@ -4344,7 +4345,7 @@ f16Tile192x256_3WgZeroYFinK(const __grid_constant__ F16N256P p) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreSlice<4>(dst + 0, s1, side ? 1 : 0, row, p.liveM);
+      dgStoreSlice<4>(dst + 0, s1, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
     }
   }
   wgmma_wait<0>();
@@ -4353,7 +4354,7 @@ f16Tile192x256_3WgZeroYFinK(const __grid_constant__ F16N256P p) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      dgStoreSlice<4>(dst + 128, s2, side ? 1 : 0, row, p.liveM);
+      dgStoreSlice<4>(dst + 128, s2, side ? 1 : 0, row, p.liveM, n0 >= 2304 ? 0u : (uint32_t)p.ld);
     }
   }
 #endif
@@ -4371,7 +4372,7 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
     p.warm = wKMajorPerm32;
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
-    p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+    p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = N == 3072 ? dTrim16(2) : 0;
     const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1); p.nFast = nf ? 1 : 0;
     if constexpr (ST == 4 && KFIX == 768) {
       static const bool fin = !(getenv("AF3_FIN_Q") && !atoi(getenv("AF3_FIN_Q")));     // (#1070: default on, =0 off)

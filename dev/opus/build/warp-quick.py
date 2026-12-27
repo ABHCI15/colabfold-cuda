@@ -159,7 +159,7 @@ recipes = {
     "upswiglu90": ["upSwigluE8ZeroYK", "upSwiglu2WgK"],
     "atom": ["atomAttentionMMA1WH2", "atomAttentionMMA5SDB", "atomAttentionTmaK"],
 }
-PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK"}
+PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK", "tok90R400_128ctaB8K"}
 
 
 def check_single_body(code, k):
@@ -297,6 +297,11 @@ def gather_specs(obj, active):
             "U", "tk90::tok90R400_128ctaK(tk90::R2TailParams)"
         ]:
             specs["tok90R400_128ctaK"].add("tok90R400_128ctaK")
+            continue
+        if "tok90R400_128ctaB8K" in names and line.split() == [
+            "U", "tk90::tok90R400_128ctaB8K(tk90::R2TailParams)"
+        ]:
+            specs["tok90R400_128ctaB8K"].add("tok90R400_128ctaB8K")
             continue
         plain = re.fullmatch(r"\s*U (?:void )?(\w+)\(.*\)", line)
         if plain and plain[1] in PLAIN and plain[1] in names:
@@ -2809,7 +2814,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         src += level2_guard(c)
     if not vt and "fp8TriHopper(" in guards:
         src += "bool fp8TriHopper();\n"
-    if not (short or vt or r4 or full) and "dTrim16(" in s:
+    trim_short = short and "pw.e8 = (float)(dTrim16(8)" in s
+    if trim_short or (not (short or vt or r4 or full) and "dTrim16(" in s):
         # The standalone launcher shares the current diffusion phase with the driver.
         trim = block(c, "inline int dTrim16(", "\n}")
         if "lfmath::DTRIM_LATE" in trim:
@@ -3043,11 +3049,13 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
 
 def tok_headers(files, n, s, k):
     t = heads(files, n, s, k)
-    if k in ("tok90R400_128ctaK", "tok90R400_128E8K"):
+    if k in ("tok90R400_128ctaK", "tok90R400_128ctaB8K", "tok90R400_128E8K"):
         for pack in ("r400PackA", "r400PackB"):
             t += block(s, "__host__ __device__ constexpr uint32_t " + pack + "(", "\n}")
     if k == "tok90R400_128ctaK":
         t += block(s, "struct LayR400_128 {")
+    if k == "tok90R400_128ctaB8K":
+        t += block(s, "struct LayR400_128B8 {")
     if k == "tok90R400_128E8K":
         t += block(s, "template <bool B8>\nstruct LayR400_128E8 {")
     if k == "tok90_2x2K":
@@ -3066,6 +3074,7 @@ def tok_headers(files, n, s, k):
         "tok90R4_128ctaK",
         "tok90R4_128E8K",
         "tok90R400_128ctaK",
+        "tok90R400_128ctaB8K",
         "tok90R400_128E8K",
         "tok90R3OneWaveK",
         "tok90R3FullK",
@@ -4207,10 +4216,20 @@ def tok_pv_signature(s):
 
 
 def tok400_expand(files):
-    """Use the stock seven-tile launcher. Only its 128-CTA kernels see local body edits."""
+    """Allow R400 kernel edits and the corresponding B8 trim argument in the seven-tile launcher."""
     host, _ = tok_expand(files, short=True)
     s = get(files, "tok90")
-    for k in STAGE_ROUTES["tok400"][3]:
+    # Allow exactly the trim argument before the unique B8 invocation.
+    assignment = "          pw.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));\n"
+    call = "          pdlLaunch(tok90R400_128ctaB8K, dim3(16u, 8u, 1u), dim3(LayR400_128B8::THREADS), (size_t)LayR400_128B8::BYTES, pw);"
+    families = STAGE_ROUTES["tok400"][3]
+    if "tok90R400_128ctaB8K(" in s:
+        require(s.count(call) == 1, "Expected one R400 B8 call")
+        families = families + ["tok90R400_128ctaB8K"]
+    if assignment in s:
+        require(s.count(assignment) == 1 and assignment + call in s, "Expected trim on R400 B8 only")
+        s = s.replace(assignment + call, call)
+    for k in families:
         _, start, end = span(s, k)
         s = s[:start] + ";" + s[end:]
     clean = files.copy()
@@ -4596,6 +4615,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         return tin_list(base, inp, p0, exe, args, flags, wd, bank)
     route = args.dispatcher
     n, ns, functions, families = STAGE_ROUTES[route]
+    if route == "tok400" and "tok90R400_128ctaB8K(" in get(base, n):
+        families = families + ["tok90R400_128ctaB8K"]
     if route == "tok4" and "tok90R4_128E8K(" in get(base, n):
         families = families + ["tok90R4_128E8K"]
     if route == "flash8":
@@ -4714,6 +4735,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     for k, m in zip(undefined, capture(["c++filt", *undefined]).splitlines()):
         if route == "tok400" and m == "tk90::tok90R400_128ctaK(tk90::R2TailParams)":
             symbols["tok90R400_128ctaK"] = k
+        if route == "tok400" and m == "tk90::tok90R400_128ctaB8K(tk90::R2TailParams)":
+            symbols["tok90R400_128ctaB8K"] = k
         if m.startswith("void " + ns + "::") and "<" in m:
             label = m.split("::", 1)[1].split("(")[0].replace(" ", "")
             if label.split("<")[0] in families:
@@ -4725,9 +4748,11 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         expected = {"tok90R400_128ctaK"} | {
             f"tok90R400_128E8K<{b8},{g8}>" for b8 in ("false", "true") for g8 in ("false", "true")
         }
+        if "tok90R400_128ctaB8K" in families:
+            expected.add("tok90R400_128ctaB8K")
         require(
             labels == expected and all(name in resources for name in symbols.values()),
-            "Expected the five R400 controls in this split",
+            "Expected all R400 controls in this split",
         )
     missing = {k for k, v in symbols.items() if v not in resources}
     body = {v for v in labels if v.split("<")[0] in changed}
@@ -4736,6 +4761,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         selected |= query(labels, args.focus)
     if not args.list and body and not selected:
         raise ValueError("Body edits omitted. Use --focus for a changed variant or remove --new-only.")
+    if route == "tok400" and host != baseline and not args.list:
+        require("tok90R400_128ctaB8K" in selected, "An R400 B8 trim change must rebuild its kernel")
     if route == "tin":
         tin90_state(obj,p0)
     if route == "gg":

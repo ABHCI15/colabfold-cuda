@@ -2012,7 +2012,7 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 // 16-bit K, 1,000-1,408 tokens with the half-accumulator plan: c = 22 (1,400 16a2 trunk: -0.41% GH200 / -0.24% vs K=11 on SXM;
 // 12-seed 5-sample all-atom mean pLDDT 86.05 vs K4 86.00; 0 redos across 900..1,408; larger shifts >= 42.67 trigger flash90's
 // integer peak range check at flash90.cuh:849-852, leaving ~1.9x headroom). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or
-// AF3_KSHIFT16_BIG (c, default 22) from AF3_KSHIFT16_BIGN tokens (default 1,000), per call.
+// AF3_KSHIFT16_BIG (c, default 22) from AF3_KSHIFT16_BIGN tokens (default 577), per call.
 inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
   const char* e = getenv(name);
   if (!e) return unset;
@@ -2021,14 +2021,14 @@ inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
 }
 inline bool kShiftBigWindow(int n) {     // (#836: the 16-bit K shift is above its small value for this fold's n)
   static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
-  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 1000;
+  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 577;
   return !set16 && lfmath::allowApprox2() && !fp8TriHopper() && n >= bigN && n <= 1408 && !fl90::KSHIFT_SMALL;
 }
 inline float qkvKShift(int n, bool haccPlan) {
   static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
   static const float c16 = kshiftEnv("AF3_KSHIFT16", 4.f, 32.f), c8 = kshiftEnv("AF3_KSHIFT8");
   static const float big = kshiftEnv("AF3_KSHIFT16_BIG", 22.f, 32.f);
-  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 1000;
+  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 577;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
   if (fp8TriHopper()) return c8 * (1.f / 32.f);
   // (the automatic larger shift only inside the measured window: the half-accumulator plan active and n <= 1,408)

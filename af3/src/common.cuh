@@ -2834,7 +2834,7 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // t for the 16-bit tile GEMM weights at a call site (diffusion: 1 QKVG, 2 OUT, 4 DOWN, 8 UP; 16 = the trunk's 16-bit pair
 // projection tiles, folds and the GT3 / tin packs, uniform t: GH200 R1 trunk -0.7% at 1,000, -0.9% at 1,400; R10 1,400 seeds
 // 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 5 since
-// C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
+// C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 5), AF3_WROUND16_SITES = mask (default 31); 0 unless
 // level 2 in a 16-bit process
 // KVRND16 + PTRIM16 (claude / Fable #439B / ChatGPT, level 2, 16-bit pair stack only):
 // - KVRND16: compile-time 1-AND K4 truncation (& 0xfff0fff0u, drops 4 low fraction bits; shift 22 automatic at 1000..1408
@@ -2890,7 +2890,7 @@ inline int wRoundPrimeLate(int rnd) {
 }
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
-  static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
+  static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 31;   // (16: the trunk site, default on since C168)
   // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; opt-in since
   // C169 (amax default 0 everywhere: uniform t = 5 measured faster on H100 SXM, -1.0..-1.1% diffusion at 1,000 / 1,400 against

@@ -2641,6 +2641,8 @@ static_assert(LayR400_128B8::STAGE % 1024 == 0 && LayR400_128B8::OFF_T % 1024 ==
               "tok90R400_128ctaB8K: SW128 K/V bases must be 1024-B aligned");
 
 __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K(const __grid_constant__ R2TailParams p) {
+  const uint32_t dtr = (uint32_t)p.e8;
+  const DTrim16 xtO(dtr & 15u), xtQ(dtr >> 4);
 #if LF_FL90
   using L = LayR400_128B8;
   constexpr int Wd = 16 * D;
@@ -2759,7 +2761,7 @@ __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K
     const float2 qb0 = qbb[2 * ks], qb1 = qbb[2 * ks + 1];
     auto sc2 = [&](uint32_t raw, float2 qb) -> uint32_t {
       const float2 f = __half22float2(asH2(raw));
-      return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
+      return xtQ(pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs));
     };
     qa[ks][0] = sc2(r4[0], qb0); qa[ks][1] = sc2(r4[1], qb0);
     qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
@@ -2873,8 +2875,8 @@ __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K
       const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
       const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
       const int ex = e ^ ((g & 4) << 1);
-      *reinterpret_cast<half2*>(Ys + g * D + ex)       = __hmul2(__hmul2(opA, inv0h), sA);
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __hmul2(__hmul2(opB, inv1h), sB);
+      { const __half2 y = __hmul2(__hmul2(opA, inv0h), sA); *reinterpret_cast<uint32_t*>(Ys + g * D + ex)       = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+      { const __half2 y = __hmul2(__hmul2(opB, inv1h), sB); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + ex) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
     }
   } else {
 #pragma unroll
@@ -2884,8 +2886,8 @@ __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K
       float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
       const int ex = e ^ ((g & 4) << 1);
-      *reinterpret_cast<half2*>(Ys + g * D + ex)       = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      { const __half2 y = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y)); *reinterpret_cast<uint32_t*>(Ys + g * D + ex)       = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+      { const __half2 y = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y)); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + ex) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
     }
   }
   __syncwarp();
@@ -3417,6 +3419,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
             CK(cudaFuncSetAttribute(tok90R400_128ctaB8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayR400_128B8::BYTES));
             ready400B8 = true;
           }
+          pw.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));
           pdlLaunch(tok90R400_128ctaB8K, dim3(16u, 8u, 1u), dim3(LayR400_128B8::THREADS), (size_t)LayR400_128B8::BYTES, pw);
           return;
         }
@@ -7240,6 +7243,8 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
   static_assert(!APPROX || PV_HACC, "tok90_7wg600K APPROX requires PV_HACC");
+  const uint32_t dtr = (!E8 && B8) ? (uint32_t)p.e8 : 0u;
+  const DTrim16 xtO(dtr & 15u), xtQ(dtr >> 4);
 #if LF_FL90
   using L = Lay7Wg;
   constexpr int NST = L::NST;
@@ -7321,7 +7326,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     for (int j = 0; j < 4; ++j) {
       float2 f = __half22float2(asH2(u4[j]));
       if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
-      u4[j] = pack2(f.x * qs, f.y * qs);
+      u4[j] = xtQ(pack2(f.x * qs, f.y * qs));
     }
     *reinterpret_cast<uint4*>(qp32 + r * 32 + tig * 8) = v;
   }
@@ -7333,7 +7338,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     for (int j = 0; j < 4; ++j) {
       float2 f = __half22float2(asH2(u4[j]));
       if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
-      u4[j] = pack2(f.x * qs, f.y * qs);
+      u4[j] = xtQ(pack2(f.x * qs, f.y * qs));
     }
     *reinterpret_cast<uint4*>(qp16 + r * 16 + ch * 8) = v;
   }
@@ -7587,8 +7592,8 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      { const __half2 y = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y)); *reinterpret_cast<uint32_t*>(Ys + g * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
+      { const __half2 y = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y)); *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&y)); }
     }
   }; if constexpr (S192) { if (p.halfEpi) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
@@ -7606,8 +7611,8 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = tokPackE8H2(yB);
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = yA;
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = yB;
+      *reinterpret_cast<uint32_t*>(Ys + g * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&yA));
+      *reinterpret_cast<uint32_t*>(Ys + (g + 8) * D + e) = xtO(*reinterpret_cast<const uint32_t*>(&yB));
     }
   } else epiF32(); } else epiF32(); }
   __syncwarp();
@@ -12492,6 +12497,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     };
     if (can16B8) {
       set16B8Map(p7);
+      p7.e8 = (float)(dTrim16(8) | (dTrim16(16) << 4));
       launch7(std::false_type{}, std::true_type{}, std::integral_constant<int, 2>{}, std::true_type{});
     } else if (p7.e8 > 0.f) disp7(std::true_type{});
     else disp7(std::false_type{});
