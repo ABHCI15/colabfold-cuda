@@ -4185,7 +4185,7 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
 // permMode: 0=standard, 2=PERM64 (128-row [32g0,32v0,32g1,32v1] -> 16*q + 8*gg + 2*j + b for 2x STG.E.128),
 //           3=PERM64+32 (192-row tile -> 64+32 cols for upSwigluE8ZeroY[Persist]K 1x STG.E.128 + 1x STG.E.64)
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, int permMode = 0) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, int permMode = 0, int trim = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
@@ -4211,8 +4211,7 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
     const int t = row / (32 * parts), sub = row - t * (32 * parts);
     col = (sub >> 5) * Hd + t * 32 + (sub & 31);
   }
-  const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
-  dst[e] = *reinterpret_cast<const uint8_t*>(&v);
+  dst[e] = e4m3TrimBits(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc, trim);
 }
 
 inline bool perm32On() {
@@ -4333,19 +4332,21 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, int permMode = 0, int drop = 0) {
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, int permMode = 0, int drop = 0, int trOv = -1) {
+  const int tr = trOv >= 0 ? trOv : w8TrimDiff();
+  if (trOv < 0) if (const int lt = w8TrimDiffPrimeLate(tr); lt >= 0) (void)packUpW8(w, K, Hd, parts, permMode, drop, lt);
   static LF_TLS std::map<std::tuple<const half*, int, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
   const int mode = (parts == 2 && (permMode == 2 || permMode == 4)) ? 2 : (parts == 2 && permMode == 3) ? 3 : 0;
-  auto& w8 = cache[std::make_tuple(w, parts * 4 + mode, drop)];
+  auto& w8 = cache[std::make_tuple(w, parts * 4 + mode, drop * 4 + tr)];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(drop) / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
     packMark();
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, mode);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, mode, tr);
   }
   return w8;
 }

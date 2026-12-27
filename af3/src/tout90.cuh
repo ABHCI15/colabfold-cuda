@@ -507,11 +507,10 @@ __device__ __forceinline__ void mmaE8(float (&d)[64], const uint32_t (&a)[4], ui
 }
 #endif
 // w [N][K] f16 (K-major, the folded weight) -> [N][128] e4m3 bytes in the permuted K order, x scale
-__global__ void toutPackE8K(const half* w, uint8_t* out, float scale) {
+__global__ void toutPackE8K(const half* w, uint8_t* out, float scale, int trim = 0) {
   const int n = blockIdx.x, k = threadIdx.x;      // (<<<128, 128>>>)
   const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-  const __nv_fp8_e4m3 e(__half2float(w[(size_t)n * 128 + ch]) * scale);
-  out[(size_t)n * 128 + k] = *reinterpret_cast<const uint8_t*>(&e);
+  out[(size_t)n * 128 + k] = e4m3TrimBits(__half2float(w[(size_t)n * 128 + ch]) * scale, trim);
 }
 __global__ void toutAbsMaxK(const half* w, int n, unsigned* out) {
   float m = 0.f;
@@ -963,13 +962,15 @@ struct E8W { const uint8_t* w = nullptr; float inv = 0.f; };
 // a folded [128][128] K-major f16 weight -> e4m3, K permuted (toutPackE8K) at 2^e = the largest power of two keeping max|w| 2^e <= 448;
 // made once a weight, outside a capture (none made inside one: the f16 form then)
 inline E8W e8Weight(const half* w) {
-  static LF_TLS std::map<const half*, E8W> made;
+  const int tr = w8TrimE8(2);
+  static LF_TLS std::map<std::pair<const half*, int>, E8W> made;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { for (auto& e : made) if (e.second.w) CK(cudaFreeAsync(const_cast<uint8_t*>(e.second.w), STREAM)); made.clear(); });
     hooked = true;
   }
-  auto it = made.find(w);
+  const auto key = std::make_pair(w, tr);
+  auto it = made.find(key);
   if (it != made.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -980,13 +981,13 @@ inline E8W e8Weight(const half* w) {
   unsigned bits = 0; CK(cudaMemcpyAsync(&bits, dmax, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
   CK(cudaFree(dmax));
   float mx; memcpy(&mx, &bits, 4);
-  if (!std::isfinite(mx)) return made[w] = E8W{};   // (a non-finite folded weight: this weight stays on the f16 path)
+  if (!std::isfinite(mx)) return made[key] = E8W{};   // (a non-finite folded weight: this weight stays on the f16 path)
   const int e = mx > 0.f ? (int)std::floor(std::log2(448.f / mx)) : 0;
-  if (zs::F16 && (e > 23 || e < -15)) return made[w] = E8W{};   // (#875: the gate's packed constant 2^-(e+1) must be exact in the stream's format; else f16 weights)
+  if (zs::F16 && (e > 23 || e < -15)) return made[key] = E8W{};   // (#875: the gate's packed constant 2^-(e+1) must be exact in the stream's format; else f16 weights)
   CK(cudaMalloc(&buf, (size_t)C * C));
   packMark();
-  toutPackE8K<<<C, C, 0, STREAM>>>(w, buf, std::ldexp(1.f, e));
-  return made[w] = E8W{ buf, std::ldexp(1.f, -e) };
+  toutPackE8K<<<C, C, 0, STREAM>>>(w, buf, std::ldexp(1.f, e), tr);
+  return made[key] = E8W{ buf, std::ldexp(1.f, -e) };
 }
 inline uint32_t bf16x2Pow2(float v) { return zs::pow2x2(v); }   // (a power of two: exact)
 inline CUtensorMap e8Map(const uint8_t* w) {

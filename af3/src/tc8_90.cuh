@@ -840,15 +840,44 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
 }
 
 // 1-CTA/channel resident-B E4M3 contraction for np in (384, 416], rows <= 400 (128 CTAs = 1 wave on 132 SMs).
-// Keeps full 400x416 B resident in SMEM (166.4 KB), streams 64x128 A through a 4-stage ring (32 KB), splits 400 N-cols as
-// 208 (wg=0) + 192 (wg=1) with 384 threads (168 regs/thr native, 0 spills). Reads A 1x, B 1x, writes P 1x.
-// OUT_E4M3=false: BF16 output (2-pass 32-row TMA store); OUT_E4M3=true: E4M3 scaled output via dScale (1-pass 64-row TMA store).
+// Keeps full 400x416 B resident in SMEM (166.4 KB), streams 64x128 A through a ring (36 KB: four 8 KB slots + two 2 KB tail slots,
+// see #1151 below), splits 400 N-cols as 208 (wg=0) + 192 (wg=1) with 384 threads (168 regs/thr native, 0 spills). Reads A 1x, B 1x,
+// writes P 1x. OUT_E4M3=false: BF16 output (2-pass 32-row TMA stores); OUT_E4M3=true: E4M3 scaled output via dScale (64-row stores).
+// (#1151, fable, 12-27; byte-identical, three rules, each with an off switch. GH200 #2, 400 tokens 8-bit level 2: the kernel
+// 33.4 -> 30.5 us a call (e4m3 out), 32.6 -> 29.5 (bf16 out); trunk of R10, three warm folds a process, n = 8: -0.87 +- 0.07 %.)
 constexpr int BN4_0 = 208, BN4_1 = 192, ST4_1 = 4;
+// (#1151 RING, after ChatGPT's layout of 12-27 03:12: NB4_1 = 6 barrier pairs, and two 2 KB slots for the 32-k tail tile next to
+// the four 8 KB slots. With p.ring the four 8 KB slots are cycled by the THREE 128-k tiles of a row block, so a slot comes round
+// four tiles = 1 1/3 blocks later and the next block's first tile can be asked for while this block is still being multiplied.
+// Without it (AF3_TC8_400_RING=0): the four slots hold exactly one block, as before.)
+constexpr int NB4_1 = 6;
 constexpr int BT128_4 = 400 * 128, BT32_4 = 400 * 32, B_USED4 = 3 * BT128_4 + BT32_4;
-constexpr int B_ALL4 = (B_USED4 + 2 * ST4_1 * 8 + 1023) & ~1023;
+constexpr int B_ALL4 = (B_USED4 + 2 * NB4_1 * 8 + 1023) & ~1023;
 constexpr int AT128_4 = 64 * 128, AT32_4 = 64 * 32;
+constexpr int A_ALL4 = ST4_1 * AT128_4 + 2 * AT32_4;
 constexpr int C4_0 = 64 * BN4_0, C4_1 = 64 * BN4_1;   // 13,312 + 12,288 = 25,600 B (32 rows bf16 OR 64 rows e4m3)
-constexpr int SMEM400_1 = B_ALL4 + ST4_1 * AT128_4 + C4_0 + C4_1;
+constexpr int SMEM400_1 = B_ALL4 + A_ALL4 + C4_0 + C4_1;
+// (the slot of tile kt of flat row block r - or of tile number seq in the old ring -, its fill phase, a slot's offset)
+__device__ __forceinline__ int slot400(int ring, int r, int kt, int seq) { return ring ? (kt < 3 ? ((3 * r + kt) & 3) : (4 + (r & 1))) : (seq & 3); }
+__device__ __forceinline__ uint32_t fillPh400(int ring, int r, int kt, int seq) {
+  return (uint32_t)(ring ? (kt < 3 ? (((3 * r + kt) >> 2) & 1) : ((r >> 1) & 1)) : ((seq >> 2) & 1));
+}
+__device__ __forceinline__ uint32_t slotOff400(int slot) { return (uint32_t)(slot < 4 ? slot * AT128_4 : ST4_1 * AT128_4 + (slot - 4) * AT32_4); }
+// (#1151 BANK RULE for the staging rows. A warp's 32 lanes store eight rows at once (g = lane / 4), two lanes a 4-byte word
+// (e4m3: 2 bytes a lane) or one (bf16: 4 bytes a lane). The eight rows land on eight different shared-memory banks only if
+// the row stride in 4-byte words is 4 x odd: a box of 16 x odd columns (e4m3) or 8 x odd columns (bf16). 192 e4m3 columns =
+// 48 words = two banks for eight rows, so every store ran four times: packing cost 0.82 us a row block in the 192-column
+// group against 0.36 in the 208-column group, and both groups wait for the slower. 2 x 192 bf16 = ONE bank, 2 x 208 = four.
+// So a group's BN columns are staged as two boxes of W0 and BN - W0 columns, each with its own store; the same bytes go to
+// the same addresses. (200 + 200 columns is not available: an unswizzled e4m3 store box must be a multiple of 16 columns.)
+// AF3_TC8_400_SB=0: one box a group, as before.)
+template <int BN, bool OUT_E4M3> constexpr int W0_400 = OUT_E4M3 ? (BN == 192 ? 80 : BN) : 104;
+template <int W, bool OUT_E4M3> constexpr bool bankClean400 = W == 0 || (OUT_E4M3 ? (W % 32 == 16) : (W % 16 == 8));
+static_assert(bankClean400<W0_400<BN4_0, true>, true> && bankClean400<BN4_0 - W0_400<BN4_0, true>, true> &&
+              bankClean400<W0_400<BN4_1, true>, true> && bankClean400<BN4_1 - W0_400<BN4_1, true>, true> &&
+              bankClean400<W0_400<BN4_0, false>, false> && bankClean400<BN4_0 - W0_400<BN4_0, false>, false> &&
+              bankClean400<W0_400<BN4_1, false>, false> && bankClean400<BN4_1 - W0_400<BN4_1, false>, false>,
+              "tc8::contract400_1ctaK staging box widths");
 static_assert(SMEM400_1 <= 232448 && (BN4_0 * 128) % 1024 == 0 && (BN4_1 * 128) % 1024 == 0 &&
               (BN4_0 * 32) % 256 == 0 && (BN4_1 * 32) % 256 == 0 && (C4_0 % 128) == 0 && (C4_1 % 128) == 0,
               "tc8::contract400_1ctaK shared memory");
@@ -858,13 +887,17 @@ struct Params400_1 {
   const float* dScale;
   int items, R, rows, trig;
   float alpha;
+  // (#1151: the second staging box's store maps, and the three rules' switches)
+  CUtensorMap mp0b, mp1b;
+  int ring = 1, sb = 1, rev = 1;
 };
 
 #if LF_TC8
 template <int BN, bool OUT_E4M3>
 TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, uint32_t sB32_u,
-                         uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC, const CUtensorMap* mp,
+                         uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC, const CUtensorMap* mp, const CUtensorMap* mpb,
                          int wg, int col0, int wiw, int g, int q, bool wgLead) {
+  constexpr int W0 = W0_400<BN, OUT_E4M3>, W1 = BN - W0;
   constexpr int NR = BN / 2;
   const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
   const int nItems = (p.items - bid + gridN - 1) / gridN;
@@ -872,17 +905,17 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
   const uint32_t rrHalf = (uint32_t)(16 * (wiw & 1) + g);
   const uint32_t rrFull = (uint32_t)(16 * wiw + g);
   bool stored = false;
-  int seq = 0;
+  int seq = 0, rflat = 0, prevSlot = 0;
   for (int it = 0; it < nItems; ++it) {
     const int c = bid + it * gridN;
-    for (int rb = 0; rb < p.R; ++rb) {
+    for (int rb = 0; rb < p.R; ++rb, ++rflat) {
       float acc[NR];
 #pragma unroll
       for (int kt = 0; kt < 4; ++kt, ++seq) {
-        const int slot = seq & 3, ph = (seq >> 2) & 1;
-        barWait(aFull + slot, (uint32_t)ph);
+        const int slot = slot400(p.ring, rflat, kt, seq);
+        barWait(aFull + slot, fillPh400(p.ring, rflat, kt, seq));
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-        const uint32_t a0 = sA_u + (uint32_t)(slot * AT128_4);
+        const uint32_t a0 = sA_u + slotOff400(slot);
         if (kt < 3) {
           const uint32_t b0 = sB128_u + (uint32_t)(kt * BT128_4);
           if constexpr (BN == 208) {
@@ -905,28 +938,36 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
         if (kt >= 1) {
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-          if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+          if (wgLead) { barArrive(aEmpty + prevSlot); }
         }
+        prevSlot = slot;
       }
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-      if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+      if (wgLead) { barArrive(aEmpty + prevSlot); }
       if (p.trig == 2 && rb + 1 == p.R && it + 1 == nItems) { PDL_TRIGGER(); }
 #pragma unroll
       for (int i = 0; i < NR; ++i) { asm volatile("" : "+f"(acc[i]) :: "memory"); }
-      const int rBase = rb * 64;
+      const int rBase = (p.rev ? (p.R - 1 - rb) : rb) * 64;   // (#1151 REV: see the loader)
       if constexpr (OUT_E4M3) {
         if (stored && wgLead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
 #pragma unroll
         for (int j = 0; j < NR / 4; ++j) {
-          *reinterpret_cast<uint16_t*>(myC + rrFull * BN + (8 * j + 2 * q)) = packE8(sc * acc[4 * j], sc * acc[4 * j + 1]);
-          *reinterpret_cast<uint16_t*>(myC + (rrFull + 8) * BN + (8 * j + 2 * q)) = packE8(sc * acc[4 * j + 2], sc * acc[4 * j + 3]);
+          const bool inA = !p.sb || (8 * j) < W0;                       // (the first box; without p.sb the one box of BN columns)
+          const uint32_t wj = p.sb ? (uint32_t)(inA ? W0 : W1) : (uint32_t)BN;
+          uint8_t* bj = myC + (inA ? 0 : 64 * W0) + (8 * j - (inA ? 0 : W0) + 2 * q);
+          *reinterpret_cast<uint16_t*>(bj + rrFull * wj) = packE8(sc * acc[4 * j], sc * acc[4 * j + 1]);
+          *reinterpret_cast<uint16_t*>(bj + (rrFull + 8) * wj) = packE8(sc * acc[4 * j + 2], sc * acc[4 * j + 3]);
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
         if (wgLead) {
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                        :: "l"(mp), "r"(su(myC)), "r"(col0), "r"(rBase), "r"(c) : "memory");
+          if (p.sb && W1 > 0) {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(mpb), "r"(su(myC + 64 * W0)), "r"(col0 + W0), "r"(rBase), "r"(c) : "memory");
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         stored = true;
@@ -934,8 +975,11 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
         auto stageHalf = [&](auto fn) {
 #pragma unroll
           for (int j = 0; j < NR / 4; ++j) {
-            *reinterpret_cast<uint32_t*>(myC + rrHalf * (BN * 2) + (8 * j + 2 * q) * 2) = packB(fn(acc[4 * j]), fn(acc[4 * j + 1]));
-            *reinterpret_cast<uint32_t*>(myC + (rrHalf + 8) * (BN * 2) + (8 * j + 2 * q) * 2) = packB(fn(acc[4 * j + 2]), fn(acc[4 * j + 3]));
+            const bool inA = !p.sb || (8 * j) < W0;
+            const uint32_t wj = p.sb ? (uint32_t)(inA ? W0 : W1) : (uint32_t)BN;
+            uint8_t* bj = myC + (inA ? 0 : 32 * W0 * 2) + (8 * j - (inA ? 0 : W0) + 2 * q) * 2;
+            *reinterpret_cast<uint32_t*>(bj + rrHalf * (wj * 2)) = packB(fn(acc[4 * j]), fn(acc[4 * j + 1]));
+            *reinterpret_cast<uint32_t*>(bj + (rrHalf + 8) * (wj * 2)) = packB(fn(acc[4 * j + 2]), fn(acc[4 * j + 3]));
           }
         };
         if (stored && wgLead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
@@ -949,6 +993,10 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
         if (wgLead) {
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                        :: "l"(mp), "r"(su(myC)), "r"(col0), "r"(rBase), "r"(c) : "memory");
+          if (p.sb && W1 > 0) {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(mpb), "r"(su(myC + 32 * W0 * 2)), "r"(col0 + W0), "r"(rBase), "r"(c) : "memory");
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         stored = true;
@@ -964,6 +1012,10 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
           if (wgLead) {
             asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                          :: "l"(mp), "r"(su(myC)), "r"(col0), "r"(rBase + 32), "r"(c) : "memory");
+            if (p.sb && W1 > 0) {
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                           :: "l"(mpb), "r"(su(myC + 32 * W0 * 2)), "r"(col0 + W0), "r"(rBase + 32), "r"(c) : "memory");
+            }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
           stored = true;
@@ -981,14 +1033,14 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sB = smem;
   uint8_t* sA = sB + B_ALL4;
-  uint8_t* sC = sA + ST4_1 * AT128_4;
+  uint8_t* sC = sA + A_ALL4;
   uint64_t* aFull = reinterpret_cast<uint64_t*>(sB + B_USED4);
-  uint64_t* aEmpty = aFull + ST4_1;
+  uint64_t* aEmpty = aFull + NB4_1;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   if (tid == 0) {
-    pfTmaps(&p.ma128, &p.ma32, &p.mb128_0, &p.mb128_1, &p.mb32_0, &p.mb32_1, &p.mp0, &p.mp1);
+    pfTmaps(&p.ma128, &p.ma32, &p.mb128_0, &p.mb128_1, &p.mb32_0, &p.mb32_1, &p.mp0, &p.mp1, &p.mp0b, &p.mp1b);
 #pragma unroll
-    for (int s = 0; s < ST4_1; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 2); }
+    for (int s = 0; s < NB4_1; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 2); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -998,25 +1050,43 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
     if (tid == 256) {
       const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
       const int nItems = (p.items - bid + gridN - 1) / gridN;
-      int seq = 0;
+      int seq = 0, rflat = 0;
       for (int it = 0; it < nItems; ++it) {
         const int c = bid + it * gridN;
-        for (int rb = 0; rb < p.R; ++rb) {
+        for (int rb = 0; rb < p.R; ++rb, ++rflat) {
+          // (#1151 REV: the row blocks are read LAST to FIRST. The kernel that wrote the operands wrote their last rows last,
+          // so those are still in the L2 when this kernel starts, and a first-to-last stream evicts them with its own traffic
+          // before it reaches them. The same blocks, the same sums, the same stores; only their order. AF3_TC8_400_REV=0: as before.)
+          const int rowA = (p.rev ? (p.R - 1 - rb) : rb) * 64;
+          if (p.ring && rb == 0 && it > 0) {
+            // (a new item's first block also brings a new B, and B's k tile kt may be overwritten only when the item before has
+            // read it to the end: wait for the release of every tile of that item's last block. The old ring got this from
+            // its one-block depth.)
+            const int rp = rflat - 1;
+#pragma unroll
+            for (int kt = 0; kt < 3; ++kt) { barWait(aEmpty + ((3 * rp + kt) & 3), (uint32_t)(((3 * rp + kt) >> 2) & 1)); }
+            barWait(aEmpty + 4 + (rp & 1), (uint32_t)((rp >> 1) & 1));
+          }
 #pragma unroll
           for (int kt = 0; kt < 4; ++kt, ++seq) {
-            const int slot = seq & 3;
-            if (seq >= ST4_1) { barWait(aEmpty + slot, (uint32_t)(((seq - ST4_1) >> 2) & 1)); }
-            const uint32_t dstA = su(sA) + (uint32_t)(slot * AT128_4);
+            const int slot = slot400(p.ring, rflat, kt, seq);
+            if (p.ring) {
+              // (a slot is free when both consumer groups have read the tile that used it last: four 128-k tiles back, or the
+              // tail of two blocks back)
+              if (kt < 3) { const int j = 3 * rflat + kt; if (j >= 4) { barWait(aEmpty + slot, (uint32_t)(((j - 4) >> 2) & 1)); } }
+              else if (rflat >= 2) { barWait(aEmpty + slot, (uint32_t)(((rflat - 2) >> 1) & 1)); }
+            } else if (seq >= ST4_1) { barWait(aEmpty + slot, (uint32_t)(((seq - ST4_1) >> 2) & 1)); }
+            const uint32_t dstA = su(sA) + slotOff400(slot);
             if (kt < 3) {
               barExpect(aFull + slot, (uint32_t)(AT128_4 + (rb == 0 ? BT128_4 : 0)));
-              tma3(dstA, &p.ma128, aFull + slot, kt * 128, rb * 64, c);
+              tma3(dstA, &p.ma128, aFull + slot, kt * 128, rowA, c);
               if (rb == 0) {
                 tma3(su(sB) + (uint32_t)(kt * BT128_4), &p.mb128_0, aFull + slot, kt * 128, 0, c);
                 tma3(su(sB) + (uint32_t)(kt * BT128_4 + BN4_0 * 128), &p.mb128_1, aFull + slot, kt * 128, BN4_0, c);
               }
             } else {
               barExpect(aFull + slot, (uint32_t)(AT32_4 + (rb == 0 ? BT32_4 : 0)));
-              tma3(dstA, &p.ma32, aFull + slot, 384, rb * 64, c);
+              tma3(dstA, &p.ma32, aFull + slot, 384, rowA, c);
               if (rb == 0) {
                 tma3(su(sB) + (uint32_t)(3 * BT128_4), &p.mb32_0, aFull + slot, 384, 0, c);
                 tma3(su(sB) + (uint32_t)(3 * BT128_4 + BN4_0 * 32), &p.mb32_1, aFull + slot, 384, BN4_0, c);
@@ -1031,10 +1101,10 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
   const bool wgLead = (wiw == 0 && lane == 0);
   if (wg == 0) {
     wg400_1cta<BN4_0, OUT_E4M3>(p, su(sA), su(sB), su(sB) + (uint32_t)(3 * BT128_4), aFull, aEmpty,
-                                sC, &p.mp0, 0, 0, wiw, lane >> 2, lane & 3, wgLead);
+                                sC, &p.mp0, &p.mp0b, 0, 0, wiw, lane >> 2, lane & 3, wgLead);
   } else {
     wg400_1cta<BN4_1, OUT_E4M3>(p, su(sA), su(sB) + (uint32_t)(BN4_0 * 128), su(sB) + (uint32_t)(3 * BT128_4 + BN4_0 * 32),
-                                aFull, aEmpty, sC + C4_0, &p.mp1, 1, BN4_0, wiw, lane >> 2, lane & 3, wgLead);
+                                aFull, aEmpty, sC + C4_0, &p.mp1, &p.mp1b, 1, BN4_0, wiw, lane >> 2, lane & 3, wgLead);
   }
 #endif
 }
@@ -1068,16 +1138,24 @@ inline bool contract400_1ctaLaunch(int np, size_t cs, int C, float alpha, const 
   pr.mb128_1 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dimsAB, strAB, { 128u, (uint32_t)BN4_1, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
   pr.mb32_0  = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dimsAB, strAB, { 32u,  (uint32_t)BN4_0, 1u }, CU_TENSOR_MAP_SWIZZLE_32B,  l2p);
   pr.mb32_1  = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dimsAB, strAB, { 32u,  (uint32_t)BN4_1, 1u }, CU_TENSOR_MAP_SWIZZLE_32B,  l2p);
-  if (outE4M3) {
-    pr.mp0 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, p, { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C },
-                   { (uint64_t)np, (uint64_t)cs }, { (uint32_t)BN4_0, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
-    pr.mp1 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, p, { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C },
-                   { (uint64_t)np, (uint64_t)cs }, { (uint32_t)BN4_1, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
-  } else {
-    pr.mp0 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C },
-                   { (uint64_t)np * 2, (uint64_t)cs * 2 }, { (uint32_t)BN4_0, 32u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
-    pr.mp1 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C },
-                   { (uint64_t)np * 2, (uint64_t)cs * 2 }, { (uint32_t)BN4_1, 32u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
+  // (#1151: three rules, each on unless its switch says 0 - the staging boxes, the ring, the order of the row blocks; see the top)
+  static const bool sb400 = !(getenv("AF3_TC8_400_SB") && !atoi(getenv("AF3_TC8_400_SB")));
+  static const bool ring400 = !(getenv("AF3_TC8_400_RING") && !atoi(getenv("AF3_TC8_400_RING")));
+  static const bool rev400 = !(getenv("AF3_TC8_400_REV") && !atoi(getenv("AF3_TC8_400_REV")));
+  pr.sb = sb400 ? 1 : 0; pr.ring = ring400 ? 1 : 0; pr.rev = rev400 ? 1 : 0;
+  {
+    const CUtensorMapDataType ty = outE4M3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+    const uint64_t es = outE4M3 ? 1 : 2;
+    const uint32_t rowsBox = outE4M3 ? 64u : 32u;
+    const int w00 = outE4M3 ? W0_400<BN4_0, true> : W0_400<BN4_0, false>, w10 = outE4M3 ? W0_400<BN4_1, true> : W0_400<BN4_1, false>;
+    auto mk = [&](int w) {
+      return map3p(ty, p, { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C }, { (uint64_t)np * es, (uint64_t)cs * es },
+                   { (uint32_t)w, rowsBox, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
+    };
+    pr.mp0 = mk(pr.sb ? w00 : BN4_0);
+    pr.mp1 = mk(pr.sb ? w10 : BN4_1);
+    pr.mp0b = (pr.sb && BN4_0 - w00 > 0) ? mk(BN4_0 - w00) : pr.mp0;
+    pr.mp1b = (pr.sb && BN4_1 - w10 > 0) ? mk(BN4_1 - w10) : pr.mp1;
   }
   pr.dScale = dScale; pr.items = C; pr.R = (rows + 63) / 64; pr.rows = rows; pr.alpha = alpha;
   static const int trig400 = pdlTrigMode("AF3_TC8_400_TRIG");

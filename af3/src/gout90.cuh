@@ -750,15 +750,14 @@ __global__ void packF16RingFoldAbK(const half* __restrict__ w1, const half* __re
   }
 }
 // w [N][K] f16 (kMajor) -> out [rows of rowBytes]: row (n0 + n) holds K e4m3 bytes of w[n][k0 + perm(k)] x scale, zero-padded
-__global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, int ldK, int k0, int rowBytes) {
+__global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, int ldK, int k0, int rowBytes, int trim = 0) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= N * rowBytes) return;
   const int n = i / rowBytes, k = i % rowBytes;
   uint8_t v = 0;
   if (k < K) {
     const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-    const __nv_fp8_e4m3 e(__half2float(w[(size_t)n * ldK + k0 + ch]) * scale);
-    v = *reinterpret_cast<const uint8_t*>(&e);
+    v = e4m3TrimBits(__half2float(w[(size_t)n * ldK + k0 + ch]) * scale, trim);
   }
   out[i] = v;
 }
@@ -794,13 +793,15 @@ inline bool goutTrans3F16AbOn() {
 // Pack a [128][128] K-major f16 weight into [128][128] e4m3 (packE8K K order) at power-of-two sw <= 448/max|w|.
 // Returns {nullptr, 0.f} on capture cache miss or if any element is non-finite (caller falls back to f16).
 inline std::pair<uint8_t*, float> packGoE8(const half* wKm) {
-  static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> cache;
+  const int tr = w8TrimE8(2);
+  static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { for (auto& kv : cache) if (kv.second.first) CK(cudaFreeAsync(kv.second.first, STREAM)); cache.clear(); });
     hooked = true;
   }
-  auto it = cache.find(wKm);
+  const auto key = std::make_pair(wKm, tr);
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -813,13 +814,13 @@ inline std::pair<uint8_t*, float> packGoE8(const half* wKm) {
   CK(cudaMemcpyAsync(&bits, dMx, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
   float mx = 0.f; memcpy(&mx, &bits, 4);
-  if (!std::isfinite(mx)) return cache[wKm] = { nullptr, 0.f };
+  if (!std::isfinite(mx)) return cache[key] = { nullptr, 0.f };
   const float sw = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
   uint8_t* dst = nullptr;
   CK(cudaMalloc(&dst, 128 * 128));
   packMark();
-  packE8K<<<64, 256, 0, STREAM>>>(wKm, dst, sw, 128, 128, 128, 0, 128);
-  return cache[wKm] = { dst, sw };
+  packE8K<<<64, 256, 0, STREAM>>>(wKm, dst, sw, 128, 128, 128, 0, 128, tr);
+  return cache[key] = { dst, sw };
 }
 template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
@@ -4438,12 +4439,13 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   // (not Helico: its structures stay inside the spread but its mean pLDDT falls 2.5 on every
   // seed, 87.91 -> 85.40 over twelve on 6MRR without an alignment, where AlphaFold 3 loses 0.29)
   struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr, *w2q = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
-  static LF_TLS std::map<const half*, W8> w8made;
+  static LF_TLS std::map<std::pair<const half*, int>, W8> w8made;
   static LF_TLS bool w8hook = false;
   if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); CK(cudaFreeAsync(kv.second.w2q, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
   W8 w8;
   if (e8) {
-    W8& m = w8made[ft.W1];
+    const int trT = w8TrimE8(1);
+    W8& m = w8made[std::make_pair(ft.W1, trT)];
     if (!m.w1) {
       const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
       const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);
@@ -4458,17 +4460,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
       CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
       packMark();
-      packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C);
+      packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C, trT);
       // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)
       CK(cudaMalloc(&m.w1p, (size_t)n1 * C));
       for (int b = 0; b < tr90::I / 32; ++b)
         for (int u = 0; u < 2; ++u)
-          packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C);
+          packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C, trT);
       for (int j = 0; j < NH / 2; ++j)      // (step j: [C outputs][the step's 128 hidden])
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128);
+        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128, trT);
       CK(cudaMalloc(&m.w2q, (size_t)(NH / 2) * C * 128));
       for (int j = 0; j < NH / 2; ++j)      // (the same at s2 / 4: goutTrans3K HACC_ALL)
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128);
+        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128, trT);
     }
     w8 = m;
   }

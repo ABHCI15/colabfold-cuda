@@ -1105,11 +1105,10 @@ inline int smCount() { static const int s = [] { int d, n; CK(cudaGetDevice(&d))
 // ---------------------------------------------------------------- host: the pair transition, from 64 x 64 rows on Hopper (tri90::use's floor)
 inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)64 * 64; }
 // W1 [2 TI][CZ] e4m3 at `scale` (the largest power of two that keeps it in range), for transIn90K's W8
-__global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
+__global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n, int trim = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
-  const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
-  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+  out[e] = e4m3TrimBits(__half2float(w[e]) * scale, trim);
 }
 // W2 [CZ (n)][TI (k)] e4m3 at `scale`, a row's k in the order the kernel lays its gated slice (pack8K's)
 __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n, int TI) {

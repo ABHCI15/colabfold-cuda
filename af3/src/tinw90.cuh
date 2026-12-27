@@ -50,7 +50,7 @@ __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBit
   if ((threadIdx.x & 31) == 0) atomicMax(mxBits, __float_as_uint(m));
 }
 // triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
-__global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false) {
+__global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false, int trim = 0) {
   const float scale = scaleOf(mxBits);
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)NT * 128 * C) return;
@@ -59,8 +59,7 @@ __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int
   // columns. Each lane then owns eight consecutive outputs.
   const int col = vectorGate && t >= C / 32
       ? (nn & ~31) + ((nn >> 1) & 3) * 8 + ((nn >> 3) & 3) * 2 + (nn & 1) : nn;
-  const __nv_fp8_e4m3 v(__half2float(w[((size_t)t * C + k) * 128 + col]) * scale);
-  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+  out[e] = e4m3TrimBits(__half2float(w[((size_t)t * C + k) * 128 + col]) * scale, trim);
 }
 
 #if LF_GIN90
@@ -647,14 +646,15 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
   static const int form = getenv("AF3_TINW_FORM") ? atoi(getenv("AF3_TINW_FORM")) : 2;
   const bool direct = sms >= 114 && form == 2 && !e8 && pp == cs && pp % 64 == 0;
-  auto& w8 = packed[direct ? key + ".gate8" : key];
+  const int trW = w8TrimE8(4);
+  auto& w8 = packed[(direct ? key + ".gate8" : key) + ".tr" + std::to_string(trW)];
   if (!w8.first) {
     const size_t e = (size_t)LY::NT * 128 * C;
     w8.first = poolAllocT<uint8_t>(e); w8.second = poolAllocT<unsigned>(16);
     CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
     absMaxK<<<256, 256, 0, STREAM>>>(wTiles, w8.second, e);
     packMark();
-    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second, direct);
+    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second, direct, trW);
   }
   Params p;
   p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

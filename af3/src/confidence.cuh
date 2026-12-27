@@ -1193,7 +1193,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                         hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") && !hasW(P + ".paeInterLogits");
   const bool canFusedPae = chunked && confPaeFuseOn() && usePae16 && C == 128 && NB == 64 && bf16Kernels() &&
-                           !(M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) && !hasW(P + ".paeLogitsBias");
+                           !(M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) && !hasW(P + ".paeLogitsBias") &&
+                           lenW(P + ".paeLogits") == (size_t)C * NB;
   float* ln = (needPde || !canFusedPae) ? scratch<float>("conf.ln", rowsPer * C) : nullptr;
   // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
   // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)

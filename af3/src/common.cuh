@@ -2888,6 +2888,50 @@ inline int wRoundPrimeLate(int rnd) {
   const int e = wRoundEarlyT(0);
   return e && e != t && t > 0 && t <= 6 && (rnd & 15) == e && !lfmath::DTRIM_LATE && !capturingNow() ? (rnd & ~15) | t : 0;
 }
+// (#1152/#1152b: 8a2 E4M3 weight low-bit trimming under 700W cap; direct-midpoint RNE, all default 0 = bit-exact off)
+__device__ __host__ __forceinline__ uint8_t e4m3TrimBits(float x, int trim) {
+  const __nv_fp8_e4m3 e(x);
+  const uint8_t u = *reinterpret_cast<const uint8_t*>(&e);
+  if (trim <= 0) return u;
+  const uint8_t sgn = u & 0x80u;
+  const uint8_t mag = u & 0x7Fu;
+  if (mag == 0x7Fu) return u;
+  const uint8_t step = (uint8_t)(1u << trim);
+  const uint8_t half = (uint8_t)(step >> 1);
+  const uint8_t maxFin = (uint8_t)(0x7Eu & ~(step - 1u));
+  const uint8_t rem = mag & (step - 1u);
+  uint8_t q = mag & ~(step - 1u);
+  bool up = rem > half;
+  if (rem == half) {
+    const float ax = fabsf(x), ae = fabsf((float)e);
+    up = (ax > ae) ? true : (ax < ae) ? false : ((q & step) != 0);
+  }
+  if (up) q = (uint8_t)(q + step);
+  if (q > maxFin) q = maxFin;
+  return (uint8_t)(sgn | q);
+}
+inline int w8TrimE8(int siteBit) {
+  static const int v = getenv("AF3_W8_TRIM_E8") ? std::clamp(atoi(getenv("AF3_W8_TRIM_E8")), 0, 3) : 0;
+  static const int m = getenv("AF3_W8_TRIM_E8_MASK") ? atoi(getenv("AF3_W8_TRIM_E8_MASK")) : 15;
+  return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (m & siteBit)) ? v : 0;
+}
+inline int w8TrimDiffEarly() {
+  static const int v = getenv("AF3_W8_TRIM_DIFF_EARLY") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_EARLY")), 0, 3)
+                     : getenv("AF3_W8_TRIM_DIFF")       ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 3;
+  return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? v : 0;
+}
+inline int w8TrimDiffLate() {
+  static const int v = getenv("AF3_W8_TRIM_DIFF_LATE") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_LATE")), 0, 3)
+                     : getenv("AF3_W8_TRIM_DIFF")      ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 1;
+  return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? v : 0;
+}
+inline int w8TrimDiff() {
+  return lfmath::DTRIM_LATE ? w8TrimDiffLate() : w8TrimDiffEarly();
+}
+inline int w8TrimDiffPrimeLate(int tr) {
+  const int lt = w8TrimDiffLate();
+  return (tr != lt && !lfmath::DTRIM_LATE && !capturingNow()) ? lt : -1;
+}
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();

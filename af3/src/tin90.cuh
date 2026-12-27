@@ -767,8 +767,25 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               const uint32_t dB = (pB[m] ^ (pB[m] >> 1)) & 0x20002000u; pB[m] = (pB[m] + (dB >> 11)) & 0xfff8fff8u;
             }
           }
-          const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
-          const uint32_t sw = tail ? 0u : (ch & 7u);
+          // (#1155: the odd rows of a stored 8 x 8 piece go to the neighbour piece's place - its data are m ^ 1's - so that the
+          //  eight rows of a store lie on eight bank groups; rows 2 t and 2 t + 1 shared one before. Same bytes at the same addresses.
+          //  The edge tile's box is not swizzled: there all eight rows shared one, and the odd rows change places with the B columns)
+          if constexpr (tail) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              const uint32_t a0 = pA[m], b0 = pB[m];
+              pA[m] = __byte_perm(a0, b0, 0x7610u); pB[m] = __byte_perm(b0, a0, 0x7610u);
+            }
+          } else {
+#pragma unroll
+            for (int m = 0; m < 4; m += 2) {
+              const uint32_t a0 = pA[m], a1 = pA[m + 1], b0 = pB[m], b1 = pB[m + 1];
+              pA[m] = __byte_perm(a0, a1, 0x7610u); pA[m + 1] = __byte_perm(a1, a0, 0x7610u);
+              pB[m] = __byte_perm(b0, b1, 0x7610u); pB[m + 1] = __byte_perm(b1, b0, 0x7610u);
+            }
+          }
+          const uint32_t ch = (4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch) ^ (tail ? 0u : 4u * (mrow & 1));
+          const uint32_t sw = tail ? (mrow & 1) : (ch & 7u);
           const uint32_t at = st + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ sw) << 4);
           asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
           asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at ^ 16u), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
@@ -1531,11 +1548,10 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // (claude, E8: the folded 8-bit HACC weight [512][128] f16 -> e4m3 at scale 1 (|w| far under 448; satfinite regardless), its K in
 // packE8K's order: slot k <- channel (k & ~15) + 8 ((k & 3) >> 1) + 2 ((k >> 2) & 3) + (k & 1). Made once a folded weight, as
 // packed4iFolded64 makes that: on the stream, or a side stream and a wait inside a capture)
-__global__ void tinPackE8K(const half* __restrict__ w, uint8_t* __restrict__ out) {
+__global__ void tinPackE8K(const half* __restrict__ w, uint8_t* __restrict__ out, int trim = 0) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-  const __nv_fp8_e4m3 e(__half2float(w[(size_t)n * C + ch]));
-  out[(size_t)n * C + k] = *reinterpret_cast<const uint8_t*>(&e);
+  out[(size_t)n * C + k] = e4m3TrimBits(__half2float(w[(size_t)n * C + ch]), trim);
 }
 // (v5 helpers, host and device: an e4m3 value's index in increasing order, -126..126 (the codes' magnitude, signed; -0 = +0))
 __host__ __device__ __forceinline__ int tinE8Idx(__nv_fp8_e4m3 e) { const int c = (int)e.__x; return (c & 0x80) ? -(c & 0x7F) : (c & 0x7F); }
@@ -1546,14 +1562,15 @@ __host__ __device__ __forceinline__ double tinE8Val(int i) {
 }
 __host__ __device__ __forceinline__ uint8_t tinE8Code(int i) { return (uint8_t)(i < 0 ? (0x80 | -i) : i); }
 // from round-to-nearest, single steps to the neighbouring code that lower J = 128/127 |d|^2 + (1/16 - 1/127) (sum d)^2, the best first
-__host__ __device__ inline void tinE8Greedy(int* ti, const double* wv, double* dl, double& S) {
+__host__ __device__ inline void tinE8Greedy(int* ti, const double* wv, double* dl, double& S, int trim = 0) {
   const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
+  const int step = 1 << trim, top = 126 & ~(step - 1);
   for (int it = 0; it < 4 * 128; ++it) {
     double best = 0; int bi = -1, bt = 0;
-    const int dir = S > 0 ? -1 : 1;
+    const int dir = S > 0 ? -step : step;
     for (int k = 0; k < 128; ++k) {
       const int t2 = ti[k] + dir;
-      if (t2 < -126 || t2 > 126) continue;
+      if (t2 < -top || t2 > top) continue;
       const double d2 = tinE8Val(t2) - wv[k];
       const double dJ = kD * (d2 * d2 - dl[k] * dl[k]) + kS * ((S - dl[k] + d2) * (S - dl[k] + d2) - S * S);
       if (dJ < best) { best = dJ; bi = k; bt = t2; }
@@ -1566,26 +1583,29 @@ __host__ __device__ inline void tinE8Greedy(int* ti, const double* wv, double* d
 // (v5c: the same greedy a WARP a row - lane l holds k = l, l + 32, l + 64, l + 96 in registers; each step's best is the
 // smallest (dJ, k), the serial loop's first strict minimum; S summed in k order as there: the host reference's bytes, ChatGPT
 // 09:56 - the thread-a-row form cost ~95 ms of a cold 400-token fold over 112 weights)
-__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out) {   // (<<<64, 256>>>)
+__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out, int trim = 0) {   // (<<<64, 256>>>)
   const int lane = threadIdx.x & 31, n = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
   const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
+  const int step = 1 << trim, top = 126 & ~(step - 1);
   int ti[4]; double wv[4], dl[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     wv[j] = __half2float(w[(size_t)n * 128 + lane + 32 * j]);
-    ti[j] = tinE8Idx(__nv_fp8_e4m3((float)wv[j])); dl[j] = tinE8Val(ti[j]) - wv[j];
+    const uint8_t u = e4m3TrimBits((float)wv[j], trim);
+    ti[j] = (u & 0x80) ? -(int)(u & 0x7F) : (int)(u & 0x7F);
+    dl[j] = tinE8Val(ti[j]) - wv[j];
   }
   double S = 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j)
     for (int l = 0; l < 32; ++l) S += __shfl_sync(0xffffffffu, dl[j], l);
   for (int it = 0; it < 4 * 128; ++it) {
-    const int dir = S > 0 ? -1 : 1;
+    const int dir = S > 0 ? -step : step;
     double best = 0; int bk = 1 << 30;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int t2 = ti[j] + dir;
-      if (t2 < -126 || t2 > 126) continue;
+      if (t2 < -top || t2 > top) continue;
       const double d2 = tinE8Val(t2) - wv[j];
       const double dJ = kD * (d2 * d2 - dl[j] * dl[j]) + kS * ((S - dl[j] + d2) * (S - dl[j] + d2) - S * S);
       if (dJ < best) { best = dJ; bk = lane + 32 * j; }
@@ -1616,21 +1636,23 @@ __global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ 
     out[(size_t)n * 128 + k] = tinE8Code(t);
   }
 }
-__global__ void tinPackE8CompK(const half* __restrict__ w, uint8_t* __restrict__ out) {   // (<<<4, 128>>>: a thread a row, once a weight)
+__global__ void tinPackE8CompK(const half* __restrict__ w, uint8_t* __restrict__ out, int trim = 0) {   // (<<<4, 128>>>: a thread a row, once a weight)
   const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   int ti[128]; double wv[128], dl[128], S = 0;
-  for (int k = 0; k < 128; ++k) { wv[k] = __half2float(w[(size_t)n * 128 + k]); ti[k] = tinE8Idx(__nv_fp8_e4m3((float)wv[k])); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k]; }
-  tinE8Greedy(ti, wv, dl, S);
+  for (int k = 0; k < 128; ++k) { wv[k] = __half2float(w[(size_t)n * 128 + k]); const uint8_t u = e4m3TrimBits((float)wv[k], trim); ti[k] = (u & 0x80) ? -(int)(u & 0x7F) : (int)(u & 0x7F); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k]; }
+  tinE8Greedy(ti, wv, dl, S, trim);
   for (int k = 0; k < 128; ++k) {
     const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
     out[(size_t)n * 128 + k] = tinE8Code(ti[ch]);
   }
 }
 inline const uint8_t* tinE8Weight(const half* w) {
-  static LF_TLS std::map<const half*, uint8_t*> made;
+  const int tr = w8TrimE8(8);
+  static LF_TLS std::map<std::pair<const half*, int>, uint8_t*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  auto it = made.find(w);
+  const auto key = std::make_pair(w, tr);
+  auto it = made.find(key);
   if (it != made.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -1643,13 +1665,13 @@ inline const uint8_t* tinE8Weight(const half* w) {
   static const bool comp = !(getenv("AF3_TIN_E8_COMP") && !atoi(getenv("AF3_TIN_E8_COMP")));
   if (!comp) {
     packMark();
-    tinPackE8K<<<512, C, 0, STREAM>>>(w, d);
-    return made[w] = d;
+    tinPackE8K<<<512, C, 0, STREAM>>>(w, d, tr);
+    return made[key] = d;
   }
   static const bool packThread = getenv("AF3_TIN_E8_PACKT") && atoi(getenv("AF3_TIN_E8_PACKT"));
   packMark();
-  if (packThread) tinPackE8CompK<<<512 / 128, 128, 0, STREAM>>>(w, d);
-  else tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d);
+  if (packThread) tinPackE8CompK<<<512 / 128, 128, 0, STREAM>>>(w, d, tr);
+  else tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d, tr);
   if (getenv("AF3_DIAG_TINW5CMP")) {   // (DIAG: the device pack against the host reference greedy, byte for byte)
     std::vector<half> hw((size_t)512 * C); std::vector<uint8_t> dev((size_t)512 * C);
     CK(cudaMemcpyAsync(hw.data(), w, hw.size() * 2, cudaMemcpyDeviceToHost, STREAM));
@@ -1666,7 +1688,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
     }
     fprintf(stderr, "TINW5 %p rms(sum d) before %.4g after %.4g | device vs host bytes differing %ld\n", (const void*)w, sqrt(b0 / 512), sqrt(b1 / 512), diff);
   }
-  return made[w] = d;
+  return made[key] = d;
 }
 // (claude q274, 2026-12-20) The edge form at 513..528 tokens (8-bit incoming fusion declined, outgoing edge tiles): off at level 2,
 // where the fused toutgTin90K8 path and the whole-row tiles were 4% of the 8a2 trunk faster (GH200, C157 + the stream gates,
