@@ -1077,9 +1077,13 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
         normSingleIn<TZ, float>(z, norm, pairs, P, optW(wn("nn.z_cycle_norm.weight")),
                                 optW(wn("nn.z_cycle_norm.bias")), d.normType);
         linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);
+#if LF_RFD4P_FUSE_RECYCLE_INIT
+        recycleInit(zInitZ, delta, optW(wn("nn.z_cycle_proj.bias")), z, pairs * P, P);
+#else
         addOptBias(delta, wn("nn.z_cycle_proj.bias"), pairs, P);
         CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
         addIntoTK<TZ><<<blocks(pairs * P), 256, 0, STREAM>>>(z, delta, pairs * P);
+#endif
       } else if (hasPairTrack) {
         CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
       }
