@@ -3931,7 +3931,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t gridBody = gridTotal > lastRows ? gridTotal - lastRows : 0, bodyChunks = evenR ? (gridBody + evenR - 1) / evenR : 0;
   const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 80 && gridTotal > R && gridBody >= 64 &&
                           gridBody >= 64 * bodyChunks + (lastRows > 64 ? 16 : 0);      // (else a middle one falls under 64)
+  // Ada's 64-wide heads switch from 32-key tiles to 64 below 16 rows. Keep row pairs together and the
+  // first chunk largest. With an odd total the last needs at least 17 rows, so the first needs 18.
+  const bool ada64 = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 64 && gridTotal > R && R >= 16 &&
+                     !GRID_JOIN.want && (MASK_ALL_ONES || !mask) && !FLASH_QHI && ccOf() == 89 && !flashRegStaged();
+  const size_t pairR = R / 2 * 2;
+  const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {
+    if (ada64) {
+      const size_t cap = paired ? pairR : R;
+      if (left <= cap) return left;
+      const size_t reserve = 16 * ((left - 1) / cap);    // (leave at least 16 for each later chunk if possible)
+      if (left < reserve + 16) return cap;
+      const size_t take = std::min(cap, left - reserve);
+      return paired ? take / 2 * 2 : take;
+    }
     if (!evenChunks || left <= lastRows) return std::min(R, left);
     const size_t body = left - lastRows;                      // (a multiple of 16; the first chunk is the largest)
     return std::min(evenR, body - 64 * ((body + evenR - 1) / evenR - 1));
