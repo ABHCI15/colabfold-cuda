@@ -53,7 +53,12 @@ inline bool run(float* x, size_t rows, int C_in, int I, const std::string& pre) 
   const uint8_t* img = weights(pre + ".mx8tr12", W1, W2, I);
   if (!img) return false;
   fl90::PV_HACC_USED = true;
-  launch(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), img, rows, I, ovf, STREAM);
+  // (pairformerBlockAt asked for the single track's pair logits: arm() first joins the stream that may still read the last block's)
+  const bool heads = LF_TRANS_HEADS && LF_MXFP8_TRANS_HEADS && PAIR16 && TRANS_HEADS.arm && rows == TRANS_HEADS.rows && !TRANS_HEADS.made;
+  if (heads) TRANS_HEADS.arm();
+  const Heads hd{TRANS_HEADS.scale, TRANS_HEADS.offset, TRANS_HEADS.w, TRANS_HEADS.out};
+  launch(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), img, rows, I, ovf, STREAM, heads ? &hd : nullptr);
+  if (heads) TRANS_HEADS.made = true;
   return true;
 }
 }  // namespace mx8tr12

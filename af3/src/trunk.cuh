@@ -4527,8 +4527,9 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   // the previous block's until its single track, on the second stream, is done with it: joined before the kernel, not after)
   const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && C == 128 && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
                        (ccOf() == 120 || (LF_TRANS_HEADS_SM89 && ccOf() == 89)) && !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
+  TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)
   if (heads12) {
-    TRANS_HEADS.rows = (size_t)n * n; TRANS_HEADS.made = false;
+    TRANS_HEADS.rows = (size_t)n * n;
     TRANS_HEADS.arm = [=] {
       singleTrackJoin();
       TRANS_HEADS.scale = W(B + ".singlePairLogitsNormScale"); TRANS_HEADS.offset = W(B + ".singlePairLogitsNormOffset");
