@@ -2343,7 +2343,7 @@ inline CUtensorMap makeMap2D(CUtensorMapDataType dt, const void* ptr, int cols, 
 
 template <int C>
 inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of,
-                const half* Wout, const half* t2, float* pair, int L, int Lp, int K = C) {
+                const half* Wout, const half* t2, float* pair, int L, int Lp, int K = C, int products = C) {
   static const int mode = [] {
     if (!hopperKernels()) return 0;
     return fp8TriHopper() ? 1 : 2;
@@ -2354,8 +2354,11 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   Params p{};
   p.slabs = K / 64;
   if (C == 512) zeroPlanes(const_cast<__nv_bfloat16*>(prod), plane, K, C);      // (its 16-bit form reads every plane)
+  // Only products planes were generated. The last TMA box still spans
+  // 64 planes. It supplies zeros for the center-norm stand-ins, with
+  // every original output weight, normalization term and stride intact.
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod,
-                       { (uint64_t)L, (uint64_t)L, (uint64_t)C },
+                       { (uint64_t)L, (uint64_t)L, (uint64_t)products },
                        { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const bool t2E8 = (WIDE_T2_E8_PTR == t2);

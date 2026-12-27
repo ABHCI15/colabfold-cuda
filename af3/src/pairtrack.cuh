@@ -2006,8 +2006,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inAda = false;
 #endif
+          int inputPlanes = 0;
+#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+          int products = K;
+          if constexpr (CC == 320 || CC == 448) {
+            if (C == CC && PAIR16 && approxAllowed(1) && M.flag("trunk.dialect.pairMixer") &&
+                hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15) &&
+                !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2 && (K == 64 || K == 128)) {
+              products = std::max(8, (live::products(pre, C) + 7) & ~7);
+#if LF_MOL1_TMA_LIVE >= 2
+              inputPlanes = (products + 31) & ~31;
+#endif
+            }
+          }
+#endif
           if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                 pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
+                                 pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
             wideWarps<CC>(C, [&](auto warps) {
@@ -2020,6 +2034,31 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn, /*m8tile=*/false));
             });
           }
+#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 448) {
+            if (products < K) {
+#if LF_MOL1_TMA_LIVE >= 3
+              triContractTN(np8, cs8, products, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, true);
+#else
+              fp8GemmTN(np8, np8, np8, alpha, outgoing ? b8 : a8, np8, (long long)cs8,
+                        outgoing ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
+#endif
+              const float* g = W(pre + ".centerNormScale");
+              const float* z = W(pre + ".centerNormOffset");
+              const half* w = Wh(pre + ".outputProjection");
+              const bool direct = toutw90::run<CC>(PAIR16, pb, g, z, w, t2, into(pair), n, np8, K, products);
+              if (!direct) {
+                toutw90::zeroPlanes(pb, cs8, products, K);
+                triangleOutRun<CC, WO, __nv_bfloat16>(pb, g, z, w, t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+              }
+#ifdef LF_MOL1_TMA_LOG
+              if (!capturingNow()) fprintf(stderr, "mol1-tma %s n=%d width=%d padded=%d input=%d batch=%d direct=%d\n",
+                  pre.c_str(), n, C, K, inputPlanes ? inputPlanes : K, products, (int)direct);
+#endif
+              return;
+            }
+          }
+#endif
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
