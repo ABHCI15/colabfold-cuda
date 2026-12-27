@@ -3449,21 +3449,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
-                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str()) &&
-                 [&]() {
-                   static LF_TLS int spState = -1;
-                   if (spState < 0) {
-                     if (capturingNow()) return false;
-                     spState = sparsegrid80::ready() ? 1 : 0;
-                     if (spState) {
-                       printf("sparsegrid80: evolved O(N^2 K) grid attention active under --approx "
-                              "(K=%d, min_n=%d, skip_blocks=%d, BK=%d, RB=%d)\n",
-                              sparsegrid80::K_KEEP, sparsegrid80::minTokens(ccOf()), LF_SPARSE_GRID80_SKIP_BLOCKS,
-                              sparsegrid80::BK, sparsegrid80::RB);
-                     }
-                   }
-                   return spState == 1;
-                 }()) {
+                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytes(n, rows));
           half* spBias = scratch<half>("grid.sp.pbsel", sparsegrid80::biasSelElements(n, rows));
           sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias, STREAM);
@@ -4520,7 +4506,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const int heads = (int)M.meta(gPre + ".heads"), D = (int)M.meta(gPre + ".dimension"), Wd = heads * D;
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
       if (heads <= 16 && Wd == 128 && !f8) {
-        const size_t perRow = (size_t)n * (5 * Wd * 2);
+        size_t perRow = (size_t)n * (5 * Wd * 2);
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+        // (the row attention this arms runs every row at once: its sparse form's two buffers are in the plan too - CODEX's finding)
+        if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str()))
+          perRow += sparsegrid80::bytesPerRow(n);
+#endif
         const size_t maxR = std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
         size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
         R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));

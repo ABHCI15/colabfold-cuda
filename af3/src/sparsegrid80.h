@@ -17,17 +17,21 @@
 // (stateless check on module prefix; no cross-recycle skipping).
 //
 // Compile-time switches (pass via build.sh --define=NAME=VALUE):
-//   LF_SPARSE_GRID80             : 0 (default until scored: compiled out) or 1 (active under --approx)
+//   LF_SPARSE_GRID80             : 1 (active under --approx, on the cards and models below) or 0 (compiled out)
 //   LF_SPARSE_GRID80_FAST_SELECTOR : 0 restores the original pooling and key selection kernels
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
 //   LF_SPARSE_GRID80_MIN_A100    : the same on an A100 (default 1100)
 //   LF_SPARSE_GRID80_SKIP_BLOCKS : leading blocks kept dense per pass/recycle (default 2)
-//   LF_SPARSE_GRID80_ALL_SM80    : 0 (default: Ampere/Ada sm_80..sm_89 16-bit when !f8),
+//   LF_SPARSE_GRID80_OTHER       : 1 also takes A100, RTX 40 (16-bit when !f8) and every model of four heads of 32 (default 0: not scored)
+//   LF_SPARSE_GRID80_ALL_SM80    : 0 (default: RTX 30, sm_86, alone),
 //                                  1 (also allow Hopper/Blackwell >= sm_80 when !f8 && !GATE_OUT.in)
 #pragma once
 #ifndef LF_SPARSE_GRID80
-#define LF_SPARSE_GRID80 0
+#define LF_SPARSE_GRID80 1
+#endif
+#ifndef LF_SPARSE_GRID80_OTHER
+#define LF_SPARSE_GRID80_OTHER 0
 #endif
 #ifndef LF_SPARSE_GRID80_K
 #define LF_SPARSE_GRID80_K 128
@@ -88,11 +92,16 @@ inline bool isEarlyBlock(const char* pre) {
   return *p == '.' && idx < LF_SPARSE_GRID80_SKIP_BLOCKS;
 }
 
+// Set when the model loads, outside any capture (af3.cu): the model is one whose accuracy was scored with it (FoldBench, 150 targets, seeds
+// 42-45, sm_86: OpenBind-0 and Boltz-2), --approx is on and the kernel is in the program. Asked at the first launch instead, a first ask inside
+// a capture answered "no" and that pass ran dense.
+inline bool ON = false;
+
 inline int minTokens(int cc) { return cc == 80 ? LF_SPARSE_GRID80_MIN_A100 : LF_SPARSE_GRID80_MIN_N; }
 
 inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
-  const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80) : (cc >= 80 && cc < 90);
-  if (!archOk || heads != HEADS || d != D_HEAD || rows == 0) return false;
+  const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80) : (cc == 86 || (LF_SPARSE_GRID80_OTHER && cc >= 80 && cc < 90));
+  if (!ON || !archOk || heads != HEADS || d != D_HEAD || rows == 0) return false;
   if (n < minTokens(cc) || n <= K_KEEP + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || NK_KEEP >= nkBlk) return false;
