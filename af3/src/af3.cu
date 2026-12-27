@@ -403,35 +403,40 @@ static int foldMain(int argc, char** argv) {
   CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   // cuBLAS's first GEMM costs ~70 ms (its library loads lazily) and each new kernel family a few
-  // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
-  // the weights on the device
-  std::thread cublasWarm([] {
+  // more: three threads pay that with a few small GEMMs of the kinds a fold runs, while this one puts
+  // the weights on the device. (One thread for all five took 210 ms on an RTX PRO 4000 and this one waited
+  // 100 for it: cuBLAS unpacks each family on the CPU, which three threads do at once)
+  auto warm = [](int part) {
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0: every rank left a context there)
     cublasHandle_t h; cudaStream_t s;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
     cublasSetStream(h, s);
     void* buf; if (cudaMalloc(&buf, (size_t)3 << 20) != cudaSuccess) return;
     char* b = (char*)buf; const float one = 1.f, zero = 0.f;
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
-                 b + (2 << 20), CUDA_R_16F, 512, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
-                 b + (2 << 20), CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 128, 1, 128, &one, b, CUDA_R_16F, 128, b + (1 << 20), CUDA_R_16F, 128, &zero,
-                 b + (2 << 20), CUDA_R_32F, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
-                 b + (2 << 20), CUDA_R_32F, 512, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (ccMajor() >= 8)      // (bf16: the fused triangle's contraction, Ampere on - a T4 runs the unfused path)
+    if (part == 0)
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
+                   b + (2 << 20), CUDA_R_16F, 512, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (part == 1) {
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
+                   b + (2 << 20), CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 128, 1, 128, &one, b, CUDA_R_16F, 128, b + (1 << 20), CUDA_R_16F, 128, &zero,
+                   b + (2 << 20), CUDA_R_32F, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
+                   b + (2 << 20), CUDA_R_32F, 512, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    if (part == 2 && ccMajor() >= 8)      // (bf16: the fused triangle's contraction, Ampere on - a T4 runs the unfused path)
       cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 96, 96, 96, &one, b, CUDA_R_16BF, 96, 9216, b + (1 << 20),
                                  CUDA_R_16BF, 96, 9216, &zero, b + (2 << 20), CUDA_R_16BF, 96, 9216, 8, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaStreamSynchronize(s);
     cudaFree(buf); cublasDestroy(h); cudaStreamDestroy(s);
-  });
-  struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
+  };
+  struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
+  for (int part = 0; part < 3; ++part) cublasWarm.t[part] = std::thread(warm, part);
   Trunk t{};
   if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
-  if (cublasWarm.joinable()) cublasWarm.join();
+  cublasWarm.join();
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
