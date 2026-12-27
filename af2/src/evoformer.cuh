@@ -19,6 +19,7 @@
 #include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
+#include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -744,8 +745,9 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
                                 scale, (size_t)L * Wp, (size_t)Wp, rowfp8_90::OUT_E8_SCALE);
             fl90::GATE_OUT = fl90::GateOut{};
-            rowfp8_90::runOutLn(o8, wo8, outBias, m16, colLnS, colLnO, xn2, rows);
-            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+            const bool transCol = colfp8_90::wantTrans(rowsN, rows, t.msaLive);
+            rowfp8_90::runOutLn(o8, wo8, outBias, m16, colLnS, colLnO, xn2, rows, transCol ? 1 : 0, rowsN, L);
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, transCol };
             return;
           }
         }
@@ -768,9 +770,17 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D), 0, 0, 0, 0, vs);
         if (emitLn) {
           F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
-          outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
-                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
-          EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+          bool didTrans = false;
+          if (!keep && colfp8_90::wantTrans(rowsN, rows, t.msaLive) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+              outln90::run(o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                           P(R + "/attention/output_b", blk), m16,
+                           P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
+            didTrans = true;
+          }
+          if (!didTrans)
+            outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
+                              P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, didTrans };
           return;
         }
         project(o);
@@ -963,6 +973,25 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live, useColPack ? 0 : 2, rowsN, L);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
+      }
+      // Hopper --fp8 (non-approx, opt-in LF_AF2_COL_FP8=1): contiguous [L,N,256] xn8 -> FP32-accum E4M3 packed
+      // Q8/K8/V16/G8 -> 1D-TMA single-load colFlash90E8PackK -> FP32-accum E4M3 outLn90E8F32K -> F8_TR_LN.
+      if (em == xn8 && xnTrans && colfp8_90::on() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+          rowsN >= colfp8_90::MIN_ROWS && rowsN <= colfp8_90::MAX_ROWS && emit && live == rows && live > 2048) {
+        const f8m::W& wq8 = f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+        const f8m::W& wo8 = f8m::weight(A + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+        uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colfp8_90::colPackBytes(L, rowsN));
+        uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        const float* outBias = P(A + "/attention/output_b", blk);
+        const float* trLnS = P(ln + "/scale", blk);
+        const float* trLnO = P(ln + "/offset", blk);
+        if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows)) {
+          colfp8_90::runColAttn(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
+          rowfp8_90::runOutLn(o8, wo8, outBias, m16, trLnS, trLnO, xt, live);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+          return;
+        }
       }
       if (em != xn8 || xnTrans)
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
@@ -3266,23 +3295,29 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
                 msatr90_3wg::warmF16(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
               if (C == 256 && cw.H * cw.Dp == 256 && colpack90::on())
                 ptc::kMajor(cw.qkvg, 256, 1024);
-            } else if (msatr90f8::on() && C == 256 && I == 1024) {
-              f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);
-              msatr90f8::warm(f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w2", PH(S + "msa_transition/transition2/weights", b), I, C));
-              if (msatr90_3wg::on())
-                msatr90_3wg::warmE8(S + "msa_transition#" + std::to_string(b),
-                                    PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
-              if (msa90::on() && C == 256 && rw.H * rw.Dp == 256) {
-                msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/qkvg4", rw.qkvg, C, 4 * 256);
-                msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/out4", rw.out, 256, C);
-              }
-              if (msa90::on() && C == 256 && cw.H * cw.Dp == 256) {
-                msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/qkvg4", cw.qkvg, C, 4 * 256);
-                msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/out4", cw.out, 256, C);
+            } else {
+              if (msatr90f8::on() && C == 256 && I == 1024) {
+                f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);
+                msatr90f8::warm(f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w2", PH(S + "msa_transition/transition2/weights", b), I, C));
+                if (msatr90_3wg::on())
+                  msatr90_3wg::warmE8(S + "msa_transition#" + std::to_string(b),
+                                      PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
+                if (msa90::on() && C == 256 && rw.H * rw.Dp == 256) {
+                  msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/qkvg4", rw.qkvg, C, 4 * 256);
+                  msa90::weightHacc(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/out4", rw.out, 256, C);
+                }
+                if (msa90::on() && C == 256 && cw.H * cw.Dp == 256) {
+                  msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/qkvg4", cw.qkvg, C, 4 * 256);
+                  msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/out4", cw.out, 256, C);
+                }
               }
               if (rowfp8_90::on() && C == 256 && rw.H * rw.Dp == 256 && rowfp8_90::tu_ready(STREAM)) {
                 f8m::weight(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/qkvg", rw.qkvg, C, 4 * 256);
                 f8m::weight(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/out", rw.out, 256, C);
+              }
+              if (colfp8_90::on() && C == 256 && cw.H * cw.Dp == 256 && colfp8_90::tu_ready(STREAM) && rowfp8_90::tu_outLnReady(STREAM)) {
+                f8m::weight(S + "msa_column_attention#" + std::to_string(b) + "/qkvg", cw.qkvg, C, 4 * 256);
+                f8m::weight(S + "msa_column_attention#" + std::to_string(b) + "/out", cw.out, 256, C);
               }
             }
           }
