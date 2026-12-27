@@ -6497,7 +6497,7 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
   }
 }
 #ifndef LF_PREG_WIN12_SM80
-#define LF_PREG_WIN12_SM80 0
+#define LF_PREG_WIN12_SM80 1
 #endif
 inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }

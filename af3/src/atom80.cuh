@@ -24,7 +24,7 @@
 #define LF_ATOM80 1
 #endif
 #ifndef LF_ATOM80_SAMPLE_LOADS
-#define LF_ATOM80_SAMPLE_LOADS 0
+#define LF_ATOM80_SAMPLE_LOADS 1
 #endif
 #ifndef LF_ATOM80_S5
 #define LF_ATOM80_S5 1

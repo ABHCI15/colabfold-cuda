@@ -22,7 +22,7 @@
 #define LF_DIFF_ATTN80 1
 #endif
 #ifndef LF_DIFF_TAIL80
-#define LF_DIFF_TAIL80 0
+#define LF_DIFF_TAIL80 1
 #endif
 #ifndef LF_DIFF_ATTN80_SM89
 #define LF_DIFF_ATTN80_SM89 1
