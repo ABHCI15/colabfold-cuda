@@ -244,29 +244,27 @@ __global__ void tmFinalRowsAtK(const double* __restrict__ tm, const int* __restr
 }
 __global__ void tmFinalChainRowsAtK(const double* __restrict__ tmI, const int* __restrict__ chainOf, double* __restrict__ out,
                                     int L, int nc, int i0) {
+  // (eight chains a sweep over the row, each thread's own sums and then a fixed tree: the same bits every run, where
+  // atomics into one shared slot a chain add in whatever order the threads arrive)
   const int il = blockIdx.x;
-  if (nc <= 8) {
-    __shared__ double sh[256];
+  __shared__ double sh[256];
+  for (int k0 = 0; k0 < nc; k0 += 8) {
     double loc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int j = threadIdx.x; j < L; j += blockDim.x) loc[chainOf[j]] += tmI[(size_t)il * L + j];
-    for (int k = 0; k < nc; ++k) {
+    for (int j = threadIdx.x; j < L; j += blockDim.x) {
+      const int c = chainOf[j] - k0;
+      if (c >= 0 && c < 8) loc[c] += tmI[(size_t)il * L + j];
+    }
+    for (int k = 0; k < 8 && k0 + k < nc; ++k) {
       sh[threadIdx.x] = loc[k];
       __syncthreads();
       for (int o = blockDim.x / 2; o; o >>= 1) {
         if (threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
         __syncthreads();
       }
-      if (threadIdx.x == 0) out[(size_t)(i0 + il) * nc + k] = sh[0];
+      if (threadIdx.x == 0) out[(size_t)(i0 + il) * nc + k0 + k] = sh[0];
       __syncthreads();
     }
-    return;
   }
-  extern __shared__ double acc[];
-  for (int k = threadIdx.x; k < nc; k += blockDim.x) acc[k] = 0;
-  __syncthreads();
-  for (int j = threadIdx.x; j < L; j += blockDim.x) atomicAdd(&acc[chainOf[j]], tmI[(size_t)il * L + j]);
-  __syncthreads();
-  for (int k = threadIdx.x; k < nc; k += blockDim.x) out[(size_t)(i0 + il) * nc + k] = acc[k];
 }
 #ifndef LF_AF2_FUSE_PAE_TM
 #define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
@@ -1183,7 +1181,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     int* chainOfD = scratch<int>("head.chainOf", L); float* d0sD = scratch<float>("head.chainD0", d0s.size());
     CK(cudaMemcpyAsync(chainOfD, chainLayout.of.data(), L * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(d0sD, d0s.data(), d0s.size() * 4, cudaMemcpyHostToDevice, STREAM));
-    const bool finalTmGpu = LF_AF2_FINAL_TM_GPU && LF_AF2_FUSE_PAE_TM && (size_t)nc * sizeof(double) <= 46 * 1024;
+    const bool finalTmGpu = LF_AF2_FINAL_TM_GPU && LF_AF2_FUSE_PAE_TM;
     if (finalTmGpu) {
       const int rb = (int)std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 64)));
       const size_t per = (size_t)rb * L;
@@ -1199,7 +1197,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         if (AF2_TIGHT) linearB(t.pair + p0 * 128, "predicted_aligned_error_head/logits", -1, lgC, n, 128, 64);
         paeTmInterfacePairsK<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(lg, n, p0, L, d0, chainOfD, nc, d0sD, pe + p0, ttC, tiC);
         tmFinalRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(ttC, Idev("asym_id"), tmRowsD, L, i0);
-        tmFinalChainRowsAtK<<<(unsigned)b, 256, nc <= 8 ? 0 : (size_t)nc * sizeof(double), STREAM>>>(tiC, chainOfD, chainRowsD, L, nc, i0);
+        tmFinalChainRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tiC, chainOfD, chainRowsD, L, nc, i0);
       }
       if (AF2_TIGHT) releaseScratch({ "head.tmTChunk", "head.tmIChunk", "head.paeChunk" });
       pae = download(pe, pairs);
