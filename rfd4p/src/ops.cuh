@@ -8,6 +8,10 @@
 #include <cuda_fp8.h>
 #include "../../ef2/src/ops.cuh"
 
+#ifndef LF_RFD4P_FUSE_RECYCLE_INIT
+#define LF_RFD4P_FUSE_RECYCLE_INIT 1
+#endif
+
 namespace rfd4p {
 
 // The compute type for the two GEMMs this port issues directly (the triangle's contraction and the
@@ -655,6 +659,66 @@ __global__ void addIntoTK(T* __restrict__ y, const float* __restrict__ x, size_t
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = (T)((float)y[i] + x[i]);
 }
+
+#if LF_RFD4P_FUSE_RECYCLE_INIT
+// Replace addOptBias(delta), copy(init -> z), addIntoTK(z, delta). The bias addition
+// used to round through an f32 store: preserve BOTH additions and their order.
+// No bias means no first addition (even adding +0 would change some signed zeros).
+template <class T>
+__global__ void recycleInitK(const T* __restrict__ init, const float* __restrict__ delta,
+                             const float* __restrict__ bias, T* __restrict__ z, size_t n, int C) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float d = delta[i];
+  if (bias) {
+    const size_t c = n <= UINT32_MAX ? (unsigned)i % (unsigned)C : i % (size_t)C;
+    d = __fadd_rn(d, bias[c]);
+  }
+  const float v = __fadd_rn((float)init[i], d);
+  if constexpr (std::is_same_v<T, half>) z[i] = __float2half_rn(v);
+  else z[i] = v;
+}
+
+// Same f32 operations, four independent lanes. quad4/store4 use float4 or two
+// half2 accesses; store4(half*) rounds each lane once with __floats2half2_rn.
+template <class T>
+__global__ void recycleInit4K(const T* __restrict__ init, const float* __restrict__ delta,
+                              const float* __restrict__ bias, T* __restrict__ z,
+                              size_t n4, int C4) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 a = quad4(init + 4 * i);
+  float4 d = quad4(delta + 4 * i);
+  if (bias) {
+    const size_t c = n4 <= UINT32_MAX ? (unsigned)i % (unsigned)C4 : i % (size_t)C4;
+    const float4 b = quad4(bias + 4 * c);
+    d.x = __fadd_rn(d.x, b.x); d.y = __fadd_rn(d.y, b.y);
+    d.z = __fadd_rn(d.z, b.z); d.w = __fadd_rn(d.w, b.w);
+  }
+  d.x = __fadd_rn(a.x, d.x); d.y = __fadd_rn(a.y, d.y);
+  d.z = __fadd_rn(a.z, d.z); d.w = __fadd_rn(a.w, d.w);
+  store4(z + 4 * i, d);
+}
+
+// init, delta, bias and z are disjoint live buffers; C > 0 when bias is present.
+// n counts elements, not rows. No padding or vector alignment is required by the
+// caller: partial quads, odd C and naturally aligned offset views use the scalar path.
+template <class T>
+inline void recycleInit(const T* init, const float* delta, const float* bias,
+                        T* z, size_t n, int C) {
+  static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>);
+  if (n == 0) return;
+  constexpr uintptr_t align = std::is_same_v<T, float> ? 15 : 7;
+  if ((n & 3) == 0 && (((uintptr_t)init | (uintptr_t)z) & align) == 0 &&
+      ((uintptr_t)delta & 15) == 0 &&
+      (!bias || ((C & 3) == 0 && ((uintptr_t)bias & 15) == 0))) {
+    recycleInit4K<T><<<blocks(n >> 2), 256, 0, STREAM>>>(init, delta, bias, z, n >> 2, C >> 2);
+  } else {
+    recycleInitK<T><<<blocks(n), 256, 0, STREAM>>>(init, delta, bias, z, n, C);
+  }
+}
+#endif
+
 template <class T>
 __global__ void widenK(const T* __restrict__ x, float* __restrict__ y, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
