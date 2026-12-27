@@ -444,6 +444,12 @@ static int foldMain(int argc, char** argv) {
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
+  auto heldBytes = [] {
+    uint64_t used = 0;
+    CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
+    return used;
+  };
+  const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
@@ -471,6 +477,9 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
+  // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
+  const uint64_t held = heldBytes();
+  RESIDENT_CACHE_BYTES = held > initialHeld ? held - initialHeld : 0;
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;

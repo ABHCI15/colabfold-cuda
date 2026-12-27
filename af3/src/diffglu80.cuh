@@ -298,7 +298,7 @@ inline const half* packedWeight(const half* W, int C, int I) {
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
-      for (auto& kv : cache) CK(lfFree(kv.second));
+      for (auto& kv : cache) CK(cudaFreeAsync(kv.second, STREAM));
       cache.clear();
     });
     hooked = true;
@@ -310,8 +310,7 @@ inline const half* packedWeight(const half* W, int C, int I) {
   const size_t nel = (size_t)C * (size_t)(2 * I);
   const size_t bytes = nel * sizeof(half);
   if (!roomFor(bytes)) return nullptr;
-  half* dst = nullptr;
-  CK(keptMalloc(&dst, bytes));
+  half* dst = poolAllocT<half>(nel);
   packW80K<<<blocks(nel), 256, 0, STREAM>>>(W, C, I, dst);
   pdlMarkPack();
   return cache[key] = dst;
