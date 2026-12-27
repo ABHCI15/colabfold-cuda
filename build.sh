@@ -96,7 +96,7 @@ cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 # (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
 ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
-  [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
+  [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$(cd "$root/extras/CUPTI/include" && pwd -P)"); break; }
 done
 # Direct host linking for non-RDC builds: every TU in build.sh is compiled with plain -c (not -dc / -rdc=true),
 # so each .o already carries its own final .nv_fatbin. Calling nvcc as the final linker still runs nvlink over all
@@ -110,7 +110,8 @@ if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
   nvcc_real="$(readlink -f "$nvcc_bin")"
   for root in "$cuda_home" "${nvcc_real:+$(dirname "$(dirname "$nvcc_real")")}" "$(dirname "$(dirname "$nvcc_bin")")"; do
     [ -n "$root" ] || continue
-    for sub in "lib64" "targets/$arch_dir/lib" "targets/sbsa-linux/lib" "lib"; do
+    subs=("lib64" "targets/$arch_dir/lib"); [ "$(uname -m)" != aarch64 ] || subs+=("targets/sbsa-linux/lib")
+    for sub in "${subs[@]}" "lib"; do
       if [ -f "$root/$sub/libcudart_static.a" ]; then
         cuda_link_libs=(-L"$(cd "$root/$sub" && pwd -P)")
         break 2
@@ -207,9 +208,9 @@ if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
     && g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
-    && g++ -std=c++17 -O2 -ffp-contract=off "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
+    && g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
       >> "$log" 2>&1 \
-    && g++ -std=c++17 -O2 -ffp-contract=off -DRFD4P_FEATURISE_NO_MAIN \
+    && g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
          -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
          >> "$log" 2>&1 \
     && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
@@ -333,8 +334,8 @@ for port in "${ports[@]}"; do
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
-  # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  # carries PTX for a newer card; and the toolkit whose runtime is linked in, or another --cuda-home would find the old program ready)
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
