@@ -871,6 +871,19 @@ struct DiffusionOptions {
 };
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
+// a float flag that is not a number, refused by name as --steps and --recycles are (#194): digits or a leading
+// '.', the whole string, finite, and at least `least`. strtod alone stops at the first character it cannot use,
+// so "1,6" would be taken as 1.0 and "0x10" as 16.
+inline bool doubleFlag(const char* name, const char* arg, double& value, double least) {
+  const size_t len = arg ? strlen(arg) : 0;
+  bool plain = len > 0 && (isdigit((unsigned char)arg[0]) || arg[0] == '.');
+  for (size_t i = 0; plain && i < len; ++i) plain = arg[i] != 'x' && arg[i] != 'X';
+  char* end = nullptr;
+  const double parsed = plain ? strtod(arg, &end) : 0;
+  if (plain && end == arg + len && std::isfinite(parsed) && parsed >= least) { value = parsed; return true; }
+  fprintf(stderr, "%s takes a number >= %g, not %s\n", name, least, arg ? arg : "");
+  return false;
+}
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
@@ -885,13 +898,13 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
-    o.stepScale = atof(f + 13);
+    if (!doubleFlag("--step-scale", f + 13, o.stepScale, 0)) return -1;
     if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
     o.given = true; return 1;
   }
   if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return 1; }
-  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return 1; }
-  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return 1; }
+  if (!strncmp(f, "--motif-until=", 14)) { if (!doubleFlag("--motif-until", f + 14, o.motifUntil, 0)) return -1; return 1; }
+  if (!strncmp(f, "--multistep-below=", 18)) { if (!doubleFlag("--multistep-below", f + 18, o.multistepBelow, 0)) return -1; o.given = true; return 1; }
   if (!strncmp(f, "--schedule-split=", 17)) {
     if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
       fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1;
