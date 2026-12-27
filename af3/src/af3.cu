@@ -444,6 +444,12 @@ static int foldMain(int argc, char** argv) {
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
 #endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) trans_wide_ada::prepareModel();
+#endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -459,6 +465,7 @@ static int foldMain(int argc, char** argv) {
   };
   const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
+    LEVER_FLOOR = 0;      // (the confidence head of the input before this one leaves its own: KITE)
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
@@ -486,6 +493,14 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
+  if (fast) {
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    trans_wide_ada::prepareModel();
+#endif
+  }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;

@@ -3548,6 +3548,17 @@ inline const __nv_bfloat16* Wbf(const std::string& k) {
   toBf16WK<<<blocks(nbf), 256, 0, STREAM>>>(f, b, n);
   return cache[k] = b;
 }
+// What the first Wh() of these names will allocate: segmentHalf() converts a file's whole group, not the one tensor (KITE, CODEX, #752)
+inline size_t coldHalfBytes(const std::vector<std::string>& names) {
+  std::map<std::pair<int, std::string>, bool> groups; size_t bytes = 0;
+  for (const auto& k : names) {
+    if (WH.count(k) || WH_AT.count(k)) continue;
+    if (M.has(k)) groups[{(int)M.at(k).seg, halfGroup(k)}] = true; else bytes += lenW(k) * sizeof(half);
+  }
+  for (const auto& [name, e] : M.index)
+    if (e.kind == 't' && groups.count({(int)e.seg, halfGroup(name)})) bytes += (e.length + 7) / 8 * 8 * sizeof(half) + (e.length + 65535) / 65536 * 3 * sizeof(size_t);
+  return bytes;
+}
 inline const half* Wh(const std::string& k) {
   auto it = WH.find(k);
   if (it != WH.end()) return it->second;

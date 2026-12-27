@@ -277,12 +277,13 @@ transWideAdaK(const P16* x, P16* dst,
 #pragma unroll
       for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(0xffffffffu, qv, o);
       const float rstd = (qv == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qv * (1.f / (float)C) + 1e-5f);
+      ovfFlag |= live && (!isfinite(mean) | !isfinite(qv));      // (before the largest value is taken, which drops a NaN: CODEX)
       float rm = 0.f;
       if (live) {
         if (lane < N8) {
 #pragma unroll
           for (int e = 0; e < 8; ++e) {
-            const float yv = fmaf(v0[e] * rstd, sc0[e], of0[e]);
+            const float yv = fmaf(v0[e] * rstd, sc0[e], of0[e]); ovfFlag |= !isfinite(yv);
             v0[e] = yv;
             rm = fmaxf(rm, fabsf(yv));
           }
@@ -291,7 +292,7 @@ transWideAdaK(const P16* x, P16* dst,
           if (lane + 32 < N8) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-              const float yv = fmaf(v1[e] * rstd, sc1[e], of1[e]);
+              const float yv = fmaf(v1[e] * rstd, sc1[e], of1[e]); ovfFlag |= !isfinite(yv);
               v1[e] = yv;
               rm = fmaxf(rm, fabsf(yv));
             }
