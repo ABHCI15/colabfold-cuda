@@ -2240,6 +2240,7 @@ only with `--define=LF_FTRANS_SWIGLU_M8=1`.
 |---|---:|---:|---|
 | the transition kernel, one call | 1,261.59 ms | **147.47** ms | 8.55x |
 | 208 calls (same count both sides) | 1,261.59 | 147.47 | |
+| the same shape on the merged PR head (`21af1816`), one job | 1,261.50 | **147.35** | 8.56x |
 | trunk | 2,764.0 | 1,648.2 | -1,115.8 |
 | diffusion | 1,609.0 | 1,605.1 | -3.9 |
 | confidence | 49.9 | 27.9 | **-22.0** |
@@ -2349,7 +2350,10 @@ it: the **unpatched** parent source rebuilt in a fresh directory gives `fbc93daa
 is not the variable - the header edit is, and it changes names only. Delivery: default
 `08c05ba873fdff6451c8830845999dc9`, route `fd49fce475d7634cb9a175df6ea0747c`; the measured binaries
 (`2b999a06…`, `92ef3507…`) have the same device code as those two, function for function (`de2985eb…`,
-`444ce44e…`), so the numbers above transfer to what ships. Folded, the default build gives the parent's PDB
+`444ce44e…`), so the numbers above transfer to what ships. The merged PR head repeats the relation with its own
+random hull: parent `75c6b69680c3cb481d8c413c38263568`, default `78032db08b55c5d6302737d4b2537c73` (the same size,
+63,802,008 bytes, and the same multiset `f5759312…` as the parent), route
+`16e099f658e791ce0cdac73cb8bca652` (its own multiset, 0747148c…), route symbols 0 / 0 / 2. Folded, the default build gives the parent's PDB
 `e54c204a8960f2f8c97e27b6b5946d8a` at pLDDT 95.35 / pTM 0.9481 and E1 1261.80 / 1261.58 against the parent's
 1261.78 in the same job: +0.02 / -0.20 ms.
 
@@ -2362,8 +2366,9 @@ dispatched on a T4. sm_90a and sm_120 are **not** buildable here: this toolchain
 PTX with 68 identical diagnostics at the same first line (1020) on the **unpatched** parent tree as well, in a
 translation unit this change does not touch. On the current `faster` (`08fcb372`, its own `cpp` pin `9f15f3f5`) the
 patched file is unchanged upstream, so it drops in as a whole-file replacement: both switch states compile there,
-`rc=0`, 0 diagnostics, route symbols 0 and 2 - the same behaviour as on the measured base. No timing was taken
-there; the numbers above are the measured base's.
+`rc=0`, 0 diagnostics, route symbols 0 and 2 - the same behaviour as on the measured base. That audit took no
+timing; the merged PR head, which is this commit's own tree, was measured separately - the row for it is in the
+timing table above, and its census is the same 384/0/240/104/40/0 against 0/128/994/136/40/32.
 
 **Two notes on how this was measured** (they are the reason the numbers can be trusted):
 `X` - the first GEMM's share - is **625.45 ms** from an A/B/A/B/A/B/A/B job with the first GEMM emptied
