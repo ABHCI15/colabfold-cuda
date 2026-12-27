@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstring>
 using namespace omm_relax;
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string in, out; RelaxOptions opt;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i]; auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
@@ -31,4 +31,9 @@ int main(int argc, char** argv) {
     std::ofstream(out) << writePdb(r.relaxed);
     printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
            r.einit, r.efinal, r.rmsd, r.passes, r.evaluations, r.violatingResidues, r.excluded, dt);
+    return 0;
+}
+
+int main(int argc, char** argv) {   // (the engine's errors are exceptions, as omm-md's and cf-plm's main: stop with the message)
+    try { return run(argc, argv); } catch (const std::exception& e) { fprintf(stderr, "omm-relax: %s\n", e.what()); return 1; }
 }
