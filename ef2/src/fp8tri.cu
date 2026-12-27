@@ -17,6 +17,9 @@
 #include <type_traits>
 #include "fp8tri.h"
 #include "fp8peak.cuh"
+#ifndef LF_EF2_TRIIN8_AB_STMATRIX
+#define LF_EF2_TRIIN8_AB_STMATRIX 1
+#endif
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
 constexpr int C = 256, NC = 16, CH = NC / 2, KS = C / 32;
@@ -160,6 +163,16 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
   auto W1 = [&](int s) { return W0(s) + NC * C; };
   F8* Ta = (F8*)(smem + 2 * STAGE);
   F8* Tb = Ta + CH * LDT;
+#if LF_EF2_TRIIN8_AB_STMATRIX && LF_T8H_DEVICE && __CUDA_ARCH__ >= 1200
+  constexpr bool PACK_AB = HACC && WARPS == 4 && MT == 2 && NC == 16;
+#else
+  constexpr bool PACK_AB = false;
+#endif
+  // One uint4 per channel and eight rows. Two extra vectors per channel
+  // give the eight address lanes of each matrix distinct groups of four banks.
+  constexpr int LDAB = R / 8 + 2;
+  static_assert(!PACK_AB || CH * LDAB * sizeof(uint4) <= WARPS * 16 * 32 * 2, "A/B staging fits in the gate scratch");
+  uint4* Tab = reinterpret_cast<uint4*>(Ta);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const unsigned row0 = blockIdx.x * R;
   const int abSteps = C / CH;
@@ -323,6 +336,7 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
       }
     } else {
       // column 2ch is a's channel ch, 2ch+1 b's: the thread's columns nt*8 + 2 tig are channel nt*4 + tig
+      uint32_t packed[4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         const int lr0 = lrBase + mt * 16, lr1 = lr0 + 8;
@@ -341,11 +355,26 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
             ef2peak::add(peak[mt][0], a0, b0);
             ef2peak::add(peak[mt][1], a1, b1);
           }
-          Ta[ch * LDT + lr0] = F8(a0);
-          Tb[ch * LDT + lr0] = F8(b0);
-          Ta[ch * LDT + lr1] = F8(a1);
-          Tb[ch * LDT + lr1] = F8(b1);
+          if constexpr (PACK_AB) {
+            const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a0, b0), __NV_SATFINITE, __NV_E4M3);
+            const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(a1, b1), __NV_SATFINITE, __NV_E4M3);
+            packed[2 * mt + nt] = lo | (hi << 16);
+          } else {
+            Ta[ch * LDT + lr0] = F8(a0);
+            Tb[ch * LDT + lr0] = F8(b0);
+            Ta[ch * LDT + lr1] = F8(a1);
+            Tb[ch * LDT + lr1] = F8(b1);
+          }
         }
+      }
+      if constexpr (PACK_AB) {
+        // Lane 4*g+tig has (a,b) pairs for rows g and g+8. After transpose
+        // address lane 8*(2*mt+nt)+2*tig+side names channel 4*nt+tig
+        // and the eight rows starting at 32*warp+16*mt+8*side.
+        const int ch = (lane >> 1) & 7, vec = 4 * warp + 2 * (lane >> 4) + (lane & 1);
+        const uint32_t addr = (uint32_t)__cvta_generic_to_shared(Tab + ch * LDAB + vec);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};"
+                     :: "r"(addr), "r"(packed[0]), "r"(packed[1]), "r"(packed[2]), "r"(packed[3]) : "memory");
       }
       __syncthreads();
       for (int t = (int)threadIdx.x; t < CH * (R / 8); t += NTH) {
@@ -353,8 +382,14 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
         const unsigned row = row0 + rr;
         if (row < cs) {
           const size_t at = (size_t)(j * CH + ch) * cs + row;
-          if (a) *reinterpret_cast<uint2*>(a + at) = *reinterpret_cast<const uint2*>(Ta + ch * LDT + rr);
-          if (b) *reinterpret_cast<uint2*>(b + at) = *reinterpret_cast<const uint2*>(Tb + ch * LDT + rr);
+          if constexpr (PACK_AB) {
+            const uint4 v = Tab[ch * LDAB + rr / 8];
+            if (a) *reinterpret_cast<uint2*>(a + at) = make_uint2(__byte_perm(v.x, v.y, 0x6420), __byte_perm(v.z, v.w, 0x6420));
+            if (b) *reinterpret_cast<uint2*>(b + at) = make_uint2(__byte_perm(v.x, v.y, 0x7531), __byte_perm(v.z, v.w, 0x7531));
+          } else {
+            if (a) *reinterpret_cast<uint2*>(a + at) = *reinterpret_cast<const uint2*>(Ta + ch * LDT + rr);
+            if (b) *reinterpret_cast<uint2*>(b + at) = *reinterpret_cast<const uint2*>(Tb + ch * LDT + rr);
+          }
         }
       }
     }
