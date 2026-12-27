@@ -47,6 +47,15 @@ __device__ __forceinline__ uint32_t cvtE4x2(float a, float b) {
   return (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
 
+__device__ __forceinline__ bool p16x2NonFinite(uint32_t u) {
+#if LF_PAIR_FP16
+  constexpr uint32_t EXP = 0x7C00u;
+#else
+  constexpr uint32_t EXP = 0x7F80u;
+#endif
+  return ((u & EXP) == EXP) || (((u >> 16) & EXP) == EXP);
+}
+
 #if TWA_F32_DEV
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(dst);
@@ -153,7 +162,7 @@ packW2K(const half* __restrict__ W2, uint8_t* __restrict__ w2_8, float* __restri
 // ---------------------------------------------------------------- Single-Kernel Fused Wide PairTransition
 template <int C, int WM, int MINB>
 __global__ void __launch_bounds__(WM * 64, MINB)
-transWideAdaK(const P16* __restrict__ x, P16* __restrict__ dst,
+transWideAdaK(const P16* x, P16* dst,
               const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               const uint8_t* __restrict__ w1_8, const float* __restrict__ w1Inv,
               const uint8_t* __restrict__ w2_8, const float* __restrict__ w2Inv,
@@ -513,6 +522,8 @@ transWideAdaK(const P16* __restrict__ x, P16* __restrict__ dst,
         const float2 v1 = p2f(dp2[1]); dp2[1] = f2p(v1.x + a0.z, v1.y + a0.w);
         const float2 v2 = p2f(dp2[2]); dp2[2] = f2p(v2.x + a1.x, v2.y + a1.y);
         const float2 v3 = p2f(dp2[3]); dp2[3] = f2p(v3.x + a1.z, v3.y + a1.w);
+        ovfFlag |= p16x2NonFinite(dv.x) | p16x2NonFinite(dv.y) |
+                   p16x2NonFinite(dv.z) | p16x2NonFinite(dv.w);
         *reinterpret_cast<uint4*>(dp) = dv;
       }
     }
