@@ -13,6 +13,10 @@
 #define LF_SPARSE_GRID80_FAST_SELECTOR 1
 #endif
 
+#ifndef LF_SPARSE_GRID80_TRANSPOSE
+#define LF_SPARSE_GRID80_TRANSPOSE 0
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define SPARSEGRID80_DEV 1
 #else
@@ -29,6 +33,12 @@ constexpr float W_PM = 3.0f;
 constexpr float W_BM = 0.35f;
 constexpr float W_LSE = 1.0f;
 constexpr float INV_T_PM = 1.0f / 1.25f;
+
+// K is written once and read by every query block. Group four channels
+// together across keys so adjacent selector lanes read consecutive float4s.
+__device__ __forceinline__ size_t k_mean_offset(int gh, int nb, int blk, int d) {
+  return (((size_t)gh * (D_HEAD / 4) + d / 4) * nb + blk) * 4 + d % 4;
+}
 #endif
 
 // ---------------------------------------------------------------------------
@@ -40,7 +50,7 @@ constexpr float INV_T_PM = 1.0f / 1.25f;
 template <int BLK, bool NORM_WEIGHTED>
 __global__ void pool_direct_qkvg_k(
     const half* __restrict__ qkvg,  // [B, N, 16, 32]
-    float* __restrict__ mean_out,   // [G, H, NB, 32]
+    float* __restrict__ mean_out,   // [G,H,NB,32] or transposed K [G,H,8,NB,4]
     float* __restrict__ rad_out,    // [G, H, NB]
     int B, int N, int G, int NB, int slot_offset) {
 #if SPARSEGRID80_DEV
@@ -87,7 +97,10 @@ __global__ void pool_direct_qkvg_k(
     }
     const float m = NORM_WEIGHTED ? (wsum > 1e-8f ? acc / wsum : 0.f) : acc / (float)samples;
     const size_t pos = (size_t)gh * NB + blk;
-    mean_out[pos * 32 + d] = m;
+    if constexpr (LF_SPARSE_GRID80_TRANSPOSE && NORM_WEIGHTED)
+      mean_out[k_mean_offset(gh, NB, blk, d)] = m;
+    else
+      mean_out[pos * 32 + d] = m;
     float rad = 0.f;
 #pragma unroll
     for (int j = 0; j < samples; ++j) {
@@ -126,7 +139,10 @@ __global__ void pool_direct_qkvg_k(
   } else {
     m = (count > 0) ? (acc / (float)count) : 0.0f;
   }
-  mean_out[(((size_t)g * HEADS + h) * NB + blk) * 32 + d] = m;
+  if constexpr (LF_SPARSE_GRID80_TRANSPOSE && NORM_WEIGHTED)
+    mean_out[k_mean_offset(gh, NB, blk, d)] = m;
+  else
+    mean_out[(((size_t)g * HEADS + h) * NB + blk) * 32 + d] = m;
 
   float rad_sum = 0.0f;
   for (int b = b0; b < b1; b += b_step) {
@@ -245,7 +261,7 @@ template <int BK_T>
 __global__ void evolved_topk_gather_bias_k(
     const float* __restrict__ Q_blk,     // [G, H, NQ_BLK, 32]
     const float* __restrict__ q_rad,     // [G, H, NQ_BLK]
-    const float* __restrict__ K_blk,     // [G, H, NK_BLK, 32]
+    const float* __restrict__ K_blk,     // [G,H,NK_BLK,32] or [G,H,8,NK_BLK,4]
     const float* __restrict__ k_rad,     // [G, H, NK_BLK]
     const float* __restrict__ b_lse,     // [H, NQ_BLK, NK_BLK]
     const float* __restrict__ b_mean,    // [H, NQ_BLK, NK_BLK]
@@ -277,10 +293,22 @@ __global__ void evolved_topk_gather_bias_k(
   const size_t b_off = ((size_t)h * NQ_BLK + qb) * NK_BLK;
 
   for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
-    const float* kp = k_base + (size_t)kb * 32;
     float dot = 0.0f;
+#if LF_SPARSE_GRID80_TRANSPOSE
+    const float4* kp = reinterpret_cast<const float4*>(k_base) + kb;
+#pragma unroll
+    for (int d = 0; d < D_HEAD; d += 4) {
+      const float4 k = kp[(d / 4) * NK_BLK];
+      dot += s_q[d] * k.x;
+      dot += s_q[d + 1] * k.y;
+      dot += s_q[d + 2] * k.z;
+      dot += s_q[d + 3] * k.w;
+    }
+#else
+    const float* kp = k_base + (size_t)kb * 32;
 #pragma unroll
     for (int d = 0; d < 32; ++d) dot += s_q[d] * kp[d];
+#endif
     const float bm = b_mean[b_off + kb];
     s_scores[kb] = (dot + C_ENV * qr * kr_base[kb]) * scale
                  + W_LSE * b_lse[b_off + kb]
