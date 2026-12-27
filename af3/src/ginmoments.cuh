@@ -14,10 +14,10 @@
 #pragma once
 
 #ifndef LF_GIN_MOMENTS_256
-#define LF_GIN_MOMENTS_256 0
+#define LF_GIN_MOMENTS_256 1
 #endif
 #ifndef LF_GIN_MOMENTS_320
-#define LF_GIN_MOMENTS_320 0
+#define LF_GIN_MOMENTS_320 1
 #endif
 #ifndef LF_GIN_MOMENTS_384
 #define LF_GIN_MOMENTS_384 0
