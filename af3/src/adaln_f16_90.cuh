@@ -5,7 +5,7 @@
 // --approx on a Hopper card, five samples, to 448 tokens. LF_ADALN_F16=0: gatedAddAdaLnW8K, the residual in BF16.
 #pragma once
 #ifndef LF_ADALN_F16
-#define LF_ADALN_F16 1
+#define LF_ADALN_F16 0       // (off: with LF_QKV_X16, OpenBind-0 --fp8 --approx lost 1.6 points of mean DockQ on FoldBench, six seeds)
 #endif
 #ifndef LF_ADALN_F16_MAX
 #define LF_ADALN_F16_MAX 448
