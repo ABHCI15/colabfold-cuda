@@ -2522,7 +2522,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #endif
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
-    if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
+    // Both the 16- and 32-column stages read complete 32-column W1 tiles. A partial tile
+    // would leave channels unwritten or read past the packed weight. Use the generic path for it.
+    if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && I % 32 == 0 && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
       wideWidth(C, [&](auto width) {
         constexpr int CC = decltype(width)::value;
