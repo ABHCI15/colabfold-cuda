@@ -182,6 +182,7 @@ inline bool allowApprox2() { return APPROX_MODE >= 2; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
+inline LF_TLS bool DTRIM_LATE = false;   // (#1131: the denoising step now launched or captured is past the noisy phase: dTrim16)
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
@@ -2865,10 +2866,14 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
 // STORES it as f16 - fewer switching bits at the power cap, products and sums unchanged. site 1: AdaLN rows (X of QKVG / Up),
 // 2: K, V (and Q where it is f16), 4: SwiGLU rows (X of Down), 8: the token attention's output (X of Out), 16: Q after its bias. AF3_DTRIM16 = T (0 off), AF3_DTRIM16_SITES a mask.
 // Values are far below the f16 limit where these kernels accept them (their own overflow check reads the unrounded sums).
+// The noise is far above any rounding in the early steps and the damage of a coarse operand is made below ~8 A (#1114), so the full T
+// holds while a step ends at AF3_DTRIM16_SIGMA (default 8.2 A) or above, and AF3_DTRIM16_LATE (default 3) after it.
+inline int dTrimLateT() { static const int v = [] { const char* e = getenv("AF3_DTRIM16_LATE"); const int x = e ? atoi(e) : 3; return x >= 0 && x <= 7 ? x : 0; }(); return v; }
+inline double dTrimSigma() { static const double v = getenv("AF3_DTRIM16_SIGMA") ? atof(getenv("AF3_DTRIM16_SIGMA")) : 8.2; return v; }
 inline int dTrim16(int site) {
   static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 7 ? v : 0; }();
   static const int sites = getenv("AF3_DTRIM16_SITES") ? atoi(getenv("AF3_DTRIM16_SITES")) : 31;
-  return ((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) ? t : 0;
+  return ((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) ? (lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t) : 0;
 }
 struct DTrim16 {
   uint32_t add, mask;

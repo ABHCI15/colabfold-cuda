@@ -1045,7 +1045,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1053,6 +1053,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   auto isLate = [&](int step) -> bool {
     return lateEligible && levels[step] < lateSigma;
   };
+  // (#1131: the first step of the finer operand rounding; levels fall, so the first below the bound is the cut)
+  int trimCut = steps + 1;
+  if (dTrim16(31) > dTrimLateT())
+    for (int step = 1; step <= steps; ++step) if (levels[step] < dTrimSigma()) { trimCut = step; break; }
   int cutStep = steps + 1;
   for (int step = 1; step <= steps; ++step) {
     if (isLate(step)) { cutStep = step; break; }
@@ -1090,6 +1094,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // Step 1 eagerly (allocates every denoiser buffer).
     DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
     lfmath::DIFF_LATE_1A = isLate(1);
+    lfmath::DTRIM_LATE = trimCut <= 1;
     lfmath::ATOM_E8_USED = false;
     lfmath::ATOM_FFN_E8_USED = false;
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
@@ -1262,6 +1267,55 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       const bool wantSplit = lateEligible && cutStep > 2 && cutStep <= steps &&
                              (lfmath::ATOM_E8_USED || (affn90::atomFfnLate1AOn() && lfmath::ATOM_FFN_E8_USED));
+      // (#1131: one more phase boundary, at trimCut. Every phase is a WHILE node of one joined graph and a whole number of bodies;
+      // the one-step head loop absorbs the first phase's remainder and hides the captures, as below)
+      {
+        const int c2 = wantSplit ? cutStep : steps + 1;
+        const int c1 = c2 - (c2 - trimCut) / unroll * unroll;                      // (at or just after trimCut, whole bodies to c2)
+        const int headN = (c1 - 2) % unroll + 4 * unroll;
+        if (trimCut < c2 && c1 < c2 && (steps + 1 - c2) % unroll == 0 && c1 - 2 >= headN + unroll) {
+          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false;
+          cudaGraphExec_t headExec = buildLoop(1 + headN, 1);
+          CK(cudaGraphLaunch(headExec, STREAM));
+          struct Ph { int stopAt; bool late, fine; };
+          std::vector<Ph> ph = { { c1 - 1, false, false }, { c2 - 1, false, true } };
+          if (c2 <= steps) ph.push_back({ steps, true, true });
+          cudaGraph_t outer = nullptr;
+          CK(cudaGraphCreate(&outer, 0));
+          std::vector<cudaGraphConditionalHandle> hs(ph.size());
+          std::vector<cudaGraph_t> bodies(ph.size());
+          for (auto& h : hs) CK(cudaGraphConditionalHandleCreate(&h, outer, 1, cudaGraphCondAssignDefault));
+          cudaGraphNode_t prev = nullptr;
+          for (size_t i = 0; i < ph.size(); ++i) {
+            cudaGraphNodeParams np{};
+            np.type = cudaGraphNodeTypeConditional;
+            np.conditional.handle = hs[i];
+            np.conditional.type = cudaGraphCondTypeWhile;
+            np.conditional.size = 1;
+            cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
+            CK(cudaGraphAddNode(&node, outer, i ? &prev : nullptr, nullptr, i ? 1 : 0, &np));
+#else
+            CK(cudaGraphAddNode(&node, outer, i ? &prev : nullptr, i ? 1 : 0, &np));
+#endif
+            bodies[i] = np.conditional.phGraph_out[0]; prev = node;
+          }
+          for (size_t i = 0; i < ph.size(); ++i) {
+            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine;
+            captureBody(bodies[i], hs[i], ph[i].stopAt, unroll);
+          }
+          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false;
+          cudaGraphExec_t exec = nullptr;
+          CK(cudaGraphInstantiate(&exec, outer, 0));
+          CK(cudaGraphDestroy(outer));
+          dfOpt->graph = exec; dfOpt->graphInput = nullptr;
+          CK(cudaGraphLaunch(exec, STREAM));
+          std::vector<float> positions = download(dX, all3);
+          CK(cudaGraphExecDestroy(headExec));
+          return positions;
+        }
+        lfmath::DTRIM_LATE = trimCut <= steps;                                     // (no room for the phases: the finer rounding throughout)
+      }
       if (!wantSplit) {
         lfmath::DIFF_LATE_1A = (lateEligible && cutStep <= 2);
         cudaGraphExec_t headExec = nullptr;
@@ -1336,6 +1390,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
       lfmath::DIFF_LATE_1A = isLate(step);
+      lfmath::DTRIM_LATE = step >= trimCut;
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
@@ -1345,6 +1400,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
   for (int step = 1; step <= steps; ++step) {
     lfmath::DIFF_LATE_1A = isLate(step);
+    lfmath::DTRIM_LATE = step >= trimCut;
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)

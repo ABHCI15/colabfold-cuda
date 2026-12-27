@@ -433,14 +433,14 @@ __device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_
 }
 template <int NG>
 __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
-  const DTrim16 xt(trim);                        // (#1131; the checks below read the unrounded words)
+  const DTrim16 xt(trim);                        // (#1131; the checks below read the rounded words)
   static_assert(NG == 3 || NG == 6 || NG == 8, "dgStoreAndCheck supports NG=3 (N=96), NG=6 (N=192), or NG=8 (N=256)");
   __half2 m0{}, m1{}, m2{};
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
-    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
-    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
+    const uint32_t w0 = xt(acc[b + o + 0]), w1 = xt(acc[b + o + 2]), w2 = xt(acc[b + o + 4]), w3 = xt(acc[b + o + 6]);
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
     if constexpr (NG == 3) {
       // 4 + 4 + 4 packed words = 6 ops + 2 final HMNMX2.NAN (depth 3)
       if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
