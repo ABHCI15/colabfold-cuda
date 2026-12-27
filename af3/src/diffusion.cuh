@@ -4621,6 +4621,10 @@ inline LF_TLS bool DT_FORK = false;
 #if LF_MXFP8_DIFF2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff2_12host.cuh"
 #endif
+#include "diff_ada_fp8.h"
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "diff_ada_fp8_host.cuh"
+#endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   const int cc = ccOf();
@@ -5185,6 +5189,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && mx8df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
 #endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!qDone && !blk16 && !tok && !shardedQ && !rope &&
+              diff_ada_fp8::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
+#endif
         if constexpr (std::is_same_v<T, half>) {
           if (!qDone && wQkvI8) {
             diffi8::launchLinear(wQkvI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd), krows, C, 4 * Wd, 1.f);
@@ -5361,6 +5370,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>)
         if (!oDone && !blk16 && !tok && mx8df12::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>)
+        if (!oDone && !blk16 && !tok && !shardedQ &&
+            diff_ada_fp8::runOut(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
+#endif
       if constexpr (std::is_same_v<T, half>) {
         if (!oDone && useDiffI8 && !blk16 &&
             diffi8::runLinear(at(o, Wd), i8O, i8OSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f))
@@ -5485,6 +5499,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !up && !noResidual &&
             mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx)) {
+          upSwF16Done = sp24Done = true;
+        }
+      }
+#endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ &&
+            diff_ada_fp8::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, up, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }
       }
