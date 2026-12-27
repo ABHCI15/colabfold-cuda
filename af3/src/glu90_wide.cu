@@ -8,6 +8,9 @@
 #ifndef LF_GLU90W_PIPE
 #define LF_GLU90W_PIPE 1
 #endif
+#ifndef LF_GLU90W_STSM
+#define LF_GLU90W_STSM 1
+#endif
 
 namespace glu90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -543,7 +546,47 @@ __global__ void __launch_bounds__(384, 1) glu90FusedWide16R3K(const __grid_const
   const long long rowBase = (long long)blockIdx.x * 128 + wg * 64;
   const long long r0 = rowBase + warp * 16 + g, r1 = r0 + 8;
   const float inv = p.inv2;
-  if constexpr (LF_GLU90W_PIPE) {
+  if constexpr (LF_GLU90W_PIPE && LF_GLU90W_STSM && (C == 320 || C == 384)) {
+    // W1's last read of sX completed before the final storeAct barrier. W2 reads sH.
+    // Reuse this warp's 16 rows of sX to put the two accumulator halves in output
+    // order once, instead of transposing each residual vector in and back out.
+    uint8_t* tile = sX + wg * SX_WG + warp * 16 * 128;
+    const uint32_t base = su32(tile);
+#pragma unroll
+    for (int j = 0; j < C / 16; ++j) {
+      // Four 8x8 matrices: top/bottom of columns 0..7, then 8..15.
+      const int i = 4 * (j % (HW / 16));
+      const uint32_t* a = (j < HW / 16 ? acc0 : acc1) + i;
+      const uint32_t at = base + (j / 4) * 8192 + r3Swz128(lane & 15, (j % 4) * 32 + (lane >> 4) * 16);
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(at), "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]) : "memory");
+    }
+    __syncwarp();
+    // Eight lanes cover 64 contiguous channels. Issue the residual loads for
+    // all four rows per lane before consuming any of them, including at tails.
+    uint4* dst[4];
+    uint4 old[4][KC];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const long long row = rowBase + warp * 16 + h * 4 + (lane >> 3);
+      dst[h] = row < p.rows ? reinterpret_cast<uint4*>(p.dst + row * C) + (lane & 7) : nullptr;
+      if (!dst[h]) continue;
+#pragma unroll
+      for (int k = 0; k < KC; ++k) old[h][k] = dst[h][k * 8];
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      if (!dst[h]) continue;
+      const int r = h * 4 + (lane >> 3);
+#pragma unroll
+      for (int k = 0; k < KC; ++k) {
+        const uint4 a = *reinterpret_cast<const uint4*>(tile + k * 8192 + r3Swz128(r, (lane & 7) * 16));
+        const uint4 v = old[h][k];
+        dst[h][k * 8] = make_uint4(addH2ToBf16(v.x, a.x, inv), addH2ToBf16(v.y, a.y, inv),
+                                  addH2ToBf16(v.z, a.z, inv), addH2ToBf16(v.w, a.w, inv));
+      }
+    }
+  } else if constexpr (LF_GLU90W_PIPE) {
     // Coalesced 16-byte (uint4) RMW epilogue via 4x4 lane transpose (bit-exact with scalar 32-bit RMW).
     constexpr int NG = HW / 32;
     const bool v0 = (r0 < p.rows), v1 = (r1 < p.rows);
