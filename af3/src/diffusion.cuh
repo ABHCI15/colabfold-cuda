@@ -4120,6 +4120,9 @@ inline int diffusionBiasStride(int n, int heads) {
 #define LF_DIFF_OUT_E8 1
 #endif
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
+#if LF_DIFF_ATTN80 && LF_DIFF_ATTN80_BK32
+  if (DIFF_HALF && !capturingNow()) diffattn80::prepareBk32();
+#endif
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
   int heads = (int)M.meta(T + ".heads"), perSuper = (int)M.meta(T + ".blocksPerSuperBlock");
@@ -4851,6 +4854,7 @@ inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int ou
   linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
 }
 #include "diffglu80.cuh"
+#include "diff16_80.cuh"
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -5030,6 +5034,73 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   float*  i8TSc = useDiffI8 ? scratch<float>("dt.i8tsc", prows + 16) : nullptr;
   int8_t* i8G   = useDiffI8 ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
   float*  i8GSc = useDiffI8 ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
+#if LF_DIFF16_ANY_SM80
+  bool useDiff16W8 = false, useDiff16GaW8 = false, useDiff16Ga = false, useDiff16Qkv = false;
+  bool useDiff16UpW8 = false, useDiff16HybQkW8 = false, useDiff16HybQk = false;
+  if constexpr (std::is_same_v<T, half>) {
+    const bool diff16Base = !tok && !shardedQ && !useDiffI8 && !fp8Denoiser() && !diffE8Lt() &&
+                            !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512;
+    const bool diffI8HybModel = anyUp || DIFF_I8_HYB_QK;
+    const bool hybQkBase = !tok && !shardedQ && useDiffI8 && LF_DIFF_I8_V2 && diffI8HybModel &&
+                           !fp8Denoiser() && !diffE8Lt() && !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512;
+    if (diff16Base) {
+      const bool w8On = diff16::w8Active();
+      useDiff16GaW8 = diff16::gaW8Active() && !noResidual && (ldr & 3) == 0 && (ldn & 3) == 0 &&
+                      diff16::gaShapeOk(krows, n, Wd, I, true) &&
+                      diff16::probeGaVariant(krows, I, ADA_RAW, useAct16, anyUp, true);
+      useDiff16Ga = useDiff16GaW8 ||
+                    (diff16::gaActive() && !noResidual && (ldr & 3) == 0 && (ldn & 3) == 0 &&
+                     diff16::gaShapeOk(krows, n, Wd, I, false) &&
+                     diff16::probeGaVariant(krows, I, ADA_RAW, useAct16, anyUp, false));
+      const bool qkvW8Ok = w8On && diff16::qkvShapeOk(krows, C, 4 * Wd, true) &&
+                           diff16::probeWideVariant(krows, 4 * Wd, true);
+      const bool qkvF16Ok = !qkvW8Ok && diff16::qkvActive() && diff16::qkvShapeOk(krows, C, 4 * Wd, false) &&
+                            diff16::probeWideVariant(krows, 4 * Wd, false);
+      useDiff16W8 = qkvW8Ok;
+      useDiff16Qkv = qkvW8Ok || qkvF16Ok;
+      useDiff16UpW8 = w8On && !anyUp && diff16::upW8ShapeOk(krows, C, I) &&
+                      diff16::probeUpW8Variant(krows, I);
+    }
+    if (hybQkBase) {
+      useDiff16HybQkW8 = diff16::hybQkW8Active() && diff16::hybQkShapeOk(krows, C, 2 * Wd, true) &&
+                         diff16::probeWideVariant(krows, 2 * Wd, true);
+      useDiff16HybQk = useDiff16HybQkW8 ||
+                       (diff16::hybQkActive() && diff16::hybQkShapeOk(krows, C, 2 * Wd, false) &&
+                        diff16::probeWideVariant(krows, 2 * Wd, false));
+    }
+    if (useDiff16Ga || useDiff16Qkv || useDiff16UpW8 || useDiff16HybQk) {
+      const bool big = diff16::has164kSmem();
+      const int gaBn  = useDiff16Ga    ? diff16::selectGaTile(krows, big, useDiff16GaW8).second : 0;
+      const int qkvBn = useDiff16Qkv   ? diff16::selectWideTile(krows, 4 * Wd, big, useDiff16W8).second : 0;
+      const int hybBn = useDiff16HybQk ? diff16::selectWideTile(krows, 2 * Wd, big, useDiff16HybQkW8).second : 0;
+      std::vector<diff16::PackSpec> specs;
+      specs.reserve((size_t)tc.nblocks * 4);
+      for (int bb = 0; bb < tc.nblocks; ++bb) {
+        const std::string Bb = Tn + ".superBlocks." + std::to_string(bb / perSuper) + ".blocks." + std::to_string(bb % perSuper);
+        if (useDiff16Ga) {
+          specs.push_back({ Wh(Bb + ".Transition2"), Wd, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
+          if (bb + 1 < tc.nblocks)
+            specs.push_back({ Wh(Bb + ".ffwTransition2"), I, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
+        }
+        if (useDiff16Qkv) {
+          const std::string wqB = qkvgWeight(Bb, C, Wd, false);
+          specs.push_back({ Wh(wqB), C, 4 * Wd, 0, 4 * Wd, qkvBn, useDiff16W8, false, 0 });
+        }
+        if (useDiff16UpW8) {
+          specs.push_back({ Wh(Bb + ".ffwTransition1"), C, 2 * I, 0, 2 * I, 128, true, true, I });
+        }
+        if (useDiff16HybQk) {
+          const std::string wqB = qkvgWeight(Bb, C, Wd, false);
+          specs.push_back({ Wh(wqB), C, 4 * Wd, 0, 2 * Wd, hybBn, useDiff16HybQkW8, false, 0 });
+        }
+      }
+      if (!diff16::prepareSlab(specs)) {
+        useDiff16W8 = useDiff16GaW8 = useDiff16Ga = useDiff16Qkv = useDiff16UpW8 = useDiff16HybQkW8 = useDiff16HybQk = false;
+      }
+    }
+  }
+  bool xReadyFromPrevW2 = false;
+#endif
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
@@ -5138,6 +5209,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
         if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
       } else {
+#if LF_DIFF16_ANY_SM80
+        if (!xReadyFromPrevW2) {
+#endif
         if (qkv8 || x16) ADALN_E8 = qkv8Sc;
         if (qkvHyb && !x16) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
         if ((wQkvI8 || wQkvVgI8) && !qkv8 && !qkvHyb && (!useAct16 || LF_ACTBF_SM8X)) {
@@ -5172,6 +5246,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr; ADALN_ACT_F16 = false;
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
+#if LF_DIFF16_ANY_SM80
+        }
+        xReadyFromPrevW2 = false;
+#endif
       }
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
@@ -5401,10 +5479,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             diffi8::launchLinear(wQkvI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd), krows, C, 4 * Wd, 1.f);
             qDone = true;
           } else if (!qDone && wQkvVgI8 && !useTokV512) {
-            // Hybrid QKVg (Boltz-2, OpenBind-0, RF3, Mol-1): exact FP16 for Q,K [0..2*Wd) + INT8 IMMA for V,G [2*Wd..4*Wd), zero extra scratch.
-            CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, 2 * Wd, (int)grows, C, &one, Wh(wq), CUDA_R_16F, 4 * Wd,
-                            at(x, C), CUDA_R_16F, C, &zero, at(qkvg, 4 * Wd), CUDA_R_16F, 4 * Wd,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            // Hybrid QKVg (Boltz-2, OpenBind-0, RF3, Mol-1): 16-bit Q,K [0..2*Wd) + INT8 IMMA V,G [2*Wd..4*Wd), zero extra scratch.
+            bool qkDone = false;
+#if LF_DIFF16_ANY_SM80
+            if (useDiff16HybQk && !blk16 &&
+                diff16::runHybridQk(at(x, C), Wh(wq), 4 * Wd, at(qkvg, 4 * Wd), 4 * Wd, krows, C, 2 * Wd, useDiff16HybQkW8))
+              qkDone = true;
+#endif
+            if (!qkDone)
+              CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, 2 * Wd, (int)grows, C, &one, Wh(wq), CUDA_R_16F, 4 * Wd,
+                              at(x, C), CUDA_R_16F, C, &zero, at(qkvg, 4 * Wd), CUDA_R_16F, 4 * Wd,
+                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             diffi8::launchLinear(wQkvVgI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd) + 2 * Wd, krows, C, 2 * Wd, 1.f, 4 * Wd);
             qDone = true;
           }
@@ -5412,6 +5497,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_MXFP8_DIFF_SM12 && LF_DT_QKV12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && grows && mx8df12::runQkv16(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq)) qDone = true;
+#endif
+#if LF_DIFF16_ANY_SM80
+        if constexpr (std::is_same_v<T, half>) {
+          if (!qDone && useDiff16Qkv && !blk16 && !useTokV512 && Wd == 768 &&
+              diff16::runQkv(at(x, C), Wh(wq), at(qkvg, 4 * Wd), krows, C, 4 * Wd, useDiff16W8))
+            qDone = true;
+        }
 #endif
         if (!qDone) diffLinear16F<T>(blk16, at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
@@ -5566,6 +5658,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
+#if LF_DIFF16_ANY_SM80
+    bool oAdaFused = false;
+#endif
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
         const bool zy8 = dgemm90::zy8Takes((int)grows, Wd, C, att);
@@ -5612,6 +5707,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!oDone && useDiffI8 && !blk16 &&
             diffi8::runLinear(at(o, Wd), i8O, i8OSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f))
           oDone = true;
+#if LF_DIFF16_ANY_SM80
+        if (!oDone && useDiff16Ga && !blk16 && Wd == 768 && (ldr & 3) == 0 && (ldn & 3) == 0 &&
+            diff16::runLinearGatedAddAdaLn(at(o, Wd), Wh(B + ".Transition2"),
+                                           useAct16 ? reinterpret_cast<void*>(actBf) : reinterpret_cast<void*>(at(act, C)),
+                                           at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C),
+                                           krows, Wd, n, I, ADA_RAW ? 2.f : 1.f, ADA_RAW, useAct16, anyUp, useDiff16GaW8)) {
+          oDone = true;
+          oAdaFused = true;
+        }
+#endif
       }
       if (!oDone) diffLinear16F<T>(blk16, at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     }
@@ -5683,7 +5788,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
       }
     }
+#if LF_DIFF16_ANY_SM80
+    if (krows && !noResidual && !up8 && !oAdaFused) {
+#else
     if (krows && !noResidual && !up8) {
+#endif
       if (wUpI8 && (!useAct16 || LF_ACTBF_SM8X)) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false; }
       if (useAct16) { ADALN_ACT_BF = actBf; ADALN_ACT_F16 = actF16; }
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -5857,6 +5966,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;
+#if LF_DIFF16_ANY_SM80
+        } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 && useDiff16UpW8 &&
+                   diff16::runUpSwigluW8(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
+          upSwF16Done = true;
+#endif
         } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
                    diffglu80::runUpSwiglu(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
           upSwF16Done = true;
@@ -5947,6 +6061,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             diffi8::launchLinear(wDownI8, at(gated, I), i8G, i8GSc, false, at(proj, C), krows, I, C, 1.f);
             dDone = true;
           }
+#if LF_DIFF16_ANY_SM80
+          if (!dDone && useDiff16Ga && !blk16 && b + 1 < tc.nblocks && (ldr & 3) == 0 && (ldn & 3) == 0) {
+            const T* gNext = gNorm + (size_t)(b + 1) * 4 * C;
+            if (diff16::runLinearGatedAddAdaLn(at(gated, I), Wh(B + ".ffwTransition2"),
+                                               useAct16 ? reinterpret_cast<void*>(actBf) : reinterpret_cast<void*>(at(act, C)),
+                                               at(z + C, ldr), ldr, at(gNext, ldn), at(gNext + C, ldn), ldn, at(x, C),
+                                               krows, I, n, I, 1.f, ADA_RAW, useAct16, anyUp, useDiff16GaW8)) {
+              dDone = true;
+              xReadyFromPrevW2 = true;
+            }
+          }
+#endif
         }
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
