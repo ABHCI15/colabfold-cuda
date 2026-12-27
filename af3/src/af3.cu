@@ -684,6 +684,10 @@ static int foldMain(int argc, char** argv) {
     const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
+#if LF_DIFF_I8_SM80
+    if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && ccOf() == 89)))
+      (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
+#endif
     DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
                      (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
                      (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||

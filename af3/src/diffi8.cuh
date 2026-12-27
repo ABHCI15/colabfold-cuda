@@ -323,13 +323,23 @@ packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* _
 }
 #endif
 
+// Check only the halves that reach live output rows. A rounded Inf can turn the
+// entire row into zero when the next projection quantizes it (quantRowI8K).
+DI8_DEV uint32_t halfExponentCarry(uint32_t h) {
+  return (h & 0x7c007c00u) + 0x04000400u;  // exponent 31 sets the sign bit in either half
+}
+DI8_DEV uint4 watchStore(uint4 v, uint32_t& bad) {
+  bad |= halfExponentCarry(v.x) | halfExponentCarry(v.y) | halfExponentCarry(v.z) | halfExponentCarry(v.w);
+  return v;
+}
+
 // Unified Ampere INT8 IMMA GEMM (SWIGLU=false) and fused 2-branch SwiGLU Up (SWIGLU=true).
 // Zero-bank-conflict BK=64 sw64 ring, precomputed u32 SMEM bases, +1024 B constant ldmatrix strides, cross-k32 overlap.
 template <int BM, int BN, int WM, int WN, int ST, bool SWIGLU, int MINB>
 __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int8_t* __restrict__ wt, const float* __restrict__ wSc,
-        half* __restrict__ out, int rows, int K, int N, int ldy, float alpha) {
+        half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf) {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
@@ -439,6 +449,7 @@ diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
   constexpr int LDO = OUT_W * 2 + 16;
   static_assert((size_t)(WM * WN) * 16 * LDO <= (size_t)RING_BYTES, "epilogue fits in SMEM ring");
   uint8_t* Os = smem + (size_t)warp * 16 * LDO;
+  uint32_t bad = 0;
 
   if constexpr (SWIGLU) {
     float2 sa[4], sb[4];
@@ -474,7 +485,7 @@ diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int p = lane + k * 32, orow = p >> 2, oc = (p & 3) * 16;
         if (rb + orow < rows)
           *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * ldy + hc0) * 2 + oc) =
-              *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
+              watchStore(*reinterpret_cast<const uint4*>(Os + orow * LDO + oc), bad);
       }
       __syncwarp();
     }
@@ -509,13 +520,14 @@ diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int p = lane + k * 32, orow = p / CHUNKS_PER_ROW, oc = (p % CHUNKS_PER_ROW) * 16;
         if (rb + orow < rows)
           *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * ldy + oc0) * 2 + oc) =
-              *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
+              watchStore(*reinterpret_cast<const uint4*>(Os + orow * LDO + oc), bad);
       }
       __syncwarp();
     }
   }
+  if (bad & 0x80008000u) atomicExch(ovf, 1u);
 #else
-  (void)x; (void)xSc; (void)wt; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldy; (void)alpha;
+  (void)x; (void)xSc; (void)wt; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldy; (void)alpha; (void)ovf;
   __trap();
 #endif
 }
@@ -528,7 +540,7 @@ template <int BM, int BN, int WM, int WN, int ST, int MINB>
 __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
                const int8_t* __restrict__ wt, const float* __restrict__ wSc,
-               half* __restrict__ out, int rows, int K, int N, int I) {
+               half* __restrict__ out, int rows, int K, int N, int I, unsigned* ovf) {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
@@ -635,6 +647,7 @@ diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
   constexpr int LDO = 32 * 2 + 16;
   static_assert((size_t)(WM * WN) * 16 * LDO <= (size_t)RING_BYTES, "epilogue fits in SMEM ring");
   uint8_t* Os = smem + (size_t)warp * 16 * LDO;
+  uint32_t bad = 0;
   float2 sa[4], sb[4], su[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -676,12 +689,13 @@ diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
       const int p = lane + k * 32, orow = p >> 2, oc = (p & 3) * 16;
       if (rb + orow < rows)
         *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * I + hc0) * 2 + oc) =
-            *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
+            watchStore(*reinterpret_cast<const uint4*>(Os + orow * LDO + oc), bad);
     }
     __syncwarp();
   }
+  if (bad & 0x80008000u) atomicExch(ovf, 1u);
 #else
-  (void)x; (void)xSc; (void)wt; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)I;
+  (void)x; (void)xSc; (void)wt; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)I; (void)ovf;
   __trap();
 #endif
 }
@@ -711,10 +725,10 @@ inline bool active() {
 #if defined(LF_FL90)
   const bool pvSafe = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
-  const bool pvSafe = true;
+  const bool pvSafe = false;
 #endif
-  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox() && pvSafe;
-  if (!(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
+  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
+  if (!pvSafe || !(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for
   // diffusion INT8 activation buffers + packed weights (~180-220 MB across 24 blocks), keeping a
@@ -860,12 +874,23 @@ inline const PackedW* prepareUpSwiglu3(const half* w1Ptr, int rows, int C, int I
 #endif
 }
 
+// Allocated in af3.cu before capture. Only an actual launch needs a readback.
+inline unsigned* launchOverflowFlag() {
+#if defined(LF_FL90)
+  fl90::PV_HACC_USED = true;
+  return fl90::pvOvfDev();
+#else
+  return nullptr;   // active() is false
+#endif
+}
+
 // Launch prepared INT8 IMMA Linear: out [rows, N] (row stride ldy, default N) = alpha * X [rows, K] * W [K, N].
 // If x8Ready is false, quantizes x16 -> (x8, xSc) first.
 inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* xSc, bool x8Ready,
                          half* out, int rows, int K, int N, float alpha = 1.f, int ldy = 0) {
   if (ldy <= 0) ldy = N;
   if (!x8Ready) quantRow(x16, x8, xSc, rows, K);
+  unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
 
   // Straggler-aware tile selection across 128x128 (8w), 128x64 (4w), and 64x64 (4w).
@@ -883,21 +908,21 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
   if (c128 <= c128x64 && c128 <= c64) {
     const dim3 g((unsigned)(N / 128), (unsigned)((rows + 127) / 128));
     if (bigSmem)
-      diffI8K<128, 128, 4, 2, 4, false, 2><<<g, 256, (size_t)4 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<128, 128, 4, 2, 4, false, 2><<<g, 256, (size_t)4 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
     else
-      diffI8K<128, 128, 4, 2, 3, false, 2><<<g, 256, (size_t)3 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<128, 128, 4, 2, 3, false, 2><<<g, 256, (size_t)3 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
   } else if (c128x64 <= c64) {
     const dim3 g((unsigned)(N / 64), (unsigned)((rows + 127) / 128));
     if (bigSmem)
-      diffI8K<128, 64, 4, 1, 4, false, 3><<<g, 128, (size_t)4 * 192 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<128, 64, 4, 1, 4, false, 3><<<g, 128, (size_t)4 * 192 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
     else
-      diffI8K<128, 64, 4, 1, 4, false, 2><<<g, 128, (size_t)4 * 192 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<128, 64, 4, 1, 4, false, 2><<<g, 128, (size_t)4 * 192 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
   } else {
     const dim3 g((unsigned)(N / 64), (unsigned)((rows + 63) / 64));
     if (bigSmem)
-      diffI8K<64, 64, 2, 2, 4, false, 4><<<g, 128, (size_t)4 * 128 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<64, 64, 2, 2, 4, false, 4><<<g, 128, (size_t)4 * 128 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
     else
-      diffI8K<64, 64, 2, 2, 4, false, 3><<<g, 128, (size_t)4 * 128 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha);
+      diffI8K<64, 64, 2, 2, 4, false, 3><<<g, 128, (size_t)4 * 128 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, out, rows, K, N, ldy, alpha, ovf);
   }
 }
 
@@ -905,13 +930,14 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
 inline void launchUpSwiglu(const PackedW* pw, const half* x16, int8_t* x8, float* xSc, bool x8Ready,
                            half* gated, int rows, int C, int I) {
   if (!x8Ready) quantRow(x16, x8, xSc, rows, C);
+  unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   const int N = 2 * I;
   const dim3 g((unsigned)(N / 128), (unsigned)((rows + 127) / 128));
   if (bigSmem)
-    diffI8K<128, 128, 4, 2, 4, true, 2><<<g, 256, (size_t)4 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f);
+    diffI8K<128, 128, 4, 2, 4, true, 2><<<g, 256, (size_t)4 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f, ovf);
   else
-    diffI8K<128, 128, 4, 2, 3, true, 2><<<g, 256, (size_t)3 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f);
+    diffI8K<128, 128, 4, 2, 3, true, 2><<<g, 256, (size_t)3 * 256 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f, ovf);
 }
 
 #if LF_DIFF_I8_V2
@@ -919,13 +945,14 @@ inline void launchUpSwiglu(const PackedW* pw, const half* x16, int8_t* x8, float
 inline void launchUpSwiglu3(const PackedW* pw, const half* x16, int8_t* x8, float* xSc, bool x8Ready,
                             half* gated, int rows, int C, int I) {
   if (!x8Ready) quantRow(x16, x8, xSc, rows, C);
+  unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   const int N = 3 * I;
   const dim3 g((unsigned)(N / 96), (unsigned)((rows + 127) / 128));
   if (bigSmem)
-    diffI8Swiglu3K<128, 96, 4, 1, 4, 2><<<g, 128, (size_t)4 * 224 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I);
+    diffI8Swiglu3K<128, 96, 4, 1, 4, 2><<<g, 128, (size_t)4 * 224 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, ovf);
   else
-    diffI8Swiglu3K<128, 96, 4, 1, 3, 2><<<g, 128, (size_t)3 * 224 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I);
+    diffI8Swiglu3K<128, 96, 4, 1, 3, 2><<<g, 128, (size_t)3 * 224 * 64, STREAM>>>(x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, ovf);
 }
 #endif
 
