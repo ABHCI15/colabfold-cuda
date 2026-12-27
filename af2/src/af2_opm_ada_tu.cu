@@ -212,7 +212,7 @@ opmPackLRSingleAdaK(const half* L, const half* R,
     am = fmaxf(am, __shfl_xor_sync(~0u, am, 2));
     am = fmaxf(am, __shfl_xor_sync(~0u, am, 1));
     const float sc = anyNf ? qnanF() : (am * (1.f / 448.f));
-    const float inv = (!anyNf && am > 1e-30f) ? (448.f / am) : 0.f;
+    const float inv = (!anyNf && sc > 1e-30f) ? (1.f / sc) : 0.f;     // (as opmQuantTransLRAdaK's: 448 / am can round the other way)
     const size_t dstRow = (side == 0)
         ? (size_t)(ib * 4 + (ch >> 3)) * 64 + il * 8 + (ch & 7)
         : (size_t)jb * 128 + jl * 32 + ch;

@@ -79,7 +79,9 @@ inline void prepareModel() {
         return false;
       }
       PackedW pw{};
-      if (!packWOut(wOut, w8, scW, pw, s.ovf, STREAM)) {
+      // (no overflow flag here: a weight that is not finite is stored as NaN and raises it where a fold uses it. Raised at load, for a
+      // block no fold runs, it would send a later job's fold round again for nothing)
+      if (!packWOut(wOut, w8, scW, pw, nullptr, STREAM)) {
         CK(lfFree(w8));
         CK(lfFree(scW));
         return false;
