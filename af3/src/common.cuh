@@ -3873,8 +3873,16 @@ inline bool gemm16LtLinear(size_t rows, int in, int out) {
 // 1.8 of 20's, so a part-filled last wave decides. On an RTX PRO 4000 (70 SMs), 2,304 and 3,072 columns, 1,000 to 6,000 rows: 24
 // takes up to 15% less where the rule picks it. It holds on an RTX PRO 6000 (188) for the seven
 // shapes timed that gemm16LtLinear lets through: 24 at 3,904 rows, 20 at 2,000 and 4,000
+// Nucleo's 768 -> 3,072 diffusion projection on an RTX 5090. Above 1,792 rows tile 20
+// (128 x 128) starts a third wave (24 x 15 blocks on 170 SMs). Use tile 15 (64 x 64) to 1,984,
+// then tile 18 (128 x 64) through 2,240. As before, f32 accumulation and no split K.
+#ifndef LF_NUCLEO_TILES12
+#define LF_NUCLEO_TILES12 1
+#endif
 inline int gemm16First(int m, int n) {
   const int sms = gemm16Sms();
+  if (LF_NUCLEO_TILES12 && m == 3072 && n > 1792 && n <= 2240 && sms == 170 && ccOf() == 120 && M.flag("trunk.dialect.rnaPtm"))
+    return n <= 1984 ? 15 : 18;
   const auto waves = [&](int tm) { const long long b = (long long)((m + tm - 1) / tm) * ((n + 127) / 128); return (b + sms - 1) / sms; };
   return 9 * waves(256) <= 5 * waves(128) ? 24 : 20;
 }
