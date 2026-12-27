@@ -440,7 +440,18 @@ static int foldMain(int argc, char** argv) {
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   Trunk t{};
-  if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+  if (haveWeights) {
+    M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0);
+    if (fast) {
+      warmSegmentHalf(0);
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+      triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+      trans_wide_ada::prepareModel();
+#endif
+    }
+  }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
@@ -480,6 +491,14 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
+  if (fast) {
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    trans_wide_ada::prepareModel();
+#endif
+  }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
