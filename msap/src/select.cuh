@@ -7,6 +7,7 @@
 // (msap.cu, greedyRows on the device).
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -25,9 +26,13 @@ struct Alignment {
 };
 // the reference's tokens (aa2tok_d): 20 amino acids, X B Z U O, '-'; anything else reads as X
 inline int msapToken(char c) {
-  static const char* A = "ARNDCEQGHILKMFPSTWYVXBZUO-";
-  const char* p = strchr(A, c);
-  return p && c ? (int)(p - A) : 20;
+  static const std::array<unsigned char, 256> T = [] {      // (a table: the row choice reads millions of letters)
+    std::array<unsigned char, 256> t; t.fill(20);
+    const char* A = "ARNDCEQGHILKMFPSTWYVXBZUO-";
+    for (int k = 0; A[k]; ++k) t[(unsigned char)A[k]] = (unsigned char)k;
+    return t;
+  }();
+  return T[(unsigned char)c];
 }
 inline Alignment readA3m(const std::string& path) {
   std::ifstream in(path);
