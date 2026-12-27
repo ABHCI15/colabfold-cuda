@@ -478,6 +478,7 @@ static int foldMain(int argc, char** argv) {
   bool anotherJobRan = false, startedAfresh = false;
   auto foldsAlone = [&] {
     startedAfresh = false; LASTING_BYTES = 0;
+    if (affinityPass) return;     // (the same job's second fold, in another precision: it follows the first in a new process too - CODEX)
     if (!LF_COLD_IF_TIGHT || !haveWeights || mg::WORLD > 1 || !anotherJobRan) { anotherJobRan = true; return; }
     const double n = M.meta("batch.tokens"); double pair = n * n * M.meta("trunk.embedder.pairChannels") * 4;
     if (M.has("sbatch.tokens") && M.has("ddeConfidence.pairChannels")) {
@@ -489,6 +490,12 @@ static int foldMain(int argc, char** argv) {
     if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
 #if LF_GLU256_80
     if (fast) glu256_80::prepare();
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    if (fast) triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    if (fast) trans_wide_ada::prepareModel();
 #endif
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     if (fast) diff_ada_fp8::prepareModel();
@@ -536,8 +543,8 @@ static int foldMain(int argc, char** argv) {
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
-  if (startedAfresh) {     // (at most 256 MB: another process's memory is not ours to count)
-    const size_t now = roomNow(); LASTING_BYTES = roomAtStart > now ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
+  if (startedAfresh) {     // (at most 256 MB: another process's memory is not ours to count; none where the GPU shares the host's)
+    const size_t now = roomNow(); LASTING_BYTES = roomAtStart > now && !unifiedAvailable() ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
     if (proc().mem) fprintf(stderr, "  short of memory: the packed weights of earlier jobs given back (%.2f GB free, %.2f at the start)\n", now / 1e9, roomAtStart / 1e9);
   }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
