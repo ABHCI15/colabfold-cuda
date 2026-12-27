@@ -2024,7 +2024,8 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = wRoundH(__float2half_rn(a + delta + (n0 + n >= 128 && n0 + n < 256 ? kshift : n0 + n >= 256 && n0 + n < 384 ? vshift : 0.f)), rnd);
+  const float sh = n0 + n >= 128 && n0 + n < 256 ? kshift : n0 + n >= 256 && n0 + n < 384 ? vshift : 0.f;
+  dst[(size_t)n * C + k] = wRoundH(__float2half_rn(a + delta + sh), sh != 0.f ? min(rnd & 15, 5) : rnd);   // (#1192: a shifted row's step is the shift's: at most t = 5, amax = 0 there)
 }
 // K shift (level 2): the attention's K channels of a folded q|k|v (rows 128..255) raised by c / 32 a weight, which raises every K
 // by c (the folded input sums to 32). Each query's logits move by the one constant q.c, so the softmax is unchanged in exact
