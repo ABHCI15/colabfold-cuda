@@ -16,6 +16,9 @@
 #ifndef LF_AF2_ROW_FP8
 #define LF_AF2_ROW_FP8 1
 #endif
+#ifndef LF_AF2_COL_FP8
+#define LF_AF2_COL_FP8 0
+#endif
 
 namespace rowfp8_90 {
 
@@ -41,9 +44,12 @@ struct OutLnParams {
   float outScale;        // wo8.inv / OUT_E8_SCALE
   long long rows;
   int tiles;
+  int N, L;              // used when transMode == 1 ([N, L] -> [L, N])
+  int transMode;         // 0 = row-major, 1 = [N, L] -> [L, N]
 };
 
 bool tu_ready(cudaStream_t stream);
+bool tu_outLnReady(cudaStream_t stream);
 void tu_launchRowQkvgE8F32(const QkvgParams* p, int grid, cudaStream_t stream);
 void tu_launchOutLn90E8F32(const OutLnParams* p, int grid, cudaStream_t stream);
 
@@ -104,7 +110,7 @@ inline void runQkvg(const f8m::F8* xn8, const f8m::W& wq8, const float* gateBias
 
 inline void runOutLn(const uint8_t* O8, const f8m::W& wo8, const float* bias,
                      __nv_bfloat16* msa, const float* lnS, const float* lnO,
-                     f8m::F8* xn8, size_t rows) {
+                     f8m::F8* xn8, size_t rows, int transMode = 0, int transN = 0, int transL = 0) {
   OutLnParams p{};
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, O8,
                       { 256ull, (uint64_t)rows, 1ull }, { 256ull, (uint64_t)rows * 256ull },
@@ -117,6 +123,9 @@ inline void runOutLn(const uint8_t* O8, const f8m::W& wo8, const float* bias,
   p.outScale = wo8.inv / OUT_E8_SCALE;
   p.rows = (long long)rows;
   p.tiles = (int)((rows + 127) / 128);
+  p.N = transN;
+  p.L = transL;
+  p.transMode = transMode;
   tu_launchOutLn90E8F32(&p, std::min(p.tiles, smCount()), STREAM);
   CK(cudaGetLastError());
 }
