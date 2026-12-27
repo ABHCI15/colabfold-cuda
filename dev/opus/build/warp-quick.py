@@ -2104,6 +2104,19 @@ def shared_zy_config(s):
     return "\n".join(out)
 
 
+def diffusion_trim_host(c):
+    # The standalone launcher shares the current diffusion phase with the driver.
+    trim = block(c, "inline int dTrim16(", "\n}")
+    src = ""
+    if "lfmath::DTRIM_LATE" in trim:
+        require("inline LF_TLS bool DTRIM_LATE = false;" in c, "Unexpected diffusion phase state")
+        src += "namespace lfmath { extern bool DTRIM_LATE; }\n"
+        late = block(c, "inline int dTrimLateT()", "\n")
+        require(late.rstrip().endswith("}"), "Unexpected late diffusion trim helper")
+        src += late
+    return src + trim
+
+
 def zy16_expand(files, wide=False):
     kernels = ZY16_ALL if wide else ZY16_KERNELS
     launches = ZY16_ALL_LAUNCH if wide else ZY16_LAUNCH
@@ -2114,8 +2127,11 @@ def zy16_expand(files, wide=False):
         "Unknown runtime flags",
     )
     src = zy16_host(s)
-    if "lfmath::allowApprox2" in s:
+    trim = diffusion_trim_host(c) if wide and "dTrim16(" in s else ""
+    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in trim:
         src += level2_guard(c)
+    if trim:
+        src += "bool fp8TriHopper();\n" + trim
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace dgemm90 {\n" + block(s, "struct ZeroYP {")
@@ -2822,15 +2838,7 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         src += "bool fp8TriHopper();\n"
     trim_short = short and "pw.e8 = (float)(dTrim16(8)" in s
     if trim_short or (not (short or vt or r4 or full) and "dTrim16(" in s):
-        # The standalone launcher shares the current diffusion phase with the driver.
-        trim = block(c, "inline int dTrim16(", "\n}")
-        if "lfmath::DTRIM_LATE" in trim:
-            require("inline LF_TLS bool DTRIM_LATE = false;" in c, "Unexpected diffusion phase state")
-            src += "namespace lfmath { extern bool DTRIM_LATE; }\n"
-            late = block(c, "inline int dTrimLateT()", "\n")
-            require(late.rstrip().endswith("}"), "Unexpected late diffusion trim helper")
-            src += late
-        src += trim
+        src += diffusion_trim_host(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace tc5a {\n" + block(tc, "using EncodeFn =", ";") + "EncodeFn encoder();\n}\n"
@@ -4072,8 +4080,17 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
 size_t smemLimit();
 bool fp8TriHopper();
 """
-    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in c[c.index("inline int compactQEnv(") : c.index("inline uint8_t* v8tScratch(")]:
+    trim = ""
+    for name in ("w8TrimI8", "w8TrimI8B"):
+        if name + "(" in s:
+            label = "inline int " + name + "()"
+            require(c.count(label) == 1, "Missing or ambiguous GG weight setting " + name)
+            definition = block(c, label, "}")
+            require(definition.count("{") == 1 and "return " in definition, "Unexpected GG setting " + name)
+            trim += definition
+    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in trim or "lfmath::allowApprox2" in c[c.index("inline int compactQEnv(") : c.index("inline uint8_t* v8tScratch(")]:
         host += level2_guard(c)
+    host += trim
     host += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     host += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     host += trunk_launchers(c)
