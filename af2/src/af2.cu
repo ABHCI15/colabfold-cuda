@@ -941,7 +941,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
   if (getenv("AF2_TEST_NO_GRAPH")) graphs = false;
 #endif
-  // the kinds of mask a pass was recorded with: rest() leaves out what they make idle, so a pass of another kind runs eagerly (CODEX)
+  // the kinds of mask a pass was recorded with: rest() leaves out what they make idle, so the first pass of another kind
+  // retires the recording: that pass's own buffers may have grown, and the recorded pointers with them gone (CODEX)
   auto maskKinds = [&] { return (t.msaOnes ? 1 : 0) | (t.extraOnes ? 2 : 0) | (t.extraZeros ? 4 : 0); };
   int graphKinds = -1;
   static LF_TLS std::array<int, 6> lastShape{};
@@ -1115,6 +1116,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     embed(t, pass, prevRow, prevPair, prevPos);
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
+    if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
