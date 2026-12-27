@@ -522,10 +522,20 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
 // rows, LF_TRI_ROW32, and cuBLASLt's product is level or 6-10% ahead): the e4m3 contraction on f8k::triProd8K - the same bytes. 128
 // channels, between the kernels before and after it as the program runs them, every plane from 160 to 480 in 16s against cuBLASLt's
 // tile 20: 6 to 35% less, and level at 384, which stays with cuBLASLt.
+#if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
 inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, const void* a, const void* b, const void* p) {
-  return LF_TRI8_PROD12 && ccOf() == 120 && gemm16Sms() < 150 && np < 496 && np != 384 && !(np & 15) && !(ldA & 15) && !(ldC & 15) && !(csA & 15) && !(csC & 7) &&
+  const bool sm120Ok = ccOf() == 120 && gemm16Sms() < 150 && np < 496 && np != 384;
+  const bool sm89Ok = LF_TRI8_PROD12_SM89 && ccOf() == 89 && gemm16Sms() <= 72 && np <= 208;
+  if (!LF_TRI8_PROD12 || (!sm120Ok && !sm89Ok)) return false;
+  if (sm89Ok) {
+    static LF_TLS int compiled = -1;
+    if (compiled < 0) { CaptureRelaxed scope; compiled = f8a::triProd8Compiled() ? 1 : 0; }
+    if (!compiled) return false;
+  }
+  return !(np & 15) && !(ldA & 15) && !(ldC & 15) && !(csA & 15) && !(csC & 7) &&
          ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
 }
+#endif
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;

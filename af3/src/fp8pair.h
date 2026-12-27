@@ -31,10 +31,14 @@ bool triOutG8Compiled();      // (the kernel for this card is in the binary; its
 // pair += (LN_c(prod) Wout) sigmoid(LN(pair) Wg): Wo Wout's 32-column tiles, Wg8 the gating linear's part of triIn8K's e4m3 tiles, tr: triIn8K read the pair transposed
 void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo, const float* lnScale, const float* lnOffset,
                     const __nv_fp8_e4m3* Wg8, float alpha, float* pair, int n, int np, bool tr, int sms, cudaStream_t stream);
-// sm_120: the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says. Off: -DLF_TRI8_PROD12=0
+// sm_120 (and <=72-SM sm_89 at np <= 208): the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says.
 #ifndef LF_TRI8_PROD12
 #define LF_TRI8_PROD12 1
 #endif
+#ifndef LF_TRI8_PROD12_SM89
+#define LF_TRI8_PROD12_SM89 1
+#endif
+bool triProd8Compiled();
 constexpr size_t triProd8Smem() { return (size_t)3 * (128 + 128) * 64; }
 // p[c][i][j] = alpha sum_k a[c][i][k] b[c][j][k] over C channels: a, b e4m3 [np][ld] at stride csA, p bf16 [np][ldC] at stride csC
 void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
