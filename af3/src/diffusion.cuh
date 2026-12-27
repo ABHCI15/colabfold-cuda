@@ -2922,7 +2922,7 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
                       const half* y2, const half* gate2, half* out16 = nullptr,
                       __nv_bfloat16* __restrict__ actBfInit = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) {
       scale += oN; shift += oN; if (gate) gate += oR;
@@ -3129,7 +3129,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (A16) {
             if (!noRes && !out2 && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC) {
+              if ((ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && ADALN_I8_OUT && ADALN_I8_SC) {
                 if (y && period >= 195 && period <= 65535 && rows == 5 * period) {
                   if (LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
                     gatedAddAdaLnSamples80I8K<R, false, true, true><<<dim3(5, period), th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds,
@@ -3169,7 +3169,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           }
 #if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
           if constexpr (!A16) {
-            if (bfInit && !y && !out2 && !noRes && ADALN_I8_OUT && ADALN_I8_SC && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f)) {
+            if (bfInit && !y && !out2 && !noRes && ADALN_I8_OUT && ADALN_I8_SC && ccOf() >= 80 && (ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && !(ADALN_E8 > 0.f)) {
               const uintptr_t alignBits =
                   reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(bfInit) |
                   reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift) |
@@ -3195,7 +3195,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!A16)
             if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
+              if ((ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
                 if (out2 && LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
                   gatedAddAdaLnSamples80I8K<R, true, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
                       ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, out);
@@ -3219,7 +3219,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
 #if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
           if constexpr (!A16)
-            if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f) &&
+            if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && (ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && !(ADALN_E8 > 0.f) &&
                 (!y || gate != nullptr) && (!y2 || (y != nullptr && gate2 != nullptr)) && ((ldg | lds) & 7) == 0 &&
                 (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
               const uintptr_t alignBits =
