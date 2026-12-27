@@ -635,15 +635,18 @@ inline bool deepMsaFits(int n, int C, bool fast) {
   const double operands = 2.0 * rows * n * M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels") * (fast && !chai ? 2 : 4);
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
+  // This check runs only before buildTargetFeat uploads the input. Those same bytes stay
+  // live alongside the full alignment. Subtract as double so a shortfall stays negative.
+  const double pending = LF_FOLD_FITS_V2 ? (double)M.pendingInputBytes() : 0;
   // (refused only on what every path must still allocate: a drawn count's operands may be small, so are a short input's
   // chunks, and a server already holds the weight caches)
-  const double need = msa + (chai ? operands : 0) + pair + std::min<double>(4 * pair, spareKept(t, 20));
+  const double need = pending + msa + (chai ? operands : 0) + pair + std::min<double>(4 * pair, spareKept(t, 20));
   if (need > f) {
     fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
             "give it a shallower alignment, or a --max-msa below 1024\n", n, rows, need / 1e9, f / 1e9);
     return false;
   }
-  const double left = shortPairRoomHere() - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
+  const double left = shortPairRoomHere() - pending - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
   const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
   if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + pendingCacheBytes();
   return true;
