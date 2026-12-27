@@ -1764,6 +1764,21 @@ inline void runIn(const float* pair, const float* mask, const float* lnS, const 
 inline void runOut(const float* prod, const float* cnS, const float* cnO, const float* lnS, const float* lnO, const half* wo, const half* wg,
                    float* pair, size_t cs, int n, int np);
 }
+#ifndef LF_MOL1_COMPACT_SCRATCH
+#define LF_MOL1_COMPACT_SCRATCH 0
+#endif
+// Keep the gate at C and the operands and product at least K wide, including
+// the center-norm stand-ins. Keep a shared slot shared even across small jobs.
+template <class T>
+inline size_t triPlaneElements(size_t plane, int C, int K) {
+#if LF_MOL1_COMPACT_SCRATCH
+  const size_t floor = SHARED_MIN / sizeof(T);
+  if (K < C) return plane * C < floor ? plane * K : std::max(plane * K, floor);
+#else
+  (void)K;
+#endif
+  return plane * C;
+}
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
@@ -1876,7 +1891,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       }
       if (f8) {
         using F8 = __nv_fp8_e4m3;
-        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
+        int slots8 = C;
+#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+        int liveBatch8 = 0;
+        if ((C == 320 || C == 448) && PAIR16 && approxAllowed(1) && M.flag("trunk.dialect.pairMixer") &&
+            hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15)) {
+          const int padded = live::planes(pre, C);
+          if (padded == 64 || padded == 128) {
+            liveBatch8 = std::max(8, (live::products(pre, C) + 7) & ~7);
+            // Form 2 rounds inputs up to 32. Its fallback writes at most padded.
+#if LF_MOL1_TMA_LIVE >= 2
+            if (liveBatch8 < padded) slots8 = padded;
+#endif
+          }
+        }
+#endif
+        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", triPlaneElements<__nv_bfloat16>(cs8, C, slots8));
         // (a Hopper card at 256 channels: ESMFold2's kernels - ef2/src/triin90.cuh, pair90.cuh - the planes e4m3 in one allocation, the
         // output kernel making the gate itself; as ef2/src/trunk.cuh calls them)
         // (a GH200, trunk ms warm: Protenix-2 301 -> 246 at 256 tokens, 1,220 -> 1,020 at 512; Chai-1 216 -> 196, 913 -> 835. 5CAJ
@@ -1886,7 +1916,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           triangle256(pair, mask, n, np8, pre, outgoing, pb, into(pair));
           return;
         }
-        F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
+        const size_t abElems8 = triPlaneElements<F8>(cs8, C, slots8);
+        F8* a8 = scratch<F8>("tri.a8", abElems8); F8* b8 = scratch<F8>("tri.b8", abElems8);
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read;
         //  with FUSE_TIN8, TriOut's toutgTin90K8 also produces TriIn's e4m3 planes in registers, eliminating the 70 MB pair read)
 #if LF_GT3_TIN8
@@ -2027,10 +2058,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
           int products = K;
           if constexpr (CC == 320 || CC == 448) {
-            if (C == CC && PAIR16 && approxAllowed(1) && M.flag("trunk.dialect.pairMixer") &&
-                hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15) &&
-                !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2 && (K == 64 || K == 128)) {
-              products = std::max(8, (live::products(pre, C) + 7) & ~7);
+            if (liveBatch8 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2) {
+              products = liveBatch8;
 #if LF_MOL1_TMA_LIVE >= 2
               inputPlanes = (products + 31) & ~31;
 #endif
@@ -2127,12 +2156,31 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
-        __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
-        __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
-        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           const int K = live::planes(pre, C);
+          // The packed center norm still needs the two groups of stand-ins.
+          // Their A and B weights are zero, so only contract the live prefix.
+          int products = K;
+#if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
+          if constexpr (CC == 320 || CC == 448) {
+            if (C == CC && approxAllowed(1) && (K == 64 || K == 128) && PAIR16 && ccOf() == 80 && bf16Kernels() && n >= 160 &&
+                !(np & 7) && !(((uintptr_t)t2 | (uintptr_t)into(pair)) & 15))
+              products = std::max(1, live::products(pre, C));
+          }
+#endif
+          const size_t elems = triPlaneElements<__nv_bfloat16>(cs, C, products < K ? K : C);
+          __nv_bfloat16 *ab, *bb, *pb;
+          auto reservePlanes = [&](size_t count) {
+            ab = scratch<__nv_bfloat16>("tri.abf", count);
+            bb = scratch<__nv_bfloat16>("tri.bbf", count);
+            pb = scratch<__nv_bfloat16>("tri.pbf", count);
+          };
+          reservePlanes(elems);
+          if (products < K && ((uintptr_t)pb & 15)) {
+            products = K;
+            if (elems < cs * C) reservePlanes(cs * C);
+          }
 #if LF_TRICONTRACT_H16_SM12
           // (a 5090 / GB10 under --approx: a and b f16 at the weights' per-channel scale, th16h.cuh's contraction, the same output)
           if constexpr (CC == 128) {
@@ -2181,16 +2229,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
-          // The packed center norm still needs the two groups of stand-ins.
-          // Their A and B weights are zero, so only contract the live prefix.
-          int products = K;
-#if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
-          if constexpr (CC == 320 || CC == 448) {
-            if (C == CC && approxAllowed(1) && (K == 64 || K == 128) && PAIR16 && ccOf() == 80 && bf16Kernels() && n >= 160 &&
-                !(np & 7) && !(((uintptr_t)pb | (uintptr_t)t2 | (uintptr_t)into(pair)) & 15))
-              products = std::max(1, live::products(pre, C));
-          }
-#endif
           const bool skipTin80 = !outgoing && CC == 128 && pairfuse80::FUSE_TIN.done &&
                                  pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
                                  pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
