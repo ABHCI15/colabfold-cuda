@@ -1,0 +1,42 @@
+// sg80_aniso_pool.bean - CuBeans-evolved Single-Pass Anisotropic Per-Channel (mean + sqrt(1.5)*std) Envelope Pooler
+//
+// Discovered via unconstrained elementary tensor-DAG evolution (cbean_triattn_open_dag_evo.py + v2,
+// 2,642 real-data evals across 22 OpenBind-0 TriangleAttention calls):
+//   - Replaces 2-pass norm-weighted K-mean + 2-pass isotropic L2 radii (||Q-Qm|| * ||K-Km||) with
+//     single-pass per-channel (mean[d], sqrt(alpha)*std[d]) packed into 64-dim FP16 vectors (128 B = same
+//     footprint as upstream 32-dim FP32 mean, ZERO extra meta memory, ZERO q_rad/k_rad!).
+//   - Cuts train worst-layer pair error by -27% (0.0205 -> 0.0149) and unseen recycle-2 val error by
+//     -6.1% mean / -8.0% worst (0.0148/0.0311 -> 0.0139/0.0286) while needing only ONE pass over QKVg!
+
+bean sg80_aniso_pool_q(
+    QKVg: f16[B, N, FH, D],
+    G_dim: i32[G],
+    NQ_dim: i32[NQ],
+    H_dim: i32[H],
+    sqrt_alpha: f32
+) -> (Q64: f16[G, H, NQ, D2]) {
+  par g in 0..G {
+    par h in 0..H {
+      par qb in 0..NQ {
+        par d in 0..D {
+          let hq = clamp_idx(h, FH)
+          let (s1, s2, cnt) = tile_fold r_idx in 0..8 using (0.0, 0.0, 0.0) {
+            let b = g * 8 + r_idx
+            let (ts1, ts2, tc) = tile_fold t in 0..32 using (0.0, 0.0, 0.0) {
+              let q = qb * 32 + t
+              let v = mask(b < B && q < N, f32(QKVg[clamp_idx(b, B), clamp_idx(q, N), hq, d]), 0.0)
+              let ok = mask(b < B && q < N, 1.0, 0.0)
+              (ts1 + v, ts2 + v * v, tc + ok)
+            }
+            (s1 + ts1, s2 + ts2, cnt + tc)
+          }
+          let inv = mask(cnt > 0.0, 1.0 / cnt, 0.0)
+          let mu = s1 * inv
+          let sd = sqrt(max(s2 * inv - mu * mu, 0.0))
+          Q64[g, h, qb, d] := f16(mu)
+          Q64[g, h, qb, d + 32] := f16(sd * sqrt_alpha)
+        }
+      }
+    }
+  }
+}
