@@ -95,9 +95,36 @@ cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 # of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). ptxas is asked, since 12.6's lacks it
 # (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
 ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
-for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
+for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
+# Direct host linking for non-RDC builds: every TU in build.sh is compiled with plain -c (not -dc / -rdc=true),
+# so each .o already carries its own final .nv_fatbin. Calling nvcc as the final linker still runs nvlink over all
+# objects only to emit an empty _dlink.cubin (taking minutes on multi-TU builds like cf-af3). When libcudart_static.a
+# is located and no RDC/ccbin override is active, link directly with g++; otherwise fall back to nvcc.
+cuda_link_libs=()
+if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -dc "* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --device-c"* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -rdc"* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --relocatable-device-code"* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -ccbin"* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --compiler-bindir"* ]] \
+   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -Xlinker"* ]]; then
+  arch_dir="$(uname -m)-linux"
+  for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
+    [ -n "$root" ] || continue
+    for sub in "lib64" "targets/$arch_dir/lib" "targets/sbsa-linux/lib" "lib"; do
+      if [ -f "$root/$sub/libcudart_static.a" ]; then
+        cuda_link_libs=(-L"$root/$sub")
+        break 2
+      fi
+    done
+  done
+  if [ ${#cuda_link_libs[@]} -eq 0 ] && [ -f "/usr/lib/$(uname -m)-linux-gnu/libcudart_static.a" ]; then
+    cuda_link_libs=(-L"/usr/lib/$(uname -m)-linux-gnu")
+  fi
+fi
 command -v g++ >/dev/null || { echo "g++ not found: install a C++17 compiler (g++ 9 or newer)" >&2; exit 1; }
 missing_nvcc() {
   echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2
@@ -320,6 +347,18 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
+  # Start the heaviest AF3 Hopper TUs first so they overlap with smaller units instead of forming a serial tail.
+  if [ "$port" = af3 ] && [ ${#others[@]} -gt 1 ]; then
+    heavy=(); rest=()
+    for x in "${others[@]}"; do
+      case "$(basename "$x")" in
+        tok90_tu.cu|gout90_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_16_tu.cu|opmfused90_tu.cu)
+          heavy+=("$x") ;;
+        *) rest+=("$x") ;;
+      esac
+    done
+    others=(${heavy[@]+"${heavy[@]}"} ${rest[@]+"${rest[@]}"})
+  fi
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
@@ -353,7 +392,13 @@ for port in "${ports[@]}"; do
            echo "FAILED $port: no featuriser object" >> "$log"; exit 1
          fi
          sleep 1; done \
-    && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
+    && if [ ${#cuda_link_libs[@]} -gt 0 ]; then
+         g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
+           ${cuda_link_libs[@]} -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
+           ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
+       else
+         nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
+       fi \
     && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
     && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
