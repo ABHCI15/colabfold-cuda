@@ -3275,6 +3275,7 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
   out[e] = *reinterpret_cast<const uint8_t*>(&q);
 }
 #include "grid80.cuh"
+#include "grid16_80.cuh"
 #include "gridout80.cuh"
 #include "grid128_80.cuh"
 struct GridJoinState {
@@ -3900,6 +3901,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   }
   const bool anyI8 = g80I8 || i8In;
+  bool g16Fused = false;
+  if constexpr (std::is_same_v<T, half>) {
+    g16Fused = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
+               grid16_80::prepareGrid16(pre, n, C, Wd, heads, pairs);
+  }
+  const bool anyFused80 = anyI8 || g16Fused;
   const unsigned char* wq8 = nullptr;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
   bool mx8PairIn = false;
@@ -3907,7 +3914,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   bool mx8FuseBias = false;
 #endif
   if constexpr (std::is_same_v<T, half>) {
-    mx8PairIn = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
+    mx8PairIn = !rawBias && !gFused && !anyFused80 && !mg::splitting(pair) && !GRID_JOIN.want &&
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
                 mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs);
   }
@@ -3917,14 +3924,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   bool gridWaFull = false;
   if constexpr (std::is_same_v<T, half>) {
-    gridWaFull = !rawBias && !gFused && !anyI8 && !mx8PairIn && !mg::splitting(pair) && !GRID_JOIN.want &&
+    gridWaFull = !rawBias && !gFused && !anyFused80 && !mx8PairIn && !mg::splitting(pair) && !GRID_JOIN.want &&
                  (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
                  gridwa::canFull(pre, pair, n, C, Wd, heads, pairs);
   }
 #else
   constexpr bool gridWaFull = false;
 #endif
-  T* norm = streamNorm || gFused || anyI8 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
+  T* norm = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
   int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
@@ -3955,7 +3962,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
   if (gridWaFull) {
     biasFused = true;
-  } else if (gFused || g80I8) {
+  } else if (gFused || g80I8 || g16Fused) {
   } else if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
     gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
@@ -4003,11 +4010,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
         raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   };
-  if (!gFused && !anyI8 && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
+  if (!gFused && !anyFused80 && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
   bool g80F16 = false;
   if constexpr (std::is_same_v<T, half>)
-    g80F16 = !gFused && !anyI8 && !mx8PairIn && !gridWaFull && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
-  std::string qkvg = (g80I8 || g80F16 || gridWaFull) ? std::string() : qkvgWeight(pre, C, Wd, true);
+    g80F16 = !gFused && !anyFused80 && !mx8PairIn && !gridWaFull && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
+  std::string qkvg = (g80I8 || g80F16 || g16Fused || gridWaFull) ? std::string() : qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
   size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
@@ -4015,13 +4022,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
-  const bool wide8 = std::is_same_v<T, half> && !gFused && !anyI8 && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
+  const bool wide8 = std::is_same_v<T, half> && !gFused && !anyFused80 && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
                      !FLASH_QHI && wideE8Attn(n, C);
   // (wide8: k and v in e4m3 and v again transposed, and the output projection's own rows)
   const size_t minDirectRows = (std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES)
     ? flashGrid2RDirectMinRows(n, heads, D) : SIZE_MAX;
   const bool directOut = (size_t)n >= minDirectRows;
-  const bool needAct = !mx8PairIn && !gridWaFull && ((streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8));
+  const bool needAct = !mx8PairIn && !gridWaFull && ((streamNorm && !gFused && !anyFused80) || (tr && !streamNorm && !normTransposed && !gFused && !anyFused80));
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
   const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
@@ -4047,19 +4054,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (when streamNorm is set, grid80::runI8 still holds no grid.norm/rawbias/act — allow up to n rows when
   // leverRows and <= cardBytes()/4 permit, releasing grid.qkvg/grid.gathered right after gridAttention so
   // triangle/pairTransition retain full VRAM headroom)
-  if (anyI8 && !streamNorm) maxR = n;
+  if (anyFused80 && !streamNorm) maxR = n;
 #ifndef LF_GRID80_STREAM_WHOLE
 #define LF_GRID80_STREAM_WHOLE 1
 #endif
   const bool g80StreamWhole = LF_GRID80_STREAM_WHOLE && g80I8 && streamNorm && !GRID_JOIN.want && !capturingNow() &&
                               perRow * (size_t)n <= cardBytes() / 4;
+  const bool g16StreamWhole = LF_GRIDIN16_STREAM_WHOLE && g16Fused && streamNorm && !GRID_JOIN.want && !capturingNow() &&
+                              perRow * (size_t)n <= cardBytes() / 4;
+  const bool anyStreamWhole = g80StreamWhole || g16StreamWhole;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16);
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else {
-    // (g80StreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
+    // (anyStreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
     // of a few rows, which another kernel computes)
-    if (g80StreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve) >= (size_t)n) maxR = n;
+    if (anyStreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve) >= (size_t)n) maxR = n;
     R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve)));
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
@@ -4131,8 +4141,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
     rows = chunkRows((size_t)ghi - r0);
     const size_t prs = rows * n;
-    const T* act = streamNorm || gFused || anyI8 || mx8PairIn || gridWaFull ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused && !anyI8 && !mx8PairIn && !gridWaFull) {
+    const T* act = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : norm + r0 * n * C;
+    if (streamNorm && !gFused && !anyFused80 && !mx8PairIn && !gridWaFull) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -4154,7 +4164,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8 && !mx8PairIn && !gridWaFull) {
+    if (tr && !streamNorm && !normTransposed && !gFused && !anyFused80 && !mx8PairIn && !gridWaFull) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -4283,6 +4293,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (first) layBias();
             return 0; });
         if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
+      } else if (g16Fused) {
+        if constexpr (std::is_same_v<T, half>) {
+          const bool first = r0 == 0;
+          grid16_80::runGrid16(pair, pre, gateBias, qkvgOut, first ? bias : nullptr, n, C, stride, heads, Wd,
+                               tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs);
+        }
       } else if (g80F16) {
         if constexpr (std::is_same_v<T, half>)
           grid80::runF16(act, pre, gateBias, qkvgOut, prs, C, Wd);
@@ -4547,7 +4563,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
-  if (g80StreamWhole && R >= (size_t)n && !capturingNow()) {
+  if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
   }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);

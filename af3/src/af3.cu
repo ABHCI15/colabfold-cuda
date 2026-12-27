@@ -473,6 +473,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (haveWeights && fast) diff_ada_fp8::prepareModel();
 #endif
+#if LF_GRIDIN16_80
+  if (haveWeights && fast) grid16_80::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
@@ -531,6 +534,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     if (fast) diff_ada_fp8::prepareModel();
 #endif
+#if LF_GRIDIN16_80
+    if (fast) grid16_80::prepareModel();
+#endif
     startedAfresh = true;
   };
   auto runInput = [&](size_t which) -> int {
@@ -574,6 +580,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
+#endif
+#if LF_GRIDIN16_80
+    grid16_80::prepareModel();
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
@@ -660,6 +669,9 @@ static int foldMain(int argc, char** argv) {
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
 #if LF_FG2R64_ADA
     { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
+#endif
+#if LF_GRIDIN16_80
+    grid16_80::warm();
 #endif
 #if LF_FLASH80_64K
     flash80_64k::warm();
