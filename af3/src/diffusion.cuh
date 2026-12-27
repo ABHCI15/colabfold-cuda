@@ -647,6 +647,9 @@ inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
 #ifndef LF_ACTBF_SM8X
 #define LF_ACTBF_SM8X 0
 #endif
+#ifndef LF_ACT16_NOT_SM80
+#define LF_ACT16_NOT_SM80 1
+#endif
 inline bool dtAct16On() {
   static const int env = -1;
   if (env >= 0) return env != 0;
@@ -4820,7 +4823,7 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 // or a SwiGLU can swallow an Inf - and one is flagged into fl90::pvOvfDev(), so af3.cu runs the group again with f32 sums (PV_HACC_OFF).
 // -DLF_DIFF_BLK16_SM12=0 leaves every projection as it was.
 #ifndef LF_DIFF_BLK16_SM12
-#define LF_DIFF_BLK16_SM12 1
+#define LF_DIFF_BLK16_SM12 0
 #endif
 #ifndef LF_DIFF_BLK16_SM89
 #define LF_DIFF_BLK16_SM89 0
@@ -5067,7 +5070,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   zeroOnce(gated, prows * I * sizeof(T));
   if (tok) for (int k = 0; k < 2; ++k) zeroOnce(qS[k]->local, (prows + 128) * 4 * Wd * sizeof(T));
 
-  const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
+  // (not on Ampere: its fused norms - gatedAddAdaLnSamples80K, and ..80I8K with the INT8 input written by the norm itself - read the state in
+  //  f16, so --approx fell to the general kernel and a separate quantization: the INT8 denoiser at 400 tokens +3 to 4% on an A100. KITE)
+  const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On() &&
+                        (LF_ACTBF_SM8X || !LF_ACT16_NOT_SM80 || ccOf() > 88);
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   // (the residual as f16 / 64: every block's two norms take gatedAddAdaLnF16K, the first block seeds it, decoderNorm reads it last)
   const bool wantActF16 = useAct16 && LF_ADALN_F16 && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&

@@ -32,6 +32,9 @@ __device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
   if ((r & 0x7c00u) == 0x7c00u) r = (uint16_t)(u & ~mask);
   return *reinterpret_cast<const half*>(&r);
 }
+#ifndef LF_DROP_HOPPER_ONLY
+#define LF_DROP_HOPPER_ONLY 1
+#endif
 inline int f16WeightDropBits(int catBit) {
 #if defined(LF_AF3_MAIN_TU)
   static const int wbits  = 6;
@@ -40,6 +43,9 @@ inline int f16WeightDropBits(int catBit) {
   const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;
   if (wb <= 0 || wb >= 10 || !(wmask & (1 << catBit))) return 0;
   if (!lfmath::allowApprox() || fp8TriHopper() || fp8Tensor() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0;
+  // (the denoiser's weights keep all their bits off Hopper: the faster kernels of the other cards refuse trimmed ones - dtf16_12, glu80 -
+  //  and --approx cost an RTX PRO 6000's 16-bit denoiser up to 15%; AKSHAY's timings, WARP's trace)
+  if (LF_DROP_HOPPER_ONLY && catBit == 3 && !hopperKernels()) return 0;
   return 10 - wb;
 #else
   (void)catBit;
