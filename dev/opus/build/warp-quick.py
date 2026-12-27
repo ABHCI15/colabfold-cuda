@@ -970,6 +970,11 @@ def projection_headers(files, name, src, kernel_name):
     )
     h += src[src.index("struct ParamsT {"):src.index("#if LF_GIN90\ntemplate <int OFF>\nTR90_DEVI void mma64e8(")]
     h += src[src.index("struct LayT3 {"):span(src, "goutTrans3K")[0]]
+    # Leave the host-only approximation policy in the original launcher.
+    policy = "inline bool gt3Pnorm(int n) {"
+    if policy in h:
+        h = h.replace(block(h, policy, "\n}"), "", 1)
+        require("gt3Pnorm(" not in h, "Unexpected gate policy reference")
     if kernel_name == "goutTrans3F16K":
         gap = src[span(src, "goutTrans3K")[2]:span(src, kernel_name)[0]]
         gap = re.sub(r"//.*", "", gap)
