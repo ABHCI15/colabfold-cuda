@@ -22,6 +22,9 @@ struct PackedEntry {
 
 inline bool ensureReady() {
   static LF_TLS int state = -1;
+  // (not an A100, whose own 256-channel transition is the faster: Protenix-2's and Chai-1's trunks 0.8 to 0.9% longer with this one there,
+  // at 400 and 1,000 tokens; an RTX PRO 6000's 2.5 to 5% shorter)
+  if (ccOf() == 80) return false;
   if (state < 0) {
     CaptureRelaxed scope;
     state = ready() ? 1 : 0;
