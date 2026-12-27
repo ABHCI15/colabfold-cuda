@@ -129,6 +129,20 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
   if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 304 && m <= 576) return {18, 0, false};
   return {0, 0, false};
 }
+// Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 128x64 (tile 17)
+// across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (256x128) and 24 (128x192).
+// Off: --define=LF_BF16_TRI_SM86=0
+#ifndef LF_BF16_TRI_SM86
+#define LF_BF16_TRI_SM86 1
+#endif
+inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k) {
+  if (!LF_BF16_TRI_SM86 || m != n || n != k || ccOf() != 86 || gemm16Sms() > 72) return {0, 0, false};
+  if (m >= 992 && m <= 1408) return {24, 20, true};
+  if (m >= 640 && m < 992) return {20, 0, false};
+  if (m >= 512 && m < 640) return {20, 0, true};
+  if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 192 && m <= 256) return {20, 0, true};
+  return {0, 0, false};
+}
 // A plane under 640 tokens there is a multiple of 16 as well (from 640 it is on every card): the odd multiples of 8 take 20 to 45% longer than the
 // next even one (584 0.37 ms, 592 0.29; 600 0.41, 608 0.29)
 inline bool triPlane16(int n) { return n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150); }
@@ -148,7 +162,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k);
-  const int tile = s89.tile ? s89.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
+  const Bf16Sm89Pick pick = s89.tile ? s89 : bf16TileSm86(ta, tb, m, nn, k);
+  const int tile = pick.tile ? pick.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
@@ -182,7 +197,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       const int batched = got;
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, tile ? 16 : 8, res + got, &more) != CUBLAS_STATUS_SUCCESS) more = 0;
       got += more;
-      if (s89.tile) {
+      if (pick.tile) {
         auto tryRange = [&](int lo, int hi, int want) {
           for (int i = lo; i < hi && !pl.ok; ++i) {
             if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
@@ -200,9 +215,9 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
             }
           }
         };
-        for (int want : {s89.tile, s89.fallback}) {
+        for (int want : {pick.tile, pick.fallback}) {
           if (!want || pl.ok) continue;
-          if (s89.oneFirst) { tryRange(batched, got, want); if (!pl.ok) tryRange(0, batched, want); }
+          if (pick.oneFirst) { tryRange(batched, got, want); if (!pl.ok) tryRange(0, batched, want); }
           else { tryRange(0, batched, want); if (!pl.ok) tryRange(batched, got, want); }
         }
       } else {
