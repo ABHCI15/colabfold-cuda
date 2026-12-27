@@ -1005,14 +1005,14 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
 // Computes 16 * 2^(S - (c + 1)) directly from raw score pair S and exact b = fma.rn.f16x2(-c, 2^-18, 1152*2^-24) (0x0480, c = ceil(max)).
 // Fable S1: explicit shf.l.clamp.b32 routes all 16 shifts to Unit L (SHF.L.U32.HI) instead of ptxas emitting 12 IMAD.SHL on Unit M
 // (100% bit-identical to r << 4; -20.6/-15.5/-22.3 ms on 1000/1200/1400 GH200 #2).
-// (#745 P6, compile-time literal variant): P6=true keeps 4 mantissa bits in P (16*(s-c+18)<<6) on 16-bit --approx=2;
-// P6=false is the exact P4 (6 mantissa bits) fold used everywhere else (approx 0/1, 8-bit, holds/redos, AF3_P6_16=0).
+// (#745/#1161 P8, compile-time literal variant): P6=true uses FP16 arithmetic rounded to 2 mantissa bits (P8: 0x0004, << 8)
+// on 16-bit --approx=2 (AF3_P8_16=0 or AF3_P6_16=0 restores P4); P6=false is exact P4 (6 mantissa bits) everywhere else.
 template <bool P6 = false>
 FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
   uint32_t r, q;
   if constexpr (P6) {
-    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00100010u), "r"(b));
-    asm("shf.l.clamp.b32 %0, 0, %1, 6;" : "=r"(q) : "r"(r));
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00040004u), "r"(b));
+    asm("shf.l.clamp.b32 %0, 0, %1, 8;" : "=r"(q) : "r"(r));
   } else {
     asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
     asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
@@ -1021,13 +1021,13 @@ FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
 }
 // Fable / ChatGPT #230 (integer peak): x is the row's INTEGER peak c = ceil(row maximum), and the addend is 1216 - 64 = 0x0480, so the
 // fold sits one unit above c (1..2 above the true maximum: fewer rescales) and b = (1152 - 64 c) x 2^-24 is exact for every |c| <= 1025
-// (a multiple of 64; the old 0x04be on a raw peak rounded). For P6, b = (288 - 16 c) x 2^-24 is exact for every |c| <= 1025.
+// (a multiple of 64; the old 0x04be on a raw peak rounded). For P8 (#1161), b = (48 or 72 - 4 c) x 2^-24 is exact for all |c| <= 1025.
 template <bool P6 = false>
 FL90_DEVI uint32_t foldB192s(uint32_t x, bool p6D4 = false) {
   uint32_t b;
   if constexpr (P6) {
-    const uint32_t add = p6D4 ? 0x00c000c0u : 0x01200120u;
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80108010u), "r"(add));
+    const uint32_t add = p6D4 ? 0x00300030u : 0x00480048u;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80048004u), "r"(add));
   } else
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
   return b;
@@ -4660,7 +4660,8 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
-  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  static const bool p6Off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
+                            (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
   auto goEf = [&](auto rhTag, auto soloTag) {
     if (useHacc == 3 && lfmath::allowApprox2() && !p6Off) go(rhTag, std::integral_constant<int, 28>{}, soloTag, std::true_type{});
     else if (useHacc == 3 && lfmath::allowApprox())       go(rhTag, std::integral_constant<int, 24>{}, soloTag, std::true_type{});
@@ -5437,7 +5438,8 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
     if constexpr (((decltype(efTag)::value % 400) / 200) != 0) ++BIAST16_LAUNCHES;
   };
-  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  static const bool p6Off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
+                            (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
   auto goEf = [&](auto rhTag) {
 #if !defined(AF3_BS16) || AF3_BS16
     if constexpr (LAST == 32 && decltype(rhTag)::value) {
@@ -7002,7 +7004,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   ps.mProd = flMultiProd48(ps.n) ? 1 : 0;   // (#723)
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
-  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  static const bool p6Off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
+                            (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
   static const bool fl16HpairQ6 = !(getenv("AF3_FL16_HPAIR_Q6") && !atoi(getenv("AF3_FL16_HPAIR_Q6")));
   const bool useP6 = lfmath::allowApprox2() && !p6Off;
   constexpr size_t SMEM = 198656 + 6 * 8;

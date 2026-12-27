@@ -294,7 +294,8 @@ inline int fl195Max8() {   // (only the override is cached: the default follows 
   return raw ? env : flFastMax(true);
 }
 inline bool p6_16On() {
-  static const bool off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  static const bool off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
+                          (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
   return lfmath::allowApprox2() && !off;
 }
 // (#789 / #792, Danial Gharaie 1,008) 16-bit level-2 P6 lengths below 1,300 pairing Blk32K + biasT16 + Q16_PACKED:
@@ -2417,12 +2418,18 @@ inline bool hopperKernels() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+static __global__ void __launch_bounds__(32) pdlProbeK() {}
 #else
 #define PDL_WAIT() do {} while (0)
 #define PDL_TRIGGER() do {} while (0)
+static __global__ void pdlProbeK() {}
 #endif
 inline bool pdlOn() {
-  static const bool on = ccOf() >= 90 && !(getenv("AF3_PDL") && !atoi(getenv("AF3_PDL")));
+  static const bool on = [] {
+    if (ccOf() < 90 || (getenv("AF3_PDL") && !atoi(getenv("AF3_PDL")))) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, pdlProbeK));
+    return a.maxThreadsPerBlock == 32;   // (CODEX via PLUMB #8 8115491022: match device PTX >= 900 guard)
+  }();
   return on;
 }
 // A kernel launched with the PDL attribute may start before the writes of the kernel in front of it are visible, also when that one
@@ -2859,8 +2866,10 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
   if constexpr (T <= 0) return w;
   constexpr uint32_t h = (1u << (T - 1)) - 1u, m = (0xffffu << T) & 0xffffu;
   constexpr uint32_t a = h | (h << 16), mk = m | (m << 16);
+  // (ChatGPT #1162 3,145,728-case host proof: 0x7be0 for T<=6, strict 0x7c00-(1<<(T-1)) for T>=7 prevents Inf/carry)
+  constexpr unsigned short lim = (T <= 6) ? (unsigned short)0x7be0u : (unsigned short)(0x7c00u - (1u << (T - 1)));
   const uint32_t x = (w + a + ((w >> T) & 0x00010001u)) & mk;
-  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
+  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half(lim))) ? x : w;
 }
 // (#1131) the 16-bit diffusion products' other operand: low mantissa bits rounded away (half up in magnitude) where a kernel
 // STORES it as f16 - fewer switching bits at the power cap, products and sums unchanged. site 1: AdaLN rows (X of QKVG / Up),

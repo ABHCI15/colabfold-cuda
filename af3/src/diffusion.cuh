@@ -315,7 +315,7 @@ pairCondLnFusedK(const PT* __restrict__ trunkPair16,
 }
 inline LF_TLS bool PAIR_MEGA_SKIP = false;
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
-                                          const float* targetFeat, float noiseLevel, int n) {
+                                          const float* targetFeat, float noiseLevel, int n, bool baseOnly = false) {
   const std::string P = "diffusion.conditioning";
   int Cz = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".seqChannels");
   int Czt = (int)M.meta(P + ".trunkPairChannels"), Cst = (int)M.meta(P + ".trunkSingleChannels");
@@ -436,6 +436,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       addVectorK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, W(P + ".singleCondInitialProjectionBias"), n, Cs);
     DCACHE.ready = true;
   }
+  if (baseOnly) return { nullptr, DCACHE.pair };   // (CODEX/PLUMB 2ed746de: skip dead Fourier/single work during prep)
   // the Fourier noise embedding, on the device off the step's noise level (a graph replays it)
   size_t nc = lenW(P + ".fourierWeight");
   float* e = scratch<float>("dc.emb", nc);
@@ -4548,8 +4549,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             (void)hookQ8;
             const half* wqh = x8Mixed ? x8MixWeight(wq, C, 4 * Wd) : Wh(wq);      // (#867: the row-mixed twin where the writer mixed)
             const int dropQ = tri90::w8DropUp(liveRows), covQ = x8Mixed || b == 0 ? b : -1, trQ = covTrim("dtq.", covQ, C, w8TrimDiff());      // (the statistics are of the mixed row, block 0 plain)
+            const int cvQ = covHas("dtq.", covQ, C) ? 64 : 0;
             auto getQ8 = [&](int tr) -> Q8& {
-              auto& e8 = packedQ8[std::make_pair(wqh, dropQ * 4 + tr)];
+              auto& e8 = packedQ8[std::make_pair(wqh, dropQ * 4 + tr + cvQ)];
               if (!e8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
                 const half* km = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
                 const size_t e = (size_t)Wd * C;
@@ -4991,8 +4993,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
           (void)hookP32;
           const int dropOD = tri90::w8DropOD((int)krows), trO = covTrim("dto.", b, Wd, w8TrimDiff());
+          const int cvO = covHas("dto.", b, Wd) ? 64 : 0;
           auto getO8 = [&](int tr) -> std::pair<uint8_t*, float>& {
-            auto& e8 = packed8P32[std::make_pair(wo, dropOD * 4 + tr)];
+            auto& e8 = packed8P32[std::make_pair(wo, dropOD * 4 + tr + cvO)];
             if (!e8.first) {
               const half* km = dgemm90::kMajorPerm32(wo, Wd, C);
               const size_t e = (size_t)Wd * C;
@@ -5020,8 +5023,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
           const int trO = covTrim("dto.", b, Wd, w8TrimDiff());
+          const int cvOf = covHas("dto.", b, Wd) ? 16 : 0;
           auto getO8f = [&](int tr) -> std::pair<uint8_t*, float>& {
-            auto& e8 = packed8[std::make_pair(wo, tr)];
+            auto& e8 = packed8[std::make_pair(wo, tr + cvOf)];
             if (!e8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
               const half* km = ptc::kMajor(wo, Wd, C);
               const size_t e = (size_t)Wd * C;
@@ -5114,8 +5118,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           (void)hook;
           const half* wu = Wh(w1);
           const int covU = up ? -1 : b, trU = covTrim("dtu.", covU, C, w8TrimDiff());
+          const int cvUf = covHas("dtu.", covU, C) ? 16 : 0;
           auto getU8f = [&](int tr) -> std::pair<uint8_t*, float>& {
-            auto& e8 = packed8[std::make_pair(wu, tr)];
+            auto& e8 = packed8[std::make_pair(wu, tr + cvUf)];
             if (!e8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
               const half* km = ptc::kMajor(wu, C, N);
               const size_t e = (size_t)N * C;
@@ -5190,8 +5195,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
             (void)hookP32;
             const int dropOD = tri90::w8DropOD((int)krows), trD = covTrim("dtd.", b, I, w8TrimDiff());
+            const int cvD = covHas("dtd.", b, I) ? 64 : 0;
             auto getD8 = [&](int tr) -> std::pair<uint8_t*, float>& {
-              auto& e8 = packed8P32[std::make_pair(w2, dropOD * 4 + tr)];
+              auto& e8 = packed8P32[std::make_pair(w2, dropOD * 4 + tr + cvD)];
               if (!e8.first) {
                 const half* km = dgemm90::kMajorPerm32(w2, I, C);
                 const size_t e = (size_t)I * C;
@@ -5218,8 +5224,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
             (void)hook;
             const int trD = covTrim("dtd.", b, I, w8TrimDiff());
+            const int cvDf = covHas("dtd.", b, I) ? 16 : 0;
             auto getD8f = [&](int tr) -> std::pair<uint8_t*, float>& {
-              auto& e8 = packed8[std::make_pair(w2, tr)];
+              auto& e8 = packed8[std::make_pair(w2, tr + cvDf)];
               if (!e8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
                 const half* km = ptc::kMajor(w2, I, C);
                 const size_t e = (size_t)I * C;
@@ -5892,7 +5899,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       float* tp = scratch<float>("enc.tp", pairs * 16);
       pairmega::run(reinterpret_cast<const zs::T*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
       PAIR_MEGA_SKIP = true;
-      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
       PAIR_MEGA_SKIP = false;
       ENC_TP_GIVEN = tp;
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
@@ -5920,7 +5927,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       layerNormSlowHalfK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, pn16 + (p0 - pnFirst) * Cz, r, Cz,
                                                                       W(T + ".pairInputLayerNormScale"));
     };
-    diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+    diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
     PAIR_CHUNK_SINK = nullptr;
     if (shardedPair) {          // every rank's rows of tp, where the encoder reads them
       mg::fence();
@@ -5946,7 +5953,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     PN16_GIVEN = nullptr;
     return f;
   }
-  Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);  // builds the pair
+  Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
   prepareTransformer(cond.pair, n);
@@ -6641,7 +6648,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   int S = (int)levels.size(), n = f.n;
   int Cs = (int)M.meta(P + ".seqChannels"), Cse = (int)M.meta("diffusion.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
   if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); lfExit(1); }
-  if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n);   // the base
+  if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n, true);   // the base
   // every step's at once is steps x tokens rows - 1.8 GB at 100 steps and 2900 tokens - so where that does
   // not fit with room to spare each step makes its own (denoiseCore's !usePre path; a few small kernels)
   f.preSingle = f.preSnProj = nullptr;

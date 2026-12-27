@@ -1651,7 +1651,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
   static LF_TLS std::map<std::pair<const half*, int>, uint8_t*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const auto key = std::make_pair(w, tr);
+  const auto key = std::make_pair(w, tr + (covHas("tin.", COV_BLOCK, C) ? 8 : 0));
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;

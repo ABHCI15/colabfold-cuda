@@ -1781,9 +1781,9 @@ __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, f
   const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
   s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
 }
-inline bool gt3Pnorm(int n) {   // (#899: on by default where it was gated and pays, 257..768 tokens; AF3_GT3_PNORM=0 off, 1 at every length)
+inline bool gt3Pnorm(int n) {   // (#899: on by default at 1..768 tokens incl. L=200 SXM -0.37ms 7/8; AF3_GT3_PNORM=0 off, 1 everywhere)
   static const int v = getenv("AF3_GT3_PNORM") ? atoi(getenv("AF3_GT3_PNORM")) : -1;
-  return v != 0 && (v > 0 || (n >= 257 && n <= 768)) && lfmath::allowApprox2();
+  return v != 0 && (v > 0 || (n >= 1 && n <= 768)) && lfmath::allowApprox2();
 }
 inline bool gt3TinPnorm() {     // (#1137: packed f16x2 normalize in 8a2 goutTrans3TinE8K; AF3_GT3_PNORM=0 off)
   static const int v = getenv("AF3_GT3_PNORM") ? atoi(getenv("AF3_GT3_PNORM")) : -1;
@@ -4445,7 +4445,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   W8 w8;
   if (e8) {
     const int trT = covTrim("tr1.", COV_BLOCK, C, w8TrimE8(1));
-    W8& m = w8made[std::make_pair(ft.W1, trT)];
+    const int cvKey = (covHas("tr1.", COV_BLOCK, C) || covHas("tr2.", COV_BLOCK, tr90::I)) ? 8 : 0;
+    W8& m = w8made[std::make_pair(ft.W1, trT + cvKey)];
     if (!m.w1) {
       const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
       const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);

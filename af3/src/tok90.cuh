@@ -7444,7 +7444,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f));
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"((!E8 && B8) ? 0x80048004u : 0x80408040u));
         peaks = uNew;
       }
       const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -7453,10 +7453,10 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = fl90::ex2h2Fold192s(z[0], b0);
-        z[1] = fl90::ex2h2Fold192s(z[1], b1);
-        z[2] = fl90::ex2h2Fold192s(z[2], b0);
-        z[3] = fl90::ex2h2Fold192s(z[3], b1);
+        z[0] = fl90::ex2h2Fold192s<(!E8 && B8)>(z[0], b0);
+        z[1] = fl90::ex2h2Fold192s<(!E8 && B8)>(z[1], b1);
+        z[2] = fl90::ex2h2Fold192s<(!E8 && B8)>(z[2], b0);
+        z[3] = fl90::ex2h2Fold192s<(!E8 && B8)>(z[3], b1);
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
         wgFence();
         const uint64_t dv = D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128));
@@ -9660,7 +9660,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       }
       const uint32_t newTh = asU32(__halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f)));
       uint32_t newBf;
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(newBf) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(newBf) : "r"(asU32(__hmax2(uNew, kLow))), "r"(QG8 ? 0x80048004u : 0x80408040u));
       if (tig == slot) { peaksOwner = asU32(uNew); metaOwner = newTh; }
       if (tig == slot + 2) metaOwner = newBf;
     }
@@ -9672,10 +9672,10 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = fl90::ex2h2Fold192s(z[0], b0);
-        z[1] = fl90::ex2h2Fold192s(z[1], b1);
-        z[2] = fl90::ex2h2Fold192s(z[2], b0);
-        z[3] = fl90::ex2h2Fold192s(z[3], b1);
+        z[0] = fl90::ex2h2Fold192s<QG8>(z[0], b0);
+        z[1] = fl90::ex2h2Fold192s<QG8>(z[1], b1);
+        z[2] = fl90::ex2h2Fold192s<QG8>(z[2], b0);
+        z[3] = fl90::ex2h2Fold192s<QG8>(z[3], b1);
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       }
       if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);
@@ -9699,10 +9699,10 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = fl90::ex2h2Fold192s(z[0], b0);
-        z[1] = fl90::ex2h2Fold192s(z[1], b1);
-        z[2] = fl90::ex2h2Fold192s(z[2], b0);
-        z[3] = fl90::ex2h2Fold192s(z[3], b1);
+        z[0] = fl90::ex2h2Fold192s<QG8>(z[0], b0);
+        z[1] = fl90::ex2h2Fold192s<QG8>(z[1], b1);
+        z[2] = fl90::ex2h2Fold192s<QG8>(z[2], b0);
+        z[3] = fl90::ex2h2Fold192s<QG8>(z[3], b1);
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
         if (kk == 0 && vsWait >= 0) barWait(kvFull + vsWait, vphWait);
         wgFence();
@@ -11059,7 +11059,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
         acc.scaleH(__low2half2(sch), __high2half2(sch));
       }
       threshold = __halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f));
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(QG8 ? 0x80048004u : 0x80408040u));
       peaks = uNew;
     }
     const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -11069,10 +11069,10 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       uint32_t* z = S + 4 * kk;
-      z[0] = fl90::ex2h2Fold192s(z[0], b0);
-      z[1] = fl90::ex2h2Fold192s(z[1], b1);
-      z[2] = fl90::ex2h2Fold192s(z[2], b0);
-      z[3] = fl90::ex2h2Fold192s(z[3], b1);
+      z[0] = fl90::ex2h2Fold192s<QG8>(z[0], b0);
+      z[1] = fl90::ex2h2Fold192s<QG8>(z[1], b1);
+      z[2] = fl90::ex2h2Fold192s<QG8>(z[2], b0);
+      z[3] = fl90::ex2h2Fold192s<QG8>(z[3], b1);
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
     }
     if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);   // (#585: V(t) is first needed here)
@@ -11626,7 +11626,7 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       }
       const uint32_t newTh = asU32(__halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f)));
       uint32_t newBf;
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(newBf) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(newBf) : "r"(asU32(__hmax2(uNew, kLow))), "r"(QG8 ? 0x80048004u : 0x80408040u));
       if (tig == slot) { peaksOwner = asU32(uNew); metaOwner = newTh; }
       if (tig == slot + 2) metaOwner = newBf;
     }
@@ -11637,10 +11637,10 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       uint32_t* z = S + 4 * kk;
-      z[0] = fl90::ex2h2Fold192s(z[0], b0);
-      z[1] = fl90::ex2h2Fold192s(z[1], b1);
-      z[2] = fl90::ex2h2Fold192s(z[2], b0);
-      z[3] = fl90::ex2h2Fold192s(z[3], b1);
+      z[0] = fl90::ex2h2Fold192s<QG8>(z[0], b0);
+      z[1] = fl90::ex2h2Fold192s<QG8>(z[1], b1);
+      z[2] = fl90::ex2h2Fold192s<QG8>(z[2], b0);
+      z[3] = fl90::ex2h2Fold192s<QG8>(z[3], b1);
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
     }
     if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);

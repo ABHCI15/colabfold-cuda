@@ -2131,9 +2131,9 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         auto xformW = [&](uint32_t w) -> uint32_t {
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
-          if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;
-          else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
-          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
+          if constexpr (KVRND && !K8 && blk == 1) return kvRndConst<7>(w);
+          else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<8>(w);
+          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<8>(w);
           else return w;
         };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -2880,9 +2880,9 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
       auto rndW = [](uint32_t w) -> uint32_t {
-        if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
-        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
-        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
+        if constexpr (KVRND && !K8 && blk == 1) return kvRndConst<7>(w);   // (#1162: Q8/K_RNE7/V8, compile-time zero-branch)
+        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<8>(w);
+        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<8>(w);
         else return w;
       };
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
