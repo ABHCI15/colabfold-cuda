@@ -6496,10 +6496,20 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
     cond8Win[w] = cond8[level * words8 + w % words8];
   }
 }
+#ifndef LF_PREG_WIN12_SM80
+#define LF_PREG_WIN12_SM80 0
+#endif
 inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
   const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
-  if (!planOnly)
+  // On SM80 the host knows the window start. The compact tables already
+  // contain consecutive Cc-wide rows. Keep staging for device indexing,
+  // clamped final windows and byte inputs.
+  const bool direct = LF_PREG_WIN12_SM80 && ccOf() == 80 && !dStepIdx && !f.preCond8 &&
+                      f.preCc == 384 && s >= 0 && s <= f.preS - levels;
+  const half* cn = direct ? f.preCn + (size_t)s * perLevel : f.preCnWin;
+  const half* raw = direct ? f.preCondT + (size_t)s * perLevel : f.preCondTWin;
+  if (!planOnly && !direct)
   preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
       reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
@@ -6508,13 +6518,13 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
   for (size_t r0 = 0; r0 < rows; r0 += perN)
-    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
+    preGLtGemm(f.preWn, cn + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
                nullptr, nullptr, planOnly, !f.preNorm16Safe);
   for (size_t r0 = 0; r0 < rows; r0 += perR) {
     const int r = (int)std::min(perR, rows - r0);
     if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
                                f.preDInvSc, f.preDInvScX, planOnly);
-    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
+    else preGLtGemm(f.preWr, raw + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
                     nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
 }
@@ -6642,9 +6652,13 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #ifndef LF_PREG_WIN12_SM89
 #define LF_PREG_WIN12_SM89 1
 #endif
-    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89))) {
+    // Bound the SM80 window to 256 MiB of outputs. At 384 conditioning
+    // channels and 24 blocks this batches six levels at 200 tokens and two at 600.
+    const bool win80 = LF_PREG_WIN12_SM80 && ccOf() == 80 && af3OrOb0Pre && Cc == 384 && C == 768 && tc.nblocks == 24;
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
       const size_t level = (size_t)n * (ldn + ldr) * 2;
-      const int w = std::min<int>(S, (int)std::min<size_t>(16, ((size_t)1 << 30) / level));
+      const size_t budget = (size_t)1 << (win80 ? 28 : 30);
+      const int w = std::min<int>(S, (int)std::min<size_t>(16, budget / level));
       // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)
       if (w > 1 && roomFor((size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4 + othersReserved("diff.preGWin"),
                            { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) winLevels = w;
