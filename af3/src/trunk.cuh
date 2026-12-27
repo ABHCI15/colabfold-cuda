@@ -4587,6 +4587,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1));
     return;
   }
+  singleTrackJoin();      // (a block before may have forked where this one, its attention dead or its logits larger, does not - CODEX's finding)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
 template <class T>

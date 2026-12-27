@@ -241,6 +241,7 @@ inline void orderPlanes(int seg, bool f32) {
     const std::string pre = name.substr(0, name.size() - suffix.size());
     const size_t C = e0.length;
     if (C < 256 || C > 512 || C % 64) continue;
+    if (entry(pre + ".projectionBias")) continue;      // (the reordering does not move the operands' biases - CODEX)
     bool ok = true;
     const std::pair<const char*, size_t> parts[] = {{".centerNormOffset", C}, {".projection", 2 * C * C}, {".gate", 2 * C * C},
                                                     {".leftNormInputScale", C}, {".leftNormInputOffset", C}, {".outputProjection", C * C}};

@@ -3695,7 +3695,8 @@ inline void scanZeroWeights(int seg) {
 #endif
 }
 inline bool isDeadTriangle(const std::string& pre) {
-  return isZeroWeight(pre + ".outputProjection");
+  if (!isZeroWeight(pre + ".outputProjection")) return false;      // (helixfold3's triangles have an output bias: alive with a zero matrix - CODEX)
+  return !hasW(pre + ".outputProjectionBias") || isZeroWeight(pre + ".outputProjectionBias");
 }
 inline bool isDeadGridAttention(const std::string& pre) {
   if (!isZeroWeight(pre + ".outputProjection")) return false;
