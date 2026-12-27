@@ -443,6 +443,9 @@ static int foldMain(int argc, char** argv) {
   if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (haveWeights && fast) diff_ada_fp8::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
@@ -591,6 +594,9 @@ static int foldMain(int argc, char** argv) {
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (fast) diff_ada_fp8::ensurePrepared();
+#endif
   // (the arithmetic it runs in and the --approx level: a kept log says which mode it timed, MAIZE)
   const bool eight = fp8Tensor() || fp8Asked90() || int8Asked();
   const std::string level = lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : "";
