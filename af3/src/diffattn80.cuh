@@ -1003,10 +1003,10 @@ diffAttn32K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
       for (int et = 0; et < 6; ++et) badBits |= __vcmpeq2(o[mt][et][1] & 0x7C007C00u, 0x7C007C00u);
     }
   }
-  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    const int row0 = q0 + warp * 16 * MT + mt * 16 + g;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -1014,10 +1014,16 @@ diffAttn32K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
       const float2 o01 = __half22float2(asH2(o[mt][et][0]));
       const float2 o23 = __half22float2(asH2(o[mt][et][1]));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      const half2 h0 = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
+      const half2 h1 = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = h0;
+      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = h1;
+      // (the stored value too: a finite sum over a finite weight can round past half's range: CODEX)
+      if (row0 < n)     badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h0) & 0x7C007C00u, 0x7C007C00u);
+      if (row0 + 8 < n) badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h1) & 0x7C007C00u, 0x7C007C00u);
     }
   }
+  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncwarp();
 #pragma unroll
   for (int k = 0; k < 3 * MT; ++k) {
@@ -1321,10 +1327,10 @@ diffAttn32PackK(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       for (int et = 0; et < 6; ++et) badBits |= __vcmpeq2(o[mt][et][1] & 0x7C007C00u, 0x7C007C00u);
     }
   }
-  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
     const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    const int row0 = i00 + mt * 16 + g;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -1332,10 +1338,16 @@ diffAttn32PackK(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
       const float2 o01 = __half22float2(asH2(o[mt][et][0]));
       const float2 o23 = __half22float2(asH2(o[mt][et][1]));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      const half2 h0 = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
+      const half2 h1 = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = h0;
+      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = h1;
+      // (the stored value too: a finite sum over a finite weight can round past half's range: CODEX)
+      if (row0 < n)     badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h0) & 0x7C007C00u, 0x7C007C00u);
+      if (row0 + 8 < n) badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h1) & 0x7C007C00u, 0x7C007C00u);
     }
   }
+  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncwarp();
 #pragma unroll
   for (int k = 0; k < 6; ++k) {
@@ -2005,10 +2017,10 @@ diffAttn32Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI
       for (int et = 0; et < 6; ++et) badBits |= __vcmpeq2(o[mt][et][1] & 0x7C007C00u, 0x7C007C00u);
     }
   }
-  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    const int row0 = q0 + warp * 16 * MT + mt * 16 + g;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -2016,10 +2028,16 @@ diffAttn32Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
       const float2 o01 = __half22float2(asH2(o[mt][et][0]));
       const float2 o23 = __half22float2(asH2(o[mt][et][1]));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      const half2 h0 = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
+      const half2 h1 = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = h0;
+      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = h1;
+      // (the stored value too: a finite sum over a finite weight can round past half's range: CODEX)
+      if (row0 < n)     badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h0) & 0x7C007C00u, 0x7C007C00u);
+      if (row0 + 8 < n) badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h1) & 0x7C007C00u, 0x7C007C00u);
     }
   }
+  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncwarp();
 #pragma unroll
   for (int k = 0; k < 3 * MT; ++k) {
@@ -2313,10 +2331,10 @@ diffAttn32PackBias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ b
       for (int et = 0; et < 6; ++et) badBits |= __vcmpeq2(o[mt][et][1] & 0x7C007C00u, 0x7C007C00u);
     }
   }
-  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
     const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    const int row0 = i00 + mt * 16 + g;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -2324,10 +2342,16 @@ diffAttn32PackBias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ b
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
       const float2 o01 = __half22float2(asH2(o[mt][et][0]));
       const float2 o23 = __half22float2(asH2(o[mt][et][1]));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      const half2 h0 = __floats2half2_rn(o01.x * inv0 * sigm(a.x),  o01.y * inv0 * sigm(a.y));
+      const half2 h1 = __floats2half2_rn(o23.x * inv1 * sigm(b2.x), o23.y * inv1 * sigm(b2.y));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = h0;
+      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = h1;
+      // (the stored value too: a finite sum over a finite weight can round past half's range: CODEX)
+      if (row0 < n)     badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h0) & 0x7C007C00u, 0x7C007C00u);
+      if (row0 + 8 < n) badBits |= __vcmpeq2(*reinterpret_cast<const unsigned*>(&h1) & 0x7C007C00u, 0x7C007C00u);
     }
   }
+  if (__any_sync(~0u, badBits != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncwarp();
 #pragma unroll
   for (int k = 0; k < 6; ++k) {
