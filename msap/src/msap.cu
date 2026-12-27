@@ -26,6 +26,10 @@
 #include "select.cuh"
 #include "swiglu.cuh"
 
+#ifndef LF_MSAP_OPM_WARP_EPILOGUE
+#define LF_MSAP_OPM_WARP_EPILOGUE 1
+#endif
+
 // a weight [C][2I] re-laid for swiglu.cuh's kernels (64-column blocks of the gate, each followed by the value's), once
 inline const half* swigluWeight(const std::string& name, int C, int I) {
   static std::map<std::string, half*> made;
@@ -360,6 +364,52 @@ __global__ void __launch_bounds__(SG_NTH, 2) opmProjectK(const half* __restrict_
     }
   }
   cpWait<0>();
+#if LF_MSAP_OPM_WARP_EPILOGUE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // Adjacent lanes own two adjacent channels of each n8 tile. Exchange one
+  // pair across lanes to assemble four contiguous channels without shared memory.
+  // All lanes shuffle, including padding rows; only the pair accesses are masked.
+  const float inv = 1.f / (*denom + 1e-32f);
+  const int g = lane >> 2, tig = lane & 3;
+#pragma unroll
+  for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < 4; nt += 2) {
+      auto gate = [&](int n, int e) {
+        const int c = wn * 32 + n * 8 + tig * 2 + (e & 1);
+        float x = acc[mt][n][0][e] * inv + bias[n0 + c];
+        return x * sigmH(x) * (acc[mt][n][1][e] * inv + bias[I + n0 + c]);
+      };
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float a0 = gate(nt, h * 2), a1 = gate(nt, h * 2 + 1);
+        const float b0 = gate(nt + 1, h * 2), b1 = gate(nt + 1, h * 2 + 1);
+        const bool odd = (lane & 1) != 0;
+        const float v0 = __shfl_xor_sync(~0u, odd ? a0 : b0, 1);
+        const float v1 = __shfl_xor_sync(~0u, odd ? a1 : b1, 1);
+        const float4 u = odd ? make_float4(v0, v1, b0, b1) : make_float4(a0, a1, v0, v1);
+        const int r = wm * 64 + mt * 16 + g + h * 8;
+        const int c = wn * 32 + nt * 8 + (tig >> 1) * 4 + (tig & 1) * 8;
+        if (j0 + r < L) {
+          PT* p = pair + ((size_t)(i0 + il) * L + j0 + r) * I + n0 + c;
+          // The old shared store rounded the gate before the residual add.
+          // Explicit adds keep that boundary: no gate/residual FMA contraction.
+          if constexpr (std::is_same_v<PT, float>) {
+            float4 v = *reinterpret_cast<float4*>(p);
+            v.x = __fadd_rn(v.x, u.x); v.y = __fadd_rn(v.y, u.y);
+            v.z = __fadd_rn(v.z, u.z); v.w = __fadd_rn(v.w, u.w);
+            *reinterpret_cast<float4*>(p) = v;
+          } else {
+            uint2 raw = *reinterpret_cast<uint2*>(p);
+            __nv_bfloat162 *lo = reinterpret_cast<__nv_bfloat162*>(&raw.x), *hi = reinterpret_cast<__nv_bfloat162*>(&raw.y);
+            float2 a = __bfloat1622float2(*lo), b = __bfloat1622float2(*hi);
+            *lo = __floats2bfloat162_rn(__fadd_rn(a.x, u.x), __fadd_rn(a.y, u.y));
+            *hi = __floats2bfloat162_rn(__fadd_rn(b.x, u.z), __fadd_rn(b.y, u.w));
+            *reinterpret_cast<uint2*>(p) = raw;
+          }
+        }
+      }
+    }
+#else
   __syncthreads();
   constexpr int LDO = SG_BN + 4;                      // (f32: the update before it meets the pair's precision)
   float* out = (float*)smem;
@@ -394,6 +444,7 @@ __global__ void __launch_bounds__(SG_NTH, 2) opmProjectK(const half* __restrict_
       *reinterpret_cast<uint2*>(p) = raw;
     }
   }
+#endif
 }
 // one layer's query-biased outer product under --fast: pair += SwiGLU(Linear(outer(a sqrt w, b sqrt w) / sum w))
 inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w) {
