@@ -1259,6 +1259,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 // its end returns while the driver releases this process's device (0.16 s of exit; af2/fold does)
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
+#ifndef LF_AF2_PV8T
+#define LF_AF2_PV8T 0
+#endif
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N] [--use-dropout [--seed=N]]\n"); return 1; }
   DropoutOptions dropout;
@@ -1267,6 +1270,11 @@ static int foldMain(int argc, char** argv) {
   { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
     for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     FAST = !ex; }
+#if LF_AF2_PV8T == 0
+  // The monomer models lose confidence on long repeat chains with e4m3 values in the pair attention: model_3_ptm at 600 to 1,000
+  // residues, --fp8 --approx, eight seeds, mean pLDDT -7.4 against --fp8 [-10.2, -4.7]. The values stay f16 here.
+  fl90::PV8T_REFUSED = true;
+#endif
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's checkpoint, or a float32 export
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;

@@ -11,6 +11,8 @@ inline LF_TLS bool PV_HACC_OFF = false;
 inline LF_TLS bool PV_HACC_HOLD = false;
 inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
+// The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
+inline bool PV8T_REFUSED = false;
 inline unsigned* pvOvfDev() {
   static LF_TLS unsigned* d = nullptr;
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
@@ -223,6 +225,7 @@ static inline bool kv16PackWillConsume(int n, int heads, int D) {
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
 static inline bool pv8tWillConsume(int n, int heads, int D) {
+  if (PV8T_REFUSED) return false;
   const bool ap = pv8ApproxOn();
   if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
   const int minN = fl8_4x4_400On() ? 385 : 577;
