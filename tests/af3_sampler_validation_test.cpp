@@ -62,6 +62,27 @@ int main() {
     assert(!validateDiffusionOptions(sp, 25));
   }
 
+  // 4. The float flags refuse what is not a number (#574, doubleFlag): strtod alone takes "1,6" as 1 and "0x10" as 16.
+  for (const char* flag : {"--step-scale=", "--motif-until=", "--multistep-below="}) {
+    for (const char* bad : {"", "abc", "1,6", "0x10", "0X1p4", "-1", "+1", " 1", "1 ", "1x", "nan", "inf", "1e999"}) {
+      DiffusionOptions o;
+      const DiffusionOptions was;
+      assert(diffusionFlag((std::string(flag) + bad).c_str(), o) == -1);
+      assert(o.stepScale == was.stepScale && o.motifUntil == was.motifUntil && o.multistepBelow == was.multistepBelow);
+      assert(!o.given);
+    }
+  }
+  {
+    DiffusionOptions o;
+    assert(diffusionFlag("--step-scale=1.5", o) == 1 && o.stepScale == 1.5 && o.given);
+    assert(diffusionFlag("--step-scale=.5", o) == 1 && o.stepScale == 0.5);
+    assert(diffusionFlag("--step-scale=1e2", o) == 1 && o.stepScale == 100.0);   // (scientific notation is a number)
+    assert(diffusionFlag("--step-scale=0", o) == -1);                            // (its own positive-number guard)
+    assert(diffusionFlag("--motif-until=0", o) == 1 && o.motifUntil == 0.0);
+    assert(diffusionFlag("--motif-until=4", o) == 1 && o.motifUntil == 4.0);
+    assert(diffusionFlag("--multistep-below=4.0", o) == 1 && o.multistepBelow == 4.0);
+  }
+
   std::printf("af3_sampler_validation_test: ok\n");
   return 0;
 }

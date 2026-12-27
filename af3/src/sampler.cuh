@@ -2,13 +2,17 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include "confidence_output.cuh"
+#include "../../cpp/featurise/run_flags.h"   // lf::doubleFlag
+#include <cctype>    // (isdigit, std::isfinite, strtod, strlen: diffusionFlag below, which
+#include <cmath>     // tests/af3_sampler_validation_test.cpp compiles alone under LF_SAMPLER_OPTIONS_ONLY)
+#include <cstdlib>
+#include <cstring>
 #ifndef LF_SAMPLER_OPTIONS_ONLY
 #include <charconv>
 #include "matrixjson.cuh"
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
 #include "rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi (Hopper)
-#include "../../cpp/featurise/run_flags.h"   // lf::doubleFlag
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
 #include <random>
