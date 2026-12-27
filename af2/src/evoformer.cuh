@@ -28,6 +28,7 @@ struct Trunk {
   float* extra;                 // [E, L, 64]
   float* extra16 = nullptr;     // BF16 extra MSA while extra blocks run (extra90::EXTRA16), else null
   bool extra16Direct = false;   // extraEmbedBf16K wrote BF16 straight into extra (reused by rest() & graph capture)
+  bool extraHalfAlloc = false;  // t.extra allocated at BF16 size (only valid when every pass is extraZeros or extra16Direct)
   float* pair;                  // [L, L, 128]
   const float* msaMask;         // [N, L]
   const float* extraMask;       // [E, L]
@@ -345,6 +346,7 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1),
         reinterpret_cast<__nv_bfloat16*>(t.extra), erows);
     } else {
+      if (t.extraHalfAlloc) { fprintf(stderr, "af2: FP32 extra embed into BF16-sized t.extra\n"); lfExit(1); }
       extraEmbedK<<<blocks(erows * 64), 256, 0, STREAM>>>(
         Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1), t.extra, erows);
