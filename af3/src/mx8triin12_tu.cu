@@ -23,6 +23,9 @@ static_assert((A_BYTES & 511u) == 0 && (B_BYTES & 511u) == 0 && (STG_BYTES & 511
 static_assert(SMEM <= 50176, "2-CTA/SM sm_120 SMEM budget");
 static_assert((size_t)4 * 2 * 16 * 80 <= (size_t)3 * STG_BYTES, "a/b epilogue SMEM overlay fits");
 static_assert((size_t)4 * 16 * 72 * 2 <= (size_t)3 * STG_BYTES, "t2 epilogue SMEM overlay fits");
+#if LF_MXFP8_TRIIN_1P256_SM12
+static_assert(SMEM_1P256 <= 50176, "2-CTA/SM sm_120 single-pass C=256 SMEM budget");
+#endif
 
 __device__ __forceinline__ uint32_t ue8m0Of(float amax) {
   uint32_t u;
@@ -77,6 +80,21 @@ __device__ __forceinline__ void mx8(float* c, const uint32_t* a, uint32_t b0, ui
 __device__ __forceinline__ uint32_t e4x2(float a, float b) {
   return (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
+#if LF_MXFP8_TRIIN_1P256_SM12
+__device__ __forceinline__ uint32_t ldCsU32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cs.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ float2 ldCsF2(const float2* p) {
+  float2 v;
+  asm volatile("ld.global.cs.v2.f32 {%0,%1}, [%2];\n" : "=f"(v.x), "=f"(v.y) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ void stCsU4(uint4* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+#endif
 #endif
 
 // One-time weight packer: Wp[C, 2C], Wgate[C, 2C], Wgl[C, C] -> MXFP8 w8[ntot*128, C] + sfW[ntot, C/64, 128] uint16.
@@ -90,23 +108,45 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= nRows * NK64) return;
   const int rowTot = idx % nRows, kb = idx / nRows;
-  const int t = rowTot >> 7, cl = rowTot & 127;
   uint8_t* dst = w8 + (size_t)rowTot * C + kb * 64;
-  const size_t sfIdx = ((size_t)t * NK64 + kb) * 128 + cl;
+  size_t sfIdx = 0;
 
   bool colLive = true;
   const half* srcBase = nullptr;
   int srcLd = 0, srcCol = 0;
-  if (t < NAB) {
-    const int seg = cl >> 5, i = cl & 31;
-    srcBase = (seg & 1) ? Wgate : Wp;
-    srcLd = 2 * C;
-    srcCol = t * 64 + (seg >> 1) * 32 + i;
-  } else {
-    srcCol = (t - NAB) * 128 + cl;
-    if (srcCol >= C) colLive = false;
-    srcBase = Wgl;
-    srcLd = C;
+#if LF_MXFP8_TRIIN_1P256_SM12
+  if (C == 256) {
+    // 64-row tile layout for single-pass C=256 (BN=64, 2x32-col warp strips):
+    //   ab tiles t64=0..15: two 32-row halves each [16 cols Wp, 16 cols Wgate] (8 channels/warp)
+    //   t2 tiles t64=16..19: 64 contiguous cols of Wgl
+    const int t64 = rowTot >> 6, cl64 = rowTot & 63;
+    sfIdx = ((size_t)t64 * NK64 + kb) * 64 + cl64;
+    if (t64 < 16) {
+      const int seg = cl64 >> 4, i = cl64 & 15;
+      srcBase = (seg & 1) ? Wgate : Wp;
+      srcLd = 512;
+      srcCol = t64 * 32 + (seg >> 1) * 16 + i;
+    } else {
+      srcBase = Wgl;
+      srcLd = 256;
+      srcCol = (t64 - 16) * 64 + cl64;
+    }
+  } else
+#endif
+  {
+    const int t = rowTot >> 7, cl = rowTot & 127;
+    sfIdx = ((size_t)t * NK64 + kb) * 128 + cl;
+    if (t < NAB) {
+      const int seg = cl >> 5, i = cl & 31;
+      srcBase = (seg & 1) ? Wgate : Wp;
+      srcLd = 2 * C;
+      srcCol = t * 64 + (seg >> 1) * 32 + i;
+    } else {
+      srcCol = (t - NAB) * 128 + cl;
+      if (srcCol >= C) colLive = false;
+      srcBase = Wgl;
+      srcLd = C;
+    }
   }
   if (!colLive) {
     for (int k = 0; k < 64; ++k) dst[k] = 0;
@@ -469,11 +509,338 @@ mx8TriInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant__
 #endif
 }
 
-static bool encode2D(CUtensorMap* out, const uint8_t* ptr, int cols, int rows) {
+#if LF_MXFP8_TRIIN_1P256_SM12
+// Single-pass zero-scratch C=256 MXFP8 Triangle Input (0-ULP bit-exact to 2-pass mx8ti12<256>):
+//   - Fuses LayerNorm + per-32 UE8M0 quantization directly into SWIZZLE_64B SMEM (sX: 128x256 = 32 KB)
+//   - Streams all 20 BN=64 weight tiles (16 ab + 4 t2) via 3-stage 2D-TMA SWIZZLE_64B
+//   - 8 warps (4x2, WM=32, WN=32, MT=2, NT=4) at 2 CTAs/SM = 16 warps/SM, zero __syncthreads() in tile loop
+//   - Eliminates x8/sfX DRAM traffic and scratch allocation; streaming ld.global.cs / st.global.cs
+template <bool TR, class PT>
+static __global__ void __launch_bounds__(256, 2)
+mx8TriIn1P256K(const float* __restrict__ pairRaw, const float* __restrict__ mask,
+               const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+               const __grid_constant__ CUtensorMap tmW, const uint16_t* __restrict__ sfW,
+               F8* __restrict__ a8, F8* __restrict__ b8, half* __restrict__ t2,
+               int n, int np, size_t cs, int liveAb64, unsigned* __restrict__ ovf) {
+#if MX8TI12_DEV
+  constexpr int C = 256, NK64 = 4, BM = 128, BN = 64, WM_W = 4, WN_W = 2, NW = WM_W * WN_W;
+  constexpr int WM = BM / WM_W, WN = BN / WN_W, MT = WM / 16, NT = WN / 8, ST = 3;
+  constexpr int NAB64 = 16, NT2_64 = 4, CH_PER_WARP = WN / 4;
+  constexpr uint32_t X_BYTES_1P = (uint32_t)(NK64 * BM * 64);
+  constexpr uint32_t B_BYTES_1P = (uint32_t)(BN * 64);
+  constexpr uint32_t WARP_EPI = (uint32_t)(2 * CH_PER_WARP * 32);
+  constexpr uint32_t EPI_BYTES = (uint32_t)(NW * WARP_EPI);
+  static_assert((B_BYTES_1P & 511u) == 0 && (X_BYTES_1P & 511u) == 0, "SWIZZLE_64B 512B alignment");
+  static_assert(EPI_BYTES >= (uint32_t)(NK64 * BM * 2), "sSfX fits in sEpi during prologue");
+
+  extern __shared__ __align__(512) uint8_t smraw[];
+  const uint32_t s0 = su(smraw), pad = (512u - (s0 & 511u)) & 511u, sbase = s0 + pad;
+  uint8_t* sWraw = smraw + pad;
+  const uint32_t sWbase = sbase;
+  const uint32_t sXbase = sWbase + (uint32_t)(ST * B_BYTES_1P);
+  uint8_t* sX = sWraw + (size_t)ST * B_BYTES_1P;
+  uint8_t* sEpi = sX + X_BYTES_1P;
+  uint16_t* sSfX = reinterpret_cast<uint16_t*>(sEpi);
+  const uint32_t bars = sXbase + X_BYTES_1P + EPI_BYTES;
+
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int wm = warp >> 1, wn = warp & 1;
+  const size_t row0 = (size_t)blockIdx.x * BM;
+  const size_t pp = (size_t)np * np;
+  const int ntLive = liveAb64 + NT2_64;
+  const int gSteps = ntLive * NK64;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      mb_init(bars + 8 * s, 1);
+      mb_init(bars + 8 * (ST + s), NW);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+
+  auto tileOf = [&](int ti) -> int { return (ti < liveAb64) ? ti : (NAB64 + (ti - liveAb64)); };
+  auto issueW = [&](int gStep) {
+    const int s = gStep % ST;
+    const int t = tileOf(gStep >> 2), kb = gStep & 3;
+    const uint32_t st = sWbase + (uint32_t)(s * B_BYTES_1P), fb = bars + (uint32_t)(8 * s);
+    mb_expect(fb, B_BYTES_1P);
+    tma2(st, &tmW, fb, kb * 64, t * BN);
+  };
+  if (tid == 0) {
+#pragma unroll
+    for (int gs = 0; gs < ST; ++gs) if (gs < gSteps) issueW(gs);
+  }
+
+  // Prologue: fused LayerNorm + KITE pre-fmaxf !isfinite + per-32 UE8M0 MXFP8 quant into SWIZZLE_64B sX
+  constexpr int RPW = BM / NW;
+  float sc0[NK64], sc1[NK64], of0[NK64], of1[NK64];
+#pragma unroll
+  for (int kb = 0; kb < NK64; ++kb) {
+    const int c = kb * 64 + lane * 2;
+    const float2 s2 = __ldg(reinterpret_cast<const float2*>(lnScale + c));
+    const float2 o2 = __ldg(reinterpret_cast<const float2*>(lnOffset + c));
+    sc0[kb] = s2.x; sc1[kb] = s2.y; of0[kb] = o2.x; of1[kb] = o2.y;
+  }
+  for (int rp = 0; rp < RPW; ++rp) {
+    const int r = warp + rp * NW;
+    const size_t q = row0 + (size_t)r;
+    bool real = false;
+    size_t pr = 0;
+    if (q < pp) {
+      const unsigned u = (unsigned)q, iq = u / (unsigned)np, jq = u - iq * (unsigned)np;
+      const unsigned ii = TR ? jq : iq, jj = TR ? iq : jq;
+      real = (ii < (unsigned)n && jj < (unsigned)n);
+      if (real) pr = (size_t)ii * n + jj;
+    }
+    float v0[NK64], v1[NK64], sum = 0.f;
+    if (real) {
+      if constexpr (std::is_same_v<PT, P16>) {
+        const uint32_t* xp = reinterpret_cast<const uint32_t*>(reinterpret_cast<const P16*>(pairRaw) + pr * (size_t)C);
+#pragma unroll
+        for (int kb = 0; kb < NK64; ++kb) {
+          const uint32_t raw = ldCsU32(xp + kb * 32 + lane);
+          const float2 f = p2f(*reinterpret_cast<const P162*>(&raw));
+          v0[kb] = f.x; v1[kb] = f.y;
+          sum += f.x + f.y;
+        }
+      } else {
+        const float2* xp = reinterpret_cast<const float2*>(pairRaw + pr * (size_t)C);
+#pragma unroll
+        for (int kb = 0; kb < NK64; ++kb) {
+          const float2 f = ldCsF2(xp + kb * 32 + lane);
+          v0[kb] = f.x; v1[kb] = f.y;
+          sum += f.x + f.y;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int kb = 0; kb < NK64; ++kb) { v0[kb] = 0.f; v1[kb] = 0.f; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+    const float mean = sum * (1.f / 256.f);
+    float var = 0.f;
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const float d0 = v0[kb] - mean, d1 = v1[kb] - mean;
+      v0[kb] = d0; v1[kb] = d1;
+      var = fmaf(d0, d0, var);
+      var = fmaf(d1, d1, var);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+    const float inv = (var == 0.f && isfinite(mean)) ? 0.f : rsqrtf(var * (1.f / 256.f) + 1e-5f);
+    const int swRow = (r >> 1) & 3;
+    const int ch16 = lane >> 3, in16 = (lane & 7) * 2;
+    const int swCol = ((ch16 ^ swRow) << 4) + in16;
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const float y0 = fmaf(v0[kb] * inv, sc0[kb], of0[kb]);
+      const float y1 = fmaf(v1[kb] * inv, sc1[kb], of1[kb]);
+      // KITE law: elementwise !isfinite strictly BEFORE fmaxf reduction (live mask `real`)
+      const bool bad = real && !(isfinite(y0) && isfinite(y1));
+      if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
+      float m = fmaxf(fabsf(y0), fabsf(y1));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
+      m = fmaxf(m, __shfl_xor_sync(~0u, m, 8));
+      const uint32_t code = ue8m0Of(m);
+      const float invS = ue8m0Inv(code);
+      const uint32_t q16 = e4x2(y0 * invS, y1 * invS);
+      const uint32_t peer = __shfl_xor_sync(~0u, q16, 1);
+      if ((lane & 1) == 0) *reinterpret_cast<uint32_t*>(sX + kb * (BM * 64) + r * 64 + swCol) = q16 | (peer << 16);
+      const uint32_t c0 = __shfl_sync(~0u, code, 0), c1 = __shfl_sync(~0u, code, 16);
+      if (lane == 0) sSfX[kb * BM + r] = (uint16_t)(c0 | (c1 << 8));
+    }
+  }
+  __syncthreads();
+
+  uint32_t sA[NK64][MT];
+  const int rA0 = wm * WM + g + ((lane & 1) << 3);
+#pragma unroll
+  for (int kb = 0; kb < NK64; ++kb)
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) sA[kb][mt] = (uint32_t)sSfX[kb * BM + rA0 + mt * 16];
+  __syncthreads();  // sSfX now free; sEpi privately owned per warp for entire tile loop
+
+  float msk[MT][2];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float mv = 0.f;
+      if (liveAb64 > 0) {
+        const size_t q = row0 + (size_t)(wm * WM + mt * 16 + g + h * 8);
+        if (q < pp) {
+          const unsigned u = (unsigned)q, iq = u / (unsigned)np, jq = u - iq * (unsigned)np;
+          const unsigned ii = TR ? jq : iq, jj = TR ? iq : jq;
+          if (ii < (unsigned)n && jj < (unsigned)n) mv = mask ? __ldg(mask + (size_t)ii * n + jj) : 1.f;
+        }
+      }
+      msk[mt][h] = mv;
+    }
+
+  auto offA = [&](int kb, int mt, int kk) -> uint32_t {
+    const int row = wm * WM + mt * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int ch16 = kk * 2 + (lane >> 4);
+    return (uint32_t)(kb * (BM * 64) + row * 64 + ((ch16 ^ ((row >> 1) & 3)) << 4));
+  };
+  auto offB = [&](int np_, int kk) -> uint32_t {
+    const int row = wn * WN + np_ * 8 + (lane >> 4) * 8 + (lane & 7);
+    const int ch16 = kk * 2 + ((lane >> 3) & 1);
+    return (uint32_t)(row * 64 + ((ch16 ^ ((row >> 1) & 3)) << 4));
+  };
+
+  const int rB0 = wn * WN + g;
+  uint32_t sB[NT];
+  uint8_t* myEpi = sEpi + (size_t)warp * WARP_EPI;
+  bool badEpi = false;
+
+  for (int ti = 0; ti < ntLive; ++ti) {
+    const int t = tileOf(ti);
+    float af[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+      for (int j = 0; j < NT; ++j) af[i][j][0] = af[i][j][1] = af[i][j][2] = af[i][j][3] = 0.f;
+
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb) {
+      const int gs = ti * NK64 + kb;
+      const int s = gs % ST;
+      if (tid == 0 && gs >= 1 && gs - 1 + ST < gSteps) {
+        mb_wait(bars + 8 * (ST + (gs - 1) % ST), (uint32_t)(((gs - 1) / ST) & 1));
+        issueW(gs - 1 + ST);
+      }
+      const uint16_t* pB = sfW + ((size_t)t * NK64 + kb) * BN + rB0;
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) sB[nt] = (uint32_t)__ldg(pB + nt * 8);
+      __syncwarp();
+      mb_wait(bars + 8 * s, (uint32_t)((gs / ST) & 1));
+      const uint32_t bT = sWbase + (uint32_t)(s * B_BYTES_1P);
+      uint32_t bReg[NT][2], aReg[2][4];
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+#pragma unroll
+        for (int np_ = 0; np_ < NT; np_ += 2) {
+          uint32_t r[4];
+          ldsm4(r, bT + offB(np_, kk));
+          bReg[np_][0] = r[0]; bReg[np_][1] = r[1];
+          bReg[np_ + 1][0] = r[2]; bReg[np_ + 1][1] = r[3];
+        }
+        ldsm4(aReg[0], sXbase + offA(kb, 0, kk));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const int cur = mt & 1, nxt = cur ^ 1;
+          if (mt + 1 < MT) ldsm4(aReg[nxt], sXbase + offA(kb, mt + 1, kk));
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) {
+            if (kk == 0) mx8<0>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sB[nt]);
+            else         mx8<1>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sB[nt]);
+          }
+        }
+      }
+      fence_async_smem();
+      __syncwarp();
+      if (lane == 0) mb_arrive(bars + 8 * (ST + s));
+    }
+
+    if (ti < liveAb64) {
+      uint8_t* Ta = myEpi;
+      uint8_t* Tb = myEpi + CH_PER_WARP * 32;
+      const int chBase = t * 16 + wn * CH_PER_WARP;
+      constexpr int NJ = NT / 2;
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        const int r0 = mt * 16 + g;
+        const size_t q0 = row0 + (size_t)(wm * WM + r0);
+        const bool live0 = (q0 < pp), live1 = (q0 + 8 < pp);
+        const float m0 = msk[mt][0], m1 = msk[mt][1];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+          const int ch = j * 4 + tig;
+          const float* pv = af[mt][j];
+          const float* gv = af[mt][j + NJ];
+          const float va0 = pv[0] * sigmH(gv[0]) * m0, vb0 = pv[1] * sigmH(gv[1]) * m0;
+          const float va1 = pv[2] * sigmH(gv[2]) * m1, vb1 = pv[3] * sigmH(gv[3]) * m1;
+          if (live0) badEpi |= !(isfinite(va0) && isfinite(vb0));
+          if (live1) badEpi |= !(isfinite(va1) && isfinite(vb1));
+          Ta[ch * 32 + r0]     = (uint8_t)__nv_cvt_float_to_fp8(va0, __NV_SATFINITE, __NV_E4M3);
+          Tb[ch * 32 + r0]     = (uint8_t)__nv_cvt_float_to_fp8(vb0, __NV_SATFINITE, __NV_E4M3);
+          Ta[ch * 32 + r0 + 8] = (uint8_t)__nv_cvt_float_to_fp8(va1, __NV_SATFINITE, __NV_E4M3);
+          Tb[ch * 32 + r0 + 8] = (uint8_t)__nv_cvt_float_to_fp8(vb1, __NV_SATFINITE, __NV_E4M3);
+        }
+      }
+      __syncwarp();
+      if (lane < CH_PER_WARP * 2) {
+        const int chl = lane >> 1, r16 = (lane & 1) * 16;
+        const size_t q = row0 + (size_t)(wm * WM + r16);
+        if (q < cs) {
+          const size_t at = (size_t)(chBase + chl) * cs + q;
+          stCsU4(reinterpret_cast<uint4*>(a8 + at), *reinterpret_cast<const uint4*>(Ta + chl * 32 + r16));
+          stCsU4(reinterpret_cast<uint4*>(b8 + at), *reinterpret_cast<const uint4*>(Tb + chl * 32 + r16));
+        }
+      }
+      __syncwarp();
+    } else {
+      const int cBase = (t - NAB64) * BN + wn * WN;
+      constexpr int LDO = WN + 8;  // 40 halfs -> 4 rows * 40 * 2 = 320 B <= 512 B WARP_EPI
+      half* Os = reinterpret_cast<half*>(myEpi);
+      constexpr int C8_PER_ROW = WN / 8;
+      const int c8 = (lane & (C8_PER_ROW - 1)) * 8, rL = lane / C8_PER_ROW;
+      auto t2Row = [&](size_t q) -> size_t {
+        if constexpr (!TR) return q;
+        const unsigned u = (unsigned)q, iq = u / (unsigned)np;
+        return (size_t)(u - iq * (unsigned)np) * (unsigned)np + iq;
+      };
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        const size_t qBaseMt = row0 + (size_t)(wm * WM + mt * 16);
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+          const bool liveRow = (qBaseMt + (size_t)(hr * 8 + g) < pp);
+#pragma unroll
+          for (int sub = 0; sub < 2; ++sub) {
+            if ((g >> 2) == sub) {
+#pragma unroll
+              for (int j = 0; j < NT; ++j) {
+                const float* fv = af[mt][j];
+                const __half2 h = hr == 0 ? __floats2half2_rn(fv[0], fv[1]) : __floats2half2_rn(fv[2], fv[3]);
+                uint32_t u;
+                memcpy(&u, &h, 4);
+                if (liveRow) badEpi |= ((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u);
+                *reinterpret_cast<__half2*>(Os + (g & 3) * LDO + j * 8 + tig * 2) = h;
+              }
+            }
+            __syncwarp();
+            if (rL < 4) {
+              const size_t q = qBaseMt + (size_t)(hr * 8 + sub * 4 + rL);
+              if (q < pp)
+                stCsU4(reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + c8),
+                       *reinterpret_cast<const uint4*>(Os + rL * LDO + c8));
+            }
+            __syncwarp();
+          }
+        }
+      }
+    }
+  }
+  if (__any_sync(~0u, badEpi) && lane == 0 && ovf) atomicExch(ovf, 1u);
+#else
+  (void)pairRaw; (void)mask; (void)lnScale; (void)lnOffset; (void)tmW; (void)sfW;
+  (void)a8; (void)b8; (void)t2; (void)n; (void)np; (void)cs; (void)liveAb64; (void)ovf;
+#endif
+}
+#endif
+
+static bool encode2D(CUtensorMap* out, const uint8_t* ptr, int cols, int rows, uint32_t boxRows = 128u) {
   if (!ptr || (((uintptr_t)ptr) & 15) != 0 || cols <= 0 || (cols & 15) != 0 || rows <= 0) return false;
   const cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
   const cuuint64_t strides[1] = { (cuuint64_t)cols };
-  const cuuint32_t box[2] = { 64u, 128u };
+  const cuuint32_t box[2] = { 64u, boxRows };
   const cuuint32_t elem[2] = { 1u, 1u };
   const CUresult r = lf_tu::tmaEncoder()(
       out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(ptr), dims, strides, box, elem,
@@ -499,6 +866,29 @@ static bool prepWidth() {
   return true;
 }
 
+#if LF_MXFP8_TRIIN_1P256_SM12
+static bool prep1P256() {
+  cudaFuncAttributes a{};
+  auto k0p = mx8TriIn1P256K<false, P16>;
+  auto k1p = mx8TriIn1P256K<true, P16>;
+  auto k0f = mx8TriIn1P256K<false, float>;
+  auto k1f = mx8TriIn1P256K<true, float>;
+  if (cudaFuncGetAttributes(&a, k0p) != cudaSuccess || cudaFuncGetAttributes(&a, k1p) != cudaSuccess ||
+      cudaFuncGetAttributes(&a, k0f) != cudaSuccess || cudaFuncGetAttributes(&a, k1f) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cudaFuncSetAttribute(k0p, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P256) != cudaSuccess ||
+      cudaFuncSetAttribute(k1p, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P256) != cudaSuccess ||
+      cudaFuncSetAttribute(k0f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P256) != cudaSuccess ||
+      cudaFuncSetAttribute(k1f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P256) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+#endif
+
 bool ready() {
   cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8ti12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
@@ -506,12 +896,19 @@ bool ready() {
     return false;
   }
   if (!lf_tu::tmaEncoder()) return false;
+#if LF_MXFP8_TRIIN_1P256_SM12
+  return prep1P256() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
+#else
   return prepWidth<256>() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
+#endif
 }
 
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C) {
+#if LF_MXFP8_TRIIN_1P256_SM12
+  if (C == 256) return encode2D(out, w8, C, 20 * 64, 64u);
+#endif
   const int ntot = (C >> 5) + ((C + 127) >> 7);
-  return encode2D(out, w8, C, ntot * 128);
+  return encode2D(out, w8, C, ntot * 128, 128u);
 }
 
 void packWeights(const half* Wp, const half* Wgate, const half* Wgl,
@@ -574,7 +971,26 @@ bool launch(bool pairBf16, bool tr, int C,
     return launchWidth<CC, false>(pairBf16, pair, mask, lnScale, lnOffset, *tmW, sfW, x8, sfX, rChunk, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
   };
   switch (C) {
+#if LF_MXFP8_TRIIN_1P256_SM12
+    case 256: {
+      const unsigned grid = (unsigned)((cs + 127) / 128);
+      const int liveAb64 = liveAb * 2;
+      if (pairBf16) {
+        if (tr) mx8TriIn1P256K<true, P16><<<grid, 256, SMEM_1P256, stream>>>(
+            pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb64, ovf);
+        else mx8TriIn1P256K<false, P16><<<grid, 256, SMEM_1P256, stream>>>(
+            pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb64, ovf);
+      } else {
+        if (tr) mx8TriIn1P256K<true, float><<<grid, 256, SMEM_1P256, stream>>>(
+            pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb64, ovf);
+        else mx8TriIn1P256K<false, float><<<grid, 256, SMEM_1P256, stream>>>(
+            pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb64, ovf);
+      }
+      return true;
+    }
+#else
     case 256: return go(std::integral_constant<int, 256>{});
+#endif
     case 320: return go(std::integral_constant<int, 320>{});
     case 384: return go(std::integral_constant<int, 384>{});
     case 448: return go(std::integral_constant<int, 448>{});
