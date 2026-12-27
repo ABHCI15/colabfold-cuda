@@ -19,6 +19,10 @@
 #define LF_PLM_PERSIST_W16_CACHE 1
 #endif
 
+#ifndef PLM_ESM2_OPT
+#define PLM_ESM2_OPT 1
+#endif
+
 namespace esm2 {
 // a resident [in, out] int8 matrix (a blob's: a float32 scale per channel of `out` and per block of rows) expanded
 // to float16 into columns [col0, col0 + out) of a [in, ld] matrix. A row a blockIdx.y and columns across the
@@ -61,12 +65,87 @@ inline void expandColumns(const signed char* q, const float* scale, __half* w, i
   }
   expandColumnsK<<<dim3((unsigned)((out + 255) / 256), (unsigned)rows), 256, 0, STREAM>>>(q, scale, w, out, g, ld, col0);
 }
-__global__ void embedK(const int* ids, const float* table, float* x, int rows, int C, float scale) {
+__global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x,
+                       int rows, int C, float scale) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < (size_t)rows * C) x[t] = table[(size_t)ids[t / C] * C + t % C] * scale;
+#if PLM_ESM2_OPT
+  if ((C & 3) == 0 && (((uintptr_t)table | (uintptr_t)x) & 15) == 0) {
+    const int c4 = C >> 2;
+    const size_t n4 = (size_t)rows * c4;
+    if (t < n4) {
+      const size_t r = t / c4; const int c = (int)(t - r * c4);
+      const float4 v = __ldg(reinterpret_cast<const float4*>(table + (size_t)ids[r] * C) + c);
+      reinterpret_cast<float4*>(x)[t] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+    }
+    return;
+  }
+#endif
+  const size_t total = (size_t)rows * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < total; i += stride) x[i] = table[(size_t)ids[i / C] * C + i % C] * scale;
 }
-// LayerNorm over C, a warp a row, float32
-__global__ void layerNormK(const float* x, float* y, int rows, int C, const float* scale, const float* offset) {
+__device__ __forceinline__ void storeNorm4(float* yr, int c, float a, float b, float d, float e) {
+  *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, d, e);
+}
+__device__ __forceinline__ void storeNorm4(__half* yr, int c, float a, float b, float d, float e) {
+  __half2 h0 = __floats2half2_rn(a, b), h1 = __floats2half2_rn(d, e);
+  *reinterpret_cast<uint2*>(yr + c) = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+}
+// LayerNorm over C = V * 512 (V=5 for ESM2-3B C=2560): 128 threads/row, single coalesced float4 read cached in
+// registers, optionally fused with an in-place residual bias add on x and direct float16 output.
+template <int V, class TY, bool ADD_BIAS>
+__global__ void __launch_bounds__(128)
+layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restrict__ bias,
+               const float* __restrict__ scale, const float* __restrict__ offset) {
+  __shared__ float red[8];
+  constexpr int C = V * 512;
+  float* xr = x + (size_t)blockIdx.x * C;
+  float v[V][4];
+  float s = 0.f;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const int c = (k * 128 + threadIdx.x) * 4;
+    float4 a = *reinterpret_cast<const float4*>(xr + c);
+    if constexpr (ADD_BIAS) {
+      const float4 b = __ldg(reinterpret_cast<const float4*>(bias + c));
+      a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+      *reinterpret_cast<float4*>(xr + c) = a;
+    }
+    v[k][0] = a.x; v[k][1] = a.y; v[k][2] = a.z; v[k][3] = a.w;
+    s += (a.x + a.y) + (a.z + a.w);
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+  __syncthreads();
+  const float mean = __fdividef((red[0] + red[1]) + (red[2] + red[3]), (float)C);
+  float var = 0.f;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const float d0 = v[k][0] - mean, d1 = v[k][1] - mean, d2 = v[k][2] - mean, d3 = v[k][3] - mean;
+    var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+  if ((threadIdx.x & 31) == 0) red[4 + (threadIdx.x >> 5)] = var;
+  __syncthreads();
+  const float inv = rsqrtf(__fdividef((red[4] + red[5]) + (red[6] + red[7]), (float)C) + 1e-5f);
+  TY* yr = y + (size_t)blockIdx.x * C;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const int c = (k * 128 + threadIdx.x) * 4;
+    const float4 sc = __ldg(reinterpret_cast<const float4*>(scale + c));
+    const float4 of = __ldg(reinterpret_cast<const float4*>(offset + c));
+    storeNorm4(yr, c,
+               (v[k][0] - mean) * inv * sc.x + of.x,
+               (v[k][1] - mean) * inv * sc.y + of.y,
+               (v[k][2] - mean) * inv * sc.z + of.z,
+               (v[k][3] - mean) * inv * sc.w + of.w);
+  }
+}
+// Generic LayerNorm fallback for non-2560 widths, a warp a row, float32
+template <class TY>
+__global__ void layerNormK(const float* __restrict__ x, TY* __restrict__ y, int rows, int C,
+                           const float* __restrict__ scale, const float* __restrict__ offset) {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;
   const float* xr = x + (size_t)row * C;
@@ -76,7 +155,11 @@ __global__ void layerNormK(const float* x, float* y, int rows, int C, const floa
   for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   float inv = rsqrtf(__fdividef(v, (float)C) + 1e-5f);
-  for (int c = lane; c < C; c += 32) y[(size_t)row * C + c] = (xr[c] - mean) * inv * scale[c] + offset[c];
+  for (int c = lane; c < C; c += 32) {
+    float n = (xr[c] - mean) * inv * scale[c] + offset[c];
+    if constexpr (std::is_same_v<TY, __half>) y[(size_t)row * C + c] = __float2half(n);
+    else y[(size_t)row * C + c] = n;
+  }
 }
 __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -90,8 +173,30 @@ __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t
     }
     return;
   }
-  if (t < rows * C) y[t] += b[t % C];
+  const size_t total = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < total; i += stride) y[i] += b[i % (size_t)C];
 }
+template <class TY>
+inline void runLayerNorm(float* x, TY* y, int rows, int C, const float* scale, const float* offset,
+                         const float* addBias = nullptr) {
+  if (rows <= 0) return;
+#if PLM_ESM2_OPT
+  const bool aligned = (((uintptr_t)x | (uintptr_t)scale | (uintptr_t)offset) & 15) == 0 &&
+                       ((uintptr_t)y & (std::is_same_v<TY, __half> ? 7 : 15)) == 0 &&
+                       (!addBias || ((uintptr_t)addBias & 15) == 0);
+  if (C == 2560 && aligned) {
+    if (addBias) layerNormWideK<5, TY, true><<<(unsigned)rows, 128, 0, STREAM>>>(x, y, addBias, scale, offset);
+    else layerNormWideK<5, TY, false><<<(unsigned)rows, 128, 0, STREAM>>>(x, y, nullptr, scale, offset);
+    return;
+  }
+#endif
+  if (addBias) {
+    size_t nVec = (C & 3) == 0 ? (size_t)rows * (C >> 2) : (size_t)rows * C;
+    biasK<<<blocks(nVec), 256, 0, STREAM>>>(x, addBias, rows, C);
+  }
+  layerNormK<TY><<<(rows + 7) / 8, 256, 0, STREAM>>>(x, y, rows, C, scale, offset);
+}
+#if !PLM_ESM2_OPT
 __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
@@ -106,6 +211,41 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
     return;
   }
   if (t < rows * C) { float v = y[t] + b[t % C]; y[t] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
+}
+__global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin, int rows, int heads, int C) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * heads * 32) return;
+  int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
+  float2 cs = __ldg(cosSin + row * 32 + d);
+  float* pq = qkv + (size_t)row * 3 * C + h * 64 + d;
+  float aq = pq[0], bq = pq[32];
+  pq[0] = aq * cs.x - bq * cs.y;
+  pq[32] = aq * cs.y + bq * cs.x;
+  float* pk = pq + C;
+  float ak = pk[0], bk = pk[32];
+  pk[0] = ak * cs.x - bk * cs.y;
+  pk[32] = ak * cs.y + bk * cs.x;
+}
+#endif
+// Fused bias + exact GeLU + float16 conversion for FC1 -> FC2 input (h is not read after FC2).
+__global__ void biasGeluToHalfK(const float* __restrict__ h, const float* __restrict__ b, __half* __restrict__ y,
+                                size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  auto g = [](float v) { return 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); };
+  if ((C & 3) == 0 && (((uintptr_t)h | (uintptr_t)b) & 15) == 0 && ((uintptr_t)y & 7) == 0) {
+    int c4 = C >> 2;
+    size_t n4 = rows * (size_t)c4;
+    if (t < n4) {
+      float4 hv = __ldg(reinterpret_cast<const float4*>(h) + t);
+      float4 bv = __ldg(reinterpret_cast<const float4*>(b) + (t % (size_t)c4));
+      __half2 h0 = __floats2half2_rn(g(hv.x + bv.x), g(hv.y + bv.y));
+      __half2 h1 = __floats2half2_rn(g(hv.z + bv.z), g(hv.w + bv.w));
+      reinterpret_cast<uint2*>(y)[t] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+    }
+    return;
+  }
+  const size_t total = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < total; i += stride) y[i] = __float2half(g(h[i] + b[i % (size_t)C]));
 }
 // rotary on q and k inside the packed [rows, 3C] buffer: channel d with d + 32 of each 64-wide head
 __device__ __constant__ float ESM2_INV_FREQ[32] = {
@@ -146,19 +286,59 @@ __global__ void esm2RopeTableK(float2* __restrict__ cosSin, int rows) {
   esm2SincosD((double)((float)row * ESM2_INV_FREQ[d]), &s, &c);
   cosSin[t] = make_float2(c, s);
 }
-__global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin, int rows, int heads, int C) {
+// Fused q/k/v bias add + rotary on q and k inside packed [rows, 3C]. Bit-exact with biasK + ropeK.
+__global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bias,
+                          const float2* __restrict__ cosSin, int rows, int heads, int C) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
-  int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
-  float2 cs = __ldg(cosSin + row * 32 + d);
-  float* pq = qkv + (size_t)row * 3 * C + h * 64 + d;
-  float aq = pq[0], bq = pq[32];
-  pq[0] = aq * cs.x - bq * cs.y;
-  pq[32] = aq * cs.y + bq * cs.x;
+  const int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
+  const int col = h * 64 + d;
+  const float2 cs = __ldg(cosSin + row * 32 + d);
+  float* pq = qkv + (size_t)row * 3 * C + col;
+  const float* bq = bias + col;
+  const float aq = pq[0] + __ldg(bq), bqv = pq[32] + __ldg(bq + 32);
+  pq[0] = aq * cs.x - bqv * cs.y;
+  pq[32] = aq * cs.y + bqv * cs.x;
   float* pk = pq + C;
-  float ak = pk[0], bk = pk[32];
-  pk[0] = ak * cs.x - bk * cs.y;
-  pk[32] = ak * cs.y + bk * cs.x;
+  const float* bk = bq + C;
+  const float ak = pk[0] + __ldg(bk), bkv = pk[32] + __ldg(bk + 32);
+  pk[0] = ak * cs.x - bkv * cs.y;
+  pk[32] = ak * cs.y + bkv * cs.x;
+  float* pv = pq + 2 * C;
+  const float* bv = bq + 2 * C;
+  pv[0] += __ldg(bv);
+  pv[32] += __ldg(bv + 32);
+}
+// 1-warp-per-row register-cached softmax for rows <= 32 * K_MAX (4 warps/CTA, zero barriers/SMEM).
+template <int K_MAX>
+__global__ void __launch_bounds__(128) softmaxWarpK(float* __restrict__ S, int rows, int totalRows, float scale) {
+  const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (r >= totalRows) return;
+  const int lane = threadIdx.x & 31;
+  float* s = S + (size_t)r * rows;
+  float sv[K_MAX];
+  float m = -INFINITY;
+  #pragma unroll
+  for (int k = 0; k < K_MAX; ++k) {
+    const int j = lane + k * 32;
+    if (j < rows) { const float v = s[j] * scale; sv[k] = v; m = fmaxf(m, v); }
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+  float sum = 0.f;
+  #pragma unroll
+  for (int k = 0; k < K_MAX; ++k) {
+    const int j = lane + k * 32;
+    if (j < rows) { const float e = __expf(sv[k] - m); sv[k] = e; sum += e; }
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  const float inv = __fdividef(1.f, sum);
+  #pragma unroll
+  for (int k = 0; k < K_MAX; ++k) {
+    const int j = lane + k * 32;
+    if (j < rows) s[j] = sv[k] * inv;
+  }
 }
 // Keep a score in the same thread through max, exp and normalisation. The 256-thread
 // stride and the two reductions stay in the streaming kernel's order.
@@ -240,6 +420,20 @@ inline void softmax(float* S, int rows, unsigned grid, float scale) {
 #endif
   softmaxK<<<grid, 256, 0, STREAM>>>(S, rows, scale);
 }
+inline void runSoftmax(float* S, int rows, int totalRows, float scale) {
+  if (rows <= 0 || totalRows <= 0) return;
+#if PLM_ESM2_OPT
+  if (rows <= 288) {
+    softmaxWarpK<9><<<(unsigned)((totalRows + 3) / 4), 128, 0, STREAM>>>(S, rows, totalRows, scale);
+    return;
+  }
+  if (rows <= 544) {
+    softmaxWarpK<17><<<(unsigned)((totalRows + 3) / 4), 128, 0, STREAM>>>(S, rows, totalRows, scale);
+    return;
+  }
+#endif
+  softmax(S, rows, (unsigned)totalRows, scale);
+}
 __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)y & 7) == 0) {
@@ -252,7 +446,8 @@ __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y,
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) y[i] = __float2half(x[i]);
 }
 
 struct Tower { int layers, C, heads, ffn; float embedScale; };
@@ -401,15 +596,13 @@ inline Tower tower() {
   if (layers == 0 || C % 64) { fprintf(stderr, "e/: not ESM2's blob (%d blocks, width %d)\n", layers, C); exit(1); }
   return { layers, C, C / 64, ffn, 1.f - 0.15f * 0.8f };       // (token dropout's inference constant)
 }
-// Y [rows, out] = X [rows, in] W (+ beta Y), W the resident [in, out] matrices named, side by side: f16 inputs, f32
-// accumulation
-inline void gemm(const float* X, const std::vector<std::string>& names, float* Y, int rows, int in, int out, float beta, int chains) {
+// Y [rows, out] = xh [rows, in] W (+ beta Y), W the resident [in, out] matrices named, side by side: f16 inputs, f32
+// accumulation. Caller allocates xh before calling so cache eviction cannot invalidate w.
+inline void gemmPre(const __half* xh, const std::vector<std::string>& names, float* Y, int rows, int in, int out,
+                    float beta, int chains) {
   __half* w = cacheScratch<__half>("esm2.w16", (size_t)in * out);
 #if LF_PLM_PERSIST_W16_CACHE
-  __half* xh = nullptr;
   if (w16Cache().enabled) {
-    // Allocate before obtaining a cache pointer: a scratch retry can evict every cached weight.
-    xh = cacheScratch<__half>("esm2.xh", (size_t)rows * in);
     w = persistentW16(names, in, out, w);
   } else {
 #endif
@@ -426,14 +619,8 @@ inline void gemm(const float* X, const std::vector<std::string>& names, float* Y
   if (col0 != out) { fprintf(stderr, "e/%s...: %d columns, not %d\n", names[0].c_str(), col0, out); exit(1); }
 #if LF_PLM_PERSIST_W16_CACHE
   }
-  if (!xh) xh = scratch<__half>("esm2.xh", (size_t)rows * in);
-#else
-  __half* xh = scratch<__half>("esm2.xh", (size_t)rows * in);
 #endif
-  size_t nIn = (size_t)rows * in;
-  toHalfRowsK<<<blocks((nIn & 3) == 0 ? (nIn >> 2) : nIn), 256, 0, STREAM>>>(X, xh, nIn);
   const float one = 1.f;
-  // Expand W once. Preserve the single-chain GEMM shape: changing it can change cuBLAS's reduction order.
   const int stride = rows / chains;
   for (int i = 0; i < chains; ++i) {
     const size_t offset = (size_t)i * stride;
@@ -442,17 +629,31 @@ inline void gemm(const float* X, const std::vector<std::string>& names, float* Y
   }
 }
 inline const float* Wf(const std::string& name) { return W("e/" + name); }
-// q | k | v's biases as one [3C], once a layer
-inline const float* qkvBias(int layer, int C) {
-  static std::map<int, float*> made;     // (a derived weight: forgotten with the others)
-  static bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [l, p] : made) CK(cudaFree(p)); made.clear(); }); hooked = true; }
-  float*& b = made[layer];
-  if (!b) {
-    CK(devMalloc(&b, 3 * (size_t)C * 4));
+// q | k | v's biases as one [layers, 3C] arena, allocated once
+inline const float* qkvBias(int layer, int layers, int C) {
+  static LF_TLS float* arena = nullptr;
+  static LF_TLS std::vector<char> ready;
+  static LF_TLS int arenaC = 0, arenaL = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (arena) { CK(lfFree(arena)); arena = nullptr; ++MEM_GEN; }
+      ready.clear(); arenaC = arenaL = 0;
+    });
+    hooked = true;
+  }
+  if (!arena || arenaC != C || arenaL != layers) {
+    if (arena) { CK(lfFree(arena)); ++MEM_GEN; }
+    CK(devMalloc(&arena, (size_t)layers * 3 * (size_t)C * sizeof(float)));
+    ready.assign(layers, 0);
+    arenaC = C; arenaL = layers;
+  }
+  float* b = arena + (size_t)layer * 3 * (size_t)C;
+  if (!ready[layer]) {
     for (int m = 0; m < 3; ++m)
-      CK(cudaMemcpyAsync(b + m * C, Wf(blockName(layer, std::string(1, "qkv"[m]), "bias")), (size_t)C * 4,
+      CK(cudaMemcpyAsync(b + m * C, Wf(blockName(layer, std::string(1, "qkv"[m]), "bias")), (size_t)C * sizeof(float),
                          cudaMemcpyDeviceToDevice, STREAM));
+    ready[layer] = 1;
   }
   return b;
 }
@@ -464,10 +665,13 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
                        const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
   const int N = n + 2, R = N * chains, C = t.C;
   float* x = cacheScratch<float>("esm2.x", (size_t)R * C);
+#if !PLM_ESM2_OPT
   float* xn = cacheScratch<float>("esm2.xn", (size_t)R * C);
+#endif
   float* qkv = cacheScratch<float>("esm2.qkv", (size_t)R * 3 * C);
   float* ctx = cacheScratch<float>("esm2.ctx", (size_t)R * C);
   float* h = cacheScratch<float>("esm2.h", (size_t)R * t.ffn);
+  __half* xh = cacheScratch<__half>("esm2.xh", (size_t)R * std::max(C, t.ffn));
   // 🔴 the attention scores a GROUP of heads at a time, as many as fit what is free (each head's arithmetic is the same
   // either way): all forty at once are 160 bytes a residue pair, 64 GB for one 20,000-residue chain, and chai-1's fold
   // ran out there before the fit check could refuse it - a 4,000-residue chain is 2.6 GB of them (2026-12-01)
@@ -494,29 +698,78 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   float* S = cacheScratch<float>("esm2.scores", (size_t)group * N * N);
   float2* cosSin = reinterpret_cast<float2*>(cacheScratch<float>("esm2.rope", (size_t)N * 64));
   esm2RopeTableK<<<blocks((size_t)N * 32), 256, 0, STREAM>>>(cosSin, N);
+  const size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
+  const size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
+#if PLM_ESM2_OPT
+  embedK<<<blocks(rcVec), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
+#else
   embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
+#endif
   const float one = 1.f, zero = 0.f;
-  size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
-  size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
-  size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
   auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
     for (int i = 0; i < chains; ++i)
       CK(cudaMemcpyAsync(out + (size_t)i * n * C, x + ((size_t)i * N + 1) * C, (size_t)n * C * sizeof(float),
                          cudaMemcpyDeviceToDevice, STREAM));
   };
   if (state == 0) { stateOut(); return; }
+  bool attnNormReady = false;
+  bool finalDone = false;
   for (int l = 0; l < t.layers; ++l) {
     if (earlier) for (int i = 0; i < chains; ++i) earlier(l, x + ((size_t)i * N + 1) * C);
     auto weight = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
-    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
-    gemm(xn, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
-    biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, C), R, 3 * C);
+#if PLM_ESM2_OPT
+    if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
+    attnNormReady = false;
+    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
+    const float* qb = qkvBias(l, t.layers, C);
     // Position numbers and the softmax restart at every BOS. Reuse one chain's score buffer.
     for (int i = 0; i < chains; ++i) {
       float* qkvChain = qkv + (size_t)i * N * 3 * C;
       float* ctxChain = ctx + (size_t)i * N * C;
-      ropeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, cosSin, N, t.heads, C);
+      biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
       // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
+      for (int h0 = 0; h0 < t.heads; h0 += group) {
+        const int g = std::min(group, t.heads - h0), o = h0 * 64;
+        CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, N, N, 64, &one, qkvChain + C + o, 3 * C, 64, qkvChain + o, 3 * C, 64, &zero,
+                                     S, N, (long long)N * N, g));
+        runSoftmax(S, N, g * N, 0.125f);
+        CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, N, N, &one, qkvChain + 2 * C + o, 3 * C, 64, S, N,
+                                     (long long)N * N, &zero, ctxChain + o, C, 64, g));
+      }
+    }
+    toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
+    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
+    runLayerNorm(x, xh, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")), Wf(weight("attn_out", "bias")));
+    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
+    biasGeluToHalfK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), xh, R, t.ffn);
+    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
+    const float* fc2Bias = Wf(weight("fc2", "bias"));
+    if (l + 1 == state) {
+      biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, fc2Bias, R, C);
+      stateOut();
+      return;
+    }
+    if (!earlier && l + 1 < t.layers) {
+      runLayerNorm(x, xh, R, C, Wf(blockName(l + 1, "attn_norm", "scale")), Wf(blockName(l + 1, "attn_norm", "offset")), fc2Bias);
+      attnNormReady = true;
+    } else if (!earlier && l + 1 == t.layers && state < 0) {
+      for (int i = 0; i < chains; ++i)
+        runLayerNorm(x + ((size_t)i * N + 1) * C, out + (size_t)i * n * C, n, C,
+                     Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"), fc2Bias);
+      finalDone = true;
+    } else {
+      biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, fc2Bias, R, C);
+    }
+#else
+    const size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
+    layerNormK<float><<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
+    toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(xn, xh, (size_t)R * C);
+    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
+    biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, t.layers, C), R, 3 * C);
+    for (int i = 0; i < chains; ++i) {
+      float* qkvChain = qkv + (size_t)i * N * 3 * C;
+      float* ctxChain = ctx + (size_t)i * N * C;
+      ropeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, cosSin, N, t.heads, C);
       for (int h0 = 0; h0 < t.heads; h0 += group) {
         const int g = std::min(group, t.heads - h0), o = h0 * 64;
         CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, N, N, 64, &one, qkvChain + C + o, 3 * C, 64, qkvChain + o, 3 * C, 64, &zero,
@@ -526,18 +779,24 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
                                      (long long)N * N, &zero, ctxChain + o, C, 64, g));
       }
     }
-    gemm(ctx, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
+    toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
+    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("attn_out", "bias")), R, C);
-    layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")));
-    gemm(xn, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
+    layerNormK<float><<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")));
+    toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(xn, xh, (size_t)R * C);
+    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
     biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), R, t.ffn);
-    gemm(h, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
+    toHalfRowsK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, xh, (size_t)R * t.ffn);
+    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("fc2", "bias")), R, C);
     if (l + 1 == state) { stateOut(); return; }
+#endif
   }
   // the final LayerNorm over the residues only (BOS and EOS dropped)
-  for (int i = 0; i < chains; ++i)
-    layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + ((size_t)i * N + 1) * C, out + (size_t)i * n * C, n, C,
-                                                Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));
+  if (!finalDone) {
+    for (int i = 0; i < chains; ++i)
+      runLayerNorm(x + ((size_t)i * N + 1) * C, out + (size_t)i * n * C, n, C,
+                   Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));
+  }
 }
 }  // namespace esm2
