@@ -622,6 +622,33 @@ __global__ void pairRowsToHeadsK(const float* pb, B* out, size_t p0, size_t n, s
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n * Hh) out[(t % Hh) * P + p0 + t / Hh] = (B)pb[t];
 }
+#ifndef LF_EF2_BIAS_TILE
+#define LF_EF2_BIAS_TILE 1
+#endif
+#if LF_EF2_BIAS_TILE
+// Released models: 16 heads. Transpose 32 pairs x 16 heads through shared memory so both
+// global reads and writes are contiguous. Stage f32 unchanged; keep the scalar mul + cvt.
+__global__ void __launch_bounds__(256)
+pairFlashBias16K(const float* pb, half* out, size_t p0, size_t n, int T, int stride, int rlo, int rows) {
+  __shared__ float tile[32][17];
+  const int tid = threadIdx.x, lane = tid & 31;
+  const size_t pbase = (size_t)blockIdx.x * 32;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int r = (tid >> 4) + 16 * k, h = tid & 15;
+    if (pbase + r < n) tile[r][h] = pb[(pbase + r) * 16 + h];
+  }
+  __syncthreads();
+  if (pbase + lane >= n) return;
+  const size_t p = p0 + pbase + lane;
+  const int i = (int)(p / T) - rlo, j = (int)(p % T);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int h = (tid >> 5) + 8 * k;
+    out[((size_t)h * rows + i) * stride + j] = __float2half(tile[lane][h] * 1.4426950408889634f);
+  }
+}
+#endif
 // (rlo, rows: a bias holding query rows [rlo, rlo + rows) alone - several GPUs, EF2_QLO)
 __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size_t n, int T, int Hh, int stride,
                                      int rlo = 0, int rows = -1) {
@@ -862,9 +889,15 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
         std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/attention/";
         layerNorm(rows, pn, n, Cz, F(B + "pairNormScale"), F(B + "pairNormOffset"));
         gemm(pn, F(B + "pairBiasWeights"), pb, n, Cz, d.heads);
-        if (d.flashBias) pairRowsToFlashBiasK<<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, T, d.heads, d.stride,
-                                                                                    shardedQ ? EF2_QLO : 0, biasRows);
-        else if (d.biasHalf) pairRowsToHeadsK<half><<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, P, d.heads);
+        if (d.flashBias) {
+#if LF_EF2_BIAS_TILE
+          if (d.heads == 16 && T >= 32) pairFlashBias16K<<<(unsigned)((n + 31) / 32), 256, 0, STREAM>>>(
+              pb, (half*)d.biases[b], p0, n, T, d.stride, shardedQ ? EF2_QLO : 0, biasRows);
+          else
+#endif
+          pairRowsToFlashBiasK<<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, T, d.heads, d.stride,
+                                                                    shardedQ ? EF2_QLO : 0, biasRows);
+        } else if (d.biasHalf) pairRowsToHeadsK<half><<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, P, d.heads);
         else pairRowsToHeadsK<float><<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (float*)d.biases[b], p0, n, P, d.heads);
       }
     }
@@ -896,6 +929,10 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     if (d.flashBias) {
       half* h = dallocT<half>((size_t)d.heads * T * d.stride);
       CK(cudaMemsetAsync(h, 0, (size_t)d.heads * T * d.stride * 2, STREAM));
+#if LF_EF2_BIAS_TILE
+      if (d.heads == 16 && T >= 32) pairFlashBias16K<<<(unsigned)((P + 31) / 32), 256, 0, STREAM>>>(pb, h, 0, P, T, d.stride, 0, T);
+      else
+#endif
       pairToFlashBiasK<<<blocks(P * d.heads), 256, 0, STREAM>>>(pb, h, T, d.heads, d.stride);
       bias = h;
     } else if (d.biasHalf) { half* h = dallocT<half>(P * d.heads); pairToHeadsK<<<blocks(P * d.heads), 256, 0, STREAM>>>(pb, h, P, d.heads); bias = h; }
