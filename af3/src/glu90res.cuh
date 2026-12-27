@@ -11,6 +11,9 @@
 // about the same time and all but the first read them from the L2. The blocks past q x groups share the last rows of every group
 // (R1 on), reloading the weights where they pass from one group to the next.
 #pragma once
+#ifndef LF_GLU90_512_FAST
+#define LF_GLU90_512_FAST 1
+#endif
 #ifndef LF_GLU90_RES_FAST
 #define LF_GLU90_RES_FAST 1
 #endif
@@ -80,6 +83,34 @@ template <class L, bool FIRST, int STEPS> G90_DEVI void resChunk(float (&acc)[12
     }
   }
 }
+#if LF_GLU90_512_FAST
+// C=512 bf16 has eight chunks in a four-slot ring: every tile starts at
+// slot 0, phase 0, including across segments. Peel scaleD=0, then reuse the
+// descriptor temporaries in a rolled scaleD=1 loop. Each accumulator sees
+// exactly the original sequence of 32 k16 MMAs; at most two groups are live.
+G90_DEVI void res512Chunks(float (&acc)[128], uint8_t* smem,
+                          uint64_t* full, uint64_t* empty, int t) {
+  using L = ResLay<512, RES16>;
+  static_assert(L::KCH == 8 && L::NS == 4, "glu90 512 ring phase");
+  mbar_wait(&full[0], 0);
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+  resChunk<L, true, 4>(acc, su32(smem + L::X0), su32(smem));
+  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+#pragma unroll 1
+  for (int k = 1; k < L::KCH; ++k) {
+    const int s = k % L::NS;
+    mbar_wait(&full[s], k / L::NS);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    resChunk<L, false, 4>(acc, su32(smem + L::X0 + s * L::XB),
+                         su32(smem + k * L::N * 128));
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+    if (t == 0) mbar_arrive(&empty[(k - 1) % L::NS]);
+  }
+  // The caller passes the consumer turn on, waits for the final group and
+  // releases slot 3, just as in the unrolled path.
+}
+#endif
 #endif
 template <int C, int FORM>
 __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ ParamsR p) {
@@ -185,6 +216,12 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         mbar_wait(&order[cw], (mine & 1) ^ (cw == 0 ? 1u : 0u));
         const uint32_t seq0 = tl * KCH;
         int prev = -1;
+#if LF_GLU90_512_FAST
+        if constexpr (C == 512 && L::F16) {
+          res512Chunks(acc, smem, full, empty, t);
+          prev = NS - 1;
+        } else {
+#endif
 #if LF_GLU90_RES_FAST
         uint32_t slot = seq0 % NS, phase = (seq0 / NS) & 1;
 #endif
@@ -213,6 +250,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
           if constexpr (cursor) { if (++slot == NS) { slot = 0; phase ^= 1; } }
 #endif
         }
+#if LF_GLU90_512_FAST
+        }
+#endif
         // (the other consumer's products follow these at once: its turn is given before the last group is waited for)
         if (t == 0) mbar_arrive(&order[1 - cw]);
 #if LF_GLU90_RES_FAST
