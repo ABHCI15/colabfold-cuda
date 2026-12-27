@@ -16,8 +16,10 @@ GRAD_DIR = Path(__file__).resolve().parent
 def load_mod():
     spec = importlib.util.spec_from_file_location("make_of3_dataset_under_test", GRAD_DIR / "make_of3_dataset.py")
     mod = importlib.util.module_from_spec(spec)
-    fake_gemmi = types.ModuleType("gemmi")
-    with mock.patch.dict(sys.modules, {"gemmi": fake_gemmi}):
+    stubs = {"gemmi": types.ModuleType("gemmi")}
+    if importlib.util.find_spec("numpy") is None:
+        stubs["numpy"] = types.ModuleType("numpy")
+    with mock.patch.dict(sys.modules, stubs):
         spec.loader.exec_module(mod)
     return mod
 
@@ -73,6 +75,83 @@ class MakeOf3DatasetTests(unittest.TestCase):
             self.assertEqual(mmseqs_called, [])
             clusters = (Path(tmp) / "clusters.txt").read_text()
             self.assertIn("1RNA 1 rna:AUGC", clusters)
+
+    def test_release_date_ignores_placeholders_and_unquotes_iso_dates(self):
+        cases = [
+            ([".", "?", "2024-02-30", "2025-01-15"], "2025-01-15"),
+            (["'2025-01-15'", '"2022-03-04"'], "2022-03-04"),
+            (["'.'", "'?'", " '2020-05-10' ", "2025-01-15"], "2020-05-10"),
+            ([".", "?", "2021-9-30", "2024-02-30", "'2025-01-15\""], None),
+            ([], None),
+        ]
+        for values, expected in cases:
+            block = types.SimpleNamespace(find_values=lambda _tag, vals=values: list(vals))
+            doc = types.SimpleNamespace(sole_block=lambda b=block: b)
+            fake_gemmi = types.SimpleNamespace(cif=types.SimpleNamespace(read=lambda _p, d=doc: d))
+            with mock.patch.object(MOD, "gemmi", fake_gemmi):
+                self.assertEqual(MOD.release_date("dummy.cif"), expected, f"values={values}")
+
+    def test_released_before_blocks_placeholder_and_quoted_post_cutoff_dates(self):
+        dates_by_pdb = {
+            "1DOT": [".", "2025-01-15"],
+            "1QUO": ["'2025-01-15'"],
+            "1BAD": [".", "?", "2024-02-30"],
+            "1OK1": ["?", "'2020-05-10'", "2025-01-15"],
+        }
+
+        def fake_cif_read(path):
+            pdb = Path(path).stem.upper()
+            block = types.SimpleNamespace(find_values=lambda _tag, v=dates_by_pdb[pdb]: list(v))
+            return types.SimpleNamespace(sole_block=lambda: block)
+
+        fake_gemmi = types.SimpleNamespace(
+            read_structure=lambda _p: types.SimpleNamespace(resolution=2.0),
+            cif=types.SimpleNamespace(read=fake_cif_read),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            built_pdbs = []
+
+            def fake_run(cmd, **kw):
+                built_pdbs.append(Path(cmd[2]).stem.upper())
+                out_dir = Path(cmd[3])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "job.json").write_text(json.dumps({"sequences": [{"rna": {"sequence": "AUGC"}}]}))
+                (out_dir / "example.txt").write_text("job.json preferred=1\n")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            with mock.patch.object(MOD, "gemmi", fake_gemmi), \
+                    mock.patch.object(MOD, "fetch", side_effect=lambda pdb, raw: os.path.join(raw, f"{pdb}.cif")), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "argv", [
+                        "make_of3_dataset.py", "--ids=1DOT,1QUO,1BAD,1OK1",
+                        f"--out={tmp}", "--released-before=2021-09-30",
+                    ]):
+                MOD.main()
+
+            self.assertEqual(built_pdbs, ["1OK1"])
+
+    def test_cli_rejects_invalid_max_resolution(self):
+        for bad in ("nan", "inf", "-inf", "0", "-2.5"):
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(
+                    MOD, "fetch", side_effect=AssertionError(f"--max-resolution={bad} reached fetch")
+                ), mock.patch.object(
+                    sys, "argv", ["make_of3_dataset.py", "--ids=1ABC", f"--out={tmp}", f"--max-resolution={bad}"]
+                ):
+                    with self.assertRaises(SystemExit, msg=f"--max-resolution={bad} was not rejected"):
+                        MOD.main()
+
+    def test_cli_rejects_invalid_released_before(self):
+        for bad in ("2021-9-30", "2021-02-30", "not-a-date", "'2021-09-30'", " 2021-09-30 "):
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(
+                    MOD, "fetch", side_effect=AssertionError(f"--released-before={bad!r} reached fetch")
+                ), mock.patch.object(
+                    sys, "argv", ["make_of3_dataset.py", "--ids=1ABC", f"--out={tmp}", f"--released-before={bad}"]
+                ):
+                    with self.assertRaises(SystemExit, msg=f"--released-before={bad!r} was not rejected"):
+                        MOD.main()
 
 
 if __name__ == "__main__":
