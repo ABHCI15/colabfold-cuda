@@ -315,6 +315,30 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
   const float y = alpha * sx[r] * sw[o] * D[t];
   Y[t] = beta != 0.f ? beta * Y[t] + y : y;
 }
+#ifndef LF_ESMC_FP8_SWIGLU
+#define LF_ESMC_FP8_SWIGLU 1
+#endif
+#if LF_ESMC_FP8_SWIGLU
+// FC1's beta=0 epilogue followed by swigluK<half>, without the [rows][2F] f32 round trip.
+// Keep both left-associated f32 scale products, siluF, and the final RN half conversion unchanged.
+__global__ void __launch_bounds__(256, 4)
+towerFp8SwiGluK(const float* __restrict__ D, half* __restrict__ Y, const float* __restrict__ sx,
+                const float* __restrict__ sw, size_t rows, int F, float alpha) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int f4 = F >> 2;
+  if (t >= rows * (size_t)f4) return;
+  const size_t r = t / f4; const int c4 = (int)(t - r * f4);
+  const float4* dr = reinterpret_cast<const float4*>(D) + r * (2 * (size_t)f4);
+  const float4 da = dr[c4], db = dr[f4 + c4];
+  const float4 wa = reinterpret_cast<const float4*>(sw)[c4], wb = reinterpret_cast<const float4*>(sw)[f4 + c4];
+  const float a = alpha * sx[r];
+  const float4 av = make_float4(a * wa.x * da.x, a * wa.y * da.y, a * wa.z * da.z, a * wa.w * da.w);
+  const float4 bv = make_float4(a * wb.x * db.x, a * wb.y * db.y, a * wb.z * db.z, a * wb.w * db.w);
+  const __half2 h0 = __floats2half2_rn(siluF(av.x) * bv.x, siluF(av.y) * bv.y);
+  const __half2 h1 = __floats2half2_rn(siluF(av.z) * bv.z, siluF(av.w) * bv.w);
+  reinterpret_cast<uint2*>(Y)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+}
+#endif
 struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
 inline std::vector<void*> TOWER_W8_MEM;           // (projections and scales released together)
 inline size_t TOWER_W8_BYTES = 0;
@@ -373,7 +397,9 @@ inline bool towerFp8Decide(int layers, int C, int ffn) {
   return TOWER_FP8 == 1;
 }
 // Y [rows][out] (f32) = alpha * X [rows][in] W [in][out] + beta * Y, through e4m3
-inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta, float alpha) {
+// swiglu: FC1 only, write the fused f16 result to esmc.gh instead of Y (the caller keeps Y allocated).
+inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta, float alpha,
+                         bool swiglu = false) {
   TowerW8 W8 = towerW8(w, in, out);
   __nv_fp8_e4m3* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", rows * in);
   float* sx = scratch<float>("esmc.x8scale", rows);
@@ -410,6 +436,13 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
   const float one = 1.f, zero = 0.f;
   void* ws = pl.ws ? scratch<unsigned char>("esmc.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &one, W8.w, pl.a, x8, pl.b, &zero, D, pl.c, D, pl.c, &pl.algo, ws, pl.ws, STREAM));
+#if LF_ESMC_FP8_SWIGLU
+  if (swiglu) {   // FC1 only: beta == 0, out == 2F, F % 4 == 0; allocate gh at the same point as the unfused caller
+    half* gh = scratch<half>("esmc.gh", rows * (out / 2));
+    towerFp8SwiGluK<<<blocks(rows * (size_t)(out >> 3)), 256, 0, STREAM>>>(D, gh, sx, W8.sw, rows, out / 2, alpha);
+    return;
+  }
+#endif
   towerFp8EpilogueK<<<blocks((out & 3) == 0 ? rows * (size_t)(out >> 2) : rows * out), 256, 0, STREAM>>>(D, Y, sx, W8.sw, rows, out, alpha, beta);
 }
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
@@ -546,9 +579,11 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);
     layerNorm<half>(x, xnh, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
-    towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
+    const bool fusedGlu = LF_ESMC_FP8_SWIGLU && TOWER_FP8 == 1 && ccOf() == 90 && e.ffn > 0 && (e.ffn & 3) == 0;
+    if (fusedGlu) towerGemmFp8(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, true);
+    else towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
     half* gh = scratch<half>("esmc.gh", R * e.ffn);
-    swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
+    if (!fusedGlu) swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
     towerGemmPre(gh, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
   } else {
     float* xn = scratch<float>("esmc.xn", R * C);
