@@ -935,7 +935,26 @@ int main(int argc, char** argv) {
   } else {
     Alignment al = readA3m(a3m);
     breaks = al.chainBreaks;
-    if (!breaksArg.empty()) { breaks.clear(); for (const char* p = breaksArg.c_str(); *p;) { breaks.push_back((int)strtol(p, (char**)&p, 10)); if (*p == ',') ++p; else break; } }
+    if (!breaksArg.empty()) {
+      breaks.clear();
+      const char* p = breaksArg.c_str();
+      bool bad = false;
+      for (;;) {
+        char* e = nullptr;
+        const long v = strtol(p, &e, 10);
+        // nothing read here, or a value the int cast would change: "50;120" kept only 50, and
+        // "4294967346" wrapped to a plausible 50 that the range check below then let through
+        if (e == p || (long)(int)v != v) { bad = true; break; }
+        breaks.push_back((int)v);
+        p = e;
+        if (*p != ',') { bad = *p != 0; break; }
+        ++p;
+      }
+      if (bad) {
+        fprintf(stderr, "--chain-breaks takes whole numbers separated by commas, not %s\n", breaksArg.c_str());
+        return 1;
+      }
+    }
     L = (int)al.rows[0].size();
     std::vector<int> kept = filterRows(al.rows, cov, qid);
     std::vector<int> rows = greedyRows(al.rows, kept, maxDepth);
