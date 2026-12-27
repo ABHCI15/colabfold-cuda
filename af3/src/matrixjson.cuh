@@ -178,8 +178,8 @@ inline auto spawn(F&& f) -> Task<decltype(f())> {
 #if LF_HOST_TAIL
   using R = decltype(f());
   auto task = std::make_shared<std::packaged_task<R()>>(std::forward<F>(f));
-  Task<R> done(task->get_future());
-  std::function<void()> run = [task] { (*task)(); };      // (what f throws is kept for get())
+  std::function<void()> run = [task] { (*task)(); };      // (what f throws is kept for get(). Made BEFORE done, which would
+  Task<R> done(task->get_future());                       //  wait for ever if making it threw)
   bool given = false;
   try { given = hostPool().give(run); } catch (...) {}
   if (!given) run();
