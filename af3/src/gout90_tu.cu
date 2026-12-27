@@ -157,6 +157,33 @@ void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, 
   else         launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pt,  sms, stream, usePdl, gatherE8);
 }
 
+#if LF_GT3_TIN8
+void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, const ParamsTTin8E* pte,
+                           int sms, cudaStream_t stream, bool usePdl) {
+  if (useEdge) {
+    if (gatherE8) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3TinK<ParamsTTin8E, true>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3TinK<edge,XE8>");
+      lf_tu::launchPdl((goutTrans3TinK<ParamsTTin8E, true>), dim3((unsigned)std::min(pte->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pte);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3TinK<ParamsTTin8E, false>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3TinK<edge>");
+      lf_tu::launchPdl((goutTrans3TinK<ParamsTTin8E, false>), dim3((unsigned)std::min(pte->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pte);
+    }
+  } else {
+    if (gatherE8) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3TinK<ParamsTTin8, true>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3TinK<XE8>");
+      lf_tu::launchPdl((goutTrans3TinK<ParamsTTin8, true>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3TinK<ParamsTTin8, false>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3TinK");
+      lf_tu::launchPdl((goutTrans3TinK<ParamsTTin8, false>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
+    }
+  }
+}
+#endif
+
 #if LF_RF3_FUSE
 void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind,
                            const ParamsT* pt, const ParamsTE* pte, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
