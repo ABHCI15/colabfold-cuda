@@ -825,6 +825,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | (this commit) `LF_GOUT_TRANS8H_ADA_SMS_LONG` 60 | aozalevsky's kernel (#793), timed by daylight-00 | RTX 40 cards with 60 to 139 SMs, `--fp8 --approx`, 128-wide pair, from 768 tokens | #793's joined column output and pair transition now runs on these cards too. RTX 4070 Ti: OpenBind-0 trunk 3.0 to 4.5% shorter at 768 to 1,400 tokens, RosettaFold3 3.0% and Boltz-2 3.6% at 1,000. Same bytes. |
 | #801, #805 | andorfc | `omm-relax` | It stops with a message instead of aborting; an output it cannot write is an error too. |
 | #809, #810 | andorfc; review PLUMB | Python tests | Three assertions name the message of the guard they test; another error used to satisfy them. RFD4-Proteina's gate test finds its stand-in program on macOS too. |
+| `LF_BOLTZ2_FORCE`, off | yoakiyama (HOMIE); review PLUMB, CODEX | Boltz-2, every card | A contact row's `force` steers the sampler, as Boltz 2.2.1's own code does. H100, fixture `contact.json`, bound 8 A, three seeds: closest pair 10.3 to 11.5 A without, 7.5 to 7.6 A with. Jobs without `force` give the same files. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

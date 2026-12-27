@@ -70,7 +70,7 @@ Boltz-2 and Chai-1. Examples are in `fixtures/constraints/`.
 ```
 
 A pocket asks the binder chain to sit within `maxDistance` of each listed residue. A contact asks two tokens to (a
-residue, or a ligand's atom - Boltz-2 only). `force` (Boltz's sampler steering) is refused. A job without constraints
+residue, or a ligand's atom - Boltz-2 only). `force` (Boltz's sampler steering) is refused unless built with `--define=LF_BOLTZ2_FORCE=1`: then a contact row's `force` also pulls the pair together during sampling (pockets are still refused). It pulls harder on this program's default noise schedule than in Boltz, whose own schedule (`--native-sampler`) hardly moves the pair. A job without constraints
 folds exactly as it would otherwise.
 
 **Crosslinks.** [af3x](https://github.com/KosinskiLab/af3x)'s `crosslinks` field. Each pair becomes the crosslinker
