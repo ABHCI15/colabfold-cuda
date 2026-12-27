@@ -158,11 +158,11 @@ outK(const float* __restrict__ prod, const float* __restrict__ cnS, const float*
 #pragma unroll
       for (int c = 0; c < 32; ++c) { const float v = pr[(size_t)c * cs]; F[((tid >> 6) * 32 + c) * LDF + lr0] = ok ? v : 0.f; }
     }
-    float4 v[2][4];
+    float4 v[2][4] = {};
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 2; ++k) {      // (past the end: zeros, not row 0, which another block may be writing)
       const size_t r = r0 + warp * 16 + k * 8 + g;
-      Ln::load(pair + (r < rows ? r : 0) * C, v[k], tig);
+      if (r < rows) Ln::load(pair + r * C, v[k], tig);
     }
     if (it == 0) cpWait<0>();
     __syncthreads();

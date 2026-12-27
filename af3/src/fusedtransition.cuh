@@ -518,7 +518,7 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
   float* Ys = reinterpret_cast<float*>(Xs + warp * RW * LDX);
   const int rl0 = lane / (C / 8), cl = (lane % (C / 8)) * 4;
   const size_t baseRow = row0 + warp * RW + rl0;
-  uint2 kept[NH ? 2 : 1][NH ? RW / LPR : 1];      // (NH: the rows as stored, for the epilogue)
+  uint2 kept[NH ? 2 : 1][NH ? RW / LPR : 1] = {};      // (NH: the rows as stored, for the epilogue)
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const int c = hh * (C / 2) + cl;

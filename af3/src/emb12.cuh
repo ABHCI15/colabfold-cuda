@@ -39,10 +39,10 @@ __device__ __forceinline__ void norm128(const P16* __restrict__ pair, size_t r0,
 #pragma unroll
   for (int b = 0; b < 2; ++b) {
     const size_t r = r0 + b * 8 + g; const bool ok = r < rows;
-    const P16* x = pair + (ok ? r : 0) * 128;
+    const P16* x = pair + (ok ? r : 0) * 128;      // (not read past the end: another block may be writing row 0)
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const uint2 w = *reinterpret_cast<const uint2*>(x + t + (i & 1) * 16 + (i >> 1) * 32);
+      const uint2 w = ok ? *reinterpret_cast<const uint2*>(x + t + (i & 1) * 16 + (i >> 1) * 32) : make_uint2(0u, 0u);
       const float2 lo = p2f(*reinterpret_cast<const P162*>(&w.x)), hi = p2f(*reinterpret_cast<const P162*>(&w.y));
       v[b][i] = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
@@ -264,7 +264,7 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
       const size_t r = r0 + b * 8 + g;
 #pragma unroll
       for (int q = 0; q < 4; ++q)
-        reinterpret_cast<uint4*>(X + (b * 8 + g) * LDX)[q * 4 + tig] = reinterpret_cast<const uint4*>(pair + (r < rows ? r : 0) * 128)[q * 4 + tig];
+        reinterpret_cast<uint4*>(X + (b * 8 + g) * LDX)[q * 4 + tig] = r < rows ? reinterpret_cast<const uint4*>(pair + r * 128)[q * 4 + tig] : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncwarp();
 #pragma unroll
