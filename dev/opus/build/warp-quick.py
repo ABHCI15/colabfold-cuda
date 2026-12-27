@@ -2831,6 +2831,13 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
                 "Unexpected storage or type for the 8-bit bias token state",
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
+    if byte_state and "TOK90_Q8" in s:
+        for declaration in ("const uint8_t* TOK90_Q8 = nullptr", "bool TOK90_Q8_RAN = false"):
+            require(
+                s.count("inline LF_TLS " + declaration + ";") == 1,
+                "Unexpected storage or type for the 8-bit query token state",
+            )
+            src += "extern " + declaration.split(" = ")[0] + ";\n"
     if byte_state and "TOK90_G8" in s:
         for declaration in ("const uint8_t* TOK90_G8 = nullptr", "bool TOK90_G8_RAN = false"):
             require(
