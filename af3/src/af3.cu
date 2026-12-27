@@ -275,8 +275,8 @@ static int foldMain(int argc, char** argv) {
   if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || mg::WORLD > 1 || !affinityChain.empty())) {
     fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, --affinity, or multi-GPU\n"); return 1;
   }
-  if (embeddingsOnly && (!framesDir.empty() || saveDistogram)) {
-    fprintf(stderr, "--embeddings-only requires no frames and no distogram\n"); return 1;
+  if (embeddingsOnly && !framesDir.empty()) {
+    fprintf(stderr, "--embeddings-only requires no frames\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (fastAffinity && !serveDir.empty()) {
@@ -2142,8 +2142,8 @@ static int foldMain(int argc, char** argv) {
       if (loadPairPath.empty() != loadSinglePath.empty()) { fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1; }
       if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, or --affinity\n"); return 1; }
       if (pairFp32 && !embeddingsOnly) { fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1; }
-      if (embeddingsOnly && (!framesDir.empty() || saveDistogram || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
-        fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/distogram/affinity\n"); return 1;
+      if (embeddingsOnly && (!framesDir.empty() || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
+        fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/affinity\n"); return 1;
       }
       if (saveEmbeddings && outStem(out) == "/dev/null") {
         fprintf(stderr, "--save-embeddings requires an output path\n"); return 1;

@@ -26,8 +26,10 @@ def main():
                        cwd=work, check=True)
         base = [root / "cf-af3", "features", f"--weights={args.bundle.resolve()}",
                 family, *(["--f32"] if args.f32 else []), "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
-        for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:
-            run = subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, stdout=subprocess.PIPE, check=True)
+        runs = [("full", ["--save-embeddings", "--save-distogram"]), ("only", ["--embeddings-only"]),
+                ("early", ["--embeddings-only", "--save-distogram"])]
+        for name, flags in runs:
+            run = subprocess.run([*base, *flags, f"--out={name}.pdb"], cwd=work, stdout=subprocess.PIPE, check=True)
             if name == "only":
                 used_bf16 = b"the pair in bf16" in run.stdout
         for kind in ("pair", "single"):
@@ -60,8 +62,7 @@ def main():
                 suffix = f"_{kind}_embeddings.npy"
                 if not filecmp.cmp(work / ("only" + suffix), work / (preset[2:] + suffix), shallow=False):
                     raise AssertionError((preset, kind))
-        for flags in [["--pair-precision=fp32"], ["--embeddings-only", "--samples=2"],
-                      ["--embeddings-only", "--save-distogram"]]:
+        for flags in [["--pair-precision=fp32"], ["--embeddings-only", "--samples=2"]]:
             result = subprocess.run([*base, *flags, "--out=invalid.pdb"], cwd=work, capture_output=True)
             if not result.returncode or b"--embeddings-only" not in result.stderr:
                 raise AssertionError(flags)
