@@ -1177,6 +1177,22 @@ def gt_pinned_stubs(p0, specs):
     return out
 
 
+def ln_trim_device(files, code):
+    """Only the 16-bit projection variants consume this piece of common.cuh."""
+    if "lnTr16<" not in code:
+        return code
+    c = get(files, "common")
+    mark = "#include <cstdint>\n"
+    require(mark in code, "Missing type header for LNTRIM16")
+    deps = block(c, "#ifndef AF3_LNTRIM16_T", "#endif")
+    if "AF3_LNTRIM16_KV" in code:
+        deps += block(c, "#ifndef AF3_LNTRIM16_KV", "#endif")
+    deps += block(c, "template <bool ON>\n__device__ __forceinline__ uint32_t lnTr16(", "\n}")
+    if "lnS<" in code:
+        deps += block(c, "template <bool ON>\n__device__ __forceinline__ float lnS(", "\n}")
+    return code.replace(mark, mark + deps, 1)
+
+
 def body_jobs(files, active, specs):
     groups = {}
     for n, ks in active.items():
@@ -1197,6 +1213,7 @@ def body_jobs(files, active, specs):
             if n == "tok90" or k in ("streamRows16_D16_4x3K", "streamRows16_D16_4x4K"):
                 prefix = variant_headers
             code = prefix(files, n, s, k) + kernel(s, k) + ("}\n" if n not in ("atom", "diffusion") else "")
+            code = ln_trim_device(files, code)
             if "DTrim16 " in code:
                 mark = "#include <cstdint>\n"
                 require(mark in code, "Missing type header for DTrim16")
@@ -3687,6 +3704,10 @@ def atom_refs(out, dispatch, new):
     return {**bound, **used}
 
 
+TT16_BASE = "template <bool PTRIM = false, bool HACC = false>\n"
+TT16_LNTR = "template <bool PTRIM = false, bool HACC = false, bool LNTR = false>\n"
+
+
 def tin_extract(files):
     """Extract the original or the templated three-warpgroup launcher. The private struct name prevents collisions."""
     s = get(files, "tout90")
@@ -3702,8 +3723,15 @@ def tin_extract(files):
     kern = block(s, "__global__ void __launch_bounds__(LayTT16_3::NTHR, 1) " + k + "(", "\n}")
     fun = block(s, "inline bool " + name + "(", "\n}")
     head = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
-    template = "template <bool PTRIM = false, bool HACC = false>\n"
+    lntr = TT16_LNTR + kern in s
+    template = TT16_LNTR if lntr else TT16_BASE
     templated = template + kern in s
+    if lntr:
+        require(
+            fun.count("if (lnTrim16On(L))") == 2
+            and all(fun.count(k + args) == 2 for args in ("<true, false, true>", "<true, true, true>")),
+            "Unknown LNTRIM16 branch structure",
+        )
     if templated:
         require(
             fun.count("if (pTrim16On(L))") == fun.count("if (tt16HaccOn())") == 1
@@ -3711,7 +3739,7 @@ def tin_extract(files):
             "Unknown PTRIM/HACC branch structure",
         )
     require(
-        s.count(kern) == s.count(fun) == s.count(params) == 1 and fun.count(k) == (9 if templated else 3),
+        s.count(kern) == s.count(fun) == s.count(params) == 1 and fun.count(k) == (15 if lntr else 9 if templated else 3),
         "Unknown 3WG launcher"
     )
     require(
@@ -3769,6 +3797,10 @@ size_t smemLimit();
     )
     if templated:
         host += section(c, "inline bool pTrim16On(", "{").removeprefix("inline ").rstrip() + ";\n"
+    if "pTrim16Bits(" in fun:
+        host += block(c, "inline uint8_t pTrim16Bits(", "\n}")
+    if lntr:
+        host += section(c, "inline bool lnTrim16On(", "{").removeprefix("inline ").rstrip() + ";\n"
     host += section(s, "namespace tout90 {", "template <int R, int NST> struct Lay {")
     if templated:
         host += block(s, "inline bool tt16HaccOn(", "\n}")
@@ -3788,7 +3820,7 @@ size_t smemLimit();
     return (
         fp(clean),
         host.replace("ParamsTT16_3", "WarpTinArgs"),
-        dev.replace("ParamsTT16_3", "WarpTinArgs"),
+        ln_trim_device(files, dev).replace("ParamsTT16_3", "WarpTinArgs"),
     )
 
 
@@ -3824,13 +3856,18 @@ def tin_list(base, inp, p0, exe, args, flags, wd, bank):
         "Unsupported device symbols in the edited region",
     )
     k = "toutgTin90K16_3WG"
-    templated = "template <bool PTRIM = false, bool HACC = false>\n" in gpu
+    lntr = TT16_LNTR in gpu
+    templated = lntr or TT16_BASE in gpu
     dependencies = {}
     jobs = {}
     if templated:
-        for ptr, hacc in ((0, 0), (1, 0), (1, 1)):
-            label = k + "<" + str(bool(ptr)).lower() + "," + str(bool(hacc)).lower() + ">"
-            dependencies[label] = f"_ZN6tout9017toutgTin90K16_3WGILb{ptr}ELb{hacc}EEEvNS_11WarpTinArgsE"
+        variants = ((0, 0), (1, 0), (1, 1))
+        if lntr:
+            variants = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1))
+        for bits in variants:
+            label = k + "<" + ",".join(str(bool(b)).lower() for b in bits) + ">"
+            args_abi = "".join(f"Lb{b}E" for b in bits)
+            dependencies[label] = f"_ZN6tout9017toutgTin90K16_3WGI{args_abi}EEvNS_11WarpTinArgsE"
             code = gpu + "\nnamespace tout90 {\ntemplate __global__ void " + label
             code += "(const __grid_constant__ WarpTinArgs);\n}\n"
             jobs[label] = (code, "")
@@ -3862,14 +3899,26 @@ def tin_list(base, inp, p0, exe, args, flags, wd, bank):
         "3WG driver must share stream, forget hooks and FUSE_TIN16 globals",
     )
     refs = {sym for sym in names(obj, "U") if k in sym}
+    # New specializations can reside in p0 as weak definitions until pinned.
+    # The edited kernels use WarpTinArgs, a disjoint set of symbols.
+    owners = names(p0, "U") | (names(p0, "W") if lntr else set())
     require(
         refs == set(dependencies.values()) and set(controls.values()) <= set(resources)
-        and refs.isdisjoint(resources) and set(controls.values()) <= names(p0, "U"),
+        and refs.isdisjoint(resources) and set(controls.values()) <= owners,
         "Unrecognized 3WG kernel dependency",
     )
     if templated:
         require("_Z9pTrim16Oni" in names(obj, "U") and "_Z9pTrim16Oni" in names(p0, "W"),
                 "Missing original level-2 projection gate")
+    if "pTrim16Bits(" in host:
+        # The host compiler can inline the selector. Its local static and guard
+        # must still resolve to the same variables in both objects.
+        trim = {"_ZZ11pTrim16BitsiE1t", "_ZGVZ11pTrim16BitsiE1t"}
+        require(trim <= names(obj, "u") and trim <= names(p0, "u"),
+                "Missing shared PTRIM16 bit selector state")
+    if lntr:
+        require("_Z10lnTrim16Oni" in names(obj, "U") and "_Z10lnTrim16Oni" in names(p0, "W"),
+                "Missing original LNTRIM16 gate")
     log(f"tt16 host object {dt:.3f} s, rebuilding {len(jobs)} three-warpgroup kernels.")
     if args.list:
         for label in sorted(jobs):
@@ -3960,6 +4009,10 @@ int h90TriMin();
     host+=block(c,"inline bool fitsSmem(","\n")
     host+=block(c,"template <class K> void smemAttrNamed(","\n}")
     if "inline bool pTrim16On(" in c: host+=decl(c,"inline bool pTrim16On(")   # (C172 run16 gate, common.cuh; older sources have none)
+    if "lnTrim16On(" in s:
+        host += decl(c, "inline bool lnTrim16On(")
+    if "pTrim16Bits(" in s:
+        host += block(c, "inline uint8_t pTrim16Bits(", "\n}")
     host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
     if "lfmath::allowApprox2" in s:
         host += level2_guard(c)
