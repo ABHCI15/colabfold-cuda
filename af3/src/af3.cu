@@ -661,8 +661,8 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRIATTN_ADA_F32
     // This route pairs FP32 accumulators in the input QKV projection with FP32 PV.
     ada::F32_READY = LF_TRIATTN_ADA_FP16IN && m == "protenix2" && ccOf() == 89 && gemm16Sms() == 142 && ada_f32::ready();
-    if (ada::F32_READY) (void)fl90::pvOvfDev();
 #endif
+    if (ccOf() == 89) (void)fl90::pvOvfDev();      // (for OpenDDE too: its first ask allocates, and may otherwise fall inside a capture)
 #endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();

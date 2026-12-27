@@ -3653,8 +3653,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool hasOutBias = hasW(pre + ".outputProjectionBias");
     if (ada::tryGridInWide16Ada(PAIR16, C, Wd, D, heads, n, pairs, rawBias, MASK_ALL_ONES, hasOutBias,
                                 RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
-      static LF_TLS unsigned* ovfA16 = nullptr;
-      if (!ovfA16 && !capturingNow()) ovfA16 = fl90::pvOvfDev();
+      unsigned* const ovfA16 = fl90::pvOvfDev();      // (allocated at the model's load, af3.cu)
       if (ovfA16) {
         const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
         const std::string wbName = pre + ".pairBiasProjection";
