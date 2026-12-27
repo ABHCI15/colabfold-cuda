@@ -861,6 +861,12 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
 // so any sum of <= 16384 terms fits exactly in IEEE-754 FP64's 53-bit significand (0-ULP associative).
 // Rows with any outlier (including NaN, Inf, subnormal, |x| < 2^-15, |x| >= 2) fall back inside the
 // same CTA to warp-0 coalesced serial ascending-j FP64 summation (0 atomics, 100% bit-exact).
+__device__ __forceinline__ double tmWidenExact(float v) {
+  double d;
+  asm("cvt.f64.f32 %0, %1;" : "=d"(d) : "f"(v));
+  return d;
+}
+
 __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* __restrict__ seqMask,
                                    const int* __restrict__ asym, const char* __restrict__ frame,
                                    int n, double* __restrict__ meanOut, uint8_t* __restrict__ hasOut) {
@@ -886,7 +892,7 @@ __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* 
     const float x = row[j];
     const uint32_t u = __float_as_uint(x) & 0x7fffffffu;
     if (!(u == 0u || (u >= 0x38000000u && u < 0x40000000u))) outlier = 1;
-    const double dx = (double)x;
+    const double dx = tmWidenExact(x);
     tot = __dadd_rn(tot, dx);
     ++cnt;
     if (ai != asym[j]) {
@@ -927,15 +933,15 @@ __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* 
     for (int j0 = 0; j0 < n; j0 += 32) {
       const int j = j0 + tid;
       const bool live = (j < n) && (seqMask[j] > 0.f);
-      const float x = live ? row[j] : 0.f;
+      const uint32_t xb = live ? __float_as_uint(row[j]) : 0u;
       const bool inter = live && (ai != asym[j]);
       const uint32_t liveMask  = __ballot_sync(0xffffffffu, live);
       const uint32_t interMask = __ballot_sync(0xffffffffu, inter);
 #pragma unroll
       for (int lane = 0; lane < 32; ++lane) {
-        const float v = __shfl_sync(0xffffffffu, x, lane);
+        const uint32_t vb = __shfl_sync(0xffffffffu, xb, lane);
         if (tid == 0 && (liveMask & (1u << lane))) {
-          const double dv = (double)v;
+          const double dv = tmWidenExact(__uint_as_float(vb));
           st = __dadd_rn(st, dv);
           ++sc;
           if (interMask & (1u << lane)) {
