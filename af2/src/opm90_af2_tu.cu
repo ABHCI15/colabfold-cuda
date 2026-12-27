@@ -9,6 +9,10 @@
 #include <cstdlib>
 #include <algorithm>
 
+#ifndef LF_AF2_OPM90_MATRIX_EPILOGUE
+#define LF_AF2_OPM90_MATRIX_EPILOGUE 1
+#endif
+
 namespace opm90af2 {
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -304,6 +308,48 @@ O90_DEVI void opm3WgEpilogue(const Opm3WgParams& p, uint8_t* sOutB, const float*
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
 
   const bool ok0 = (gi0 < p.n && gj0 < p.n), ok1 = (gi1 < p.n && gj1 < p.n);
+#if LF_AF2_OPM90_MATRIX_EPILOGUE
+  // Lane 8*d+g supplies the row for register d of lanes 4*g through 4*g+3.
+  // For d=2*c+r, lane 4*g+tig gets two channels starting at 8*(2*i+c)+2*tig
+  // in row pr0+8*r. Since c is 0 or 1, outSw(row, 2*i+c) = outSw(row, c) ^ (i<<5).
+  const int row = wiw * 16 + (lane & 15);
+  const uint32_t base = outSw(row, lane >> 4);
+  uint32_t pairs[8][4];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    ldsm4(pairs[i], sOutB + (base ^ (i << 5)));
+
+  uint32_t ovf[2] = {};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    auto& bits = pairs[i];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const float2 bv = *reinterpret_cast<const float2*>(sBias + (2 * i + c) * 8 + tig * 2);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int d = 2 * c + r, idx = 4 * i + d;
+        const float inv = r ? inv1 : inv0;
+        // Widen BF16 by appending 16 zero bits to each field.
+        const float lo = __uint_as_float(bits[d] << 16);
+        const float hi = __uint_as_float(bits[d] & 0xffff0000u);
+        float2 y;
+        if constexpr (Y_HACC) y = __half22float2(*reinterpret_cast<const half2*>(&accYH[idx]));
+        else y = make_float2(accY[2 * idx], accY[2 * idx + 1]);
+        const float v0 = (bv.x + p.up * y.x) * inv;
+        const float v1 = (bv.y + p.up * y.y) * inv;
+        const __nv_bfloat162 res = __floats2bfloat162_rn(lo + v0, hi + v1);
+        bits[d] = *reinterpret_cast<const uint32_t*>(&res);
+        ovf[r] |= (bits[d] & 0x7f807f80u) + 0x00800080u;
+      }
+    }
+    uint8_t* tile = sOutB + (base ^ (i << 5));
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                 :: "r"(su(tile)), "r"(bits[0]), "r"(bits[1]), "r"(bits[2]), "r"(bits[3]) : "memory");
+  }
+  // The matrix stores also update padding. Readback skips it, so mask its flags here.
+  outOvf |= (ok0 ? ovf[0] : 0u) | (ok1 ? ovf[1] : 0u);
+#else
 #pragma unroll
   for (int k8 = 0; k8 < 16; ++k8) {
     const int ch = k8 * 8 + tig * 2;
@@ -341,6 +387,7 @@ O90_DEVI void opm3WgEpilogue(const Opm3WgParams& p, uint8_t* sOutB, const float*
       *r1 = res;
     }
   }
+#endif
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
 
   float sc8[8], of8[8];
