@@ -62,6 +62,16 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       }
     }
 #endif
+#if LF_GOUT3_RELU_F16
+    if constexpr (!gridbias90::biased<PT>) {
+      if (kind == 3) {
+        static LF_TLS bool attrF = false;
+        lf_tu::setSmemOnce(goutTrans3ReluF16K<PT>, attrF, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluF16K");
+        lf_tu::launchPdl(goutTrans3ReluF16K<PT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+        return;
+      }
+    }
+#endif
     if (ab3) {
       if (goE8) {
         static const int w2ResEnv = 1;
