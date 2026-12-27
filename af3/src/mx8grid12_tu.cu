@@ -297,7 +297,7 @@ packBiasWeightsK(const half* __restrict__ Wb, half* __restrict__ wbT, int C, int
   const half hv = Wb[(size_t)c * (size_t)heads + (size_t)h];
   const float v = __half2float(hv);
   if (!isfinite(v) && ovf) atomicExch(ovf, 1u);
-  wbT[idx] = isfinite(v) ? hv : __float2half(0.f);
+  wbT[idx] = hv;   // (kept as it is: the packed copy outlives this job, and the kernel's own check then sees it in the next one too)
 #else
   (void)Wb; (void)wbT; (void)C; (void)heads; (void)hPad; (void)ovf;
 #endif
