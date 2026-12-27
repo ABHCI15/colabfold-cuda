@@ -218,7 +218,7 @@ outK(const float* __restrict__ prod, const float* __restrict__ cnS, const float*
 }
 // (cs: a and b are written 16 bytes at a time; 32-bit pair indices)
 inline bool on(int Cz, int HW, bool biased, int n, size_t cs) {
-  return LF_TRI64_E12 && Cz == C && HW == C && !biased && !PAIR16 && ccOf() == 120 && tri90::smCount() < 114 && (cs & 7) == 0 && cs < (1ull << 32);
+  return LF_TRI64_E12 && Cz == C && HW == C && !biased && !PAIR16 && ccOf() == 120 && (cs & 7) == 0 && cs < (1ull << 32);
 }
 // tiles a block, one after another under one copy of the weights: up to four, as leave every SM eight blocks
 inline LF_TLS int TILES = 0;      // (a test's own choice)

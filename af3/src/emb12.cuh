@@ -289,7 +289,7 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
 }
 
 // (a pair of 128 and an activation of 64 channels; under 128 tokens cuBLAS may split k, and rounds otherwise)
-inline bool on(bool p16, int C, int n) { return LF_EMB12 && p16 && C == 128 && n >= 128 && ccOf() == 120 && tri90::smCount() < 114; }
+inline bool on(bool p16, int C, int n) { return LF_EMB12 && p16 && C == 128 && n >= 128 && ccOf() == 120; }
 #ifndef LF_EMB12_WARPS
 #define LF_EMB12_WARPS 12
 #endif
