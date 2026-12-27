@@ -2099,7 +2099,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         }
         if constexpr (!K8 && blk == 0) {
           if (p.q8_16) {
-            const uint32_t scH = packH(sQhs, sQhs);
+            const float q8s16 = (KVRND ? (sQhs * 1.1377f) : sQhs);
+            const uint32_t scH = packH(q8s16, q8s16);
             const uint32_t sw = (uint32_t)(rl & 7);
             const bool pkQ = p.qPk && !isEdge;
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
@@ -2115,6 +2116,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               ov1 |= (h1 & 0x7c007c00u) + 0x04000400u;
               asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
               asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
+              if constexpr (KVRND) { e0 &= (uint16_t)0xfcfcu; e1 &= (uint16_t)0xfcfcu; }
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
             }
@@ -2143,17 +2145,19 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           }
         }
         // f16 path (16a2 Q/K/V, or 8a2 V without v8only e.g. L=200)
-        const float vs = blk == 2 ? p.vs : 1.f;
+        // (#1170: 1-op scaled truncation for KVRND16: K7 & 0xff80ff80 with KSHIFT=21, V8/Q8 & 0xff00ff00 with 1.09039x)
+        const float vs = blk == 2 ? (p.vs * ((KVRND && !K8) ? 1.09039f : 1.f)) : 1.f;
         const bool scaleV = (blk == 2 && vs != 1.f);
         const uint32_t vsH = scaleV ? packH(vs, vs) : 0x3c003c00u;
         const bool qh = (!K8 && blk == 0 && sQhs > 0.f);
-        const uint32_t qhH = qh ? packH(sQhs, sQhs) : 0x3c003c00u;
+        const float qhsEff = (KVRND && !K8) ? (sQhs * 1.09039f) : sQhs;
+        const uint32_t qhH = qh ? packH(qhsEff, qhsEff) : 0x3c003c00u;
         auto xformW = [&](uint32_t w) -> uint32_t {
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
-          if constexpr (KVRND && !K8 && blk == 1) return kvRndConst<7>(w);
-          else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<8>(w);
-          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<8>(w);
+          if constexpr (KVRND && !K8 && blk == 1) return w & 0xff80ff80u;
+          else if constexpr (KVRND && !K8 && blk == 2) return w & 0xff00ff00u;
+          else if constexpr (KVRND && !K8 && blk == 0) return w & 0xff00ff00u;
           else return w;
         };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -4258,6 +4262,7 @@ struct ParamsTT16_3 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
   const float *ob, *gb, *mask;
   int L, Lp, tilesRow, tiles;
+  uint8_t ptrimBits = 0;     // (#1171: 16a2 PTRIM16 1-AND dropped-bit count 3..6)
 };
 
 #if LF_GIN90
@@ -4325,7 +4330,7 @@ __device__ __forceinline__ void tt16FenceR16(uint32_t (&a)[16]) {
 }
 #endif
 
-template <bool PTRIM = false, bool HACC = false>
+template <bool PTRIM = false, bool HACC = false, bool LNTR = false>
 __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __grid_constant__ ParamsTT16_3 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -4473,10 +4478,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(zs::lo(srcP[ks][0]), rA, mArA), fmaf(zs::hi(srcP[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(zs::lo(srcP[ks][1]), rB, mBrB), fmaf(zs::hi(srcP[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(zs::lo(srcP[ks][2]), rA, mArA), fmaf(zs::hi(srcP[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(zs::lo(srcP[ks][3]), rB, mBrB), fmaf(zs::hi(srcP[ks][3]), rB, mBrB));
+            af[ks][0] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+            af[ks][1] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+            af[ks][2] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(srcP[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+            af[ks][3] = lnTr16<LNTR>(packH(fmaf(zs::lo(srcP[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(srcP[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -4573,10 +4578,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+            af[ks][0] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(bfhi(af[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+            af[ks][1] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(bfhi(af[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+            af[ks][2] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(bfhi(af[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+            af[ks][3] = lnTr16<LNTR>(packH(fmaf(bflo(af[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(bfhi(af[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -4697,7 +4702,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+        const uint8_t ptB = PTRIM ? p.ptrimBits : 0u;
+        const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
+        const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
+        const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
           uint32_t tv, r;
@@ -4712,9 +4720,8 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
           if constexpr (PTRIM) {
-            // #734b: t3 half-up on magnitude (4 kept bf16 fraction bits), guarded for finite FP16-derived BF16 (keeps nonfinites nonfinite and preserves signed zero)
-            const uint32_t dA = (pA[m] ^ (pA[m] >> 1)) & 0x20002000u; pA[m] = (pA[m] + (dA >> 11)) & 0xfff8fff8u;
-            const uint32_t dB = (pB[m] ^ (pB[m] >> 1)) & 0x20002000u; pB[m] = (pB[m] + (dB >> 11)) & 0xfff8fff8u;
+            pA[m] &= ptMask;
+            pB[m] &= ptMask;
           }
         }
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
@@ -4814,16 +4821,29 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
+  p.ptrimBits = pTrim16Bits(L);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pTrim16On(L)) {
     if (tt16HaccOn()) {
+      if (lnTrim16On(L)) {
+        static LF_TLS bool attrPHL = false;
+        if (!attrPHL) { smemAttrNamed((toutgTin90K16_3WG<true, true, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<PTRIM,HACC,LNTR>"); attrPHL = true; }
+        trunkPdlLaunch<1>((toutgTin90K16_3WG<true, true, true>), dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+      } else {
       static LF_TLS bool attrPH = false;
       if (!attrPH) { smemAttrNamed((toutgTin90K16_3WG<true, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<PTRIM,HACC>"); attrPH = true; }
       trunkPdlLaunch<1>((toutgTin90K16_3WG<true, true>), dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+      }
     } else {
+      if (lnTrim16On(L)) {
+        static LF_TLS bool attrPL = false;
+        if (!attrPL) { smemAttrNamed((toutgTin90K16_3WG<true, false, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<PTRIM,LNTR>"); attrPL = true; }
+        trunkPdlLaunch<1>((toutgTin90K16_3WG<true, false, true>), dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+      } else {
       static LF_TLS bool attrP = false;
       if (!attrP) { smemAttrNamed((toutgTin90K16_3WG<true, false>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<PTRIM>"); attrP = true; }
       trunkPdlLaunch<1>((toutgTin90K16_3WG<true, false>), dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+      }
     }
   } else {
     static LF_TLS bool attr = false;
@@ -4845,6 +4865,7 @@ struct ParamsTT16P8 {
   const float *ob, *gb, *mask, *dEpsScaled;
   float* dAmax;
   int L, Lp, tilesRow, tiles;
+  uint8_t ptrimBits = 0;
 };
 
 template <int PROD_MODE>
@@ -5128,7 +5149,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+        const uint8_t ptB = p.ptrimBits;
+        const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
+        const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
+        const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
           uint32_t tv, r;
@@ -5142,8 +5166,8 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
         for (int m = 0; m < 4; ++m) {
           pA[m] = gate2H(hacc[2 * m], hacc[2 * (m + 4)], hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
-          const uint32_t dA = (pA[m] ^ (pA[m] >> 1)) & 0x20002000u; pA[m] = (pA[m] + (dA >> 11)) & 0xfff8fff8u;
-          const uint32_t dB = (pB[m] ^ (pB[m] >> 1)) & 0x20002000u; pB[m] = (pB[m] + (dB >> 11)) & 0xfff8fff8u;
+          pA[m] &= ptMask;
+          pB[m] &= ptMask;
         }
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
         const uint32_t at = uXY + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ (ch & 7u)) << 4);
@@ -5235,6 +5259,7 @@ inline bool runGatedTin16_3WgPb8(const __nv_bfloat16* prodT, const float* gc, co
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask; p.dAmax = PROD_P8.dAmax; p.dEpsScaled = PROD_P8.dEpsScaled;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
+  p.ptrimBits = pTrim16Bits(L);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned gr = (unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms);
   if (PROD_P8.mode == 2) {

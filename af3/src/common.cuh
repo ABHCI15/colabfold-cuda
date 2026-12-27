@@ -2861,6 +2861,40 @@ inline bool pTrim16On(int n) {
   static const bool on = !(getenv("AF3_PTRIM16") && !atoi(getenv("AF3_PTRIM16")));
   return on && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
+// (#1171) 16a2 PTRIM16 1-op scaled truncation on BF16 triangle planes (tin90K / toutgTin90K16_3WG / toutgTin90K16_3WgPb8):
+// AF3_PTRIM16_T in 3..6 (default 6 = 1 kept bf16 mantissa bit, & 0xffc0ffc0u, 1.1815x; 5 = 2 bits 1.0904x; 4 = 3 bits 1.045x; 3 = 4 bits 1.022x).
+// 1-op AND cannot carry or turn NaN/Inf finite; LN_c absorbs any common residual gain.
+inline uint8_t pTrim16Bits(int n) {
+  static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 6;
+  return pTrim16On(n) ? (uint8_t)t : 0u;
+}
+// LNTRIM16 (#1150: claude's pricing form, Fable's retest and switch; level 2, 16-bit pair stack only): the layer-norm rows and SwiGLU rows
+// that the pair kernels hand to their f16 products as the A operand keep 10 - T mantissa bits. Products and sums are unchanged f16 x f16;
+// fewer one-bits in the operand at the power cap. Form: TRUNCATION in magnitude (one AND a word: NaN stays NaN, Inf stays Inf, nothing
+// can be rounded up into a nonfinite, zero stays zero) with its mean gain put back for free: the row's scale and offset (or SwiGLU's
+// 0.5) are multiplied by LNS = 1 + d / 1.442695, d = (2^T - 1) / 2^11 the mean truncated fraction of a binade and 1.442695 = 1 / ln 2
+// the mean mantissa of a log-uniform value (analytic, no data; simulated gain .9995 and error within 5 pct of round-to-nearest at T 5).
+// Only forms whose scale folds are trimmed (folded LNs and SwiGLU; the gamma / beta forms, which no level-2 instance runs, are left).
+// Dispatched via a template bool (no cost when off): LNTR in tin90K, toutgTin90K16_3WG, goutTrans3F16K (AF3_LNTRIM16=0 off).
+// The LN rows of toutGin90K and goutgGin90K are NOT trimmed: measured slower there (GH200 #2, +.06..+.46 pct of the trunk).
+// Compile-time T = AF3_LNTRIM16_T (default 5).
+#ifndef AF3_LNTRIM16_T
+#define AF3_LNTRIM16_T 5
+#endif
+inline bool lnTrim16On(int n) {
+  static const bool on = !(getenv("AF3_LNTRIM16") && !atoi(getenv("AF3_LNTRIM16")));
+  return on && AF3_LNTRIM16_T > 0 && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+}
+template <bool ON>
+__device__ __forceinline__ uint32_t lnTr16(uint32_t w) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;
+  else { constexpr uint32_t m = (0xffffu << AF3_LNTRIM16_T) & 0xffffu; return w & (m | (m << 16)); }
+}
+template <bool ON>
+__device__ __forceinline__ float lnS(float v) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return v;
+  else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
+}
 // (#1163) 8a2 QKV8 analytic scaled truncation on E4M3 Q/K/V at toutGin90K / goutgGin90K (1-op mask + hoisted prescale):
 // mode 1 (default): Q=E4M1 (1.14x & 0xfc), K=E4M2 (1.045x & 0xfe), V=E4M0 (1.33x & 0xf8);
 // mode 2: Q=E4M1, K=E4M2, V=E4M1 (1.14x & 0xfc); mode 3: Q=E4M1, K=E4M1, V=E4M1; mode 0: off.

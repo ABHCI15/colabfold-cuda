@@ -1731,7 +1731,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
         if constexpr (!K8 && blk == 0) {
           if (p.q8_16) {
-            const uint32_t scH = packH(p.qhs, p.qhs);
+            const float q8s16 = (KVRND ? (p.qhs * 1.1377f) : p.qhs);
+            const uint32_t scH = packH(q8s16, q8s16);
             const uint32_t sw = (uint32_t)(rl & 7);
             const bool pkQ = p.qPk && !(EDGE && isEdge);
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
@@ -1747,6 +1748,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               ov1 |= (h1 & 0x7c007c00u) + 0x04000400u;
               asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
               asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
+              if constexpr (KVRND) { e0 &= (uint16_t)0xfcfcu; e1 &= (uint16_t)0xfcfcu; }
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
             }
@@ -1790,21 +1792,24 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
         // !K8 (16a2 HACC16) or K8 EDGE/!v8t fallback for blk == 2
+        // (#1170: 1-op scaled truncation for KVRND16: K7 & 0xff80ff80 with KSHIFT=21, V8/Q8 & 0xff00ff00 with 1.09039x)
         const bool qh = !K8 && blk == 0 && p.qhs > 0.f;
-        const uint32_t qhsH = qh ? packH(p.qhs, p.qhs) : 0x3c003c00u;
-        const bool vsOn = blk == 2 && p.vs != 1.f;
-        const uint32_t vsH = vsOn ? packH(p.vs, p.vs) : 0x3c003c00u;
+        const float qhsEff = (!K8 && KVRND) ? (p.qhs * 1.09039f) : p.qhs;
+        const uint32_t qhsH = qh ? packH(qhsEff, qhsEff) : 0x3c003c00u;
+        const float vsEff = (blk == 2) ? (p.vs * ((!K8 && KVRND) ? 1.09039f : 1.f)) : 1.f;
+        const bool vsOn = blk == 2 && vsEff != 1.f;
+        const uint32_t vsH = vsOn ? packH(vsEff, vsEff) : 0x3c003c00u;
         auto xformH = [&](uint32_t w) -> uint32_t {
           if constexpr (blk == 0) {
             if (qh) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhsH));
-            if constexpr (!K8 && KVRND) return kvRndConst<8>(w);
+            if constexpr (!K8 && KVRND) return w & 0xff00ff00u;
             return w;
           } else if constexpr (blk == 1) {
-            if constexpr (!K8 && KVRND) return kvRndConst<7>(w);
+            if constexpr (!K8 && KVRND) return w & 0xff80ff80u;
             else return w;
           } else {
             if (vsOn) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
-            if constexpr (!K8 && KVRND) return kvRndConst<8>(w);
+            if constexpr (!K8 && KVRND) return w & 0xff00ff00u;
             else return w;
           }
         };
@@ -2047,6 +2052,7 @@ inline bool kShiftBigWindow(int n) {     // (#836: the 16-bit K shift is above i
 inline float qkvKShift(int n, bool haccPlan) {
   static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
   static const float c16 = kshiftEnv("AF3_KSHIFT16", 4.f, 32.f), c8 = kshiftEnv("AF3_KSHIFT8");
+  static const bool setBig = getenv("AF3_KSHIFT16_BIG") != nullptr;
   static const float big = kshiftEnv("AF3_KSHIFT16_BIG", 22.f, 32.f);
   static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 577;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
@@ -2055,7 +2061,9 @@ inline float qkvKShift(int n, bool haccPlan) {
   // (claude #836) ...and only for jobs of standard protein: c = 22 leaves the range guard ~1.9x of room and a ligand's logits use it up - all
   // five ligand complexes of 1,136..1,327 tokens tried ran their first pass AND then the whole trunk again (GH200 16a2, one seed, R10 S5,
   // total 8.7..17.5 s -> 6.0..8.6 s with c = 4, 0 redos; the shift itself is worth ~0.4% of the trunk). fl90::KSHIFT_SMALL, by the driver
-  return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan && !fl90::KSHIFT_SMALL ? big : c16)) * (1.f / 32.f);
+  // (#1170, ChatGPT: with 1-AND K7 truncation, c=21 gives identical centered values up to a softmax-cancelling -2 offset with 27% fewer bit toggles)
+  const float bigEff = setBig ? big : (kvRnd16On(n) ? 21.f : 22.f);
+  return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan && !fl90::KSHIFT_SMALL ? bigEff : c16)) * (1.f / 32.f);
 }
 // V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the
 // flash's larger product, P [V | 1], sees a positive narrow-range B operand too. The softmax weights sum to 1, so the output is

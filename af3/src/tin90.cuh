@@ -52,6 +52,7 @@ struct Params {
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;           // (opus: the 16-bit planes' gated product in packed bf16x2 - AF3_TIN_PK, default on)
+  uint8_t ptrimBits = 0;     // (#1171: 16a2 PTRIM16 1-AND dropped-bit count 3..6; fits in existing padding)
   // (opus, LNH: the single track's pair logits of the block before - LN(pair) W_lnh, 16 heads, f32 head-major [16][stride] - off
   // this kernel's own normalised rows: the zero-sum fold's (z + 1/4) fragments against the lnh weight folded the same way, lnhPacked.
   // The three-warpgroup folded forms only; null: none)
@@ -186,7 +187,7 @@ struct ParamsI8 : Params {};   // (a tag; the two pointers travel in gamma and b
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false, bool HALF_G = false, bool E8 = false, bool PTRIM = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false, bool HALF_G = false, bool E8 = false, bool PTRIM = false, bool LNTR = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -404,10 +405,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         } else {
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          fa[ks][0] = packH(fmaf(zs::lo(fa[ks][0]), rA, mArA), fmaf(zs::hi(fa[ks][0]), rA, mArA));
-          fa[ks][1] = packH(fmaf(zs::lo(fa[ks][1]), rB, mBrB), fmaf(zs::hi(fa[ks][1]), rB, mBrB));
-          fa[ks][2] = packH(fmaf(zs::lo(fa[ks][2]), rA, mArA), fmaf(zs::hi(fa[ks][2]), rA, mArA));
-          fa[ks][3] = packH(fmaf(zs::lo(fa[ks][3]), rB, mBrB), fmaf(zs::hi(fa[ks][3]), rB, mBrB));
+          fa[ks][0] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(fa[ks][0]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+          fa[ks][1] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][1]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
+          fa[ks][2] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA)), fmaf(zs::hi(fa[ks][2]), lnS<LNTR>(rA), lnS<LNTR>(mArA))));
+          fa[ks][3] = lnTr16<LNTR>(packH(fmaf(zs::lo(fa[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB)), fmaf(zs::hi(fa[ks][3]), lnS<LNTR>(rB), lnS<LNTR>(mBrB))));
         }
         }
       } else {
@@ -743,7 +744,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             barSync(1 + wg);
           }
           const uint32_t mrow = lane & 7, mch = mrow >> 1;
-          const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+          const uint8_t ptB = (PTRIM && !F16OUT) ? p.ptrimBits : 0u;
+          const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
+          const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
+          const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
           uint32_t pA[4], pB[4];
           auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
             uint32_t h, t, r;
@@ -762,9 +766,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             pA[m] = gate2H(acc[2 * nb],     acc[2 * ng],     hmA);
             pB[m] = gate2H(acc[2 * nb + 1], acc[2 * ng + 1], hmB);
             if constexpr (PTRIM && !F16OUT) {
-              // #734b: t3 half-up on magnitude (4 kept bf16 fraction bits), guarded for finite FP16-derived BF16 (keeps nonfinites nonfinite and preserves signed zero)
-              const uint32_t dA = (pA[m] ^ (pA[m] >> 1)) & 0x20002000u; pA[m] = (pA[m] + (dA >> 11)) & 0xfff8fff8u;
-              const uint32_t dB = (pB[m] ^ (pB[m] >> 1)) & 0x20002000u; pB[m] = (pB[m] + (dB >> 11)) & 0xfff8fff8u;
+              // (#1171: 1-op magnitude truncation; nonfinites stay nonfinite, LN_c absorbs any common gain)
+              pA[m] &= ptMask;
+              pB[m] &= ptMask;
             }
           }
           // (#1155: the odd rows of a stored 8 x 8 piece go to the neighbour piece's place - its data are m ^ 1's - so that the
@@ -1417,6 +1421,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     p.tiles = L * p.tilesRow;
   }
   p.pk = pk;
+  p.ptrimBits = pTrim16Bits(L);
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
   p.pdlTrig = trig;
   static const int shiftEnv = getenv("AF3_TIN_SHIFT") ? atoi(getenv("AF3_TIN_SHIFT")) : -1;
@@ -1459,9 +1464,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
           if (wroteHalf) *wroteHalf = true;
         } else if (pk && useHalfG16) {
           if (pTrim16On(L)) {
+            if (lnTrim16On(L)) {
+              static LF_TLS bool attr3ef64hgPL = false;
+              if (!attr3ef64hgPL) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true, false, true, true>), (size_t)SM3, "tin90K<edge,P16,hacc,hg,PTRIM,LNTR>"); attr3ef64hgPL = true; }
+              trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true, false, true, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+            } else {
             static LF_TLS bool attr3ef64hgP = false;
             if (!attr3ef64hgP) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true, false, true>), (size_t)SM3, "tin90K<edge,P16,hacc,hg,PTRIM>"); attr3ef64hgP = true; }
             trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true, false, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+            }
           } else {
             static LF_TLS bool attr3ef64hg = false;
             if (!attr3ef64hg) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true>), (size_t)SM3, "tin90K<edge,P16,hacc,hg>"); attr3ef64hg = true; }
@@ -1506,9 +1517,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
         if (wroteHalf) *wroteHalf = true;
       } else if (pk && useHalfG16) {
         if (pTrim16On(L)) {
+          if (lnTrim16On(L)) {
+            static LF_TLS bool attr3f64hgPL = false;
+            if (!attr3f64hgPL) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true, false, true, true>), (size_t)SM3, "tin90K<P16,hacc,hg,PTRIM,LNTR>"); attr3f64hgPL = true; }
+            trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true, false, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+          } else {
           static LF_TLS bool attr3f64hgP = false;
           if (!attr3f64hgP) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true, false, true>), (size_t)SM3, "tin90K<P16,hacc,hg,PTRIM>"); attr3f64hgP = true; }
           trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true, false, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+          }
         } else {
           static LF_TLS bool attr3f64hg = false;
           if (!attr3f64hg) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true>), (size_t)SM3, "tin90K<P16,hacc,hg>"); attr3f64hg = true; }
