@@ -4164,8 +4164,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
     }
     mxA = fmaxf(mxA, __shfl_xor_sync(~0u, mxA, 1)); mxA = fmaxf(mxA, __shfl_xor_sync(~0u, mxA, 2));
     mxB = fmaxf(mxB, __shfl_xor_sync(~0u, mxB, 1)); mxB = fmaxf(mxB, __shfl_xor_sync(~0u, mxB, 2));
-    const float scA = mxA > 1e-6f ? (448.f / mxA) : 1.f;
-    const float scB = mxB > 1e-6f ? (448.f / mxB) : 1.f;
+    // (held to f16's largest: the products below are f16, and an Inf scale makes a small row's channels +-448 and its zeros NaN)
+    const float scA = mxA > 1e-6f ? fminf(448.f / mxA, 65504.f) : 1.f;
+    const float scB = mxB > 1e-6f ? fminf(448.f / mxB, 65504.f) : 1.f;
     const float invA = 1.f / scA, invB = 1.f / scB;
     const uint32_t scA2 = packH(scA, scA), scB2 = packH(scB, scB);
     uint32_t af8[4][4];

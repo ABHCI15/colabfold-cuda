@@ -2008,7 +2008,8 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
         const uint32_t peak16 = max(max(rmxA2[0][sm], rmxA2[1][sm]), rmxA2[2][sm]);
         const uint16_t p16 = (uint16_t)peak16;
         const float rowMax = __half2float(*reinterpret_cast<const half*>(&p16));
-        const float sc = (peak16 >= 0x7c00u) ? NAN : ((rowMax > 1e-6f) ? (416.f / rowMax) : 1.f);
+        // (held to f16's largest: scH2 is f16, and an Inf scale makes a small row's channels +-448 and its zeros NaN)
+        const float sc = (peak16 >= 0x7c00u) ? NAN : ((rowMax > 1e-6f) ? fminf(416.f / rowMax, 65504.f) : 1.f);
         if (threadIdx.x == 0) dualSc[(size_t)sm * period + token] = 1.f / sc;
         const __half2 scH2 = __float2half2_rn(sc);
         const size_t base = ((size_t)sm * period + token) * 768 + c;
