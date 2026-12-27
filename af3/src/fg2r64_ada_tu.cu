@@ -177,7 +177,8 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
 
   const uint32_t kRgOff = (uint32_t)(rg * 2 * KV_BYTES);
   const uint32_t bStOff = (uint32_t)(RR * 2 * KV_BYTES);
-  const half* kvCur[KV_PER];
+  // Padded lanes and the last advance can run past the allocation. Keep element offsets until the copy.
+  size_t kvCur[KV_PER];
   uint32_t kvSm[KV_PER];
   int kvJ[KV_PER];
 #pragma unroll
@@ -185,9 +186,9 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
     const int u = k * NTR + tr, jj = u >> 3, c8 = u & 7;
     kvJ[k] = jj;
     kvSm[k] = kRgOff + kv64Off(jj, c8);
-    kvCur[k] = base + (size_t)jj * posStride + Wd + c8 * 8;
+    kvCur[k] = (size_t)jj * posStride + Wd + c8 * 8;
   }
-  const half* bCur[B_PER];
+  size_t bCur[B_PER];
   uint32_t bSm[B_PER];
   int bC[B_PER];
   bool bRow[B_PER];
@@ -197,7 +198,7 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
     bRow[k] = (i < n);
     bC[k] = c8 * 8;
     bSm[k] = bStOff + b32Off(qi, c8);
-    bCur[k] = biasHead + (size_t)(bRow[k] ? i : 0) * biasStride + c8 * 8;
+    bCur[k] = (size_t)i * biasStride + c8 * 8;
   }
   const size_t kvStep = (size_t)BK * posStride;
 
@@ -206,13 +207,14 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
 #pragma unroll
     for (int k = 0; k < KV_PER; ++k) {
       const uint32_t dst = stBase + kvSm[k];
-      cp16u(dst, kvCur[k], true);
-      cp16u(dst + (uint32_t)KV_BYTES, kvCur[k] + Wd, true);
+      const half* src = base + kvCur[k];
+      cp16u(dst, src, true);
+      cp16u(dst + (uint32_t)KV_BYTES, src + Wd, true);
       kvCur[k] += kvStep;
     }
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
-      cp16u(stBase + bSm[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
+      cp16u(stBase + bSm[k], biasHead + (bRow[k] ? bCur[k] : 0), bRow[k]);
       bCur[k] += BK;
     }
     cpCommit();
@@ -222,7 +224,7 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
 #pragma unroll
     for (int k = 0; k < KV_PER; ++k) {
       const bool ok = (j0 + kvJ[k] < n);
-      const half* src = ok ? kvCur[k] : base;
+      const half* src = base + (ok ? kvCur[k] : 0);
       const uint32_t dst = stBase + kvSm[k];
       cp16u(dst, src, ok);
       cp16u(dst + (uint32_t)KV_BYTES, src + Wd, ok);
@@ -230,7 +232,7 @@ fg2r64Ada16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int b
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
       const bool ok = bRow[k] && (j0 + bC[k] < n);
-      cp16u(stBase + bSm[k], ok ? bCur[k] : biasHead, ok);
+      cp16u(stBase + bSm[k], biasHead + (ok ? bCur[k] : 0), ok);
     }
     cpCommit();
   };
@@ -575,10 +577,11 @@ fg2r64AdaF32WideK(const half* __restrict__ qkvg, const half* __restrict__ bias, 
 
   const uint32_t bStOff = (uint32_t)(2 * KV_BYTES);
   const uint32_t kvSm0 = kv64Off(tid >> 3, tid & 7);
-  const half* kvCur0 = base + (size_t)(tid >> 3) * posStride + Wd + (tid & 7) * 8;
+  // Advance element offsets, including for the lanes masked out on the last tile.
+  size_t kvCur0 = (size_t)(tid >> 3) * posStride + Wd + (tid & 7) * 8;
   const size_t kvHalfStep = (size_t)16 * posStride;
   const uint32_t bSm0 = bStOff + b32Off(tid >> 2, tid & 3);
-  const half* bCur0 = biasHead + (size_t)(q0 + (tid >> 2)) * biasStride + (tid & 3) * 8;
+  size_t bCur0 = (size_t)(q0 + (tid >> 2)) * biasStride + (tid & 3) * 8;
   const size_t bSliceStep = (size_t)32 * biasStride;
   uint32_t bRowMask = 0u;
 #pragma unroll
@@ -591,7 +594,7 @@ fg2r64AdaF32WideK(const half* __restrict__ qkvg, const half* __restrict__ bias, 
     const uint32_t stBase = sb + (st ? (uint32_t)STAGE : 0u);
 #pragma unroll
     for (int k = 0; k < KV_PER; ++k) {
-      const half* src = kvCur0 + (size_t)k * kvHalfStep;
+      const half* src = base + (kvCur0 + (size_t)k * kvHalfStep);
       const uint32_t dst = stBase + kvSm0 + (uint32_t)(k * 2048);
       cp16u(dst, src, true);
       cp16u(dst + (uint32_t)KV_BYTES, src + Wd, true);
@@ -600,7 +603,7 @@ fg2r64AdaF32WideK(const half* __restrict__ qkvg, const half* __restrict__ bias, 
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
       const bool ok = (bRowMask >> k) & 1u;
-      cp16u(stBase + bSm0 + (uint32_t)(k * 2048), ok ? (bCur0 + (size_t)k * bSliceStep) : biasHead, ok);
+      cp16u(stBase + bSm0 + (uint32_t)(k * 2048), biasHead + (ok ? bCur0 + (size_t)k * bSliceStep : 0), ok);
     }
     bCur0 += BK;
     cpCommit();
@@ -611,7 +614,7 @@ fg2r64AdaF32WideK(const half* __restrict__ qkvg, const half* __restrict__ bias, 
 #pragma unroll
     for (int k = 0; k < KV_PER; ++k) {
       const bool ok = (j0 + jj0 + k * 16 < n);
-      const half* src = ok ? (kvCur0 + (size_t)k * kvHalfStep) : base;
+      const half* src = base + (ok ? kvCur0 + (size_t)k * kvHalfStep : 0);
       const uint32_t dst = stBase + kvSm0 + (uint32_t)(k * 2048);
       cp16u(dst, src, ok);
       cp16u(dst + (uint32_t)KV_BYTES, src + Wd, ok);
@@ -620,7 +623,7 @@ fg2r64AdaF32WideK(const half* __restrict__ qkvg, const half* __restrict__ bias, 
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
       const bool ok = (((bRowMask >> k) & 1u) != 0u) && (j0 + bc < n);
-      cp16u(stBase + bSm0 + (uint32_t)(k * 2048), ok ? (bCur0 + (size_t)k * bSliceStep) : biasHead, ok);
+      cp16u(stBase + bSm0 + (uint32_t)(k * 2048), biasHead + (ok ? bCur0 + (size_t)k * bSliceStep : 0), ok);
     }
     cpCommit();
   };
