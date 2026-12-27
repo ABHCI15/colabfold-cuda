@@ -1,4 +1,5 @@
 #pragma once
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #ifndef LF_FL400_Q6FOLD_EXACT
@@ -6,6 +7,9 @@
 #endif
 #ifndef LF_FL400_Q6FOLD_E8
 #define LF_FL400_Q6FOLD_E8 0
+#endif
+#ifndef LF_FLASH90_GATED_SHORT
+#define LF_FLASH90_GATED_SHORT 1
 #endif
 
 namespace fl90 {
@@ -34,4 +38,8 @@ void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CU
                             int sms, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTail8TU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
                              int sms, cudaStream_t stream, bool usePdl);
+bool launchShortGated32TU(bool e8, int outKind, const half* qkvg, const half* bias, int stride,
+                          void* out, int n, int heads, size_t rows, float scale,
+                          size_t ors, size_t ops, float outSc, int sms,
+                          cudaStream_t stream, bool usePdl);
 }  // namespace fl90
