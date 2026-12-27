@@ -17,6 +17,9 @@
 #ifndef LF_AF2_MSATR90_FP8
 #define LF_AF2_MSATR90_FP8 1
 #endif
+#ifndef LF_AF2_MSATR_PIPE
+#define LF_AF2_MSATR_PIPE 1
+#endif
 
 namespace msatr90f8 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -29,9 +32,15 @@ constexpr int C = 256, I = 1024, BM = 128, BH = 128, NHC = I / BH, KS = C / 32;
 constexpr int NCWG = 2, NTHR = 128 * (NCWG + 1);
 constexpr int SLOT = 32768, NSLOT = 4;                     // W1 slice [128 n][256 k] e4m3 or W2 slice [256 n][128 k] e4m3: 32 KB
 constexpr int X_BYTES = BM * C;                            // xn8 tile: 2 slabs of [128 rows][128 ch] e4m3, 128B swizzled (32 KB)
+#if LF_AF2_MSATR_PIPE
+constexpr int MLD = 136, M_WARP = 8 * MLD * 2;             // warp epilogue residual buffer: [8 rows][128 cols] bf16, padded to 136
+constexpr int B1_BYTES = I * 4, B2_BYTES = C * 4;          // cached b1 * MID_SCALE (4 KB) and b2 (1 KB)
+constexpr int SMEM = X_BYTES + NSLOT * SLOT + 8 * M_WARP + B1_BYTES + B2_BYTES + 128;
+#else
 constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;     // warp epilogue staging: [16 rows][32 cols] f32
 constexpr int B1_BYTES = I * 4, B2_BYTES = C * 4;          // cached b1 * MID_SCALE (4 KB) and b2 (1 KB)
 constexpr int SMEM = X_BYTES + NSLOT * SLOT + 8 * STG_WARP + B1_BYTES + B2_BYTES + 128;
+#endif
 static_assert(SMEM <= 232448, "msatr90f8 shared memory");
 
 struct Params {
@@ -70,6 +79,7 @@ template <int N> MTF8_DEVI void regsDec() { asm volatile("setmaxnreg.dec.sync.al
 MTF8_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 MTF8_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 MTF8_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
+MTF8_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 template <int N> MTF8_DEVI void fenceF(float (&a)[N]) {
 #pragma unroll
   for (int i = 0; i < N; ++i) asm volatile("" : "+f"(a[i]) :: "memory");
@@ -194,8 +204,13 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant_
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
   uint8_t* sW = smem + X_BYTES;
+#if LF_AF2_MSATR_PIPE
+  __nv_bfloat16* sMsa = reinterpret_cast<__nv_bfloat16*>(sW + NSLOT * SLOT);
+  float* sB1 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(sMsa) + 8 * M_WARP);
+#else
   float* sStg = reinterpret_cast<float*>(sW + NSLOT * SLOT);
   float* sB1 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(sStg) + 8 * STG_WARP);
+#endif
   float* sB2 = sB1 + I;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sB2 + C);
   uint64_t *wFull = bars, *wEmpty = bars + NSLOT, *xFull = bars + 2 * NSLOT, *xEmpty = xFull + 1;
@@ -246,6 +261,119 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant_
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const uint32_t sWu = su(sW);
   const uint64_t dxa = desc(su(sX) + (uint32_t)(cw * 8192));
+#if LF_AF2_MSATR_PIPE
+  __nv_bfloat16* sM = sMsa + (cw * 4 + wiw) * (8 * MLD);
+  const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
+  uint32_t w = 0;
+  for (int t = 0; t < nIter; ++t) {
+    const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * BM;
+    float out[128], a0[32], a1[32];
+    uint32_t hf8[2][2][4];
+#pragma unroll
+    for (int e = 0; e < 128; ++e) out[e] = 0.f;
+    fenceF(out);
+    barWait(xFull, t & 1);
+    auto runSlice = [&](int j, auto hasPrevTag) __attribute__((always_inline)) {
+      constexpr bool HAS_PREV = decltype(hasPrevTag)::value;
+      const int s1 = w % NSLOT, s2 = (w + 1) % NSLOT;
+      const uint32_t ph1 = (w / NSLOT) & 1, ph2 = ((w + 1) / NSLOT) & 1;
+      const int sPrev = (w - 1) % NSLOT;
+      w += 2;
+      barWait(wFull + s1, ph1);
+      wgFence();
+      upChainE8_64(a0, dxa, desc(sWu + s1 * SLOT));
+      wgCommit();
+      if constexpr (HAS_PREV) {
+        wgWait1();
+        fenceR4(hf8[1][0]); fenceR4(hf8[1][1]);
+        __syncwarp();
+        if (lane == 0) barArrive(wEmpty + sPrev);
+      }
+      wgFence();
+      upChainE8_64(a1, dxa, desc(sWu + s1 * SLOT + 8192));
+      wgCommit();
+      wgWait1();
+      fenceF(a0);
+      quantHalf(hf8[0], a0, sB1, BH * j, q, p.s1m);
+      barWait(wFull + s2, ph2);
+      const uint64_t d3 = desc(sWu + s2 * SLOT);
+      const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
+      wgFence();
+      mmaDownE8<0>(out, hf8[0][0], lo, hi);
+      mmaDownE8<32>(out, hf8[0][1], lo, hi);
+      wgCommit();
+      wgWait1();
+      fenceF(a1);
+      __syncwarp();
+      if (lane == 0) barArrive(wEmpty + s1);
+      if (j == NHC - 1) {
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+        if (wiw == 0 && lane == 0) barArrive(xEmpty);
+      }
+      quantHalf(hf8[1], a1, sB1, BH * j + 64, q, p.s1m);
+      wgFence();
+      mmaDownE8<64>(out, hf8[1][0], lo, hi);
+      mmaDownE8<96>(out, hf8[1][1], lo, hi);
+      wgCommit();
+      wgWait1();
+      fenceR4(hf8[0][0]); fenceR4(hf8[0][1]);
+    };
+    runSlice(0, std::integral_constant<bool, false>{});
+#pragma unroll 1
+    for (int j = 1; j < NHC; ++j) {
+      runSlice(j, std::integral_constant<bool, true>{});
+    }
+    const long long rowBase = row0 + 64 * cw + 16 * wiw;
+    const int remRows = (int)min(16ll, max(0ll, p.rows - rowBase));
+    {
+      const __nv_bfloat16* src0 = p.msa + (size_t)rowBase * C + cpCol;
+#pragma unroll
+      for (int r2 = 0; r2 < 8; r2 += 2) {
+        const int rl = r2 + cpRow;
+        if (rl < remRows)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(src0 + (size_t)rl * C) : "memory");
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+    wgWait0();
+    fenceF(out);
+    fenceR4(hf8[1][0]); fenceR4(hf8[1][1]);
+    __syncwarp();
+    if (lane == 0) barArrive(wEmpty + (w - 1) % NSLOT);
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+      const int ch = pass >> 1, rh = pass & 1, cBase = ch * 128;
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      __syncwarp();
+      if (rh * 8 + g < remRows) {
+#pragma unroll
+        for (int c8 = 0; c8 < 16; ++c8) {
+          const int cc = ch * 16 + c8;
+          const int loc = 8 * c8 + 2 * q;
+          const float2 bv = *reinterpret_cast<const float2*>(sB2 + cBase + loc);
+          uint32_t* mp = reinterpret_cast<uint32_t*>(sM + g * MLD + loc);
+          const uint32_t xw = *mp;
+          *mp = packB(bflo(xw) + fmaf(out[4 * cc + 2 * rh + 0], p.s2, bv.x),
+                      bfhi(xw) + fmaf(out[4 * cc + 2 * rh + 1], p.s2, bv.y));
+        }
+      }
+      __syncwarp();
+      const int nCh = (pass + 1) >> 1, nRh = (pass + 1) & 1, nCBase = nCh * 128;
+      __nv_bfloat16* dstCur = p.msa + (size_t)(rowBase + rh * 8) * C + cBase + cpCol;
+      const __nv_bfloat16* srcNxt = p.msa + (size_t)(rowBase + nRh * 8) * C + nCBase + cpCol;
+#pragma unroll
+      for (int r2 = 0; r2 < 8; r2 += 2) {
+        const int rl = r2 + cpRow;
+        const uint4 ob = *reinterpret_cast<const uint4*>(sM + rl * MLD + cpCol);
+        if (pass < 3 && (nRh * 8 + rl) < remRows)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(srcNxt + (size_t)rl * C) : "memory");
+        if ((rh * 8 + rl) < remRows)
+          *reinterpret_cast<uint4*>(dstCur + (size_t)rl * C) = ob;
+      }
+      if (pass < 3) asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+  }
+#else
   float* stg = sStg + (cw * 4 + wiw) * (STG_WARP / 4);
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
@@ -331,6 +459,7 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant_
       __syncwarp();
     }
   }
+#endif
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -354,7 +483,7 @@ inline const uint8_t* w2PermOf(const uint8_t* w2wt) {
 inline void warm(const f8m::W& w2) { if (on() && w2.wt) w2PermOf(reinterpret_cast<const uint8_t*>(w2.wt)); }
 inline bool run(__nv_bfloat16* msa, const f8m::F8* xn8, size_t rows,
                 const f8m::W& w1, const f8m::W& w2, const float* b1, const float* b2) {
-  if (!on() || !xn8 || !w1.wt || !w2.wt || !b1 || !b2 || rows < (size_t)BM || rows > (size_t)0x7fffffff) return false;
+  if (!on() || !xn8 || !w1.wt || !w2.wt || !b1 || !b2 || rows < (size_t)BM || rows > (size_t)0x7fffffff || (((uintptr_t)msa & 15) != 0)) return false;
   Params p;
   const uint8_t* w1p = reinterpret_cast<const uint8_t*>(w1.wt);
   const uint8_t* w2p = w2PermOf(reinterpret_cast<const uint8_t*>(w2.wt));

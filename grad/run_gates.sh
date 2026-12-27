@@ -18,7 +18,12 @@ case "$SM$J" in *[!0-9a]*) echo "--sm= takes a compute capability (80, 90a) and 
 cd "$(dirname "$0")/.."   # (this repository's root)
 NV="nvcc -std=c++17 -arch=sm_$SM"
 fail=0
-run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst|HELD|DIFFER" || true; "$@" > /dev/null 2>&1 || fail=1; }
+run() {
+  echo "== $*"
+  "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst|HELD|DIFFER"
+  # A successful gate may print no matching lines. Check the gate's status directly.
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
+}
 # the builds run --jobs=<n> at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
 BL=$(mktemp -d)
