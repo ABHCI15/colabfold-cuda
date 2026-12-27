@@ -461,16 +461,33 @@ grep -Fq "[-L$CUDA_ABS]" "$SB5/bin/gxx.log" ||
 if grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
   echo "FAIL: expected direct g++ link, but nvcc linked cf-af3" >&2; exit 1
 fi
+# Unchanged repeat must satisfy the ordinary ready check without relinking.
+: > "$SB5/bin/gxx.log"
+: > "$SB5/bin/nvcc.log"
+( cd "$TMP" && PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=./CUDA Toolkit" af3 >/dev/null 2>&1 ) ||
+  { echo "FAIL: unchanged direct-link repeat failed" >&2; exit 1; }
+if grep -Fq 'cf-af3.building' "$SB5/bin/gxx.log" || grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
+  echo "FAIL: unchanged repeat should skip linking" >&2; exit 1
+fi
+# Static -> override (nvcc fallback) -> static transitions must invalidate the ordinary stamp without deleting cf-af3/.arch.
 for env_case in "NVCC_PREPEND_FLAGS=--cudart=shared" "NVCC_APPEND_FLAGS=-L/alt/lib" "NVCC_CCBIN=g++"; do
-  rm -f "$SB5/cf-af3" "$SB5/cf-af3.arch"
   : > "$SB5/bin/gxx.log"
   : > "$SB5/bin/nvcc.log"
-  env "$env_case" PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=$CUDA_SPACE" af3 >/dev/null 2>&1 ||
+  ( cd "$TMP" && env "$env_case" PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=./CUDA Toolkit" af3 >/dev/null 2>&1 ) ||
     { echo "FAIL: nvcc fallback failed for $env_case" >&2; exit 1; }
   grep -q 'cf-af3.building' "$SB5/bin/nvcc.log" ||
-    { echo "FAIL: expected nvcc fallback for $env_case" >&2; exit 1; }
+    { echo "FAIL: expected nvcc fallback for $env_case without deleting cf-af3" >&2; exit 1; }
   if grep -Fq 'cf-af3.building' "$SB5/bin/gxx.log"; then
     echo "FAIL: direct g++ link ran despite $env_case" >&2; exit 1
+  fi
+  : > "$SB5/bin/gxx.log"
+  : > "$SB5/bin/nvcc.log"
+  ( cd "$TMP" && PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=./CUDA Toolkit" af3 >/dev/null 2>&1 ) ||
+    { echo "FAIL: return to direct g++ link failed after $env_case" >&2; exit 1; }
+  grep -Fq 'cf-af3.building' "$SB5/bin/gxx.log" ||
+    { echo "FAIL: expected direct g++ relink after clearing $env_case" >&2; exit 1; }
+  if grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
+    echo "FAIL: nvcc linked after clearing $env_case" >&2; exit 1
   fi
 done
 
