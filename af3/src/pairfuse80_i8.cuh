@@ -31,6 +31,7 @@ typedef unsigned long long size_t;
 #endif
 #ifndef LF_PAIRFUSE80_I8_STANDALONE
 #include <map>
+#include <string>
 #include <tuple>
 #include <vector>
 #endif
@@ -565,6 +566,7 @@ __device__ __forceinline__ void pf8_fixupGinWarp(
     unsigned pi0, unsigned pj0, unsigned pi1, unsigned pj1,
     bool live0, bool live1, int lane) {
   const int tig = lane & 3;
+  const unsigned quadMask = 0xfu << (lane & ~3);
   const unsigned nu = (unsigned)n;
   auto fixOne = [&](size_t rIdx, size_t oIdx, unsigned pi, unsigned pj, bool isLive) {
     if (!isLive) return;
@@ -572,12 +574,12 @@ __device__ __forceinline__ void pf8_fixupGinWarp(
     float s = 0.f;
 #pragma unroll 1
     for (int k = 0; k < 32; ++k) s += __bfloat162float(pr[tig * 32 + k]);
-    s += __shfl_xor_sync(~0u, s, 1); s += __shfl_xor_sync(~0u, s, 2);
+    s += __shfl_xor_sync(quadMask, s, 1); s += __shfl_xor_sync(quadMask, s, 2);
     const float mean = s * (1.f / 128.f);
     float q = 0.f;
 #pragma unroll 1
     for (int k = 0; k < 32; ++k) { const float d = __bfloat162float(pr[tig * 32 + k]) - mean; q += d * d; }
-    q += __shfl_xor_sync(~0u, q, 1); q += __shfl_xor_sync(~0u, q, 2);
+    q += __shfl_xor_sync(quadMask, q, 1); q += __shfl_xor_sync(quadMask, q, 2);
     const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
 #pragma unroll 1
     for (int col = 0; col < NQ128; ++col) {
@@ -588,7 +590,7 @@ __device__ __forceinline__ void pf8_fixupGinWarp(
         const float xn = (__bfloat162float(pr[c]) - mean) * inv * __ldg(gLnScale + c) + __ldg(gLnOffset + c);
         acc += xn * __half2float(Wq[(size_t)c * NQ128 + col]);
       }
-      acc += __shfl_xor_sync(~0u, acc, 1); acc += __shfl_xor_sync(~0u, acc, 2);
+      acc += __shfl_xor_sync(quadMask, acc, 1); acc += __shfl_xor_sync(quadMask, acc, 2);
       if (tig == 0) {
         if (qb && col >= 384) acc += qb[col - 384];
         qkvgOut[oIdx * NQ128 + col] = __float2half(acc);
@@ -604,7 +606,7 @@ __device__ __forceinline__ void pf8_fixupGinWarp(
         const float xn = (__bfloat162float(pr[c]) - mean) * inv * __ldg(gLnScale + c) + __ldg(gLnOffset + c);
         acc += xn * __half2float(Wb[(size_t)c * 16 + hd]);
       }
-      acc += __shfl_xor_sync(~0u, acc, 1); acc += __shfl_xor_sync(~0u, acc, 2);
+      acc += __shfl_xor_sync(quadMask, acc, 1); acc += __shfl_xor_sync(quadMask, acc, 2);
       if (tig == 0) {
         half* d0 = biasOut + ((size_t)hd * nu + bi) * biasStride;
         d0[bj] = __float2half(acc * PF8_LOG2E);
@@ -626,12 +628,13 @@ __device__ __forceinline__ void pf8_fixupTransWarp(
     size_t pIdx0, size_t pIdx1, bool live0, bool live1,
     int warp, int lane, int I) {
   const int g = lane >> 2, tig = lane & 3;
+  const unsigned quadMask = 0xfu << (lane & ~3);
   auto fixOne = [&](size_t pIdx, int sr, bool isLive) {
     if (!isLive) return;
     float s = 0.f;
 #pragma unroll 1
     for (int k = 0; k < 32; ++k) s += __bfloat162float(Zmid[pf8_sw128(sr, tig * 32 + k)]);
-    s += __shfl_xor_sync(~0u, s, 1); s += __shfl_xor_sync(~0u, s, 2);
+    s += __shfl_xor_sync(quadMask, s, 1); s += __shfl_xor_sync(quadMask, s, 2);
     const float mean = s * (1.f / 128.f);
     float q = 0.f;
 #pragma unroll 1
@@ -639,7 +642,7 @@ __device__ __forceinline__ void pf8_fixupTransWarp(
       const float d = __bfloat162float(Zmid[pf8_sw128(sr, tig * 32 + k)]) - mean;
       q += d * d;
     }
-    q += __shfl_xor_sync(~0u, q, 1); q += __shfl_xor_sync(~0u, q, 2);
+    q += __shfl_xor_sync(quadMask, q, 1); q += __shfl_xor_sync(quadMask, q, 2);
     const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
 #pragma unroll 1
     for (int cBlk = 0; cBlk < 8; ++cBlk) {
@@ -658,8 +661,8 @@ __device__ __forceinline__ void pf8_fixupTransWarp(
           ha += xn * __half2float(W1[(size_t)c * (size_t)(2 * I) + j]);
           hb += xn * __half2float(W1[(size_t)c * (size_t)(2 * I) + I + j]);
         }
-        ha += __shfl_xor_sync(~0u, ha, 1); ha += __shfl_xor_sync(~0u, ha, 2);
-        hb += __shfl_xor_sync(~0u, hb, 1); hb += __shfl_xor_sync(~0u, hb, 2);
+        ha += __shfl_xor_sync(quadMask, ha, 1); ha += __shfl_xor_sync(quadMask, ha, 2);
+        hb += __shfl_xor_sync(quadMask, hb, 1); hb += __shfl_xor_sync(quadMask, hb, 2);
         const float hv = (ha * pf8_sigm(ha)) * hb;
         const float w0 = __half2float(W2[(size_t)j * C128 + c0 + 0]);
         const float w1 = __half2float(W2[(size_t)j * C128 + c0 + 1]);
@@ -1332,6 +1335,7 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
     stB(1, pf8_i2f(bacc[nt][2]) * (xInv[1] * bs.x), pf8_i2f(bacc[nt][3]) * (xInv[1] * bs.y));
   }
   if (__any_sync(~0u, (nfAcc & 0x80008000u) != 0u)) {
+    __syncwarp();
     const unsigned pu0 = live[0] ? (unsigned)prIdx[0] : 0u, pu1 = live[1] ? (unsigned)prIdx[1] : 0u;
     const unsigned pi0 = pu0 / nu, pj0 = pu0 - pi0 * nu;
     const unsigned pi1 = pu1 / nu, pj1 = pu1 - pi1 * nu;
@@ -1630,6 +1634,7 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
     stB(1, pf8_i2f(bacc[nt][2]) * (xInv[1] * bs.x), pf8_i2f(bacc[nt][3]) * (xInv[1] * bs.y));
   }
   if (__any_sync(~0u, (nfAcc & 0x80008000u) != 0u)) {
+    __syncwarp();
     pf8_fixupGinWarp(reinterpret_cast<const __nv_bfloat16*>(pair), gLnScale, gLnOffset,
                      WqColRaw, WbColRaw, qbCol, qkvgCol, biasCol, n, heads, biasStride, swapBias,
                      rowIdx[0], rowIdx[1], colIdx[0], colIdx[1], pi[0], pj[0], pi[1], pj[1], live[0], live[1], lane);
@@ -2049,42 +2054,172 @@ inline bool enabled() {
 #endif
 }
 
+template <class Kern>
+inline bool ptxReady(Kern k) {
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { cudaGetLastError(); return false; }
+  return a.ptxVersion >= 80;
+}
+
+struct TransPackEntry {
+  const uint8_t* wout = nullptr;
+  const uint8_t* wtr  = nullptr;
+};
+
 struct PackCache {
-  std::map<const half*, uint8_t*> wout;
+  uint8_t* transSlab = nullptr;
+  size_t   transBytes = 0;
+  std::map<std::tuple<const half*, const half*, const half*, int>, TransPackEntry> trans;
+  int transPtx = 0;
+#if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
+  std::map<const half*, uint8_t*> woutOpt;
   std::map<const half*, uint8_t*> wtin;
   std::map<std::tuple<const half*, const half*, int>, uint8_t*> wgin;
-  std::map<std::tuple<const half*, const half*, int>, uint8_t*> wtr;
+#endif
   bool hooked = false;
   void ensureHook() {
     if (hooked) return;
     FORGET_HOOKS.push_back([this] {
-      for (auto& kv : wout) if (kv.second) CK(lfFree(kv.second));
-      for (auto& kv : wtin) if (kv.second) CK(lfFree(kv.second));
-      for (auto& kv : wgin) if (kv.second) CK(lfFree(kv.second));
-      for (auto& kv : wtr)  if (kv.second) CK(lfFree(kv.second));
-      wout.clear(); wtin.clear(); wgin.clear(); wtr.clear();
+      if (transSlab) { CK(lfFree(transSlab)); transSlab = nullptr; }
+      transBytes = 0;
+      trans.clear();
+      transPtx = 0;
+#if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
+      for (auto& kv : woutOpt) if (kv.second) CK(lfFree(kv.second));
+      for (auto& kv : wtin)    if (kv.second) CK(lfFree(kv.second));
+      for (auto& kv : wgin)    if (kv.second) CK(lfFree(kv.second));
+      woutOpt.clear(); wtin.clear(); wgin.clear();
+#endif
     });
     hooked = true;
   }
 };
 inline LF_TLS PackCache CACHE;
 
-inline const uint8_t* getWout(const half* Wout) {
+// Upfront all-or-nothing admission for goutTrans80I8K Wout + Wtr packs across all eligible C=128 blocks.
+// Asks ONE question per fold via lever("pf80.goutTransI8", totalBytes) and allocates ONE contiguous slab
+// (or zero bytes on decline / OOM), keeping a single uniform precision decision across every block,
+// eager pass, CUDA graph capture, and graph replay (zero per-block roomFor asks, zero capture misses).
+inline bool admitGoutTrans() {
+#if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
   CACHE.ensureHook();
-  auto it = CACHE.wout.find(Wout);
-  if (it != CACHE.wout.end()) return it->second;
-  if (capturingNow() || !roomFor(WOUT_PACKED_BYTES)) return nullptr;
+  if (CACHE.transPtx == 0) {
+    if (capturingNow()) return false;
+    CACHE.transPtx = ptxReady(goutTrans80I8K) ? 80 : -1;
+  }
+  if (CACHE.transPtx < 80) return false;
+  if (CACHE.transSlab) return true;
+  auto lit = LEVERS.find("pf80.goutTransI8");
+  if (lit != LEVERS.end() && lit->second.decided) return lit->second.taken && CACHE.transSlab != nullptr;
+  if (capturingNow()) return false;
+
+  struct BlockSpec {
+    std::string woutName, w1Name, w2Name;
+    int I = 0;
+  };
+  std::vector<BlockSpec> specs;
+  const bool msaFree = M.flag("trunk.dialect.msaFree");
+  static const std::string kSuffix = ".pairTransition.transition1";
+  for (const auto& kv : M.index) {
+    const std::string& name = kv.first;
+    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || name.size() <= kSuffix.size()) continue;
+    if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
+    const std::string B = name.substr(0, name.size() - kSuffix.size());
+    if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;
+    const std::string a2 = B + ".pairAttention2";
+    const std::string trP = B + ".pairTransition";
+    const std::string woutName = a2 + ".outputProjection";
+    const std::string w2Name = trP + ".transition2";
+    if (!hasW(woutName) || !hasW(w2Name)) continue;
+    if (lenW(woutName) != (size_t)C128 * C128) continue;
+    const size_t w1Len = lenW(name);
+    if (w1Len == 0 || (w1Len % (2 * (size_t)C128)) != 0) continue;
+    const int I = (int)(w1Len / (2 * (size_t)C128));
+    if (I <= 0 || (I & 63) != 0) continue;
+    if (lenW(w2Name) != (size_t)I * C128) continue;
+    if (isDeadGridAttention(a2) || isDeadTransition(trP)) continue;
+    specs.push_back({ woutName, name, w2Name, I });
+  }
+  if (specs.empty()) {
+    LEVERS["pf80.goutTransI8"].decided = true;
+    LEVERS["pf80.goutTransI8"].taken = false;
+    if (LEVERS["pf80.goutTransI8"].phase.empty()) LEVERS["pf80.goutTransI8"].phase = MEM_PHASE;
+    return false;
+  }
+
+  size_t totalBytes = 0;
+  for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
+  if (!lever("pf80.goutTransI8", totalBytes)) return false;
+
+  uint8_t* slab = nullptr;
+  if (keptMalloc(&slab, totalBytes) != cudaSuccess) {
+    cudaGetLastError();
+    LEVERS["pf80.goutTransI8"].decided = true;
+    LEVERS["pf80.goutTransI8"].taken = false;
+    return false;
+  }
+
+  size_t off = 0;
+  for (const auto& s : specs) {
+    const half* Wout = Wh(s.woutName);
+    const half* W1   = Wh(s.w1Name);
+    const half* W2   = Wh(s.w2Name);
+    uint8_t* dOut = slab + off; off += WOUT_PACKED_BYTES;
+    uint8_t* dTr  = slab + off; off += transPackedBytes(s.I);
+    packWoutI8K<<<128, 128, 0, STREAM>>>(Wout, dOut);
+    packTransW1I8K<<<(unsigned)(2 * s.I), 128, 0, STREAM>>>(W1, dTr, s.I);
+    packTransW2I8K<<<128, 128, 0, STREAM>>>(W2, dTr, s.I);
+    CACHE.trans[std::make_tuple(Wout, W1, W2, s.I)] = { dOut, dTr };
+  }
+  CACHE.transSlab = slab;
+  CACHE.transBytes = totalBytes;
+  return true;
+#else
+  return false;
+#endif
+}
+
+#if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
+inline size_t countC128OptBlocks() {
+  size_t cnt = 0;
+  const bool msaFree = M.flag("trunk.dialect.msaFree");
+  static const std::string kSuffix = ".pairTransition.transition1";
+  for (const auto& kv : M.index) {
+    const std::string& name = kv.first;
+    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || name.size() <= kSuffix.size()) continue;
+    if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
+    const std::string B = name.substr(0, name.size() - kSuffix.size());
+    if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;
+    const std::string woutName = B + ".pairAttention2.outputProjection";
+    if (hasW(woutName) && lenW(woutName) == (size_t)C128 * C128) ++cnt;
+  }
+  return cnt;
+}
+
+inline bool admitOptionalLever(const char* leverName, size_t perBlockBytes) {
+  auto lit = LEVERS.find(leverName);
+  if (lit != LEVERS.end() && lit->second.decided) return lit->second.taken;
+  if (capturingNow()) return false;
+  const size_t cnt = countC128OptBlocks();
+  return cnt > 0 && lever(leverName, cnt * perBlockBytes);
+}
+
+inline const uint8_t* getWoutOpt(const half* Wout) {
+  CACHE.ensureHook();
+  auto it = CACHE.woutOpt.find(Wout);
+  if (it != CACHE.woutOpt.end()) return it->second;
+  if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WOUT_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   packWoutI8K<<<128, 128, 0, STREAM>>>(Wout, d);
-  return CACHE.wout[Wout] = d;
+  return CACHE.woutOpt[Wout] = d;
 }
 
 inline const uint8_t* getWtIn(const half* WtIn) {
   CACHE.ensureHook();
   auto it = CACHE.wtin.find(WtIn);
   if (it != CACHE.wtin.end()) return it->second;
-  if (capturingNow() || !roomFor(WTIN_PACKED_BYTES)) return nullptr;
+  if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WTIN_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   packWtInI8K<<<640, 128, 0, STREAM>>>(WtIn, d);
@@ -2096,34 +2231,13 @@ inline const uint8_t* getWGin(const half* Wq, const half* Wb, int heads) {
   auto key = std::make_tuple(Wq, Wb, heads);
   auto it = CACHE.wgin.find(key);
   if (it != CACHE.wgin.end()) return it->second;
-  if (capturingNow() || !roomFor(WGIN_PACKED_BYTES)) return nullptr;
+  if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WGIN_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   packWqkvgWbI8K<<<528, 128, 0, STREAM>>>(Wq, Wb, heads, d);
   return CACHE.wgin[key] = d;
 }
-
-inline const uint8_t* getWTr(const half* W1, const half* W2, int I) {
-  if (I <= 0 || (I & 63) != 0) return nullptr;
-  CACHE.ensureHook();
-  auto key = std::make_tuple(W1, W2, I);
-  auto it = CACHE.wtr.find(key);
-  if (it != CACHE.wtr.end()) return it->second;
-  const size_t bytes = transPackedBytes(I);
-  if (capturingNow() || !roomFor(bytes)) return nullptr;
-  uint8_t* d = nullptr;
-  if (keptMalloc(&d, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-  packTransW1I8K<<<(unsigned)(2 * I), 128, 0, STREAM>>>(W1, d, I);
-  packTransW2I8K<<<128, 128, 0, STREAM>>>(W2, d, I);
-  return CACHE.wtr[key] = d;
-}
-
-template <class Kern>
-inline bool ptxReady(Kern k) {
-  cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, k) != cudaSuccess) return false;
-  return a.ptxVersion >= 80;
-}
+#endif
 
 inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                           const half* Wout, half* t2, float* pair, const float* mask,
@@ -2133,8 +2247,8 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!enabled() || !fitsSmem(SMEM_TOUT_TIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(toutTin80I8K) ? 80 : -1;
-  if (ptx < 80) return false;
-  const uint8_t* wOutP = getWout(Wout);
+  if (ptx < 80 || !admitOptionalLever("pf80.toutTinI8", WOUT_PACKED_BYTES + WTIN_PACKED_BYTES)) return false;
+  const uint8_t* wOutP = getWoutOpt(Wout);
   const uint8_t* wInP  = wOutP ? getWtIn(WtIn) : nullptr;
   if (!wOutP || !wInP) return false;
   if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
@@ -2157,8 +2271,8 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!enabled() || !fitsSmem(SMEM_TOUT_GIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(toutGin80I8K) ? 80 : -1;
-  if (ptx < 80) return false;
-  const uint8_t* wOutP = getWout(Wout);
+  if (ptx < 80 || !admitOptionalLever("pf80.toutGinI8", WOUT_PACKED_BYTES + WGIN_PACKED_BYTES)) return false;
+  const uint8_t* wOutP = getWoutOpt(Wout);
   const uint8_t* wGinP = wOutP ? getWGin(Wq, Wb, heads) : nullptr;
   if (!wOutP || !wGinP) return false;
   if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
@@ -2182,8 +2296,8 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
   if (!enabled() || !fitsSmem(SMEM_GOUT_GIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(goutGin80I8K) ? 80 : -1;
-  if (ptx < 80) return false;
-  const uint8_t* wOutP = getWout(WoutRow);
+  if (ptx < 80 || !admitOptionalLever("pf80.goutGinI8", WOUT_PACKED_BYTES + WGIN_PACKED_BYTES)) return false;
+  const uint8_t* wOutP = getWoutOpt(WoutRow);
   const uint8_t* wGinP = wOutP ? getWGin(WqCol, WbCol, heads) : nullptr;
   if (!wOutP || !wGinP) return false;
   const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((n + 7) / 8), 1u);
@@ -2204,15 +2318,12 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
                             int n, size_t r0Chunk, size_t rowsChunk, int I) {
 #if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
   if (!enabled() || (I & 63) != 0 || !fitsSmem(SMEM_GOUT_TRANS_I8)) return false;
-  static LF_TLS int ptx = 0;
-  if (!ptx && !capturingNow()) ptx = ptxReady(goutTrans80I8K) ? 80 : -1;
-  if (ptx < 80) return false;
-  const uint8_t* wOutP = getWout(Wout);
-  const uint8_t* wTrP  = wOutP ? getWTr(W1, W2, I) : nullptr;
-  if (!wOutP || !wTrP) return false;
+  if (!admitGoutTrans()) return false;
+  auto it = CACHE.trans.find(std::make_tuple(Wout, W1, W2, I));
+  if (it == CACHE.trans.end()) return false;
   const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((rowsChunk + 7) / 8), 1u);
   goutTrans80I8K<<<grid, 128, SMEM_GOUT_TRANS_I8, STREAM>>>(
-      gathered, wOutP, ob, pair, lnScale, lnOffset, wTrP, W1, W2, n, r0Chunk, rowsChunk, I);
+      gathered, it->second.wout, ob, pair, lnScale, lnOffset, it->second.wtr, W1, W2, n, r0Chunk, rowsChunk, I);
   return true;
 #else
   (void)gathered; (void)Wout; (void)ob; (void)pair;

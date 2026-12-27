@@ -1396,8 +1396,9 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
 #endif
 }
 
+template <class MakeW1t>
 inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
-                         const half* W1t, int n, size_t r0Chunk, size_t rowsChunk) {
+                         MakeW1t&& makeW1t, int n, size_t r0Chunk, size_t rowsChunk) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TRANS.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
   if (pairfuse80_i8::tryRunGoutTrans(gathered, Wout, ob, pair,
@@ -1409,6 +1410,7 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(goutTrans80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
+  const half* W1t = makeW1t();
   const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((rowsChunk + 7) / 8), 1u);
   goutTrans80K<<<grid, 128, SMEM_GOUT_TRANS, STREAM>>>(
       gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
@@ -1416,7 +1418,7 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
   FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
   return true;
 #else
-  (void)gathered; (void)Wout; (void)ob; (void)pair; (void)W1t;
+  (void)gathered; (void)Wout; (void)ob; (void)pair; (void)makeW1t;
   (void)n; (void)r0Chunk; (void)rowsChunk;
   return false;
 #endif

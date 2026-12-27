@@ -3442,7 +3442,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
           else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want)
             outFused80 = pairfuse80::runGoutTrans(gathered, Wh(pre + ".outputProjection"), outBias, pair,
-                                                 transitionW1Tiles<false>(pairfuse80::FUSE_TRANS.W1, 128, pairfuse80::FUSE_TRANS.I, 16),
+                                                 [&] { return transitionW1Tiles<false>(pairfuse80::FUSE_TRANS.W1, 128, pairfuse80::FUSE_TRANS.I, 16); },
                                                  n, r0, rows);
         }
         if (outFused80) {}
