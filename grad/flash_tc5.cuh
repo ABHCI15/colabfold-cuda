@@ -10,7 +10,14 @@
 // buffered (cp.async); the two products' completions on mbarriers. Operands without swizzle: Q, K and P K-major, V
 // MN-major (its rows as they are), each in 8 x 16-byte core matrices (test_tc5.cu holds the encodings to the host).
 #pragma once
+#include <array>
 #include <cstdint>
+#include <cuda.h>
+#include <mutex>
+
+#ifndef LF_GRAD_TC5_OPT
+#define LF_GRAD_TC5_OPT 0      // (1: the TMA kernel below. Off: not timed or checked by us on a B200, and its FP32 sums are not checked for overflow)
+#endif
 
 namespace grad {
 namespace flash {
@@ -20,11 +27,13 @@ __device__ __forceinline__ uint32_t sa(const void* p) { return (uint32_t)__cvta_
 __host__ __device__ constexpr uint32_t idesc(int M, int N, bool bMN) {
   return (1u << 4) | (1u << 7) | (1u << 10) | ((uint32_t)bMN << 16) | ((uint32_t)(N >> 3) << 17) | ((uint32_t)(M >> 4) << 24);
 }
-// a shared-memory operand without swizzle: lbo the bytes between core matrices along K (K-major) or along K's 8-row
-// groups (MN-major), sbo along M/N
-__device__ __forceinline__ uint64_t sdesc(const void* p, uint32_t lbo, uint32_t sbo) {
-  return ((uint64_t)(sa(p) >> 4) & 0x3fff) | ((uint64_t)((lbo >> 4) & 0x3fff) << 16) |
-         ((uint64_t)((sbo >> 4) & 0x3fff) << 32) | (1ull << 46);
+// shared-memory operand descriptor: lbo bytes between core matrices along K (or 8-row groups), sbo along M/N, optional swizzle
+__device__ __forceinline__ uint64_t sdesc(uint32_t addr, uint32_t lbo, uint32_t sbo, uint32_t layout = 0) {
+  return ((uint64_t)(addr >> 4) & 0x3fff) | ((uint64_t)((lbo >> 4) & 0x3fff) << 16) |
+         ((uint64_t)((sbo >> 4) & 0x3fff) << 32) | (1ull << 46) | ((uint64_t)layout << 61);
+}
+__device__ __forceinline__ uint64_t sdesc(const void* p, uint32_t lbo, uint32_t sbo, uint32_t layout = 0) {
+  return sdesc(sa(p), lbo, sbo, layout);
 }
 __device__ __forceinline__ void mma(uint32_t c, uint64_t a, uint64_t b, uint32_t id, bool acc) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -55,9 +64,8 @@ __device__ __forceinline__ void fenceAfter() {
 __device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
 __device__ __forceinline__ void fenceProxy() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 // 32 consecutive columns of this warp's 32 lanes (a thread its lane's), and back
-__device__ __forceinline__ void ld32(uint32_t addr, float* v) {
+__device__ __forceinline__ void ld32nw(uint32_t addr, uint32_t* r) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  uint32_t r[32];
   asm volatile("tcgen05.ld.sync.aligned.32x32b.x32.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
                "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, [%32];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
@@ -65,7 +73,33 @@ __device__ __forceinline__ void ld32(uint32_t addr, float* v) {
                  "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]), "=r"(r[22]), "=r"(r[23]),
                  "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]), "=r"(r[29]), "=r"(r[30]), "=r"(r[31])
                : "r"(addr));
+#endif
+}
+__device__ __forceinline__ void ldWait() {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void st32nw(uint32_t addr, const uint32_t* r) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("tcgen05.st.sync.aligned.32x32b.x32.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,"
+               "%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32};"
+               :: "r"(addr), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]),
+                  "r"(r[8]), "r"(r[9]), "r"(r[10]), "r"(r[11]), "r"(r[12]), "r"(r[13]), "r"(r[14]), "r"(r[15]),
+                  "r"(r[16]), "r"(r[17]), "r"(r[18]), "r"(r[19]), "r"(r[20]), "r"(r[21]), "r"(r[22]), "r"(r[23]),
+                  "r"(r[24]), "r"(r[25]), "r"(r[26]), "r"(r[27]), "r"(r[28]), "r"(r[29]), "r"(r[30]), "r"(r[31]) : "memory");
+#endif
+}
+__device__ __forceinline__ void stWait() {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void ld32(uint32_t addr, float* v) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  uint32_t r[32];
+  ld32nw(addr, r);
+  ldWait();
 #pragma unroll
   for (int i = 0; i < 32; ++i) v[i] = __uint_as_float(r[i]);
 #endif
@@ -75,37 +109,37 @@ __device__ __forceinline__ void st32(uint32_t addr, const float* v) {
   uint32_t r[32];
 #pragma unroll
   for (int i = 0; i < 32; ++i) r[i] = __float_as_uint(v[i]);
-  asm volatile("tcgen05.st.sync.aligned.32x32b.x32.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,"
-               "%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32};"
-               :: "r"(addr), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]),
-                  "r"(r[8]), "r"(r[9]), "r"(r[10]), "r"(r[11]), "r"(r[12]), "r"(r[13]), "r"(r[14]), "r"(r[15]),
-                  "r"(r[16]), "r"(r[17]), "r"(r[18]), "r"(r[19]), "r"(r[20]), "r"(r[21]), "r"(r[22]), "r"(r[23]),
-                  "r"(r[24]), "r"(r[25]), "r"(r[26]), "r"(r[27]), "r"(r[28]), "r"(r[29]), "r"(r[30]), "r"(r[31]) : "memory");
-  asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+  st32nw(addr, r);
+  stWait();
 #endif
 }
-// whether this binary carries sm_100a code (tcgen05) for the device it runs on: asked once, of the device
+// whether this binary carries sm_100a code (tcgen05) for the current device: graph-safe metadata check (no stream-0 work)
 __global__ void probeK(int* out) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  *out = 1;
+  __shared__ uint32_t s[4];
+  s[threadIdx.x & 3] = threadIdx.x;
+  __syncthreads();
+  if (out) *out = (int)s[(threadIdx.x + 1) & 3];
 #else
-  *out = 0;
+  (void)out;
 #endif
 }
 inline bool ready() {
-  static int on = -1;
-  if (on < 0) {
-    int dev = 0, major = 0;
-    GK(cudaGetDevice(&dev));
-    GK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-    on = 0;
-    if (major == 10) {
-      int* d; GK(cudaMalloc(&d, sizeof(int))); GK(cudaMemset(d, 0, sizeof(int)));
-      probeK<<<1, 1>>>(d); GK(cudaGetLastError());
-      GK(cudaMemcpy(&on, d, sizeof(int), cudaMemcpyDeviceToHost)); GK(cudaFree(d));
-    }
-  }
-  return on == 1;
+  static std::mutex mu;
+  static std::array<int8_t, 64> cache{};   // 0: uninit, 1: ok, -1: unavailable
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return false; }
+  std::lock_guard<std::mutex> hold(mu);
+  if (dev < (int)cache.size() && cache[dev] != 0) return cache[dev] > 0;
+  int major = 0;
+  cudaFuncAttributes fa{};
+  const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  major == 10 &&
+                  cudaFuncGetAttributes(&fa, probeK) == cudaSuccess &&
+                  fa.binaryVersion >= 100 && fa.sharedSizeBytes > 0;
+  if (!ok) cudaGetLastError();
+  if (dev < (int)cache.size()) cache[dev] = ok ? 1 : -1;
+  return ok;
 }
 
 __device__ __forceinline__ void barInitN(uint64_t* m, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sa(m)), "r"(n) : "memory"); }
@@ -331,6 +365,515 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
   }
 #endif
 }
+
+#if LF_GRAD_TC5_OPT
+namespace tc5 {
+using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                              const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                              CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+
+inline EncodeFn tmaEncoder() {
+  static const EncodeFn fn = []() -> EncodeFn {
+    cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
+    void* p = nullptr;
+#if CUDART_VERSION >= 12050
+    const cudaError_t err = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q);
+#else
+    const cudaError_t err = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q);
+#endif
+    if (err == cudaSuccess && p && q == cudaDriverEntryPointSuccess) return reinterpret_cast<EncodeFn>(p);
+    cudaGetLastError();
+    return nullptr;
+  }();
+  return fn;
+}
+
+inline bool makeMap3Bf(CUtensorMap& m, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
+                       std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
+  EncodeFn fn = tmaEncoder();
+  if (!fn) return false;
+  const cuuint32_t es[3] = { 1, 1, 1 };
+  return fn(&m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 3, const_cast<void*>(p), dims.data(), strides.data(),
+            box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+inline bool makeMap2F32(CUtensorMap& m, const float* p, uint64_t d0, uint64_t d1, uint32_t b0, uint32_t b1) {
+  EncodeFn fn = tmaEncoder();
+  if (!fn) return false;
+  const cuuint64_t dims[2] = { d0, d1 }, strides[1] = { d0 * 4 };
+  const cuuint32_t box[2] = { b0, b1 }, es[2] = { 1, 1 };
+  return fn(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, const_cast<float*>(p), dims, strides, box, es,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+constexpr uint32_t SW64 = 4;
+
+__device__ __forceinline__ void mmaTs(uint32_t d, uint32_t a, uint64_t b, uint32_t id, bool acc) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n\t}\n"
+               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+#endif
+}
+__device__ __forceinline__ void barExpect(uint64_t* m, uint32_t bytes) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(sa(m)), "r"(bytes) : "memory");
+#endif
+}
+__device__ __forceinline__ void barWaitS(uint64_t* m, uint32_t parity) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("{\n\t.reg .pred p;\n\tW: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n\t@!p bra W;\n\t}\n"
+               :: "r"(sa(m)), "r"(parity), "r"(0x989680u) : "memory");
+#endif
+}
+__device__ __forceinline__ void tma3(void* dst, const CUtensorMap* map, int c0, int c1, int c2, uint64_t* m) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+               :: "r"(sa(dst)), "l"((uint64_t)map), "r"(c0), "r"(c1), "r"(c2), "r"(sa(m)) : "memory");
+#endif
+}
+__device__ __forceinline__ void tma2(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* m) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+               :: "r"(sa(dst)), "l"((uint64_t)map), "r"(c0), "r"(c1), "r"(sa(m)) : "memory");
+#endif
+}
+__device__ __forceinline__ uint64_t packF2(float2 v) { return ((uint64_t)__float_as_uint(v.y) << 32) | __float_as_uint(v.x); }
+__device__ __forceinline__ float2 unpackF2(uint64_t r) { return make_float2(__uint_as_float((uint32_t)r), __uint_as_float((uint32_t)(r >> 32))); }
+__device__ __forceinline__ float2 fma2(float2 a, float2 b, float2 c) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  uint64_t r; asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(r) : "l"(packF2(a)), "l"(packF2(b)), "l"(packF2(c))); return unpackF2(r);
+#else
+  return make_float2(fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y));
+#endif
+}
+__device__ __forceinline__ float2 add2(float2 a, float2 b) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  uint64_t r; asm("add.rn.f32x2 %0, %1, %2;" : "=l"(r) : "l"(packF2(a)), "l"(packF2(b))); return unpackF2(r);
+#else
+  return make_float2(a.x + b.x, a.y + b.y);
+#endif
+}
+__device__ __forceinline__ float2 mul2(float2 a, float2 b) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  uint64_t r; asm("mul.rn.f32x2 %0, %1, %2;" : "=l"(r) : "l"(packF2(a)), "l"(packF2(b))); return unpackF2(r);
+#else
+  return make_float2(a.x * b.x, a.y * b.y);
+#endif
+}
+
+// Persistent R=3-row TMA + tcgen05 gridFwdTc layout (200,704 B dynamic SMEM, 16 warps, 127 regs, 0 B spills):
+// - 12 softmax warps (3 rows x 4 warps sharing one SW128 bias tile), 3 per-row MMA warps, 1 TMA load warp.
+// - Q/K/V loaded via 3D TMA (SW64), Bias via 3D TMA (SW128), ka2 via 2D TMA; P staged in TMEM (mmaTs), eliminating
+//   all per-tile fence.proxy.async.shared::cta stalls; epilogue transposes through per-warp 2 KB SMEM for coalesced uint4 I/O.
+template <int R, int TS_>
+struct TmaLay {
+  static constexpr size_t Q_BYTES = (size_t)2 * R * TQ * 32 * 2;
+  static constexpr size_t B_BYTES = (size_t)TQ * TK * 2;
+  static constexpr size_t KV_BYTES = (size_t)R * 2 * TK * 32 * 2;
+  static constexpr size_t KA_BYTES = (size_t)R * TK * 4;
+  static_assert(KA_BYTES <= 1024, "KA_BYTES exceeds 1024 B stage slot");
+  static constexpr size_t STAGE_BYTES = B_BYTES + KV_BYTES + 1024;
+  static constexpr size_t EPI_OFF = Q_BYTES + (size_t)TS_ * STAGE_BYTES;
+  static constexpr size_t EPI_BYTES = (size_t)(4 * R) * 32 * 32 * 2;
+  static constexpr size_t BAR_OFF = EPI_OFF + EPI_BYTES;
+  static constexpr size_t BYTES = BAR_OFF + 1024;
+};
+
+inline bool makeHsrcMap(CUtensorMap& m, const HSrc& s, int B, int H, uint32_t boxN, bool& isHM) {
+  if (!s.p || (((uintptr_t)s.p) & 15) != 0 || s.sN < 32 || (s.sN & 7) != 0 || s.sB < 0 || s.sH <= 0 || s.W != 32 || s.N <= 0)
+    return false;
+  isHM = (s.sH != 32);
+  if (!isHM) {
+    if ((s.sB & 7) != 0 || s.sN < (long long)H * 32) return false;
+    return makeMap3Bf(m, s.p, {(uint64_t)H * 32, (uint64_t)s.N, (uint64_t)B},
+                      {(uint64_t)s.sN * 2, (uint64_t)s.sB * 2}, {32u, boxN, 1u}, CU_TENSOR_MAP_SWIZZLE_64B);
+  }
+  if ((s.sH & 7) != 0 || s.sB != (long long)H * s.sH) return false;
+  return makeMap3Bf(m, s.p, {32ull, (uint64_t)s.N, (uint64_t)B * H},
+                    {(uint64_t)s.sN * 2, (uint64_t)s.sH * 2}, {32u, boxN, 1u}, CU_TENSOR_MAP_SWIZZLE_64B);
+}
+}  // namespace tc5
+
+template <int R = 3, int SB = 1, int TS_ = 3>
+__global__ void __launch_bounds__(32 * (5 * R + 1), 1)
+gridFwdTcTma(Sdpa a,
+             const __grid_constant__ CUtensorMap mQ,
+             const __grid_constant__ CUtensorMap mK,
+             const __grid_constant__ CUtensorMap mV,
+             const __grid_constant__ CUtensorMap mB,
+             const __grid_constant__ CUtensorMap mKa,
+             int flags,
+             __nv_bfloat16* __restrict__ o, int ldo, float* __restrict__ lse,
+             __nv_bfloat16* __restrict__ gate, int ldg, __nv_bfloat16* __restrict__ og, int ldog, int G) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  using L = tc5::TmaLay<R, TS_>;
+  constexpr int D = 32, MW = 4 * R, LW = 5 * R;
+  constexpr uint32_t OCOL = (uint32_t)(SB * R * TK), PCOL = OCOL + (uint32_t)(R * D);
+  static_assert(L::KA_BYTES <= 1024 && SB < TS_, "invalid TMA pipeline parameters");
+  static_assert(PCOL + 2 * R * 32 <= 512, "TMEM overflow");
+  static_assert((2 * TS_ + 4 + 2 * SB * R + 4 * R) * sizeof(uint64_t) <= 1024, "SMEM barrier overflow");
+
+  extern __shared__ __align__(1024) unsigned char tsm[];
+  uint64_t* kvFull = reinterpret_cast<uint64_t*>(tsm + L::BAR_OFF);
+  uint64_t *kvFree = kvFull + TS_, *qFull = kvFree + TS_, *qFree = qFull + 2,
+           *sFull = qFree + 2, *sRead = sFull + SB * R, *pFull = sRead + SB * R, *pFree = pFull + 2 * R;
+  __shared__ uint32_t tmBase;
+
+  const int nqt = (a.Q + TQ - 1) / TQ, nrg = (a.B + R - 1) / R, nk = (a.K + TK - 1) / TK;
+  const unsigned per = (unsigned)nqt * nrg, items = per * (unsigned)a.H;
+  const int mine = items > blockIdx.x ? (int)((items - blockIdx.x + gridDim.x - 1) / gridDim.x) : 0;
+
+  auto decode = [&](int k, int& h, int& q0, int& rg) {
+    const unsigned w = blockIdx.x + (unsigned)k * gridDim.x, r0 = w % per;
+    h = (int)(w / per);
+    const unsigned group = r0 / ((unsigned)G * nqt), within = r0 % ((unsigned)G * nqt);
+    const unsigned left = (unsigned)nrg - group * (unsigned)G, gsz = left < (unsigned)G ? left : (unsigned)G;
+    rg = (int)(group * (unsigned)G + within % gsz);
+    q0 = (int)(within / gsz) * TQ;
+  };
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const bool hasBias = (flags & 1) != 0, biasPerH = (flags & 2) != 0;
+  const bool qHM = (flags & 4) != 0, kHM = (flags & 8) != 0, vHM = (flags & 16) != 0;
+
+  if (warp == MW) {
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(tc5::sa(&tmBase)));
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+  }
+  if (tid == 0) {
+    for (int s = 0; s < TS_; ++s) { tc5::barInitN(kvFull + s, 1); tc5::barInitN(kvFree + s, R); }
+    for (int i = 0; i < 2; ++i) { tc5::barInitN(qFull + i, 1); tc5::barInitN(qFree + i, R); }
+    for (int i = 0; i < SB * R; ++i) { tc5::barInitN(sFull + i, 1); tc5::barInitN(sRead + i, 4); }
+    for (int i = 0; i < 2 * R; ++i) { tc5::barInitN(pFull + i, 4); tc5::barInitN(pFree + i, 1); }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  tc5::fenceBefore();
+  __syncthreads();
+  tc5::fenceAfter();
+
+  const uint32_t tm = tmBase, base = tc5::sa(tsm);
+  const int T = mine * nk;
+
+  if (warp == LW) {
+    if (lane == 0) {
+      const uint32_t qBytes = (uint32_t)(R * TQ * D * 2);
+      const uint32_t stBytes = (uint32_t)((hasBias ? L::B_BYTES : 0) + L::KV_BYTES + L::KA_BYTES);
+      int t = 0;
+      for (int k = 0; k < mine; ++k) {
+        int h, q0, rg; decode(k, h, q0, rg);
+        const int kb = k & 1;
+        if (k >= 2) tc5::barWaitS(qFree + kb, ((k - 2) >> 1) & 1);
+        tc5::barExpect(qFull + kb, qBytes);
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+          const int row = rg * R + rr;
+          unsigned char* Qt = tsm + (size_t)(kb * R + rr) * TQ * D * 2;
+          tc5::tma3(Qt, &mQ, qHM ? 0 : h * D, q0, qHM ? row * a.H + h : row, qFull + kb);
+        }
+        for (int j = 0; j < nk; ++j, ++t) {
+          const int s = t % TS_, k0 = j * TK;
+          if (t >= TS_) tc5::barWaitS(kvFree + s, ((t - TS_) / TS_) & 1);
+          unsigned char* st = tsm + L::Q_BYTES + (size_t)s * L::STAGE_BYTES;
+          tc5::barExpect(kvFull + s, stBytes);
+          if (hasBias) tc5::tma3(st, &mB, k0, q0, biasPerH ? h : 0, kvFull + s);
+#pragma unroll
+          for (int rr = 0; rr < R; ++rr) {
+            const int row = rg * R + rr;
+            unsigned char* Kt = st + L::B_BYTES + (size_t)rr * 2 * TK * D * 2;
+            unsigned char* Vt = Kt + TK * D * 2;
+            tc5::tma3(Kt, &mK, kHM ? 0 : h * D, k0, kHM ? row * a.H + h : row, kvFull + s);
+            tc5::tma3(Vt, &mV, vHM ? 0 : h * D, k0, vHM ? row * a.H + h : row, kvFull + s);
+          }
+          tc5::tma2(st + L::B_BYTES + L::KV_BYTES, &mKa, k0, rg * R, kvFull + s);
+        }
+      }
+    }
+  } else if (warp >= MW) {
+    if (lane == 0) {
+      const int rr = warp - MW;
+      constexpr uint32_t ID1 = tc5::idesc(TQ, TK, false), ID2 = tc5::idesc(TQ, D, true);
+      int ts = 0, ks = 0, js = 0, ss = 0;
+      auto issueS = [&]() {
+        const int sb = ts % SB, is = sb * R + rr;
+        tc5::barWaitS(kvFull + ss, (ts / TS_) & 1);
+        if (js == 0) tc5::barWaitS(qFull + (ks & 1), (ks >> 1) & 1);
+        if (ts >= SB) tc5::barWaitS(sRead + is, ((ts - SB) / SB) & 1);
+        tc5::fenceAfter();
+        const uint32_t qAddr = base + (uint32_t)((ks & 1) * R + rr) * TQ * D * 2;
+        const uint32_t kAddr = base + (uint32_t)(L::Q_BYTES + ss * L::STAGE_BYTES + L::B_BYTES + rr * 2 * TK * D * 2);
+        const uint64_t dQ = tc5::sdesc(qAddr, 16, 512, tc5::SW64), dK = tc5::sdesc(kAddr, 16, 512, tc5::SW64);
+#pragma unroll
+        for (int c = 0; c < 2; ++c)
+          tc5::mma(tm + is * TK, dQ + (c * 32 >> 4), dK + (c * 32 >> 4), ID1, c > 0);
+        tc5::commit(sFull + is);
+        if (js == nk - 1) tc5::commit(qFree + (ks & 1));
+        ++ts; if (++ss == TS_) ss = 0; if (++js == nk) { js = 0; ++ks; }
+      };
+      for (int t = 0; t < T && t < SB; ++t) issueS();
+      int j = 0, s = 0;
+      for (int t = 0; t < T; ++t) {
+        if (t + SB < T) issueS();
+        const int ip = rr * 2 + (t & 1);
+        const uint32_t vAddr = base + (uint32_t)(L::Q_BYTES + s * L::STAGE_BYTES + L::B_BYTES + rr * 2 * TK * D * 2 + TK * D * 2);
+        const uint64_t dV = tc5::sdesc(vAddr, 16, 512, tc5::SW64);
+        tc5::barWaitS(pFull + ip, (t >> 1) & 1);
+        tc5::fenceAfter();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+          tc5::mmaTs(tm + OCOL + rr * D, tm + PCOL + ip * 32 + kk * 8, dV + (kk * 1024 >> 4), ID2, j > 0 || kk > 0);
+        tc5::commit(pFree + ip);
+        tc5::commit(kvFree + s);
+        if (++s == TS_) s = 0;
+        if (++j == nk) j = 0;
+      }
+    }
+  } else {
+    const int rr = warp >> 2, sub = warp & 3, ql = tid & 127;
+    const uint32_t lane0 = (uint32_t)(sub * 32) << 16, tmO = tm + OCOL + rr * D + lane0;
+    const float sl2 = (float)a.scale * LOG2E;
+    const float2 sl2v = make_float2(sl2, sl2), l2ev = make_float2(LOG2E, LOG2E);
+    const int qsw = ql & 7;
+    uint4* epiSm = reinterpret_cast<uint4*>(tsm + L::EPI_OFF + (size_t)warp * 32 * 64);
+    const bool vec16 = (ldo % 8 == 0) && (((uintptr_t)o & 15) == 0) &&
+                       (!gate || ((ldg % 8 == 0) && (ldog % 8 == 0) && (((uintptr_t)gate & 15) == 0) && (((uintptr_t)og & 15) == 0)));
+    auto gatePair = [](uint32_t gw, uint32_t ow, uint32_t& sg, uint32_t& ogw) {
+      const float s0 = __bfloat162float(__float2bfloat16(1.f / (1.f + __expf(-__uint_as_float(gw << 16))))),
+                  s1 = __bfloat162float(__float2bfloat16(1.f / (1.f + __expf(-__uint_as_float(gw & 0xffff0000u)))));
+      sg = bf2(s0, s1);
+      ogw = bf2(__uint_as_float(ow << 16) * s0, __uint_as_float(ow & 0xffff0000u) * s1);
+    };
+
+    for (int k = 0; k < mine; ++k) {
+      int h, q0, rg; decode(k, h, q0, rg);
+      const int q = q0 + ql, row = rg * R + rr;
+      float mx = -INFINITY, sum = 0.f;
+      for (int j = 0; j < nk; ++j) {
+        const int t = k * nk + j, s = t % TS_, is = (t % SB) * R + rr, ip = rr * 2 + (t & 1);
+        tc5::barWaitS(sFull + is, (t / SB) & 1);
+        tc5::barWaitS(kvFull + s, (t / TS_) & 1);
+        tc5::fenceAfter();
+
+        uint32_t xr[TK];
+        tc5::ld32nw(tm + is * TK + lane0, xr);
+        tc5::ld32nw(tm + is * TK + lane0 + 32, xr + 32);
+        tc5::ldWait();
+        tc5::fenceBefore();
+        __syncwarp();
+        if (lane == 0) tc5::barArrive(sRead + is);
+
+        const unsigned char* st = tsm + L::Q_BYTES + (size_t)s * L::STAGE_BYTES;
+        const uint16_t* Brow = reinterpret_cast<const uint16_t*>(st) + ql * TK;
+        const float* ka = reinterpret_cast<const float*>(st + L::B_BYTES + L::KV_BYTES) + rr * TK;
+
+        float x[TK], m8[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+          const uint4 bw = hasBias ? *reinterpret_cast<const uint4*>(Brow + ((c ^ qsw) << 3)) : make_uint4(0, 0, 0, 0);
+          float mv = -INFINITY;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            const uint32_t w = (&bw.x)[p];
+            const int u = c * 8 + p * 2;
+            const float2 ka2v = *reinterpret_cast<const float2*>(ka + u);
+            const float2 s2 = make_float2(__uint_as_float(xr[u]), __uint_as_float(xr[u + 1]));
+            const float2 addv = hasBias ? tc5::fma2(make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)), l2ev, ka2v) : ka2v;
+            const float2 res = tc5::fma2(s2, sl2v, addv);
+            x[u] = res.x; x[u + 1] = res.y;
+            mv = fmaxf(mv, fmaxf(res.x, res.y));
+          }
+          m8[c] = mv;
+        }
+        const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])),
+                                 fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
+        float alpha = 1.f;
+        if (rmax > mx + LAZY || (mx == -INFINITY && rmax > -INFINITY)) {
+          alpha = mx == -INFINITY ? 1.f : ex2(mx - rmax);
+          mx = rmax;
+        }
+        const float nm = mx == -INFINITY ? 0.f : mx;
+        const float2 negNm = make_float2(-nm, -nm);
+        float2 rs0 = make_float2(0.f, 0.f), rs1 = make_float2(0.f, 0.f);
+        uint32_t pw[32];
+#pragma unroll
+        for (int c = 0; c < 32; ++c) {
+          const float2 d = tc5::add2(make_float2(x[2 * c], x[2 * c + 1]), negNm);
+          const float e0 = ex2(d.x), e1 = ex2(d.y);
+          if (c & 1) rs1 = tc5::add2(rs1, make_float2(e0, e1));
+          else       rs0 = tc5::add2(rs0, make_float2(e0, e1));
+          pw[c] = bf2(e0, e1);
+        }
+        const float2 rst = tc5::add2(rs0, rs1);
+        sum = fmaf(sum, alpha, rst.x + rst.y);
+
+        if (j > 0 && __any_sync(~0u, alpha != 1.f)) {
+          tc5::barWaitS(pFree + rr * 2 + ((t - 1) & 1), ((t - 1) >> 1) & 1);
+          tc5::fenceAfter();
+          uint32_t ov[32];
+          tc5::ld32nw(tmO, ov);
+          tc5::ldWait();
+          const float2 av = make_float2(alpha, alpha);
+#pragma unroll
+          for (int u = 0; u < 32; u += 2) {
+            const float2 r2 = tc5::mul2(make_float2(__uint_as_float(ov[u]), __uint_as_float(ov[u + 1])), av);
+            ov[u] = __float_as_uint(r2.x); ov[u + 1] = __float_as_uint(r2.y);
+          }
+          tc5::st32nw(tmO, ov);
+          tc5::stWait();
+        }
+        if (t >= 2) { tc5::barWaitS(pFree + ip, ((t - 2) >> 1) & 1); tc5::fenceAfter(); }
+        tc5::st32nw(tm + PCOL + ip * 32 + lane0, pw);
+        tc5::stWait();
+        tc5::fenceBefore();
+        __syncwarp();
+        if (lane == 0) tc5::barArrive(pFull + ip);
+      }
+
+      const int tl = k * nk + nk - 1;
+      tc5::barWaitS(pFree + rr * 2 + (tl & 1), (tl >> 1) & 1);
+      tc5::fenceAfter();
+      uint32_t ov[32];
+      tc5::ld32nw(tmO, ov);
+      tc5::ldWait();
+      tc5::fenceBefore();
+
+      if (row < a.B) {
+        const size_t bh = (size_t)row * a.H + h, N = (size_t)a.B * a.H * a.Q;
+        const float inv = sum > 0.f ? 1.f / sum : 0.f;
+        if (q < a.Q) {
+          lse[bh * a.Q + q] = sum > 0.f ? mx / LOG2E : -INFINITY;
+          lse[N + bh * a.Q + q] = sum > 0.f ? logf(sum) : 0.f;
+        }
+        if (vec16) {
+          const int sw4 = lane & 3;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            const int u = c * 8;
+            epiSm[lane * 4 + (c ^ sw4)] = make_uint4(
+                bf2(__uint_as_float(ov[u + 0]) * inv, __uint_as_float(ov[u + 1]) * inv),
+                bf2(__uint_as_float(ov[u + 2]) * inv, __uint_as_float(ov[u + 3]) * inv),
+                bf2(__uint_as_float(ov[u + 4]) * inv, __uint_as_float(ov[u + 5]) * inv),
+                bf2(__uint_as_float(ov[u + 6]) * inv, __uint_as_float(ov[u + 7]) * inv));
+          }
+          __syncwarp();
+          const int r8 = lane >> 2, c4 = lane & 3, col = h * D + c4 * 8;
+          if (!gate) {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+              const int rl = it * 8 + r8, qr = q0 + sub * 32 + rl;
+              if (qr < a.Q)
+                *reinterpret_cast<uint4*>(o + ((size_t)row * a.Q + qr) * ldo + col) = epiSm[rl * 4 + (c4 ^ (rl & 3))];
+            }
+          } else {
+            uint4 gw[4];
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+              const int rl = it * 8 + r8, qr = q0 + sub * 32 + rl;
+              if (qr < a.Q) gw[it] = *reinterpret_cast<const uint4*>(gate + ((size_t)row * a.Q + qr) * ldg + col);
+            }
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+              const int rl = it * 8 + r8, qr = q0 + sub * 32 + rl;
+              if (qr < a.Q) {
+                const size_t ridx = (size_t)row * a.Q + qr;
+                const uint4 ow = epiSm[rl * 4 + (c4 ^ (rl & 3))];
+                *reinterpret_cast<uint4*>(o + ridx * ldo + col) = ow;
+                uint32_t sg[4], ogw[4];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) gatePair((&gw[it].x)[p], (&ow.x)[p], sg[p], ogw[p]);
+                *reinterpret_cast<uint4*>(gate + ridx * ldg + col) = make_uint4(sg[0], sg[1], sg[2], sg[3]);
+                *reinterpret_cast<uint4*>(og + ridx * ldog + col) = make_uint4(ogw[0], ogw[1], ogw[2], ogw[3]);
+              }
+            }
+          }
+          __syncwarp();
+        } else if (q < a.Q) {
+          const size_t ridx = (size_t)row * a.Q + q;
+#pragma unroll
+          for (int n = 0; n < D; n += 2) {
+            const int c = h * D + n;
+            const uint32_t w = bf2(__uint_as_float(ov[n]) * inv, __uint_as_float(ov[n + 1]) * inv);
+            *reinterpret_cast<uint32_t*>(o + ridx * ldo + c) = w;
+            if (gate) {
+              uint32_t* gp = reinterpret_cast<uint32_t*>(gate + ridx * ldg + c);
+              uint32_t sg, ogw;
+              gatePair(*gp, w, sg, ogw);
+              *gp = sg;
+              *reinterpret_cast<uint32_t*>(og + ridx * ldog + c) = ogw;
+            }
+          }
+        }
+      }
+    }
+  }
+  tc5::fenceBefore();
+  __syncthreads();
+  if (warp == MW) {
+    tc5::fenceAfter();
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+  }
+#endif
+}
+
+inline bool launchGridFwdTcTma(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, const HSrc& ks_, const HSrc& vs_,
+                               __nv_bfloat16* o, int ldo, float* lse, __nv_bfloat16* gate, int ldg,
+                               __nv_bfloat16* og, int ldog, const float* ka2, int Npq, int Npk) {
+  constexpr int R = 3, SB = 1, TS_ = 3;
+  constexpr size_t smem = tc5::TmaLay<R, TS_>::BYTES;
+  if (a.B <= 0 || a.H <= 0 || a.Q <= 0 || a.K <= 0 || a.D != 32 || Npq < a.Q || Npk < a.K) return false;
+  if (bt.p && (bt.sb != 0 || (((uintptr_t)bt.p) & 15) != 0 || bt.ld < Npk || (bt.ld & 7) != 0 ||
+               (bt.sh != 0 && bt.sh != (long long)Npq * bt.ld))) return false;
+  if (!ka2 || (((uintptr_t)ka2) & 15) != 0 || (Npk & 3) != 0) return false;
+  if (!tc5::ready()) return false;
+
+  struct DevCache { int8_t state = 0; int sms = 0; };   // 0: uninit, 1: ok, -1: unavailable
+  static std::mutex mu;
+  static std::array<DevCache, 64> cache{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return false; }
+  int sms = 0;
+  {
+    std::lock_guard<std::mutex> hold(mu);
+    DevCache cur = dev < (int)cache.size() ? cache[dev] : DevCache{};
+    if (cur.state == 0) {
+      int optin = 0;
+      const bool ok = cudaDeviceGetAttribute(&cur.sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                      cur.sms > 0 &&
+                      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                      (size_t)optin >= smem && tc5::tmaEncoder() != nullptr &&
+                      cudaFuncSetAttribute(gridFwdTcTma<R, SB, TS_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
+      if (!ok) cudaGetLastError();
+      cur.state = ok ? 1 : -1;
+      if (dev < (int)cache.size()) cache[dev] = cur;
+    }
+    if (cur.state < 0) return false;
+    sms = cur.sms;
+  }
+
+  bool qHM = false, kHM = false, vHM = false;
+  CUtensorMap mq{}, mk{}, mv{}, mb{}, mka{};
+  if (!tc5::makeHsrcMap(mq, qs_, a.B, a.H, TQ, qHM)) return false;
+  if (!tc5::makeHsrcMap(mk, ks_, a.B, a.H, TK, kHM)) return false;
+  if (!tc5::makeHsrcMap(mv, vs_, a.B, a.H, TK, vHM)) return false;
+  if (bt.p) {
+    const uint64_t Hh = bt.sh ? (uint64_t)a.H : 1ull;
+    if (!tc5::makeMap3Bf(mb, bt.p, {(uint64_t)Npk, (uint64_t)Npq, Hh},
+                         {(uint64_t)bt.ld * 2, (uint64_t)Npq * bt.ld * 2},
+                         {(uint32_t)TK, (uint32_t)TQ, 1u}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  }
+  if (!tc5::makeMap2F32(mka, ka2, (uint64_t)Npk, (uint64_t)a.B, TK, R)) return false;
+
+  const int flags = (bt.p ? 1 : 0) | ((bt.p && bt.sh) ? 2 : 0) | (qHM ? 4 : 0) | (kHM ? 8 : 0) | (vHM ? 16 : 0);
+  const int nqt = (a.Q + TQ - 1) / TQ, nrg = (a.B + R - 1) / R;
+  const uint64_t items64 = (uint64_t)nqt * (uint64_t)nrg * (uint64_t)a.H;
+  if (items64 == 0 || items64 > (uint64_t)INT_MAX) return false;
+  const unsigned grid = items64 < (uint64_t)sms ? (unsigned)items64 : (unsigned)sms;
+  gridFwdTcTma<R, SB, TS_><<<grid, 32 * (5 * R + 1), smem, STREAM>>>(
+      a, mq, mk, mv, mb, mka, flags, o, ldo, lse, gate, ldg, og, ldog, 16);
+  return true;
+}
+#endif
 }  // namespace flash
 }  // namespace grad
 
