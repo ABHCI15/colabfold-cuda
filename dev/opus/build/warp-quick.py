@@ -2810,7 +2810,15 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     if not vt and "fp8TriHopper(" in guards:
         src += "bool fp8TriHopper();\n"
     if not (short or vt or r4 or full) and "dTrim16(" in s:
-        src += block(c, "inline int dTrim16(", "\n}")
+        # The standalone launcher shares the current diffusion phase with the driver.
+        trim = block(c, "inline int dTrim16(", "\n}")
+        if "lfmath::DTRIM_LATE" in trim:
+            require("inline LF_TLS bool DTRIM_LATE = false;" in c, "Unexpected diffusion phase state")
+            src += "namespace lfmath { extern bool DTRIM_LATE; }\n"
+            late = block(c, "inline int dTrimLateT()", "\n")
+            require(late.rstrip().endswith("}"), "Unexpected late diffusion trim helper")
+            src += late
+        src += trim
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace tc5a {\n" + block(tc, "using EncodeFn =", ";") + "EncodeFn encoder();\n}\n"
