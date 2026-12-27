@@ -101,18 +101,14 @@ done
 # Direct host linking for non-RDC builds: every TU in build.sh is compiled with plain -c (not -dc / -rdc=true),
 # so each .o already carries its own final .nv_fatbin. Calling nvcc as the final linker still runs nvlink over all
 # objects only to emit an empty _dlink.cubin (taking minutes on multi-TU builds like cf-af3). When libcudart_static.a
-# is located and no RDC/ccbin override is active, link directly with g++; otherwise fall back to nvcc.
+# is located under the selected CUDA toolkit and no NVCC compiler/flag override is active, link directly with g++;
+# otherwise fall back to nvcc.
 cuda_link_libs=()
 if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -dc "* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --device-c"* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -rdc"* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --relocatable-device-code"* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -ccbin"* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" --compiler-bindir"* ]] \
-   && [[ " ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " != *" -Xlinker"* ]]; then
+   && [ -z "${NVCC_PREPEND_FLAGS-}" ] && [ -z "${NVCC_APPEND_FLAGS-}" ]; then
   arch_dir="$(uname -m)-linux"
-  for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
+  nvcc_real="$(readlink -f "$nvcc_bin")"
+  for root in "$cuda_home" "${nvcc_real:+$(dirname "$(dirname "$nvcc_real")")}" "$(dirname "$(dirname "$nvcc_bin")")"; do
     [ -n "$root" ] || continue
     for sub in "lib64" "targets/$arch_dir/lib" "targets/sbsa-linux/lib" "lib"; do
       if [ -f "$root/$sub/libcudart_static.a" ]; then
@@ -121,7 +117,8 @@ if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
       fi
     done
   done
-  if [ ${#cuda_link_libs[@]} -eq 0 ] && [ -f "/usr/lib/$(uname -m)-linux-gnu/libcudart_static.a" ]; then
+  if [ ${#cuda_link_libs[@]} -eq 0 ] && [[ "$nvcc_real" == /usr/bin/* ]] \
+     && [ -f "/usr/lib/$(uname -m)-linux-gnu/libcudart_static.a" ]; then
     cuda_link_libs=(-L"/usr/lib/$(uname -m)-linux-gnu")
   fi
 fi
@@ -394,7 +391,7 @@ for port in "${ports[@]}"; do
          sleep 1; done \
     && if [ ${#cuda_link_libs[@]} -gt 0 ]; then
          g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
-           ${cuda_link_libs[@]} -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
+           "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
            ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
        else
          nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1

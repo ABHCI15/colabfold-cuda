@@ -427,4 +427,49 @@ for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
   if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
 
+# 14. Direct g++ link (including spaces in --cuda-home) and NVCC fallback on overrides.
+SB5="$TMP/sb5"
+CUDA_SPACE="$TMP/CUDA Toolkit"
+mkdir -p "$CUDA_SPACE/lib64"
+: > "$CUDA_SPACE/lib64/libcudart_static.a"
+make_sandbox "$SB5"
+mkdir -p "$SB5/af3/src" "$SB5/ef2/src" "$SB5/cpp/af3/src" "$SB5/cpp/bioemu2/src" "$SB5/plm"
+touch "$SB5/af3/src/af3.cu" "$SB5/af3/src/a.h" "$SB5/af3/src/a.cuh" \
+      "$SB5/ef2/src/a.inc" "$SB5/ef2/src/triin90.cuh" "$SB5/ef2/src/pair90.cuh" "$SB5/ef2/src/atomffn90.cuh" \
+      "$SB5/cpp/a.h" "$SB5/cpp/af3/src/a.cuh" "$SB5/cpp/bioemu2/src/a.h" "$SB5/plm/a.cuh"
+cat > "$SB5/bin/g++" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+out=""
+{ printf 'GXX_ARGS:'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$(dirname "$0")/gxx.log"
+while [ $# -gt 0 ]; do
+  [ "$1" = -o ] && { out="$2"; shift; }
+  shift
+done
+[ -n "$out" ] && { printf '#!/usr/bin/env bash\n' > "$out"; chmod +x "$out"; }
+EOF
+chmod +x "$SB5/bin/g++"
+cp "$SB3/bin/nvcc" "$SB5/bin/nvcc"
+: > "$SB5/bin/gxx.log"
+: > "$SB5/bin/nvcc.log"
+PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=$CUDA_SPACE" af3 >/dev/null 2>&1 ||
+  { echo "FAIL: direct g++ link with space in --cuda-home failed" >&2; exit 1; }
+grep -Fq "[-L$CUDA_SPACE/lib64]" "$SB5/bin/gxx.log" ||
+  { echo "FAIL: direct g++ link did not preserve spaced -L path" >&2; exit 1; }
+if grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
+  echo "FAIL: expected direct g++ link, but nvcc linked cf-af3" >&2; exit 1
+fi
+for env_case in "NVCC_PREPEND_FLAGS=--cudart=shared" "NVCC_APPEND_FLAGS=-L/alt/lib" "NVCC_CCBIN=g++"; do
+  rm -f "$SB5/cf-af3" "$SB5/cf-af3.arch"
+  : > "$SB5/bin/gxx.log"
+  : > "$SB5/bin/nvcc.log"
+  env "$env_case" PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=$CUDA_SPACE" af3 >/dev/null 2>&1 ||
+    { echo "FAIL: nvcc fallback failed for $env_case" >&2; exit 1; }
+  grep -q 'cf-af3.building' "$SB5/bin/nvcc.log" ||
+    { echo "FAIL: expected nvcc fallback for $env_case" >&2; exit 1; }
+  if grep -Fq 'cf-af3.building' "$SB5/bin/gxx.log"; then
+    echo "FAIL: direct g++ link ran despite $env_case" >&2; exit 1
+  fi
+done
+
 echo "PASS test_build_sh"
