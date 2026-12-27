@@ -4067,7 +4067,6 @@ struct TransformerCache {
 #if LF_DIFF_OPTA12
   bool optA12On = false;
   uint8_t* optA12Persist = nullptr;
-  std::vector<uint8_t> optA12Ready;
 #endif
 };
 inline LF_TLS TransformerCache TCACHE;
@@ -4212,11 +4211,11 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   auto maybeInitOptA12 = [&] {
     tc.optA12On = false;
     tc.optA12Persist = nullptr;
-    tc.optA12Ready.clear();
     const int D = (int)M.meta(T + ".dimension");
-    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && tc.nblocks > 0 &&
-                    tc.biasHalf.size() == (size_t)tc.nblocks && sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES &&
-                    (tc.stride & 7) == 0 && opta48_sm12::eligible(ccOf(), n, heads, D);
+    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks && sh::DLO < 0 && mg::WORLD == 1 &&
+                    MASK_ALL_ONES && (tc.stride & 7) == 0 && opta48_sm12::eligible(ccOf(), n, heads, D);
     if (!ok) return;
     static LF_TLS int optAState = -1;
     if (optAState < 0 && !capturingNow()) optAState = opta48_sm12::ready(ccOf()) ? 1 : 0;
@@ -4230,16 +4229,11 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     uint8_t* prepTmp = scratch<uint8_t>("dt.optA12.prep", prepB, false);
     if (!prepTmp) { LEVERS["diff.optA12"].taken = false; releaseScratch({ "dt.optA12." }); return; }
     tc.optA12Persist = persist;
-    tc.optA12Ready.assign(tc.nblocks, 0u);
     tc.optA12On = true;
     const size_t blkB = opta48_sm12::blockPersistBytes(n);
-    for (int b = 0; b < tc.nblocks; ++b) {
-      if (!tc.pn16 || b / perSuper < tc.kept) {
-        opta48_sm12::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, prepTmp, STREAM);
-        tc.optA12Ready[b] = 1u;
-      }
-    }
-    if (!tc.pn16) releaseScratch({ "dt.optA12.prep" });
+    for (int b = 0; b < tc.nblocks; ++b)
+      opta48_sm12::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, prepTmp, STREAM);
+    releaseScratch({ "dt.optA12.prep" });
   };
 #endif
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
@@ -5469,15 +5463,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
-      if (tc.optA12On && b < (int)tc.optA12Ready.size() && !tc.optA12Ready[b] && tc.biasHalf[b]) {
-        uint8_t* prepTmp = scratch<uint8_t>("dt.optA12.prep", opta48_sm12::prepTmpBytes(n));
-        opta48_sm12::prepareBlock(tc.biasHalf[b], tc.stride, n,
-                                  tc.optA12Persist + (size_t)b * opta48_sm12::blockPersistBytes(n), prepTmp, STREAM);
-        tc.optA12Ready[b] = 1u;
-      }
-      const bool optA12Try = tc.optA12On && lfmath::allowApprox() && !tc.biasIsE8 && !tok && !shardedQ &&
+      const bool optA12Try = tc.optA12On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
                              MASK_ALL_ONES && !vtBlk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                             b < (int)tc.optA12Ready.size() && tc.optA12Ready[b] && tc.biasHalf[b] &&
+                             tc.optA12Persist && tc.biasHalf[b] &&
                              (((uintptr_t)qkvg | (uintptr_t)tc.biasHalf[b]) & 15u) == 0;
 #endif
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }

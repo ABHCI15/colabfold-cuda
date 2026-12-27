@@ -109,7 +109,7 @@ inline size_t stepTmpBytes(int ns, int n) {
   return off;
 }
 
-// Verifies native sm_120/sm_121 SASS and raises dynamic SMEM for all 4 instantiations. Call once outside capture.
+// Verifies sm_120+ device code (binaryVersion >= 120, ptxVersion >= 120) and raises dynamic SMEM. Call once outside capture.
 bool ready(int cc);
 
 // Builds fold-static Option A tables for one logical block from its FP16 log2(e)-scaled bias [H, N, biasStride].

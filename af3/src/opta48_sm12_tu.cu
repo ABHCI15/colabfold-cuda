@@ -213,7 +213,6 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, const uint8_t* rowBad,
   __shared__ uint64_t sMaskLo, sMaskHi;
   __shared__ float sMaxE;
   __shared__ int sArgMaxQ;
-  __shared__ uint32_t sAllOk;
 
   // Helper: 64-thread deterministic max reduction (tie-break smallest tid)
   auto reduceMax = [&](float val) -> float {
@@ -242,22 +241,14 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, const uint8_t* rowBad,
     return sArgMaxQ;
   };
 
-  // 1. Compute R_tile[m] = max_{q in [q0, q1)} (0.5 * eRow[q, m])
-  for (int m = 0; m < M; ++m) {
-    float v = live ? (0.5f * myE[m]) : -1.f;
-    float mx = reduceMax(v);
-    if (tid == 0) sRtile[m] = mx;
-  }
-  __syncthreads();
-
-  // 2. Mandatory +/-1 diagonal blocks overlapping [q0, q1)
+  // 1. Mandatory +/-1 diagonal blocks overlapping [q0, q1)
   const int bLo = (q0 / BN > 0) ? (q0 / BN - 1) : 0;
   const int bHi = (((q1 - 1) / BN + 1) < M) ? ((q1 - 1) / BN + 1) : (M - 1);
   uint64_t diagLo = 0ull, diagHi = 0ull;
   for (int b = bLo; b <= bHi; ++b) setBit128(diagLo, diagHi, b);
   uint64_t aLo = diagLo, aHi = diagHi;
 
-  // 3. Initial coarse residual sq per query row
+  // 2. Initial coarse residual sq per query row
   float sq = 0.f;
   if (live) {
     for (int m = 0; m < M; ++m) {
@@ -266,23 +257,37 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, const uint8_t* rowBad,
   }
   float aE = reduceMax(live ? sq : 0.f);
 
-  // 4. Greedy add highest-R_tile(b) until aE <= TAU_V or popcount == min(F_MAX, M)
+  // 3. Greedy add highest-R_tile(b) until aE <= TAU_V or popcount == min(F_MAX, M)
+  // Compute sRtile lazily (1 thread per column m) only when a greedy step is needed (PLUMB #8132435515).
   const int fLim = (F_MAX < M) ? F_MAX : M;
   int fCnt = __popcll(aLo) + __popcll(aHi);
-  while (aE > TAU_V && fCnt < fLim) {
-    int bestM = -1;
-    float bestR = -1.f;
-    for (int m = 0; m < M; ++m) {
-      if (!testBit128(aLo, aHi, m) && sRtile[m] > bestR) {
-        bestR = sRtile[m];
-        bestM = m;
+  if (aE > TAU_V && fCnt < fLim) {
+    const int rowsTile = q1 - q0;
+    const float* tileE = eRow + ((size_t)h * (size_t)n + (size_t)q0) * (size_t)M;
+    for (int m = tid; m < M; m += 64) {
+      float mx = -1.f;
+      for (int r = 0; r < rowsTile; ++r) {
+        const float v = 0.5f * tileE[(size_t)r * (size_t)M + (size_t)m];
+        if (v > mx) mx = v;
       }
+      sRtile[m] = mx;
     }
-    if (bestM < 0) break;
-    setBit128(aLo, aHi, bestM);
-    ++fCnt;
-    if (live) sq -= myE[bestM];
-    aE = reduceMax(live ? sq : 0.f);
+    __syncthreads();
+    while (aE > TAU_V && fCnt < fLim) {
+      int bestM = -1;
+      float bestR = -1.f;
+      for (int m = 0; m < M; ++m) {
+        if (!testBit128(aLo, aHi, m) && sRtile[m] > bestR) {
+          bestR = sRtile[m];
+          bestM = m;
+        }
+      }
+      if (bestM < 0) break;
+      setBit128(aLo, aHi, bestM);
+      ++fCnt;
+      if (live) sq -= myE[bestM];
+      aE = reduceMax(live ? sq : 0.f);
+    }
   }
 
   // 5. KITE #8126250176 + WARP #8126224039 exact 1-swap rescue if aE > TAU_V
@@ -313,12 +318,9 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, const uint8_t* rowBad,
     const float need = sq - TAU_V;
     for (int jCand = 0; jCand < M; ++jCand) {
       if (testBit128(aLo, aHi, jCand)) continue;
-      bool ok = (!failing) || (myE[jCand] + 1e-7f >= need);
-      if (tid == 0) sAllOk = 1u;
-      __syncthreads();
-      if (!ok) sAllOk = 0u;
-      __syncthreads();
-      if (!sAllOk) continue;
+      const bool ok = (!failing) || (myE[jCand] + 1e-7f >= need);
+      // All 64 threads must take the same branch before the next block reduction.
+      if (!__syncthreads_and(ok)) continue;
       const float ej = live ? myE[jCand] : 0.f;
       for (int iCand = 0; iCand < M; ++iCand) {
         if (!testBit128(aLo, aHi, iCand) || testBit128(diagLo, diagHi, iCand)) continue;
@@ -592,35 +594,52 @@ gramMsReduceK(const float* partGH, const uint8_t* headHasSparse, int n, float ta
   }
 
   const float* base = partGH + (s * H + h) * (size_t)GRAM_SPLIT_K * 3072u;
-  float sum = 0.f;
-  // 128 threads x 6 float2 elems = 1,536 upper-triangle entries (fixed index order sk=0..3!)
-#pragma unroll
+  double sum = 0.0;
+  double absSum = 0.0;
+  // 128 threads x 6 float2 elems = 1,536 upper-triangle entries (fixed index order sk=0..3, double accum!)
   for (int idx2 = tid; idx2 < 768; idx2 += 128) {
     const int idx = idx2 * 2;
-    const float w = ((idx & 511) < 256) ? 1.f : 2.f;                 // t=0 diag (weight 1), t=1 off-diag (weight 2)
-    float gx = 0.f, gy = 0.f, hx = 0.f, hy = 0.f;
+    const double w = ((idx & 511) < 256) ? 1.0 : 2.0;                // t=0 diag (weight 1), t=1 off-diag (weight 2)
+    double gx = 0.0, gy = 0.0, hx = 0.0, hy = 0.0;
+    double gAbsX = 0.0, gAbsY = 0.0, hAbsX = 0.0, hAbsY = 0.0;
 #pragma unroll
     for (int sk = 0; sk < GRAM_SPLIT_K; ++sk) {
       const float* p = base + (size_t)sk * 3072u;
       const float2 gv = *reinterpret_cast<const float2*>(&p[idx]);
       const float2 hv = *reinterpret_cast<const float2*>(&p[1536 + idx]);
-      gx += gv.x; gy += gv.y;
-      hx += hv.x; hy += hv.y;
+      const double gdx = (double)gv.x, gdy = (double)gv.y;
+      const double hdx = (double)hv.x, hdy = (double)hv.y;
+      gx += gdx; gy += gdy;
+      hx += hdx; hy += hdy;
+      gAbsX += fabs(gdx); gAbsY += fabs(gdy);
+      hAbsX += fabs(hdx); hAbsY += fabs(hdy);
     }
-    sum = fmaf(w * gx, hx, sum);
-    sum = fmaf(w * gy, hy, sum);
+    sum = fma(w * gx, hx, sum);
+    sum = fma(w * gy, hy, sum);
+    absSum = fma(w * gAbsX, hAbsX, absSum);
+    absSum = fma(w * gAbsY, hAbsY, absSum);
   }
-  for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
-  __shared__ float sRed[4];
+  for (int off = 16; off >= 1; off >>= 1) {
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    absSum += __shfl_xor_sync(0xFFFFFFFFu, absSum, off);
+  }
+  __shared__ double sRed[4], sAbsRed[4];
   const int warp = tid >> 5, lane = tid & 31;
-  if (lane == 0) sRed[warp] = sum;
+  if (lane == 0) {
+    sRed[warp] = sum;
+    sAbsRed[warp] = absSum;
+  }
   __syncthreads();
   if (tid == 0) {
-    const float tot = (sRed[0] + sRed[1]) + (sRed[2] + sRed[3]);
-    const float msExact = tot / ((float)n * (float)n * (float)D);
-    if (msOut) msOut[s * H + h] = msExact;
-    // Fail-closed NaN/Inf guard: !(msExact <= tauMs) forces dense whenever msExact is NaN, +Inf, or > tauMs.
-    headBypass[s * H + h] = (tauMs > 0.f && !(msExact <= tauMs)) ? 1u : 0u;
+    const double tot = (sRed[0] + sRed[1]) + (sRed[2] + sRed[3]);
+    const double totAbs = (sAbsRed[0] + sAbsRed[1]) + (sAbsRed[2] + sAbsRed[3]);
+    const double denom = (double)n * (double)n * (double)D;
+    const double msExact = tot / denom;
+    const double msErr = (totAbs / denom) * 1e-4;
+    if (msOut) msOut[s * H + h] = (float)msExact;
+    // Fail-closed guard: bypass on NaN/Inf, > tauMs, or catastrophic cancellation where FP32 rounding uncertainty reaches tauMs.
+    const bool pass = isfinite(msExact) && isfinite(msErr) && ((msExact + msErr) <= (double)tauMs) && (msErr <= (double)tauMs);
+    headBypass[s * H + h] = (tauMs > 0.f && !pass) ? 1u : 0u;
   }
 #else
   (void)partGH; (void)headHasSparse; (void)n; (void)tauMs; (void)headBypass; (void)msOut;
@@ -1152,10 +1171,13 @@ static inline PersistView slicePersist(uint8_t* base, int n) {
 bool ready(int cc) {
   if (cc != 120 && cc != 121) return false;
   cudaFuncAttributes a{}, b{}, c{}, d{};
-  if (cudaFuncGetAttributes(&a, fg2r48OptAK<uint8_t, false>) != cudaSuccess || a.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&b, fg2r48OptAK<uint8_t, true>) != cudaSuccess || b.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&c, fg2r48OptAK<half, false>) != cudaSuccess || c.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&d, fg2r48OptAK<half, true>) != cudaSuccess || d.ptxVersion < 120) {
+  auto okAttr = [](const cudaFuncAttributes& attr) {
+    return attr.binaryVersion >= 120 && attr.ptxVersion >= 120;
+  };
+  if (cudaFuncGetAttributes(&a, fg2r48OptAK<uint8_t, false>) != cudaSuccess || !okAttr(a) ||
+      cudaFuncGetAttributes(&b, fg2r48OptAK<uint8_t, true>) != cudaSuccess || !okAttr(b) ||
+      cudaFuncGetAttributes(&c, fg2r48OptAK<half, false>) != cudaSuccess || !okAttr(c) ||
+      cudaFuncGetAttributes(&d, fg2r48OptAK<half, true>) != cudaSuccess || !okAttr(d)) {
     (void)cudaGetLastError();
     return false;
   }
