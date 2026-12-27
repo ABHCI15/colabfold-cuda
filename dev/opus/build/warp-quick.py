@@ -1220,6 +1220,16 @@ def ln_trim_device(files, code):
     return code.replace(mark, mark + deps, 1)
 
 
+def projection_device(files, code):
+    code = ln_trim_device(files, code)
+    if "pTrim16FxC(" in code:
+        mark = "#include <cstdint>\n"
+        require(mark in code, "Missing type header for pTrim16FxC")
+        fx = block(get(files, "common"), "__device__ __forceinline__ uint32_t pTrim16FxC(", "\n}")
+        code = code.replace(mark, mark + fx, 1)
+    return code
+
+
 def body_jobs(files, active, specs):
     groups = {}
     for n, ks in active.items():
@@ -1240,7 +1250,7 @@ def body_jobs(files, active, specs):
             if n == "tok90" or k in ("streamRows16_D16_4x3K", "streamRows16_D16_4x4K"):
                 prefix = variant_headers
             code = prefix(files, n, s, k) + kernel(s, k) + ("}\n" if n not in ("atom", "diffusion") else "")
-            code = ln_trim_device(files, code)
+            code = projection_device(files, code)
             if "DTrim16 " in code:
                 mark = "#include <cstdint>\n"
                 require(mark in code, "Missing type header for DTrim16")
@@ -3850,7 +3860,10 @@ size_t smemLimit();
     if templated:
         host += section(c, "inline bool pTrim16On(", "{").removeprefix("inline ").rstrip() + ";\n"
     if "pTrim16Bits(" in fun:
-        host += block(c, "inline uint8_t pTrim16Bits(", "\n}")
+        bits = block(c, "inline uint8_t pTrim16Bits(", "\n}")
+        if "lfmath::allowApprox2" in bits:
+            host += level2_guard(c)
+        host += bits
     if lntr:
         host += section(c, "inline bool lnTrim16On(", "{").removeprefix("inline ").rstrip() + ";\n"
     host += section(s, "namespace tout90 {", "template <int R, int NST> struct Lay {")
@@ -3872,7 +3885,7 @@ size_t smemLimit();
     return (
         fp(clean),
         host.replace("ParamsTT16_3", "WarpTinArgs"),
-        ln_trim_device(files, dev).replace("ParamsTT16_3", "WarpTinArgs"),
+        projection_device(files, dev).replace("ParamsTT16_3", "WarpTinArgs"),
     )
 
 
@@ -4063,11 +4076,11 @@ int h90TriMin();
     if "inline bool pTrim16On(" in c: host+=decl(c,"inline bool pTrim16On(")   # (C172 run16 gate, common.cuh; older sources have none)
     if "lnTrim16On(" in s:
         host += decl(c, "inline bool lnTrim16On(")
-    if "pTrim16Bits(" in s:
-        host += block(c, "inline uint8_t pTrim16Bits(", "\n}")
-    host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
-    if "lfmath::allowApprox2" in s:
+    bits = block(c, "inline uint8_t pTrim16Bits(", "\n}") if "pTrim16Bits(" in s else ""
+    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in bits:
         host += level2_guard(c)
+    host += bits
+    host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
     if "i8TrimMode(" in s:
         # This selector may be inlined. Reuse the definition and static in common.cuh.
         require(s.count("i8TrimMode(") == 1 and c.count("inline int i8TrimMode()") == 1,
