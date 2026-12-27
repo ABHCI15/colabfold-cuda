@@ -7,7 +7,7 @@
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
 #ifndef LF_MOL1_TMA_LIVE
-#define LF_MOL1_TMA_LIVE 0
+#define LF_MOL1_TMA_LIVE 2
 #endif
 #ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
 #define LF_TRI_KTAIL 1
