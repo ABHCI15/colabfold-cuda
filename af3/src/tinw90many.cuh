@@ -3,6 +3,9 @@
 // 192 rows an item in place of 128 bring them a third less often, and a third warpgroup shares the scaling, gating and storing that the
 // products wait for. A 128-column weight tile at a time: 64 sums a thread, 128 x 128 slots. (tinw90_tu.cu's: after tinw90.cuh.)
 #pragma once
+#ifndef LF_TINW_MANY_LN_STAGE
+#define LF_TINW_MANY_LN_STAGE 1
+#endif
 namespace tinw90 {
 template <int C, int NW = 3> struct LayMany {
   static constexpr int KC = (C + 127) / 128, NAB = C / 32, NT = NAB + KC, NTH = 128 * (NW + 1), SLOT = 16384, SLAB = NW * 8192;
@@ -75,6 +78,27 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
     };
     const float m0 = maskOf(qa), m1 = maskOf(qb);
 
+#if LF_TINW_MANY_LN_STAGE
+    // Keep each row's eight lanes together. Spacing the two groups in a
+    // half-warp four rows apart flips swizzle bit 6 for the STS.64 stores.
+    const uint32_t first = 16 * warp + 4 * rowInW;
+    // The four aligned rows share one division. Only the column can wrap.
+    const unsigned u = (unsigned)(row0 + first), np = (unsigned)p.np;
+    unsigned qi = u / np, qj = u - qi * np;
+#pragma unroll 1
+    for (int r = 0; r < 4; ++r) {
+      const uint32_t trow = first + r;
+      const long long qq = row0 + trow;
+      const bool ok = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
+      uint4 raw[NSL64] = {};
+      if (ok) {
+        const size_t src = p.T ? ((size_t)qj * p.n + qi) : ((size_t)qi * p.n + qj);
+        const uint4* rp = reinterpret_cast<const uint4*>(p.pair) + src * (C / 8) + sub;
+#pragma unroll
+        for (int sl = 0; sl < NSL64; ++sl) raw[sl] = __ldg(rp + sl * 8);
+      }
+      if (++qj == np) { ++qi; qj = 0; }
+#else
 #pragma unroll 1
     for (int r4 = 0; r4 < 16; r4 += 4) {
       const uint32_t trow = (uint32_t)(16 * warp + r4 + rowInW);
@@ -86,6 +110,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
 #pragma unroll
       for (int sl = 0; sl < NSL64; ++sl)
         raw[sl] = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (sub << 3))) : make_uint4(0u, 0u, 0u, 0u);
+#endif
       float sm1 = 0.f, ss = 0.f;
 #pragma unroll
       for (int sl = 0; sl < NSL64; ++sl) {
@@ -105,6 +130,34 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
       const float mean = sm1 * (1.f / (float)C);
       const float rstd = ok ? rsqrtf(fmaxf(ss * (1.f / (float)C) - mean * mean, 0.f) + 1e-5f) : 0.f;
       const float nmr = -mean * rstd;
+#if LF_TINW_MANY_LN_STAGE
+      // Use constant offsets from each lane's scale and bias pointers.
+      // Rejoin after one validity check so all lanes store, including padding.
+      uint2 packed[NSL64] = {};
+      if (ok) {
+        const float4* scale = reinterpret_cast<const float4*>(p.lnSc) + 2 * sub;
+        const float4* bias = reinterpret_cast<const float4*>(p.lnOf) + 2 * sub;
+        auto quant4 = [&](uint32_t x, uint32_t y, int k) {
+          const float4 sc = __ldg(scale + k), of = __ldg(bias + k);
+          auto q2 = [&](uint32_t bf, float ga, float gb, float ba, float bb) {
+            return e8x2(fmaf(fmaf(bflo(bf), rstd, nmr), ga, ba) * 16.f,
+                        fmaf(fmaf(bfhi(bf), rstd, nmr), gb, bb) * 16.f);
+          };
+          return q2(x, sc.x, sc.y, of.x, of.y) | (q2(y, sc.z, sc.w, of.z, of.w) << 16);
+        };
+#pragma unroll
+        for (int sl = 0; sl < NSL64; ++sl) {
+          packed[sl].x = quant4(raw[sl].x, raw[sl].y, 16 * sl);
+          packed[sl].y = quant4(raw[sl].z, raw[sl].w, 16 * sl + 1);
+        }
+      }
+      const uint32_t base = (trow * 128u + sub * 8u) ^ ((trow & 7u) << 4);
+#pragma unroll
+      for (int sl = 0; sl < NSL64; ++sl) {
+        const uint32_t addr = sA_u + (sl / 2) * L::SLAB + (base ^ ((sl & 1) * 64u));
+        asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(addr), "r"(packed[sl].x), "r"(packed[sl].y) : "memory");
+      }
+#else
 #pragma unroll
       for (int sl = 0; sl < NSL64; ++sl) {
         const uint32_t s128 = (uint32_t)(sl >> 1), h64 = (uint32_t)(sl & 1);
@@ -126,6 +179,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
         }
         asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA_u + s128 * (uint32_t)L::SLAB + off), "r"(q0), "r"(q1) : "memory");
       }
+#endif
       if constexpr (NSL64 & 1) {
         const uint32_t cb = 64u + (uint32_t)(sub << 3);
         const uint32_t off = trow * 128u + (((cb & ~15u) ^ ((trow & 7u) << 4)) | (cb & 8u));
