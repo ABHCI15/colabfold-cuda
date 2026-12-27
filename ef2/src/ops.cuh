@@ -50,11 +50,23 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
 // the same with an f16 weight (W's mirror) and f32 X and Y: X narrowed to f16, tensor cores, f32 accumulation
 inline cublasLtHandle_t LT = nullptr;
 template <class T> T* wpool(size_t n) {
-  static char* chunk = nullptr; static size_t used = 0, have = 0;
-  size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  // The pack caches hold slices. Keep every allocation base until the warm fold's weights are forgotten.
+  static LF_TLS std::vector<char*> chunks;
+  static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (char* p : chunks) CK(lfFree(p));
+      chunks.clear(); chunk = nullptr; used = have = 0;
+    });
+    hooked = true;
+  }
+  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
   if (used + bytes > have) {
+    chunks.push_back(nullptr);
     have = std::max<size_t>(bytes, (size_t)64 << 20);
-    CK(devMalloc(&chunk, have)); used = 0;
+    CK(devMalloc(&chunks.back(), have));
+    chunk = chunks.back(); used = 0;
   }
   T* p = (T*)(chunk + used); used += bytes; return p;
 }

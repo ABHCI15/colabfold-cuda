@@ -49,7 +49,14 @@ inline float scaleOf(const half* w, size_t n, float& inv) {
 inline std::map<std::string, E4>& cache() {
   static LF_TLS std::map<std::string, E4> c;
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { c.clear(); }); hooked = true; }
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      // weight and triTiles8 each own one poolAllocT allocation per entry.
+      for (auto& [key, r] : c) CK(cudaFreeAsync(const_cast<F8*>(r.wt), STREAM));
+      c.clear();
+    });
+    hooked = true;
+  }
   return c;
 }
 // an f16 [in][out] weight by name as e4m3 [out][in]

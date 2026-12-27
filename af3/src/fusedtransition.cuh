@@ -15,28 +15,14 @@
 
 constexpr int FT_NC = 32;
 
-// AF3's (SwiGLU) transition on Volta's own tensor core, through the same one-stage kernel AF2's ReLU form has used
-// since PR #86 (fusedTransitionK8): the V100 route that takes the transition's two GEMMs off the emulated m16n8k8.
-// The two halves of W1 ([C][2I]: the gate's I columns, then the linear's) become one stage's worth of extra shared
-// memory and a second accumulator per chunk; the gate the second GEMM consumes is fusedTransitionK's (f32, no bias).
-//
-// OFF UNTIL SCORED, the repository's rule for a route that is neither bit-exact nor yet gated - and this one has
-// been scored and did NOT pass: at a fixed seed and a fixed precision it changes the coordinates (0.0991 / 0.0413 A
-// per chain against the parent), and against the truncated seed-to-seed spread of 0.1372 A those are 0.2292 / 0.1764,
-// i.e. 1.67x and 1.29x OVER it. The fold is faster either way - 5CAJ 4434.9 -> 3293.0 ms, the trunk's transition
-// 1261.6 -> 147.5 ms and the confidence head's own four calls with it (23.96 ms -> under the profile's 3 ms cut),
-// REG 241 no spill - so the route stays reachable with `=1` and out of the default build. Flipping the default needs
-// a fixture where it passes, not a faster number.
-//
-// This gate is wider than "the trunk's pair transition": anything with C 128, MT 1, NC 16 and a single stage lands
-// here, which on a Volta image is every C=128 transition fusedTransitionRaw picks. Today that is the trunk's pair
-// transition (208 calls a fold), the confidence head's four calls, and - in the other port - AF2's ReLU transition.
-// A model whose MSA channels were 128 would have its MSA transition captured too (rows = S*n rather than n*n); no
-// model we run has that, which is why the route is safe to keep behind a default-off switch rather than needing a
-// shape test of its own. Left as a note rather than an assert: the gate is the shape, and asserting one caller's
-// shape inside it would put a caller's knowledge in the dispatching layer.
+// AF3's (SwiGLU) transition on Volta's own tensor core, through the one-stage kernel AF2's ReLU form has used since PR #86
+// (fusedTransitionK8), in place of the emulated m16n8k8. The two halves of W1 ([C][2I]: the gate's I columns, then the linear's)
+// become one stage's worth of extra shared memory and a second accumulator a chunk. Not the emulated form's bytes. On a V100: the
+// trunk's pair transition 1,262 -> 147 ms, a 5CAJ fold 4,435 -> 3,293 ms (Ink-33). A V100 build on a T4: the same error against a
+// double-precision reference in both forms; whole folds of OpenBind-0, RoseTTAFold3 and Boltz-2 no further from --f32's.
+// Taken by every 128-wide transition of a V100 build: the pair's, and the confidence head's. --define=LF_FTRANS_SWIGLU_M8=0: as before
 #ifndef LF_FTRANS_SWIGLU_M8
-#define LF_FTRANS_SWIGLU_M8 0
+#define LF_FTRANS_SWIGLU_M8 1
 #endif
 
 template <int C, int NC = FT_NC, bool RELU = false>

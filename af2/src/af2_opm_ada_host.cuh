@@ -46,6 +46,7 @@ inline void prepareModel() {
   }
   if (s.prepared) return;
   if (capturingNow()) return;
+  if (LF_AF2_OPM_ADA < 2 && lfmath::allowApprox()) return;     // (a flag of the process: af2_msa_ada.h)
   if (ccOf() != 89 || !FAST || !fp8Tensor() || LF_FP8_EMULATE || !f8m::on() || !fitsSmem(ADA_SMEM)) return;
   if (s.readySt < 0) {
     s.readySt = ready() ? 1 : 0;
@@ -104,6 +105,7 @@ inline bool runHost(const std::string& key, const half* L, const half* R,
                     float* pair, int n, int S, int O) {
   // Pure deterministic load/job constants: NEVER consults capturingNow() or dynamic roomFor().
   if (ccOf() != 89 || O != 32 || n < 192 || S <= OPM_SHALLOW) return false;
+  if (LF_AF2_OPM_ADA < 2 && lfmath::allowApprox()) return false;
   if (!fp8Tensor() || LF_FP8_EMULATE || !f8m::on()) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (!L || !R || !wOut || !bias || !pair) return false;

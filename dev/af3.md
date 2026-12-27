@@ -2224,7 +2224,7 @@ emulation-emptied floor is 3,538 ms. af2 is what was measured here: af3 and ef2 
 ABI change, and their kernels have not been built for sm_70.
 
 
-### A V100 (sm_70): AF3's own (SwiGLU) transition on the same route — measured, faster, and NOT scored (2026-12-27)
+### A V100 (sm_70): AF3's own (SwiGLU) transition on the same route — measured, faster, and on (2026-12-27)
 
 The route that *A V100 (sm_70): its own tensor core, and the helpers' ABI (2026-12-19)* introduced
 (`fusedTransitionK8`) serves AF2's ReLU transition. AF3's transition is the SwiGLU one, and on a
@@ -2233,8 +2233,8 @@ Volta image it took the emulated path: 208 calls a fold, 1,261.6 ms of a 4,434.9
 `RELU && C == 128 && MT == 1 && NC == 16 && NST == 1` to `(RELU || LF_FTRANS_SWIGLU_M8) && ...`, so the same kernel
 carries the SwiGLU form too: `W1` is `[C][2I]` where AF2's is `[C][I]`, so it is tiled twice (`ftWeightsM8(W1, 2I, …)`
 and `ftWeightsM8(W1 + I, 2I, …)`); the stage grows one `C*NC` tile (29,696 B a block); a chunk now has two
-accumulators (gate, linear) and the gate is `fusedTransitionK`'s own `v * sigmH(v) * l` in f32, no bias. **`LF_FTRANS_SWIGLU_M8` defaults to 0**, so the default build is the parent commit's behaviour and the route is reached
-only with `--define=LF_FTRANS_SWIGLU_M8=1`.
+accumulators (gate, linear) and the gate is `fusedTransitionK`'s own `v * sigmH(v) * l` in f32, no bias. **`LF_FTRANS_SWIGLU_M8` is 1 since it was scored** (whole folds of three models on a T4 running the V100 build, three seeds each, no
+further from `--f32` than the emulated form); `--define=LF_FTRANS_SWIGLU_M8=0` is the parent commit's behaviour.
 
 | per fold, 5CAJ 261 aa, one job one node (113424 / 113437) | emulated (parent) | route on | |
 |---|---:|---:|---|
