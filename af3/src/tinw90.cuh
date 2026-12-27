@@ -6,6 +6,9 @@
 // accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
+#ifndef LF_MOL1_TMA_LIVE
+#define LF_MOL1_TMA_LIVE 0
+#endif
 #ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
 #define LF_TRI_KTAIL 1
 #endif
@@ -37,7 +40,7 @@ struct Params {
   const __nv_bfloat16* pair;
   const float* lnSc;
   const float* lnOf;
-  int idle;                  // the last weight tiles (32 planes each, an even count) of the projection to leave out: planes no one reads (liveunits.cuh)
+  int idle;                  // the last weight tiles (32 planes each, even except for the FP8 PP form) of the projection to leave out: planes no one reads (liveunits.cuh)
 };
 
 struct PlaneParams : Params {
@@ -1928,14 +1931,19 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
 //   1. Inter-WG ping-pong (order[2]): wg0 runs WGMMA while wg1 runs 2x store8_256 + next-it fused LN (hiding epilogue & LN!).
 //   2. Odd trailing tile (C=320 NT=13, C=384 NT=15) uses m64n128k32 + 16 KB TMA load instead of wasting 128 dead OOB columns.
 //   3. Removes redundant barSync(1+wg) before wEmpty arrive (wgmma.wait_group.sync.aligned already syncs all 128 WG threads).
-template <int C, bool T2_E8 = false>
+template <int C, bool T2_E8 = false, bool PACK32 = false>
 __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
   using L = Lay8_256<C>;
   constexpr int KC = L::KC, NT = L::NT, N256 = L::N256, W_STG = L::W_STG, NSL64 = C / 64;
-  const int idle2 = p.idle / 2, NL = N256 - idle2, LIVE = C / 64 - idle2;      // (the pairs of weight tiles read, and those of them that are planes)
-  constexpr bool ODD = (NT & 1) != 0;
+  // A packed pair can straddle the gap between the last 32-plane
+  // projection tile and the first gate tile. Address the halves independently
+  // for both the TMA loads and their stores. One barrier still covers a pair.
+  const int idle2 = p.idle / 2, LIVE = C / 64 - idle2;
+  const int NL = PACK32 ? (NT - p.idle + 1) / 2 : N256 - idle2;
+  constexpr bool ODD = ((NT & 1) != 0) != PACK32;
+  auto tile = [&](int t) { return t < C / 32 - p.idle ? t : t + p.idle; };
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint8_t* sW  = smem + L::W_O;
@@ -1962,7 +1970,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
       for (int it = 0; it < count; ++it) {
         for (int pp = 0; pp < NL; ++pp) {
           const int pt = pp < LIVE ? pp : pp + idle2;
-          const bool oddLast = ODD && (pt == N256 - 1);
+          const bool oddLast = ODD && (PACK32 ? pp == NL - 1 : pt == N256 - 1);
 #pragma unroll
           for (int ks = 0; ks < KC; ++ks) {
             const int st = wIdx % W_STG, cyc = wIdx / W_STG;
@@ -1970,11 +1978,11 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
             const uint32_t dst = su(sW) + (uint32_t)(st * L::W_BYTES);
             if (oddLast) {
               barExpect(wFull + st, 16384u);
-              tma3(dst, &p.mw, wFull + st, ks * 128, pt * 256);
+              tma3(dst, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256);
             } else {
               barExpect(wFull + st, (uint32_t)L::W_BYTES);
-              tma3(dst,          &p.mw, wFull + st, ks * 128, pt * 256);
-              tma3(dst + 16384u, &p.mw, wFull + st, ks * 128, pt * 256 + 128);
+              tma3(dst,          &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256);
+              tma3(dst + 16384u, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp + 1) * 128 : pt * 256 + 128);
             }
             ++wIdx;
           }
@@ -2075,10 +2083,10 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 
 #pragma unroll 1
     for (int pp = 0; pp < NL; ++pp) {
-          const int pt = pp < LIVE ? pp : pp + idle2;
+      const int pt = pp < LIVE ? pp : pp + idle2;
       barWait(order + wg, ordStep & 1);
       if constexpr (ODD) {
-        if (pt == N256 - 1) {
+        if (PACK32 ? pp == NL - 1 : pt == N256 - 1) {
           float acc64[64];
           int prevSt = -1;
 #pragma unroll
@@ -2105,7 +2113,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
           if (wt == 0) barArrive(order + (1 - wg));
           ++ordStep;
           if (row0 < p.pp) {
-            store8_256<C, T2_E8>(p, acc64, inv, m0, m1, row0, 2 * pt, wg, sOa);
+            store8_256<C, T2_E8>(p, acc64, inv, m0, m1, row0, PACK32 ? tile(2 * pp) : 2 * pt, wg, sOa);
           }
           continue;
         }
@@ -2137,9 +2145,9 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
       ++ordStep;
 
       if (row0 < p.pp) {
-        const int t0 = 2 * pt;
+        const int t0 = PACK32 ? tile(2 * pp) : 2 * pt;
         store8_256<C, T2_E8>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
-        store8_256<C, T2_E8>(p, acc + 64, inv, m0, m1, row0, t0 + 1, wg, sOa);
+        store8_256<C, T2_E8>(p, acc + 64, inv, m0, m1, row0, PACK32 ? tile(2 * pp + 1) : t0 + 1, wg, sOa);
       }
     }
   }
@@ -2187,6 +2195,22 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
       }
 #endif
       if (usePP) {
+#if LF_MOL1_TMA_LIVE >= 2
+        if constexpr (C == 320 || C == 448) {
+          if (p.idle & 1) {
+            if (t2E8) {
+              static LF_TLS bool a = false;
+              lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<e8,pack32>");
+              tinw90Fp8K256PP<C, true, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+            } else {
+              static LF_TLS bool a = false;
+              lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<half,pack32>");
+              tinw90Fp8K256PP<C, false, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+            }
+            return;
+          }
+        }
+#endif
         if (t2E8) {
           static LF_TLS bool a = false;
           lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>");
