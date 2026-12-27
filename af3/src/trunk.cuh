@@ -599,6 +599,11 @@ constexpr double MSA_FIT_BYTES = 480;
 // on a GH200 in the head, 4,224 under --memory=16 in the head and 5,504 under --memory=24 in cuBLAS's workspace
 // beside the trunk's triangle (2026-12-01)
 constexpr double CONF_FIT_TIMES = 1.19;
+// (af3.cu: a confidence call before the last, short of room, works in the pair as it comes back from the host and
+// holds no second pair. Off; build.sh --define=LF_CONF_VIA_HOST=1 turns it on. Measured on an H100 only)
+#ifndef LF_CONF_VIA_HOST
+#define LF_CONF_VIA_HOST 0
+#endif
 // 🔴 ...AND FOUR FAMILIES HOLD MORE THAN THAT RULE, EACH IN A MODULE OF ITS OWN: measured by folding each at fractions of
 // the line the rule above draws (whole 40 GB A100, OpenFold3's settings: 1,024 rows, 4 passes, 5 x 200), the line
 // moved to the largest that folded. AlphaFold 3, OpenBind-0, RoseTTAFold3 and IntelliFold-2 fold at 97% of it and take

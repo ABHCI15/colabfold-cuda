@@ -3305,6 +3305,7 @@ static int foldMain(int argc, char** argv) {
       } else {
         if (!shardedConf.empty()) { ck = std::move(shardedConf[k]); }      // (made on every GPU above)
         else {
+        const bool wasParked = !t.pair;
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
         // the last confidence call of a fold short of room works in the trunk's pair (nothing reads it after); 🔴 and
         // every one before it, short of room, parks the trunk's pair in host memory once the head has copied it (the
@@ -3320,7 +3321,13 @@ static int foldMain(int argc, char** argv) {
                     !M.flag("confidence.hf3");          // (the heads without a deferred form)
         if (deferHere && !lastDeferSlot) confStart = s1;
         if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
-        const bool consumePair = last && shortHere && !affinityPass;
+        // ...and a call before the last, where the pair came back from the host for it (parked for the sampler: the
+        // host's copy is still whole), works in that device copy too and gives it back after - the next call unparks
+        // again. The head's own pair beside the unparked one was two bf16 pairs at once, the floor of a fold of several
+        // samples: 13,416 tokens x 5 on an H100 in 8 bits ran out there, "conf.pair wants 46.08 GB" with 33.8 free
+        // (2026-12-24). One host-to-device copy a sample where it was that, a device copy and a park
+        const bool viaHost = LF_CONF_VIA_HOST && wasParked && !last && shortHere && !affinityPass && TRUNK_PAIR16 && mg::WORLD == 1;
+        const bool consumePair = (last || viaHost) && shortHere && !affinityPass;
         auto scoreSample = [&] {
           CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
           ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumePair,
@@ -3339,7 +3346,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_PV_STAGE_RETRY && LF_PV_CONF_RETRY
         // Never consume the flag if the head could have overwritten the
         // trunk pair. The existing group retry handles that case below.
-        if (retryStages && !consumePair && fl90::pvOverflowed()) {
+        if (retryStages && (!consumePair || viaHost) && fl90::pvOverflowed()) {      // (viaHost: the host's copy is whole)
           fprintf(stderr, "warning: seed %llu sample %d: confidence overflow, retrying this sample with wide accumulators\n",
                   (unsigned long long)sd, sk);
           ++pvStageRedone;
@@ -3349,6 +3356,7 @@ static int foldMain(int argc, char** argv) {
           CONF_HELD = false;
           releaseConcatCopies();
           releaseScratch();
+          if (viaHost) { freeEither(t.pair); t.pair = nullptr; }     // (the head worked in it: the host's is the pair)
           if (!t.pair) unparkFromHost(t.pair, trunkPairB);
           dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
           CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -3358,6 +3366,7 @@ static int foldMain(int argc, char** argv) {
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
+        if (viaHost) { freeEither(t.pair); t.pair = nullptr; }     // (the head's working copy: the host's is the pair)
         if (shortHere) releaseScratch({ "conf.pair" });
         // (and its heads' row chunks, over 1 GB: the next sample's blocks take the whole forms that fitted without them)
         if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
