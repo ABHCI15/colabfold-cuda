@@ -2197,6 +2197,133 @@ inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
 inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
 inline LF_TLS size_t DIRECT_DEN_W8_BYTES = 0;     // direct e4m3 diffusion packs in wpool, outside heldPool
 inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;    // held pool growth and direct packs, measured before this input
+inline LF_TLS uint64_t WIDE_ADA_HELD_BYTES = 0;   // load-time wide-Ada slabs in heldPool, excluded from RESIDENT_CACHE_BYTES
+
+namespace wide_ada_slab {
+inline size_t alignUp256(size_t n) { return (n + 255u) & ~size_t(255); }
+
+struct HeldSlab {
+  uint8_t* ptr = nullptr;
+  bool     fromPool = false;
+  uint64_t poolBytes = 0;
+};
+
+// Allocates a 256B-aligned slab from heldPool() (falling back to keptMalloc() only on cudaErrorMemoryAllocation).
+// Unexpected CUDA errors propagate via CK(e). Tracks heldPool growth in WIDE_ADA_HELD_BYTES so af3.cu excludes
+// wide-Ada slabs symmetrically from RESIDENT_CACHE_BYTES across --weights and bundled-weight jobs.
+inline bool allocHeldSlab(HeldSlab& out, size_t bytes) {
+  out = {};
+  if (!bytes) return true;
+  if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
+  ++MEM_GEN;
+  CK(cudaStreamSynchronize(STREAM));
+  uint64_t u0 = 0, u1 = 0;
+  CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &u0));
+  cudaError_t e = cudaMallocFromPoolAsync(&out.ptr, bytes, heldPool(), STREAM);
+  if (e == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    trimPool();
+    pages::trim();
+    CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &u0));
+    e = cudaMallocFromPoolAsync(&out.ptr, bytes, heldPool(), STREAM);
+  }
+  if (e == cudaSuccess) {
+    if ((((uintptr_t)out.ptr) & 255u) != 0) {
+      CK(cudaFreeAsync(out.ptr, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      out = {};
+      return false;
+    }
+    CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &u1));
+    out.fromPool = true;
+    out.poolBytes = u1 > u0 ? u1 - u0 : 0;
+    WIDE_ADA_HELD_BYTES += out.poolBytes;
+    return true;
+  }
+  if (e != cudaErrorMemoryAllocation) CK(e);
+  cudaGetLastError();
+  e = keptMalloc(&out.ptr, bytes);
+  if (e == cudaSuccess) {
+    if ((((uintptr_t)out.ptr) & 255u) != 0) {
+      CK(lfDeviceSynchronize());
+      CK(lfFree(out.ptr));
+      out = {};
+      return false;
+    }
+    out.fromPool = false;
+    out.poolBytes = 0;
+    return true;
+  }
+  if (e != cudaErrorMemoryAllocation) CK(e);
+  cudaGetLastError();
+  out = {};
+  return false;
+}
+
+// Strictly outside CUDA graph capture: never wrap lfDeviceSynchronize() in CaptureRelaxed (common.cuh forbids waits in capture).
+inline bool freeHeldSlabOne(HeldSlab& s, bool trimAfter = false) {
+  if (!s.ptr) return false;
+  if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
+  const bool wasPool = s.fromPool;
+  if (wasPool) {
+    CK(cudaFreeAsync(s.ptr, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    WIDE_ADA_HELD_BYTES = WIDE_ADA_HELD_BYTES > s.poolBytes ? WIDE_ADA_HELD_BYTES - s.poolBytes : 0;
+    if (trimAfter) CK(cudaMemPoolTrimTo(heldPool(), 0));
+  } else {
+    CK(lfDeviceSynchronize());
+    CK(lfFree(s.ptr));
+  }
+  s = {};
+  ++MEM_GEN;
+  return wasPool;
+}
+
+// Zero-allocation batched outside-capture release: queues all cudaFreeAsync() first, synchronizes once, frees direct
+// slabs, optionally trims heldPool() (even when empty, e.g. on decline()), and bumps MEM_GEN once.
+template <class VisitFn>
+inline bool freeHeldSlabs(VisitFn&& visit, bool trimAfter = false) {
+  if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
+  bool anyPool = false, anyDirect = false;
+  visit([&](HeldSlab& s) {
+    if (!s.ptr) return;
+    if (s.fromPool) {
+      CK(cudaFreeAsync(s.ptr, STREAM));
+      WIDE_ADA_HELD_BYTES = WIDE_ADA_HELD_BYTES > s.poolBytes ? WIDE_ADA_HELD_BYTES - s.poolBytes : 0;
+      s = {};
+      anyPool = true;
+    } else {
+      anyDirect = true;
+    }
+  });
+  if (anyDirect) {
+    CK(lfDeviceSynchronize());
+    visit([&](HeldSlab& s) {
+      if (s.ptr && !s.fromPool) {
+        CK(lfFree(s.ptr));
+        s = {};
+      }
+    });
+  } else if (anyPool) {
+    CK(cudaStreamSynchronize(STREAM));
+  }
+  if (trimAfter) {
+    if (!anyDirect && !anyPool) CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemPoolTrimTo(heldPool(), 0));
+  }
+  if (anyPool || anyDirect || trimAfter) ++MEM_GEN;
+  return anyPool;
+}
+
+struct HeldSlabGuard {
+  HeldSlab slab{};
+  HeldSlabGuard() = default;
+  ~HeldSlabGuard() { if (slab.ptr) freeHeldSlabOne(slab, false); }
+  HeldSlabGuard(const HeldSlabGuard&) = delete;
+  HeldSlabGuard& operator=(const HeldSlabGuard&) = delete;
+  HeldSlab release() { HeldSlab s = slab; slab = {}; return s; }
+};
+}  // namespace wide_ada_slab
 // ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
 // its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
 // 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free

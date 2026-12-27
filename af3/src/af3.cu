@@ -474,11 +474,13 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
+    CK(cudaStreamSynchronize(STREAM));
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
     return used;
   };
-  const uint64_t initialHeld = heldBytes();
+  const uint64_t initialRaw = heldBytes();
+  const uint64_t initialHeld = initialRaw > WIDE_ADA_HELD_BYTES ? initialRaw - WIDE_ADA_HELD_BYTES : 0;
   // SHORT OF MEMORY, A JOB FOLDS AS IT WOULD ALONE. The packed weights earlier jobs left are free speed on a card with room, but where
   // the paths are chosen by what is free they chose: OpenBind-0 at 1,000 tokens under 14 GB had 9.52 GB alone, 8.74 GB after another
   // job, and the line is at 9.22 - other files (DAYLIT saw OpenDDE's change between two equal calls). So an input whose ordinary paths
@@ -562,7 +564,8 @@ static int foldMain(int argc, char** argv) {
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
-  const uint64_t held = heldBytes();
+  const uint64_t heldRaw = heldBytes();
+  const uint64_t held = heldRaw > WIDE_ADA_HELD_BYTES ? heldRaw - WIDE_ADA_HELD_BYTES : 0;
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
   if (startedAfresh) {     // (at most 256 MB: another process's memory is not ours to count; none where the GPU shares the host's)
     const size_t now = roomNow(); LASTING_BYTES = roomAtStart > now && !unifiedAvailable() ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
