@@ -468,7 +468,8 @@ static int foldMain(int argc, char** argv) {
   // the paths are chosen by what is free they chose: OpenBind-0 at 1,000 tokens under 14 GB had 9.52 GB alone, 8.74 GB after another
   // job, and the line is at 9.22 - other files (DAYLIT saw OpenDDE's change between two equal calls). So an input whose ordinary paths
   // may not fit beside them starts with what a new process has: the packs go, and are made again as it runs.
-  // The ordinary paths peak at 18 x the f32 pair (SHORT_PAIR_TIMES); 4 more and 2 GB are the input's own tensors and what is kept spare.
+  // The ordinary paths peak at 18 x the f32 pair (SHORT_PAIR_TIMES); 4 more are the input's own tensors, and 3.2 GB what is kept spare
+  // (1.07) with the most a family's packs are reckoned at (IntelliFold-2's 1.64).
   // --define=LF_COLD_IF_TIGHT=0: the packs always stay
 #ifndef LF_COLD_IF_TIGHT
 #define LF_COLD_IF_TIGHT 1
@@ -484,7 +485,7 @@ static int foldMain(int argc, char** argv) {
     if (M.has("sbatch.tokens") && M.has("ddeConfidence.pairChannels")) {
       const double s = M.meta("sbatch.tokens"); pair = std::max(pair, s * s * std::max(M.meta("trunk.embedder.pairChannels"), M.meta("ddeConfidence.pairChannels")) * 4);
     }
-    if (22 * pair + 2e9 < (double)roomNow()) return;
+    if (22 * pair + 3.2e9 < (double)roomNow()) return;
     forgetDerivedWeights();
     CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
     if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
@@ -524,6 +525,7 @@ static int foldMain(int argc, char** argv) {
   const bool hadTemplate = heldFiles().count(inputs[which] + "/template.pdb") > 0;
   { std::string err; if (!M.tryLoad(inputs[which], err)) lfFailJob(err); }   // (a served job's input it cannot read: the job ends, not the server)
   if (!M.has("batch.seqMask")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.seqMask");
+  if (!M.has("batch.tokens")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.tokens");      // (asked just below: a job's failure, not the server's)
   if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "af3: the input %s was removed while it was being read\n", inputs[which].c_str()); return 1;
   }
