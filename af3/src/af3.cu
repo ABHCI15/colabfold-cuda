@@ -643,6 +643,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
+#if LF_FG2R64_ADA
+    { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
+#endif
 #if LF_FLASH80_64K
     flash80_64k::warm();
 #endif

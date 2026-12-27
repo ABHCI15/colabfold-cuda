@@ -1235,6 +1235,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_FG2R64_L2_SM12 && defined(LF_AF3_MAIN_TU)
   fg2r64l2::Conf16Scope fg2r64Conf16Scope;
 #endif
+#if LF_FG2R64_ADA && defined(LF_AF3_MAIN_TU)
+  fg2r64_ada::Conf16Scope fg2r64AdaConf16Scope;
+#endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
   mx8to12::Conf16Scope mx8to12Conf16Scope;
 #endif
