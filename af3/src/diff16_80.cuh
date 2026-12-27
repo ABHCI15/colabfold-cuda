@@ -1244,14 +1244,17 @@ inline bool allocHeldSlab(uint8_t*& p, size_t bytes, bool& fromPool) {
   fromPool = false;
   ++MEM_GEN;
   cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
-  if (e != cudaSuccess) {
+  if (e == cudaErrorMemoryAllocation) {
     cudaGetLastError();
     trimPool();
     e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
   }
   if (e == cudaSuccess) { fromPool = true; return true; }
+  if (e != cudaErrorMemoryAllocation) CK(e);
   cudaGetLastError();
-  if (keptMalloc(&p, bytes) == cudaSuccess) { fromPool = false; return true; }
+  e = keptMalloc(&p, bytes);
+  if (e == cudaSuccess) return true;
+  if (e != cudaErrorMemoryAllocation) CK(e);
   cudaGetLastError();
   p = nullptr;
   return false;
@@ -1478,48 +1481,45 @@ inline bool probeUpW8Variant(int rows, int I) {
 }
 
 // Prepare ONE contiguous heldPool() slab for all weights requested by the active diffusion pass.
-// - O(1) reuse when all requested keys are already resident in CACHE (0 allocs, 0 repacks).
+// - Probe the resident maps before allocating any temporary storage for a replacement.
 // - Calls CACHE.evict() BEFORE allocating any replacement slab (Rule 4 peak-VRAM bound).
 // - Fails at the job level via scratchReportOOM + lfFailJob on OOM or missing pre-capture prep (Rules 3 & 4).
 inline bool prepareSlab(const std::vector<PackSpec>& specs) {
   CACHE.ensureHook();
   if (specs.empty()) return true;
 
-  std::vector<PackSpec> uniq;
+  auto valid = [](const PackSpec& s) { return s.W && s.K > 0 && s.N > 0 && s.ldW >= s.colOff + s.N; };
+  auto w8Key = [](const PackSpec& s) { return W8Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn, s.swiglu2 ? 1 : 0); };
+  auto f16Key = [](const PackSpec& s) { return F16Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn); };
+  if (CACHE.slab && std::all_of(specs.begin(), specs.end(), [&](const PackSpec& s) {
+        return !valid(s) || (s.isW8 ? CACHE.w8Entries.count(w8Key(s)) : CACHE.f16Entries.count(f16Key(s)));
+      })) return true;
+
+  // Build both maps before evicting or allocating. Node addresses survive later inserts.
+  // Pack in first-request order so offsets and launch order stay the same.
+  decltype(CACHE.w8Entries) nextW8;
+  decltype(CACHE.f16Entries) nextF16;
+  struct Pending { const PackSpec* spec; PackedW8* w8; const half** f16; };
+  std::vector<Pending> uniq;
   uniq.reserve(specs.size());
-  std::set<F16Key> seenF16;
-  std::set<W8Key>  seenW8;
   size_t totalBytes = 0;
   for (const auto& s : specs) {
-    if (!s.W || s.K <= 0 || s.N <= 0 || s.ldW < s.colOff + s.N) continue;
+    if (!valid(s)) continue;
     if (s.isW8) {
-      const W8Key k(s.W, s.K, s.ldW, s.colOff, s.N, s.bn, s.swiglu2 ? 1 : 0);
-      if (seenW8.insert(k).second) {
-        uniq.push_back(s);
+      auto [it, inserted] = nextW8.try_emplace(w8Key(s));
+      if (inserted) {
+        uniq.push_back({&s, &it->second, nullptr});
         totalBytes += slabAlign((size_t)s.K * (size_t)s.N) + slabAlign((size_t)s.N * sizeof(float));
       }
     } else {
-      const F16Key k(s.W, s.K, s.ldW, s.colOff, s.N, s.bn);
-      if (seenF16.insert(k).second) {
-        uniq.push_back(s);
+      auto [it, inserted] = nextF16.try_emplace(f16Key(s));
+      if (inserted) {
+        uniq.push_back({&s, nullptr, &it->second});
         totalBytes += slabAlign((size_t)s.K * (size_t)s.N * sizeof(half));
       }
     }
   }
   if (uniq.empty()) return true;
-
-  // O(1) check whether every needed key is already resident in CACHE.
-  bool reuse = (CACHE.slab != nullptr);
-  if (reuse) {
-    for (const auto& s : uniq) {
-      if (s.isW8) {
-        if (!CACHE.w8Entries.count(W8Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn, s.swiglu2 ? 1 : 0))) { reuse = false; break; }
-      } else {
-        if (!CACHE.f16Entries.count(F16Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn))) { reuse = false; break; }
-      }
-    }
-  }
-  if (reuse) return true;
 
   if (capturingNow()) {
     lfFailJob("diff16: weight slab not prepared before stream capture");
@@ -1535,7 +1535,8 @@ inline bool prepareSlab(const std::vector<PackSpec>& specs) {
   }
 
   size_t off = 0;
-  for (const auto& s : uniq) {
+  for (const auto& item : uniq) {
+    const auto& s = *item.spec;
     if (s.isW8) {
       uint8_t* dstW = slab + off;
       off += slabAlign((size_t)s.K * (size_t)s.N);
@@ -1548,7 +1549,7 @@ inline bool prepareSlab(const std::vector<PackSpec>& specs) {
       } else {
         packW8SliceK<128, false><<<(unsigned)s.N, 256, 0, STREAM>>>(s.W, dstW, dstSc, s.K, s.ldW, s.colOff, s.N, 0);
       }
-      CACHE.w8Entries[W8Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn, s.swiglu2 ? 1 : 0)] = { dstW, dstSc };
+      *item.w8 = { dstW, dstSc };
     } else {
       half* dstW = reinterpret_cast<half*>(slab + off);
       off += slabAlign((size_t)s.K * (size_t)s.N * sizeof(half));
@@ -1558,10 +1559,13 @@ inline bool prepareSlab(const std::vector<PackSpec>& specs) {
       } else {
         packF16SliceK<128><<<blocks(nel), 256, 0, STREAM>>>(s.W, s.K, s.ldW, s.colOff, s.N, dstW);
       }
-      CACHE.f16Entries[F16Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn)] = dstW;
+      *item.f16 = dstW;
     }
   }
+  CK(cudaGetLastError());
   pdlMarkPack();
+  CACHE.w8Entries.swap(nextW8);
+  CACHE.f16Entries.swap(nextF16);
   CACHE.slab = slab;
   CACHE.slabBytes = totalBytes;
   CACHE.fromPool = fromPool;
