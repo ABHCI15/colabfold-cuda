@@ -1269,6 +1269,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }();
     const bool usePaeFused = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
                              lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers && !tmRna &&
+                             lenW(P + ".paeLogits") == (size_t)C * NB &&   // (another length: linear's own check names it)
                              hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
                              !hasW(P + ".paeInterLogits");
     if (usePaeFused) {

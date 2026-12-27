@@ -307,7 +307,9 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
   for (int k = 0; itemAt(k, q0, row0, h, kind); ++k) {
     barWait(qFull, (uint32_t)k & 1u);
     if (wq >= kind) {
-      if (lane == 0) barArrive(qEmpty);
+      // every lane past its wait first: at three key tiles or fewer nothing else keeps the loader from the next query, and a lane
+      // still waiting on this phase would then see the one after it
+      __syncwarp(); if (lane == 0) barArrive(qEmpty);
 #pragma unroll 1
       for (int t = 0; t < tiles; ++t) {
         barWait(full + s, ph);
