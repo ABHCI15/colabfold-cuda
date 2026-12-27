@@ -19,6 +19,10 @@
 #define LF_AF2_OUTLN90 1
 #endif
 
+#ifndef LF_AF2_OUTLN90_RESIDUAL_MATRIX
+#define LF_AF2_OUTLN90_RESIDUAL_MATRIX 1
+#endif
+
 namespace outln90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_OUTLN90_DEV 1
@@ -263,6 +267,34 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
       cpAsyncWait0();
       __syncwarp();
       // 2. Add accumulator + bias + residual, round once to bf16 in place
+#if LF_AF2_OUTLN90_RESIDUAL_MATRIX
+      // Address lane 8*m+r supplies row r of matrix m (m = g >> 1).
+      // Each x4 instruction gives data lane 4*g+q four pairs in row g.
+      const uint32_t base = su(Vw + (lane & 7) * LDV + (g >> 1) * 8);
+#pragma unroll
+      for (int cc = 0; cc < 32; cc += 8) {
+        // Keep two independent x4 loads in flight without staging all 32 pairs.
+        uint32_t v[8];
+#pragma unroll
+        for (int i = 0; i < 8; i += 4)
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(v[i]), "=r"(v[i + 1]), "=r"(v[i + 2]), "=r"(v[i + 3])
+                       : "r"(base + (cc + i) * 16) : "memory");
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int col = 8 * (cc + i) + 2 * q;
+          const float2 bf = *reinterpret_cast<const float2*>(sB + col);
+          const int k = 4 * (cc + i) + 2 * h;
+          const float a = (out[k]     + bf.x) + __uint_as_float(v[i] << 16);
+          const float b = (out[k + 1] + bf.y) + __uint_as_float(v[i] & 0xffff0000u);
+          asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(v[i]) : "f"(b), "f"(a));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; i += 4)
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(base + (cc + i) * 16), "r"(v[i]), "r"(v[i + 1]), "r"(v[i + 2]), "r"(v[i + 3]) : "memory");
+      }
+#else
 #pragma unroll
       for (int cc = 0; cc < 32; ++cc) {
         const int col = 8 * cc + 2 * q;
@@ -273,6 +305,7 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
         const float b = (out[4 * cc + 2 * h + 1] + bf.y) + rf.y;
         *vp = __floats2bfloat162_rn(a, b);
       }
+#endif
       __syncwarp();
       // 3. Warp-per-row: store msa, prefetch h=1 msa into freed Vw slot, exact 2-pass LN, store xn
 #pragma unroll 1
