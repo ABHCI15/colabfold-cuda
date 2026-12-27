@@ -1625,9 +1625,9 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
         emitQKG(9, acc, smem + 8192 + (warp - 8) * 1024);
       } else {
         emitVtHalf64(0, acc, smem);
-        asm volatile("bar.sync 1, 256;" ::: "memory");
+        asm volatile("barrier.sync 1, 256;" ::: "memory");
         storeVtHalf64(2, 0, smem);
-        asm volatile("bar.sync 1, 256;" ::: "memory");
+        asm volatile("barrier.sync 1, 256;" ::: "memory");
         emitVtHalf64(1, acc, smem);
       }
     } else {

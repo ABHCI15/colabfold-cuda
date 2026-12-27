@@ -4615,7 +4615,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   // pair logits off the rows it writes. Their buffer is the previous block's until its single track, on the second stream,
   // is done with it: joined before the kernel, not after)
   const int cc = ccOf();
-  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C)) && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
+  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C)) && !extraBias && !STAGES && (ada384On(C) || !shortPair((size_t)n * n, C)) &&
                        (cc == 120 || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
                        !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
   TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)

@@ -106,8 +106,8 @@ inline Room roomOf(int n) {
   r.bytes = 6 * r.plane + (size_t)HEADS * r.NQ * r.NK;
   return r;
 }
-inline bool on(const float* pair, const float* mask, int n, int c, bool swap, bool lean) {
-  if (!MODEL_ON || c != C || n < MIN_N || n > MAX_N || !swap || lean || !PAIR16 || STAGES || TIGHT_STACK || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED) return false;
+inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
+  if (!MODEL_ON || c != C || n < MIN_N || n > MAX_N || !swap || !PAIR16 || STAGES || TIGHT_STACK || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED) return false;
   static const bool card = ccOf() == 89 && fp8Attn() && lfmath::allowApprox() && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208;
   if (!card || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || (mask && !MASK_ALL_ONES)) return false;
   if (mg::splitting(pair)) return false;
@@ -124,7 +124,10 @@ inline void loopStart() { NEXT_B.clear(); READY_B.clear(); }
 inline bool block(float* pair, const float* mask, int n, int c, const std::string& pre, bool swap, bool divide, bool lean) {
   const std::string nextB = NEXT_B, readyB = READY_B;
   loopStart();
-  if (!on(pair, mask, n, c, swap, lean) || !blockOn(pre)) return false;
+  if (!on(pair, mask, n, c, swap) || !blockOn(pre)) return false;
+  // (`lean`, a pair short of room, is an answer of the free memory: it gives back what the other updates held, and changes nothing else.
+  // The buffer is one and a half FP32 pairs, where that answer turns at 18)
+  if (lean) releaseScratch({ "tri.", "trib.", "grid.", "tr." });
   unsigned* ovf = fl90::pvOvfDev();      // (before anything is captured: its first ask allocates)
   fl90::PV_HACC_USED = true;
   const Room rm = roomOf(n);
