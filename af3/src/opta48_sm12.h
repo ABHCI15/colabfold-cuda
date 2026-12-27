@@ -88,12 +88,13 @@ inline size_t totalPersistBytes(int nblocks, int n) {
   return (size_t)nblocks * blockPersistBytes(n);
 }
 
-// Scratch bytes needed once during prepareBlock (eRow + lse2Tmp).
+// Scratch bytes needed once during prepareBlock (eRow + lse2Tmp + rowBad).
 inline size_t prepTmpBytes(int n) {
   const size_t m = (size_t)numKeyBlocks(n);
   size_t off = 0;
   off += align256((size_t)H * (size_t)n * m * sizeof(float));        // eRow [H, N, M]
   off += align256((size_t)H * (size_t)n * m * sizeof(float));        // lse2Tmp [H, N, M]
+  off += align256((size_t)H * (size_t)n * sizeof(uint8_t));          // rowBad [H, N] (NaN/+Inf guard)
   return off;
 }
 

@@ -97,7 +97,8 @@ __device__ __forceinline__ void clearBit128(uint64_t& lo, uint64_t& hi, int b) {
 // Grid: (N, H), Block: 128 threads (each thread handles blocks m = tid, tid+128; since M <= 128, 1 block/thread!).
 // =================================================================================================
 __global__ void __launch_bounds__(128)
-prepRowStatsK(const half* biasHalf, int biasStride, int n, int M, float* eRowOut, float* lse2Out) {
+prepRowStatsK(const half* biasHalf, int biasStride, int n, int M,
+              float* eRowOut, float* lse2Out, uint8_t* rowBadOut) {
 #if OPTA48_DEV
   const int q = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
@@ -106,19 +107,25 @@ prepRowStatsK(const half* biasHalf, int biasStride, int n, int M, float* eRowOut
   const half* rowB = biasHalf + ((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride;
 
   __shared__ float sLse[MAX_M];
+  __shared__ uint32_t sWarpBad[4];
 
   float lseM = -INFINITY;
   float dtvM = 0.f;
+  bool blkBad = false;
   if (tid < M) {
     const int j0 = tid * BN;
     const int cnt = (j0 + BN <= n) ? BN : (n - j0);
     float mx = -INFINITY;
     for (int k = 0; k < cnt; ++k) {
       const float v = __half2float(rowB[j0 + k]);
+      // Flag NaN or +Inf while preserving intentional -Inf masks (KITE #8131749343)
+      if (isnan(v) || (isinf(v) && v > 0.f)) blkBad = true;
       if (v > mx) mx = v;
     }
     float s = 0.f;
-    for (int k = 0; k < cnt; ++k) s += exp2f(__half2float(rowB[j0 + k]) - mx);
+    if (isfinite(mx)) {
+      for (int k = 0; k < cnt; ++k) s += exp2f(__half2float(rowB[j0 + k]) - mx);
+    }
     lseM = (s > 0.f) ? (mx + log2f(s)) : -INFINITY;
     const float unif = 1.f / (float)cnt;
     float tv = 0.f;
@@ -129,11 +136,15 @@ prepRowStatsK(const half* biasHalf, int biasStride, int n, int M, float* eRowOut
     dtvM = 0.5f * tv;
   }
   sLse[tid] = lseM;
+  const uint32_t wBad = __any_sync(0xFFFFFFFFu, blkBad) ? 1u : 0u;
+  if ((tid & 31) == 0) sWarpBad[tid >> 5] = wBad;
   __syncthreads();
 
   // Compute exact row LSE_2 across all M blocks in thread 0 (fixed order -> 100% deterministic)
   __shared__ float sRowLse;
   if (tid == 0) {
+    rowBadOut[(size_t)h * (size_t)n + (size_t)q] =
+        (sWarpBad[0] | sWarpBad[1] | sWarpBad[2] | sWarpBad[3]) ? 1u : 0u;
     float rmx = -INFINITY;
     for (int m = 0; m < M; ++m) if (sLse[m] > rmx) rmx = sLse[m];
     float rs = 0.f;
@@ -150,7 +161,7 @@ prepRowStatsK(const half* biasHalf, int biasStride, int n, int M, float* eRowOut
     lse2Out[idx] = lseM;
   }
 #else
-  (void)biasHalf; (void)biasStride; (void)n; (void)M; (void)eRowOut; (void)lse2Out;
+  (void)biasHalf; (void)biasStride; (void)n; (void)M; (void)eRowOut; (void)lse2Out; (void)rowBadOut;
 #endif
 }
 
@@ -161,7 +172,8 @@ prepRowStatsK(const half* biasHalf, int biasStride, int n, int M, float* eRowOut
 // Grid: (NQ64, H), Block: 64 threads (1 thread per query row in the BQ_SEL=64 tile!).
 // =================================================================================================
 __global__ void __launch_bounds__(64)
-prepSelectTilesK(const float* eRow, const float* lse2Tmp, int n, int M, int M_pad, int nq64,
+prepSelectTilesK(const float* eRow, const float* lse2Tmp, const uint8_t* rowBad,
+                 int n, int M, int M_pad, int nq64,
                  half* biasC, uint64_t* fineMaskLo, uint64_t* fineMaskHi, uint8_t* denseTile) {
 #if OPTA48_DEV
   const int qt = (int)blockIdx.x;
@@ -171,6 +183,27 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, int n, int M, int M_pa
   const int q1 = (q0 + BQ_SEL < n) ? (q0 + BQ_SEL) : n;
   const int q = q0 + tid;
   const bool live = (q < n);
+
+  // Fail-closed nonfinite bias guard (KITE #8131749343): any NaN/+Inf row in this tile forces dense!
+  __shared__ uint32_t sTileBad[2];
+  const bool myBad = live && (rowBad[(size_t)h * (size_t)n + (size_t)q] != 0u);
+  const uint32_t wBad = __any_sync(0xFFFFFFFFu, myBad) ? 1u : 0u;
+  if ((tid & 31) == 0) sTileBad[tid >> 5] = wBad;
+  __syncthreads();
+  if ((sTileBad[0] | sTileBad[1]) != 0u) {
+    if (tid == 0) {
+      fineMaskLo[h * nq64 + qt] = 0ull;
+      fineMaskHi[h * nq64 + qt] = 0ull;
+      denseTile[h * nq64 + qt] = 1u;
+    }
+    if (live) {
+      half* dst = biasC + ((size_t)h * (size_t)n + (size_t)q) * (size_t)M_pad;
+      const half negBig = __float2half_rn(-1e4f);
+      for (int m = 0; m < M_pad; ++m) dst[m] = negBig;
+    }
+    return;
+  }
+
   const float* myE = live ? (eRow + ((size_t)h * (size_t)n + (size_t)q) * (size_t)M) : nullptr;
   const float* myLse = live ? (lse2Tmp + ((size_t)h * (size_t)n + (size_t)q) * (size_t)M) : nullptr;
 
@@ -319,7 +352,7 @@ prepSelectTilesK(const float* eRow, const float* lse2Tmp, int n, int M, int M_pa
     }
   }
 #else
-  (void)eRow; (void)lse2Tmp; (void)n; (void)M; (void)M_pad; (void)nq64;
+  (void)eRow; (void)lse2Tmp; (void)rowBad; (void)n; (void)M; (void)M_pad; (void)nq64;
   (void)biasC; (void)fineMaskLo; (void)fineMaskHi; (void)denseTile;
 #endif
 }
@@ -1142,12 +1175,14 @@ void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* blockPer
   const int M_pad = numKeyBlocksPad(n);
   const int nq64 = numQTiles64(n);
   PersistView pv = slicePersist(blockPersist, n);
+  const size_t emBytes = align256((size_t)H * (size_t)n * (size_t)M * sizeof(float));
   float* eRow = reinterpret_cast<float*>(prepTmp);
-  float* lse2Tmp = reinterpret_cast<float*>(prepTmp + align256((size_t)H * (size_t)n * (size_t)M * sizeof(float)));
+  float* lse2Tmp = reinterpret_cast<float*>(prepTmp + emBytes);
+  uint8_t* rowBad = prepTmp + 2 * emBytes;
 
-  prepRowStatsK<<<dim3((unsigned)n, (unsigned)H), 128, 0, stream>>>(biasHalf, biasStride, n, M, eRow, lse2Tmp);
+  prepRowStatsK<<<dim3((unsigned)n, (unsigned)H), 128, 0, stream>>>(biasHalf, biasStride, n, M, eRow, lse2Tmp, rowBad);
   prepSelectTilesK<<<dim3((unsigned)nq64, (unsigned)H), 64, 0, stream>>>(
-      eRow, lse2Tmp, n, M, M_pad, nq64, pv.biasC, pv.fineMaskLo, pv.fineMaskHi, pv.denseTile);
+      eRow, lse2Tmp, rowBad, n, M, M_pad, nq64, pv.biasC, pv.fineMaskLo, pv.fineMaskHi, pv.denseTile);
   prepHeadSparseK<<<1, 32, 0, stream>>>(pv.fineMaskLo, pv.fineMaskHi, pv.denseTile, M, nq64, pv.headHasSparse);
 }
 
