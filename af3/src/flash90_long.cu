@@ -48,6 +48,71 @@ static void setSmemOnce(K kernel, bool& ready, size_t bytes) {
   }
 }
 
+#ifndef LF_FLASH90_LONG_RCP
+#define LF_FLASH90_LONG_RCP 1
+#endif
+
+#if LF_FLASH90_LONG_RCP
+// Host-precomputed unsigned reciprocals for division-free itemAt in 4x2 / 4x3 streaming kernels
+// (WARP 560f103a / DANIAL #1213, TU-local __grid_constant__ to avoid touching shared fl90::Params).
+// For d >= 1 and inv = 0xffffffffu / d: floor(x / d) == __umulhi(x + 1u, inv) whenever x < 0xffffffffu and (x + 1) * d <= 2^32.
+struct ItemDiv4x {
+  uint32_t invG = 0, invQ = 0, invH = 0, invRg = 0;
+  uint8_t rotMode = 0;
+};
+
+static inline int gcdInt4x(int a, int b) {
+  while (b) { int t = a % b; a = b; b = t; }
+  return a;
+}
+
+static inline ItemDiv4x buildItemDiv4x(const Params& p, int sms, int qtp, int rotMode, bool is4x3) {
+  ItemDiv4x d{};
+  const int G = std::min(p.items, sms);
+  const int rg4 = (p.rows + 3) / 4;
+  d.rotMode = (uint8_t)rotMode;
+  d.invG  = (G > 0)       ? (0xffffffffu / (uint32_t)G)       : 0u;
+  d.invQ  = (qtp > 0)     ? (0xffffffffu / (uint32_t)qtp)     : 0u;
+  d.invH  = (p.heads > 0) ? (0xffffffffu / (uint32_t)p.heads) : 0u;
+  d.invRg = (rg4 > 0)     ? (0xffffffffu / (uint32_t)rg4)     : 0u;
+  if (p.items > 0) {
+    const uint64_t uG = (uint64_t)std::max(G, 1);
+    const uint64_t fullWaves = (uint64_t)p.items / uG;
+    const uint64_t maxMul = is4x3 ? 5ull : 3ull;
+    const uint64_t maxT = uG + maxMul * (fullWaves + 3ull);
+    const uint64_t uQ = (uint64_t)std::max(qtp, 1);
+    const uint64_t maxGrp = ((uint64_t)(p.items - 1) / uQ) + 1ull;
+    if ((uint64_t)p.items + 4ull * uG > 0x7fffffffull ||
+        uG * (maxT + 1ull) > 0xffffffffull ||
+        (uint64_t)p.items * uQ > 0xffffffffull ||
+        maxGrp * (uint64_t)std::max(p.heads, 1) > 0xffffffffull ||
+        maxGrp * (uint64_t)std::max(rg4, 1) > 0xffffffffull) {
+      fprintf(stderr, "flash90_long: buildItemDiv4x domain overflow (items=%d G=%d rows=%d heads=%d qtp=%d)\n",
+              p.items, G, p.rows, p.heads, qtp);
+      exit(1);
+    }
+  }
+  return d;
+}
+
+template <class K>
+static void launchPdlDiv(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const ItemDiv4x& d,
+                         cudaStream_t stream, bool usePdl) {
+  if (usePdl) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute a[1]{};
+    a[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    a[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = a; cfg.numAttrs = 1;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, p, d);
+    if (e != cudaSuccess) { fprintf(stderr, "flash90_long pdl launch failed: %s\n", cudaGetErrorString(e)); exit(1); }
+  } else {
+    kernel<<<grid, block, smem, stream>>>(p, d);
+  }
+}
+#endif
+
 template <class K>
 static void launchPdl(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, cudaStream_t stream, bool usePdl) {
   if (usePdl) {
@@ -104,7 +169,11 @@ void launchStreamRows16TU(const Params& p, int sms, int last, bool useQq, bool r
 
 // OPUS fa6d67a1 / 5b41766c / 85fa174e: 16-bit R=4 rows x TQ=2 query tiles (6 KiB/unit, SS-WGMMA, ODD_SOLO, HACC_PV).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
+#if LF_FLASH90_LONG_RCP
+__global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p, const __grid_constant__ ItemDiv4x div) {
+#else
 __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p) {
+#endif
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 2;
   constexpr int KV_ROW = BK * D * 4;
@@ -135,6 +204,33 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
+#if LF_FLASH90_LONG_RCP
+  const int G = (int)gridDim.x;
+  auto itemAt = [&](int k, int& q0, int& row0, int& h) -> bool {
+    const int sm = (int)div.rotMode;
+    int b;
+    if (sm == 0) b = (int)blockIdx.x;
+    else if (sm == 1) b = (int)blockIdx.x ^ (k & 1);
+    else {
+      const uint32_t t = (uint32_t)((int)blockIdx.x + k * (sm == 2 ? 1 : 3));
+      b = (int)(t - __umulhi(t + 1u, div.invG) * (uint32_t)G);
+    }
+    const int item = b + k * G;
+    if (item >= p.items) return false;
+    const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
+    const int qi = item - (int)grp * qtp;
+    if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads;
+      row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+    q0 = qi * (2 * BQ);
+    return true;
+  };
+#else
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
   const int soloMode = (!ODD_SOLO || gcdInt(G, qtp) == 1) ? 0
@@ -160,6 +256,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     }
     return true;
   };
+#endif
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
@@ -612,13 +709,25 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   const bool flHacc = (haccMode == 1 || haccMode == 2);
   const int s16Ef = p.approx ? (flHacc ? 18 : (s16EfEnv >= 0 ? s16EfEnv : 14)) : 0;
   constexpr size_t SMEM = 215120;
+#if LF_FLASH90_LONG_RCP
+  const int qt1 = (p.n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2;
+  const int G = std::min(p.items, sms);
+  const int sm = (!oddSolo || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
+               : (gcdInt4x(G, qtp) == 2 && ((G & 1) == 0) && ((qtp & 3) == 2)) ? 1
+               : (gcdInt4x(G + 1, qtp) == 1) ? 2 : 3;
+  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, sm, false);
+#endif
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
     constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
     auto kernel = streamRows16_4x2K<L, RH, EF, SOLO, HA>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
+#if LF_FLASH90_LONG_RCP
+    launchPdlDiv(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, div, stream, usePdl);
+#else
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+#endif
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
@@ -660,7 +769,11 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
 
 // OPUS 5b41766c / 85fa174e: 8-bit R=4 rows x TQ=2 query tiles (5.0 KiB/unit, NST=4, QSLOTS=2, ODD_SOLO, HACC_PV).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
+#if LF_FLASH90_LONG_RCP
+__global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant__ Params p, const __grid_constant__ ItemDiv4x div) {
+#else
 __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant__ Params p) {
+#endif
 #if LF_FL90
   constexpr int D = 32, NST = 4, QSLOTS = 2;
   constexpr int K_BLK = 4 * BK * D;
@@ -692,6 +805,33 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
+#if LF_FLASH90_LONG_RCP
+  const int G = (int)gridDim.x;
+  auto itemAt = [&](int k, int& q0, int& row0, int& h) -> bool {
+    const int sm = (int)div.rotMode;
+    int b;
+    if (sm == 0) b = (int)blockIdx.x;
+    else if (sm == 1) b = (int)blockIdx.x ^ (k & 1);
+    else {
+      const uint32_t t = (uint32_t)((int)blockIdx.x + k * (sm == 2 ? 1 : 3));
+      b = (int)(t - __umulhi(t + 1u, div.invG) * (uint32_t)G);
+    }
+    const int item = b + k * G;
+    if (item >= p.items) return false;
+    const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
+    const int qi = item - (int)grp * qtp;
+    if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads;
+      row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+    q0 = qi * (2 * BQ);
+    return true;
+  };
+#else
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
   const int soloMode = (!ODD_SOLO || gcdInt(G, qtp) == 1) ? 0
@@ -717,6 +857,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     }
     return true;
   };
+#endif
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
@@ -1136,13 +1277,25 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   const bool flHacc = (haccMode == 1 || haccMode == 2);
   const int s8Ef = p.approx ? (flHacc ? 18 : (s8EfEnv >= 0 ? s8EfEnv : 14)) : 0;
   constexpr size_t SMEM = 198752;
+#if LF_FLASH90_LONG_RCP
+  const int qt1 = (p.n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2;
+  const int G = std::min(p.items, sms);
+  const int sm = (!oddSolo || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
+               : (gcdInt4x(G, qtp) == 2 && ((G & 1) == 0) && ((qtp & 3) == 2)) ? 1
+               : (gcdInt4x(G + 1, qtp) == 1) ? 2 : 3;
+  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, sm, false);
+#endif
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
     constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
     auto kernel = streamRows8_4x2K<L, RH, EF, SOLO, HA>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
+#if LF_FLASH90_LONG_RCP
+    launchPdlDiv(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, div, stream, usePdl);
+#else
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+#endif
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
@@ -1319,7 +1472,11 @@ struct PVAcc4x3 {
 
 // OPUS 669ce00a: 16-bit R=4 rows x TQ=3 query tiles (PV_HACC, NST=3, QSLOTS=1, 223,296 B SMEM).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, int PEAK_SHIFT = 0>
+#if LF_FLASH90_LONG_RCP
+__global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p, const __grid_constant__ ItemDiv4x div) {
+#else
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
+#endif
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
   constexpr int KV_ROW = BK * D * 4;
@@ -1352,6 +1509,28 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
+#if LF_FLASH90_LONG_RCP
+  const int G = (int)gridDim.x;
+  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
+    const int rm = (int)div.rotMode;
+    const uint32_t t = (uint32_t)((int)blockIdx.x + k * rm);
+    const int b = (rm == 0) ? (int)blockIdx.x : (int)(t - __umulhi(t + 1u, div.invG) * (uint32_t)G);
+    const int item = b + k * G;
+    if (item >= p.items) return false;
+    const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
+    const int qi = item - (int)grp * qtp;
+    if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads; row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+    isPair = (qi >= nTrip);
+    q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
+    return true;
+  };
+#else
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
   const int rotMode = (nPair == 0 || gcdInt(G, qtp) == 1) ? 0
@@ -1374,6 +1553,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
     return true;
   };
+#endif
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
@@ -1644,11 +1824,26 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 template <int LAST>
 static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223296;
+#if LF_FLASH90_LONG_RCP
+  const int qt1 = (p.n + BQ - 1) / BQ;
+  const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+  const int nTrip = (qt1 - 2 * nPair) / 3;
+  const int qtp = nTrip + nPair;
+  const int G = std::min(p.items, sms);
+  const int rm = (nPair == 0 || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
+               : (gcdInt4x(G + 1, qtp) == 1) ? 1
+               : (gcdInt4x(G + 3, qtp) == 1) ? 3 : 5;
+  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, rm, true);
+#endif
   auto go = [&](auto rhTag, auto efTag, auto psTag) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value, decltype(psTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
+#if LF_FLASH90_LONG_RCP
+    launchPdlDiv(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, div, stream, usePdl);
+#else
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+#endif
   };
   if (peakShift > 0) {
     if (!p.approx) {
@@ -1679,7 +1874,11 @@ void launchStreamRows16_4x3TU(const Params& p, int sms, int last, bool rowHeads,
 
 // OPUS 669ce00a: 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=3 query tiles (PV_HACC, NST=4, QSLOTS=1, 223,312 B SMEM).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, int PEAK_SHIFT = 0>
+#if LF_FLASH90_LONG_RCP
+__global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant__ Params p, const __grid_constant__ ItemDiv4x div) {
+#else
 __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant__ Params p) {
+#endif
 #if LF_FL90
   constexpr int D = 32, NST = 4, QSLOTS = 1;
   constexpr int K_BLK = 4 * BK * D;
@@ -1713,6 +1912,28 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
+#if LF_FLASH90_LONG_RCP
+  const int G = (int)gridDim.x;
+  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
+    const int rm = (int)div.rotMode;
+    const uint32_t t = (uint32_t)((int)blockIdx.x + k * rm);
+    const int b = (rm == 0) ? (int)blockIdx.x : (int)(t - __umulhi(t + 1u, div.invG) * (uint32_t)G);
+    const int item = b + k * G;
+    if (item >= p.items) return false;
+    const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
+    const int qi = item - (int)grp * qtp;
+    if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads; row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+    isPair = (qi >= nTrip);
+    q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
+    return true;
+  };
+#else
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
   const int rotMode = (nPair == 0 || gcdInt(G, qtp) == 1) ? 0
@@ -1735,6 +1956,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
     return true;
   };
+#endif
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
@@ -1975,11 +2197,26 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 template <int LAST>
 static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223312;
+#if LF_FLASH90_LONG_RCP
+  const int qt1 = (p.n + BQ - 1) / BQ;
+  const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+  const int nTrip = (qt1 - 2 * nPair) / 3;
+  const int qtp = nTrip + nPair;
+  const int G = std::min(p.items, sms);
+  const int rm = (nPair == 0 || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
+               : (gcdInt4x(G + 1, qtp) == 1) ? 1
+               : (gcdInt4x(G + 3, qtp) == 1) ? 3 : 5;
+  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, rm, true);
+#endif
   auto go = [&](auto rhTag, auto efTag, auto psTag) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value, decltype(psTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
+#if LF_FLASH90_LONG_RCP
+    launchPdlDiv(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, div, stream, usePdl);
+#else
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+#endif
   };
   if (peakShift > 0) {
     if (!p.approx) {
