@@ -396,7 +396,11 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #endif
 
 #ifndef OPUS_C64_MINB_IN
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#define OPUS_C64_MINB_IN 5
+#else
 #define OPUS_C64_MINB_IN 6
+#endif
 #endif
 #ifndef OPUS_C64_MINB_OUT
 #define OPUS_C64_MINB_OUT 8
