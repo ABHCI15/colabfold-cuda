@@ -2,7 +2,8 @@
 // Separate translation unit (af2pairtr12_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_PAIRTR12=0 restores stock SASS bit-exact.
 //   - Register-direct E4M3 intermediate (packPA: 2 warp shuffles, zero Hs SMEM, zero sub-CTA barriers).
 //   - SWIZZLE_128B (W1 [I][128]) + SWIZZLE_32B (W2 [128][I]) TMA pipelines; 128 regs, 0 B spills/stack, 0 B extra VRAM.
-//   - 0-ULP bit-exact to f8k::pairTransition8K on all finite inputs, with warp-uniform cold 0x1p-72f LN overflow guard and NaN preservation.
+//   - 0-ULP bit-exact to f8k::pairTransition8K wherever its LayerNorm stays finite. Where the sum of squares overflows FP32 (inputs from about 2^63; that
+//     kernel then writes the offset alone) a warp-uniform 0x1p-72f pass gives the normalised row instead (KITE's reading). NaN preserved.
 // Set -DLF_AF2_PAIRTR12=0 for 0-diff opt-out.
 #pragma once
 #ifndef LF_AF2_PAIRTR12

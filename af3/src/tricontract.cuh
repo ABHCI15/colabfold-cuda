@@ -87,7 +87,7 @@ inline int tri16Ld(int n, int np) {
   return n == m && !(LF_TRI16_LD == 2 ? n % 64 != 0 : t->pad) ? n : (n + 63) / 64 * 64;
 }
 // ...and a large RTX 50 or RTX PRO card (sm_120, timed on an RTX PRO 6000 of 188 SMs), square planes from 200: cuBLAS's own pick for the batch
-// is a 32 x 32 tile up to 690 and a 64 x 64 one above, and the batch's offers hold better. 128 channels, A^T B and A B^T, ms a call, cuBLAS / this:
+// is a 32 x 32 tile up to 690 and a 64 x 64 one above, and the batch's offers hold better: cuBLASLt's 15 (64 x 64) below 696, 19 (64 x 256) above. 128 channels, A^T B and A B^T, ms a call, cuBLAS / this:
 // 200 0.032, 0.047 / 0.024, 0.024; 400 0.18, 0.29 / 0.09, 0.09; 608 0.56, 0.82 / 0.29, 0.28; 800 0.63, 0.57 / 0.56, 0.56; 1,008 1.33, 1.14 /
 // 0.93, 0.88; 1,408 at 256 channels 6.20, 5.92 / 4.77, 4.26. Every plane from 200 to 1,408 in 8s, the median of three rounds in both orders:
 // 31% less on average for A^T B and 39% for A B^T, 1% behind the best offer. `nt`: A B^T. --define=LF_TC_BIG12_TILES=0: off
