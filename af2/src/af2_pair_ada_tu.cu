@@ -128,6 +128,9 @@ __device__ __forceinline__ uint32_t packB2(float a, float b) {
 __device__ __forceinline__ bool half2NonFinite(uint32_t u) {
   return ((u & 0x7C00u) == 0x7C00u) || (((u >> 16) & 0x7C00u) == 0x7C00u);
 }
+__device__ __forceinline__ uint32_t half2ExpCarry(uint32_t u) {
+  return (u & 0x7C007C00u) + 0x04000400u;
+}
 __device__ __forceinline__ bool bf16x2NonFinite(uint32_t u) {
   return ((u & 0x7F80u) == 0x7F80u) || (((u >> 16) & 0x7F80u) == 0x7F80u);
 }
@@ -252,6 +255,10 @@ __device__ __forceinline__ void ln8Safe16(RowPtrFn rowPtr, const float* sSc, con
       const float y1 = ((v[i].y * scaleX - mu) * invR * sc.y + of.y) * XN_SCALE;
       const float y2 = ((v[i].z * scaleX - mu) * invR * sc.z + of.z) * XN_SCALE;
       const float y3 = ((v[i].w * scaleX - mu) * invR * sc.w + of.w) * XN_SCALE;
+      if (xp) {
+        anyBad |= !(fabsf(y0) <= 448.f) || !(fabsf(y1) <= 448.f) ||
+                  !(fabsf(y2) <= 448.f) || !(fabsf(y3) <= 448.f);
+      }
       const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(y0, y1), __NV_SATFINITE, __NV_E4M3);
       const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(y2, y3), __NV_SATFINITE, __NV_E4M3);
       *reinterpret_cast<uint32_t*>(X8 + swx8(r, c)) = (lo & 0xFFFFu) | (hi << 16);
@@ -791,14 +798,16 @@ triOutTinAdaK(const __grid_constant__ TriOutTinParams p) {
       for (int nt = 0; nt < 2; ++nt) {
         const int c = cBase + nt * 8 + tig * 2;
         if (live[0]) {
-          ovfFlag |= !isfinite(pv[nt][0]) || !isfinite(pv[nt][1]) || !isfinite(qv[nt][0]) || !isfinite(qv[nt][1]);
+          ovfFlag |= !(fabsf(pv[nt][0]) <= 448.f) || !(fabsf(pv[nt][1]) <= 448.f)
+                  || !(fabsf(qv[nt][0]) <= 448.f) || !(fabsf(qv[nt][1]) <= 448.f);
           *reinterpret_cast<unsigned short*>(p.t2In + rowT2[0] * C + c) =
               __nv_cvt_float2_to_fp8x2(make_float2(pv[nt][0], pv[nt][1]), __NV_SATFINITE, __NV_E4M3);
           *reinterpret_cast<unsigned short*>(p.t2In + rowT2[0] * C + c + NC_IN) =
               __nv_cvt_float2_to_fp8x2(make_float2(qv[nt][0], qv[nt][1]), __NV_SATFINITE, __NV_E4M3);
         }
         if (live[1]) {
-          ovfFlag |= !isfinite(pv[nt][2]) || !isfinite(pv[nt][3]) || !isfinite(qv[nt][2]) || !isfinite(qv[nt][3]);
+          ovfFlag |= !(fabsf(pv[nt][2]) <= 448.f) || !(fabsf(pv[nt][3]) <= 448.f)
+                  || !(fabsf(qv[nt][2]) <= 448.f) || !(fabsf(qv[nt][3]) <= 448.f);
           *reinterpret_cast<unsigned short*>(p.t2In + rowT2[1] * C + c) =
               __nv_cvt_float2_to_fp8x2(make_float2(pv[nt][2], pv[nt][3]), __NV_SATFINITE, __NV_E4M3);
           *reinterpret_cast<unsigned short*>(p.t2In + rowT2[1] * C + c + NC_IN) =
@@ -813,7 +822,8 @@ triOutTinAdaK(const __grid_constant__ TriOutTinParams p) {
         const float b0 = pv[nt][1] * sigmH(qv[nt][1]) * mVal[0];
         const float a1 = pv[nt][2] * sigmH(qv[nt][2]) * mVal[1];
         const float b1 = pv[nt][3] * sigmH(qv[nt][3]) * mVal[1];
-        ovfFlag |= !isfinite(a0) || !isfinite(b0) || !isfinite(a1) || !isfinite(b1);
+        if (live[0]) ovfFlag |= !(fabsf(a0) <= 448.f) || !(fabsf(b0) <= 448.f);
+        if (live[1]) ovfFlag |= !(fabsf(a1) <= 448.f) || !(fabsf(b1) <= 448.f);
         Ta[ch * LDT + lr0] = F8(a0); Tb[ch * LDT + lr0] = F8(b0);
         Ta[ch * LDT + lr1] = F8(a1); Tb[ch * LDT + lr1] = F8(b1);
       }
@@ -927,7 +937,8 @@ gridInAdaK(const B16* pair, const float* lnScale, const float* lnOffset,
         const float2 x = __half22float2(h);
         h = __floats2half2_rn(x.x * qs, x.y * qs);
       }
-      badJ |= half2NonFinite(*reinterpret_cast<const uint32_t*>(&h));
+      const float2 fx = __half22float2(h);
+      badJ |= !(fabsf(fx.x) <= 448.f) || !(fabsf(fx.y) <= 448.f);
       return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3) & 0xFFFFu;
     };
 
@@ -1008,8 +1019,14 @@ gridInAdaK(const B16* pair, const float* lnScale, const float* lnOffset,
         const int h = nt * 8 + tig * 2;
         const float b0 = LOG2E_F * alphaB * acc[nt][0], b1 = LOG2E_F * alphaB * acc[nt][1];
         const float b2 = LOG2E_F * alphaB * acc[nt][2], b3 = LOG2E_F * alphaB * acc[nt][3];
-        if (g < len)     badB |= !isfinite(b0) || !isfinite(b1);
-        if (g + 8 < len) badB |= !isfinite(b2) || !isfinite(b3);
+        if (g < len) {
+          if (h < heads)     badB |= !(fabsf(b0) <= 65504.f);
+          if (h + 1 < heads) badB |= !(fabsf(b1) <= 65504.f);
+        }
+        if (g + 8 < len) {
+          if (h < heads)     badB |= !(fabsf(b2) <= 65504.f);
+          if (h + 1 < heads) badB |= !(fabsf(b3) <= 65504.f);
+        }
         Bs[h * 20 + g]           = __float2half(b0);
         Bs[(h + 1) * 20 + g]     = __float2half(b1);
         Bs[h * 20 + g + 8]       = __float2half(b2);
@@ -1035,7 +1052,7 @@ gridInAdaK(const B16* pair, const float* lnScale, const float* lnOffset,
             const int h = nt * 8 + tig * 2 + e;
             if (h < heads) {
               const float bv = LOG2E_F * alphaB * acc[nt][half8 * 2 + e];
-              badB |= !isfinite(bv);
+              badB |= !(fabsf(bv) <= 65504.f);
               bias[((size_t)h * n + ii) * stride + jj] = __float2half(bv);
             }
           }
@@ -1131,6 +1148,7 @@ flash8AdaK(const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8,
 
   float o[MT][4][4] = {}, lsum[MT][2] = {};
   float mx[MT][2];
+  uint32_t scoreCarry = 0u;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
 
@@ -1176,6 +1194,28 @@ flash8AdaK(const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8,
         mma8f(d1, qa[mt], kb[2], kb[3]);
         sh[nt + 1][0] = packH2(d1[0], d1[1]); sh[nt + 1][1] = packH2(d1[2], d1[3]);
 #endif
+      }
+      {
+        const int i0s = q0 + (wq * MT + mt) * 16 + g, i1s = i0s + 8;
+        const uint32_t rowM0 = (live && i0s < n) ? 0x80008000u : 0u;
+        const uint32_t rowM1 = (live && i1s < n) ? 0x80008000u : 0u;
+        if (__builtin_expect(!isLast, 1)) {
+          uint32_t c0 = 0u, c1 = 0u;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            c0 |= half2ExpCarry(sh[nt][0]);
+            c1 |= half2ExpCarry(sh[nt][1]);
+          }
+          scoreCarry |= (c0 & rowM0) | (c1 & rowM1);
+        } else {
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int jg = tile * BK + nt * 8 + tig * 2;
+            const uint32_t km = ((jg < n) ? 0x00008000u : 0u) | ((jg + 1 < n) ? 0x80000000u : 0u);
+            scoreCarry |= (half2ExpCarry(sh[nt][0]) & rowM0 & km)
+                        | (half2ExpCarry(sh[nt][1]) & rowM1 & km);
+          }
+        }
       }
       if (__builtin_expect(isLast, 0)) {
 #pragma unroll
@@ -1250,7 +1290,7 @@ flash8AdaK(const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8,
   __syncthreads();
   if (!live) return;
   uint8_t* Os = smem + (size_t)warp * (16 * 64);
-  bool ovfFlag = false;
+  bool ovfFlag = (scoreCarry != 0u);
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const float l0 = lsum[mt][0], l1 = lsum[mt][1];
