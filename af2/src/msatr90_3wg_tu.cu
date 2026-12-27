@@ -430,9 +430,14 @@ struct LayE8 {
   static constexpr int C = 256, I = 1024, BM = 192, BH = 128, NHC = I / BH;
   static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128;
   static constexpr int X_BYTES = BM * C;                     // 49,152 B
-  static constexpr int SLOT = 32768, NSLOT = 4;              // 131,072 B
-  static constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;
-  static constexpr int STG_BYTES = 12 * STG_WARP;            // 27,648 B
+#if LF_AF2_MSATR_AHEAD
+  // Three weight slots, and room for three of a unit's four pieces of the old msa: they are read while the last product runs.
+  static constexpr int SLOT = 32768, NSLOT = 3, NAHEAD = 3;  // 98,304 B
+#else
+  static constexpr int SLOT = 32768, NSLOT = 4, NAHEAD = 1;  // 131,072 B
+#endif
+  static constexpr int MLD = 136, PIECE = 8 * MLD * 2;       // 8 rows x 128 channels, bf16
+  static constexpr int STG_BYTES = 12 * NAHEAD * PIECE;      // 78,336 B (26,112)
   static constexpr int B1_BYTES = I * 2, B2_BYTES = C * 4;   //  3,072 B (half b1*midScale + float b2!)
   static constexpr int SMEM = X_BYTES + NSLOT * SLOT + STG_BYTES + B1_BYTES + B2_BYTES + 128;
 };
@@ -489,8 +494,8 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
 #pragma unroll 1
         for (int hc = 0; hc < L::NHC; ++hc) {
           {
-            const int s = (int)(uW & 3u);
-            const uint32_t ph = uW >> 2;
+            const int s = (int)(uW % L::NSLOT);
+            const uint32_t ph = uW / L::NSLOT;
             if (ph > 0) barWait(wEmpty + s, (ph - 1) & 1);
             const uint32_t dst = sWu + (uint32_t)s * L::SLOT;
             barExpect(wFull + s, L::SLOT);
@@ -499,8 +504,8 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
             ++uW;
           }
           {
-            const int s = (int)(uW & 3u);
-            const uint32_t ph = uW >> 2;
+            const int s = (int)(uW % L::NSLOT);
+            const uint32_t ph = uW / L::NSLOT;
             if (ph > 0) barWait(wEmpty + s, (ph - 1) & 1);
             const uint32_t dst = sWu + (uint32_t)s * L::SLOT;
             barExpect(wFull + s, L::SLOT);
@@ -589,7 +594,7 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
     };
     auto stepHcE8 = [&](int hc, auto hasPrevTag) __attribute__((always_inline)) {
       constexpr bool HAS_PREV = decltype(hasPrevTag)::value;
-      const int s1 = (int)(uW & 3u), ph1 = (int)((uW >> 2) & 1u); ++uW;
+      const int s1 = (int)(uW % L::NSLOT), ph1 = (int)((uW / L::NSLOT) & 1u); ++uW;
       barWait(wFull + s1, ph1);
       // Half 0: W1(0) overlaps prev W2(1) -> retire prev W2(1) -> retire W1(0) -> quant -> launch W2(0)!
       issueW1Half(sWu + (uint32_t)s1 * L::SLOT);
@@ -603,7 +608,7 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
       fenceU(up);
       quantE8Half(up, hc * L::BH);
 
-      const int s2 = (int)(uW & 3u), ph2 = (int)((uW >> 2) & 1u); ++uW;
+      const int s2 = (int)(uW % L::NSLOT), ph2 = (int)((uW / L::NSLOT) & 1u); ++uW;
       barWait(wFull + s2, ph2);
       const uint64_t dw2 = desc128(sWu + (uint32_t)s2 * L::SLOT);
       const uint32_t w2lo = (uint32_t)dw2, w2hi = (uint32_t)(dw2 >> 32);
@@ -634,24 +639,31 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
       wgCommit();
       prevS2 = s2;
     };
+    // The msa's rows as they were, a piece at a time: rows 8 (piece & 1) on, channels 128 (piece >> 1) on.
+    const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
+    __nv_bfloat16* sMs = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(sStg) + (cw * 4 + wiw) * L::NAHEAD * L::PIECE);
+    constexpr int MLD = L::MLD;
+    const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
+    auto fetchPiece = [&](int piece) __attribute__((always_inline)) {
+      __nv_bfloat16* sM = sMs + (piece % L::NAHEAD) * (L::PIECE / 2);
+      const long long r0 = rowBase + (piece & 1) * 8;
+      const int c0 = (piece >> 1) * 128;
+#pragma unroll
+      for (int r2 = 0; r2 < 8; r2 += 2) {
+        const int rl = r2 + cpRow;
+        if (r0 + rl < p.rows)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(p.msa + (size_t)(r0 + rl) * L::C + c0 + cpCol) : "memory");
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
     stepHcE8(0, std::integral_constant<bool, false>{});
 #pragma unroll 1
-    for (int hc = 1; hc < L::NHC; ++hc) {
+    for (int hc = 1; hc < L::NHC - (L::NAHEAD > 1); ++hc) {
       stepHcE8(hc, std::integral_constant<bool, true>{});
     }
-    // Prefetch first 8 rows x 128 cols (256B coalesced) of p.msa while final mmaDown runs on tensor cores!
-    const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
-    __nv_bfloat16* sM = reinterpret_cast<__nv_bfloat16*>(sStg + (cw * 4 + wiw) * 16 * L::STG_LD);
-    constexpr int MLD = 136;
-    const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
 #pragma unroll
-    for (int r2 = 0; r2 < 8; r2 += 2) {
-      const int rl = r2 + cpRow;
-      const long long gr = rowBase + rl;
-      if (gr < p.rows)
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(p.msa + (size_t)gr * L::C + cpCol) : "memory");
-    }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    for (int piece = 0; piece < L::NAHEAD; ++piece) fetchPiece(piece);
+    if constexpr (L::NAHEAD > 1) stepHcE8(L::NHC - 1, std::integral_constant<bool, true>{});
 
     wgWait0();
     fenceU(outH);
@@ -662,11 +674,14 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
 #pragma unroll
     for (int i = 0; i < 64; ++i) ovfH = habsMax2(ovfH, outH[i]);
 
-    // 4-pass 256B-coalesced overlapped cp.async.cg RMW (zero bank conflicts, 4x fewer DRAM transactions!)
+    // Four pieces: add, round, write back; the room of the first takes the last, read while the two between are worked on.
 #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
       const int ch = pass >> 1, rh = pass & 1, cBase = ch * 128;
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      __nv_bfloat16* sM = sMs + (pass % L::NAHEAD) * (L::PIECE / 2);
+      if (L::NAHEAD == 1 || pass == 3) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      else if (pass == 2)              asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+      else                             asm volatile("cp.async.wait_group 2;\n" ::: "memory");
       __syncwarp();
 #pragma unroll
       for (int c8 = 0; c8 < 16; ++c8) {
@@ -678,20 +693,14 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
         *mp = __floats2bfloat162_rn(ov.x + yv.x * p.s2 + bv.x, ov.y + yv.y * p.s2 + bv.y);
       }
       __syncwarp();
-      const int nCh = (pass + 1) >> 1, nRh = (pass + 1) & 1, nCBase = nCh * 128;
 #pragma unroll
       for (int r2 = 0; r2 < 8; r2 += 2) {
         const int rl = r2 + cpRow;
         const uint4 ob = *reinterpret_cast<const uint4*>(sM + rl * MLD + cpCol);
-        if (pass < 3) {
-          const long long grN = rowBase + nRh * 8 + rl;
-          if (grN < p.rows)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su(sM + rl * MLD + cpCol)), "l"(p.msa + (size_t)grN * L::C + nCBase + cpCol) : "memory");
-        }
         const long long gr = rowBase + rh * 8 + rl;
         if (gr < p.rows) *reinterpret_cast<uint4*>(p.msa + (size_t)gr * L::C + cBase + cpCol) = ob;
       }
-      if (pass < 3) asm volatile("cp.async.commit_group;\n" ::: "memory");
+      if (pass + L::NAHEAD < 4) { __syncwarp(); fetchPiece(pass + L::NAHEAD); }
     }
   }
   const uint32_t hBad = ((ovfH & 0x7c00u) == 0x7c00u || (ovfH & 0x7c000000u) == 0x7c000000u) ? 1u : 0u;
