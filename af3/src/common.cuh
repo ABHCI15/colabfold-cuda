@@ -2132,6 +2132,13 @@ struct Model {
   }
   const int* i(const std::string& k) const { return (const int*)f(k); }
   size_t len(const std::string& k) const { return at(k).length; }
+  // Device bytes of input segments (model.bin) indexed on the host but not yet uploaded by dev().
+  // Drops to 0 once buildTargetFeat() triggers the first dev() call, preventing double-counting.
+  size_t pendingInputBytes() const {
+    size_t bytes = 0;
+    for (const auto& s : segs) if (!s.bundle && !s.device && s.deviceBytes) bytes += s.deviceBytes;
+    return bytes;
+  }
 };
 inline LF_TLS Model M;
 
