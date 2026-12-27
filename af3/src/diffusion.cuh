@@ -4013,6 +4013,25 @@ __global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads)
   if (t >= pairs * heads) return;
   L[t] += B[t % pairs];
 }
+// Chunked f32 pair-logits writer for !DIFF_HALF when whole-pair dt.pn/dt.flat exceed CHUNK.
+// Off: --define=LF_DIFF_F32_PL_CHUNK=0
+#ifndef LF_DIFF_F32_PL_CHUNK
+#define LF_DIFF_F32_PL_CHUNK 1
+#endif
+__global__ void pairLogitsSliceK(const float* __restrict__ flat, float* __restrict__ out, const float* __restrict__ extraBias,
+                                 int block, int perSuper, int heads, int n, int i0, int rowsI) {
+  const size_t total = (size_t)heads * (size_t)rowsI * (size_t)n;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= total) return;
+  const int j = (int)(t % (size_t)n);
+  const size_t rest = t / (size_t)n;
+  const int lr = (int)(rest % (size_t)rowsI);
+  const int h = (int)(rest / (size_t)rowsI);
+  const size_t flatIdx = (((size_t)lr * n + j) * perSuper + block) * heads + h;
+  float v = __ldg(flat + flatIdx);
+  if (extraBias) v += __ldg(extraBias + (size_t)(i0 + lr) * n + j);
+  out[((size_t)h * n + (i0 + lr)) * n + j] = v;
+}
 // the f16 form: [h][i][stride], log2(e)-scaled, rows [0, rows) of n, columns past n left zero
 __global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -4329,15 +4348,41 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
   }
   if (given) { fprintf(stderr, "a streamed preparation reached the whole-pair path\n"); lfExit(1); }
-  float* pn = scratch<float>("dt.pn", pairs * Cz);
-  layerNormSlow(pairCond, pn, pairs, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
-  float* flat = scratch<float>("dt.flat", pairs * perSuper * heads);
   // per block: the f32 [h][i][j] logits for the precise path, or (f16 path) only the flash
   // kernel's form - f16, scaled by log2(e), rows padded to 8 - which is half the bytes and all the
   // f16 path reads (the f32 set was 6.7 GB at 2088 tokens)
   if (n <= 192) tc.stride = (n + 31) / 32 * 32;
   tc.pairLogits.assign(tc.nblocks, nullptr);
   tc.biasHalf.assign(tc.nblocks, nullptr);
+  if (LF_DIFF_F32_PL_CHUNK && !DIFF_HALF && n > 0 && tc.nblocks > 0 && perSuper > 0 && heads > 0 && Cz > 0 &&
+      pairs * (size_t)std::max(Cz, perSuper * heads) > CHUNK) {
+    const size_t width = (size_t)std::max(Cz, perSuper * heads);
+    const int ri = std::max(1, std::min(n, (int)(CHUNK / width / (size_t)n)));
+    const int nSB = (tc.nblocks + perSuper - 1) / perSuper;
+    for (int b = 0; b < tc.nblocks; ++b)
+      tc.pairLogits[b] = scratch<float>("dt.pl" + std::to_string(b), (size_t)heads * pairs);
+    float* pn = scratch<float>("dt.pn", (size_t)ri * n * Cz);
+    float* flat = scratch<float>("dt.flat", (size_t)ri * n * perSuper * heads);
+    for (int i0 = 0; i0 < n; i0 += ri) {
+      const int rowsI = std::min(ri, n - i0);
+      const size_t rows = (size_t)rowsI * n;
+      layerNormSlow(pairCond + (size_t)i0 * n * Cz, pn, rows, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
+      for (int sb = 0; sb < nSB; ++sb) {
+        linear<float, float>(pn, flat, rows, Cz, perSuper * heads,
+                             T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection");
+        const int b0 = sb * perSuper, b1 = std::min(tc.nblocks, b0 + perSuper);
+        for (int b = b0; b < b1; ++b)
+          pairLogitsSliceK<<<blocks((size_t)heads * rows), 256, 0, STREAM>>>(flat, tc.pairLogits[b], DIFF_EXTRA_BIAS,
+                                                                              b - b0, perSuper, heads, n, i0, rowsI);
+      }
+    }
+    tc.n = n; tc.ready = true;
+    maybeBuildBiasI8();
+    return;
+  }
+  float* pn = scratch<float>("dt.pn", pairs * Cz);
+  layerNormSlow(pairCond, pn, pairs, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
+  float* flat = scratch<float>("dt.flat", pairs * perSuper * heads);
   for (int b = 0; b < tc.nblocks; ++b) {
     if (b % perSuper == 0)
       linear<float, float>(pn, flat, pairs, Cz, perSuper * heads,
