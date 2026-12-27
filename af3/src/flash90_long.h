@@ -1,6 +1,13 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#ifndef LF_FL400_Q6FOLD_EXACT
+#define LF_FL400_Q6FOLD_EXACT 1
+#endif
+#ifndef LF_FL400_Q6FOLD_E8
+#define LF_FL400_Q6FOLD_E8 0
+#endif
+
 namespace fl90 {
 struct Params;
 void launchStreamRows16TU(const Params& p, int sms, int last, bool useQq, bool rowHeads, int nst,
@@ -25,4 +32,6 @@ void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, boo
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
                             int sms, cudaStream_t stream, bool usePdl);
+void launchKeepKVHaccTail8TU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
+                             int sms, cudaStream_t stream, bool usePdl);
 }  // namespace fl90

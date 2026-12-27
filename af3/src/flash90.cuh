@@ -1802,7 +1802,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.outSc = 1.f / vScale; vsg.ok = true;
                 checkPvHaccScale(p.outSc, p.n);
                 p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-                launchKeepKVHaccTU(p, sms, true, last, STREAM, usePdl3);
+                if (LF_FL400_Q6FOLD_E8 && LF_KEEPKV_TAIL && sms == 132 && !p.approx && n >= 385 && n <= 400 && p.outSc >= 16.f) {
+                  const CUtensorMap mTBias = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
+                      { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                      { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 },
+                      CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+                  const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
+                      dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                  launchKeepKVHaccTail8TU(p, mTBias, mTQ, sms, STREAM, usePdl3);
+                } else {
+                  launchKeepKVHaccTU(p, sms, true, last, STREAM, usePdl3);
+                }
                 continue;
               }
             }
