@@ -7,7 +7,7 @@
 #include "src/diffusion.cuh"
 
 int main() {
-  constexpr int C = 768, rows = 6, n = rows * C;
+  constexpr int C = 768, rows = 7, n = rows * C;
   float *act, *sc;
   half *zero, *one, *out;
   int8_t* q;
@@ -19,17 +19,23 @@ int main() {
   CK(cudaMallocManaged(&q, n));
 
   // Move (+x, -x) through the three warps. At 2^63 the sum of squares is 2^127,
-  // at 2^64 it overflows. Both normalize to +/-sqrt(768/2) before rounding.
+  // at 2^64 it overflows. The last row adds two finite 2^127 warp sums,
+  // overflowing only across warps and giving a different row scale.
   for (int i = 0; i < n; ++i) {
     zero[i] = __float2half(0.f);
     one[i] = __float2half(1.f);
   }
   for (bool samples : {false, true}) {
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < 6; ++r) {
       const int j = r * C + 256 * (r % 3);
       std::fill_n(act + r * C, C, 0.f);
       act[j] = r < 3 ? 0x1p63f : 0x1p64f;
       act[j + 1] = -act[j];
+    }
+    std::fill_n(act + 6 * C, C, 0.f);
+    for (int j : {0, 256}) {
+      act[6 * C + j] = 0x1p63f;
+      act[6 * C + j + 1] = -0x1p63f;
     }
     CK(cudaMemset(out, 0xff, n * sizeof(half)));
     CK(cudaMemset(q, 0x80, n));
@@ -43,10 +49,12 @@ int main() {
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     for (int i = 0; i < n; ++i) {
-      const int r = i / C, j = i % C - 256 * (r % 3);
-      const int sign = (j == 0) - (j == 1);
-      if (__half2float(out[i]) != sign * 19.59375f || q[i] != sign * 127 ||
-          !(fabsf(sc[r] * 127.f - sqrtf(C / 2.f)) < 1e-5f)) {
+      const int r = i / C, c = i % C;
+      const bool active = r == 6 ? c < 512 : c / 256 == r % 3;
+      const int sign = active ? (c % 256 == 0) - (c % 256 == 1) : 0;
+      const float peak = sqrtf(C / (r == 6 ? 4.f : 2.f));
+      if (__half2float(out[i]) != sign * __half2float(__float2half(peak)) || q[i] != sign * 127 ||
+          !(fabsf(sc[r] * 127.f - peak) < 1e-5f)) {
         fprintf(stderr, "%s row %d channel %d: half %g, int8 %d, scale %g\n",
                 samples ? "samples" : "vec", r, i % C, __half2float(out[i]), int(q[i]), sc[r]);
         return 1;
