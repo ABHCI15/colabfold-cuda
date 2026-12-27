@@ -3899,11 +3899,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_EVEN_CHUNKS 1
 #endif
   const size_t gridTotal = (size_t)(ghi - glo), lastRows = 64 + gridTotal % 16, evenR = R / 16 * 16;
-  const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 128 && gridTotal > std::max<size_t>(R, 143);
+  const size_t gridBody = gridTotal > lastRows ? gridTotal - lastRows : 0, bodyChunks = evenR ? (gridBody + evenR - 1) / evenR : 0;
+  const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 80 && gridTotal > R && gridBody >= 64 &&
+                          gridBody >= 64 * bodyChunks + (lastRows > 64 ? 16 : 0);      // (else a middle one falls under 64)
   auto chunkRows = [&](size_t left) -> size_t {
     if (!evenChunks || left <= lastRows) return std::min(R, left);
-    const size_t body = left - lastRows;                      // (a multiple of 16, never under 64)
-    return body <= evenR ? body : std::min(evenR, body - 64);
+    const size_t body = left - lastRows;                      // (a multiple of 16; the first chunk is the largest)
+    return std::min(evenR, body - 64 * ((body + evenR - 1) / evenR - 1));
   };
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
     rows = chunkRows((size_t)ghi - r0);
