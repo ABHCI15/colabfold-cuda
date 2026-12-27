@@ -2737,7 +2737,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
   float s = sum4(v[0]) + sum4(v[1]);
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-  __shared__ float redMean[3], redVar[3];
+  __shared__ float redMean[3], redVar[3], redVar2[3];
   __shared__ float redMx[B][3];
   if (!lane) redMean[warp] = s;
   __syncthreads();
@@ -2764,9 +2764,9 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     float ss2 = sqS4(v[0]) + sqS4(v[1]);
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
-    if (!lane) redVar[warp] = ss2;
+    if (!lane) redVar2[warp] = ss2;           // (its own slots: another warp may still be reading redVar to choose this branch)
     __syncthreads();
-    inv = rsqrtf(__fdiv_rn(redVar[0] + redVar[1] + redVar[2], 768.f)) * S;
+    inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
   }
   float o[B][2][4];
 #pragma unroll
@@ -2831,7 +2831,7 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
       scale += oN; shift += oN; if (gate) gate += oR;
       if constexpr (Dual) { scale2 += oN; shift2 += oN; if (gate2) gate2 += oR; }
     } }
-  __shared__ float redMean[3], redVar[3];
+  __shared__ float redMean[3], redVar[3], redVar2[3];
   __shared__ float rmx3[Dual ? 2 : 1][3];
   const unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
   const int c = threadIdx.x * 8, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -2891,9 +2891,9 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
     float ss2 = ((e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3)) + ((e4 * e4 + e5 * e5) + (e6 * e6 + e7 * e7));
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
-    if (!lane) redVar[warp] = ss2;
+    if (!lane) redVar2[warp] = ss2;           // (its own slots: another warp may still be reading redVar to choose this branch)
     __syncthreads();
-    inv = rsqrtf(__fdiv_rn(redVar[0] + redVar[1] + redVar[2], 768.f)) * S;
+    inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
   }
   const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
   const float n4 = d4 * inv, n5 = d5 * inv, n6 = d6 * inv, n7 = d7 * inv;
