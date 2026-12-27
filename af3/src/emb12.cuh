@@ -15,7 +15,7 @@
 #define LF_EMB12_SM80 1 // 0: off on Ampere (sm_80..sm_87)
 #endif
 #ifndef LF_EMB12_MODERN
-#define LF_EMB12_MODERN 1 // 0: off on Ada/Hopper/Blackwell (sm_89, sm_90, sm_100+)
+#define LF_EMB12_MODERN 1 // 0: off on Ada, Hopper and the B200 (sm_89, sm_90, sm_100)
 #endif
 #ifndef LF_EMB12_EXIT
 #define LF_EMB12_EXIT LF_EMB12      // 0: exitK alone off
@@ -321,7 +321,7 @@ inline bool on(bool p16, int C, int n) {
   const int cc = ccOf();
   const bool archOk = cc == 120 ||
                       (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels()) ||
-                      (LF_EMB12_MODERN && cc >= 89 && cc != 120 && bf16Kernels());
+                      (LF_EMB12_MODERN && (cc == 89 || cc == 90 || cc == 100) && bf16Kernels());      // (the cards it was run on)
   return LF_EMB12 && p16 && C == 128 && n >= 128 && archOk && ready();
 }
 inline void recycle(float* pair, const float* lnS, const float* lnO, const half* W, const float* left, const float* right, const int* res,
