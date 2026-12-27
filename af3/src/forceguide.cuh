@@ -55,15 +55,15 @@ struct Pairs {
 // (sampler.cuh's loopPath), since the update runs on the host.
 inline bool active() { return M.has("batch.forcePairs") && M.len("batch.forcePairs") >= 2; }
 
-// The forced pairs, built once a job (the next job's file is mapped at the same address, so the segment identifies
-// it, as constraints.cuh does).
+// The forced pairs, built once a job (known by its segment's own id, as in constraints.cuh: a served job reuses the slot).
 inline const Pairs& pairs() {
   static const Pairs NONE;
   if (!active()) return NONE;
-  static LF_TLS int seen = -1;
+  static LF_TLS long seen = -1;
   static LF_TLS Pairs held;
-  const int seg = M.at("batch.forcePairs").seg;
-  if (seen == seg) return held;
+  const long id = M.segs[M.at("batch.forcePairs").seg].id;
+  if (seen == id) return held;
+  seen = -1;          // (a job refused below leaves no half-read table behind)
   held = Pairs{};
 
   const float* pr = M.f("batch.forcePairs");
@@ -73,15 +73,14 @@ inline const Pairs& pairs() {
   const size_t n = M.len("batch.forcePairThreshold");
   if (M.len("batch.forcePairs") != 2 * n || M.len("batch.forcePairGroup") != n ||
       M.len("batch.forcePairNegation") != n) {
-    fprintf(stderr, "boltz2 force: the forced-constraint tables disagree on their length\n");
-    lfExit(1);
+    lfFailJob("boltz2 force: the forced-constraint tables disagree on their length");
   }
   const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
   for (size_t k = 0; k < n; ++k) {
     const long long ia = (long long)pr[2 * k], ib = (long long)pr[2 * k + 1], g = (long long)gr[k];
-    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots || g < 0) {
-      fprintf(stderr, "boltz2 force: pair %zu names atom slots %lld and %lld of %zu, group %lld\n", k, ia, ib, slots, g);
-      lfExit(1);
+    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots || g < 0 || (size_t)g >= n) {
+      lfFailJob("boltz2 force: pair " + std::to_string(k) + " names atom slots " + std::to_string(ia) + " and " + std::to_string(ib) +
+                " of " + std::to_string(slots) + ", group " + std::to_string(g));
     }
     held.a.push_back((int)ia);
     held.b.push_back((int)ib);
@@ -91,7 +90,7 @@ inline const Pairs& pairs() {
     held.groups = std::max(held.groups, (int)g + 1);
   }
   held.any = !held.a.empty();
-  seen = seg;
+  seen = id;
   printf("boltz2 force: %zu forced atom pair(s) in %d group(s) steered on the denoised estimate (num_gd_steps %d,"
          " interval %d, weight 1.0/0.5/0 and union_lambda 0->8 across the schedule)\n",
          held.a.size(), held.groups, GD_STEPS, GUIDANCE_INTERVAL);
@@ -114,6 +113,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   if (!p.any || step >= steps) return d;          // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
   if (!(w > 0)) return d;
+  for (size_t k = 0; k < p.a.size(); ++k)
+    if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
 
   const size_t n3 = atoms * 3, all3 = n3 * (size_t)ns, np = p.a.size();
   float* g = scratch<float>("sample.guided", all3);
