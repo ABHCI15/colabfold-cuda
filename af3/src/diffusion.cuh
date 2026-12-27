@@ -6545,9 +6545,9 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
   // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
-  // (from 64 tokens up, bio-rat's #779: it was 512)
+  // (64 is bio-rat's #779: other last digits below 512 tokens, off until its accuracy is checked)
 #ifndef LF_PAIR_MEGA_MIN
-#define LF_PAIR_MEGA_MIN 64
+#define LF_PAIR_MEGA_MIN 512
 #endif
   static const bool pairMegaOn = true;
   if (pairMegaOn && n >= LF_PAIR_MEGA_MIN && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
