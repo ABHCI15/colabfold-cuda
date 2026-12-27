@@ -2,6 +2,10 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include "confidence_output.cuh"
+#include <cctype>    // (isdigit, std::isfinite, strtod, strlen: doubleFlag and diffusionFlag below, which
+#include <cmath>     // tests/af3_sampler_validation_test.cpp compiles alone under LF_SAMPLER_OPTIONS_ONLY)
+#include <cstdlib>
+#include <cstring>
 #ifndef LF_SAMPLER_OPTIONS_ONLY
 #include <charconv>
 #include "matrixjson.cuh"
