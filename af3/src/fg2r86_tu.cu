@@ -392,12 +392,13 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     for (int et = 0; et < 4; ++et) {
       const int e = et * 8 + tig * 2;
       const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
-      if (q0 + r0 < n) bad |= !isfinite(f0.x) || !isfinite(f0.y);
-      if (q0 + r1 < n) bad |= !isfinite(f1.x) || !isfinite(f1.y);
       const float2 a = __half22float2(*reinterpret_cast<const half2*>(G + r0 * D + e));
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + r1 * D + e));
       const float y00 = f0.x * inv0 * sigmH(a.x), y01 = f0.y * inv0 * sigmH(a.y);
       const float y10 = f1.x * inv1 * sigmH(b2.x), y11 = f1.y * inv1 * sigmH(b2.y);
+      // (what is stored must be finite in 16 bits: 65,520 rounds up to Inf; a NaN fails the comparison too)
+      if (q0 + r0 < n) bad |= !(fabsf(y00) < 65520.f) || !(fabsf(y01) < 65520.f);
+      if (q0 + r1 < n) bad |= !(fabsf(y10) < 65520.f) || !(fabsf(y11) < 65520.f);
       if constexpr (std::is_same_v<OT, half>) {
         *reinterpret_cast<half2*>(Ys + (mt * 16 + g) * 40 + e)     = __floats2half2_rn(y00, y01);
         *reinterpret_cast<half2*>(Ys + (mt * 16 + g + 8) * 40 + e) = __floats2half2_rn(y10, y11);
