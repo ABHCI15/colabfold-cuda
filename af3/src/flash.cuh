@@ -2830,7 +2830,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 // 32-bit offsets below 1024 tokens. Make the head the low two bits of blockIdx.y so this
 // form has no runtime division, and reuse the sm_120 copy schedule and final tile.
 #ifndef LF_F8_SMALL_SM89
-#define LF_F8_SMALL_SM89 0
+#define LF_F8_SMALL_SM89 1
 #endif
 // flash8's one barrier per tile and staged 16-byte epilogue are standard on sm_120.
 // Keep the L40S on its original epilogue (the staged one slowed the trunk by 0.5-1%).
