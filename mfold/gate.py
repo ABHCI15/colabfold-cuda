@@ -4,7 +4,7 @@ torch.
 
     python3 mfold/gate.py [--write] [--only=<case or arm>] [--weights=<dir>] [--tmp=<dir>]
 
-Three arms:
+Four arms:
 
   contacts    the four cases in data/cases.jsonl, each scored against its ConFind contacts with MarinFold's own
               metric (precision in the top L/5, L/2 and L over pairs |i - j| >= 6, both truths), and held to its
@@ -12,6 +12,7 @@ Three arms:
               predicts noise fails even before a baseline exists.
   repeat      one case folded twice in two fresh processes: byte-identical scores. The port must not carry a seed,
               a clock or an address into its answer.
+  batch       an all-skipped batch fails, while a mixed batch writes the valid record.
   refusals    inputs the port must refuse by name - a sequence too short to hold a pair, one past contacts-v1's
               2000-index ring, an unknown flag, a missing weights directory.
 
@@ -173,6 +174,26 @@ def refusals_arm(seq, weights, tmp):
     return bad
 
 
+def batch_arm(weights, tmp):
+    bad = []
+    for label, extra in [("all-skipped", ""), ("mixed", ">valid\nACDEFGH\n")]:
+        out = os.path.join(tmp, label)
+        fasta = out + ".fa"
+        with open(fasta, "w") as f:
+            f.write(">short\nACD\n>six\nACDEFG\n" + extra)
+        cmd = [BINARY, "--batch=" + fasta, "--out=" + out]
+        if weights:
+            cmd.append("--weights=" + weights)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if label == "all-skipped":
+            if r.returncode != 1 or "--batch skipped all 2 records" not in r.stderr:
+                bad.append("batch: expected an all-skipped error (exit %d)" % r.returncode)
+        elif r.returncode or not all(os.path.isfile(os.path.join(out, "valid", name))
+                                     for name in ("contacts.json", "score.npy")):
+            bad.append("batch: valid record failed (exit %d): %s" % (r.returncode, r.stderr[-200:]))
+    return bad
+
+
 def read_baseline(path):
     try:
         with open(path) as f:
@@ -204,13 +225,13 @@ def write_baseline(path, base):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--write", action="store_true", help="re-record this machine's baseline")
-    p.add_argument("--only", help="one arm (contacts, repeat, refusals) or one case")
+    p.add_argument("--only", help="one arm (contacts, repeat, batch, refusals) or one case")
     p.add_argument("--weights", default="", help="the exported weights (default weights/mfold/ beside the binary)")
     p.add_argument("--tmp", default="/tmp/mfold-gate")
     a = p.parse_args()
     data = cases()
     selected = [c for c in data if a.only in (None, "contacts", c["case"])]
-    if a.only not in (None, "contacts", "repeat", "refusals") and not selected:
+    if a.only not in (None, "contacts", "repeat", "batch", "refusals") and not selected:
         sys.exit("unknown --only=%s" % a.only)
     if not data:
         sys.exit("no cases in %s" % CASES)
@@ -232,6 +253,10 @@ def main():
     if a.only in (None, "repeat"):
         print("repeat")
         bad += repeat_arm(data[0], a.weights, tmp)
+        ran += 1
+    if a.only in (None, "batch"):
+        print("batch")
+        bad += batch_arm(a.weights, tmp)
         ran += 1
     if a.only in (None, "refusals"):
         print("refusals")
