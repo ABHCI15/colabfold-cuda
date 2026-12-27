@@ -287,8 +287,7 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   std::error_code ec;
   std::filesystem::create_directories(out, ec);
   if (ec) { fprintf(stderr, "Error: cannot create %s: %s\n", out.c_str(), ec.message().c_str()); return 1; }
-  FILE* f = fopen((out + "/contacts.json").c_str(), "w");
-  if (!f) { fprintf(stderr, "Error: cannot write %s/contacts.json\n", out.c_str()); return 1; }
+  FILE* f = openOut(out + "/contacts.json", "w");
   fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
           jsonEscape(name).c_str(), L, MIN_SEP);
   fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble);
@@ -298,7 +297,7 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   for (size_t k = 0; k < pairs.size(); ++k)
     fprintf(f, "%s%.6g", k ? ", " : "", score[(size_t)pairs[k].first * L + pairs[k].second]);
   fprintf(f, "]}\n");
-  fclose(f);
+  closeOut(f, out + "/contacts.json");
   writeNpy(out + "/score.npy", score, {(size_t)L, (size_t)L});
 
   return 0;
