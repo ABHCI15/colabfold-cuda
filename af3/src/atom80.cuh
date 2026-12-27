@@ -1839,10 +1839,10 @@ inline void runFfnLn(float* act, const half* y, const float* gate, const float* 
 
 #if LF_ATOM_FEW12
   // an sm_120 under 114 SMs, atoms that leave SMs empty: atomfew12.cuh, one block an SM
-  if (!up && hasTr2 && !noRes && !raw && !out && !attOut && smallSm120()) {
+  if (!up && hasTr2 && !noRes && !raw && !out && !attOut && ccOf() == 120 && smallSm120()) {
     const int sms = tri90::smCount();
-    if (A <= 32 * sms) { launchFfnFew12<2>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
-    if (A <= 64 * sms) { launchFfnFew12<4>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+    if (A <= 32 * sms && fitsSmem((size_t)few12Smem<2>())) { launchFfnFew12<2>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+    if (A <= 64 * sms && fitsSmem((size_t)few12Smem<4>())) { launchFfnFew12<4>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
   }
 #endif
   if (noRes) {
