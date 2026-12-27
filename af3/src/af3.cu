@@ -740,7 +740,7 @@ static int foldMain(int argc, char** argv) {
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
   const bool loadEmbeddings = !loadPairPath.empty();
-  if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
+  if (mg::WORLD == 1 && !embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   const int pairCh = (int)M.meta("trunk.embedder.pairChannels");
   Trunk pairProbe{}; pairProbe.n = tokens; pairProbe.C = pairCh;
   const bool pairKeeps16 = !loadEmbeddings &&
@@ -787,7 +787,7 @@ static int foldMain(int argc, char** argv) {
                     "folds on. Prepare it again for this model\n");
     return 1;
   }
-  if (!openddeFits(tokens, fast)) return 1;
+  if (!embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
   // of them (the one with least room, so that every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
