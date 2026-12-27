@@ -44,7 +44,6 @@
 #endif
 #ifndef LF_GRIDIN16_80_STANDALONE
 #include <map>
-#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -790,13 +789,17 @@ inline bool allocHeldSlab(half*& p, size_t bytes, bool& fromPool) {
   ++MEM_GEN;
   cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
   if (e != cudaSuccess) {
+    if (e != cudaErrorMemoryAllocation) CK(e);
     cudaGetLastError();
     trimPool();
     e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
   }
   if (e == cudaSuccess) { fromPool = true; return true; }
+  if (e != cudaErrorMemoryAllocation) CK(e);
   cudaGetLastError();
-  if (keptMalloc(&p, bytes) == cudaSuccess) { fromPool = false; return true; }
+  e = keptMalloc(&p, bytes);
+  if (e == cudaSuccess) { fromPool = false; return true; }
+  if (e != cudaErrorMemoryAllocation) CK(e);
   cudaGetLastError();
   p = nullptr;
   return false;
@@ -1002,9 +1005,12 @@ inline void prepareModel() {
   struct Spec {
     const half *Wq, *Wk, *Wv, *Wg, *Wb;
     int C, Wd, heads;
+    const half** slot;
   };
   std::vector<Spec> specs;
-  std::set<GridKey> seen;
+  // Deduplicate directly into the eventual lookup map. Allocate every node before
+  // taking the GPU slab, so a host allocation failure cannot strand the slab.
+  decltype(GRID_CACHE.entries) entries;
   specs.reserve(targets.size());
   for (const Target& t : targets) {
     const half* Wq = Wh(t.pre + ".qProjection");
@@ -1017,7 +1023,8 @@ inline void prepareModel() {
       return;
     }
     GridKey key{Wq, Wk, Wv, Wg, Wb, t.C, t.Wd, t.heads};
-    if (seen.insert(key).second) specs.push_back({Wq, Wk, Wv, Wg, Wb, t.C, t.Wd, t.heads});
+    auto [it, inserted] = entries.emplace(key, nullptr);
+    if (inserted) specs.push_back({Wq, Wk, Wv, Wg, Wb, t.C, t.Wd, t.heads, &it->second});
   }
   if (specs.empty()) {
     GRID_CACHE.prepared = true;
@@ -1032,7 +1039,6 @@ inline void prepareModel() {
   half* slab = nullptr;
   bool fromPool = false;
   if (!allocHeldSlab(slab, totalBytes, fromPool)) {
-    cudaGetLastError();
     GRID_CACHE.decline();
     return;
   }
@@ -1052,9 +1058,10 @@ inline void prepareModel() {
       default: break;
     }
     CK(cudaGetLastError());  // (a launch that failed is a fault, not a full card)
-    GRID_CACHE.entries[GridKey{s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.C, s.Wd, s.heads}] = d;
+    *s.slot = d;  // std::map insertions keep earlier nodes in place
   }
   pdlMarkPack();
+  GRID_CACHE.entries.swap(entries);
   GRID_CACHE.slab = slab;
   GRID_CACHE.bytes = totalBytes;
   GRID_CACHE.fromPool = fromPool;
