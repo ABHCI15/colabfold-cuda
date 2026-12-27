@@ -13,6 +13,9 @@
 #ifndef LF_GRID_IN_P12_Q16
 #define LF_GRID_IN_P12_Q16 1
 #endif
+#ifndef LF_GRID_IN_P12_GATED_SM89
+#define LF_GRID_IN_P12_GATED_SM89 1
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
@@ -182,11 +185,14 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
 // 16-bit-query (Q16) 2-CTA/SM (48 KB) form for sm_120a / sm_121a: bit-exact to gridInK<128, 512, 8, bf16, 64, 1, 2, false, true, true>
 // (q16 uses 2 KB/warp = 16 KB swizzled Ys inside the same 48 KB = 3 * STAGE budget; supports chunked wlo == 0 && whi <= rows)
+template <bool WITH_GATE = false, bool Q8 = false>
 __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
-    int n, int row0, int rows, int wRows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
-  constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = 3 * WQ / NC;
+    int n, int row0, int rows, int wRows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s = 0.f) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_GRID_IN_P12_GATED_SM89 && __CUDA_ARCH__ == 890))
+  if constexpr (WITH_GATE && __CUDA_ARCH__ != 890) return;
+  if constexpr (!WITH_GATE && __CUDA_ARCH__ == 890) return;
+  constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = (WITH_GATE ? 4 : 3) * WQ / NC;
   const bool hasBias = bias != nullptr;
   const int items = CHUNKS + (hasBias ? 1 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
@@ -270,7 +276,26 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
           return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3) & 0xFFFFu;
         };
         const int cc = (j * NC) % WQ;
-        if (j * NC < WQ) {
+        if (Q8 && j * NC < WQ) {
+          auto e2q = [q8s](float a, float b) -> uint32_t {
+            half2 h = __floats2half2_rn(a, b);
+            const float2 x = __half22float2(h);
+            h = __floats2half2_rn(x.x * q8s, x.y * q8s);
+            return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3) & 0xFFFFu;
+          };
+#pragma unroll
+          for (int nt = 0; nt < NC / 8; ++nt) {
+            const int c = nt * 8 + tig * 2;
+            *reinterpret_cast<uint16_t*>(Ys + yAt8(g, c)) = (uint16_t)e2q(acc[nt][0], acc[nt][1]);
+            *reinterpret_cast<uint16_t*>(Ys + yAt8(g + 8, c)) = (uint16_t)e2q(acc[nt][2], acc[nt][3]);
+          }
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int r = i * 8 + g;
+            if (r < wlen) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out + (pos + r) * NQ) + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
+          }
+        } else if ((!Q8 && j * NC < WQ) || (WITH_GATE && j * NC >= 3 * WQ)) {
           const int r_base = lane >> 3, c_out = (lane & 7) * 8;
 #pragma unroll
           for (int nt = 0; nt < NC / 8; ++nt) {
@@ -282,7 +307,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
             const int r = i * 4 + r_base;
-            if (r < wlen) *reinterpret_cast<uint4*>(out + (pos + r) * NQ + cc + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
+            if (r < wlen) *reinterpret_cast<uint4*>(out + (pos + r) * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
           }
         } else if (j * NC < 2 * WQ) {
 #pragma unroll
@@ -367,7 +392,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 // tokens from which v is written transposed (vt8): gridInK's 240, where a grid row's last tile of 16 costs it less than the pass it saves. gridInPK pads
 // nothing and transposes on the way: from 96 (2-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
-inline int minTokens() { return ccMajor() == 12 && !lfmath::allowApprox() && (gemm16Sms() >= 150 || (gridQ8Built() && (ccOf() == 121 || gemm16Sms() < 114))) ? 96 : 240; }
+inline int minTokens() { return ((ccMajor() == 12 && (gemm16Sms() >= 150 || (gridQ8Built() && (ccOf() == 121 || gemm16Sms() < 114)))) || (LF_GRID_IN_P12_GATED_SM89 && ccOf() == 89 && gridQ8Built())) && !lfmath::allowApprox() ? 96 : 240; }
 #elif LF_GRID_IN_P12
 inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() && gridQ8Built() ? 96 : 240; }
 #else
@@ -385,13 +410,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     static LF_TLS int ptx16 = -1;
     if (ptx16 < 0) {
       if (capturingNow()) return false;
-      cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K)); ptx16 = a.ptxVersion;
-      if (ptx16 == 120 || ptx16 == 121) smemAttr(gridInP16K, SMEM);
+      cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K<false, false>)); ptx16 = a.ptxVersion;
+      if (ptx16 == 120 || ptx16 == 121) smemAttr((gridInP16K<false, false>), SMEM);
     }
     if (ptx16 != 120 && ptx16 != 121) return false;
     const unsigned g = (unsigned)(rows / n), wg = (unsigned)((whi < rows ? whi : rows) / n);
     const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
-    gridInP16K<<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
+    gridInP16K<false, false><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
       out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap);
     return true;
   }
@@ -413,5 +438,26 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   if (bias) go(std::true_type{}); else go(std::false_type{});
   return true;
 }
+#if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
+// Gated Q8+K8+VT8+G16 2-CTA/SM form for Ada (sm_89): bit-exact to gridInK<..., false, true, false> with q8s != 0
+inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
+                       const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs) {
+  if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+  if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
+  if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
+  static LF_TLS int ptxG = -1;
+  if (ptxG < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K<true, true>)); ptxG = a.ptxVersion;
+    if (ptxG >= 89) smemAttr((gridInP16K<true, true>), SMEM);
+  }
+  if (ptxG < 89) return false;
+  const unsigned g = (unsigned)(rows / n), wg = (unsigned)((whi < rows ? whi : rows) / n);
+  const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
+  gridInP16K<true, true><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
+    out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs);
+  return true;
+}
+#endif
 #endif
 }  // namespace gp12
