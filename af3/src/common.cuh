@@ -2888,7 +2888,7 @@ inline int i8TrimMode() {
   if (!lfmath::allowApprox2()) return 0;
   static const int m = [] {
     const char* e = getenv("AF3_I8_TRIM");
-    int v = e ? atoi(e) : 3;
+    int v = e ? atoi(e) : 2;   // (2 since 12-27: T = 3 lost .002 lDDT on natural 1,400-token inputs, T = 2 half of that at +.1..2 pct of the trunk)
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   return m;
@@ -2963,11 +2963,12 @@ __device__ __forceinline__ float lnS(float v) {
   else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
 }
 // (#1163) 8a2 QKV8 analytic scaled truncation on E4M3 Q/K/V at toutGin90K / goutgGin90K (1-op mask + hoisted prescale):
-// mode 1 (default): Q=E4M1 (1.14x & 0xfc), K=E4M2 (1.045x & 0xfe), V=E4M0 (1.33x & 0xf8);
-// mode 2: Q=E4M1, K=E4M2, V=E4M1 (1.14x & 0xfc); mode 3: Q=E4M1, K=E4M1, V=E4M1; mode 0: off.
+// mode 1: Q=E4M1 (1.14x & 0xfc), K=E4M2 (1.045x & 0xfe), V=E4M0 (1.33x & 0xf8);
+// mode 2: Q=E4M1, K=E4M2, V=E4M1 (1.14x & 0xfc); mode 3: Q=E4M1, K=E4M1, V=E4M1;
+// mode 4 (default: Q2K2V1, -.0001 in isolation at T=0 at natural 1,400; one K or one Q bit cures mode 1's -.0014): Q=E4M2, K=E4M2, V=E4M1; mode 5: Q=E4M2, K=E4M2, V=E4M0; mode 6: Q=E4M1, K=E4M3, V=E4M1; mode 0: off.
 // Per-row raw nonfinite check on sa/va/invA routes NaN/Inf to pvOvf so truncation cannot hide invalid inputs.
 inline uint8_t kvRnd8Mode(int n) {
-  static const int mode = getenv("AF3_KVRND8") ? std::clamp(atoi(getenv("AF3_KVRND8")), 0, 3) : 1;
+  static const int mode = getenv("AF3_KVRND8") ? std::clamp(atoi(getenv("AF3_KVRND8")), 0, 6) : 4;
   static const int minL = getenv("AF3_KVRND8_MIN") ? atoi(getenv("AF3_KVRND8_MIN")) : 577;
   static const bool pvOff = (getenv("AF3_FL_PV_HACC") && !atoi(getenv("AF3_FL_PV_HACC")));
   return (mode > 0 && !pvOff && n >= minL && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? (uint8_t)mode : 0u;

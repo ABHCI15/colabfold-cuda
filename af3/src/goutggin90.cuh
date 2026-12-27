@@ -953,11 +953,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
         if constexpr (blk == 0 || blk == 1) {
           const uint8_t kr = p.kvrnd8;
-          const float krSc = (kr == 0u) ? 1.f
-                           : (blk == 0) ? 1.14f
-                                        : (kr == 3u ? 1.14f : 1.045f);
-          const uint16_t krMask = (kr == 0u) ? (uint16_t)0xffffu
-                                : (blk == 0) ? (uint16_t)0xfcfcu
+          const float krSc = (kr == 0u || (blk == 1 && kr == 6u)) ? 1.f
+                             : (blk == 0) ? (kr == 4u || kr == 5u ? 1.045f : 1.14f)
+                                          : (kr == 3u ? 1.14f : 1.045f);
+          const uint16_t krMask = (kr == 0u || (blk == 1 && kr == 6u)) ? (uint16_t)0xffffu
+                                  : (blk == 0) ? (kr == 4u || kr == 5u ? (uint16_t)0xfefeu : (uint16_t)0xfcfcu)
                                              : (kr == 3u ? (uint16_t)0xfcfcu : (uint16_t)0xfefeu);
           const float mSc = ((blk == 1) ? 4.f : p.q8s) * krSc;
           const float sA0 = invA * (sQkvSc[4 * blk + 0] * mSc), sB0 = invB * (sQkvSc[4 * blk + 0] * mSc);
@@ -1052,8 +1052,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           const bool v8Direct = !EDGE && (p.v8t && p.v8only);
           if (v8Direct) {
             const uint8_t kr = p.kvrnd8;
-            const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u ? 1.33f : 1.14f));
-            const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
+            const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
+            const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
             const uint32_t ysA = su(Ys);
 #pragma unroll
             for (int grp = 0; grp < 4; ++grp) {
@@ -1792,7 +1792,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
         // !K8 (16a2 HACC16) or K8 EDGE/!v8t fallback for blk == 2
-        // (#1170: 1-op scaled truncation for KVRND16: K7 & 0xff80ff80 with KSHIFT=21, V8/Q8 & 0xff00ff00 with 1.09039x)
+        // (#1170: 1-op scaled truncation for KVRND16: K6 & 0xffc0ffc0 with KSHIFT=21.5 (step 1, a cell centred on K = 0; 7 bits at 21 lost .0025 lDDT at natural 1,400), V8/Q8 & 0xff00ff00 with 1.09039x)
         const bool qh = !K8 && blk == 0 && p.qhs > 0.f;
         const float qhsEff = (!K8 && KVRND) ? (p.qhs * 1.09039f) : p.qhs;
         const uint32_t qhsH = qh ? packH(qhsEff, qhsEff) : 0x3c003c00u;
@@ -1805,7 +1805,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if constexpr (!K8 && KVRND) return w & 0xff00ff00u;
             return w;
           } else if constexpr (blk == 1) {
-            if constexpr (!K8 && KVRND) return w & 0xff80ff80u;
+            if constexpr (!K8 && KVRND) return w & 0xffc0ffc0u;
             else return w;
           } else {
             if (vsOn) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
@@ -2063,7 +2063,7 @@ inline float qkvKShift(int n, bool haccPlan) {
   // five ligand complexes of 1,136..1,327 tokens tried ran their first pass AND then the whole trunk again (GH200 16a2, one seed, R10 S5,
   // total 8.7..17.5 s -> 6.0..8.6 s with c = 4, 0 redos; the shift itself is worth ~0.4% of the trunk). fl90::KSHIFT_SMALL, by the driver
   // (#1170, ChatGPT: with 1-AND K7 truncation, c=21 gives identical centered values up to a softmax-cancelling -2 offset with 27% fewer bit toggles)
-  const float bigEff = setBig ? big : (kvRnd16On(n) ? 21.f : 22.f);
+  const float bigEff = setBig ? big : (kvRnd16On(n) ? 21.5f : 22.f);
   return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan && !fl90::KSHIFT_SMALL ? bigEff : c16)) * (1.f / 32.f);
 }
 // V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the

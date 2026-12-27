@@ -1724,11 +1724,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           }
           if constexpr (blk == 0 || blk == 1) {
             const uint8_t kr = p.kvrnd8;
-            const float krSc = (kr == 0u) ? 1.f
-                             : (blk == 0) ? 1.14f
+            const float krSc = (kr == 0u || (blk == 1 && kr == 6u)) ? 1.f
+                             : (blk == 0) ? (kr == 4u || kr == 5u ? 1.045f : 1.14f)
                                           : (kr == 3u ? 1.14f : 1.045f);
-            const uint16_t krMask = (kr == 0u) ? (uint16_t)0xffffu
-                                  : (blk == 0) ? (uint16_t)0xfcfcu
+            const uint16_t krMask = (kr == 0u || (blk == 1 && kr == 6u)) ? (uint16_t)0xffffu
+                                  : (blk == 0) ? (kr == 4u || kr == 5u ? (uint16_t)0xfefeu : (uint16_t)0xfcfcu)
                                                : (kr == 3u ? (uint16_t)0xfcfcu : (uint16_t)0xfefeu);
             const float mSc = ((blk == 1) ? 4.f : p.q8s) * krSc;
             const float sA0 = invA * (sQkvSc[4 * blk + 0] * mSc), sB0 = invB * (sQkvSc[4 * blk + 0] * mSc);
@@ -1806,8 +1806,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             // blk == 2 (V): V8ONLY uses 1-PRMT 0x5140 + stmatrix.x4.trans; fallback f16 V for non-v8only (e.g. L=200)
             if (sV8t && !isEdge && sV8only) {
               const uint8_t kr = p.kvrnd8;
-              const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u ? 1.33f : 1.14f));
-              const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
+              const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
+              const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
               const uint32_t ysA = su(Ys);
 #pragma unroll
               for (int grp = 0; grp < 4; ++grp) {
@@ -2145,7 +2145,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           }
         }
         // f16 path (16a2 Q/K/V, or 8a2 V without v8only e.g. L=200)
-        // (#1170: 1-op scaled truncation for KVRND16: K7 & 0xff80ff80 with KSHIFT=21, V8/Q8 & 0xff00ff00 with 1.09039x)
+        // (#1170: 1-op scaled truncation for KVRND16: K6 & 0xffc0ffc0 with KSHIFT=21.5 (step 1, a cell centred on K = 0; 7 bits at 21 lost .0025 lDDT at natural 1,400), V8/Q8 & 0xff00ff00 with 1.09039x)
         const float vs = blk == 2 ? (p.vs * ((KVRND && !K8) ? 1.09039f : 1.f)) : 1.f;
         const bool scaleV = (blk == 2 && vs != 1.f);
         const uint32_t vsH = scaleV ? packH(vs, vs) : 0x3c003c00u;
@@ -2155,7 +2155,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         auto xformW = [&](uint32_t w) -> uint32_t {
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
-          if constexpr (KVRND && !K8 && blk == 1) return w & 0xff80ff80u;
+          if constexpr (KVRND && !K8 && blk == 1) return w & 0xffc0ffc0u;
           else if constexpr (KVRND && !K8 && blk == 2) return w & 0xff00ff00u;
           else if constexpr (KVRND && !K8 && blk == 0) return w & 0xff00ff00u;
           else return w;
