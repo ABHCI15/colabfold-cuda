@@ -26,16 +26,26 @@ run() {
 }
 # the builds run --jobs=<n> at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
-BL=$(mktemp -d)
+BL=$(mktemp -d) || exit 1
+build_logs=()
 build() {
   local out=$1; shift
+  local log="$BL/${out##*/}.log"
+  build_logs+=("$log")
   while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
   rm -f "$out"   # (a failed build must not leave a stale binary for the runs)
-  ( $NV "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$BL/$(basename "$out").log" 2>&1 ) &
+  # wait -n may reap this job before built(). Only a successful compiler writes the marker.
+  ( $NV "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
 }
 built() {   # every build finished, its errors printed
   wait
-  for f in "$BL"/*.log; do grep -i -B1 -A3 " error" "$f" && { echo "  (in $(basename "$f" .log))"; fail=1; }; done
+  local f
+  for f in "${build_logs[@]}"; do
+    [ -f "$f.ok" ] && continue
+    echo "FAILED to build $(basename "$f" .log)" >&2
+    cat "$f" >&2
+    fail=1
+  done
   rm -rf "$BL"
 }
 build grad/test-flash -O1 grad/test_flash.cu
