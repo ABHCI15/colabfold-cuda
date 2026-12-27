@@ -10,6 +10,18 @@
 #include "common.cuh"
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
+#include "gout_trans8h_ada.h"
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+namespace gout_trans8h_ada {
+struct FuseState {
+  bool want = false; size_t doneRows = 0;
+  const float* lnScale = nullptr; const float* lnOffset = nullptr;
+  const __nv_fp8_e4m3* W1t = nullptr; const half* W2h = nullptr;
+  int I = 0; float s1 = 0.f; unsigned* pvOvf = nullptr;
+};
+inline LF_TLS FuseState FUSE;
+}  // namespace gout_trans8h_ada
+#endif
 
 // a device's shared memory an SM, bytes
 inline int maxSharedPerSm() {
@@ -3556,9 +3568,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             && !go12::GATE_OUT12.att
 #endif
         ) {
-          if (!tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+          if (tr && C == 128 && Wd == 128 && !g128I8 && gout_trans8h_ada::FUSE.want) {
+            const half* Wout = Wh(pre + ".outputProjection");
+            if ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)pair | (uintptr_t)gout_trans8h_ada::FUSE.W1t | (uintptr_t)gout_trans8h_ada::FUSE.W2h) & 15) == 0 &&
+                (!outBias || ((uintptr_t)outBias & 15) == 0)) {
+              gout_trans8h_ada::launch(gathered, Wout, outBias, pair,
+                                       gout_trans8h_ada::FUSE.lnScale, gout_trans8h_ada::FUSE.lnOffset,
+                                       gout_trans8h_ada::FUSE.W1t, gout_trans8h_ada::FUSE.W2h,
+                                       n, r0, rows, gout_trans8h_ada::FUSE.I, gout_trans8h_ada::FUSE.s1,
+                                       gout_trans8h_ada::FUSE.pvOvf, STREAM);
+              gout_trans8h_ada::FUSE.doneRows += rows * (size_t)n;
+              outFused80 = true;
+            }
+          }
+#endif
+          if (!outFused80 && !tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
-          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
+          else if (!outFused80 && tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
             const int cc = ccOf();
             if (LF_TRANS_HEADS && LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 &&
                 pairfuse80::FUSE_TRANS.doneRows == 0 && !pairfuse80::FUSE_TRANS.hOut &&
@@ -4729,6 +4756,27 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                      Wh(trP + ".transition1"), Wh(trP + ".transition2"), I };
         }
       }
+#if LF_GOUT_TRANS8H_ADA && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      if (!pairfuse80::FUSE_TRANS.want && ccOf() == 89 && PAIR16 && C == 128 && heads * D == 128 &&
+          lfmath::allowApprox() && LF_HACC_SM89 && f8a::on() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
+          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
+          fitsSmem(gout_trans8h_ada::SMEM) &&
+          (!smallSetsCard() || ((size_t)n * n + 63) / 64 > (size_t)pairfuse80::smCount())) {
+        static LF_TLS int readyGta = -1;
+        if (readyGta < 0 && !capturingNow()) readyGta = gout_trans8h_ada::ready() ? 1 : 0;
+        const size_t w1Len = lenW(trP + ".transition1");
+        const int I = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+        const std::string w1Key = trP + ".transition1#8";
+        if (readyGta == 1 && I > 0 && (I % 32 == 0) && !(capturingNow() && f8a::cache().find(w1Key) == f8a::cache().end())) {
+          if (unsigned* ovf = f8a::pvHaccAcquire()) {
+            const f8a::E4& w1 = f8a::weight(w1Key, Wh(trP + ".transition1"), C, 2 * I);
+            gout_trans8h_ada::FUSE = { true, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
+                                       w1.wt, Wh(trP + ".transition2"), I, w1.inv / f8a::XN_SCALE_H, ovf };
+          }
+        }
+      }
+#endif
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
     gout90::FUSE_GIN = {};
@@ -4741,6 +4789,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (transDone80 && pairfuse80::FUSE_TRANS.hOut) TRANS_HEADS.made = true;
     transDone = transDone || transDone80;
     pairfuse80::FUSE_TRANS = {};
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+    const bool transDoneAda8h = gout_trans8h_ada::FUSE.doneRows == (size_t)n * n;
+    if (gout_trans8h_ada::FUSE.doneRows && !transDoneAda8h) { fprintf(stderr, "pairUpdates: partial goutTrans8hAda fusion\n"); lfExit(1); }
+    transDone = transDone || transDoneAda8h;
+    gout_trans8h_ada::FUSE = {};
+#endif
     if (releaseBetween) releaseScratch({ "grid." });
   }
   if (!transDone) {

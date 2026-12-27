@@ -3804,6 +3804,29 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 #endif
 inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (ccOf() == 89 ? LF_FLASH8_SPEC_SM89 : 1024)); }
 #include "f8l2.h"
+#include "flash8_ada.h"
+#if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
+inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                                half* out, int n, int NK, int heads, size_t rows, const float* qBias,
+                                bool useSpec, bool nogate, bool q8, int sw) {
+  if (ccOf() != 89 || gemm16Sms() <= 70 || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
+    return false;
+  const int q64 = (n + 63) >> 6;
+  if (n < 768 || ((q64 & 1) && n < 800)) return false;
+  if ((stride & 7) != 0 || (NK & 63) != 0) return false;
+  if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+  if (((rows + flash8_ada::RR_FP32 - 1) / flash8_ada::RR_FP32) * (size_t)heads > 65535) return false;
+  if (!fitsSmem(flash8_ada::SMEM_FP32)) return false;
+  static LF_TLS int state = -1;
+  if (state < 0) {
+    if (capturingNow()) return false;
+    state = flash8_ada::readyFp32() ? 1 : 0;
+  }
+  if (!state) return false;
+  flash8_ada::launchFp32(useSpec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
+  return true;
+}
+#endif
 #if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                             half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
@@ -3863,6 +3886,22 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     const bool nogate = false;
 #endif
     if (!q8 && flash8L2Sm12Try(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, useSpec, nogate, sw)) {
+#if LF_GATE_OUT_SM12
+      if (nogate) go12::GATE_OUT12.att = true;
+#endif
+      return;
+    }
+  }
+#endif
+#if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
+  {
+    const bool useSpec = flash8Spec(spec, n);
+#if LF_GATE_OUT_SM12
+    const bool nogate = go12::GATE_OUT12.in;
+#else
+    const bool nogate = false;
+#endif
+    if (flash8AdaBfwFp32Try(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, qBias, useSpec, nogate, q8, sw)) {
 #if LF_GATE_OUT_SM12
       if (nogate) go12::GATE_OUT12.att = true;
 #endif
@@ -3989,6 +4028,28 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
+#if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
+  if (ccOf() == 89 && gemm16Sms() > 70 && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
+    const int q64 = (n + 63) >> 6;
+    if (n >= 768 && ((q64 & 1) == 0 || n >= 800) &&
+        (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
+      static LF_TLS int stateH = -1;
+      if (stateH < 0 && !capturingNow()) stateH = flash8_ada::readyH16() ? 1 : 0;
+      if (stateH == 1) {
+#if LF_GATE_OUT_SM12
+        const bool ng = go12::GATE_OUT12.in;
+#else
+        const bool ng = false;
+#endif
+        flash8_ada::launchH16(ng, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw12, ovf12, STREAM);
+#if LF_GATE_OUT_SM12
+        if (ng) go12::GATE_OUT12.att = true;
+#endif
+        return true;
+      }
+    }
+  }
+#endif
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) {            // (go12: no gate quarter was written - the same kernel, ungated)
     if (q8) flash8hSm12K<W12, MT12, RR12, 2, true, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
