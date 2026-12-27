@@ -149,6 +149,163 @@ __global__ void attentionBiasK(float* bias, const int* sameParent, const int* tw
            + bType[type[ij]];
 }
 
+#if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
+// Pre-folded identity-added expander role-pair weights: W_k' = P16(W_k + I), built once at model load
+// (and rebuilt automatically after any FORGET_HOOKS clear) so x + x @ W_k == x @ W_k' with zero lazy packing.
+__global__ void foldIdentityBf16K(const float* __restrict__ w, P16* __restrict__ out, int K, int C) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t cc = (size_t)C * (size_t)C;
+  if (t >= (size_t)K * cc) return;
+  const size_t rem = t % cc;
+  const int r = (int)(rem / (size_t)C), c = (int)(rem % (size_t)C);
+  out[t] = f1p(w[t] + (r == c ? 1.f : 0.f));
+}
+
+template <class SrcPT>
+__global__ void gatherRoleBlockK(const float* __restrict__ pair, const int* __restrict__ toks,
+                                 const int* __restrict__ parent, P16* __restrict__ out,
+                                 int startA, int startB, int nB, size_t off, int nRes, int C, size_t cnt) {
+  if ((C & 3) == 0) {
+    const size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t4 >= cnt * c4) return;
+    const size_t r = t4 / c4;
+    const int c = (int)(t4 % c4) << 2;
+    const size_t idx = off + r;
+    const int ia = (int)(idx / (size_t)nB), ib = (int)(idx - (size_t)ia * (size_t)nB);
+    const int i = toks[startA + ia], j = toks[startB + ib];
+    const size_t srcOff = ((size_t)parent[i] * (size_t)nRes + (size_t)parent[j]) * (size_t)C + (size_t)c;
+    if constexpr (std::is_same_v<SrcPT, P16>) {
+      reinterpret_cast<uint2*>(out)[t4] = *reinterpret_cast<const uint2*>(reinterpret_cast<const P16*>(pair) + srcOff);
+    } else {
+      const float4 v = *reinterpret_cast<const float4*>(pair + srcOff);
+      const P162 lo = f2p(v.x, v.y), hi = f2p(v.z, v.w);
+      uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&lo); u.y = *reinterpret_cast<const uint32_t*>(&hi);
+      reinterpret_cast<uint2*>(out)[t4] = u;
+    }
+    return;
+  }
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= cnt * (size_t)C) return;
+  const size_t r = t / (size_t)C;
+  const int c = (int)(t % (size_t)C);
+  const size_t idx = off + r;
+  const int ia = (int)(idx / (size_t)nB), ib = (int)(idx - (size_t)ia * (size_t)nB);
+  const int i = toks[startA + ia], j = toks[startB + ib];
+  const size_t srcOff = ((size_t)parent[i] * (size_t)nRes + (size_t)parent[j]) * (size_t)C + (size_t)c;
+  out[t] = f1p(pairLd<SrcPT>(pair, srcOff));
+}
+
+__global__ void scatterRoleBlockK(P16* __restrict__ pair, const P16* __restrict__ projected,
+                                  const int* __restrict__ toks, int startA, int startB, int nB, size_t off,
+                                  const int* __restrict__ sameParent, const int* __restrict__ twin,
+                                  const int* __restrict__ prev, const int* __restrict__ next,
+                                  const int* __restrict__ type,
+                                  const float* __restrict__ eSame, const float* __restrict__ eTwin,
+                                  const float* __restrict__ ePrev, const float* __restrict__ eNext,
+                                  const float* __restrict__ eType, int n, int C, size_t cnt) {
+  if ((C & 3) == 0) {
+    const size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t4 >= cnt * c4) return;
+    const size_t r = t4 / c4;
+    const int c = (int)(t4 % c4) << 2;
+    const size_t idx = off + r;
+    const int ia = (int)(idx / (size_t)nB), ib = (int)(idx - (size_t)ia * (size_t)nB);
+    const int i = toks[startA + ia], j = toks[startB + ib];
+    const size_t ij = (size_t)i * (size_t)n + (size_t)j;
+    const uint2 pu = reinterpret_cast<const uint2*>(projected)[t4];
+    const float2 p01 = p2f(*reinterpret_cast<const P162*>(&pu.x));
+    const float2 p23 = p2f(*reinterpret_cast<const P162*>(&pu.y));
+    const float4 es = *reinterpret_cast<const float4*>(eSame + (size_t)sameParent[ij] * (size_t)C + (size_t)c);
+    const float4 et = *reinterpret_cast<const float4*>(eTwin + (size_t)twin[ij] * (size_t)C + (size_t)c);
+    const float4 ep = *reinterpret_cast<const float4*>(ePrev + (size_t)prev[ij] * (size_t)C + (size_t)c);
+    const float4 en = *reinterpret_cast<const float4*>(eNext + (size_t)next[ij] * (size_t)C + (size_t)c);
+    const float4 ey = *reinterpret_cast<const float4*>(eType + (size_t)type[ij] * (size_t)C + (size_t)c);
+    const P162 lo = f2p(p01.x + es.x + et.x + ep.x + en.x + ey.x, p01.y + es.y + et.y + ep.y + en.y + ey.y);
+    const P162 hi = f2p(p23.x + es.z + et.z + ep.z + en.z + ey.z, p23.y + es.w + et.w + ep.w + en.w + ey.w);
+    uint2 w; w.x = *reinterpret_cast<const uint32_t*>(&lo); w.y = *reinterpret_cast<const uint32_t*>(&hi);
+    *reinterpret_cast<uint2*>(pair + ij * (size_t)C + (size_t)c) = w;
+    return;
+  }
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= cnt * (size_t)C) return;
+  const size_t r = t / (size_t)C;
+  const int c = (int)(t % (size_t)C);
+  const size_t idx = off + r;
+  const int ia = (int)(idx / (size_t)nB), ib = (int)(idx - (size_t)ia * (size_t)nB);
+  const int i = toks[startA + ia], j = toks[startB + ib];
+  const size_t ij = (size_t)i * (size_t)n + (size_t)j;
+  pair[ij * (size_t)C + (size_t)c] = f1p(p1f(projected[t]) + eSame[(size_t)sameParent[ij] * C + c]
+      + eTwin[(size_t)twin[ij] * C + c] + ePrev[(size_t)prev[ij] * C + c]
+      + eNext[(size_t)next[ij] * C + c] + eType[(size_t)type[ij] * C + c]);
+}
+
+namespace structfast {
+
+struct State {
+  bool prepared = false;
+  bool hooked = false;
+  P16* wPlusI = nullptr;
+  const float* srcW = nullptr;
+  int C = 0;
+};
+
+inline State& state() {
+  static LF_TLS State s;
+  return s;
+}
+
+inline void clearCache() {
+  State& s = state();
+  CaptureRelaxed scope;
+  if (s.wPlusI) CK(lfFree(s.wPlusI));
+  s.wPlusI = nullptr;
+  s.srcW = nullptr;
+  s.C = 0;
+  s.prepared = false;
+}
+
+// Pre-build W_k' = BF16(W_k + I) for all 49 role-pair expander matrices ONCE at model load (outside capture),
+// and repeat automatically before a fold after any FORGET_HOOKS clear.
+inline void prepareModel() {
+  State& s = state();
+  if (!s.hooked) {
+    FORGET_HOOKS.push_back([] { clearCache(); });
+    s.hooked = true;
+  }
+  if (s.prepared) return;
+  if (capturingNow()) return;
+  if (!bf16Tensor() || !M.flag("trunk.dialect.structuralTokens")) return;
+  if (!hasW("expander.pairBlockProj") || !M.has("expander.pairChannels") || !M.has("expander.roles")) return;
+  const int C = (int)M.meta("expander.pairChannels");
+  if ((int)M.meta("expander.roles") != DDE_ROLES || C <= 0) return;
+  constexpr int K = DDE_ROLES * DDE_ROLES;
+  const size_t total = (size_t)K * (size_t)C * (size_t)C;
+  if (lenW("expander.pairBlockProj") != total) return;
+  const float* srcW = W("expander.pairBlockProj");
+  if (!srcW) return;
+  if (!roomFor(total * sizeof(P16))) return;
+  P16* wPlusI = nullptr;
+  if (keptMalloc(&wPlusI, total * sizeof(P16)) != cudaSuccess) {
+    cudaGetLastError();
+    clearCache();
+    return;
+  }
+  foldIdentityBf16K<<<blocks(total), 256, 0, STREAM>>>(srcW, wPlusI, K, C);
+  s.wPlusI = wPlusI;
+  s.srcW = srcW;
+  s.C = C;
+  s.prepared = true;
+}
+
+inline const P16* weightsFor(const float* srcW, int C) {
+  const State& s = state();
+  if (!s.prepared || !s.wPlusI || s.C != C || s.srcW != srcW) return nullptr;
+  return s.wPlusI;
+}
+
+}  // namespace structfast
+#endif
+
 // The expander and the refiner. Reads the residue batch (call before swapBatch).
 // parkTrunk: the residue trunk's pair (parkBytes long) - read by the expander alone. The refiner, the diffusion and the
 // sampler run on the structural pair, and the confidence head (af3.cu) brings it back where it finds it parked
@@ -194,12 +351,6 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   singleStructK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(s.single, ps, proj, role, W(E + "singleRoleEmbedding"), n, Cs);
   structuralTap("expander.targetFeat", s.targetFeat, n, F);
   structuralTap("expander.single", s.single, n, Cs);
-  // the pair: each structural pair through the matrix its two roles name (49 of them), as one
-  // GEMM per matrix over the pairs sorted by it
-  int* dOrder = scratch<int>("st.order", pairs);
-  int* dTable = scratch<int>("st.table", table.size());
-  CK(cudaMemcpyAsync(dTable, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  pairOrderK<<<blocks(pairs), 256, 0, STREAM>>>(dOrder, role, dTable + DDE_ROLES + NK + 1, dTable, dTable + DDE_ROLES, n);
   if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); lfExit(1); }
   // the structural pair in bf16 on the fast path, as the trunk's (PAIR16): half the bytes of the stage's largest tensor -
   // 18 GB of 36 at 4,204 structural tokens (OpenDDE-v2's CASP17 9yrq) - and the refiner's blocks on their bf16 forms
@@ -207,6 +358,109 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   s.pair = dalloc(fast ? (pairs * C + 1) / 2 : pairs * C);
   const int *sp = Idev("structural.sameParent"), *tw = Idev("structural.twin"), *pv = Idev("structural.prevBackbone"),
             *nx = Idev("structural.nextBackbone"), *ty = Idev("structural.rolePairType");
+#if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
+  const bool trunkPair16 = fast && TRUNK_PAIR16;
+  bool fastExpandDone = false;
+  if (fast && bf16Tensor()) {
+    const P16* wPlusI = structfast::weightsFor(W(E + "pairBlockProj"), C);
+    if (wPlusI) {
+      // O(n) 7-bucket role grouping -> Cartesian (rA, rB) blocks: zero O(n^2) sort, zero dOrder,
+      // <= 256 MB BF16 scratch (down from 12.3 GB FP32 at 1,000 residues), BF16 TC GEMM with folded W_k + I.
+      int roleStart[DDE_ROLES + 1] = {};
+      for (int r = 0; r < DDE_ROLES; ++r) roleStart[r + 1] = roleStart[r] + count[r];
+      std::vector<int> toks(n);
+      for (int i = 0; i < n; ++i) toks[roleStart[hr[i]] + rank[i]] = i;
+      int* dToks = scratch<int>("st.toks", n);
+      CK(cudaMemcpyAsync(dToks, toks.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      size_t maxBlock = 0;
+      for (int rA = 0; rA < DDE_ROLES; ++rA)
+        for (int rB = 0; rB < DDE_ROLES; ++rB)
+          maxBlock = std::max(maxBlock, (size_t)count[rA] * (size_t)count[rB]);
+      constexpr size_t EXP_CHUNK_ELEMS = (size_t)64 << 20;  // 128 MB per BF16 buffer (256 MB total)
+      const size_t per = std::max<size_t>(1, std::min(maxBlock, std::max<size_t>(1, EXP_CHUNK_ELEMS / (size_t)C)));
+      P16* gathered = scratch<P16>("st.gathered16", per * (size_t)C);
+      P16* projected = scratch<P16>("st.projected16", per * (size_t)C);
+      const float one = 1.f, zero = 0.f;
+      const float *eSame = W(E + "sameParentEmbedding"), *eTwin = W(E + "sameResidueTwinEmbedding"),
+                  *ePrev = W(E + "prevBbChainEmbedding"), *eNext = W(E + "nextBbChainEmbedding"),
+                  *eType = W(E + "rolePairTypeEmbedding");
+      for (int rA = 0; rA < DDE_ROLES; ++rA) {
+        const int nA = count[rA];
+        if (!nA) continue;
+        for (int rB = 0; rB < DDE_ROLES; ++rB) {
+          const int nB = count[rB];
+          if (!nB) continue;
+          const int k = rA * DDE_ROLES + rB;
+          const size_t cntTot = (size_t)nA * (size_t)nB;
+          for (size_t off = 0; off < cntTot; off += per) {
+            const size_t cnt = std::min(per, cntTot - off);
+            const size_t grid = (C & 3) == 0 ? (cnt * (size_t)(C >> 2)) : (cnt * (size_t)C);
+            if (trunkPair16)
+              gatherRoleBlockK<P16><<<blocks(grid), 256, 0, STREAM>>>(trunkPair, dToks, parent, gathered, roleStart[rA], roleStart[rB], nB, off, nRes, C, cnt);
+            else
+              gatherRoleBlockK<float><<<blocks(grid), 256, 0, STREAM>>>(trunkPair, dToks, parent, gathered, roleStart[rA], roleStart[rB], nB, off, nRes, C, cnt);
+            CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)cnt, C, &one,
+                            wPlusI + (size_t)k * (size_t)C * (size_t)C, CUDA_R_16BF, C,
+                            gathered, CUDA_R_16BF, C, &zero, projected, CUDA_R_16BF, C,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            scatterRoleBlockK<<<blocks(grid), 256, 0, STREAM>>>(
+                reinterpret_cast<P16*>(s.pair), projected, dToks, roleStart[rA], roleStart[rB], nB, off,
+                sp, tw, pv, nx, ty, eSame, eTwin, ePrev, eNext, eType, n, C, cnt);
+          }
+        }
+      }
+      releaseScratch({ "st.gathered16", "st.projected16", "st.toks" });
+      fastExpandDone = true;
+    }
+  }
+  if (!fastExpandDone) {
+    const float* tp32 = trunkPair;
+    float* tmpTp32 = nullptr;
+    if (trunkPair16) {
+      const size_t tc = (size_t)nRes * (size_t)nRes * (size_t)C;
+      tmpTp32 = dalloc(tc);
+      fromBf16K<<<blocks(tc), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(trunkPair), tmpTp32, tc);
+      tp32 = tmpTp32;
+    }
+    int* dOrder = scratch<int>("st.order", pairs);
+    int* dTable = scratch<int>("st.table", table.size());
+    CK(cudaMemcpyAsync(dTable, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    pairOrderK<<<blocks(pairs), 256, 0, STREAM>>>(dOrder, role, dTable + DDE_ROLES + NK + 1, dTable, dTable + DDE_ROLES, n);
+    const size_t per = lever("struct.whole", 2 * pairs * C * 4) ? pairs : std::max<size_t>(1, CHUNK / C);
+    float* gathered = scratch<float>("st.gathered", per * C);
+    float* projected = scratch<float>("st.projected", per * C);
+    for (size_t a = 0; a < pairs; a += per) {
+      size_t cnt = std::min(per, pairs - a);
+      gatherPairSortedK<<<blocks((C & 3) == 0 ? (cnt * (C >> 2)) : (cnt * C)), 256, 0, STREAM>>>(tp32, dOrder + a, parent, gathered, n, nRes, C, cnt);
+      for (int k = 0; k < DDE_ROLES * DDE_ROLES; ++k) {
+        size_t lo = std::max<size_t>(start[k], a), hi = std::min<size_t>(start[k + 1], a + cnt);
+        if (lo >= hi) continue;
+        std::string w = E + "pairBlockProj#" + std::to_string(k);
+        if (!WF.count(w)) viewWeight(w, W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
+        linear<float, float>(gathered + (lo - a) * C, projected + (lo - a) * C, hi - lo, C, C, w);
+      }
+      auto scatter = [&](auto* out) {
+        scatterPairK<<<blocks((C & 3) == 0 ? (cnt * (C >> 2)) : (cnt * C)), 256, 0, STREAM>>>(out, gathered, projected, dOrder + a, sp, tw, pv, nx, ty,
+          W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
+          W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
+      };
+      if (s.pair16) scatter(reinterpret_cast<P16*>(s.pair)); else scatter(s.pair);
+    }
+    releaseScratch({ "st.gathered", "st.projected", "st.order", "st.table" });
+    if (tmpTp32) CK(lfFree(tmpTp32));
+  }
+  s.bias = dalloc(pairs);
+  attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),
+    W(E + "attnBiasSameResidueTwin"), W(E + "attnBiasPrevBbChain"), W(E + "attnBiasNextBbChain"),
+    W(E + "attnBiasRolePairType"), pairs);
+  structuralTap("expander.attnBias", s.bias, n, n, true);
+#else
+  // the pair: each structural pair through the matrix its two roles name (49 of them), as one
+  // GEMM per matrix over the pairs sorted by it
+  int* dOrder = scratch<int>("st.order", pairs);
+  int* dTable = scratch<int>("st.table", table.size());
+  CK(cudaMemcpyAsync(dTable, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  pairOrderK<<<blocks(pairs), 256, 0, STREAM>>>(dOrder, role, dTable + DDE_ROLES + NK + 1, dTable, dTable + DDE_ROLES, n);
   // the sorted pairs whole, or - where two f32 [pairs, C] work buffers do not fit beside the pair they build (12.2 GB
   // each at 1450 residues) - in chunks of the sorted order, each role's GEMM over its part of the chunk (a GEMM of
   // other rows may round differently, so only there)
@@ -239,13 +493,15 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   // pairformer blocks over the same structural pair need the room (9.8 GB each at 1300 residues, 2530 subtokens,
   // which is what the refiner's triangle ran out beside) - cheap through the scratch pool
   releaseScratch({ "st.gathered", "st.projected", "st.order", "st.table" });
+#endif
   // ...and on a card short of room the residue trunk's pair waits in host memory from here to the confidence head:
   // read by nothing until then, it sat beside the refiner's structural pair - 5.1 GB of bf16 at 2,234 residues,
   // OpenDDE-v2's widest, where the structural pair and the refiner's triangle are the fold's peak
   if (parkTrunk && *parkTrunk && parkWorthIt("struct.trunkPairOnCard", parkBytes)) parkToHost(*parkTrunk, parkBytes);
   // the masks, from the structural batch's own seq mask
   s.seqMask = dalloc(n); s.pairMask = dalloc(pairs);
-  CK(cudaMemcpyAsync(s.seqMask, M.f("sbatch.seqMask"), n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  const float* hSeqMask = M.f("sbatch.seqMask");
+  CK(cudaMemcpyAsync(s.seqMask, hSeqMask, n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   outerMaskK<<<blocks(pairs), 256, 0, STREAM>>>(s.seqMask, s.pairMask, n);
   stage("structural.expand");
   if (expanded) CK(cudaEventRecord(expanded, STREAM));
@@ -253,12 +509,59 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
   Pair16Scope p16(s.pair16);
+#if LF_STRUCTURAL_FAST
+  struct MaskOnesScope {
+    bool was;
+    explicit MaskOnesScope(const float* sm, int n) : was(MASK_ALL_ONES) {
+      bool all = true;
+      for (int i = 0; i < n; ++i) if (!(sm[i] > 0.f)) { all = false; break; }
+      MASK_ALL_ONES = all;
+    }
+    ~MaskOnesScope() { MASK_ALL_ONES = was; }
+  } maskOnesScope(hSeqMask, n);
+  struct RefinerForkScope {
+    bool on, prevFork, prevEager;
+    explicit RefinerForkScope(bool enable) : on(enable), prevFork(ST_FORK), prevEager(ST_EAGER_LOOP) {
+      if (on) { ST_FORK = true; ST_EAGER_LOOP = true; }
+    }
+    ~RefinerForkScope() {
+      if (on) {
+        if (tin90::LNH.want) tin90::lnhStandalone();
+        ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
+        releaseScratch({ "st.pl.side" });
+      }
+    }
+  };
+  int nb = 0; while (M.has("refiner.blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
+  bool hasOracleTap = false;
+  for (int k = 0; k < nb && !hasOracleTap; ++k)
+    hasOracleTap = M.has("oracle.structural.stages.refiner.block" + std::to_string(k) + ".single");
+  // Hopper's 132-SM persistent pair kernels (streamRows16 / ginw90 / tinw90) contend with a concurrent side-stream
+  // singleTrack (+0.7..+1.0% refine on H100); keep eager ST_FORK overlap on non-Hopper cards where it hides cleanly.
+  RefinerForkScope forkScope(fast && s.pair16 && !hopperKernels() && nb > 1 && mg::WORLD == 1 && !STAGES && !hasOracleTap && !shortPair(pairs, C));
+#if LF_ADA384_ON
+  ada384::loopStart();
+#endif
+  for (int k = 0; k < nb; ++k) {
+    std::string B = "refiner.blocks." + std::to_string(k);
+#if LF_ADA384_ON
+    if (k + 1 < nb) ada384::NEXT_B = "refiner.blocks." + std::to_string(k + 1);
+#endif
+    if (fast) pairformerBlockAt<half>(s.pair, s.single, s.pairMask, s.seqMask, n, C, Cs, B, swap, divide, s.bias);
+    else pairformerBlockAt<float>(s.pair, s.single, s.pairMask, s.seqMask, n, C, Cs, B, swap, divide, s.bias);
+    structuralTap(("refiner.block" + std::to_string(k) + ".single").c_str(), s.single, n, Cs);
+  }
+#if LF_ADA384_ON
+  ada384::loopStart();
+#endif
+#else
   for (int k = 0; M.has("refiner.blocks." + std::to_string(k) + ".singleChannels"); ++k) {
     std::string B = "refiner.blocks." + std::to_string(k);
     if (fast) pairformerBlockAt<half>(s.pair, s.single, s.pairMask, s.seqMask, n, C, Cs, B, swap, divide, s.bias);
     else pairformerBlockAt<float>(s.pair, s.single, s.pairMask, s.seqMask, n, C, Cs, B, swap, divide, s.bias);
     structuralTap(("refiner.block" + std::to_string(k) + ".single").c_str(), s.single, n, Cs);
   }
+#endif
   stage("structural.refine");
   return s;
 }

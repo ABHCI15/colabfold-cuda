@@ -62,6 +62,17 @@ static bool uniqueSeedsFlag(const char* arg, std::vector<uint64_t>& seeds) {
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
+#if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
+  const bool structural = M.flag("trunk.dialect.structuralTokens");
+  if (structural && !(LF_DDE_CONF_P16 && bf16Tensor())) return false;
+  const char* confChKey = structural ? "ddeConfidence.pairChannels" : "confidence.pairChannels";
+  return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) &&
+         !M.flag("confidence.hf3") &&     // (helixfold3's confidence encoder reads the raw trunk pair, in f32)
+         hasW("diffusion.encoder.embedTrunkPairCond") && M.has(confChKey) && (int)M.meta(confChKey) == C &&
+         ((ccMajor() == 8 && shortPair(pairs, C) && shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))) ||
+          keep16 || (shortPair(pairs, C) &&
+                     shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
+#else
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
          !M.flag("confidence.hf3") &&     // (helixfold3's confidence encoder reads the raw trunk pair, in f32)
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
@@ -70,6 +81,7 @@ inline bool pairStays16(int n, int C, bool fast, bool keep16) {
          ((ccMajor() == 8 && shortPair(pairs, C) && shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))) ||
           keep16 || (shortPair(pairs, C) &&
                      shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
+#endif
 }
 
 // several GPUs on a sharded pair, at the trunk's or the sampler's end: every rank's rows onto rank 0 into a whole bf16
@@ -440,7 +452,15 @@ static int foldMain(int argc, char** argv) {
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   Trunk t{};
-  if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+  if (haveWeights) {
+    M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0);
+    if (fast) {
+      warmSegmentHalf(0);
+#if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
+      structfast::prepareModel();
+#endif
+    }
+  }      // now, beside the cuBLAS warm-up (both are needed before any fold)
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
 #endif
@@ -499,6 +519,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
+#endif
+#if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
+    structfast::prepareModel();
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.

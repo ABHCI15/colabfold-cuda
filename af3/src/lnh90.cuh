@@ -206,6 +206,9 @@ struct ParamsW {
   CUtensorMap mw;            // W K-major f16 [16 (n)][CW (k)]: dims {CW, 16, 1}, box {64, 16, 1}, 128B swizzle
   const float* gamma; const float* beta; float* out;
   long long rows; int tiles, heads;
+#if LF_STRUCTURAL_FAST
+  const float* extraBias;
+#endif
 };
 
 template <int CW, int RW, int NST> struct LayW {
@@ -373,16 +376,29 @@ __global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ P
     }
     barSync(1 + wg);
     const long long r0 = (long long)t * 64 + lane, r1 = r0 + 32;
+#if LF_STRUCTURAL_FAST
+    const float eb0 = (p.extraBias && r0 < p.rows) ? p.extraBias[r0] : 0.f;
+    const float eb1 = (p.extraBias && r1 < p.rows) ? p.extraBias[r1] : 0.f;
+    for (int h = wiw; h < p.heads; h += 4) {
+      if (r0 < p.rows) p.out[(size_t)h * p.rows + r0] = Ys[h * 64 + lane] + eb0;
+      if (r1 < p.rows) p.out[(size_t)h * p.rows + r1] = Ys[h * 64 + lane + 32] + eb1;
+    }
+#else
     for (int h = wiw; h < p.heads; h += 4) {
       if (r0 < p.rows) p.out[(size_t)h * p.rows + r0] = Ys[h * 64 + lane];
       if (r1 < p.rows) p.out[(size_t)h * p.rows + r1] = Ys[h * 64 + lane + 32];
     }
+#endif
   }
 #endif
 }
 
 template <int CW>
-inline bool runWideImpl(const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads) {
+inline bool runWideImpl(const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads
+#if LF_STRUCTURAL_FAST
+                        , const float* extraBias = nullptr
+#endif
+                        ) {
   constexpr int RW = 2, NST = (CW <= 384) ? 2 : 1;
   using L = LayW<CW, RW, NST>;
   static_assert(L::SMEM <= 232448, "lnh90WK shared memory");
@@ -391,6 +407,9 @@ inline bool runWideImpl(const float* x, const float* scale, const float* offset,
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W, CW, 16), { (uint64_t)CW, 16, 1 }, { (uint64_t)CW * 2, (uint64_t)16 * CW * 2 },
                     { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = scale; p.beta = offset; p.out = out; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64); p.heads = heads;
+#if LF_STRUCTURAL_FAST
+  p.extraBias = extraBias;
+#endif
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((lnh90WK<CW, RW, NST>), (size_t)L::SMEM, "lnh90::lnh90WK"); attr = true; }
@@ -407,20 +426,36 @@ inline bool canRunWide(bool pair16, int CW, const float* x, size_t rows, int hea
   return true;
 }
 
-inline bool runWide(bool pair16, int CW, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads) {
+inline bool runWide(bool pair16, int CW, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads
+#if LF_STRUCTURAL_FAST
+                    , const float* extraBias = nullptr
+#endif
+                    ) {
   if (!canRunWide(pair16, CW, x, rows, heads)) return false;
   switch (CW) {
+#if LF_STRUCTURAL_FAST
+    case 256: return runWideImpl<256>(x, scale, offset, W, out, rows, heads, extraBias);
+    case 320: return runWideImpl<320>(x, scale, offset, W, out, rows, heads, extraBias);
+    case 384: return runWideImpl<384>(x, scale, offset, W, out, rows, heads, extraBias);
+    case 448: return runWideImpl<448>(x, scale, offset, W, out, rows, heads, extraBias);
+    case 512: return runWideImpl<512>(x, scale, offset, W, out, rows, heads, extraBias);
+#else
     case 256: return runWideImpl<256>(x, scale, offset, W, out, rows, heads);
     case 320: return runWideImpl<320>(x, scale, offset, W, out, rows, heads);
     case 384: return runWideImpl<384>(x, scale, offset, W, out, rows, heads);
     case 448: return runWideImpl<448>(x, scale, offset, W, out, rows, heads);
     case 512: return runWideImpl<512>(x, scale, offset, W, out, rows, heads);
+#endif
     default: return false;
   }
 }
 #else
 inline bool canRunWide(bool, int, const float*, size_t, int) { return false; }
-inline bool runWide(bool, int, const float*, const float*, const float*, const half*, float*, size_t, int) { return false; }
+inline bool runWide(bool, int, const float*, const float*, const float*, const half*, float*, size_t, int
+#if LF_STRUCTURAL_FAST
+                    , const float* = nullptr
+#endif
+                    ) { return false; }
 #endif
 
 #ifndef LF_LNH90_H8

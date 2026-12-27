@@ -4366,8 +4366,17 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     } else {
       PAIR16 = pair16;
       if (made12) { TRANS_HEADS.made = false; fused = true; }
+#if LF_STRUCTURAL_FAST
+      else {
+        fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
+                            B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection",
+                            0, nullptr, 0, 0, false, 1.f, extraBias);
+        extraFused = fused;
+      }
+#else
       else fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
                           B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection");
+#endif
       PAIR16 = false;
     }
   }
@@ -4539,7 +4548,17 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? !stEagerEnv : !ST_EAGER_LOOP);
   static const bool stForkLong = true;
   auto canForkLogits = [&]() {
-    if ((size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) return true;
+    const size_t plBytes = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4;
+    if (plBytes < SHARED_MIN) return true;
+#if LF_STRUCTURAL_FAST
+    // Private st.pl.side buffer for OpenDDE's refiner (extraBias != nullptr): allows overlapping singleTrack
+    // on the side stream behind the next block's triangle mul while staying disjoint from SHARED_SLOT.
+    // Guarded to d == 24, n <= 4096, cc >= 8 so phase 2 always stays in fused singleAttnFusedK (no @sidest.logits/P).
+    if (stForkLong && std::is_same_v<T, half> && extraBias && !TIGHT_STACK &&
+        ccMajor() >= 8 && !hopperKernels() && n <= 4096 && M.meta(B + ".singleAttention.dimension") == 24 &&
+        plBytes <= cardBytes() / 16)
+      return true;
+#endif
     return stForkLong && std::is_same_v<T, half> && !TIGHT_STACK && lnhTinWanted(C, extraBias, B) &&
            M.meta(B + ".singleAttention.dimension") == 24;
   };
