@@ -255,12 +255,13 @@ static inline float gated4x4VScale(int n, int heads, int D) {
   // 448, -17% at 512, --no-fp8 --approx -4, -2, -5, -9%; without --approx +1% at 400 and 448, -9% at 480; behind flash90K at 257 and below.)
   // Never under 321: the kernel takes its query tiles in fours and threes, and five of them (257 to 320 tokens) are neither - rows went
   // unwritten there, and no two folds agreed.
-  // (513 until the accuracy score is in: 321 and 449 are where it pays)
+  // (FoldBench, two seeds, three models, from 321 against from 513: share of acceptable +0.12 points [0.00, +0.38] in 8 bits, -0.12
+  // [-0.38, 0.00] in 16)
 #ifndef LF_GATED_4X4_LO_APPROX
-#define LF_GATED_4X4_LO_APPROX 513
+#define LF_GATED_4X4_LO_APPROX 321
 #endif
 #ifndef LF_GATED_4X4_LO
-#define LF_GATED_4X4_LO 513
+#define LF_GATED_4X4_LO 449
 #endif
   constexpr int LO_APPROX = LF_GATED_4X4_LO_APPROX, LO = LF_GATED_4X4_LO;
   static_assert(LO_APPROX > 5 * BQ && LO > 5 * BQ, "streamRows4x4: one, two or five query tiles have no split into fours and threes");
