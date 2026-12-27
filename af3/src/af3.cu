@@ -1542,7 +1542,7 @@ static int foldMain(int argc, char** argv) {
     if (noConfidence) {
       if (retryGroup()) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.
-      if (c0 + cn < runs.size() && !t.pair && !structural)
+      if (c0 + cn < runs.size() && !t.pair && !structural && !pairParked)     // (parked before its preparation: the next batch reads it there too - CODEX)
         unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       if (out == "/dev/null") continue;
       std::vector<float> zero(structural ? (size_t)t.n * dense : mask.size(), 0.f);
