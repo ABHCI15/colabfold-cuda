@@ -247,9 +247,32 @@ __global__ void msaEmbedK(float* m, const int* msa, const int* hasDel, const flo
          + sp[(size_t)i * C + c];
 }
 // the pair-weighted averaging's weights: softmax over j of the [P, H] bias, written heads first [H][T][T]
-__global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, int T, int H) {
+#ifndef LF_BE2_PWA_BIAS_SMEM
+#define LF_BE2_PWA_BIAS_SMEM 1
+#endif
+inline size_t pwaSoftmaxSmem(int T, int H) {
+#if LF_BE2_PWA_BIAS_SMEM
+  if (ccMajor() == 9 && H == 8 && T > 0 && T <= 512) return 8 * (512 + 4) * sizeof(float);
+#endif
+  return 0;
+}
+__global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, int T, int H, bool useSmem = false) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;   // (h, i)
   int lane = threadIdx.x & 31;
+#if LF_BE2_PWA_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // One CTA per query, one warp per head. Load [T, 8] contiguously, then give each
+  // warp the SAME j = k*32 + lane values as before. Pitch 516 makes both the
+  // eight-head scatter and each warp's consecutive-key read bank-conflict free.
+  extern __shared__ float sb[];
+  // The host flag also keeps compute_90 PTX safe when JITed on a later device.
+  const bool staged = useSmem && H == 8 && T > 0 && T <= 512 && blockDim.x == 256 && gridDim.x == (unsigned)T;
+  if (staged) {
+    for (int t = threadIdx.x; t < T * 8; t += blockDim.x)
+      sb[(t & 7) * (512 + 4) + t / 8] = __ldg(b + (size_t)blockIdx.x * T * 8 + t);
+    __syncthreads();
+    row = (size_t)(threadIdx.x / 32) * T + blockIdx.x;
+  }
+#endif
   if (row >= (size_t)H * T) return;
   int h = (int)(row / T), i = (int)(row % T);
   if (T <= 512) {
@@ -258,7 +281,14 @@ __global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, 
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
       int j = k * 32 + lane;
-      if (j < T) { float v = __ldg(b + ((size_t)i * T + j) * H + h); bv[k] = v; mx = fmaxf(mx, v); }
+      if (j < T) {
+#if LF_BE2_PWA_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        float v = staged ? sb[h * (512 + 4) + j] : __ldg(b + ((size_t)i * T + j) * H + h);
+#else
+        float v = __ldg(b + ((size_t)i * T + j) * H + h);
+#endif
+        bv[k] = v; mx = fmaxf(mx, v);
+      }
     }
     #pragma unroll
     for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
@@ -399,7 +429,8 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     float* b = scratch<float>("be2.pwa.b", Pn * Hh);
     pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
     float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
-    pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, 0, STREAM>>>(b, wts, T, Hh);
+    const size_t biasSmem = pwaSoftmaxSmem(T, Hh);
+    pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, biasSmem, STREAM>>>(b, wts, T, Hh, biasSmem != 0);
     // the weights [h][i][j] padded to [h][Tp][Tp] with zeros: pad keys weigh nothing, pad queries give o = 0
     half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Tp * Tp);
     pwaToHalfPadK<<<blocks((size_t)Hh * Tp * Tp), 256, 0, STREAM>>>(wts, wh, T, Tp, Hh);
@@ -433,7 +464,8 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   float* b = scratch<float>("be2.pwa.b", Pn * Hh);
   pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
   float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
-  pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, 0, STREAM>>>(b, wts, T, Hh);
+  const size_t biasSmem = pwaSoftmaxSmem(T, Hh);
+  pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, biasSmem, STREAM>>>(b, wts, T, Hh, biasSmem != 0);
   float* o = scratch<float>("be2.pwa.o", R * Hh * Ch);
   const float one = 1.f, zero = 0.f;
   // o[s, i, h, :] = sum_j w[h, i, j] v[s, j, h, :], a batch over the rows s for each head
