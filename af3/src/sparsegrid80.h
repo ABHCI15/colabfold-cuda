@@ -69,14 +69,15 @@ static_assert(K_KEEP >= BK && (K_KEEP % BK) == 0 && NK_KEEP <= 128,
 
 inline constexpr size_t align16(size_t bytes) { return (bytes + 15u) & ~size_t(15u); }
 
-// True iff pre names one of the first LF_SPARSE_GRID80_SKIP_BLOCKS blocks (".blocks.<k>." with k < SKIP_BLOCKS).
+// True iff pre names one of the first LF_SPARSE_GRID80_SKIP_BLOCKS blocks of its stack ("trunk.pairformerBlocks.<k>.", "trunk.msaBlocks.<k>.",
+// the confidence head's ".blocks.<k>."). It looked for ".blocks." alone, so no trunk block was ever kept dense (CODEX's finding).
 // Stateless so every pass and recycle runs the exact same dense/sparse block schedule.
 inline bool isEarlyBlock(const char* pre) {
   if constexpr (LF_SPARSE_GRID80_SKIP_BLOCKS <= 0) return false;
   if (!pre) return false;
-  const char* p = std::strstr(pre, ".blocks.");
+  const char* p = std::strstr(pre, "locks.");
   if (!p) return false;
-  p += 8;
+  p += 6;
   if (*p < '0' || *p > '9') return false;
   int idx = 0;
   while (*p >= '0' && *p <= '9') {
@@ -124,6 +125,8 @@ inline MetaLayout layout(int n, size_t rows) {
 
 inline size_t metaBytes(int n, size_t rows) { return layout(n, rows).totalBytes; }
 
+// what the two buffers take for each row of a chunk (the room the caller plans with)
+inline size_t bytesPerRow(int n) { return ((metaBytes(n, 256) + 255) / 256) + (size_t)HEADS * n * K_KEEP * sizeof(half) / RB; }
 inline size_t biasSelElements(int n, size_t rows) {
   const size_t G = (rows + RB - 1) / RB;
   return G * HEADS * (size_t)n * (size_t)K_KEEP;

@@ -3170,7 +3170,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
       // token pass
-      const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+      size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str()))
+        perRow += sparsegrid80::bytesPerRow(n);
+#endif
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
       // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where

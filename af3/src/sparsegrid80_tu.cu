@@ -292,7 +292,7 @@ __global__ void evolved_topk_gather_bias_k(
   const int nq_local = q1 - q0;
   const half* bHead = bias_log2 + (size_t)h * N * stride;
   half* dst_base = PairBias_sel + (((size_t)g * HEADS + h) * N) * K_KEEP;
-  const half neg_inf = __float2half(-1e4f);
+  const half neg_inf = __float2half(-65504.f);          // (the least half: a padding key repeats the last one)
 
   const int total_blks = nq_local * NK_KEEP;
   for (int u = tid; u < total_blks; u += blockDim.x) {
