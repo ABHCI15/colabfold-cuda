@@ -729,6 +729,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
     if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
+    else if (noConfidence) { CK(cudaDeviceSynchronize()); CK(cudaFree(z)); z = nullptr; zOwned = false; }     // (nobody takes it back - CODEX)
     else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; }
   }
   std::vector<std::vector<float>> moreCoords;
