@@ -707,6 +707,10 @@ static int foldMain(int argc, char** argv) {
     if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && ccOf() == 89)))
       (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
 #endif
+#if LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80 || LF_DIFF16_HYBQK_W8_SM80
+    if (diff16::sm80AmpereOk() && lfmath::allowApprox())
+      (void)fl90::pvOvfDev();  // allocate before the first W8 graph capture
+#endif
     DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
                      (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
                      (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||

@@ -607,10 +607,20 @@ linearGatedAdd80K(const half* __restrict__ X, const half* __restrict__ Wp,
 #endif
 }
 
+// Keep a per-thread vote over live half stores. Exponent 31 carries into
+// the sign bit of its lane. The low half cannot carry into the high one.
+D16_DEV uint32_t w8ExponentCarry(uint32_t h) {
+  return (h & 0x7c007c00u) + 0x04000400u;
+}
+D16_DEV uint4 w8Watch(uint4 v, uint32_t& bad) {
+  bad |= w8ExponentCarry(v.x) | w8ExponentCarry(v.y) | w8ExponentCarry(v.z) | w8ExponentCarry(v.w);
+  return v;
+}
+
 template <bool RAW, bool ACT16, bool L2KEEP>
 __global__ void __launch_bounds__(96)
 adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, const half* __restrict__ shift,
-             int lds, half* __restrict__ out, int period) {
+             int lds, half* __restrict__ out, int period, unsigned* ovf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   {
     const unsigned long long oN = LF_DT_OFF[0];
@@ -682,6 +692,7 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     __syncthreads();
     inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
   }
+  uint32_t bad = 0;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const half* sch = reinterpret_cast<const half*>(&sc2[h]);
@@ -692,10 +703,12 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
                       fsc(1) * ((v[h].y - mean) * inv) + __half2float(shh[1]));
     packed.y = packH2(fsc(2) * ((v[h].z - mean) * inv) + __half2float(shh[2]),
                       fsc(3) * ((v[h].w - mean) * inv) + __half2float(shh[3]));
+    if constexpr (LF_DIFF16_GA_W8_SM80 != 0) bad |= w8ExponentCarry(packed.x) | w8ExponentCarry(packed.y);
     *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
   }
+  if (ovf && (bad & 0x80008000u)) atomicExch(ovf, 1u);
 #else
-  (void)actPtr; (void)scale; (void)shift; (void)lds; (void)out; (void)period; __trap();
+  (void)actPtr; (void)scale; (void)shift; (void)lds; (void)out; (void)period; (void)ovf; __trap();
 #endif
 }
 
@@ -795,7 +808,7 @@ linearGatedAddW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp,
 template <int BM, int BN_T, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
-                half* __restrict__ out, int rows, int K, int N, int ldOut) {
+                half* __restrict__ out, int rows, int K, int N, int ldOut, unsigned* ovf) {
   constexpr int WN_COLS = BN_T / 2;
   constexpr int LDO = WN_COLS + 8;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM * BK * 2 + BN_T * BK), "linearQkvW8_80K epilogue fits in SMEM");
@@ -824,6 +837,7 @@ linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, cons
   constexpr int CHUNKS_PER_ROW = WN_COLS / 8;
   constexpr int ROWS_PER_STEP = 32 / CHUNKS_PER_ROW;
   const int c8 = (lane & (CHUNKS_PER_ROW - 1)) * 8, rL = lane / CHUNKS_PER_ROW;
+  uint32_t bad = 0;
   float2 sc[NJ2];
 #pragma unroll
   for (int j = 0; j < NJ2; ++j) sc[j] = *reinterpret_cast<const float2*>(wSc + c0 + j * 8 + tig * 2);
@@ -843,19 +857,20 @@ linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, cons
     for (int rr = 0; rr < 16; rr += ROWS_PER_STEP) {
       if (rB + rr < rows)
         *reinterpret_cast<uint4*>(out + (size_t)(rB + rr) * (size_t)ldOut + c0 + c8) =
-            *reinterpret_cast<const uint4*>(Os + (rr + rL) * LDO + c8);
+            w8Watch(*reinterpret_cast<const uint4*>(Os + (rr + rL) * LDO + c8), bad);
     }
     if (mi + 1 < MI) __syncwarp();
   }
+  if (bad & 0x80008000u) atomicExch(ovf, 1u);
 #else
-  (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; __trap();
+  (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; (void)ovf; __trap();
 #endif
 }
 
 template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
-               half* __restrict__ out, int rows, int C, int I) {
+               half* __restrict__ out, int rows, int C, int I, unsigned* ovf) {
   constexpr int LDO = 40;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM * BK * 2 + 128 * BK), "upSwigluW8_80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -879,6 +894,7 @@ upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const
   const int g = lane >> 2, tig = lane & 3;
   half* Os = reinterpret_cast<half*>(smem) + (size_t)warp * 16 * LDO;
   const int c0 = nt * 64 + wn * 32, c8 = (lane & 3) * 8, rL = lane >> 2;
+  uint32_t bad = 0;
   float2 sa[4], sb[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -902,13 +918,14 @@ upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const
     __syncwarp();
     const int r0 = m0 + wm * (MI * 16) + mi * 16 + rL;
     if (r0 < rows)
-      *reinterpret_cast<uint4*>(out + (size_t)r0 * (size_t)I + c0 + c8) = *reinterpret_cast<const uint4*>(Os + rL * LDO + c8);
+      *reinterpret_cast<uint4*>(out + (size_t)r0 * (size_t)I + c0 + c8) = w8Watch(*reinterpret_cast<const uint4*>(Os + rL * LDO + c8), bad);
     if (r0 + 8 < rows)
-      *reinterpret_cast<uint4*>(out + (size_t)(r0 + 8) * (size_t)I + c0 + c8) = *reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8);
+      *reinterpret_cast<uint4*>(out + (size_t)(r0 + 8) * (size_t)I + c0 + c8) = w8Watch(*reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8), bad);
     if (mi + 1 < MI) __syncwarp();
   }
+  if (bad & 0x80008000u) atomicExch(ovf, 1u);
 #else
-  (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)C; (void)I; __trap();
+  (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)C; (void)I; (void)ovf; __trap();
 #endif
 }
 
@@ -944,9 +961,25 @@ inline bool qkvActive() {
 #endif
 }
 
+// HOLD and OFF can change between a normal call, a retry and the next job.
+inline bool w8CanRetry() {
+#if defined(LF_FL90)
+  return sm80AmpereOk() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  return false;
+#endif
+}
+inline unsigned* w8LaunchFlag() {
+#if defined(LF_FL90)
+  fl90::PV_HACC_USED = true;
+  return fl90::pvOvfDev();
+#else
+  return nullptr;
+#endif
+}
 inline bool w8Active() {
 #if LF_DIFF16_W8A16_SM80
-  return sm80AmpereOk() && lfmath::allowApprox();
+  return w8CanRetry();
 #else
   return false;
 #endif
@@ -954,7 +987,7 @@ inline bool w8Active() {
 
 inline bool gaW8Active() {
 #if LF_DIFF16_GA_W8_SM80
-  return sm80AmpereOk() && lfmath::allowApprox();
+  return w8CanRetry();
 #else
   return false;
 #endif
@@ -970,7 +1003,7 @@ inline bool hybQkActive() {
 
 inline bool hybQkW8Active() {
 #if LF_DIFF16_HYBQK_W8_SM80
-  return sm80AmpereOk() && lfmath::allowApprox();
+  return w8CanRetry();
 #else
   return false;
 #endif
@@ -1323,7 +1356,7 @@ inline bool launchQkvW8(const half* X, const uint8_t* Wp, const float* wSc, half
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + BN_T * BK);
   if (!probeQkvW8<BM, BN_T, ST, MINB>()) return false;
   const unsigned ctas = (unsigned)((N / BN_T) * ((rows + BM - 1) / BM));
-  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut);
+  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut, w8LaunchFlag());
   return true;
 }
 
@@ -1339,7 +1372,7 @@ inline bool launchUpW8(const half* X, const uint8_t* Wp, const float* wSc, half*
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + 128 * BK);
   if (!probeUpW8<BM, ST, MINB>()) return false;
   const unsigned ctas = (unsigned)((I >> 6) * ((rows + BM - 1) / BM));
-  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I);
+  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I, w8LaunchFlag());
   return true;
 }
 
@@ -1622,8 +1655,9 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
 #endif
   }
   if (!launched) return false;
-  if (l2keep) adaLnOnly80K<RAW, ACT16, true><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period);
-  else        adaLnOnly80K<RAW, ACT16, false><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period);
+  unsigned* ovf = useW8 ? w8LaunchFlag() : nullptr;
+  if (l2keep) adaLnOnly80K<RAW, ACT16, true><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
+  else        adaLnOnly80K<RAW, ACT16, false><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
   return true;
 }
 
