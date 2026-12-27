@@ -407,7 +407,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
-  constexpr bool RAG = 128 % BM != 0;      // (a tile of 96 rows: the last may end past Mp, the end of the scales)
+  constexpr bool RAG = BM != 128;      // (tiles of 96 or 64 rows: as many as the rows need, the last to the end of the scales)
   const int gridM = RAG ? (M + BM - 1) / BM : Mp / BM, gridN = I / 64;
   const int lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN;
@@ -645,6 +645,24 @@ static bool sms70() {
 static int waveCost(int tiles, int one) { return (tiles + 69) / 70 * one; }
 static int pairCost(int tiles, int two, int half) { const int w = (tiles + 69) / 70; return w / 2 * two + w % 2 * half; }
 
+// Few rows (one sample to 704 tokens, five to 140) leave most SMs idle under the tiles above: smaller ones, still a wave at most
+#if LF_DT_TILES12
+#define FEW_A mx8DiffGemmK<64, 64, 128, 4, 2, 3, 1, 4>      // to 320 rows: 60 tiles of 768 columns
+#define FEW_B mx8DiffGemmK<96, 64, 128, 6, 1, 4, 1, 4>      // to 480: 60
+#define FEW_C mx8DiffGemmK<64, 64, 64, 2, 2, 3, 2, 4>       // to 704: 132, two blocks an SM
+#define FEW_U mx8UpSwigluK<64, 64, 2, 3, 2, 4>
+#define FEW_Q64 mx8DiffGemmK<64, 192, 128, 2, 4, 3, 1, 4, true>
+#define FEW_Q96 mx8DiffGemmK<96, 192, 128, 2, 4, 2, 1, 4, true>
+static bool fewReady = false;      // (their shared memory is set: ready() alone, never inside a graph capture)
+static bool setFew() {
+  auto set = [](auto f, size_t bytes) { return cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) == cudaSuccess; };
+  fewReady = set(FEW_A, gemmSmem<64, 64, 128, 3>()) && set(FEW_B, gemmSmem<96, 64, 128, 4>()) && set(FEW_C, gemmSmem<64, 64, 64, 3>()) &&
+             set(FEW_U, gemmSmem<64, 128, 64, 3>()) && set(FEW_Q64, gemmSmem<64, 192, 128, 3>()) && set(FEW_Q96, gemmSmem<96, 192, 128, 2>());
+  if (!fewReady) (void)cudaGetLastError();
+  return fewReady;
+}
+#endif
+
 static bool encode2D(CUtensorMap* m, const void* p, int K, int rows, uint32_t boxK, uint32_t boxR) {
   auto fn = lf_tu::tmaEncoder();
   if (!fn) return false;
@@ -691,6 +709,9 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_DT_TILES12
+  if (!setFew()) return false;
+#endif
   return true;
 }
 
@@ -712,6 +733,22 @@ void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, 
   quantUpSwigluWK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np);
 }
 
+#if LF_DT_TILES12
+// The products of 768 columns, down and the attention's output: 7 to 40% and 1 to 34% less
+bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+               half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream) {
+  if (!fewReady || N != 768 || M > 704 || !sms70()) return false;
+  const int bm = M > 320 && M <= 480 ? 96 : 64, bk = M > 480 ? 64 : 128;
+  const unsigned tiles = (unsigned)((M + bm - 1) / bm * (N / 64));
+  CUtensorMap tmA, tmB;
+  if (!encode2D(&tmA, x8, K, M, bk, bm) || !encode2D(&tmB, w8, K, N, bk, 64u)) return false;
+  if (M <= 320) FEW_A<<<tiles, 256, gemmSmem<64, 64, 128, 3>(), stream>>>(tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+  else if (M <= 480) FEW_B<<<tiles, 192, gemmSmem<96, 64, 128, 4>(), stream>>>(tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+  else FEW_C<<<tiles, 128, gemmSmem<64, 64, 64, 3>(), stream>>>(tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+  return true;
+}
+#endif
+
 bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream) {
   // Microbench-proven optimal split (Job 6874): 2-CTA BK64 for large grids (tiles >= 256: 584 TF @ L=1400),
@@ -719,6 +756,9 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
   const int tiles = ((M + 127) / 128) * ((N + 127) / 128);
   bool use2cta = tiles >= 256;
   CUtensorMap tmA, tmB;
+#if LF_DT_TILES12
+  if (launchFew(x8, sfX, w8, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf, stream)) return true;
+#endif
 #if LF_MX8_DOWN12
   // The transition's down product, 1,536 -> 768, 236 to 7,000 rows: 9 to 20% less where the rule leaves today's tile, never more. 96
   // columns for 128 where that saves a wave: one block an SM (200 tokens: 64 of them for 48) or two (400 tokens: 128 in one wave of 140)
@@ -752,25 +792,60 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
 
 #if LF_DT_QKV12
 // 0: cuBLASLt's tile. Tiles of 128 x 192 (costs of a wave: 147 for cuBLASLt's 100 at 128 x 128 and 180 at 256 x 128) or, from 2,800 rows, 128 x 256
-static int qkv16Cols(int M, int N, int K) {
+static int qkv16Cols(int M, int N, int K, bool side, int& bm) {
+  bm = 128;
   if (N != 3072 || K != 768 || M < 256 || M > 7100 || !sms70()) return 0;
   const int m = (M + 127) / 128, own = std::min(waveCost(m * 24, 100), waveCost(m * 12, 180));
-  if (M > 2800) return waveCost(m * 12, 177) <= waveCost(m * 24, 100) ? 256 : 0;
-  return waveCost(m * 16, 147) < own ? 192 : 0;
+  const int bn = M > 2800 ? (waveCost(m * 12, 177) <= waveCost(m * 24, 100) ? 256 : 0) : waveCost(m * 16, 147) < own ? 192 : 0;
+#if LF_DT_TILES12
+  // Taller tiles of 192 columns where their waves cost less, measured to 3,008 rows: 144 rows (513 to 576, 1,025 to 1,152, 1,665 to 1,872 and from 2,945)
+  // 3 to 9% less, 192 rows (641 to 768, 1,409 to 1,536, 2,177 to 2,496) 17, 4 and 10%.
+  const int today = bn == 256 ? waveCost(m * 12, 177) : bn ? waveCost(m * 16, 147) : own;
+  const int t144 = waveCost((M + 143) / 144 * 16, 163), t192 = waveCost((M + 191) / 192 * 16, 212);
+  if (!side && M <= 3008 && std::min(t144, t192) < today) { bm = t144 <= t192 ? 144 : 192; return 192; }
+#endif
+  return bn;
 }
+#if LF_DT_TILES12
+// the rows of the first product's tile, 192 columns; 0: none here. cuBLAS's is as fast from 97 to 128 rows
+static int fewQkvRows(int M, int N, int K) {
+  if (N != 3072 || K != 768 || M <= 64 || M > 384 || !sms70()) return 0;
+  return M > 256 ? 96 : M <= 96 || M > 128 ? 64 : 0;
+}
+#endif
 static bool out16(int M, int N, int K) { return LF_DT_OUT12 && N == 768 && K == 768 && M > 704 && M <= 1056 && sms70(); }
-bool takesQkv16(int M, int N, int K) {
-  if (!out16(M, N, K) && !qkv16Cols(M, N, K)) return false;
+Qkv16 takesQkv16(int M, int N, int K, bool side) {
+  int bm;
+#if LF_DT_TILES12
+  const bool few = fewQkvRows(M, N, K);
+#else
+  const bool few = false;
+#endif
+  const bool today = out16(M, N, K) || qkv16Cols(M, N, K, true, bm);
+  if (!few && !today && !qkv16Cols(M, N, K, side, bm)) return Qkv16::no;
   static const bool ok = ready() &&
 #if LF_DT_OUT12
       cudaFuncSetAttribute(mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 128, 3>()) == cudaSuccess &&
 #endif
+#if LF_DT_TILES12
+      cudaFuncSetAttribute(mx8DiffGemmK<144, 192, 128, 3, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<144, 192, 128, 2>()) == cudaSuccess &&
+      cudaFuncSetAttribute(mx8DiffGemmK<192, 192, 128, 4, 2, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<192, 192, 128, 2>()) == cudaSuccess &&
+#endif
       cudaFuncSetAttribute(mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 192, 128, 2>()) == cudaSuccess &&
       cudaFuncSetAttribute(mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 256, 128, 2>()) == cudaSuccess;
-  return ok;
+  return !ok ? Qkv16::no : today ? Qkv16::yes : Qkv16::roomy;
 }
-bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cudaStream_t stream) {
+bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream) {
   CUtensorMap tmA, tmB;
+#if LF_DT_TILES12
+  if (const int bm = fewQkvRows(M, N, K); bm && fewReady) {
+    if (!encode2D(&tmA, x, 2 * K, M, 128u, (uint32_t)bm) || !encode2D(&tmB, wt, 2 * K, N, 128u, 192u)) return false;
+    const unsigned tiles = (unsigned)((M + bm - 1) / bm * (N / 192));
+    if (bm == 64) FEW_Q64<<<tiles, 256, gemmSmem<64, 192, 128, 3>(), stream>>>(tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+    else          FEW_Q96<<<tiles, 256, gemmSmem<96, 192, 128, 2>(), stream>>>(tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+    return true;
+  }
+#endif
 #if LF_DT_OUT12
   if (out16(M, N, K)) {
     if (!encode2D(&tmA, x, 2 * K, M, 128u, 96u) || !encode2D(&tmB, wt, 2 * K, N, 128u, 128u)) return false;
@@ -779,8 +854,16 @@ bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cu
     return true;
   }
 #endif
-  const int bn = qkv16Cols(M, N, K), tiles = bn ? (M + 127) / 128 * (N / bn) : 0;
-  if (!bn || !encode2D(&tmA, x, 2 * K, M, 128u, 128u) || !encode2D(&tmB, wt, 2 * K, N, 128u, (uint32_t)bn)) return false;
+  int bm;
+  const int bn = qkv16Cols(M, N, K, side, bm), tiles = bn ? (M + bm - 1) / bm * (N / bn) : 0;
+  if (!bn || !encode2D(&tmA, x, 2 * K, M, 128u, (uint32_t)bm) || !encode2D(&tmB, wt, 2 * K, N, 128u, (uint32_t)bn)) return false;
+#if LF_DT_TILES12
+  if (bm == 144) mx8DiffGemmK<144, 192, 128, 3, 4, 2, 1, 4, true><<<(unsigned)tiles, 384, gemmSmem<144, 192, 128, 2>(), stream>>>(
+      tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+  else if (bm == 192) mx8DiffGemmK<192, 192, 128, 4, 2, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<192, 192, 128, 2>(), stream>>>(
+      tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+  else
+#endif
   if (bn == 192) mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<128, 192, 128, 2>(), stream>>>(
       tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
   else mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<128, 256, 128, 2>(), stream>>>(
@@ -795,6 +878,14 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
   const int tiles = (Mp / 128) * (I / 64);
   bool use2cta = tiles >= 256;
   CUtensorMap tmA, tmB;
+#if LF_DT_TILES12
+  // (64 rows a tile where they are a wave: 2 to 21% less; and at 641 to 704 rows two for three, 7 to 12%)
+  if (I == 1536 && K == 768 && fewReady && sms70() && (M <= 192 || (M > 256 && M <= 320) || (M > 640 && M <= 704))) {
+    if (!encode2D(&tmA, x8, K, M, 64u, 64u) || !encode2D(&tmB, w8, K, 2 * I, 64u, 128u)) return false;
+    FEW_U<<<(unsigned)((M + 63) / 64 * (I / 64)), 128, gemmSmem<64, 128, 64, 3>(), stream>>>(tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
+    return true;
+  }
+#endif
 #if LF_MX8_UP12
   // The transition's 768 -> 2 x 1,536, 236 to 7,000 rows: 5% less at 200 tokens (96 rows a tile, two blocks an SM), 12% at 1,200 rows
   // (the chain of two samples at 600: two blocks an SM below 256 tiles too), today's tile where that is the faster one

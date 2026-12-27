@@ -21,6 +21,9 @@
 #ifndef LF_MXFP8_DIFF2_SM12
 #define LF_MXFP8_DIFF2_SM12 7      // (FoldBench, all six models: FASTER.md)
 #endif
+#ifndef LF_DT_TILES12
+#define LF_DT_TILES12 1      // (mx8diff12.h) 0: launchGemm's 64 x 128 and 128 x 128 tiles alone
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -57,10 +60,10 @@ void quantUpSwiglu2W(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I,
 
 // Multi-CTA <= 49.7 KB MXFP8 2D-TMA GEMM (128x128 ST3, or 64x128 ST3 when tiles128 < SMs):
 //   Y[M, N] (stride ldy, f16) = alpha * X8[M, K] @ W8[N, K]^T (K%128==0, N%16==0, ldy%8==0, M>=1).
-// Traps any non-finite post-cast f16 output (0x7C00, incl. 65520.f tie-to-Inf) into *ovf.
+// Traps any non-finite post-cast f16 output (0x7C00, incl. 65520.f tie-to-Inf) into *ovf. side: mx8diff12.h's
 bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha,
-                unsigned* ovf, cudaStream_t stream);
+                unsigned* ovf, cudaStream_t stream, bool side = false);
 
 // Multi-CTA 49.7 KB Fused 2-way Up + FP32 SwiGLU + Per-32 UE8M0 MXFP8 Quantizer (U2_128x128_ST3):
 //   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (I%128==0, Mp=(M+127)&~127).
