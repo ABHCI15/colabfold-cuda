@@ -1014,12 +1014,24 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         const f8m::W& wo8 = f8m::weight(A + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
         uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colfp8_90::colPackBytes(L, rowsN));
         uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
-        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         const float* outBias = P(A + "/attention/output_b", blk);
         const float* trLnS = P(ln + "/scale", blk);
         const float* trLnO = P(ln + "/offset", blk);
-        if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows)) {
+#if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
+        const bool tryFused = coltr90::canRunE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+#else
+        constexpr bool tryFused = false;
+#endif
+        F8* xt = tryFused ? nullptr : scratch<F8>(F8_TR_LN, rows * C);
+        if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows, tryFused)) {
           colfp8_90::runColAttn(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
+#if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
+          if (tryFused && coltr90::runE8(o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
+            transitionDone = true;
+            return;
+          }
+#endif
+          if (!xt) xt = scratch<F8>(F8_TR_LN, rows * C);
           rowfp8_90::runOutLn(o8, wo8, outBias, m16, trLnS, trLnO, xt, live);
           EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
           return;
