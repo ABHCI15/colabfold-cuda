@@ -1,4 +1,8 @@
-"""Repeat a batch job near the ordinary/short path boundary on a 12 GB RTX 4070 Ti."""
+"""Repeat a batch job near a memory boundary on a 12 GB RTX 4070 Ti.
+
+The default tests ordinary vs short path selection. Use --tokens 512 --memory 4.6
+to exercise the fit check on the second call. Both boundaries depend on the card.
+"""
 import argparse
 from pathlib import Path
 import subprocess

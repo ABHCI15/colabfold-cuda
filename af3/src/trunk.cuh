@@ -579,7 +579,7 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
   const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
   const double perToken = fam * MSA_FIT_BYTES * msaRows;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes();
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
   // (the longest n with perPair n^2 + perToken n within what is free)

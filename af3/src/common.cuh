@@ -2170,12 +2170,14 @@ inline LF_TLS size_t LEVER_FLOOR = 0;
 // working set is its share's, so asked of the whole pair a 2,964-token fold on 4 x 48 GB took every short-of-room path
 // (the triangle in rounds, the stacks' buffers given back each pass, no graph): 43.0 against 40.5 s
 inline LF_TLS int SHORT_PAIR_SHARE = 1;
+// Free memory already excludes weight caches kept by previous inputs.
+inline size_t pendingCacheBytes() {
+  return FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
+}
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  // Free memory already excludes resident weight caches. Reserve only the rest for path selection.
-  const size_t pending = FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
-  const size_t keep = spareKept(t, 20) + pending + SHORT_PAIR_COLD_KEEP;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // A shared slot can be larger than the operand that will reuse it. A sized
