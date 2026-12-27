@@ -1470,6 +1470,15 @@ static int foldMain(int argc, char** argv) {
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
       SHARED_NESTED.push_back(p);
+#if LF_AF2_PAIRFUSE80
+    if (!fp8Tensor() && af2pf80::onToutGin()) {
+      SHARED_FAMILIES.push_back("ftriab.");
+      for (const char* outer : { "tmpl.", "mtmpl." }) SHARED_NESTED.push_back({ outer, "ftriab." });
+      SHARED_NESTED.push_back({ "ftri.", "ftriab." });
+      SHARED_NESTED.push_back({ "ftri.", "fatt." });
+      SHARED_NESTED.push_back({ "ftri.", "fbias." });
+    }
+#endif
   }
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
   M.upload(0);
