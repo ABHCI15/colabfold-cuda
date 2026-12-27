@@ -148,7 +148,9 @@ inline void prepareModel() {
     // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
     packWeights(W1, W2, e.w1_8, e.w1Inv, e.w2_8, e.w2Inv, t.C, t.I, nullptr, STREAM);
     CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-    s.cache.emplace(key, e).first->second.slab = guard.release();
+    // Keep the slab guarded until emplace succeeds (the RHS of assignment runs first).
+    auto inserted = s.cache.emplace(key, e);
+    if (inserted.second) inserted.first->second.slab = guard.release();
     packedAny = true;
   }
   if (packedAny) pdlMarkPack();

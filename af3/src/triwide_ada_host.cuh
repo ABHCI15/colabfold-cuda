@@ -178,7 +178,9 @@ inline void prepareModel() {
         // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
         packTriIn(Wp, Wgate, Wgl, p.w8, p.colInv, C, nullptr, STREAM);
         CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-        s.inCache.emplace(key, p).first->second.slab = guard.release();
+        // Keep the slab guarded until emplace succeeds (the RHS of assignment runs first).
+        auto inserted = s.inCache.emplace(key, p);
+        if (inserted.second) inserted.first->second.slab = guard.release();
         packedAny = true;
       }
     }
@@ -196,7 +198,9 @@ inline void prepareModel() {
         p.colInv = reinterpret_cast<float*>(guard.slab.ptr + wBytes);
         packTriOut(Wout, p.w8, p.colInv, C, nullptr, STREAM);
         CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
-        s.outCache.emplace(outKey, p).first->second.slab = guard.release();
+        // Keep the slab guarded until emplace succeeds (the RHS of assignment runs first).
+        auto inserted = s.outCache.emplace(outKey, p);
+        if (inserted.second) inserted.first->second.slab = guard.release();
         packedAny = true;
       }
     }
