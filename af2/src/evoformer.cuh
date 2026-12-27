@@ -920,12 +920,15 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   float* out = scratch<float>("row.out", rows * C);
   add([&](float* dst) { gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, dst); });
 }
-inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
+#include "coltr90.cuh"
+// True only if the output kernel also ran this block's MSA transition.
+inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
   int L = t.L; size_t rows = (size_t)rowsN * L;
   const size_t live = t.msaLive ? std::min(rows, t.msaLive) : rows;      // (the rows whose update is read: every row attends still)
   std::string A = S + "msa_column_attention";
   if (MSA16 && msa == t.msa16) {
+    bool transitionDone = false;
     // (as attentionCoreAcross, its MSA, output and output projection bf16 - or f16)
     withMsa16([&](auto tag) {
     using B16 = decltype(tag);
@@ -995,6 +998,12 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
                                                        (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
       if (emit) {
+#if LF_AF2_COLTR90
+        if (coltr90::run<true>(o, w.out, P(A + "/attention/output_b", blk), m16, live, S + "msa_transition", blk)) {
+          transitionDone = true;
+          return;
+        }
+#endif
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
@@ -1081,6 +1090,12 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                                                      (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+#if LF_AF2_COLTR90
+      if constexpr (BF) if (coltr90::run<false>(o, w.out, P(A + "/attention/output_b", blk), m16, live, S + "msa_transition", blk)) {
+        transitionDone = true;
+        return;
+      }
+#endif
       if (msatr90_3wg::on() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && live > 2048) {
         half* xt = scratch<half>(TR_LN, rows * C);
         outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
@@ -1096,7 +1111,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     }
     ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
     });
-    return;
+    return transitionDone;
   }
   if (FAST) {
     const float* mt = nullptr;
@@ -1108,7 +1123,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     half* xn = scratch<half>("fcol.xn", rows * C);
     layerNormH(msa, xn, rows, C, A + "/query_norm", blk);
     attentionCoreAcross(xn, L, rowsN, C, A + "/attention", blk, nullptr, msa, mt);
-    return;
+    return false;
   }
   float* tr = scratch<float>("col.tr", rows * C);
   float* mt = nullptr;                          // an all-ones mask is skipped (it adds zero), and never transposed
@@ -1118,6 +1133,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
   layerNorm(tr, xn, rows, C, A + "/query_norm", blk);
   float* out = scratch<float>("col.out", rows * C);
   gatedAttention(xn, L, rowsN, C, A + "/attention", blk, H, D, mt, nullptr, out, msa, L, rowsN);
+  return false;
 }
 inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C,
                                      const float* msaMask) {
@@ -3381,9 +3397,11 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
     PAIR16 = AF2_P16;
     msaRowAttention(t, S, blk, msa, rowsN, C, H, D, mask, keep ? keep + (size_t)4 * t.L * 128 : nullptr);
     PAIR16 = false;
+    bool transitionDone = false;
     if (extraStack) msaColumnGlobalAttention(t, S, blk, msa, rowsN, C, mask);
-    else msaColumnAttention(t, S, blk, msa, rowsN, C, H, D, mask);
-    transition(msa, t.msaLive ? std::min((size_t)rowsN * t.L, t.msaLive) : (size_t)rowsN * t.L, C, S + "msa_transition", blk);
+    else transitionDone = msaColumnAttention(t, S, blk, msa, rowsN, C, H, D, mask);
+    if (!transitionDone)
+      transition(msa, t.msaLive ? std::min((size_t)rowsN * t.L, t.msaLive) : (size_t)rowsN * t.L, C, S + "msa_transition", blk);
   }
   t.msaLive = 0;
   PAIR16 = AF2_P16;
