@@ -1127,9 +1127,9 @@ static int foldMain(int argc, char** argv) {
     }
     struct ContactReady { std::vector<float> contact; std::vector<std::string> text; };
     std::vector<float> contact;
-    std::future<ContactReady> contactFuture;
+    matrixjson::Task<ContactReady> contactFuture;
     struct WaitContact {
-      std::future<ContactReady>& f;
+      matrixjson::Task<ContactReady>& f;
       ~WaitContact() { if (f.valid()) f.wait(); }
     } waitContact{contactFuture};
     if (!sharded(t) && needContact) {
@@ -1302,8 +1302,7 @@ static int foldMain(int argc, char** argv) {
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
     // (the input's atoms and chains, which the scores and the files read: template.pdb parsed while the GPU samples)
-    std::future<void> atomsRead;
-    struct JoinAtoms { std::future<void>& f; ~JoinAtoms() { if (f.valid()) f.wait(); } } joinAtoms{atomsRead};
+    matrixjson::Task<void> atomsRead;
     if (!structural && !noConfidence) atomsRead = matrixjson::spawn([ids = chainNames()] { chainNames() = ids; foldAtoms(); });
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
@@ -1590,9 +1589,9 @@ static int foldMain(int argc, char** argv) {
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; };
     std::vector<std::unique_ptr<SampleDone>> done;
-    std::vector<std::future<void>> hostWork;
+    std::vector<matrixjson::Task<void>> hostWork;
     struct JoinHost {
-      std::vector<std::future<void>>& v;
+      std::vector<matrixjson::Task<void>>& v;
       ~JoinHost() { for (auto& w : v) if (w.valid()) w.wait(); }
     } joinHost{hostWork};
     static LF_TLS std::vector<ConfDeferred> confSlots;
@@ -1625,11 +1624,7 @@ static int foldMain(int argc, char** argv) {
     const FoldAtoms& inputAtoms = foldAtoms();                     // (built here, before any thread reads it)
     renderContacts();                // (a sharded pair's, read above; or the async contact result)
     // the clash and disorder terms need the coordinates alone: every sample's on a thread from here, beside the heads
-    std::vector<std::future<StructureScores>> scoring;
-    struct JoinScoring {
-      std::vector<std::future<StructureScores>>& v;
-      ~JoinScoring() { for (auto& w : v) if (w.valid()) w.wait(); }
-    } joinScoring{scoring};
+    std::vector<matrixjson::Task<StructureScores>> scoring;
     if (!structural)                 // (OpenDDE's read the residues' atoms, gathered below)
       for (size_t k = 0; k < cn; ++k)
         scoring.push_back(matrixjson::spawn([&xs, &inputAtoms, k, cn, atoms3] {
@@ -1763,17 +1758,17 @@ static int foldMain(int argc, char** argv) {
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
       hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
-                                                         scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
+                                                         scoresLater = structural ? matrixjson::Task<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
         struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         try {
+          auto scores = std::move(scoresLater);     // (waited for in here, however this ends)
           chainNames() = ids;  // The writer thread has its own chain labels.
           // (the structure's file and the confidences' beside each other and the scores, each from the moment what it reads of
           // the head is on the host)
           const bool files = many && dp->path != "/dev/null";
           ConfidencesAhead ahead;
-          std::future<void> structure, confidences;
-          matrixjson::WaitAll waitFiles(structure, confidences);
+          matrixjson::Task<void> structure, confidences;
           auto writeFiles = [&] {
             structure = matrixjson::spawn([dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
               FailMode sfm(failThrows);

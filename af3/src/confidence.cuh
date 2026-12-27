@@ -1654,7 +1654,6 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
     if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
       auto planesDone = matrixjson::spawn(planes);
       auto chainDone = matrixjson::spawn(chain);
-    matrixjson::WaitAll waitPlanes(planesDone, chainDone);
       confidenceTmFromRows(out, meanP, hasP, {}, d.n);
       out.tmTerm = chainDone.get();
       planesDone.get();
@@ -1675,7 +1674,6 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
     auto planesDone = matrixjson::spawn(planes);
     auto chainDone = matrixjson::spawn(chain);
-    matrixjson::WaitAll waitPlanes(planesDone, chainDone);
     confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
     out.tmTerm = chainDone.get();
     planesDone.get();

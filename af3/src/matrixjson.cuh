@@ -14,7 +14,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <vector>
 #include <unistd.h>
 
@@ -162,13 +161,24 @@ inline HostPool& hostPool() {
     delete fresh;        // (another thread of this process was first: o is its pool now)
   }
 }
-// std::async(std::launch::async, f) on a worker. The future does NOT wait in its destructor: WaitAll below does
+// a pool task's future that waits for it when it goes, as std::async's does: a scope left by an exception still waits for the
+// tasks that read its locals (declare it after them; .share() gives that up)
+template <class R>
+struct Task : std::future<R> {
+  Task() = default;
+  Task(std::future<R>&& f) noexcept : std::future<R>(std::move(f)) {}
+  Task(Task&&) = default;
+  Task& operator=(Task&& o) { if (this != &o) { join(); std::future<R>::operator=(std::move(o)); } return *this; }
+  ~Task() { join(); }
+  void join() { if (this->valid()) this->wait(); }
+};
+// std::async(std::launch::async, f) on a worker
 template <class F>
-inline auto spawn(F&& f) -> std::future<decltype(f())> {
+inline auto spawn(F&& f) -> Task<decltype(f())> {
 #if LF_HOST_TAIL
   using R = decltype(f());
   auto task = std::make_shared<std::packaged_task<R()>>(std::forward<F>(f));
-  std::future<R> done = task->get_future();
+  Task<R> done(task->get_future());
   std::function<void()> run = [task] { (*task)(); };      // (what f throws is kept for get())
   bool given = false;
   try { given = hostPool().give(run); } catch (...) {}
@@ -178,14 +188,6 @@ inline auto spawn(F&& f) -> std::future<decltype(f())> {
   return std::async(std::launch::async, std::forward<F>(f));
 #endif
 }
-// (a scope left by an exception still waits for the tasks that read its locals: declare it after them)
-template <class... F>
-struct WaitAll {
-  std::tuple<F&...> f;
-  explicit WaitAll(F&... x) : f(x...) {}
-  ~WaitAll() { std::apply([](auto&... x) { ((x.valid() ? x.wait() : void()), ...); }, f); }
-};
-template <class... F> WaitAll(F&...) -> WaitAll<F...>;
 // fn(k, i0, i1) over [0, n) cut into `parts` ranges, all done when this returns: taken one at a time by the caller and up to
 // parts - 1 workers, whoever is first. What a range throws is rethrown here, after every range taken has ended
 template <class Fn>
