@@ -464,6 +464,8 @@ static int foldMain(int argc, char** argv) {
   };
   const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
+  LEVER_FLOOR = 0;
+  ROOM_ANSWERED.clear();
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died

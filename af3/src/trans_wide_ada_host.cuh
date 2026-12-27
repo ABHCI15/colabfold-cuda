@@ -96,12 +96,42 @@ inline void prepareModel() {
     targets.push_back({pre, C, I});
   }
 
-  // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
-  // before calling Wh() or keptMalloc(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
+  // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold file-backed (segment, halfGroup)
+  // mirror (matching segmentHalf() in common.cuh: all kind-'t' entries with 8-half padding + convertTable temp,
+  // plus segment device upload if cold) or cold non-file FP16 weights, before calling Wh() or keptMalloc().
   size_t needBytes = 0;
+  size_t maxMirrorTempBytes = 0;
+  std::set<std::pair<int, std::string>> seenColdGroups;
+  std::set<int> seenColdSegs;
   std::set<std::string> seenColdFp16;
   auto addColdFp16 = [&](const std::string& wname) {
-    if (!WH.count(wname) && !WH_AT.count(wname) && seenColdFp16.insert(wname).second)
+    if (WH.count(wname)) return;
+    auto mit = M.index.find(wname);
+    if (mit != M.index.end()) {
+      const int seg = mit->second.seg;
+      const auto& segObj = M.segs[seg];
+      const bool fileBacked = !WF.count(wname) || (segObj.device && WF[wname] == segObj.device + mit->second.devOffset);
+      if (fileBacked) {
+        const std::string grp = halfGroup(wname);
+        auto hmit = segObj.halfMirrors.find(grp);
+        if (hmit != segObj.halfMirrors.end() && hmit->second != nullptr) return;
+        if (seenColdGroups.insert({seg, grp}).second) {
+          if (!segObj.device && seenColdSegs.insert(seg).second)
+            needBytes += segObj.deviceBytes;
+          constexpr size_t CONV_CHUNK = 65536;
+          size_t totalElems = 0, chunks = 0;
+          for (const auto& [name, e] : M.index) {
+            if (e.seg != seg || e.kind != 't' || halfGroup(name) != grp) continue;
+            totalElems += (e.length + 7) / 8 * 8;
+            chunks += (e.length + CONV_CHUNK - 1) / CONV_CHUNK;
+          }
+          needBytes += std::max<size_t>(totalElems, 1) * sizeof(half);
+          maxMirrorTempBytes = std::max(maxMirrorTempBytes, chunks * 3u * sizeof(size_t));
+        }
+        return;
+      }
+    }
+    if (!WH_AT.count(wname) && seenColdFp16.insert(wname).second)
       needBytes += lenW(wname) * sizeof(half);
   };
   for (const Target& t : targets) {
@@ -112,7 +142,8 @@ inline void prepareModel() {
       addColdFp16(t.pre + ".transition2");
     }
   }
-  if (needBytes > 0 && !roomFor(needBytes)) return;
+  const size_t totalCheckBytes = needBytes + maxMirrorTempBytes;
+  if (totalCheckBytes > 0 && !roomFor(totalCheckBytes)) return;
 
   bool packedAny = false;
   for (const Target& t : targets) {
