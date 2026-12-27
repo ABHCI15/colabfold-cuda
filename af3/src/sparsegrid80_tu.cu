@@ -1773,7 +1773,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr int ANISO_STRIDE = LF_SPARSE_GRID80_ANISO_STRIDE;
 
 #if SPARSEGRID80_DEV
-constexpr float SQRT_ALPHA = 1.224744871391589f;  // sqrt(1.5): evolved anisotropic channel-std weight
+constexpr float ALPHA = 1.5f;  // evolved weight of the channels' std product, applied in FP32 (a std times sqrt(1.5) can pass 65504: KITE)
 constexpr int ANISO_SLABS = K_KEEP / 32;
 
 __device__ __forceinline__ uint32_t smem_ptr(const void* p) {
@@ -1809,7 +1809,7 @@ __device__ __forceinline__ unsigned pack_h2(float a, float b) {
 }
 #endif
 
-// Kernel 1 (Aniso): Single-Pass Per-Channel (mean, sqrt(1.5)*std) Envelope Pooler.
+// Kernel 1 (Aniso): Single-Pass Per-Channel (mean, std) Envelope Pooler.
 //   ZERO second pass over QKVg, ZERO warp shuffles inside loop, ZERO sqrtf inside loop, ZERO SMEM, 0 B spills!
 //   Warps 0..3 pool Q[h=0..3], warps 4..7 pool K[h=0..3] (4 BK=8 sub-blocks) reading contiguous 512B/token.
 template <int ROW_STRIDE>
@@ -1850,7 +1850,7 @@ pool_aniso64_k(
     const float var = fmaxf(s2 * inv - mu * mu, 0.f);
     half* dst = q64 + ((size_t)gh * nqBlk + qb) * 64;
     dst[d]      = __float2half(mu);
-    dst[d + 32] = __float2half(sqrtf(var) * SQRT_ALPHA);
+    dst[d + 32] = __float2half(sqrtf(var));
   } else {
     const int kb0 = qb * 4;
     for (int sub = 0; sub < 4; ++sub) {
@@ -1875,7 +1875,7 @@ pool_aniso64_k(
       const float var = fmaxf(s2 * inv - mu * mu, 0.f);
       half* dst = k64 + ((size_t)gh * nkBlk + kb) * 64;
       dst[d]      = __float2half(mu);
-      dst[d + 32] = __float2half(sqrtf(var) * SQRT_ALPHA);
+      dst[d + 32] = __float2half(sqrtf(var));
     }
   }
 #else
@@ -1973,6 +1973,7 @@ select_topk_aniso_k(
       for (int p = 0; p < 4; ++p) {
         float2 kf = __half22float2(kh[p]);
         int idx = u * 4 + p;
+        if (idx >= 16) { kf.x *= ALPHA; kf.y *= ALPHA; }  // (halves 32..63: the stds)
         float2 q0f = __half22float2(sm_q[0][idx]);
         d0 = fmaf(q0f.x, kf.x, fmaf(q0f.y, kf.y, d0));
         if (nqValid > 1) { float2 q1f = __half22float2(sm_q[1][idx]); d1 = fmaf(q1f.x, kf.x, fmaf(q1f.y, kf.y, d1)); }
@@ -2154,10 +2155,11 @@ direct_bias_exp2_aniso_k(
       float sum = 0.f;
       #pragma unroll
       for (int t = 0; t < 4; ++t) {
-        float p0 = exp2f(score[t][2 * j]     - ref);
-        float p1 = exp2f(score[t][2 * j + 1] - ref);
-        sum += p0 + p1;
-        prob[t][j] = pack_h2(p0, p1);
+        // (the sum takes the weights as the product does, rounded to half, so an average of V stays within V's range: CODEX)
+        const half2 ph = __floats2half2_rn(exp2f(score[t][2 * j] - ref), exp2f(score[t][2 * j + 1] - ref));
+        const float2 pf = __half22float2(ph);
+        sum += pf.x + pf.y;
+        prob[t][j] = *reinterpret_cast<const unsigned*>(&ph);
       }
       sum += __shfl_xor_sync(0xffffffffu, sum, 2);
       sum += __shfl_xor_sync(0xffffffffu, sum, 1);

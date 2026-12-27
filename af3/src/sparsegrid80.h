@@ -147,7 +147,7 @@ inline MetaLayout layout(int n, size_t rows) {
   MetaLayout m{};
   size_t cur = 0;
 #if LF_SPARSE_GRID80_ANISO
-  // FP16-packed 64-dim [mean[32], sqrt(1.5)*std[32]] = 128 B/blk (same footprint as 32 floats; drops q_rad, k_rad, b_pm!)
+  // FP16-packed 64-dim [mean[32], std[32]] = 128 B/blk (same footprint as 32 floats; drops q_rad, k_rad, b_pm!)
   m.offQblk  = cur; cur = align16(cur + G * HEADS * nqBlk * (2 * D_HEAD) * sizeof(half));
   m.offQrad  = cur;
   m.offKblk  = cur; cur = align16(cur + G * HEADS * nkBlk * (2 * D_HEAD) * sizeof(half));
