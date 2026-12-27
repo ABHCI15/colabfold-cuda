@@ -1704,6 +1704,10 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC, bool m8 = f
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triout12host.cuh"
 #endif
+#include "triwide_ada.h"      // (wide-pair Ada sm_89 --approx FP8 triIn & triOut)
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#include "triwide_ada_host.cuh"
+#endif
 #ifndef LF_TC5_WIDE
 #define LF_TC5_WIDE 1
 #endif
@@ -1764,6 +1768,13 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
         mx8to12::run<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                std::is_same_v<TP, __nv_bfloat16> &&
+                (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>))
+    if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
+        triwa::runOut<C, T2>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
 #endif
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES

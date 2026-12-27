@@ -1064,6 +1064,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
   mx8to12::Conf16Scope mx8to12Conf16Scope;
 #endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  triwa::Conf16Scope triwaConf16Scope;
+#endif
   for (int k = 0; k < nb; ++k)
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
