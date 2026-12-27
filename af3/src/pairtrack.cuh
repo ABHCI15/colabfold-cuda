@@ -2276,6 +2276,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8wide12host.cuh"
 #endif
+#include "trans_wide_ada.h"
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#include "trans_wide_ada_host.cuh"
+#endif
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
@@ -2310,6 +2314,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #endif
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8w12::run(x, into(x), rows, C, I, pre)) return;
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
