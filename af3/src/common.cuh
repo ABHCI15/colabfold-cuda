@@ -3095,6 +3095,9 @@ inline const float* W(const std::string& k) {
   return WF[k] = const_cast<float*>(M.dev(k));
 }
 inline void deviceWeight(const std::string& k, float* p, size_t n) { WF[k] = p; WLEN[k] = n; }
+// ...or a name for a piece of a weight that something else owns: forgotten with the rest, never freed
+inline LF_TLS std::set<std::string> WF_VIEW;
+inline void viewWeight(const std::string& k, const float* p, size_t n) { deviceWeight(k, const_cast<float*>(p), n); WF_VIEW.insert(k); }
 // The concatenation on the device from its copies of the parts. concatColumns returns `key`, under
 // which W()/Wh() serve the (C, sum of widths) result.
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld) {   // dst[c][o] = src[o][c]
@@ -3542,6 +3545,9 @@ inline size_t compactWeights(int seg, const std::function<bool(const std::string
 inline void forgetDerivedWeights() {
   ++MEM_GEN;
   CK(lfDeviceSynchronize());
+  for (auto& f : FORGET_HOOKS) f();     // (first: a hook that owns a weight it named takes the name along, and it is not freed again below)
+  for (const auto& k : WF_VIEW) { WF.erase(k); WLEN.erase(k); }
+  WF_VIEW.clear();
   for (auto& [k, h] : WH) if (!WH_MIRROR.count(k)) { if (WH_POOL.erase(h)) CK(cudaFreeAsync(h, STREAM)); else CK(lfFree(h)); }
   WH.clear(); WH_MIRROR.clear(); WH_AT.clear(); WH_POOL.clear();
   for (auto& s : M.segs) { for (auto& [g, h] : s.halfMirrors) CK(lfFree(h)); s.halfMirrors.clear(); }
@@ -3551,7 +3557,6 @@ inline void forgetDerivedWeights() {
     else CK(lfFree(it->second));
     WLEN.erase(it->first); it = WF.erase(it);
   }
-  for (auto& f : FORGET_HOOKS) f();
 }
 inline LF_TLS std::map<std::string, int*> IDEV;
 inline const int* Idev(const std::string& k) {
@@ -3571,7 +3576,7 @@ inline void forgetEntries(const std::vector<std::string>& names) {
   }
   // an input that brought its own weights was the only file open: the packs made from them are kept by address, and the
   // next input's weights may be given the same one (CODEX). With --weights those stay, and so do their packs
-  if (M.segs.empty()) forgetDerivedWeights();
+  if (M.segs.empty()) { forgetDerivedWeights(); CONCAT.clear(); WLEN.clear(); }     // (and how they were concatenated: the next model's widths differ)
 }
 inline const float* Fdev(const std::string& k) {     // non-weight float inputs (batch fields)
   return W(k);
