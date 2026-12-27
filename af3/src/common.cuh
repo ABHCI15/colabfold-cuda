@@ -2922,7 +2922,7 @@ inline int w8TrimDiffEarly() {
 }
 inline int w8TrimDiffLate() {
   static const int v = getenv("AF3_W8_TRIM_DIFF_LATE") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_LATE")), 0, 3)
-                     : getenv("AF3_W8_TRIM_DIFF")      ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 1;
+                     : getenv("AF3_W8_TRIM_DIFF")      ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 0;
   return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? v : 0;
 }
 inline int w8TrimDiff() {
