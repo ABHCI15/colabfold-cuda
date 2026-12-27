@@ -695,7 +695,8 @@ inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* val
 #if LF_EF2_SWA_SHARE4
   // Keep at least 256 blocks across four heads and samples. The first group
   // needs 128 valid ranks so its clipped windows end on 16-row boundaries.
-  if (hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
+  // An L40S: the sampler -0.7 to -1.1% at 200 to 1,000 tokens. An A100 level, an H100 +1.5% at 600 and 1,000 with five samples.
+  if (ccOf() == 89 && hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
     return launch(std::integral_constant<int, 4>{});
 #endif
   launch(std::integral_constant<int, 1>{});
