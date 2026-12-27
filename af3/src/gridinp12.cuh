@@ -510,7 +510,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     if (capturingNow()) return false;                    // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInPK<true>)); ptx = a.ptxVersion;
     if (ptx == 120) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
-    if (ptx == 120 && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
+    if (LF_GRID_IN_WAVES && ptx == 120 && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
   }
   if (ptx != 120) return false;
   const unsigned g = (unsigned)(rows / n), tiles = g * (((unsigned)n + 15) / 16), grid = (tiles + WARPS - 1) / WARPS;
