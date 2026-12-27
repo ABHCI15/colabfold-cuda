@@ -2438,11 +2438,20 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
   CK(cudaMemcpyAsync(dev, PARK_HOST, bytes, cudaMemcpyHostToDevice, STREAM));
 }
 #include <cuda_fp8.h>
+static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
 inline int ccOf() {
   static const int cc = [] {
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
+    // A program holding only a V100's code runs on a newer card from its PTX, but the kernels chosen there by the card
+    // are empty in it: a 100-residue AlphaFold2 fold on an A100 came out at pLDDT 85 for 49, silently. Refused. (A T4's
+    // and an A100's code do run on newer cards, and a V100's on a T4.)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    if (ma >= 8 && a.ptxVersion < 75) {
+      fprintf(stderr, "Error: this program was built for a V100 (sm_70) alone and this card is sm_%d%d: build it again here, or with --archs=\"70 %d%d\"\n", ma, mi, ma, mi);
+      lfExit(1);
+    }
     return ma * 10 + mi;
   }();
   return cc;
@@ -2457,11 +2466,9 @@ inline int ccOf() {
 // way a host can ask it instead: the probe kernel's ptxVersion, the architecture of the code actually loaded on this
 // card (fp8Tensor's rule, twenty lines down). An image whose device pass was 75 or newer has no m8 body to dispatch
 // into, whatever the card reports.
-static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 inline bool m8Runnable() {
-  // (the loaded code alone decides, whatever the card: a Volta image runs as it is on a Turing card, and its PTX is
-  // compiled for a newer one with that branch already taken - m8n8k4 is legal from sm_70 on, slow past it. A card test
-  // here gave those kernels the other branch's shared memory and weight layout - CODEX)
+  // (the loaded code alone decides, whatever the card: a Volta image runs as it is on a Turing card. A card test here
+  // gave those kernels the other branch's shared memory and weight layout - CODEX. Newer cards: ccOf() refuses it)
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK)); return a.ptxVersion < 75; }();
   return on;
 }
