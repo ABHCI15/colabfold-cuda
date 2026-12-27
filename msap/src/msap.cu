@@ -935,7 +935,21 @@ int main(int argc, char** argv) {
   } else {
     Alignment al = readA3m(a3m);
     breaks = al.chainBreaks;
-    if (!breaksArg.empty()) { breaks.clear(); for (const char* p = breaksArg.c_str(); *p;) { breaks.push_back((int)strtol(p, (char**)&p, 10)); if (*p == ',') ++p; else break; } }
+    if (!breaksArg.empty()) {
+      breaks.clear();
+      // every part a whole number, the list consumed entire: "50;120" kept only 50, and strtol's
+      // wrap turned "4294967346" into a plausible 50 that the range check below could not catch
+      for (size_t start = 0;;) {
+        const size_t comma = breaksArg.find(',', start);
+        const std::string part =
+            breaksArg.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        int b = 0;
+        if (!lf::intFlag("--chain-breaks", part.c_str(), b, 1)) return 1;
+        breaks.push_back(b);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
     L = (int)al.rows[0].size();
     std::vector<int> kept = filterRows(al.rows, cov, qid);
     std::vector<int> rows = greedyRows(al.rows, kept, maxDepth);
@@ -945,6 +959,8 @@ int main(int argc, char** argv) {
            qid.text, S);
   }
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
+  // (the same place twice would count a chain of no columns and shift the index twice - CODEX)
+  if (std::set<int>(breaks.begin(), breaks.end()).size() != breaks.size()) { fprintf(stderr, "a chain break is given twice\n"); return 1; }
   const int C = 256, Cm = 464;
   // (the conditions ef2 keeps ESMFold2's pair bf16 under)
   // (the fused bf16 pair from 80 tokens, as before ESMFold2's small-pair forms lowered its own threshold: not measured here)

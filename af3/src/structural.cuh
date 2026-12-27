@@ -203,7 +203,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
       size_t lo = std::max<size_t>(start[k], a), hi = std::min<size_t>(start[k + 1], a + cnt);
       if (lo >= hi) continue;
       std::string w = E + "pairBlockProj#" + std::to_string(k);
-      if (!WF.count(w)) deviceWeight(w, (float*)W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
+      if (!WF.count(w)) viewWeight(w, W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
       linear<float, float>(gathered + (lo - a) * C, projected + (lo - a) * C, hi - lo, C, C, w);
     }
     auto scatter = [&](auto* out) {
@@ -261,8 +261,11 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
   distOut[ij] = distance;
   binOut[ij] = bin;
 }
+// Enable BF16 (PAIR16) OpenDDE confidence pairformer by default on bf16Tensor() GPUs (sm_80..sm_120a;
+// verified 0.000 A CA/Lig RMSD, pLDDT +/-0.01, pTM/ipTM +/-0.000, LF_SCRATCH_PROOF=2 PASS on A100 & A30).
+// Compile with -DLF_DDE_CONF_P16=0 to restore FP32 ddeConfidence pair.
 #ifndef LF_DDE_CONF_P16
-#define LF_DDE_CONF_P16 0
+#define LF_DDE_CONF_P16 1
 #endif
 template <class SrcT, class DstT>
 __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,

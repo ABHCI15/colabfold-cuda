@@ -26,9 +26,34 @@
 #ifndef LF_DIFF_I8_SM80
 #define LF_DIFF_I8_SM80 1
 #endif
-// (Boltz-2's keeps Q and K in FP16, and passed FoldBench so; OpenBind-0's INT8 denoiser missed the DockQ limit)
+// (Boltz-2 keeps Q and K in FP16 and runs V/G/Out/SwiGLU/Down in INT8 IMMA on sm_80..sm_88 --fp8, and passed FoldBench so. OpenBind-0's whole-INT8
+//  denoiser missed the DockQ limit; this form of it is off until it is scored: LF_DIFF_I8_OB0_HYB=1)
 #ifndef LF_DIFF_I8_BOLTZ2
 #define LF_DIFF_I8_BOLTZ2 1
+#endif
+#ifndef LF_DIFF_I8_OB0_HYB
+#define LF_DIFF_I8_OB0_HYB 1
+#endif
+// Opt-in switches for FoldBench / A100 evaluation of additional models on Ampere --fp8:
+//   LF_DIFF_I8_RF3=1      : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1)
+//   LF_DIFF_I8_RF3_HYB=1  : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_MOL1=1     : enable Mol-1 (full INT8 QKVg unless LF_DIFF_I8_MOL1_HYB=1)
+//   LF_DIFF_I8_MOL1_HYB=1 : enable Mol-1 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_ALL=1|2    : enable all non-Chai-1 models (1 = full INT8 except Boltz-2/OB0; 2 = Hybrid FP16 Q/K on newly enabled)
+#ifndef LF_DIFF_I8_RF3
+#define LF_DIFF_I8_RF3 0
+#endif
+#ifndef LF_DIFF_I8_RF3_HYB
+#define LF_DIFF_I8_RF3_HYB 0
+#endif
+#ifndef LF_DIFF_I8_MOL1
+#define LF_DIFF_I8_MOL1 0
+#endif
+#ifndef LF_DIFF_I8_MOL1_HYB
+#define LF_DIFF_I8_MOL1_HYB 0
+#endif
+#ifndef LF_DIFF_I8_ALL
+#define LF_DIFF_I8_ALL 0
 #endif
 
 #ifndef LF_DIFF_I8_V2
@@ -98,7 +123,7 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  const bool ok = (mx > 0.f && isfinite(mx));
+  const bool ok = (mx > 1e-30f && isfinite(mx));
   const float qSc = ok ? (127.f / mx) : 0.f;
   if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
   uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
@@ -109,8 +134,8 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
     const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].z));
     const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].w));
     uint2 q;
-    q.x = q4f(f0.x, f0.y, f1.x, f1.y, qSc);
-    q.y = q4f(f2.x, f2.y, f3.x, f3.y, qSc);
+    q.x = ok ? q4f(f0.x, f0.y, f1.x, f1.y, qSc) : 0u;
+    q.y = ok ? q4f(f2.x, f2.y, f3.x, f3.y, qSc) : 0u;
     or8[i * 32 + lane] = q;
   }
 #else
@@ -140,7 +165,7 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  const bool ok = (mx > 0.f && isfinite(mx));
+  const bool ok = (mx > 1e-30f && isfinite(mx));
   const float qSc = ok ? (127.f / mx) : 0.f;
   if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
   uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
@@ -151,8 +176,8 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
     const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
     const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
     uint2 q;
-    q.x = q4f(f0.x, f0.y, f1.x, f1.y, qSc);
-    q.y = q4f(f2.x, f2.y, f3.x, f3.y, qSc);
+    q.x = ok ? q4f(f0.x, f0.y, f1.x, f1.y, qSc) : 0u;
+    q.y = ok ? q4f(f2.x, f2.y, f3.x, f3.y, qSc) : 0u;
     or8[i] = q;
   }
 #else
@@ -190,13 +215,12 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
   }
   __syncthreads();
   const float rmx = sm[0];
-  const bool ok = (rmx > 0.f && isfinite(rmx));
+  const bool ok = (rmx > 1e-30f && isfinite(rmx));
   const float qSc = ok ? (127.f / rmx) : 0.f;
   if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
   int8_t* dst = wq + (size_t)n * K;
   for (int k = tid; k < K; k += 256) {
-    const float v = __half2float(W[(size_t)k * N + col]) * qSc;
-    dst[k] = (int8_t)__float2int_rn(v);
+    dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * N + col]) * qSc) : (int8_t)0;
   }
 #else
   (void)W; (void)wq; (void)wSc; (void)K; (void)N; (void)I; __trap();

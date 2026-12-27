@@ -11,6 +11,7 @@
 #include "../../cpp/featurise/run_flags.h"
 #include <dirent.h>
 #include <future>
+#include <optional>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
 // the fused pair kernels four blocks deep (LF_SM_SMEM >= 164 KB: an A100, a Hopper part), which hides their latency -
 // AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
@@ -342,6 +343,7 @@ static int foldMain(int argc, char** argv) {
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
+  INPUT_BRINGS_WEIGHTS = !haveWeights;
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
@@ -517,6 +519,8 @@ static int foldMain(int argc, char** argv) {
     return stem + tag;
   };
   const bool detail = confidenceMode != lf::ConfidenceMode::Summary;
+  // (the frontend's own copy, made for --confidence=summary and thrown away, is read for its PAE alone: no contact map in it - CODEX)
+  const bool detailContacts = confidenceMode == lf::ConfidenceMode::Full;
   auto native = [&](const std::string& path) { return nativePath(confidenceMode, inputs[which], path); };
   if (confidenceMode != lf::ConfidenceMode::Full && seedList.empty()) {
     fprintf(stderr, "--confidence requires at least one seed\n"); return 1;
@@ -536,6 +540,8 @@ static int foldMain(int argc, char** argv) {
   if (!embeddingsOnly && !validateDiffusionOptions(diffusion, steps)) return 1;
   DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
   {
+    // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
+    // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
@@ -551,12 +557,20 @@ static int foldMain(int argc, char** argv) {
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
-    DIFF_I8_MODEL = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
+    tokVt600::MODEL_ON = LF_TOK_VT600 && m == "openbind0";
+    const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
+    const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
+    const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
+    const bool i8Mol1 = (LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1";
+    const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
+    DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8Extra;
+    DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
+                     (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
+                     (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||
+                     (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
-    const auto* dr = family.empty() ? nullptr : lf::weights::dialectNamed(family).t;
-    const std::string mb = dr ? (dr->base.empty() ? dr->name : dr->base) : "";
     mx8df2::MODEL_ON = (m == "openbind0" || m == "rosettafold3" ||
-                        mb == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
+                        m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
                        m != "chai1" && m != "helixfold3" && m != "boltz2";
     mx8df2::FORKS = m == "rosettafold3";
 #endif
@@ -867,10 +881,10 @@ static int foldMain(int argc, char** argv) {
       }
       t.pass = 0;
     }
-    // (what the groups before this one left, which a group thrown away goes back to: empty for a fold's first)
-    const auto keptScore = std::make_tuple(bestScore, best, bestSeed, bestSS); const size_t keptRanked = ranking.size();
-    const ConfidenceOut keptConf = conf; const std::vector<float> keptX = x, keptContact = bestContact, keptAffX = affinityX;
-    const auto keptAffIptm = affinityIptm; const std::string keptPath = bestPath;
+    // (what the groups before this one left, which a group thrown away goes back to: copied only where a batch is ranked with another of the
+    // group's still to run. A group's first batch is looked at for an overflow before anything of it is ranked - CODEX)
+    struct Kept { double score; int best; uint64_t seed; StructureScores ss; size_t ranked; ConfidenceOut conf; std::vector<float> x, contact, affX; decltype(affinityIptm) affIptm; std::string path; };
+    std::optional<Kept> kept;
     bool bestHere = false;        // (the best sample so far is this group's)
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
@@ -942,6 +956,7 @@ static int foldMain(int argc, char** argv) {
     };
     auto trunkRoom = [&] {     // (after trunkMsa where there is a trunk: the room is what its MSA leaves)
       LEVERS.clear(); MEM_PHASE = "trunk";
+      TRANS_HEADS = {};      // (a served job that threw inside a block leaves it armed with its own buffers)
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
@@ -1100,11 +1115,11 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detail, n = t.n]() -> ContactReady {
+        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
-          if (detail && !cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
+          if (detailContacts && !cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
           return cr;
         });
       } else {
@@ -1124,7 +1139,7 @@ static int foldMain(int argc, char** argv) {
           contactText = cp.get_future().share();
         }
       }
-      if (detail && !contact.empty() && !contactText.valid())
+      if (detailContacts && !contact.empty() && !contactText.valid())
         contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
     if (!contactFuture.valid()) renderContacts();
@@ -1164,6 +1179,14 @@ static int foldMain(int argc, char** argv) {
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
     bool structural = M.flag("trunk.dialect.structuralTokens");
     Structural st;
+    // (a served job that fails throws or returns past the frees below: these are given back then, or its next jobs run short of the card - CODEX)
+    auto freeStructural = [&st] {
+      if (!st.pair && !st.single) return;
+      DIFF_EXTRA_BIAS = nullptr;
+      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) if (p) CK(cudaFree(p));
+      st = Structural{};
+    };
+    struct AtExit { std::function<void()> f; ~AtExit() { f(); } } stGuard{ freeStructural };     // (nothing left to free on the ordinary way out)
     // (chai-1's diffusion reads its own projection of the token features, not the trunk's: SEPARATE_STRUCTURE_TARGET_FEAT)
     const float *dS = t.single, *dP = t.pair, *dSeq = t.seqMask;
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
@@ -1223,6 +1246,7 @@ static int foldMain(int argc, char** argv) {
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
     DiffusionFold df;
+    AtExit dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
@@ -1281,7 +1305,7 @@ static int foldMain(int argc, char** argv) {
       MEM_PHASE = "diffusion";
       LEVER_FLOOR = 0;
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -1521,7 +1545,7 @@ static int foldMain(int argc, char** argv) {
     if (noConfidence) {
       if (retryGroup()) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.
-      if (c0 + cn < runs.size() && !t.pair && !structural)
+      if (c0 + cn < runs.size() && !t.pair && !structural && !pairParked)     // (parked before its preparation: the next batch reads it there too - CODEX)
         unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       if (out == "/dev/null") continue;
       std::vector<float> zero(structural ? (size_t)t.n * dense : mask.size(), 0.f);
@@ -1703,7 +1727,7 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -1749,7 +1773,7 @@ static int foldMain(int argc, char** argv) {
             writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                              dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
                              contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
-                             dp->ck.ptmRna, detail);
+                             dp->ck.ptmRna, detail, detailContacts);
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
@@ -1767,6 +1791,7 @@ static int foldMain(int argc, char** argv) {
     }
     if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
     if (retryGroup()) break;
+    if (!kept && c0 + cn < runs.size()) kept = Kept{ bestScore, best, bestSeed, bestSS, ranking.size(), conf, x, bestContact, affinityX, affinityIptm, bestPath };
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1814,14 +1839,12 @@ static int foldMain(int argc, char** argv) {
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
       closeOut(rf, native(stem + "_ranking_scores.csv"));
     }
-    if (pvOverflow) {
-      std::tie(bestScore, best, bestSeed, bestSS) = keptScore; ranking.resize(keptRanked);
-      conf = keptConf; x = keptX; bestContact = keptContact; bestPath = keptPath; affinityX = keptAffX; affinityIptm = keptAffIptm;
+    if (pvOverflow && kept) {
+      bestScore = kept->score; best = kept->best; bestSeed = kept->seed; bestSS = kept->ss; ranking.resize(kept->ranked);
+      conf = std::move(kept->conf); x = std::move(kept->x); bestContact = std::move(kept->contact); bestPath = kept->path;
+      affinityX = std::move(kept->affX); affinityIptm = kept->affIptm;
     }
-    if (structural) {
-      DIFF_EXTRA_BIAS = nullptr;
-      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) CK(cudaFree(p));
-    }
+    if (structural) freeStructural();
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
@@ -1862,7 +1885,7 @@ static int foldMain(int argc, char** argv) {
     if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", native(stem + "_summary_confidences.json")) ||
                                (detail && !copyWhole(bestStem + "_confidences.json", native(stem + "_confidences.json")))))
       writeConfidences(native(out), order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail);
+                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail, detailContacts);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     }
     if (STAGES) {
@@ -1881,7 +1904,7 @@ static int foldMain(int argc, char** argv) {
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
     df.preSingle = df.preSnProj = nullptr;
     DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;
@@ -1929,17 +1952,23 @@ static int foldMain(int argc, char** argv) {
     if (!fastAffinity) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
     printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples (%s)\n", recycles, steps, samples, fast ? "fast" : "float32");
     const int seg2 = (int)M.segs.size();
-    const int code = runInput(1);
+    bool done = false;
+    auto restore = [&] {
+      recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
+      saveEmbeddings = embeddings0; saveDistogram = distogram0;
+      fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
+      inputs = {first}; outs = {firstOut}; out = firstOut;
+      done = affinityDone;
+      affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+    };
+    int code = 0;
+    // (a pass that fails throws in a server: its next job took itself for the second pass of this one, in this one's precision - CODEX)
+    try { code = runInput(1); } catch (...) { restore(); throw; }
     CK(cudaDeviceSynchronize());
     freeTrunk(t);
     CHIRALITY = Chirality{};
     forgetEntries(M.unload(seg2));
-    recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
-    saveEmbeddings = embeddings0; saveDistogram = distogram0;
-    fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
-    inputs = {first}; outs = {firstOut}; out = firstOut;
-    const bool done = affinityDone;
-    affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+    restore();
     if (code) return code;
     if (!done) { fprintf(stderr, "--affinity: the pass gave no affinity\n"); return 1; }
     const std::string ext = cifPath(firstOut) ? ".cif" : ".pdb";
@@ -2064,6 +2093,10 @@ static int foldMain(int argc, char** argv) {
       catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
+      if (code) {
+        (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+        NS = 1; affinityFirstX.clear();
+      }
       freeTrunk(t); CHIRALITY = Chirality{};
       if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));

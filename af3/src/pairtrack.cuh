@@ -1737,6 +1737,9 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
 #ifndef LF_TRI64_WIDE_SM89
 #define LF_TRI64_WIDE_SM89 1
 #endif
+#ifndef LF_TRI64_WIDE_SM80
+#define LF_TRI64_WIDE_SM80 1
+#endif
 namespace tri64e {      // (tri64e.cuh, which wants flash.cuh's tensor core helpers)
 inline bool on(int Cz, int HW, bool biased, int n, size_t cs);
 inline void runIn(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt, half* a, half* b, size_t cs, int n, int np);
@@ -1827,7 +1830,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // Template-stack C=64 triangles on Hopper via fused wide BF16 path (AF3_TRI64_WIDE=0 restores unfused).
     static const bool tri64Wide = true;
     bool wide = !biased && HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
-                            (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89)))) && fitsSmem(wideTriFitsSmem(C));
+                            (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89) ||
+                             (LF_TRI64_WIDE_SM80 && (ccOf() == 80 || ccOf() == 86) && !(into(pair) == pair && tri64e::on(C, HW, biased, n, cs)))))) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
@@ -3272,7 +3276,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         // (sm_120's FP8 chunk, where #299's kernel, on 150 SMs and more, reads f16 queries: the queries e4m3 out of gridInK, or gridIn8hSm12K under --approx, GRID_Q8)
         GRID_Q8 = GridQ8{};
-        if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
+        if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
@@ -3389,8 +3393,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.wantGatherE8 = fl90::GATE_OUT.wantGatherE8 || o16b;
 #endif
 #endif
-        const bool q8 = GRID_Q8.done;
+        const bool q8 = GRID_Q8.done, lines = GRID_Q8.lines;
         GRID_Q8 = GridQ8{};
+#if LF_GRID_LINES
+        if (lines) flash8LinesRun(qkvgOut, kv8, vt8, bias, stride, gathered, n, heads, rows);
+        else
+#endif
         if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
@@ -3444,10 +3452,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         ) {
           if (!tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
-          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want)
+          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
+            const int cc = ccOf();
+            if (LF_TRANS_HEADS && LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 &&
+                pairfuse80::FUSE_TRANS.doneRows == 0 && !pairfuse80::FUSE_TRANS.hOut &&
+                TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made && pairfuse80::canRunGoutTrans()) {
+              TRANS_HEADS.arm();
+              pairfuse80::FUSE_TRANS.hScale = TRANS_HEADS.scale;
+              pairfuse80::FUSE_TRANS.hOffset = TRANS_HEADS.offset;
+              pairfuse80::FUSE_TRANS.Wh = TRANS_HEADS.w;
+              pairfuse80::FUSE_TRANS.hOut = TRANS_HEADS.out;
+            }
             outFused80 = pairfuse80::runGoutTrans(gathered, Wh(pre + ".outputProjection"), outBias, pair,
-                                                 transitionW1Tiles<false>(pairfuse80::FUSE_TRANS.W1, 128, pairfuse80::FUSE_TRANS.I, 16),
+                                                 [&] { return transitionW1Tiles<false>(pairfuse80::FUSE_TRANS.W1, 128, pairfuse80::FUSE_TRANS.I, 16); },
                                                  n, r0, rows);
+          }
         }
         if (outFused80) {}
         else if (g128I8) grid128_80::runOut(gathered, pre, outBias, into(pair), n, r0 * n, prs, tr);
@@ -4439,6 +4458,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gout90::FUSE_TRANS = {};
     const bool transDone80 = pairfuse80::FUSE_TRANS.doneRows == (size_t)n * n;
     if (pairfuse80::FUSE_TRANS.doneRows && !transDone80) { fprintf(stderr, "pairUpdates: partial goutTrans80 fusion\n"); lfExit(1); }
+    if (transDone80 && pairfuse80::FUSE_TRANS.hOut) TRANS_HEADS.made = true;
     transDone = transDone || transDone80;
     pairfuse80::FUSE_TRANS = {};
     if (releaseBetween) releaseScratch({ "grid." });

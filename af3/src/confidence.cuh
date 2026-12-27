@@ -552,7 +552,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
 // ptm and iptm are reduced, in the head, from the global one. ptmRna: Nucleo's pTM over the RNA tokens (NaN: not this
 // model's, or no RNA)
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm, ptmRna = NAN; };
+struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt = NAN, ptm = NAN, iptm = NAN, ptmRna = NAN; };
 
 // ---------------------------------------------------------------- helixfold3's head (colabfold-jax _helixfold3_embed)
 // The sample's dense atoms (host, [tokens][dense][3]) and the rotation and translation its confidence encoder sees the

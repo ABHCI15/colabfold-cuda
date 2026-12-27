@@ -143,6 +143,30 @@ __global__ void contactPairsK(const float* logits, size_t pairs, float* out) {
   }
   if (lane == 0) out[r] = (float)(near / s);
 }
+// Fused symmetriseK + contactPairsK over the upper triangle (i <= j), mirroring to (j, i) since
+// dh[i,j] + dh[j,i] is bit-identical to dh[j,i] + dh[i,j]: eliminates head.dgram (256*L^2 bytes),
+// the symmetriseK pass, and half of all contact softmax work.
+__global__ void contactSymPairsK(const float* __restrict__ dh, int L, float* __restrict__ out) {
+  const int i = blockIdx.y;
+  const int j = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (j >= L || j < i) return;
+  const float* a = dh + ((size_t)i * L + j) * 64;
+  const float* b = dh + ((size_t)j * L + i) * 64;
+  float l0 = a[lane] + b[lane], l1 = a[lane + 32] + b[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  double e0 = expf(l0 - mx), e1 = expf(l1 - mx);
+  double s = e0 + e1, near = lane <= 18 ? e0 : 0.0;
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    near += __shfl_xor_sync(~0u, near, o);
+  }
+  if (lane == 0) {
+    float v = (float)(near / s);
+    out[(size_t)i * L + j] = v;
+    if (i != j) out[(size_t)j * L + i] = v;
+  }
+}
 // AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from - the page's
 // AF2 reads the same (shared/heads/tm-score.js): each pair's softmax against 1 / (1 + c^2 / d0^2) at d0 of its chain
 // pair's tokens (the chain's own on the diagonal, the two chains' summed off it). logits [rows, 64] the pairs r0 + r of
@@ -196,10 +220,60 @@ __global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t ro
     t += __shfl_xor_sync(~0u, t, o);
     ti += __shfl_xor_sync(~0u, ti, o);
   }
-  if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[p] = ti / s; }
+  if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[r] = ti / s; }
+}
+// Per-row FP64 reductions of final tmT [b, L] -> rows [L, 2] (all, inter-chain) and tmI [b, L] -> out [L, nc]
+// for row chunk [i0, i0 + b), eliminating 16*L^2 device VRAM, 16*L^2 D2H copies, and host O(L^2) scoring loops.
+__global__ void tmFinalRowsAtK(const double* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L, int i0) {
+  const int il = blockIdx.x, i = i0 + il;
+  const int ai = asym[i];
+  __shared__ double s[2][256];
+  double sum = 0, isum = 0;
+  for (int j = threadIdx.x; j < L; j += blockDim.x) {
+    double v = tm[(size_t)il * L + j];
+    sum += v;
+    if (ai != asym[j]) isum += v;
+  }
+  s[0][threadIdx.x] = sum; s[1][threadIdx.x] = isum;
+  __syncthreads();
+  for (int o = blockDim.x / 2; o; o >>= 1) {
+    if (threadIdx.x < o) { s[0][threadIdx.x] += s[0][threadIdx.x + o]; s[1][threadIdx.x] += s[1][threadIdx.x + o]; }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) { rows[2 * i] = s[0][0]; rows[2 * i + 1] = s[1][0]; }
+}
+__global__ void tmFinalChainRowsAtK(const double* __restrict__ tmI, const int* __restrict__ chainOf, double* __restrict__ out,
+                                    int L, int nc, int i0) {
+  // (eight chains a sweep over the row, each thread's own sums and then a fixed tree: the same bits every run, where
+  // atomics into one shared slot a chain add in whatever order the threads arrive)
+  const int il = blockIdx.x;
+  __shared__ double sh[256];
+  for (int k0 = 0; k0 < nc; k0 += 8) {
+    double loc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int j = threadIdx.x; j < L; j += blockDim.x) {
+      const int c = chainOf[j] - k0;
+      if (c >= 0 && c < 8) loc[c] += tmI[(size_t)il * L + j];
+    }
+    for (int k = 0; k < 8 && k0 + k < nc; ++k) {
+      sh[threadIdx.x] = loc[k];
+      __syncthreads();
+      for (int o = blockDim.x / 2; o; o >>= 1) {
+        if (threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
+        __syncthreads();
+      }
+      if (threadIdx.x == 0) out[(size_t)(i0 + il) * nc + k0 + k] = sh[0];
+      __syncthreads();
+    }
+  }
 }
 #ifndef LF_AF2_FUSE_PAE_TM
 #define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
+#endif
+#ifndef LF_AF2_FINAL_TM_GPU
+#define LF_AF2_FINAL_TM_GPU 1      // (build.sh af2 --define=LF_AF2_FINAL_TM_GPU=0: download 16*L^2 tmT/tmI to host)
+#endif
+#ifndef LF_AF2_FUSE_SYM_CONTACT
+#define LF_AF2_FUSE_SYM_CONTACT 1  // (build.sh af2 --define=LF_AF2_FUSE_SYM_CONTACT=0: separate symmetriseK + contactPairsK)
 #endif
 // the predicted TM-score from the per-pair terms: the best row's mean (over the other chains' columns for the interface)
 static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym, bool interface) {
@@ -272,11 +346,16 @@ int writeConfidences(const std::string& pdb, const float* pair, int L, const flo
   if (M.has("w/distogram_head/half_logits/weights") && AF2_TIGHT) {
     contact = contactsChunked(pair, L);
   } else if (M.has("w/distogram_head/half_logits/weights")) {
-    float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
+    float* dh = scratch<float>("head.dgramHalf", pairs * 64);
     linearB(pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
-    symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
     float* cp = scratch<float>("head.contactP", pairs);      // (bins 0..18 lie below 8 A: breaks 2.3125 + 0.3125 b)
-    contactPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(dg, pairs, cp);
+    if (LF_AF2_FUSE_SYM_CONTACT) {
+      contactSymPairsK<<<dim3((unsigned)((L + 7) / 8), (unsigned)L), 256, 0, STREAM>>>(dh, L, cp);
+    } else {
+      float* dg = scratch<float>("head.dgram", pairs * 64);
+      symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
+      contactPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(dg, pairs, cp);
+    }
     contact = download(cp, pairs);
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
@@ -862,6 +941,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
   if (getenv("AF2_TEST_NO_GRAPH")) graphs = false;
 #endif
+  // the kinds of mask a pass was recorded with: rest() leaves out what they make idle, so the first pass of another kind
+  // retires the recording: that pass's own buffers may have grown, and the recorded pointers with them gone (CODEX)
+  auto maskKinds = [&] { return (t.msaOnes ? 1 : 0) | (t.extraOnes ? 2 : 0) | (t.extraZeros ? 4 : 0); };
+  int graphKinds = -1;
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -874,6 +957,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
       CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      graphKinds = maskKinds();
       rest(false, 1);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
       replayEndsIn = SCRIBBLE_LAST;
@@ -1032,7 +1116,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     embed(t, pass, prevRow, prevPair, prevPos);
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
-    if (!graphs || tight || pass <= capturePass) {
+    if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
+    if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
@@ -1090,43 +1175,78 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const ptm::Layout chainLayout = ptm::layout(asym.data(), nullptr, L);
   {
     float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
-    float* pe = scratch<float>("head.paeE", pairs); double* tt = scratch<double>("head.tmT", pairs);
+    float* pe = scratch<float>("head.paeE", pairs);
     const int nc = chainLayout.nc();
     std::vector<float> d0s((size_t)nc * nc);
     for (int a = 0; a < nc; ++a)
       for (int b = 0; b < nc; ++b) d0s[(size_t)a * nc + b] = (float)ptm::d0(a == b ? chainLayout.count[a] : chainLayout.count[a] + chainLayout.count[b]);
     int* chainOfD = scratch<int>("head.chainOf", L); float* d0sD = scratch<float>("head.chainD0", d0s.size());
-    double* ti = scratch<double>("head.tmI", pairs);
     CK(cudaMemcpyAsync(chainOfD, chainLayout.of.data(), L * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(d0sD, d0s.data(), d0s.size() * 4, cudaMemcpyHostToDevice, STREAM));
-    // (on a card short of room the last pass's logits a chunk at a time, each chunk's terms on the device too: they went
-    // to the host whole and were softmaxed there, 4.9 s of 9GOC's 1,702-residue fold)
-    if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* chunk, size_t r0, size_t r) {
-      if (LF_AF2_FUSE_PAE_TM) {
-        paeTmInterfacePairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, d0, chainOfD, nc, d0sD, pe + r0, tt + r0, ti);
-      } else {
-        paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
-        tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+    const bool finalTmGpu = LF_AF2_FINAL_TM_GPU && LF_AF2_FUSE_PAE_TM;
+    if (finalTmGpu) {
+      const int rb = (int)std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 64)));
+      const size_t per = (size_t)rb * L;
+      double* ttC = scratch<double>("head.tmTChunk", per);
+      double* tiC = scratch<double>("head.tmIChunk", per);
+      double* tmRowsD = scratch<double>("head.tmRows", (size_t)L * 2);
+      double* chainRowsD = scratch<double>("head.tmChainRows", (size_t)L * nc);
+      float* lgC = AF2_TIGHT ? scratch<float>("head.paeChunk", per * 64) : nullptr;
+      for (int i0 = 0; i0 < L; i0 += rb) {
+        const int b = std::min(rb, L - i0);
+        const size_t p0 = (size_t)i0 * L, n = (size_t)b * L;
+        const float* lg = AF2_TIGHT ? lgC : paeLogits + p0 * 64;
+        if (AF2_TIGHT) linearB(t.pair + p0 * 128, "predicted_aligned_error_head/logits", -1, lgC, n, 128, 64);
+        paeTmInterfacePairsK<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(lg, n, p0, L, d0, chainOfD, nc, d0sD, pe + p0, ttC, tiC);
+        tmFinalRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(ttC, Idev("asym_id"), tmRowsD, L, i0);
+        tmFinalChainRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tiC, chainOfD, chainRowsD, L, nc, i0);
       }
-    });
-    else {
-      if (LF_AF2_FUSE_PAE_TM) {
-        paeTmInterfacePairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, d0, chainOfD, nc, d0sD, pe, tt, ti);
-      } else {
-        paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
-        tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      if (AF2_TIGHT) releaseScratch({ "head.tmTChunk", "head.tmIChunk", "head.paeChunk" });
+      pae = download(pe, pairs);
+      std::vector<double> tmRows((size_t)L * 2), rows((size_t)L * nc);
+      CK(cudaMemcpy(tmRows.data(), tmRowsD, tmRows.size() * 8, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(rows.data(), chainRowsD, rows.size() * 8, cudaMemcpyDeviceToHost));
+      ptm = 0; iptm = chains ? 0.f : NAN;
+      for (int i = 0; i < L; ++i) {
+        ptm = std::max(ptm, (float)(tmRows[2 * i] / ((double)L + 1e-8)));
+        if (chains) {
+          double cnt = (double)(L - chainLayout.count[chainLayout.of[i]]);
+          if (cnt > 0) iptm = std::max(iptm, (float)(tmRows[2 * i + 1] / (cnt + 1e-8)));
+        }
       }
+      chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
+    } else {
+      double* tt = scratch<double>("head.tmT", pairs);
+      double* ti = scratch<double>("head.tmI", pairs);
+      // (on a card short of room the last pass's logits a chunk at a time, each chunk's terms on the device too: they went
+      // to the host whole and were softmaxed there, 4.9 s of 9GOC's 1,702-residue fold)
+      if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* chunk, size_t r0, size_t r) {
+        if (LF_AF2_FUSE_PAE_TM) {
+          paeTmInterfacePairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, d0, chainOfD, nc, d0sD, pe + r0, tt + r0, ti + r0);
+        } else {
+          paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
+          tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+        }
+      });
+      else {
+        if (LF_AF2_FUSE_PAE_TM) {
+          paeTmInterfacePairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, d0, chainOfD, nc, d0sD, pe, tt, ti);
+        } else {
+          paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
+          tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+        }
+      }
+      pae = download(pe, pairs);
+      std::vector<double> tm(pairs);
+      CK(cudaMemcpy(tm.data(), tt, pairs * 8, cudaMemcpyDeviceToHost));
+      ptm = tmFromTerms(tm, L, asym, false);
+      iptm = chains ? tmFromTerms(tm, L, asym, true) : NAN;
+      CK(cudaMemcpy(tm.data(), ti, pairs * 8, cudaMemcpyDeviceToHost));
+      std::vector<double> rows((size_t)L * nc, 0.0);
+      for (int i = 0; i < L; ++i)
+        for (int j = 0; j < L; ++j) rows[(size_t)i * nc + chainLayout.of[j]] += tm[(size_t)i * L + j];
+      chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
     }
-    pae = download(pe, pairs);
-    std::vector<double> tm(pairs);
-    CK(cudaMemcpy(tm.data(), tt, pairs * 8, cudaMemcpyDeviceToHost));
-    ptm = tmFromTerms(tm, L, asym, false);
-    iptm = chains ? tmFromTerms(tm, L, asym, true) : NAN;
-    CK(cudaMemcpy(tm.data(), ti, pairs * 8, cudaMemcpyDeviceToHost));
-    std::vector<double> rows((size_t)L * nc, 0.0);
-    for (int i = 0; i < L; ++i)
-      for (int j = 0; j < L; ++j) rows[(size_t)i * nc + chainLayout.of[j]] += tm[(size_t)i * L + j];
-    chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
   }
   if (RAW_CONFIDENCES) {
     if (AF2_TIGHT || paeLogits == nullptr) {
@@ -1301,6 +1421,10 @@ static int foldMain(int argc, char** argv) {
   if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
+  if (embeddingsOnly && (saveDistogram || RAW_CONFIDENCES)) {
+    fprintf(stderr, "Error: --embeddings-only stops before the heads: no --save-distogram or --raw-confidences with it\n");
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;

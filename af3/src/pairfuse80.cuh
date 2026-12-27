@@ -947,18 +947,25 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 4: goutTrans80K — GridCol Out + PairTransition (SwiGLU), 8x8 2D Tile, C=128 PAIR16
+// Kernel 4: goutTrans80K — GridCol Out + PairTransition (SwiGLU) [+ optional NH=16 single-track
+//   pair logits epilogue, @Poko18 #549 LF_TRANS_HEADS], 8x8 2D Tile, C=128 PAIR16
 //   40.0 KB SMEM (3 blk/SM on sm_80, 2 on 100 KB), 4 warps (128t), 0 B spills on all 7 arches.
 //   Works for both whole-pair AND chunked GridCol [r0Chunk, r0Chunk + rowsChunk), any I % 16 == 0,
 //   optional outputProjectionBias, and keeps Zmid in SMEM (exact 2.0x HBM reduction: 1536 -> 768 B/pair).
+//   When NH==16, reuses the dead [16..22 KB) weight stage for Wh[128][16] and [0..4.5 KB) Zmid for Os
+//   (zero extra SMEM), computing lnHeadsK<128,16> bit-identically off the written pair rows in registers.
 // -----------------------------------------------------------------------------
+template <int NH = 0>
 __global__ void __launch_bounds__(128, 3)
 goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, const float* __restrict__ ob,
              float* __restrict__ pair,
              const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
              const half* __restrict__ W1t, const half* __restrict__ W2,
-             int n, size_t r0Chunk, size_t rowsChunk, int I) {
+             int n, size_t r0Chunk, size_t rowsChunk, int I,
+             const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
+             const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(NH == 0 || NH == 16, "goutTrans80K supports NH=0 or NH=16");
   constexpr int C = 128, NC = 16, KS = 8, NT = 16;
   constexpr size_t STAGE = (size_t)3 * C * NC * 2; // 12 KB
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1184,6 +1191,14 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
   }
 
   // Epilogue: add Zmid from SMEM (zero HBM pair reload) + q4Transpose 16B coalesced stores
+  constexpr int LDH = 24; // 16 + 8 pad: 128 * 24 * 2 = 6,144 B in [16384..22528)
+  half* Hs = reinterpret_cast<half*>(smem + 16384);
+  if constexpr (NH > 0) {
+    __syncthreads();
+    for (int t = tid; t < C * (NH / 8); t += 128)
+      cpAsync16(Hs + (t / (NH / 8)) * LDH + (t % (NH / 8)) * 8, Wh + (size_t)t * 8, true);
+    cpCommit();
+  }
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     const int cBase = nC * 32 + tig * 8;
@@ -1196,7 +1211,13 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
         for (int s = 0; s < 4; ++s) ov[e][s] = __float_as_uint(acc[nC * 4 + s][2 * h + e]);
         q4Transpose(ov[e], lane);
       }
-      if (!live[h]) continue;
+      if (!live[h]) {
+        if constexpr (NH > 0) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) zReg[h][nC][s] = 0u;
+        }
+        continue;
+      }
       uint4 zm = *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g + 8 * h, cBase));
       const uint32_t zs[4] = {zm.x, zm.y, zm.z, zm.w};
       uint32_t o[4];
@@ -1205,8 +1226,135 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
         float2 z = p2f(*reinterpret_cast<const P162*>(&zs[s]));
         P162 b = f2p(z.x + __uint_as_float(ov[0][s]), z.y + __uint_as_float(ov[1][s]));
         o[s] = *reinterpret_cast<const uint32_t*>(&b);
+        if constexpr (NH > 0) zReg[h][nC][s] = o[s];
       }
       *reinterpret_cast<uint4*>(reinterpret_cast<P16*>(pair) + pIdx[h] * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+  }
+  if constexpr (NH > 0) {
+    // Bit-exact lnHeadsK<128, 16> reduction tree (matches lnRowsToShared VEC=4 on 164 KB sm_80 and scalar K=4 on 100 KB sm_86)
+    auto lnStats = [&](int h, float& meanOut, float& invOut) {
+      if constexpr (LN_VEC16 && 4 >= LN_VEC_MIN_K) {
+        auto reduceVec4 = [&](const float (&a)[4], const float (&b)[4]) {
+          float sa = (a[0] + a[2]) + (a[1] + a[3]);
+          float sb = (b[0] + b[2]) + (b[1] + b[3]);
+          sa += __shfl_xor_sync(~0u, sa, 2); sb += __shfl_xor_sync(~0u, sb, 2);
+          sa += __shfl_xor_sync(~0u, sa, 1); sb += __shfl_xor_sync(~0u, sb, 1);
+          return sa + sb;
+        };
+        float sa[4], sb[4];
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+          const float2 f0 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][0]));
+          const float2 f1 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][1]));
+          const float2 f2 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][2]));
+          const float2 f3 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][3]));
+          sa[nC] = ((f0.x + f0.y) + f1.x) + f1.y;
+          sb[nC] = ((f2.x + f2.y) + f3.x) + f3.y;
+        }
+        const float mn = reduceVec4(sa, sb) / 128.f;
+        float qa[4], qb[4];
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+          const float2 f0 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][0]));
+          const float2 f1 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][1]));
+          const float2 f2 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][2]));
+          const float2 f3 = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][3]));
+          const float d0 = f0.x - mn, d1 = f0.y - mn, d2 = f1.x - mn, d3 = f1.y - mn;
+          const float d4 = f2.x - mn, d5 = f2.y - mn, d6 = f3.x - mn, d7 = f3.y - mn;
+          qa[nC] = fmaf(d3, d3, fmaf(d2, d2, fmaf(d1, d1, d0 * d0)));
+          qb[nC] = fmaf(d7, d7, fmaf(d6, d6, fmaf(d5, d5, d4 * d4)));
+        }
+        meanOut = mn;
+        invOut = rsqrtf(reduceVec4(qa, qb) / 128.f + 1e-5f);
+      } else {
+        auto reduceScalar = [&](float (&u)[8]) {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 2);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 1);
+          float v[4] = { u[0] + u[4], u[1] + u[5], u[2] + u[6], u[3] + u[7] };
+          return (v[0] + v[2]) + (v[1] + v[3]);
+        };
+        float su[8] = {};
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 f = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][s]));
+            su[2 * s] += f.x; su[2 * s + 1] += f.y;
+          }
+        }
+        const float mn = reduceScalar(su) / 128.f;
+        float qu[8] = {};
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 f = p2f(*reinterpret_cast<const P162*>(&zReg[h][nC][s]));
+            const float dx = f.x - mn, dy = f.y - mn;
+            qu[2 * s] += dx * dx; qu[2 * s + 1] += dy * dy;
+          }
+        }
+        meanOut = mn;
+        invOut = rsqrtf(reduceScalar(qu) / 128.f + 1e-5f);
+      }
+    };
+    float mean0, inv0, mean1, inv1;
+    lnStats(0, mean0, inv0);
+    lnStats(1, mean1, inv1);
+#pragma unroll
+    for (int nC = 0; nC < 4; ++nC) {
+      uint32_t hA[4], hB[4];
+      const int cBase = nC * 32 + tig * 8;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float2 sc2 = __ldg(reinterpret_cast<const float2*>(hScale + cBase + 2 * s));
+        const float2 of2 = __ldg(reinterpret_cast<const float2*>(hOffset + cBase + 2 * s));
+        const float2 v0 = p2f(*reinterpret_cast<const P162*>(&zReg[0][nC][s]));
+        const float2 v1 = p2f(*reinterpret_cast<const P162*>(&zReg[1][nC][s]));
+        hA[s] = live[0] ? pack2((v0.x - mean0) * inv0 * sc2.x + of2.x, (v0.y - mean0) * inv0 * sc2.y + of2.y) : 0u;
+        hB[s] = live[1] ? pack2((v1.x - mean1) * inv1 * sc2.x + of2.x, (v1.y - mean1) * inv1 * sc2.y + of2.y) : 0u;
+      }
+      q4Transpose(hA, lane); q4Transpose(hB, lane);
+      xa[2 * nC][0] = hA[0];     xa[2 * nC][1] = hB[0];     xa[2 * nC][2] = hA[1];     xa[2 * nC][3] = hB[1];
+      xa[2 * nC + 1][0] = hA[2]; xa[2 * nC + 1][1] = hB[2]; xa[2 * nC + 1][2] = hA[3]; xa[2 * nC + 1][3] = hB[3];
+    }
+    cpWait<0>();
+    __syncthreads(); // Wh landed in Hs, and Zmid [0..16 KB) is free for Os
+    float ho[2][4] = {};
+    uint32_t fh[2][4];
+    ldsm4t(fh[0], Hs + kl * LDH + cl);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const int cur = ks & 1;
+      if (ks + 1 < KS) ldsm4t(fh[cur ^ 1], Hs + ((ks + 1) * 16 + kl) * LDH + cl);
+      mma16816(ho[0], xa[ks], fh[cur][0], fh[cur][1]);
+      mma16816(ho[1], xa[ks], fh[cur][2], fh[cur][3]);
+    }
+    float* Os = reinterpret_cast<float*>(smem); // [16 heads][8 j_loc][9 rl_loc] = 4,608 B
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int h0 = nt * 8 + tig * 2;
+      Os[(h0 * 8 + g) * 9 + warp * 2]           = ho[nt][0];
+      Os[((h0 + 1) * 8 + g) * 9 + warp * 2]     = ho[nt][1];
+      Os[(h0 * 8 + g) * 9 + warp * 2 + 1]       = ho[nt][2];
+      Os[((h0 + 1) * 8 + g) * 9 + warp * 2 + 1] = ho[nt][3];
+    }
+    __syncthreads();
+    const size_t totalRows = (size_t)nu * nu;
+    const int rl_loc = tid & 7;
+    const size_t rl = (size_t)blockIdx.y * 8 + (unsigned)rl_loc;
+    if (rl < rowsChunk) {
+      const size_t iGlob = r0Chunk + rl;
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        const int idx = it * 16 + (tid >> 3);
+        const int hd = idx >> 3, j_loc = idx & 7;
+        const unsigned jGlob = blockIdx.x * 8u + (unsigned)j_loc;
+        if (jGlob < nu)
+          hOut[(size_t)hd * totalRows + (size_t)jGlob * nu + iGlob] = Os[(hd * 8 + j_loc) * 9 + rl_loc];
+      }
     }
   }
 #endif
@@ -1215,6 +1363,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 // -----------------------------------------------------------------------------
 // Host handoff states and launch wrappers
 // -----------------------------------------------------------------------------
+}  // namespace pairfuse80
+#include "pairfuse80_i8.cuh"
+namespace pairfuse80 {
 struct FuseTinState {
   bool want = false, done = false;
   const float* mask = nullptr;
@@ -1257,6 +1408,10 @@ struct FuseTransState {
   const half* W1 = nullptr;
   const half* W2 = nullptr;
   int I = 0;
+  const float* hScale = nullptr;
+  const float* hOffset = nullptr;
+  const half* Wh = nullptr;
+  float* hOut = nullptr;
 };
 
 inline LF_TLS FuseTinState FUSE_TIN;
@@ -1286,7 +1441,7 @@ inline bool onAmpere() {
 template <class Kern>
 inline bool kernPtxOk(Kern k, int minPtx) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, k) != cudaSuccess) return false;
+  if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   return a.ptxVersion >= minPtx;
 }
 
@@ -1295,6 +1450,17 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_TIN) || FUSE_TIN.n != n) return false;
+  if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
+                                   FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
+                                   aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
+    FUSE_TIN.done = true;
+    FUSE_TIN.a = aIn;
+    FUSE_TIN.b = bIn;
+    FUSE_TIN.t2 = t2;
+    FUSE_TIN.np = np;
+    FUSE_TIN.cs = cs;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(toutTin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1321,6 +1487,13 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        const half* Wout, const half* t2In, float* pair, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
+  if (pairfuse80_i8::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
+                                   FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
+                                   FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
+                                   n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, Kout)) {
+    FUSE_GIN.done = true;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(toutGin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1343,6 +1516,17 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
                        half* qkvgCol, half* biasCol, int n, int heads, int stride) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GOUT_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
+  if (pairfuse80_i8::tryRunGoutGin(gatheredRow, WoutRow, obRow, pair,
+                                   FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
+                                   FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,
+                                   qkvgCol, biasCol, n, heads, stride, FUSE_GOUT_GIN.swapBias)) {
+    FUSE_GOUT_GIN.done = true;
+    FUSE_GOUT_GIN.out = qkvgCol;
+    FUSE_GOUT_GIN.bias = biasCol;
+    FUSE_GOUT_GIN.heads = heads;
+    FUSE_GOUT_GIN.stride = stride;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(goutGin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1364,21 +1548,47 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
 #endif
 }
 
-inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
-                         const half* W1t, int n, size_t r0Chunk, size_t rowsChunk) {
+inline bool canRunGoutTrans() {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TRANS.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
   static LF_TLS int ptx = 0;
-  if (!ptx && !capturingNow()) ptx = kernPtxOk(goutTrans80K, 80) ? 80 : -1;
-  if (ptx < 80) return false;
+  if (!ptx && !capturingNow())
+    ptx = (kernPtxOk(goutTrans80K<0>, 80) && kernPtxOk(goutTrans80K<16>, 80)) ? 80 : -1;
+  return ptx >= 80;
+#else
+  return false;
+#endif
+}
+
+template <class MakeW1t>
+inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
+                         MakeW1t&& makeW1t, int n, size_t r0Chunk, size_t rowsChunk) {
+#if LF_PAIRFUSE80 && !LF_REG_STAGES
+  if (!FUSE_TRANS.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
+  if (pairfuse80_i8::tryRunGoutTrans(gathered, Wout, ob, pair,
+                                     FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+                                     FUSE_TRANS.W1, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I)) {
+    FUSE_TRANS.hOut = nullptr;      // (the INT8 form writes no pair logits: the single track makes all of them itself)
+    FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
+    return true;
+  }
+  if (!canRunGoutTrans()) return false;
+  const half* W1t = makeW1t();
   const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((rowsChunk + 7) / 8), 1u);
-  goutTrans80K<<<grid, 128, SMEM_GOUT_TRANS, STREAM>>>(
-      gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
-      W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I);
+  if (FUSE_TRANS.hOut) {
+    goutTrans80K<16><<<grid, 128, SMEM_GOUT_TRANS, STREAM>>>(
+        gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+        W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
+        FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut);
+  } else {
+    goutTrans80K<0><<<grid, 128, SMEM_GOUT_TRANS, STREAM>>>(
+        gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+        W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I);
+  }
   FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
   return true;
 #else
-  (void)gathered; (void)Wout; (void)ob; (void)pair; (void)W1t;
+  (void)gathered; (void)Wout; (void)ob; (void)pair; (void)makeW1t;
   (void)n; (void)r0Chunk; (void)rowsChunk;
   return false;
 #endif

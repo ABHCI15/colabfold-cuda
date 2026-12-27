@@ -48,12 +48,18 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208
+#define LF_T8H_DEVICE 1
 __device__ __forceinline__ void mma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
     : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #else
+#define LF_T8H_DEVICE 0
+#endif
+#else
 #define LF_T8_DEVICE 0
+#define LF_T8H_DEVICE 0
 #endif
 __device__ __forceinline__ float sigmH(float x) {
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x)); return fmaf(0.5f, t, 0.5f);
@@ -212,6 +218,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     const unsigned char *w0 = W0(st), *w1 = W1(st);
     float p[MT][NC / 8][4], q[MT][NC / 8][4];
     if constexpr (HACC) {
+#if LF_T8H_DEVICE
       uint32_t ph[MT][NC / 8][2] = {}, qh[MT][NC / 8][2] = {};
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
@@ -234,6 +241,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
           p[mt][nt][0] = p0.x * alpha; p[mt][nt][1] = p0.y * alpha; p[mt][nt][2] = p1.x * alpha; p[mt][nt][3] = p1.y * alpha;
           q[mt][nt][0] = q0.x * alpha; q[mt][nt][1] = q0.y * alpha; q[mt][nt][2] = q1.x * alpha; q[mt][nt][3] = q1.y * alpha;
         }
+#else
+      __trap();
+#endif
     } else {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt)
@@ -375,12 +385,12 @@ void launchTriIn8_256(int form, bool pairBf16, bool hacc, const float* pair, con
   using I = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>;
   using I8 = std::integral_constant<int, 8>; using I16 = std::integral_constant<int, 16>; using I3 = std::integral_constant<int, 3>;
   using F = std::false_type;
-#if !LF_EF2_TRIIN8_H16
+#if !(LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208))
   (void)hacc;
 #endif
   if (form == ROUNDS16) types([&](auto pt) { go(I16{}, I{}, I8{}, I{}, pt, F{}); });
   else if (form == WHOLE8) types([&](auto pt) { go(I8{}, I{}, I{}, I2{}, pt, F{}); });
-#if LF_EF2_TRIIN8_H16
+#if LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
   else if (hacc) types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, std::true_type{}); });
 #endif
   else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, F{}); });

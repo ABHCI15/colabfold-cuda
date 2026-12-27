@@ -616,10 +616,12 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  const bool haveBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
-  if (!warm && (haveBins || opts.distogram || opts.distogramProbs)) {
+  // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
+  const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
+  const bool haveBins = givenBins && (opts.confidenceMode == lf::ConfidenceMode::Full || !FRAMES_DIR.empty());
+  if (!warm && (givenBins || opts.distogram || opts.distogramProbs)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
-    if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
+    if (givenBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
       cleanupSplit();
@@ -628,6 +630,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (tight) releaseScratch();
       return 1;
     }
+    if (haveBins || opts.distogram || opts.distogramProbs) {
     size_t P = (size_t)T * T;
     // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
     // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
@@ -707,6 +710,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     }
     if (logits) closeNpy(logits, path);
     if (probFile) closeNpy(probFile, probsPath);
+    }
     if (tight) releaseScratch();
   }
   if (check) {                                   // (nothing else reads the distogram)
@@ -725,6 +729,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
     if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
+    else if (noConfidence) { CK(cudaDeviceSynchronize()); CK(cudaFree(z)); z = nullptr; zOwned = false; }     // (nobody takes it back - CODEX)
     else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; }
   }
   std::vector<std::vector<float>> moreCoords;
@@ -854,6 +859,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (NSAMP == 1 || !pairBytes) return;
     if (snapHave < pairBytes) {
       if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
+      snap = nullptr; snapHave = 0;     // (a growth that fails leaves none, and the next job asks again - CODEX)
       snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
       if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
       if (!snap) {
@@ -872,7 +878,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   };
   std::vector<std::string> contactText;
   const bool detail = opts.confidenceMode != lf::ConfidenceMode::Summary;
-  if (detail && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
+  if (opts.confidenceMode == lf::ConfidenceMode::Full && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   int best = 0;
   // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)
   std::shared_ptr<Confidence> bestConf; std::future<void> writing;
@@ -1017,7 +1023,7 @@ static int foldMain(int argc, char** argv) {
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (int r = inputsWindowFlag(argv[i])) { if (r < 0) return 1; }  // --inputs-window=128: biohub's (the default); 0: dense
-    else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
+    else if (int r = msaDrawFlag(argv[i])) { if (r < 0) return 1; }                                  // --msa-draw=slot|native (msa.cuh)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (!loadPairPath.empty() && !serveDir.empty()) {
@@ -1084,12 +1090,12 @@ static int foldMain(int argc, char** argv) {
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   // cuBLAS and cuBLASLt load each kernel family lazily on its first GEMM in the process - 53 ms of an H100's first trunk for the
   // recycle's f16-in f32-out cuBLASLt projection alone (ESMFold2.1 at 261 residues: 135 ms cold against 78 warm), a few ms on an
-  // A100 - so a thread runs a few small GEMMs of the kinds a fold runs while this one puts the weights on the device (af3.cu's
+  // A100 - so three threads run a few small GEMMs of the kinds a fold runs while this one puts the weights on the device (af3.cu's
   // cublasWarm). Its own handles, stream and buffer: nothing a fold reads. --define=LF_EF2_CUBLAS_WARM=0: none
 #ifndef LF_EF2_CUBLAS_WARM
 #define LF_EF2_CUBLAS_WARM 1
 #endif
-  std::thread cublasWarm([] {
+  auto warm = [](int part) {
     if (!LF_EF2_CUBLAS_WARM) return;
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0)
     // (whatever could not be made - a card with no room left - skips the warm-up and gives back what was)
@@ -1103,7 +1109,7 @@ static int foldMain(int argc, char** argv) {
     cublasSetStream(h, s);
     char* b = (char*)buf; const float one = 1.f, zero = 0.f;
     // cuBLASLt, f16 operands, f32 and f16 outputs (ops.cuh's ltGemm: the trunk's recycle and the projections' gemmHPre)
-    for (cudaDataType yt : {CUDA_R_32F, CUDA_R_16F}) {
+    if (part == 1) for (cudaDataType yt : {CUDA_R_32F, CUDA_R_16F}) {
       cublasLtMatmulDesc_t op = nullptr; cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
       cublasLtMatmulPreference_t pref = nullptr;
       const bool made = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
@@ -1119,19 +1125,20 @@ static int foldMain(int argc, char** argv) {
       if (op) cublasLtMatmulDescDestroy(op);
     }
     // cuBLAS: f16 into f16 and f32, f32 on TF32, and the bf16 batched contraction
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
+    if (part == 0) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
                  b + (2 << 20), CUDA_R_16F, 512, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
+    if (part == 1) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 256, 576, 128, &one, b, CUDA_R_16F, 256, b + (1 << 20), CUDA_R_16F, 128, &zero,
                  b + (2 << 20), CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
+    if (part == 1) cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
                  b + (2 << 20), CUDA_R_32F, 512, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (ccMajor() >= 8)
+    if (part == 2)
       cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 96, 96, 96, &one, b, CUDA_R_16BF, 96, 9216, b + (1 << 20),
                                  CUDA_R_16BF, 96, 9216, &zero, b + (2 << 20), CUDA_R_16BF, 96, 9216, 8, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaStreamSynchronize(s);
-  });
-  struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
+  };
+  struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
+  for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   auto tCtx = std::chrono::steady_clock::now();
   passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
@@ -1149,11 +1156,14 @@ static int foldMain(int argc, char** argv) {
   // warm-up's ~175 ms cost more than the cold kernels it saves (6MRR 0.78 -> 0.74 s command to structure, 5CAJ
   // 1.08 -> 1.01, 1TIM 1.56 -> 1.52, byte-identical). A search or a dictionary fetch still in flight keeps it
   if (warming && waitInput && serveDir.empty() && access((std::string(argv[1]) + "/model.idx").c_str(), R_OK) == 0) warming = false;
+  int wt = 0, wa = 0;
+  if (warming) {     // (read before the uploads start: leaving with one of their threads running ends the program with an abort - CODEX)
+    char past = 0;
+    if (sscanf(warmShape.c_str(), "%d,%d%c", &wt, &wa, &past) != 2 || wt < 1 || wa < 1) { cublasWarm.join(); fprintf(stderr, "--warm=T,A\n"); return 1; }
+  }
   for (int sgi = 0; sgi < weightSegs; ++sgi) { if (warming) M.uploadAsync(sgi); else M.upload(sgi); }
-  if (cublasWarm.joinable()) cublasWarm.join();     // (beside the upload: both before any fold)
+  cublasWarm.join();     // (beside the upload: both before any fold)
   if (warming) {
-    int wt = 0, wa = 0;
-    if (sscanf(warmShape.c_str(), "%d,%d", &wt, &wa) != 2 || wt < 1 || wa < 1) { fprintf(stderr, "--warm=T,A\n"); return 1; }
     // at most 96 tokens (past fused256MinTokens(), so a large input's kernels are the ones warmed): a warm
     // fold the input's size outlasted the upload it hides behind - 5CAJ's 261 made the fold 0.2 s slower
     if (wt > 96) { wa = std::max(1, (int)((long)wa * 96 / wt)); wt = 96; }
@@ -1219,7 +1229,7 @@ static int foldMain(int argc, char** argv) {
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (int r = inputsWindowFlag(f.c_str())) { if (r < 0) return 1; }
-        else if (msaDrawFlag(f.c_str())) {}
+        else if (int r = msaDrawFlag(f.c_str())) { if (r < 0) return 1; }
         else if (f == "--save-embeddings") j.saveEmbeddings = true;
         else if (f == "--embeddings-only") { j.saveEmbeddings = true; j.embeddingsOnly = true; }
         else if (!f.compare(0, 22, "--load-pair-embedding=")) {

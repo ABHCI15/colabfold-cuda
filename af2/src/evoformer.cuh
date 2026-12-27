@@ -18,6 +18,7 @@
 #include "msatr90_3wg.h"   // (Hopper --approx: 3-WG F16/FP8 Main MSA Transition, LF_AF2_MSATR3WG)
 #include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
+#include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -720,6 +721,33 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           xn8 = scratch<F8>("frow.xn8", rows * C);
           layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
                                                                                 P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
+        }
+        // Hopper --fp8 (non-approx, opt-in LF_AF2_ROW_FP8=1): FP32-accum E4M3 QKVG (Q8/K8/V16/G8) ->
+        // fl90::runGated8<32> (same approxExpAllowed() as baseline msaFlash) -> FP32-accum E4M3 outLn90E8F32K -> F8_COL_LN.
+        if (rowfp8_90::on() && t.msaOnes && fl90::use(L, rowsN) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+            emitLn && !keep && rows > 2048 && rowfp8_90::smCount() >= 4) {
+          const float scale = 1.f / sqrtf((float)w.D);
+          const float vs = fl90::gated4x4VScale(L, w.H, w.D);
+          const f8m::W& wq8 = f8m::weight(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+          const f8m::W& wo8 = f8m::weight(R + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+          uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
+          uint8_t* qkvg8 = scratch<uint8_t>("fatt.qkvg", (rows + 128) * 4 * Wp * 2);
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+          const float* outBias = P(R + "/attention/output_b", blk);
+          const float* colLnS = P(ln + "/scale", blk);
+          const float* colLnO = P(ln + "/offset", blk);
+          if (rowfp8_90::canRun(xn8, wq8.wt, wo8.wt, qkvg8, o8, outBias, m16, xn2, colLnS, colLnO, rows)) {
+            rowfp8_90::runQkvg(xn8, wq8, w.qkvgBias + 3 * Wp, qkvg8, rows, scale, vs);
+            fl90::GATE_OUT = fl90::GateOut{};
+            fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
+            fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
+            fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
+                                scale, (size_t)L * Wp, (size_t)Wp, rowfp8_90::OUT_E8_SCALE);
+            fl90::GATE_OUT = fl90::GateOut{};
+            rowfp8_90::runOutLn(o8, wo8, outBias, m16, colLnS, colLnO, xn2, rows);
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+            return;
+          }
         }
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
@@ -2472,6 +2500,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 }
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
+#include "af2triout12host.cuh" // (Blackwell: 4-CTA/SM NC=32 VST C=128 triangleOut with AF2 bias, LF_AF2_TRIOUT12)
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -2576,10 +2605,21 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       }
       if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
-      if (t28) triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                         PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
-      else triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                 PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      if (t28) {
+#if LF_AF2_TRIOUT12
+        if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                              PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk)))
+#endif
+        triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                                  PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      } else {
+#if LF_AF2_TRIOUT12
+        if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                              PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk)))
+#endif
+        triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                              PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      }
       return;
     }
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
@@ -2593,6 +2633,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
         pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias));
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+#if LF_AF2_TRIOUT12
+    if (!af2triout12::run(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                          PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk)))
+#endif
     triangleOutRun<128, 4, __nv_bfloat16>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                           PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
@@ -3208,6 +3252,10 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
               if (msa90::on() && C == 256 && cw.H * cw.Dp == 256) {
                 msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/qkvg4", cw.qkvg, C, 4 * 256);
                 msa90::weightHacc(S + "msa_column_attention#" + std::to_string(b) + "/out4", cw.out, 256, C);
+              }
+              if (rowfp8_90::on() && C == 256 && rw.H * rw.Dp == 256 && rowfp8_90::tu_ready(STREAM)) {
+                f8m::weight(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/qkvg", rw.qkvg, C, 4 * 256);
+                f8m::weight(S + "msa_row_attention_with_pair_bias#" + std::to_string(b) + "/out", rw.out, 256, C);
               }
             }
           }

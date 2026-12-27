@@ -706,12 +706,11 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
     const int s = it % L::NST;
     const int item = first + it * stride;
     const int col = item >> 3, h = item & 7;
-    barWait(slotFull + s, (it / L::NST) & 1);
-
-    if (!hasQ0) {
-      if (elect) barArrive(slotEmpty + s);
+    if (!hasQ0) {      // (idle for the block's whole life: one thread keeps the slots moving, the others never wait - a warp two laps late would hang, CODEX)
+      if (elect) { barWait(slotFull + s, (it / L::NST) & 1); barArrive(slotEmpty + s); }
       continue;
     }
+    barWait(slotFull + s, (it / L::NST) & 1);
 
     const uint32_t slotA = su(sSlot + s * L::SLOT_B);
     const uint32_t kBaseA  = slotA + (uint32_t)p.secBytes;
@@ -1249,12 +1248,11 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     const int s = it & 1;
     const int item = first + it * stride;
     const int col = item >> 3, h = item & 7;
-    barWait(slotFull + s, (it >> 1) & 1);
-
-    if (!hasQ0) {
-      if (elect) barArrive(slotEmpty + s);
+    if (!hasQ0) {      // (idle for the block's whole life: one thread keeps the slots moving, the others never wait - a warp two laps late would hang, CODEX)
+      if (elect) { barWait(slotFull + s, (it >> 1) & 1); barArrive(slotEmpty + s); }
       continue;
     }
+    barWait(slotFull + s, (it >> 1) & 1);
 
     const uint32_t slotA = su(sSlot + s * L::SLOT_B);
     const uint32_t kBaseA = slotA + (uint32_t)p.secBytes;

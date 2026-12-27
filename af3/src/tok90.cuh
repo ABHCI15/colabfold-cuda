@@ -6507,6 +6507,8 @@ FL90_DEVI uint32_t ex2_e4m3_pack4(uint32_t sLo, uint32_t sHi, uint32_t b) {
 }
 #endif
 
+#include "tok90v7.cuh"
+
 template <bool QK8 = false>
 struct Lay6WgVT_T {
   static constexpr int NST = 4;
@@ -8630,6 +8632,33 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   static const int tok5s2qEnv = 1;
   static const int tok5s3qEnv = 1;
   const int rem6Vt = QT % 6;
+  // (577 to 640 tokens with every operand in bytes: one wave - LF_TOK_VT600, diffusion.cuh)
+  if (TOK90_BIAS_E8 && TOK90_VT8) {
+    if (!(TOK90_QK8 && QT == 10 && usePvHacc && p.approx && p.e8 > 0.f && rows == 5 && heads == 16 && sms >= 128)) {
+      fprintf(stderr, "tok90: V^T bytes beside bias bytes outside 577..640 tokens\n"); exit(1);
+    }
+    VtParams pv{};
+    static_cast<Params&>(pv) = p;
+    pv.biasPre = TOK90_BIASPRE;
+    pv.mvt = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_VT8,
+                     { 128ull, 240ull, (uint64_t)(rows * (size_t)heads) }, { 128ull, 10ull * (uint64_t)VT_RAW },
+                     { 128u, 24u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+    pv.mqk8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_QK8, { 2048ull, (uint64_t)n, rows }, { 2048ull, (uint64_t)n * 2048ull },
+                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
+    pv.vtScale = TOK90_VT8_SCALE;
+    TOK90_VT8_RAN = true;
+    auto go = [&](auto lwTag) {
+      auto kernel = tok90_7wg600_pv8tK<decltype(lwTag)::value, true>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7WgVT::BYTES)); ready = true; }
+      pdlLaunch(kernel, dim3(128u), dim3(Lay7WgVT::THREADS), (size_t)Lay7WgVT::BYTES, pv);
+    };
+    if (last <= 16)      go(std::integral_constant<int, 16>{});
+    else if (last <= 32) go(std::integral_constant<int, 32>{});
+    else if (last <= 48) go(std::integral_constant<int, 48>{});
+    else                 go(std::integral_constant<int, 64>{});
+    return;
+  }
   if (!TOK90_BIAS_E8 && TOK90_VT8 && usePvHacc && p.approx && rows == 5 && heads == 16 && sms >= 114 &&
       (rem6Vt == 0 || rem6Vt == 1 || rem6Vt == 4)) {
     const int nT64 = (n + BK - 1) / BK;

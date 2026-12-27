@@ -898,9 +898,18 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   if (!strncmp(f, "--motif-until=", 14)) { if (!lf::doubleFlag("--motif-until", f + 14, o.motifUntil, 0)) return -1; return 1; }
   if (!strncmp(f, "--multistep-below=", 18)) { if (!lf::doubleFlag("--multistep-below", f + 18, o.multistepBelow, 0)) return -1; o.given = true; return 1; }
   if (!strncmp(f, "--schedule-split=", 17)) {
-    if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
-      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1;
+    const char* colon = strchr(f + 17, ':');
+    if (!colon) { fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1; }
+    // sscanf took whatever its conversions would swallow: "nan:5" and "inf:5" passed the splitAt <= 0
+    // test (no comparison with a NaN is true, and inf is positive), "0x10:5" became 16, and "3:1e2"
+    // became 1 step above rather than 100, since %d stops at the 'e' and still counts as converted
+    const std::string at(f + 17, (size_t)(colon - (f + 17)));
+    if (!lf::doubleFlag("--schedule-split", at.c_str(), o.splitAt, 0)) { o.splitAt = 0; return -1; }
+    if (o.splitAt <= 0) {
+      fprintf(stderr, "--schedule-split takes a level above 0, not %s\n", at.c_str());
+      o.splitAt = 0; return -1;
     }
+    if (!lf::intFlag("--schedule-split", colon + 1, o.splitAbove, 1)) { o.splitAt = 0; return -1; }
     o.geometric = true; o.given = true; return 1;
   }
   return 0;
@@ -1425,7 +1434,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              double ptm, double iptm, double ranking, double meanPlddt,
                              bool hasClash, double fractionDisordered,
                              const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {},
-                             double ptmRna = NAN, bool detail = true) {
+                             double ptmRna = NAN, bool detail = true, bool detailContacts = true) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -1454,7 +1463,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) {
+  if (detailContacts && !contact.empty()) {
     j += " \"contact_probs\": ";
     if (contactText) { cut(); for (auto& p : *contactText) { parts.emplace_back(); shared.push_back(&p); } }
     else matrix(matrixText2(contact.data(), n));

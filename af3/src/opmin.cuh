@@ -188,7 +188,16 @@ in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* 
 #ifndef LF_OPM_IN12_SM89
 #define LF_OPM_IN12_SM89 1
 #endif
-inline bool on8(int Cm, int o) { return LF_OPM_IN12 && (ccOf() == 120 || (LF_OPM_IN12_SM89 && ccOf() == 89)) && Cm == CM && o == O; }
+#ifndef LF_OPM_IN12_SM86
+#define LF_OPM_IN12_SM86 1
+#endif
+#ifndef LF_OPM_IN12_SM80
+#define LF_OPM_IN12_SM80 1
+#endif
+inline bool on8(int Cm, int o) {
+  const int cc = ccOf();
+  return LF_OPM_IN12 && (cc == 120 || (LF_OPM_IN12_SM89 && cc == 89) || (LF_OPM_IN12_SM86 && cc == 86) || (LF_OPM_IN12_SM80 && cc == 80)) && Cm == CM && o == O;
+}
 inline void run8(const float* msa, const float* lnS, const float* lnO, half* att, const float* lnS1, const float* lnO1, const half* wl,
                  const half* wr, const float* mask, half* L, half* Rr, size_t rows) {
   const unsigned nb = (unsigned)((rows + R * NT8 - 1) / (R * NT8));

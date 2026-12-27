@@ -927,6 +927,45 @@ __global__ void setRecycleBucketK(const float* __restrict__ base, const float* _
   out[i] = v;
 }
 
+#ifndef LF_RFD4P_PAIR_RECYCLE
+#define LF_RFD4P_PAIR_RECYCLE 1
+#endif
+
+#if LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
+// The first RMSNorm sees only +0. Its inverse is finite, so each normalized
+// value is 0 * scale. Keep the multiplies for nonfinite inputs and project
+// one row, one warp per output channel, into the existing delta buffer.
+__global__ void pairRecycleZeroK(const float* __restrict__ scale, const float* __restrict__ weight,
+                                 const float* __restrict__ bias, float* __restrict__ delta) {
+  const int h = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+  float sum = 0.f;
+  #pragma unroll
+  for (int k = 0; k < 12; ++k) {
+    const int c = k * 32 + lane;
+    const float x = scale ? 0.f * scale[c] : 0.f;
+    sum = fmaf(x, weight[h * 384 + c], sum);
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(~0u, sum, o);
+  if (lane == 0) delta[h] = bias ? __fadd_rn(sum, bias[h]) : sum;
+}
+
+// Each block spans exactly two 384-channel rows. Even a zero delta must
+// be added to the rounded initial value in float (-0 plus +0 gives +0).
+__global__ void pairRecycleBroadcastK(const uint2* __restrict__ init, const float4* __restrict__ delta,
+                                      uint2* __restrict__ z, size_t count4) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count4) return;
+  const uint2 a = init[i];
+  const float4 v = quad4(reinterpret_cast<const half*>(&a));
+  const float4 x = delta[threadIdx.x % (384 / 4)];
+  uint2 out;
+  store4(reinterpret_cast<half*>(&out), make_float4(__fadd_rn(v.x, x.x), __fadd_rn(v.y, x.y),
+                                                    __fadd_rn(v.z, x.z), __fadd_rn(v.w, x.w)));
+  z[i] = out;
+}
+#endif
+
 template <class TZ>
 inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float* cond1,
                      const float* pairF, const float* pairCondF, int nRecycle, bool wantInsertion,
@@ -1060,8 +1099,12 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
   }
 
   CK(cudaMemsetAsync(t.s, 0, n * D * sizeof(float), STREAM));
-  if (hasPairTrack) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
   const bool hasZCycle = hasPairTrack && d.hasRecycle && hasW(wn("nn.z_cycle_proj.weight"));
+  const bool deferZero = LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT && hasSCycle && hasZCycle &&
+                         std::is_same_v<TZ, half> && P == 384 && d.normType == 0 && pairs > 0 &&
+                         (((uintptr_t)z | (uintptr_t)zInitZ) & 7) == 0 &&
+                         lenW(wn("nn.z_cycle_proj.weight")) == 384 * 384;
+  if (hasPairTrack && !deferZero) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
   for (int cycle = 0; cycle < cycles; ++cycle) {
     // s = s_init + Lin(Norm(s)), z = z_init + Lin(Norm(z)); both are zero on the first cycle.
     if (hasSCycle) {
@@ -1073,7 +1116,22 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
       CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
       addIntoK<<<blocks(n * D), 256, 0, STREAM>>>(t.s, delta, n * D);
 
+#if LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
+      // The single residual has consumed delta. Only cycle zero can share a row.
+      if (deferZero && cycle == 0 && ((uintptr_t)delta & 15) == 0) {
+        pairRecycleZeroK<<<384 / 8, 256, 0, STREAM>>>(optW(wn("nn.z_cycle_norm.weight")),
+                                                     W(wn("nn.z_cycle_proj.weight")),
+                                                     optW(wn("nn.z_cycle_proj.bias")), delta);
+        const size_t count4 = pairs * (384 / 4);
+        constexpr int nth = 2 * (384 / 4);
+        pairRecycleBroadcastK<<<blocks(count4, nth), nth, 0, STREAM>>>(
+            reinterpret_cast<const uint2*>(zInitZ), reinterpret_cast<const float4*>(delta),
+            reinterpret_cast<uint2*>(z), count4);
+      } else
+#endif
       if (hasZCycle) {
+        // An unaligned delta needs the original clear before the first dense norm.
+        if (deferZero && cycle == 0) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
         normSingleIn<TZ, float>(z, norm, pairs, P, optW(wn("nn.z_cycle_norm.weight")),
                                 optW(wn("nn.z_cycle_norm.bias")), d.normType);
         linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);

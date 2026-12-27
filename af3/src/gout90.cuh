@@ -707,7 +707,10 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   half* d; CK(keptMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
+  if (cap == cudaStreamCaptureStatusNone) {
+    foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
+    pdlMarkPack();          // (read by the next kernel's TMA before its PDL_WAIT: a longer job's other K shift packs this alone - CODEX)
+  }
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
@@ -3908,7 +3911,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w1hOn = true;
     static const int gt3E8Env = 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
-    const bool usePdl = n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse();
+    // (asked at the launch, after every weight this call packs: asked here it missed the marks packGoE8 makes below - CODEX)
+    const auto usePdl = [&] { return n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse(); };
     if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {
@@ -3927,17 +3931,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
-      launchTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl, go.gatherE8);
+      launchTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl(), go.gatherE8);
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
     } else if (e8Relu) {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      tu_launchGoutTrans(true, true, false, false, false, 2, nullptr, &p, sms, STREAM, usePdl, false);
+      tu_launchGoutTrans(true, true, false, false, false, 2, nullptr, &p, sms, STREAM, usePdl(), false);
 #endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      launchTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl, false);
+      launchTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl(), false);
     }
 #else
     auto launchE = [&](auto kern, bool& attr) {
@@ -3992,7 +3996,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w1hOn = true;
     static const int gt3E8Env = 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
-    const bool usePdl = n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse();
+    // (asked at the launch, after every weight this call packs: asked here it missed the marks packGoE8 makes below - CODEX)
+    const auto usePdl = [&] { return n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse(); };
     if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {
@@ -4011,17 +4016,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
-      launchTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl, go.gatherE8);
+      launchTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl(), go.gatherE8);
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
     } else if (e8Relu) {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      tu_launchGoutTrans(false, true, false, false, false, 2, &p, nullptr, sms, STREAM, usePdl, false);
+      tu_launchGoutTrans(false, true, false, false, false, 2, &p, nullptr, sms, STREAM, usePdl(), false);
 #endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      launchTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl, false);
+      launchTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl(), false);
     }
   }
 #else

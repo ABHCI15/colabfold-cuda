@@ -1,5 +1,6 @@
 // Shared infrastructure: the exported model file, device weights, scratch, cuBLAS.
 #pragma once
+#include <atomic>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -769,7 +770,9 @@ struct Run { size_t src, dst, bytes; };
 // data: the file mapped, only once the host reads an entry (f()): a large file goes to the device by
 // pread into pinned buffers - a mapping of the 2.9 GB ef2 weights cost ~300 ms of page faults to
 // read and 275 ms more to tear down when the process exited, after its PDB was written
+inline std::atomic<long> SEGMENTS_MADE{0};
 struct Segment { const float* data; size_t bytes; float* device; std::map<std::string, void*> halfMirrors;
+                 long id = ++SEGMENTS_MADE;           // (never given twice: a file's place in Model::segs is, to the next input's)
                  int fd = -1;
                  size_t deviceBytes = 0; std::vector<Run> runs;
                  bool bundle = false; std::string dir; std::vector<std::string> files; std::vector<BRec> recs;
@@ -2170,12 +2173,14 @@ inline LF_TLS size_t LEVER_FLOOR = 0;
 // working set is its share's, so asked of the whole pair a 2,964-token fold on 4 x 48 GB took every short-of-room path
 // (the triangle in rounds, the stacks' buffers given back each pass, no graph): 43.0 against 40.5 s
 inline LF_TLS int SHORT_PAIR_SHARE = 1;
+// Free memory already excludes weight caches kept by previous inputs.
+inline size_t pendingCacheBytes() {
+  return FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
+}
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  // Free memory already excludes resident weight caches. Reserve only the rest for path selection.
-  const size_t pending = FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
-  const size_t keep = spareKept(t, 20) + pending + SHORT_PAIR_COLD_KEEP;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // A shared slot can be larger than the operand that will reuse it. A sized
@@ -2435,11 +2440,20 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
   CK(cudaMemcpyAsync(dev, PARK_HOST, bytes, cudaMemcpyHostToDevice, STREAM));
 }
 #include <cuda_fp8.h>
+static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
 inline int ccOf() {
   static const int cc = [] {
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
+    // A program holding only a V100's code runs on a newer card from its PTX, but the kernels chosen there by the card
+    // are empty in it: a 100-residue AlphaFold2 fold on an A100 came out at pLDDT 85 for 49, silently. Refused. (A T4's
+    // and an A100's code do run on newer cards, and a V100's on a T4.)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    if (ma >= 8 && a.ptxVersion < 75) {
+      fprintf(stderr, "Error: this program was built for a V100 (sm_70) alone and this card is sm_%d%d: build it again here, or with --archs=\"70 %d%d\"\n", ma, mi, ma, mi);
+      lfExit(1);
+    }
     return ma * 10 + mi;
   }();
   return cc;
@@ -2454,15 +2468,10 @@ inline int ccOf() {
 // way a host can ask it instead: the probe kernel's ptxVersion, the architecture of the code actually loaded on this
 // card (fp8Tensor's rule, twenty lines down). An image whose device pass was 75 or newer has no m8 body to dispatch
 // into, whatever the card reports.
-static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 inline bool m8Runnable() {
-  static const bool on = [] {
-    // (this build's code is for a card newer than the one it is running on - a compute_70 image on an Ampere SM,
-    // where m8n8k4 does not exist - so the m8 arm is not dispatchable whatever the card reports)
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
-    if (a.ptxVersion >= 75) return false;
-    return ccOf() < 75;
-  }();
+  // (the loaded code alone decides, whatever the card: a Volta image runs as it is on a Turing card. A card test here
+  // gave those kernels the other branch's shared memory and weight layout - CODEX. Newer cards: ccOf() refuses it)
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK)); return a.ptxVersion < 75; }();
   return on;
 }
 
@@ -2614,6 +2623,8 @@ inline bool MXFP8_WIDE_MODEL = false;
 inline bool MXFP8_GOUT_MODEL = false;      // (mx8gout12.h: those of them that passed with it)
 // (the models whose denoiser may run in INT8 on an A100 with --fp8: those FoldBench has passed. diffi8.cuh active())
 inline bool DIFF_I8_MODEL = false;
+// (when set, keep Q and K projections in exact FP16 and run V and G in INT8 IMMA, as Boltz-2 and OpenBind-0 do)
+inline bool DIFF_I8_HYB_QK = false;
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
@@ -3096,6 +3107,9 @@ inline const float* W(const std::string& k) {
   return WF[k] = const_cast<float*>(M.dev(k));
 }
 inline void deviceWeight(const std::string& k, float* p, size_t n) { WF[k] = p; WLEN[k] = n; }
+// ...or a name for a piece of a weight that something else owns: forgotten with the rest, never freed
+inline LF_TLS std::set<std::string> WF_VIEW;
+inline void viewWeight(const std::string& k, const float* p, size_t n) { deviceWeight(k, const_cast<float*>(p), n); WF_VIEW.insert(k); }
 // The concatenation on the device from its copies of the parts. concatColumns returns `key`, under
 // which W()/Wh() serve the (C, sum of widths) result.
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld) {   // dst[c][o] = src[o][c]
@@ -3543,6 +3557,9 @@ inline size_t compactWeights(int seg, const std::function<bool(const std::string
 inline void forgetDerivedWeights() {
   ++MEM_GEN;
   CK(lfDeviceSynchronize());
+  for (auto& f : FORGET_HOOKS) f();     // (first: a hook that owns a weight it named takes the name along, and it is not freed again below)
+  for (const auto& k : WF_VIEW) { WF.erase(k); WLEN.erase(k); }
+  WF_VIEW.clear();
   for (auto& [k, h] : WH) if (!WH_MIRROR.count(k)) { if (WH_POOL.erase(h)) CK(cudaFreeAsync(h, STREAM)); else CK(lfFree(h)); }
   WH.clear(); WH_MIRROR.clear(); WH_AT.clear(); WH_POOL.clear();
   for (auto& s : M.segs) { for (auto& [g, h] : s.halfMirrors) CK(lfFree(h)); s.halfMirrors.clear(); }
@@ -3552,7 +3569,6 @@ inline void forgetDerivedWeights() {
     else CK(lfFree(it->second));
     WLEN.erase(it->first); it = WF.erase(it);
   }
-  for (auto& f : FORGET_HOOKS) f();
 }
 inline LF_TLS std::map<std::string, int*> IDEV;
 inline const int* Idev(const std::string& k) {
@@ -3560,6 +3576,7 @@ inline const int* Idev(const std::string& k) {
   if (it != IDEV.end()) return it->second;
   return IDEV[k] = (int*)M.dev(k);
 }
+inline LF_TLS bool INPUT_BRINGS_WEIGHTS = false;     // (cf-af3 without --weights, whatever else is open: --esm-weights)
 // an unloaded input's device views and f16 copies, so the next input's fields are read afresh
 inline void forgetEntries(const std::vector<std::string>& names) {
   for (auto& k : names) {
@@ -3570,6 +3587,9 @@ inline void forgetEntries(const std::vector<std::string>& names) {
     }
     WF.erase(k); WLEN.erase(k); IDEV.erase(k); WH_AT.erase(k);
   }
+  // an input that brought its own weights was the only file open: the packs made from them are kept by address, and the
+  // next input's weights may be given the same one (CODEX). With --weights those stay, and so do their packs
+  if (M.segs.empty() || INPUT_BRINGS_WEIGHTS) { forgetDerivedWeights(); CONCAT.clear(); WLEN.clear(); }     // (and how they were concatenated: the next model's widths differ)
 }
 inline const float* Fdev(const std::string& k) {     // non-weight float inputs (batch fields)
   return W(k);
@@ -3611,8 +3631,8 @@ inline void scanZeroWeights(int seg) {
 #if LF_DEAD_SKIP
   for (auto it = ZERO_WEIGHTS.begin(); it != ZERO_WEIGHTS.end();) {     // (an unloaded segment's answers)
     auto e = M.index.find(it->first);
-    if (e == M.index.end() || e->second.seg != it->second) it = ZERO_WEIGHTS.erase(it); else ++it;
-  }
+    if (e == M.index.end() || e->second.seg != it->second || it->second == seg) it = ZERO_WEIGHTS.erase(it); else ++it;
+  }     // (and this segment's own: its number is given again to the next input's weights - CODEX)
   auto endsWith = [](const std::string& s, const char* suf) {
     size_t n = strlen(suf);
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
@@ -3946,7 +3966,8 @@ struct AsyncTap {
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
   std::exception_ptr error;
   std::thread writer; int dropped = 0;
-  // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
+  // at least `count` slots of at least `bytes` each (allocating, so: before a fold). Only as many are grown as are asked
+  // for: a served fold's 64 small coordinate slots each took the next one's whole contact map, 2 GB at 4,096 tokens (CODEX)
   void reserve(int count, size_t bytes) {
     bytes = (bytes + 255) / 256 * 256;         // (an offer rounds each part so)
     if (!copy) {
@@ -3954,11 +3975,12 @@ struct AsyncTap {
       writer = std::thread([this] { loop(); });
     }
     drain();
-    for (auto& sl : slots) if (sl.cap < bytes) {
+    int fit = 0; for (auto& sl : slots) fit += sl.cap >= bytes;
+    for (auto& sl : slots) if (sl.cap < bytes && fit < count) {
       CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host));
-      CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
+      CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes; ++fit;
     }
-    while ((int)slots.size() < count) {
+    for (; fit < count; ++fit) {
       Slot sl; CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
       CK(cudaEventCreateWithFlags(&sl.ready, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&sl.copied, cudaEventDisableTiming));
       slots.push_back(sl);

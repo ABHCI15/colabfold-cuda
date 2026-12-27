@@ -67,7 +67,7 @@ inline void deriveHalfWeight(const std::string& key, const std::function<void(ha
 inline void aliasWeight(const std::string& key, const float* src, size_t n) {
   std::string fk = "f/" + key;
   if (WF.count(fk)) return;
-  deviceWeight(fk, const_cast<float*>(src), n);
+  viewWeight(fk, src, n);
 }
 // the ef2-layout name prefix of a BioEmu2 triangle (prefix e.g. ".../pairmixer_module/layers/tri_mul_out/", layer l)
 inline std::string ef2Triangle(const std::string& p, int l, bool incoming) {
