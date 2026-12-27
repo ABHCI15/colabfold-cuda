@@ -2874,10 +2874,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   prof::Window trace;
   if (profileStep) prof::init();
   steps *= batch;   // (--steps counts optimiser steps; the loop below, examples)
+  cudaEvent_t e0, e1; GK(cudaEventCreate(&e0)); GK(cudaEventCreate(&e1));      // (one pair for the run: every example ends in a sync)
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.start(); }
     stepIndex = opt.step * batch + inBatch;
-    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventRecord(e0, STREAM);
+    GK(cudaEventRecord(e0, STREAM));
     const double us = std::uniform_real_distribution<double>(0, setCum.back())(rng);
     const std::string& set = sets[std::min(sets.size() - 1, (size_t)(std::lower_bound(setCum.begin(), setCum.end(), us) - setCum.begin()))];
     const auto& cum = cumOf[set];
@@ -2910,8 +2911,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const double norm = opt.clipAndAccumulate(optPs, [&](size_t i) { return !confOn && (fromSource ? confSource[i] != 0 : i >= confFrom); });
     bool stepped = false;
     if (++inBatch == batch) { opt.apply(optPs, comm.get()); if (fromSource) bm.gather(); inBatch = 0; stepped = true; }
-    cudaEventRecord(e1, STREAM); CK(cudaStreamSynchronize(STREAM));
-    float ms; cudaEventElapsedTime(&ms, e0, e1);
+    GK(cudaEventRecord(e1, STREAM)); CK(cudaStreamSynchronize(STREAM));
+    float ms; GK(cudaEventElapsedTime(&ms, e0, e1));
     stepTotals.push_back(L.total);
     printf("step %4d  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
            L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off",
