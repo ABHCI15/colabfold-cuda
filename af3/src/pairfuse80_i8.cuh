@@ -54,6 +54,9 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_TRANS
 #define LF_PAIRFUSE80_I8_TRANS 1
 #endif
+#ifndef LF_PAIRFUSE80_I8_SM89
+#define LF_PAIRFUSE80_I8_SM89 0
+#endif
 
 namespace pairfuse80_i8 {
 
@@ -1659,7 +1662,7 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
                const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                const uint8_t* __restrict__ wTrPack, const half* __restrict__ W1Raw, const half* __restrict__ W2Raw,
                int n, size_t r0Chunk, size_t rowsChunk, int I) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128;
   constexpr uint32_t ST_OUT = 8192u;
   constexpr uint32_t RING_OFF = 16384u;
@@ -2048,19 +2051,21 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 
 inline bool MODEL_ON = false;
 inline bool enabled() {
-#if LF_PAIRFUSE80_I8 && !LF_REG_STAGES && !LF_PAIR_FP16
+#if (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89) && !LF_REG_STAGES && !LF_PAIR_FP16
   const int cc = ccOf();
-  return MODEL_ON && cc >= 80 && cc < 89 && bf16Kernels() && int8Asked() && PAIR16;
+  const bool sm80Ok = LF_PAIRFUSE80_I8 && cc >= 80 && cc < 89 && int8Asked();
+  const bool sm89Ok = LF_PAIRFUSE80_I8_SM89 && cc == 89 && fp8Tensor() && !lfmath::allowApprox();
+  return MODEL_ON && (sm80Ok || sm89Ok) && bf16Kernels() && PAIR16;
 #else
   return false;
 #endif
 }
 
 template <class Kern>
-inline bool ptxReady(Kern k) {
+inline bool ptxReady(Kern k, int minPtx = 80) {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { cudaGetLastError(); return false; }
-  return a.ptxVersion >= 80;
+  return a.ptxVersion >= minPtx;
 }
 
 struct TransPackEntry {
@@ -2158,13 +2163,14 @@ inline LF_TLS PackCache CACHE;
 // cache accounting, with non-fatal keptMalloc fallback) and packs all eligible blocks upfront outside
 // capture, holding one uniform decision across every block, eager pass, CUDA graph capture, and replay.
 inline bool admitGoutTrans() {
-#if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
+#if (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89) && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
   CACHE.ensureHook();
+  const int needPtx = (ccOf() == 89) ? 89 : 80;
   if (CACHE.transPtx == 0) {
     if (capturingNow()) return false;
-    CACHE.transPtx = ptxReady(goutTrans80I8K) ? 80 : -1;
+    CACHE.transPtx = ptxReady(goutTrans80I8K, needPtx) ? needPtx : -1;
   }
-  if (CACHE.transPtx < 80) return false;
+  if (CACHE.transPtx < needPtx) return false;
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
     return lit->second.taken && CACHE.transSlab != nullptr;
@@ -2369,7 +2375,7 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
                           const float* inLnScale, const float* inLnOffset, const half* WtIn,
                           __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim, int Kout) {
 #if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TIN && !LF_REG_STAGES
-  if (!enabled() || !fitsSmem(SMEM_TOUT_TIN_I8)) return false;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(toutTin80I8K) ? 80 : -1;
   if (ptx < 80 || !admitOptionalLever("pf80.toutTinI8", CACHE.woutTin, Wout, WOUT_PACKED_BYTES,
@@ -2394,7 +2400,7 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
                           const float* qb, half* qkvgOut, half* biasOut,
                           int n, int np, size_t cs, int heads, int stride, int Kout) {
 #if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_GIN && !LF_REG_STAGES
-  if (!enabled() || !fitsSmem(SMEM_TOUT_GIN_I8)) return false;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(toutGin80I8K) ? 80 : -1;
   if (ptx < 80 || !admitOptionalLever("pf80.toutGinI8", CACHE.woutTGin, Wout, WOUT_PACKED_BYTES,
@@ -2420,7 +2426,7 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
                           const float* qbCol, half* qkvgCol, half* biasCol,
                           int n, int heads, int stride, bool swapBias) {
 #if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_GOUT_GIN && !LF_REG_STAGES
-  if (!enabled() || !fitsSmem(SMEM_GOUT_GIN_I8)) return false;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8)) return false;
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = ptxReady(goutGin80I8K) ? 80 : -1;
   if (ptx < 80 || !admitOptionalLever("pf80.goutGinI8", CACHE.woutGGin, WoutRow, WOUT_PACKED_BYTES,
@@ -2444,7 +2450,7 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
 inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
                             const float* lnScale, const float* lnOffset, const half* W1, const half* W2,
                             int n, size_t r0Chunk, size_t rowsChunk, int I) {
-#if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
+#if (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89) && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
   if (!enabled() || (I & 63) != 0 || !fitsSmem(SMEM_GOUT_TRANS_I8)) return false;
   if (!admitGoutTrans()) return false;
   auto it = CACHE.trans.find(std::make_tuple(Wout, W1, W2, I));
