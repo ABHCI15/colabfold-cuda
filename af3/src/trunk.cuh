@@ -4258,7 +4258,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   // (6.9 GB at 6000 tokens). The softmax is a row's alone and the projection is per pair position.
   const bool sharded = shardLo >= 0;
   if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); lfExit(1); }
-  if ((shortPair(pairs, C) && !extraBias) || sharded) {
+  // (not where the pair transition writes this block's pair logits: it asks for their buffer - phase 3 - and leaves them whole)
+  if ((shortPair(pairs, C) && !extraBias && phase != 3 && !TRANS_HEADS.made) || sharded) {
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
     float* pl = scratch<float>("st.pl", (size_t)heads * R * n);
