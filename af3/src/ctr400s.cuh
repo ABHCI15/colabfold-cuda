@@ -96,7 +96,7 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
         if (lead) { barWait(full + slot, (uint32_t)(lap & 1)); barArrive(empty + slot); }
         slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
       continue;
     }
     const int aRowW = isTail ? 0 : w;
@@ -280,7 +280,7 @@ __global__ void __launch_bounds__(384, 1) contract4sPb8K(const __grid_constant__
         if (lead) { barWait(full + slot, (uint32_t)(lap & 1)); barArrive(empty + slot); }
         slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
       continue;
     }
     const int aRowW = isTail ? 0 : w;
