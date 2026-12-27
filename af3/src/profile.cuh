@@ -43,12 +43,24 @@ inline bool on = false, partial = false;
 inline void CUPTIAPI bufferRequested(uint8_t** buffer, size_t* size, size_t* maxRecords) {
   *size = 8 << 20; *buffer = (uint8_t*)aligned_alloc(8, *size); *maxRecords = 0;
 }
+// a demangled name without its argument list, the balanced one it ends with; template arguments stay. (Cut at the first "(", every kernel of an
+// "(anonymous namespace)" in one unit had one name, and its time went to one row)
+inline std::string withoutArguments(std::string n) {
+  if (!n.empty() && n.back() == ')') {
+    int depth = 0;
+    for (size_t i = n.size(); i-- > 0;) {
+      if (n[i] == ')') ++depth;
+      else if (n[i] == '(' && --depth == 0) { if (i) n.resize(i); break; }
+    }
+  }
+  static const std::string anon = "(anonymous namespace)::";
+  for (size_t p; (p = n.find(anon)) != std::string::npos;) n.erase(p, anon.size());
+  return n;
+}
 inline std::string shortName(const char* mangled) {
   int status = 0;
   std::unique_ptr<char, void (*)(void*)> d(abi::__cxa_demangle(mangled, nullptr, nullptr, &status), std::free);
-  std::string n = status == 0 ? d.get() : mangled;
-  size_t p = n.find('(');            // drop the argument list; keep template arguments
-  return p == std::string::npos ? n : n.substr(0, p);
+  return withoutArguments(status == 0 ? d.get() : mangled);
 }
 inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_t, size_t validSize) {
   std::lock_guard<std::mutex> lock(records);
