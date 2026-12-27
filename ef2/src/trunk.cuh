@@ -665,22 +665,23 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three
   const size_t budget = roomFor((size_t)1 << 30, {"ftr.g", "ftr.gbf"}) ? (size_t)1 << 30 : (size_t)64 << 20;
-  static std::map<std::string, half*> w1tCache;
-  static const bool w1tHook = (FORGET_HOOKS.push_back([] { w1tCache.clear(); }), true);
-  (void)w1tHook;
-  half* w1t = nullptr;
-  auto it = w1tCache.find(Tn);
-  if (it != w1tCache.end()) {
-    w1t = it->second;
-  } else if (roomFor((size_t)512 << 20)) {
-    w1t = wpool<half>((size_t)2 * C * I);
-    tileTransitionUp(Fh(Tn + "transition1"), C, I, w1t);
-    w1tCache[Tn] = w1t;
-  } else {
-    w1t = scratch<half>("ftr.w1t", (size_t)2 * C * I);
-    tileTransitionUp(Fh(Tn + "transition1"), C, I, w1t);
-  }
+  // tf8 and ti8f consume their own W1 packs. Prepare the half tiles only for a path that reads them,
+  // once before its row loop even when they live in scratch.
+  auto tiledW1 = [&]() -> const half* {
+    static std::map<std::string, half*> w1tCache;
+    static const bool w1tHook = (FORGET_HOOKS.push_back([] { w1tCache.clear(); }), true);
+    (void)w1tHook;
+    auto it = w1tCache.find(Tn);
+    if (it != w1tCache.end()) return it->second;
+    const bool keep = roomFor((size_t)512 << 20);
+    const size_t count = (size_t)2 * C * I;
+    half* tiles = keep ? wpool<half>(count) : scratch<half>("ftr.w1t", count);
+    tileTransitionUp(Fh(Tn + "transition1"), C, I, tiles);
+    if (keep) w1tCache[Tn] = tiles;
+    return tiles;
+  };
   if (!fused256Big()) {            // a T4: the 16-warp form, its rows normed in rounds (byte-identical)
+    const half* w1t = tiledW1();
     constexpr int WU = 16, R = 16 * WU;
     constexpr size_t smem = transitionUpSmem<256, WU, 16, 8>();
     size_t chunk = transitionUpChunkRows<256, WU, 16, 8>(smem, budget / (2 * (size_t)I));
@@ -733,6 +734,8 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     // as the triangle's FP8 operands are.
     if (mid && fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
+      const bool useTF8 = tf8::BUILT && C == tf8::C && I % tf8::NC == 0;
+      const half* w1t = useTF8 ? nullptr : tiledW1();
       struct W8 { const F8* w; float alpha; };
       static std::map<std::string, W8> w8Cache;
       static const bool w8Hook = (FORGET_HOOKS.push_back([] { w8Cache.clear(); }), true);
@@ -761,7 +764,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
       (void)w1qHook;
       W1q w1q{nullptr, 1.f};
-      if (tf8::BUILT && C == tf8::C && I % tf8::NC == 0) {
+      if (useTF8) {
         auto qit = w1qCache.find(Tn);
         if (qit == w1qCache.end()) {
           std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
@@ -783,7 +786,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
-        if (w1q.w) {
+        if (useTF8) {
 #if LF_EF2_TF8_H16 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
           if (unsigned* ovf = ef2tr12::halfSumsOvf())
             tf8::transitionUpF8HalfK<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
@@ -801,6 +804,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       return;
     }
     if (mid) {
+      const half* w1t = tiledW1();
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
       B16* gm = scratch<B16>("ftr.gbf", std::min(P, chunkM) * I);
@@ -839,6 +843,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       ti8f::run<B16>(pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), qit->second, P, I);
       return;
     }
+    const half* w1t = tiledW1();
     B16* g = scratch<B16>("ftr.gbf", std::min(P, chunk) * I);
     static bool attr = false;
     if (!attr) { smemAttr((transitionUpK<256, WU, 32, 1, B16, B16>), (int)smem); attr = true; }
@@ -872,6 +877,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     }
     return;
   }
+  const half* w1t = tiledW1();
   half* g = scratch<half>("ftr.g", std::min(P, chunk) * I);
   for (size_t r0 = 0; r0 < P; r0 += chunk) {
     size_t r = std::min(chunk, P - r0);
