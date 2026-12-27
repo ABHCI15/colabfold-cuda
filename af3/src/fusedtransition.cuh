@@ -1126,13 +1126,16 @@ inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS
   return true;
 }
 
-// the transition's pair logits for the single track of the same block, written by the transition itself (sm_120's 16-warp form
-// alone): asked for before it, `made` if it was
+// the transition's pair logits for the single track of the same block, written by the transition itself (sm_120, sm_89,
+// and Ampere sm_80..sm_87; @Poko18 #549): asked for before it, `made` if it was
 #ifndef LF_TRANS_HEADS
 #define LF_TRANS_HEADS 1      // 0: lnHeadsK reads the pair again
 #endif
 #ifndef LF_TRANS_HEADS_SM89
 #define LF_TRANS_HEADS_SM89 1 // 0: off on Ada (sm_89)
+#endif
+#ifndef LF_TRANS_HEADS_SM80
+#define LF_TRANS_HEADS_SM80 1 // 0: off on Ampere (sm_80..sm_87)
 #endif
 // arm(): called where the kernel is about to run, to give the buffer (trunk.cuh, pairformerBlockAt)
 struct TransHeads { std::function<void()> arm; size_t rows = 0; const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; bool made = false; };
@@ -1159,15 +1162,17 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
   }
   size_t smem = (size_t)R * (C + 8) * 2 + NST * ftStage<C, NC, RELU>();
   const half* w1t = transitionW1Tiles<RELU>(W1, C, I, NC);
-  if constexpr (LF_TRANS_HEADS && !RELU && C == 128 && MT == 1 && NC == 16 && NST == 2 && (WARPS == 4 || WARPS == 16)) if (PAIR16 && TRANS_HEADS.arm && rows == TRANS_HEADS.rows && !TRANS_HEADS.made) {
-    TRANS_HEADS.arm();
-    constexpr int MINB = WARPS == 4 ? 3 : 1;
+  if constexpr (LF_TRANS_HEADS && !RELU && C == 128 && MT == 1 && NC == 16 && NST == 2 && (WARPS == 4 || WARPS == 16)) {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16>), (int)smem); attr = true; }
-    fusedTransitionK<C, WARPS, RELU, MT, NC, P16, NST, MINB, 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2, TRANS_HEADS.scale, TRANS_HEADS.offset, TRANS_HEADS.w, TRANS_HEADS.out);
-    TRANS_HEADS.made = true;
-    return;
+    if (PAIR16 && TRANS_HEADS.arm && rows == TRANS_HEADS.rows && !TRANS_HEADS.made && (attr || !capturingNow())) {
+      TRANS_HEADS.arm();
+      constexpr int MINB = WARPS == 4 ? 3 : 1;
+      if (!attr) { smemAttr((fusedTransitionK<C, WARPS, RELU, MT, NC, __nv_bfloat16, NST, MINB, 16>), (int)smem); attr = true; }
+      fusedTransitionK<C, WARPS, RELU, MT, NC, __nv_bfloat16, NST, MINB, 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+        x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2, TRANS_HEADS.scale, TRANS_HEADS.offset, TRANS_HEADS.w, TRANS_HEADS.out);
+      TRANS_HEADS.made = true;
+      return;
+    }
   }
   WITH_PAIR_T(
     static LF_TLS bool attr = false;

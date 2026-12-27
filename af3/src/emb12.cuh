@@ -1,5 +1,5 @@
 // emb12.cuh - a recycle pass's way into and out of the template stack, a kernel a step where each wrote planes the next one read
-// back (a small sm_120 card, a bf16 pair of 128 channels, a 64-channel template activation), to the byte:
+// back (sm_120 and Ampere sm_80..sm_87, a bf16 pair of 128 channels, a 64-channel template activation; @Poko18 #549), to the byte:
 //   recycleK: the last pass's pair normed and projected, onto left + right, and the relative encoding (layerNormK, outerSumK, the
 //             cuBLAS product, pairAddK, relativeEncodingK), in place. The two 16-bit roundings between them are made in registers;
 //   queryK:   the template's query (layerNormK, the 128 x 64 product) with its aatype row and column (addRowColumnK);
@@ -10,6 +10,9 @@
 #pragma once
 #ifndef LF_EMB12
 #define LF_EMB12 1      // 0: the separate kernels
+#endif
+#ifndef LF_EMB12_SM80
+#define LF_EMB12_SM80 1 // 0: off on Ampere (sm_80..sm_87)
 #endif
 #ifndef LF_EMB12_EXIT
 #define LF_EMB12_EXIT LF_EMB12      // 0: exitK alone off
@@ -288,27 +291,50 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
   }
 }
 
-// (a pair of 128 and an activation of 64 channels; under 128 tokens cuBLAS may split k, and rounds otherwise)
-inline bool on(bool p16, int C, int n) { return LF_EMB12 && p16 && C == 128 && n >= 128 && ccOf() == 120; }
 #ifndef LF_EMB12_WARPS
 #define LF_EMB12_WARPS 12
 #endif
 constexpr int NW = LF_EMB12_WARPS;
 inline unsigned grid(size_t rows) { return (unsigned)std::min<size_t>((rows + NW * 16 - 1) / (NW * 16), (size_t)tri90::smCount()); }
-template <class K> inline void attrOnce(K k, size_t bytes, bool& done) { if (!done) { smemAttr(k, (int)bytes); done = true; } }
+// Graph-capture-safe one-time SMEM opt-in + PTX>=80 check for all three kernels (called on pass 0 before capture).
+inline bool ready() {
+  static LF_TLS int st = 0;      // 0: unchecked, 1: ready, -1: unavailable
+  if (st) return st > 0;
+  if (capturingNow()) return false;
+  constexpr size_t S1 = smem(128, LDW1, NW), S2 = smem(128, LDW2, NW), S3 = smem(128, LDW3, NW);
+  if (!fitsSmem(S1) || !fitsSmem(S2) || !fitsSmem(S3)) { st = -1; return false; }
+  cudaFuncAttributes a1{}, a2{}, a3{};
+  if (cudaFuncGetAttributes(&a1, recycleK<NW>) != cudaSuccess || a1.ptxVersion < 80 ||
+      cudaFuncGetAttributes(&a2, queryK<NW>)   != cudaSuccess || a2.ptxVersion < 80 ||
+      cudaFuncGetAttributes(&a3, exitK<NW>)    != cudaSuccess || a3.ptxVersion < 80) {
+    (void)cudaGetLastError();
+    st = -1; return false;
+  }
+  smemAttr(recycleK<NW>, S1);
+  smemAttr(queryK<NW>, S2);
+  smemAttr(exitK<NW>, S3);
+  st = 1;
+  return true;
+}
+// (a pair of 128 and an activation of 64 channels; under 128 tokens cuBLAS may split k, and rounds otherwise)
+inline bool on(bool p16, int C, int n) {
+  const int cc = ccOf();
+  const bool archOk = cc == 120 || (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels());
+  return LF_EMB12 && p16 && C == 128 && n >= 128 && archOk && ready();
+}
 inline void recycle(float* pair, const float* lnS, const float* lnO, const half* W, const float* left, const float* right, const int* res,
                     const int* tok, const int* asym, const int* ent, const int* sym, const float* Wpos, int n, bool residueGate) {
-  static LF_TLS bool a = false; constexpr size_t S = smem(128, LDW1, NW); attrOnce(recycleK<NW>, S, a);
+  (void)ready(); constexpr size_t S = smem(128, LDW1, NW);
   recycleK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(reinterpret_cast<P16*>(pair), lnS, lnO, W, left, right, res, tok, asym, ent, sym, Wpos, n, residueGate);
   CK(cudaGetLastError());
 }
 inline void query(const float* pair, const float* lnS, const float* lnO, const half* W, const float* row, const float* col, float* act, int n) {
-  static LF_TLS bool a = false; constexpr size_t S = smem(128, LDW2, NW); attrOnce(queryK<NW>, S, a);
+  (void)ready(); constexpr size_t S = smem(128, LDW2, NW);
   queryK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(reinterpret_cast<const P16*>(pair), lnS, lnO, W, row, col, act, n);
   CK(cudaGetLastError());
 }
 inline void exit(const float* act, const float* lnS, const float* lnO, const float* W, float* pair, size_t rows, float repeat, float divisor) {
-  static LF_TLS bool a = false; constexpr size_t S = smem(128, LDW3, NW); attrOnce(exitK<NW>, S, a);
+  (void)ready(); constexpr size_t S = smem(128, LDW3, NW);
   exitK<NW><<<grid(rows), NW * 32, S, STREAM>>>(act, lnS, lnO, W, reinterpret_cast<P16*>(pair), rows, repeat, divisor);
   CK(cudaGetLastError());
 }
