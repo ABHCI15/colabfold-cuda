@@ -8,6 +8,7 @@
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 #include "diffi8.cuh"
+#include "opta48_sm12.h"
 #if defined(LF_AF3_MAIN_TU)
 #include "diffcluster80.h"
 #endif
@@ -4083,6 +4084,10 @@ struct TransformerCache {
   int stride = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
+#if LF_DIFF_OPTA12
+  bool optA12On = false;
+  uint8_t* optA12Persist = nullptr;
+#endif
 };
 inline LF_TLS TransformerCache TCACHE;
 
@@ -4225,6 +4230,35 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.strideI8 = diffattn80::bias8Stride(n);
 #endif
   };
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+  auto maybeInitOptA12 = [&] {
+    tc.optA12On = false;
+    tc.optA12Persist = nullptr;
+    const int D = (int)M.meta(T + ".dimension");
+    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks && sh::DLO < 0 && mg::WORLD == 1 &&
+                    MASK_ALL_ONES && (tc.stride & 7) == 0 && opta48_sm12::eligible(ccOf(), n, heads, D);
+    if (!ok) return;
+    static LF_TLS int optAState = -1;
+    if (optAState < 0 && !capturingNow()) optAState = opta48_sm12::ready(ccOf()) ? 1 : 0;
+    if (optAState != 1) return;
+    const size_t persistB = opta48_sm12::totalPersistBytes(tc.nblocks, n);
+    const size_t prepB = opta48_sm12::prepTmpBytes(n);
+    const size_t stepB = opta48_sm12::stepTmpBytes(std::max(NS, 5), n);
+    if (!lever("diff.optA12", persistB + prepB + stepB + ((size_t)256 << 20))) return;
+    uint8_t* persist = scratch<uint8_t>("dt.optA12.persist", persistB, false);
+    if (!persist) { LEVERS["diff.optA12"].taken = false; return; }
+    uint8_t* prepTmp = scratch<uint8_t>("dt.optA12.prep", prepB, false);
+    if (!prepTmp) { LEVERS["diff.optA12"].taken = false; releaseScratch({ "dt.optA12." }); return; }
+    tc.optA12Persist = persist;
+    tc.optA12On = true;
+    const size_t blkB = opta48_sm12::blockPersistBytes(n);
+    for (int b = 0; b < tc.nblocks; ++b)
+      opta48_sm12::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, prepTmp, STREAM);
+    releaseScratch({ "dt.optA12.prep" });
+  };
+#endif
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
@@ -4368,6 +4402,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         tc.pn16 = nullptr;
       }  // every one kept: the f16 pair given back
       maybeBuildBiasI8();
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+      maybeInitOptA12();
+#endif
       return;
     }
   }
@@ -4437,6 +4474,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   }
   tc.n = n; tc.ready = true;
   maybeBuildBiasI8();
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+  maybeInitOptA12();
+#endif
 }
 
 // One-time weight scaling helpers for tok90 --approx 2-op ex2h2Tok05f5 (V/512 paired with *512 epilogue inverse).
@@ -5550,6 +5590,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // the samples are its batch rows, the pair bias shared
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+      const bool optA12Try = tc.optA12On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+                             MASK_ALL_ONES && !vtBlk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                             tc.optA12Persist && tc.biasHalf[b] &&
+                             (((uintptr_t)qkvg | (uintptr_t)tc.biasHalf[b]) & 15u) == 0;
+#endif
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
       // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
@@ -5559,6 +5605,24 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (useO8Lt) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+        if (optA12Try && (((uintptr_t)o8) & 7u) == 0) {
+          static LF_TLS unsigned* optAOvf = nullptr;
+          if (!optAOvf && !capturingNow()) optAOvf = fl90::pvOvfDev();
+          if (optAOvf) {
+            const int cc = ccOf();
+            const bool useA16 = (cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && gemm16Sms() <= 176) || LF_FG2R48_L2_SM12 == 3));
+            fl90::PV_HACC_USED = true;
+            uint8_t* stepTmp = scratch<uint8_t>("dt.optA12.step", opta48_sm12::stepTmpBytes((int)NS, n));
+            opta48_sm12::launchOut8(useA16, qkvg, tc.biasHalf[b], tc.stride,
+                                    tc.optA12Persist + (size_t)b * opta48_sm12::blockPersistBytes(n),
+                                    stepTmp, o8, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"),
+                                    NS, optAOvf, STREAM);
+          } else {
+            flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+          }
+        } else
+#endif
         flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
       } else if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -5583,8 +5647,25 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
       } else if (!shardedQ || sh::DROWS) {
         bool dcDone = false;
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+        if (optA12Try && (((uintptr_t)o) & 15u) == 0) {
+          static LF_TLS unsigned* optAOvf = nullptr;
+          if (!optAOvf && !capturingNow()) optAOvf = fl90::pvOvfDev();
+          if (optAOvf) {
+            const int cc = ccOf();
+            const bool useA16 = (cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && gemm16Sms() <= 176) || LF_FG2R48_L2_SM12 == 3));
+            fl90::PV_HACC_USED = true;
+            uint8_t* stepTmp = scratch<uint8_t>("dt.optA12.step", opta48_sm12::stepTmpBytes((int)NS, n));
+            opta48_sm12::launchHalf(useA16, qkvg, tc.biasHalf[b], tc.stride,
+                                    tc.optA12Persist + (size_t)b * opta48_sm12::blockPersistBytes(n),
+                                    stepTmp, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"),
+                                    NS, optAOvf, STREAM);
+            dcDone = true;
+          }
+        }
+#endif
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-        if (lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+        if (!dcDone && lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
             diffcluster80::eligible(ccOf(), n, heads, D) && DC_STEP_CALL >= 0) {
           static LF_TLS int dcState = -1;
           if (dcState < 0 && !capturingNow()) {
