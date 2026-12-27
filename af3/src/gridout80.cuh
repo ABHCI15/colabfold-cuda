@@ -805,14 +805,8 @@ inline bool admitGridOut() {
   for (const auto& s : specs) totalBytes += packedWBytes(s.Wd, s.C);
   const size_t heldBytes = CACHE.slab ? CACHE.slabBytes : 0;
   const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
-  const size_t askBytes = extra + othersReserved("gridout80.i8");
   if (!lever("gridout80.i8", extra)) {
-    const bool hadSlab = CACHE.slab != nullptr;
     CACHE.evict();
-    if (hadSlab) {
-      ROOM_ANSWERED.erase({ extra, "" });
-      ROOM_ANSWERED.erase({ askBytes, "" });
-    }
     return false;
   }
 
@@ -956,8 +950,10 @@ inline bool tryRun(const std::string& pre, const void* O, const float* outBias, 
   if (lenW(pre + ".outputProjection") != (size_t)Wd * (size_t)C) return false;
   if ((((uintptr_t)O | (uintptr_t)pairRaw | (uintptr_t)outBias) & 15u) != 0) return false;
   const int minB = (Wd <= 256) ? 3 : 2;
-  if ((prs + 127) / 128 < (size_t)deviceSms() * (size_t)minB) {
-    // Re-ask lever on a warm server even if this chunk is small so a tight job evicts any stale slab.
+  // (asked of the whole pass, not of this chunk: a short last chunk takes the arithmetic of the others, so a fold's result
+  // does not hang on how many rows a chunk holds)
+  if (((size_t)n * n + 127) / 128 < (size_t)deviceSms() * (size_t)minB) {
+    // Re-ask lever on a warm server even if this pass is small so a tight job evicts any stale slab.
     if (CACHE.slab != nullptr && !LEVERS.count("gridout80.i8") && !capturingNow()) admitGridOut();
     return false;
   }
