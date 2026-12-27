@@ -6687,7 +6687,7 @@ inline bool qkv16Takes(int M, int K, int N, const half* out) {
 // no shuffles in the epilogue, more of the weight on its way before the kernel ahead has finished. The same products in the same
 // order as launchF16ZeroYTile's, so the same bytes. The caller packs W for the form this answers: ask once, use the answer for both.
 #ifndef LF_ZY16_OUT90
-#define LF_ZY16_OUT90 3        // 1: to 1,024 rows on 132 SMs (64 x 96 tiles). 2: 1,537 to 2,048 (128 x 96). 4: 3,169 to 4,224 (128 x 192). 8: to 6,336 (192 x 192)
+#define LF_ZY16_OUT90 25      // 1: to 1,024 rows on 132 SMs (64 x 96 tiles). 2: 1,537 to 2,048 (128 x 96). 4: 3,169 to 4,224 (128 x 192). 8: 5,761 to 6,336 (192 x 192). 16, 32: the up-projection
 #endif
 inline int zy16OutMask() { static const int m = getenv("ZY16") ? atoi(getenv("ZY16")) : LF_ZY16_OUT90; return m; }   // TEST ONLY
 inline int zy16Sms() { static const int s = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }(); return s; }
@@ -6698,7 +6698,7 @@ inline bool out16Takes(int M, int K, int N, const half* out, float alpha) {
   if ((M + 127) / 128 * 8 <= sms) return M > 1536 && (zy16OutMask() & 2);
   if (M <= 3168) return false;
   if ((M + 127) / 128 * 4 <= sms) return zy16OutMask() & 4;
-  return (M + 191) / 192 * 4 <= sms && (zy16OutMask() & 8);
+  return M > 5760 && (M + 191) / 192 * 4 <= sms && (zy16OutMask() & 8);        // (5,000 rows: 0.8% of the diffusion the wrong way)
 }
 inline void runUp16(const half* x, const half* wPerm, half* out, int M) { tu_runUp16(x, wPerm, out, M, haccAllowed(), zy16Sms(), STREAM, pdlUse()); }
 inline void runOut16(const half* x, const half* wPerm, half* out, int M, int K) {
