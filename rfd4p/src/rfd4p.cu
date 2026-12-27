@@ -240,12 +240,16 @@ int run(const Opts& o) {
   rfd4p::Trunk t;
   t.d = d;
   t.mask = Fdev("in/mask");
-  float* pairMask = scratch<float>("rfd4p.pairMask", pairs);
-  rfd4p::pairMaskK<<<blocks(pairs), 256, 0, STREAM>>>(t.mask, pairMask, d.n);
-  t.pairMask = pairMask;
-  {  // (every pair live: the FP8 pair transition may accumulate its residual in place - fp8.cuh)
+  if (d.P > 0) {
+    float* pairMask = scratch<float>("rfd4p.pairMask", pairs);
+    rfd4p::pairMaskK<<<blocks(pairs), 256, 0, STREAM>>>(t.mask, pairMask, d.n);
+    t.pairMask = pairMask;
+    // (every pair live: the FP8 pair transition may accumulate its residual in place - fp8.cuh)
     const std::vector<float> m = download(t.mask, n);
     rfd4p::PAIRS_ALL_LIVE = std::all_of(m.begin(), m.end(), [](float v) { return v != 0.f; });
+  } else {
+    t.pairMask = nullptr;
+    rfd4p::PAIRS_ALL_LIVE = false;
   }
   t.s = scratch<float>("rfd4p.s", n * d.D);
   // The pair tensor is half under --fast; `forward` picks and casts.
@@ -306,15 +310,31 @@ int run(const Opts& o) {
         fprintf(stderr, "oracle expects o/z but the checkpoint has no pair representation\n");
         return 1;
       }
+      if (M.has("o/zInit")) pending.insert("o/zInit");
+      for (int i = 0; i < d.nlayers; ++i) {
+        const std::string zk = "o/z" + std::to_string(i);
+        if (M.has(zk)) pending.insert(zk);
+      }
       if (d.hasInsertion) pending.insert("o/insertion");
       else if (M.has("o/insertion")) {
         fprintf(stderr, "oracle expects o/insertion but the checkpoint has no insertion head\n");
         return 1;
       }
       if (M.has("in/caNm") && M.has("in/zLatent")) pending.insert({"d/logits", "d/coors", "d/presence"});
+      else {
+        for (const char* dk : {"d/logits", "d/coors", "d/presence"})
+          if (M.has(dk)) pending.insert(dk);
+      }
     }
     tap = [&](const char* name, const float* p, size_t count) {
-      if (!pending.erase(name) && !M.has(name)) return;
+      const bool req = pending.erase(name) > 0;
+      if (!req && !M.has(name)) return;
+      if (!p) {
+        fprintf(stderr, "oracle expects %s but the checkpoint has no matching output\n", name);
+        if (std::isfinite(worst)) { worst = NAN; worstAt = name; }
+        ++bad;
+        return;
+      }
       const double r = checkOracle(name, p, count, name);
       if (!std::isfinite(r) || r < 0) {
         if (std::isfinite(worst)) { worst = NAN; worstAt = name; }
@@ -470,7 +490,7 @@ int run(const Opts& o) {
                    : !strcmp(name, "o/logits") ? n * (size_t)d.classes
                    : !strcmp(name, "o/insertion") ? pairs
                    : n * d.D;
-      if (p) tap(name, p, count);
+      tap(name, p, count);
     }
   }
   CK(cudaStreamSynchronize(STREAM));
@@ -586,6 +606,24 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int n = d.n;
   const rfd4p::SamplerCfg sampler = samplerFromMeta();
   const int steps = (int)M.meta("meta/steps");
+  if (steps <= 0 || M.len("g/depths") < (size_t)steps || M.len("g/stochastic") < (size_t)steps * 2) {
+    fprintf(stderr, "rfd4p: g/depths (%zu) or g/stochastic (%zu) too short for steps=%d\n",
+            M.len("g/depths"), M.len("g/stochastic"), steps);
+    return 1;
+  }
+  if (M.has("g/condSeq") && d.classes > 0) {
+    if (M.len("g/condSeq") < (size_t)n) {
+      fprintf(stderr, "rfd4p: g/condSeq length %zu shorter than n=%d\n", M.len("g/condSeq"), n);
+      return 1;
+    }
+    const int* condSeq0 = M.i("g/condSeq");
+    for (int i = 0; i < n; ++i) {
+      if (condSeq0[i] < 0 || condSeq0[i] >= d.classes) {
+        fprintf(stderr, "rfd4p: condSeq[%d]=%d out of range [0, %d)\n", i, condSeq0[i], d.classes);
+        return 1;
+      }
+    }
+  }
   const int condDim = d.condF, pairDim = d.pairF;
   const std::vector<float> emitBb = download(Fdev("g/emitBb"), n);
   const std::vector<float> emitLl = download(Fdev("g/emitLl"), n);
@@ -1217,6 +1255,19 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const rfd4p::Schedule schedLl =
       partial ? rfd4p::partialSchedule(1, M.meta("meta/partialTLl", 0), steps, fullNsteps, sampler)
               : rfd4p::buildSchedule(sampler.m[1], steps);
+  for (int s = 0; s < steps; ++s) {
+    for (int dm = 0; dm < 2; ++dm) {
+      const rfd4p::Schedule& sc = dm == 0 ? schedBb : schedLl;
+      const int want = rfd4p::isStochastic((float)sc.ts[s], sc.step) ? 1 : 0;
+      const int got = stochastic[s * 2 + dm];
+      if (got != want) {
+        fprintf(stderr,
+                "rfd4p: g/stochastic[%d,%d]=%d disagrees with schedule isStochastic(t=%g)=%d\n",
+                s, dm, got, (double)(float)sc.ts[s], want);
+        return 1;
+      }
+    }
+  }
 
   const float* emitBbDev = Fdev("g/emitBb");
   const float* emitLlDev = Fdev("g/emitLl");
@@ -1268,15 +1319,32 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // 🔴 DESIGN 0, NOT THE LAST ONE. The oracle's draws are the exporter's, which only the FIRST
     // design replays - every later one draws its own, so comparing it would be comparing two
     // different noise streams and calling the difference a port defect.
-    if (s == 0 && !o.genOracle.empty() && design == 0 && M.has("gen/x0Bb")) {
-      checkOracle("gen/x0Bb", xBb, (size_t)n * 3, "gen/x0Bb");
-      checkOracle("gen/x0Ll", xLl, (size_t)n * latent, "gen/x0Ll");
-      checkOracle("gen/f0Seq", seqF, (size_t)n * d.seqF, "gen/f0Seq");
-      if (hasPair) checkOracle("gen/f0Pair", pairF, (size_t)n * n * pairDim, "gen/f0Pair");
-      checkOracle("gen/f0Cond", Fdev("g/cond"), (size_t)n * condDim, "gen/f0Cond");
-      checkOracle("gen/f0Cond1", Fdev("g/cond1"), (size_t)n * condDim, "gen/f0Cond1");
-      if (hasPair && d.pairCondF > 0)
-        checkOracle("gen/f0PairCond", Fdev("g/pairCond"), (size_t)d.pairCondF, "gen/f0PairCond");
+    if (s == 0 && !o.genOracle.empty() && design == 0) {
+      int f0Bad = 0;
+      const double f0Bound = o.fast ? 5e-2 : 1e-5;
+      auto checkStep0 = [&](const char* name, const float* ptr, size_t count) {
+        if (!M.has(name)) return;
+        if (!ptr) {
+          fprintf(stderr, "oracle expects %s but the checkpoint has no matching tensor\n", name);
+          ++f0Bad;
+          return;
+        }
+        const double r = checkOracle(name, ptr, count, name);
+        if (!std::isfinite(r) || r < 0 || r > f0Bound) ++f0Bad;
+      };
+      checkStep0("gen/x0Bb", xBb, (size_t)n * 3);
+      checkStep0("gen/x0Ll", xLl, (size_t)n * latent);
+      checkStep0("gen/f0Seq", seqF, (size_t)n * d.seqF);
+      checkStep0("gen/f0Pair", hasPair ? pairF : nullptr, (size_t)n * n * pairDim);
+      checkStep0("gen/f0Cond", Fdev("g/cond"), (size_t)n * condDim);
+      checkStep0("gen/f0Cond1", Fdev("g/cond1"), (size_t)n * condDim);
+      checkStep0("gen/f0PairCond",
+                 (hasPair && d.pairCondF > 0 && M.has("g/pairCond")) ? Fdev("g/pairCond") : nullptr,
+                 (size_t)d.pairCondF);
+      if (f0Bad) {
+        fprintf(stderr, "step-0 generation oracle check failed (%d stage%s)\n", f0Bad, f0Bad == 1 ? "" : "s");
+        return 1;
+      }
     }
     const float* pairCondStep =
         (hasPair && d.pairCondF > 0) ? (Fdev("g/pairCond") + (size_t)s * d.pairCondF) : nullptr;
@@ -1334,17 +1402,29 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // t = 0.001, so a difference the trunk makes in the sixth digit leaves it in the third - and
     // the end alone cannot tell that from the loop being wired wrong.
     if (!o.genOracle.empty() && design == 0) {
-      char key[32];
-      snprintf(key, sizeof key, "gen/s%dBb", s);
-      if (M.has(key)) {
-        const double rb = checkOracle(key, xBb, (size_t)n * 3, key);
-        snprintf(key, sizeof key, "gen/s%dLl", s);
-        const double rl = checkOracle(key, xLl, (size_t)n * latent, key);
-        snprintf(key, sizeof key, "gen/s%dX1Bb", s);
-        const double qb = M.has(key) ? checkOracle(key, x1Bb, (size_t)n * 3, key) : -1;
-        snprintf(key, sizeof key, "gen/s%dX1Ll", s);
-        const double ql = M.has(key) ? checkOracle(key, x1Ll, (size_t)n * latent, key) : -1;
+      const double stepBound = o.fast ? 5e-2 : 1e-5;
+      int stepBad = 0;
+      auto checkStepKey = [&](const char* fmt, const float* ptr, size_t count, bool& present) -> double {
+        char key[32];
+        snprintf(key, sizeof key, fmt, s);
+        if (!M.has(key)) { present = false; return -1; }
+        present = true;
+        const double r = checkOracle(key, ptr, count, key);
+        if (!std::isfinite(r) || r < 0 || r > stepBound) ++stepBad;
+        return r;
+      };
+      bool hasBb = false, hasLl = false, hasX1Bb = false, hasX1Ll = false;
+      const double rb = checkStepKey("gen/s%dBb", xBb, (size_t)n * 3, hasBb);
+      const double rl = checkStepKey("gen/s%dLl", xLl, (size_t)n * latent, hasLl);
+      const double qb = checkStepKey("gen/s%dX1Bb", x1Bb, (size_t)n * 3, hasX1Bb);
+      const double ql = checkStepKey("gen/s%dX1Ll", x1Ll, (size_t)n * latent, hasX1Ll);
+      if (hasBb || hasLl || hasX1Bb || hasX1Ll) {
         printf("  step %d: x %.3e / %.3e   x1 %.3e / %.3e  (bb / ll)\n", s, rb, rl, qb, ql);
+      }
+      if (stepBad) {
+        fprintf(stderr, "step-%d generation oracle check failed (%d stage%s)\n",
+                s, stepBad, stepBad == 1 ? "" : "s");
+        return 1;
       }
     }
   }

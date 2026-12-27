@@ -3986,6 +3986,13 @@ struct AsyncTap {
       slots.push_back(sl);
     }
   }
+  static void propagateError(std::exception_ptr err) {
+    if (!err) return;
+    if (lfdone::failThrows || !lfdone::path.empty()) std::rethrow_exception(err);
+    try { std::rethrow_exception(err); }
+    catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); lfExit(e.code); }
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  }
   bool offer(const std::vector<std::pair<const void*, size_t>>& parts,
              std::function<void(const char*, const std::vector<size_t>&)> done) {
     {
@@ -3998,7 +4005,7 @@ struct AsyncTap {
           error = nullptr;
         }
       }
-      if (err) std::rethrow_exception(err);
+      propagateError(err);
     }
     size_t total = 0; std::vector<size_t> offsets;
     for (auto& p : parts) { offsets.push_back(total); total += (p.second + 255) / 256 * 256; }
@@ -4039,7 +4046,7 @@ struct AsyncTap {
       err = error;
       error = nullptr;
     }
-    if (err) std::rethrow_exception(err);
+    propagateError(err);
   }
   void loop() {
     for (;;) {
@@ -4056,6 +4063,12 @@ struct AsyncTap {
         if (se != cudaSuccess) {
           caught = std::make_exception_ptr(JobFailure(std::string("AsyncTap CUDA error: ") + cudaGetErrorString(se)));
         } else {
+          struct WorkerTlsGuard {
+            ~WorkerTlsGuard() noexcept {
+              lfio::log = nullptr;
+              lfdone::failThrows = false;
+            }
+          } tlsGuard;
           lfio::log = job.log;                                // (its lines in the job's log: --multi's threads each have one)
           lfdone::failThrows = job.failThrows;
           try {
@@ -4063,8 +4076,6 @@ struct AsyncTap {
           } catch (...) {
             caught = std::current_exception();
           }
-          lfio::log = nullptr;
-          lfdone::failThrows = false;
         }
       }
       { std::lock_guard<std::mutex> lock(mu);
