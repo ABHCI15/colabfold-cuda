@@ -186,5 +186,9 @@ struct Dump {
     }
   }
 };
+#if LF_GIN_MOMENTS_DEBUG
 inline void armDump() { static Dump d; (void)d; }
+#else
+inline void armDump() {}      // (a shipped fold prints nothing of this)
+#endif
 }  // namespace lf_stats

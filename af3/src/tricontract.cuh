@@ -129,8 +129,8 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
   if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 304 && m <= 576) return {18, 0, false};
   return {0, 0, false};
 }
-// Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 128x64 (tile 17)
-// across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (256x128) and 24 (128x192).
+// Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 64x128 (tile 17)
+// across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (128x128) and 24 (256x128).
 // Off: --define=LF_BF16_TRI_SM86=0
 #ifndef LF_BF16_TRI_SM86
 #define LF_BF16_TRI_SM86 1
