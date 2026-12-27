@@ -512,9 +512,7 @@ struct OutputFeatures {
     CK(cudaMemcpy(refPos.data(), W("ref_pos"), (size_t)A * 12, cudaMemcpyDeviceToHost));
   }
 };
-inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
-                           const std::vector<float>& bfactor, const OutputFeatures& ft) {
-  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+inline std::vector<ScoreAtom> structureAtoms(const std::string& dir, const OutputFeatures& ft) {
   std::ifstream in(dir + "/pdb.template");
   if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
   std::vector<float> slots;
@@ -535,6 +533,12 @@ inline void writeStructure(const std::string& dir, const std::string& out, const
     a.molecule = ft.mol.at(token) + 1;
     if (components.count(token)) a.comp = components.at(token);
   }
+  return atoms;
+}
+inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                           const std::vector<float>& bfactor, const OutputFeatures& ft) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+  auto atoms = structureAtoms(dir, ft);
   try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)
   catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
 }
