@@ -142,7 +142,7 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
 #if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
 inline bool FP16IN_MODEL = false;      // (af3.cu, at the model's load: OpenDDE, scored on #648 flash8hAdaV2)
 #if LF_TRIATTN_ADA_F32
-inline bool F32_MODEL = false;         // (af3.cu, at the model's load: Protenix-2 for exact-FP32-PV flash8AdaF32)
+inline bool F32_READY = false;         // Protenix-2 with all four attention kernels configured at model load
 #endif
 // Strictly gated on 142-SM Ada (L40/L40S) before any buffer allocation (negative control: 128-SM sm_89 takes baseline).
 inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
@@ -150,7 +150,7 @@ inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int
                                bool residualUntransposed, bool splitting, bool gridJoin,
                                int sms = gemm16Sms()) {
 #if LF_TRIATTN_ADA_F32
-  const bool modelOk = FP16IN_MODEL || (F32_MODEL && C == 256);
+  const bool modelOk = FP16IN_MODEL || (F32_READY && C == 256);
 #else
   const bool modelOk = FP16IN_MODEL;
 #endif
@@ -167,7 +167,7 @@ inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int
   if (need > cardBytes() / 3) return false;
   size_t needSmem = (C == 256) ? 49152 : 98304;
 #if LF_TRIATTN_ADA_F32
-  if (n >= ada_f32::BQ_LONG_MIN_N && needSmem < ada_f32::SMEM_LONG) needSmem = ada_f32::SMEM_LONG;
+  if (F32_READY && n >= ada_f32::BQ_LONG_MIN_N && needSmem < ada_f32::SMEM_LONG) needSmem = ada_f32::SMEM_LONG;
 #endif
   return fitsSmem(needSmem);
 }

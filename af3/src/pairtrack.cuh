@@ -3655,15 +3655,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                 RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
       static LF_TLS unsigned* ovfA16 = nullptr;
       if (!ovfA16 && !capturingNow()) ovfA16 = fl90::pvOvfDev();
-#if LF_TRIATTN_ADA_F32
-      static LF_TLS int f32Ready = -1;
-      if (f32Ready < 0) f32Ready = ada_f32::ready() ? 1 : 0;
-      const bool useF32Attn = (f32Ready > 0) && ada::F32_MODEL && !ada::FP16IN_MODEL;
-      const bool canRunA16 = (ovfA16 != nullptr) && (ada::FP16IN_MODEL || useF32Attn);
-#else
-      const bool canRunA16 = (ovfA16 != nullptr);
-#endif
-      if (canRunA16) {
+      if (ovfA16) {
         const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
         const std::string wbName = pre + ".pairBiasProjection";
         const half* WqA = Wh(qkvgName);
@@ -3684,7 +3676,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                    0u, (unsigned)pairs, tr, tr && swapBias, 0u, (unsigned)pairs, ovfA16, STREAM);
         const int swA = n >= 3500 ? 4 : 0;
 #if LF_TRIATTN_ADA_F32
-        if (useF32Attn) {
+        if (ada::F32_READY) {
           const int swF32 = n >= 3500 ? 4 : -1;
           ada_f32::launchFlash8AdaF32(tr, qgA, k8A, vt8A, biasA, strideA, g16A,
                                       n, nkA, heads, (size_t)n, 1.f / sqrtf((float)D), swF32, ovfA16, STREAM);

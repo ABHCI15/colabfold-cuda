@@ -5083,13 +5083,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (H100, 8 seeds a length; VBIO's and WARP's finding). RoseTTAFold3, Chai-1, OpenDDE, Protenix-2, IntelliFold-2: no difference
       qkvAllE8 = qkvHyb && !anyUp;
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
-      if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
     // (--approx: the rows at a fixed x16 like the up projection's, in place of a scale a row written beside them and read back by the
     //  product. e4m3 keeps its relative precision at any scale; what a row's own scale buys is values past 28)
     bool x16 = false;
     if constexpr (std::is_same_v<T, half>)
       x16 = LF_QKV_X16 && getenv("NOX16") == nullptr && qkvAllE8 && !noResidual && !qkvOnly && lfmath::allowApprox() && dgemm90::zy8QkvTakes((int)grows, C, 4 * Wd, at(qkvg, 4 * Wd));
+    if (qkvHyb && !x16) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
     [[maybe_unused]] bool qkvMx2 = false;
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
@@ -5191,7 +5191,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     static const int tokPv8tB0 = 1;
     static const int vt8K = 2;
     static const int tokQk8Env = 1;
-    const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
+    const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && !x16 && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
                             !tc.biasIsE8 && !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
     const bool useTokQk8 = std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
     uint8_t* vtBlk = nullptr;
