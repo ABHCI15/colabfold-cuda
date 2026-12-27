@@ -14,6 +14,9 @@
 #ifndef LF_FLASH90_GATED_MED
 #define LF_FLASH90_GATED_MED 1
 #endif
+#ifndef LF_FLASH90_GATED_HACC
+#define LF_FLASH90_GATED_HACC 0
+#endif
 #ifndef LF_FLASH90_NOGATE_SHORT
 #define LF_FLASH90_NOGATE_SHORT 1
 #endif
@@ -51,10 +54,18 @@ bool launchShortGated32TU(bool e8, int outKind, const half* qkvg, const half* bi
                           void* out, int n, int heads, size_t rows, float scale,
                           size_t ors, size_t ops, float outSc, int sms,
                           cudaStream_t stream, bool usePdl);
+bool launchShortGated32HaccTU(bool e8, int outKind, const half* qkvg, const half* bias, int stride,
+                              void* out, int n, int heads, size_t rows, float scale,
+                              size_t ors, size_t ops, float outSc, unsigned* pvOvf, int sms,
+                              cudaStream_t stream, bool usePdl);
 bool launchMedGated32TU(bool e8, int outKind, const half* qkvg, const half* bias, int stride,
                         void* out, int n, int heads, size_t rows, float scale,
                         size_t ors, size_t ops, float outSc, int sms,
                         cudaStream_t stream, bool usePdl);
+bool launchMedGated32HaccTU(bool e8, int outKind, const half* qkvg, const half* bias, int stride,
+                            void* out, int n, int heads, size_t rows, float scale,
+                            size_t ors, size_t ops, float outSc, unsigned* pvOvf, int sms,
+                            cudaStream_t stream, bool usePdl);
 bool launchShortNogate32TU(bool e8, bool useHacc, const half* qkvg, const half* bias, int stride,
                            half* out, int n, int heads, size_t rows, float scale,
                            size_t ors, size_t ops, unsigned* pvOvf, int sms,
