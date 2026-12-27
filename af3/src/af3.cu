@@ -833,8 +833,9 @@ static int foldMain(int argc, char** argv) {
   // 988 tokens x 5 samples took 13.7 s so against 17.1 sharded (18.8 on one GPU), 2,964 took 186.8 against 139.7 - the
   // crossover not measured, ~1,700 (their geometric middle); over NVLink (~60 GB/s) the split trunk wins at 988 already.
   const size_t nRuns = seedList.size() * samples;
+  const size_t batchRuns = std::max<size_t>(samples, 10);
   bool repl = false;
-  if (mg::WORLD > 1 && nRuns > 1 && nRuns <= std::max<size_t>(samples, 10)) {
+  if (mg::WORLD > 1 && nRuns > 1 && nRuns <= batchRuns) {
     const int Cp = (int)M.meta("trunk.embedder.pairChannels");
     if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, pairStays16(tokens, Cp, fast, keep16), true))) {
       const double rate = mg::pushRate();
@@ -893,7 +894,16 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit one GPU\n", tokens);
     return 1;
   }
-  if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
+  if (mg::WORLD > 1 && sh::ON) {
+    // The other ranks leave after one batch, even when each takes a whole pair for the sampler.
+    // Refuse before the trunk and before any samples from that first batch are written.
+    const size_t limit = oneCardPast ? batchRuns : 10;
+    if (nRuns > limit) {
+      fprintf(stderr, "a sharded pair: at most %zu seed x sample runs in one batch, got %zu\n", limit, nRuns);
+      return 1;
+    }
+    SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
+  }
   const bool allowPair16 = fast && !pairFp32 && !loadEmbeddings;
   t = makeTrunk(nullptr, msaCap, allowPair16, tfDev, loadEmbeddings);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
@@ -1442,18 +1452,16 @@ static int foldMain(int argc, char** argv) {
     // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
-    size_t perBatch = std::max<size_t>(samples, 10);
+    size_t perBatch = batchRuns;
     if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
-    if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
       MEM_PHASE = "diffusion";
       LEVER_FLOOR = 0;
-      if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
       if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
