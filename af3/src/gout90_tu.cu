@@ -49,7 +49,7 @@ void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream) {
 }
 
 template <class PT>
-static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl, bool gatherE8, bool ha = false) {
+static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   if (use3) {
 #if LF_GOUT3_RELU_E8
     // ReLU (kind 2) reads qb and ob directly from ParamsT, also on the edge.
@@ -77,18 +77,6 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
         static const int w2ResEnv = 1;
         if (w2ResEnv != 0) {
           if (w1h) {
-#if LF_GT3_HA
-            if (ha) {
-              auto goHa = [&](auto kern, bool& attr) {
-                lf_tu::setSmemOnce(kern, attr, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<HA>");
-                lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
-              };
-              static LF_TLS bool aHaX = false, aHa = false;
-              if (gatherE8) goHa(goutTrans3K<PT, true, true, true, true, true, true>, aHaX);
-              else          goHa(goutTrans3K<PT, true, true, true, true, false, true>, aHa);
-              return;
-            }
-#endif
             if (gatherE8) {
               static LF_TLS bool ahewx = false;
               lf_tu::setSmemOnce((goutTrans3K<PT, true, true, true, true, true>), ahewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R,XE8>");
@@ -164,20 +152,20 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
 }
 
 void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
-                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8, bool ha) {
-  if (useEdge) launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pte, sms, stream, usePdl, gatherE8, ha);
-  else         launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pt,  sms, stream, usePdl, gatherE8, ha);
+                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
+  if (useEdge) launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pte, sms, stream, usePdl, gatherE8);
+  else         launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pt,  sms, stream, usePdl, gatherE8);
 }
 
 #if LF_RF3_FUSE
 void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind,
-                           const ParamsT* pt, const ParamsTE* pte, int sms, cudaStream_t stream, bool usePdl, bool gatherE8, bool ha) {
+                           const ParamsT* pt, const ParamsTE* pte, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   auto launch = [&](const auto& base) {
     using Base = std::decay_t<decltype(base)>;
     gridbias90::Params<Base> p{};
     static_cast<Base&>(p) = base;
     p.gateBias = p.qb ? p.qb + 384 : nullptr; p.outBias = p.ob;
-    launchGoutTransImpl(use3, ab3, w1h, goE8, kind, p, sms, stream, usePdl, gatherE8, ha);
+    launchGoutTransImpl(use3, ab3, w1h, goE8, kind, p, sms, stream, usePdl, gatherE8);
   };
   if (useEdge) launch(*pte); else launch(*pt);
 }
