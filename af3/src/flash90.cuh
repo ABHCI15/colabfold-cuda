@@ -283,6 +283,9 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_FLASH64_V8T
 #define LF_FLASH64_V8T 0
 #endif
+#ifndef LF_FLASH64_V8T_MIN
+#define LF_FLASH64_V8T_MIN 577    // (H100 trunk: +4.0% at 200 tokens, +1.6% at 400, -2.0% at 600, -3.3% at 800)
+#endif
 // ...and under --approx alone, its f16 form: the scale gin256F16 writes the values at for it, 1 where flash90K runs
 #ifndef LF_FLASH64_4X2
 #define LF_FLASH64_4X2 0
@@ -299,7 +302,7 @@ void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStr
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 static inline bool d64v8Takes(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= 193 && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
+  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 }
 static inline float d64f16VScale(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
