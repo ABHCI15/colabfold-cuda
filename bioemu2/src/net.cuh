@@ -1314,10 +1314,11 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
     g[idx] = out;
   }
 }
-// The factored s_to_q mixer's atom half and its SwiGLU in one kernel: the 128 atom columns' product (K 128, whole in shared
-// memory) for a 128-row x 128-column tile of fc1|fc2's interleaved output, the token rows' parts added in the epilogue as
-// swigluS2QInterleaved8K adds them, the a and b halves paired across the quad (a shuffle: lanes 0-1 of a quad hold an n8 tile's
-// a columns, 2-3 its b) and g written - the [RN, 2I] product is never stored. 2I a multiple of 128.
+// The factored s_to_q mixer's atom half and its SwiGLU in one kernel. The 128 atom columns' product stays in
+// registers. The token terms use the original [a0..a3, b0..b3] order and g goes straight to the down projection.
+#ifndef LF_BE2_S2Q_PACKED
+#define LF_BE2_S2Q_PACKED 1
+#endif
 constexpr int S2Q_LDS = 128 + 8;
 constexpr size_t S2Q_SMEM = (size_t)2 * 128 * S2Q_LDS * 2;
 __global__ void __launch_bounds__(256, 2)
@@ -1329,12 +1330,32 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
   half* Ws = As + 128 * S2Q_LDS;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+  // Each row has eight unused halves. Share the gather indices and scales across both column warps
+  // and all four lanes of a quad, using the same barrier as the two input tiles.
+#if LF_BE2_S2Q_PACKED
+  struct alignas(16) Row { float2 scale; int u, cr; };
+  static_assert(sizeof(Row) == (S2Q_LDS - 128) * sizeof(half));
+  auto meta = [&](int i) { return reinterpret_cast<Row*>(As + i * S2Q_LDS + 128); };
+  if (tid < 128 && r0 + tid < RN) {
+    const unsigned r = r0 + tid, s = r / (unsigned)N, al = r - s * N;
+    const bool live = __ldg(atomPad + al) != 0;
+    const int cr = live ? __ldg(atomTok + al) : T;
+    *meta(tid) = Row{__ldg(atomScale + r), live ? (int)s * T + cr : -1, cr};
+  }
+#endif
   for (int p = tid; p < 128 * 16; p += 256) {
     const int row = p >> 4, c = (p & 15) * 8;
     uint4 v = make_uint4(0, 0, 0, 0);
     if (r0 + row < RN) v = *reinterpret_cast<const uint4*>(xa + (size_t)(r0 + row) * 128 + c);
     *reinterpret_cast<uint4*>(As + row * S2Q_LDS + c) = v;
-    *reinterpret_cast<uint4*>(Ws + row * S2Q_LDS + c) = *reinterpret_cast<const uint4*>(w12 + (size_t)(n0 + row) * 896 + 768 + c);
+    // Swap the two-bit lane and column-pair fields within each 32 columns of W. Four n8 fragments
+    // now give one lane all eight entries of a gate/value group, in order. K is unchanged.
+#if LF_BE2_S2Q_PACKED
+    const int wr = (row & ~30) | ((row & 6) << 2) | ((row & 24) >> 2);
+#else
+    const int wr = row;
+#endif
+    *reinterpret_cast<uint4*>(Ws + row * S2Q_LDS + c) = *reinterpret_cast<const uint4*>(w12 + (size_t)(n0 + wr) * 896 + 768 + c);
   }
   __syncthreads();
   const int wm = warp & 3, wn = warp >> 2;          // 4 x 2 warps, a warp 32 rows x 64 columns
@@ -1355,6 +1376,39 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
   const int gq = lane >> 2, tig = lane & 3;
   const size_t W2 = (size_t)2 * I;
   constexpr float invS = 1.f / 64.f;
+#if LF_BE2_S2Q_PACKED
+  // Adjacent lanes of a quad read four contiguous uint4s and write four contiguous uint2s.
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int i = wm * 32 + mt * 16 + gq + 8 * h, r = r0 + i;
+      if (r >= RN) continue;
+      const Row m = *meta(i);
+#pragma unroll
+      for (int j = 0; j < 8; j += 4) {
+        const int col = n0 + wn * 64 + j * 8 + tig * 8;
+        auto get = [&](int row) { return __ldg(reinterpret_cast<const uint4*>(h12Tok + (size_t)row * W2 + col)); };
+        const uint4 u = m.u >= 0 ? get(m.u) : make_uint4(0, 0, 0, 0);
+        const uint4 v = get(RT + m.cr), b = get(RT + T + 1 + m.cr);
+        auto mix = [&](int k, unsigned ub, unsigned vb, unsigned bb) {
+          const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(&ub));
+          const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(&vb));
+          const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bb));
+          return make_float2(acc[mt][k][2 * h] + m.scale.x * uf.x + m.scale.y * vf.x + bf.x,
+                             acc[mt][k][2 * h + 1] + m.scale.x * uf.y + m.scale.y * vf.y + bf.y);
+        };
+        auto gate = [&](float2 a, float2 b) {
+          const __half2 y = __floats2half2_rn(fastSiluF(a.x) * (b.x * invS), fastSiluF(a.y) * (b.y * invS));
+          return *reinterpret_cast<const unsigned*>(&y);
+        };
+        const unsigned lo = gate(mix(j, u.x, v.x, b.x), mix(j + 2, u.z, v.z, b.z));
+        const unsigned hi = gate(mix(j + 1, u.y, v.y, b.y), mix(j + 3, u.w, v.w, b.w));
+        *reinterpret_cast<uint2*>(g + (size_t)r * I + col / 2) = make_uint2(lo, hi);
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
     // the two rows this thread holds: g and g + 8 of the m16 tile
@@ -1395,6 +1449,7 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
       }
     }
   }
+#endif
 }
 inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const float* gateA, int ldgA,
                          const int* atomTok, const int* atomPad, float* dq, size_t RN, int N, int T, size_t RT,
