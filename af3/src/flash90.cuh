@@ -1637,6 +1637,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (s200Qq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
           const int last = (n - 1) % BK + 1;
           const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+#if LF_SHORT200_FIX4
+          kv4(p.mk8, BK, 2, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+#endif
           if (last <= 16) shortBias200<false, 16>(p, blocks);
           else if (last <= 32) shortBias200<false, 32>(p, blocks);
           else if (last <= 48) shortBias200<false, 48>(p, blocks);
@@ -1841,6 +1844,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (s200_8Env > 0 && rb && sms >= 114 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
               const int last = (n - 1) % BK + 1;
               const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+#if LF_SHORT200_FIX4
+              p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 },
+                              CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+              p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 32, 64, 1 },
+                              CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+#endif
               if (last <= 16) shortBias200<true, 16>(p, blocks);
               else if (last <= 32) shortBias200<true, 32>(p, blocks);
               else if (last <= 48) shortBias200<true, 48>(p, blocks);
