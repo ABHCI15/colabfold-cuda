@@ -5,15 +5,18 @@
 // On with --define=LF_TRIATTN_ADA=1
 #pragma once
 #include "triattn_ada.h"
+#if LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
 #if LF_TRIATTN_ADA
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <string>
 #include <vector>
+#endif
 
 namespace ada {
 
+#if LF_TRIATTN_ADA
 struct PackedQkvE4 {
   uint8_t* w8 = nullptr;
   float inv[3] = {1.f, 1.f, 1.f};
@@ -107,6 +110,7 @@ inline const PackedQkvE4* getPackedQkvE4(const std::string& key, const half* Wqk
   cache[key] = entry;
   return &cache[key];
 }
+#endif
 
 inline int pickFlash8hRR(int n, int heads, size_t rows) {
   const int kTiles = (n + 63) / 64;
@@ -117,6 +121,7 @@ inline int pickFlash8hRR(int n, int heads, size_t rows) {
   return 3;
 }
 
+#if LF_TRIATTN_ADA
 inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
                               bool rawBias, bool maskAllOnes, bool hasOutBias,
                               bool residualUntransposed, bool splitting, bool gridJoin) {
@@ -132,6 +137,27 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
   if (need > cardBytes() / 3) return false;
   return fitsSmem(C == 256 ? 49152 : 98304);
 }
+#endif
+
+#if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+// Strictly gated on 142-SM Ada (L40/L40S) before any buffer allocation (negative control: 128-SM sm_89 takes baseline).
+inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
+                               bool rawBias, bool maskAllOnes, bool hasOutBias,
+                               bool residualUntransposed, bool splitting, bool gridJoin,
+                               int sms = gemm16Sms()) {
+  if (ccOf() != 89 || sms != 142 || !pair16) return false;
+  if (!lfmath::allowApprox() || !fp8Attn() || !haccAllowed()) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (rawBias || !maskAllOnes || hasOutBias || residualUntransposed || splitting || gridJoin) return false;
+  if ((C != 256 && C != 384) || Wd != C || D != 32 || heads * 32 != C) return false;
+  if (n < 128 || pairs > (size_t)UINT32_MAX) return false;
+  if (shortPair(pairs, C)) return false;
+  const size_t nk = ((size_t)n + 63) / 64 * 64;
+  const size_t need = pairs * (2 * (size_t)C * 2 + (size_t)C) + (size_t)n * (size_t)C * nk + pairs * (size_t)C * 2;
+  if (need > cardBytes() / 3) return false;
+  return fitsSmem(C == 256 ? 49152 : 98304);
+}
+#endif
 
 }  // namespace ada
 #endif
