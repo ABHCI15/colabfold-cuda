@@ -2696,9 +2696,13 @@ static __global__ void __launch_bounds__(32) hopperProbeK() {}
 static __global__ void hopperProbeK() {}
 #endif
 inline bool hopperKernels() {
-  if (ccOf() != 90) return false;
-  cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
-  return a.maxThreadsPerBlock == 32;
+  // Like ccOf(), the image and device are fixed per process. Each rank selects its GPU after fork.
+  static const bool on = [] {
+    if (ccOf() != 90) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
+    return a.maxThreadsPerBlock == 32;
+  }();
+  return on;
 }
 // PROGRAMMATIC DEPENDENT LAUNCH (Hopper, opus-55-opt-h100): a kernel launched by pdlLaunch may start while the kernel before it
 // on the stream drains; it must PDL_WAIT() before it touches any global memory an earlier kernel wrote or reads (and before any
