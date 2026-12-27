@@ -2580,7 +2580,8 @@ inline unsigned* gridInOvf() {
 // bit what flash8 made) at the head of qkvg's q quarter - 128 bytes a position written and read where 256 were.
 // The caller arms qs; gridInAt or, under --approx, gridIn8hSm12K takes it and says so (`done`), and the caller tells flash8Run. Any
 // other projection leaves `done` down and the queries f16.
-struct GridQ8 { float qs = 0.f; bool done = false; };
+// takesLines: the caller hands q, k and v to flash8LinesRun when `lines` says they are in its order (gridInPK, LF_GRID_LINES)
+struct GridQ8 { float qs = 0.f; bool done = false, takesLines = false, lines = false; };
 inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 #ifndef LF_GRID_VT16
