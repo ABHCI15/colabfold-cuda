@@ -1009,23 +1009,6 @@ __global__ void rowsPerm8K(const uint8_t* __restrict__ in, uint8_t* __restrict__
   const unsigned src = (n & ~31u) | ((n & 6u) << 2) | (((n >> 3) & 3u) << 1) | (n & 1u);
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(in + (size_t)src * K + k);
 }
-inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
-  static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
-  static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
-  (void)hook;
-  auto& w8 = made[{w, perm}];
-  if (!w8.first) {
-    const half* km = ptc::kMajor(w, K, N);
-    const size_t e = (size_t)K * N;
-    const float mx = tri90::absMaxH(km, e);
-    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-    w8.first = tri90_wpool8(e);
-    if (perm) denW8PermK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, K, N);
-    else      tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-    pdlMarkPack();
-  }
-  return w8;
-}
 // a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
 __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1042,6 +1025,31 @@ __global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ o
   const int k = (int)(e / N); const int n = (int)(e - (size_t)k * N);
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[(size_t)n * K + k] = *reinterpret_cast<const uint8_t*>(&v);
+}
+// Ada --approx: the maximum is unchanged by a plain transpose. Pack straight from
+// the source instead of retaining an f16 K-major copy alongside each e4m3 weight.
+#ifndef LF_DIFF_E8_DIRECT
+#define LF_DIFF_E8_DIRECT 1
+#endif
+inline void packDenW8(std::pair<uint8_t*, float>& w8, const half* w, int K, int N, bool perm) {
+  const bool direct = LF_DIFF_E8_DIRECT && !perm && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
+  const half* src = direct ? w : ptc::kMajor(w, K, N);
+  const size_t e = (size_t)K * N;
+  const float mx = tri90::absMaxH(src, e);
+  w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+  w8.first = tri90_wpool8(e);
+  if (direct) condW8TransK<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, K, N);
+  else if (perm) denW8PermK<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, K, N);
+  else tri90::transW1e4K<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, e);
+  pdlMarkPack();
+}
+inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
+  static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
+  static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
+  (void)hook;
+  auto& w8 = made[{w, perm}];
+  if (!w8.first) packDenW8(w8, w, K, N, perm);
+  return w8;
 }
 // Plain LayerNorm [rows, C] f32 -> half + global absmax(|in|) in dMaxBits (zero host sync)
 __global__ void __launch_bounds__(256, 6)
@@ -4868,15 +4876,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         (void)hook;
         const half* wPtr = Wh(wq);
         auto& w8 = qkvPacked8[wPtr];
-        if (!w8.first) {
-          const half* km = ptc::kMajor(wPtr, C, NQ);
-          const size_t e = (size_t)NQ * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-          pdlMarkPack();
-        }
+        if (!w8.first) packDenW8(w8, wPtr, C, NQ, false);
         fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
       }
     } else if (qkvOnly) {
@@ -5147,15 +5147,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           (void)hook;
           const half* wu = Wh(w1);
           auto& w8 = packed8[wu];
-          if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
-            const half* km = ptc::kMajor(wu, C, N);
-            const size_t e = (size_t)N * C;
-            const float mx = tri90::absMaxH(km, e);
-            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-            w8.first = tri90_wpool8(e);
-            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-            pdlMarkPack();
-          }
+          if (!w8.first) packDenW8(w8, wu, C, N, false);
           fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
         }
         up8 = true;
