@@ -1215,6 +1215,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 // -----------------------------------------------------------------------------
 // Host handoff states and launch wrappers
 // -----------------------------------------------------------------------------
+}  // namespace pairfuse80
+#include "pairfuse80_i8.cuh"
+namespace pairfuse80 {
 struct FuseTinState {
   bool want = false, done = false;
   const float* mask = nullptr;
@@ -1295,6 +1298,17 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_TIN) || FUSE_TIN.n != n) return false;
+  if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
+                                   FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
+                                   aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
+    FUSE_TIN.done = true;
+    FUSE_TIN.a = aIn;
+    FUSE_TIN.b = bIn;
+    FUSE_TIN.t2 = t2;
+    FUSE_TIN.np = np;
+    FUSE_TIN.cs = cs;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(toutTin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1321,6 +1335,13 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        const half* Wout, const half* t2In, float* pair, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
+  if (pairfuse80_i8::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
+                                   FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
+                                   FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
+                                   n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, Kout)) {
+    FUSE_GIN.done = true;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(toutGin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1343,6 +1364,17 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
                        half* qkvgCol, half* biasCol, int n, int heads, int stride) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GOUT_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
+  if (pairfuse80_i8::tryRunGoutGin(gatheredRow, WoutRow, obRow, pair,
+                                   FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
+                                   FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,
+                                   qkvgCol, biasCol, n, heads, stride, FUSE_GOUT_GIN.swapBias)) {
+    FUSE_GOUT_GIN.done = true;
+    FUSE_GOUT_GIN.out = qkvgCol;
+    FUSE_GOUT_GIN.bias = biasCol;
+    FUSE_GOUT_GIN.heads = heads;
+    FUSE_GOUT_GIN.stride = stride;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(goutGin80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
@@ -1368,6 +1400,12 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
                          const half* W1t, int n, size_t r0Chunk, size_t rowsChunk) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TRANS.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
+  if (pairfuse80_i8::tryRunGoutTrans(gathered, Wout, ob, pair,
+                                     FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+                                     FUSE_TRANS.W1, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I)) {
+    FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
+    return true;
+  }
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow()) ptx = kernPtxOk(goutTrans80K, 80) ? 80 : -1;
   if (ptx < 80) return false;
