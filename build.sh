@@ -6,7 +6,7 @@
 #   bash build.sh featurise                    the featurisers alone (no GPU, no nvcc)
 #
 # The featurisers (cpp/featurise: host C++, a job JSON in and each port's input out, and the weight fetcher) are
-# built first and always. Each port is compiled for the card nvidia-smi reports (sm_75 a T4, sm_89 an L4, sm_80 an
+# built first and always. Each port is compiled for CUDA device zero (sm_75 a T4, sm_89 an L4, sm_80 an
 # A100), in parallel, each to a temporary file moved into place only when whole, so cf-<port> is either absent or a
 # finished binary. A port already built for this card from these sources is left alone. While a build runs,
 # /tmp/localfold-cuda-build holds this script's pid (LocalFold's Colab worker waits on it); the log is
@@ -54,7 +54,32 @@ fi
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
 done
-cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
+nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+roots=("$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}")
+# nvidia-smi can list an entirely different card first. Only on machines with
+# several compute capabilities ask the CUDA driver, which knows the visibility
+# mask, UUIDs, MIG instances and device order. Never initialise CUDA for --archs.
+device_zero_cc() (
+  d="$(mktemp -d "$here/.cuda-device.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$d/probe"; rmdir -- "$d"' EXIT
+  inc=()
+  for root in "${roots[@]}"; do
+    [ -n "$root" ] && [ -f "$root/include/cuda.h" ] && { inc=(-I"$root/include"); break; }
+  done
+  g++ -std=c++17 ${inc[@]+"${inc[@]}"} "$here/dev/cuda_device0.cpp" -ldl -o "$d/probe" && "$d/probe"
+)
+cc=""
+if [ ${#arch_list[@]} -eq 0 ] && [ "${ports[*]}" != featurise ]; then
+  caps="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d '[:blank:]\r' | sort -u)" || caps=""
+  if [[ "$caps" =~ ^([0-9]+)\.([0-9])$ ]]; then
+    cc="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  elif [ -n "$caps" ]; then
+    if ! cc="$(device_zero_cc)" || ! [[ "$cc" =~ ^[0-9]{2,}$ ]]; then
+      echo 'cannot determine CUDA device zero on a mixed host. Choose targets with --archs="89 90", for example.' >&2
+      exit 1
+    fi
+  fi
+fi
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
 [ "$cc" = 120 ] && arch=sm_120a   # (an RTX 50 or RTX PRO Blackwell: the MXFP8 kernels, af3/src/mx8diff12_tu.cu)
 [ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
@@ -87,7 +112,7 @@ fi
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
-cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+cupti=()
 # Keep nvcc's optimiser in one piece by using its default. Driver --split-compile 0 can give
 # different code on different machines. Explicit --split-compile 1 also reaches ptxas in CUDA 13.0
 # and overrides the assembler's own --split-compile=0 below.
@@ -95,7 +120,7 @@ cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 # of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). ptxas is asked, since 12.6's lacks it
 # (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
 ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
-for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
+for root in "${roots[@]}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$(cd "$root/extras/CUPTI/include" && pwd -P)"); break; }
 done
 # Direct host linking for non-RDC builds: every TU in build.sh is compiled with plain -c (not -dc / -rdc=true),

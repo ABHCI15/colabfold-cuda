@@ -12,7 +12,7 @@ bash -n "$TMP/clean_build.sh"
 make_sandbox() {
   local root="$1"
   mkdir -p "$root/cpp/featurise" "$root/cpp/rfd4p/featurise" "$root/cpp/rfd4p/src" "$root/bin"
-  # Even an explicit --archs probes the card. Keep every sandbox offline.
+  # Keep every sandbox offline.
   printf '%s\n' '#!/bin/sh' 'exit 1' > "$root/bin/nvidia-smi"
   chmod +x "$root/bin/nvidia-smi"
   touch "$root/cpp/featurise/featurise.cpp" "$root/cpp/featurise/standalone.cpp" \
@@ -175,6 +175,28 @@ if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twic
     echo "FAIL: expected missing nvcc before host compilation" >&2; exit 1
   fi
 )
+
+# On a mixed host CUDA device zero can be the second card. Stub the host
+# compiler's probe output here so no real driver is consulted.
+mv "$SB3/bin/g++" "$SB3/bin/g++-stub"
+mv "$SB3/bin/nvidia-smi" "$SB3/bin/nvidia-smi-stub"
+cat > "$SB3/bin/g++" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *"/dev/cuda_device0.cpp "*)
+    printf '%s\n' '#!/bin/sh' '[ "$CUDA_VISIBLE_DEVICES" = 1 ] || exit 1' 'echo 89' > "${!#}"
+    chmod +x "${!#}" ;;
+  *) exec "$(dirname "$0")/g++-stub" "$@" ;;
+esac
+EOF
+printf '%s\n' '#!/bin/sh' 'echo 9.0' 'echo 8.9' > "$SB3/bin/nvidia-smi"
+chmod +x "$SB3/bin/g++" "$SB3/bin/nvidia-smi"
+CUDA_VISIBLE_DEVICES=1 build3
+grep -q -- '-arch=sm_89' "$SB3/bin/nvcc.log" || { echo "FAIL: native build chose the wrong GPU" >&2; exit 1; }
+if CUDA_VISIBLE_DEVICES=-1 build3; then echo "FAIL: guessed after a failed probe" >&2; exit 1; fi
+CUDA_VISIBLE_DEVICES=-1 build3 --archs=90a
+mv "$SB3/bin/g++-stub" "$SB3/bin/g++"
+mv "$SB3/bin/nvidia-smi-stub" "$SB3/bin/nvidia-smi"
 
 # 5. A stamp that cannot be written must not leave the old stamp beside the new binary (native, then 90a without its
 # stamp, then native again: the last must compile).
