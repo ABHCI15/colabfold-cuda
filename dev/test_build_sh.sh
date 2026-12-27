@@ -232,7 +232,7 @@ fi
 # 10. --incremental: per-object stamps must rebuild exactly the units an edit reaches, and nothing else.
 #    The stub nvcc honours -MD, so the dependency list under test is the compiler's own, not a guess.
 SB4="$TMP/sb4"
-unset NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
+unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 make_sandbox "$SB4"
 mkdir -p "$SB4/af3/src" "$SB4/ef2/src" "$SB4/cpp/af3/src" "$SB4/cpp/bioemu2/src" "$SB4/plm"
 printf '// shared\n'                                 > "$SB4/af3/src/shared.cuh"
@@ -426,6 +426,17 @@ for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
   want4 "removed $flags" 1 1 1
   if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
+export NVCC_CCBIN=cc-a
+run4 --incremental
+want4 "set NVCC_CCBIN=cc-a" 1 1 1
+export NVCC_CCBIN=cc-b
+run4 --incremental
+want4 "changed NVCC_CCBIN=cc-b" 1 1 1
+run4 --incremental
+want4 "unchanged NVCC_CCBIN=cc-b" 0 0 0
+unset NVCC_CCBIN
+run4 --incremental
+want4 "removed NVCC_CCBIN" 1 1 1
 
 # 14. Direct g++ link (including spaces and relative --cuda-home) and NVCC fallback on overrides.
 unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
