@@ -269,6 +269,20 @@ static int run(int argc, char** argv) {
   const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
   FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
   FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
+  const esm2::Tower esm2T = esm2Model ? esm2::tower() : esm2::Tower{};
+  size_t maxLen = 0;
+  for (auto& r : records) maxLen = std::max(maxLen, r.sequence.size());
+  struct PinnedGuard {
+    float* p = nullptr;
+    ~PinnedGuard() { if (p) lfFreeHost(p); }
+  } hostOutGuard;
+  if ((PLM_ESM2_OPT != 0 || PLM_ESMC_OPT != 0) && records.size() > 1 && maxLen > 0) {
+    if (cudaHostAlloc(&hostOutGuard.p, maxLen * (size_t)width * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+      cudaGetLastError();
+      hostOutGuard.p = nullptr;
+    }
+  }
+  float* hostOut = hostOutGuard.p;
   EsmcReplay replay;
   esm2::PersistW16Scope weightCache(esm2Model);
   for (size_t first = 0; first < records.size(); ) {
@@ -290,8 +304,14 @@ static int run(int argc, char** argv) {
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;
     auto save = [&](int k, const float* x) {
-      auto rows = download(x, count);
-      fwrite(rows.data(), sizeof(float), rows.size(), files[k]);
+      if (hostOut) {
+        CK(cudaMemcpyAsync(hostOut, x, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        fwrite(hostOut, sizeof(float), count, files[k]);
+      } else {
+        auto rows = download(x, count);
+        fwrite(rows.data(), sizeof(float), rows.size(), files[k]);
+      }
     };
     // Capture copies before the next block overwrites x. Eager runs download each state immediately.
     size_t slot = 0;
@@ -303,7 +323,8 @@ static int run(int argc, char** argv) {
     };
     if (esm2Model) {
       float* x = esm2::cacheScratch<float>("plm.last", chains * count);
-      esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1, earlier, chains);
+      esm2::embedChain(esm2T, ids, n, x, layer < layers ? layer : -1,
+                       wanted.size() > 1 ? std::function<void(int, const float*)>(earlier) : std::function<void(int, const float*)>{}, chains);
       for (int i = 0; i < chains; ++i) save(layer, x + i * count);
     } else {
       Esmc e{n + 2, width, width/64, ffn, layers, 0, (float)sqrt(layers/36.)};
