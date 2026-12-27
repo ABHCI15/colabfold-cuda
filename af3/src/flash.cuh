@@ -4356,6 +4356,16 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   if constexpr (D == 48) {
     if (!mask && !r0 && !FLASH_QHI && stride % 8 == 0 && tk90::use(n, rows)) { tk90::run(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
   }
+  // an sm_120 card under 114 SMs, one sample of up to 192 tokens: diffAttn48K, which takes 193 to 255 tokens below, ahead of
+  // the split form. The two round differently, so these folds' files change, and the switch is off until FoldBench has
+  // scored it. On: --define=LF_DIFF_ATTN48_ONE_SM12=1
+#ifndef LF_DIFF_ATTN48_ONE_SM12
+#define LF_DIFF_ATTN48_ONE_SM12 0
+#endif
+#if LF_DIFF_ATTN80
+  if (LF_DIFF_ATTN48_ONE_SM12 && D == 48 && rows == 1 && n <= 192 && ccOf() == 120 && gemm16Sms() < 114 && !mask && !FLASH_QHI &&
+      r0 == 0 && !tr && diffattn80::tryRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
+#endif
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
