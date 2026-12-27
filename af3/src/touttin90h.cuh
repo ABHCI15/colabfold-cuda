@@ -134,9 +134,10 @@ __device__ __forceinline__ void tt8Prod128E8(uint32_t (&acc)[32], const uint32_t
 
 // PROD_MODE: the product bf16 (0), bf16 and its peak kept for the next call (1), e4m3 at *scalePtr (2)
 // (aozalevsky's #776 for WARP's kernel: a byte product fills half of its buffer, so A and B get an output buffer each and need no wait
-// between them, and the next tile's pair is asked for while the products run; --define=LF_TT8H_DBL_OUT=0 keeps one buffer)
+// between them, and the next tile's pair is asked for while the products run; --define=LF_TT8H_DBL_OUT=1. Off: the kernel is 2.5% slower at
+// 600 tokens, 1.2 and 1.5% faster at 1,000 and 1,400, and a fold's time does not move)
 #ifndef LF_TT8H_DBL_OUT
-#define LF_TT8H_DBL_OUT 1
+#define LF_TT8H_DBL_OUT 0
 #endif
 template <int PROD_MODE>
 __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8H p) {
