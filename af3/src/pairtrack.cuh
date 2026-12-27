@@ -1737,6 +1737,12 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
 #ifndef LF_TRI64_WIDE_SM89
 #define LF_TRI64_WIDE_SM89 1
 #endif
+namespace tri64e {      // (tri64e.cuh, which wants flash.cuh's tensor core helpers)
+inline bool on(int Cz, int HW, bool biased, int n, size_t cs);
+inline void runIn(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt, half* a, half* b, size_t cs, int n, int np);
+inline void runOut(const float* prod, const float* cnS, const float* cnO, const float* lnS, const float* lnO, const half* wo, const half* wg,
+                   float* pair, size_t cs, int n, int np);
+}
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
@@ -2194,6 +2200,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       return;
     }
   }
+  if constexpr (std::is_same_v<T, half>) {
+    if (into(pair) == pair && tri64e::on(C, HW, biased, n, cs)) {      // (tri64e.cuh: each side of the product in one kernel)
+      buffers(true);
+      tri64e::runIn(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pg), a, b, cs, n, np);
+      contract();
+      tri64e::runOut(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                     Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, cs, n, np);
+      return;
+    }
+  }
   size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * HW));
   if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * HW * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
   buffers(std::is_same_v<T, half> && rowsPer >= pairs && (HW & 31) == 0 && (np & 1) == 0);
@@ -2595,6 +2611,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
+#include "tri64e.cuh"
 #if LF_PTRANS8H_SM12 || LF_TG_H16_SM12 || (LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12))
 namespace f8a {
 inline unsigned* pvHaccAcquire() {
