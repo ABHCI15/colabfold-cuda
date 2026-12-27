@@ -2894,6 +2894,7 @@ inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
 #include "tc5af2gridhost.cuh"
 #endif
 #include "af2grid12host.cuh"
+#include "af2flash8_12host.cuh" // (Blackwell: 2-CTA/SM RR=4 FP32-accum FP8 pair attention, LF_AF2_FLASH8_12)
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -3015,7 +3016,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12 && !useGo12F16, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
-    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+    if (f8) {
+#if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
+      if (!af2flash8::run(qkvg, kv8, vt8, bias, stride, o, L, H, (size_t)L, usedQ8))
+#endif
+      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+    }
 #if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
     else if (!mask && !FLASH_QHI && w.Dp == 32 && !fl90::GATE_OUT.in &&
              tc5af2attn::tryRow<half>(qkvg, bias, stride, o, L, H, (size_t)L, scale, 0, 0, 0, 0, 1.f)) {}
@@ -3111,7 +3117,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #endif
     if (!handledIn && !f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
       gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12 && !useGo12F16);
-    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+    if (f8) {
+#if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
+      if (!af2flash8::run(qkvg, kv8, vt8, bias, stride, o, L, H, bc, usedQ8))
+#endif
+      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+    }
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     if (af2grid12::runOut(o, w.out, ob, dst, L, b0 * L, rows, tr)) {}
