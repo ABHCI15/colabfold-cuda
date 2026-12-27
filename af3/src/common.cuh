@@ -2476,7 +2476,18 @@ inline bool m8Runnable() {
   return on;
 }
 
-inline int ccMajor() { return ccOf() / 10; }
+// The architecture of this program's code that the card runs (75, 80, 90, ...): a build for an older card alone runs on
+// a newer one from its PTX, without the kernels compiled for newer cards only
+inline int loadedArch() {
+  static const int v = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK)); return a.ptxVersion; }();
+  return v;
+}
+// The card's generation - 7 for a T4's build on a newer card, whose kernels are compiled out of it: chosen by the card
+// alone they ran empty, and their output was read unwritten (CODEX)
+inline int ccMajor() {
+  static const int v = loadedArch() < 80 ? std::min(ccOf() / 10, 7) : ccOf() / 10;
+  return v;
+}
 static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
@@ -2521,7 +2532,7 @@ inline bool hopperKernels() {
 #define PDL_TRIGGER() do {} while (0)
 #endif
 inline bool pdlOn() {
-  static const bool on = ccOf() >= 90;
+  static const bool on = ccOf() >= 90 && loadedArch() >= 90;      // (an older card's build has no wait in its kernels)
   return on;
 }
 // Cold first-pack PDL ordering guard (CUDA §4.5.2): any weight packer that runs on STREAM marks its stream pending;
