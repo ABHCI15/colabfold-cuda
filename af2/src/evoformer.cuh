@@ -438,12 +438,13 @@ __global__ void scaleVColumnsK(const half* __restrict__ w, half* __restrict__ ou
 }
 inline const half* scaledV(const half* w, int C, int Wp, float s) {
   if (s == 1.f) return w;
-  static LF_TLS std::map<const half*, half*> made;
-  auto it = made.find(w);
+  static LF_TLS std::map<std::pair<const half*, float>, half*> made;      // (the scale goes by length: one process folds several)
+  const auto key = std::make_pair(w, s);
+  auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d = wpool<half>((size_t)C * 4 * Wp);
   scaleVColumnsK<<<blocks((size_t)C * 4 * Wp), 256, 0, STREAM>>>(w, d, C, Wp, s);
-  return made[w] = d;
+  return made[key] = d;
 }
 
 #if LF_AF2_QKVG90
@@ -792,7 +793,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         }
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
-        msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
+        msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? std::string("/qkvg") : "/qkvg.vs" + std::to_string(-ilogbf(vs))), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
         if (!t.msaOnes) {
           half* oh = scratch<half>("fatt.o", rows * Wp);
           flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
