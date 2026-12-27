@@ -2066,29 +2066,77 @@ struct TransPackEntry {
   const uint8_t* wtr  = nullptr;
 };
 
+inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
+  p = nullptr;
+  fromPool = false;
+  ++MEM_GEN;
+  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    trimPool();
+    e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
+  }
+  if (e == cudaSuccess) { fromPool = true; return true; }
+  cudaGetLastError();
+  if (keptMalloc(&p, bytes) == cudaSuccess) { fromPool = false; return true; }
+  cudaGetLastError();
+  p = nullptr;
+  return false;
+}
+
 struct PackCache {
   uint8_t* transSlab = nullptr;
   size_t   transBytes = 0;
+  bool     transFromPool = false;
   std::map<std::tuple<const half*, const half*, const half*, int>, TransPackEntry> trans;
   int transPtx = 0;
 #if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
   std::map<const half*, uint8_t*> woutOpt;
   std::map<const half*, uint8_t*> wtin;
   std::map<std::tuple<const half*, const half*, int>, uint8_t*> wgin;
+  size_t optBytes = 0;
 #endif
   bool hooked = false;
+
+  void evictTrans() {
+    if (transSlab) {
+      if (transFromPool) {
+        CK(cudaFreeAsync(transSlab, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+      } else {
+        CK(lfDeviceSynchronize());
+        CK(lfFree(transSlab));
+      }
+      transSlab = nullptr;
+      ++MEM_GEN;
+    }
+    transBytes = 0;
+    transFromPool = false;
+    trans.clear();
+  }
+
+#if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
+  void evictOpt() {
+    bool freed = false;
+    if (!woutOpt.empty() || !wtin.empty() || !wgin.empty()) {
+      CK(lfDeviceSynchronize());
+      for (auto& kv : woutOpt) if (kv.second) { CK(lfFree(kv.second)); freed = true; }
+      for (auto& kv : wtin)    if (kv.second) { CK(lfFree(kv.second)); freed = true; }
+      for (auto& kv : wgin)    if (kv.second) { CK(lfFree(kv.second)); freed = true; }
+      woutOpt.clear(); wtin.clear(); wgin.clear();
+    }
+    optBytes = 0;
+    if (freed) ++MEM_GEN;
+  }
+#endif
+
   void ensureHook() {
     if (hooked) return;
     FORGET_HOOKS.push_back([this] {
-      if (transSlab) { CK(lfFree(transSlab)); transSlab = nullptr; }
-      transBytes = 0;
-      trans.clear();
+      evictTrans();
       transPtx = 0;
 #if LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
-      for (auto& kv : woutOpt) if (kv.second) CK(lfFree(kv.second));
-      for (auto& kv : wtin)    if (kv.second) CK(lfFree(kv.second));
-      for (auto& kv : wgin)    if (kv.second) CK(lfFree(kv.second));
-      woutOpt.clear(); wtin.clear(); wgin.clear();
+      evictOpt();
 #endif
     });
     hooked = true;
@@ -2097,9 +2145,11 @@ struct PackCache {
 inline LF_TLS PackCache CACHE;
 
 // Upfront all-or-nothing admission for goutTrans80I8K Wout + Wtr packs across all eligible C=128 blocks.
-// Asks ONE question per fold via lever("pf80.goutTransI8", totalBytes) and allocates ONE contiguous slab
-// (or zero bytes on decline / OOM), keeping a single uniform precision decision across every block,
-// eager pass, CUDA graph capture, and graph replay (zero per-block roomFor asks, zero capture misses).
+// Asks ONE question per trunk via lever("pf80.goutTransI8", extra) — counting any already-resident slab
+// as held so a warm server matches a cold process identically, and evicting the slab (with ++MEM_GEN)
+// whenever the lever declines. Allocates ONE contiguous heldPool() slab (aligned with #586's resident
+// cache accounting, with non-fatal keptMalloc fallback) and packs all eligible blocks upfront outside
+// capture, holding one uniform decision across every block, eager pass, CUDA graph capture, and replay.
 inline bool admitGoutTrans() {
 #if LF_PAIRFUSE80_I8 && LF_PAIRFUSE80_I8_TRANS && !LF_REG_STAGES
   CACHE.ensureHook();
@@ -2108,13 +2158,27 @@ inline bool admitGoutTrans() {
     CACHE.transPtx = ptxReady(goutTrans80I8K) ? 80 : -1;
   }
   if (CACHE.transPtx < 80) return false;
-  if (CACHE.transSlab) return true;
   auto lit = LEVERS.find("pf80.goutTransI8");
-  if (lit != LEVERS.end() && lit->second.decided) return lit->second.taken && CACHE.transSlab != nullptr;
+  if (lit != LEVERS.end() && lit->second.decided)
+    return lit->second.taken && CACHE.transSlab != nullptr;
   if (capturingNow()) return false;
 
+  auto isWarmHalf = [](const std::string& k) -> bool {
+    if (WH.count(k)) return true;
+    if (WF.count(k)) return false;
+    auto it = M.index.find(k);
+    if (it == M.index.end()) return false;
+    const Entry& e = it->second;
+    if (e.seg < 0 || e.seg >= (int)M.segs.size()) return false;
+    const auto& hm = M.segs[e.seg].halfMirrors;
+    auto mit = hm.find(halfGroup(k));
+    return mit != hm.end() && mit->second != nullptr;
+  };
+
   struct BlockSpec {
-    std::string woutName, w1Name, w2Name;
+    const half* Wout = nullptr;
+    const half* W1   = nullptr;
+    const half* W2   = nullptr;
     int I = 0;
   };
   std::vector<BlockSpec> specs;
@@ -2138,9 +2202,22 @@ inline bool admitGoutTrans() {
     if (I <= 0 || (I & 63) != 0) continue;
     if (lenW(w2Name) != (size_t)I * C128) continue;
     if (isDeadGridAttention(a2) || isDeadTransition(trP)) continue;
-    specs.push_back({ woutName, name, w2Name, I });
+    // Never trigger a surprise cold segmentHalf() mirror allocation during admission.
+    if (!isWarmHalf(woutName) || !isWarmHalf(name) || !isWarmHalf(w2Name)) continue;
+    const half* Wout = Wh(woutName);
+    const half* W1   = Wh(name);
+    const half* W2   = Wh(w2Name);
+    if (!Wout || !W1 || !W2) {
+      CACHE.evictTrans();
+      LEVERS["pf80.goutTransI8"].decided = true;
+      LEVERS["pf80.goutTransI8"].taken = false;
+      if (LEVERS["pf80.goutTransI8"].phase.empty()) LEVERS["pf80.goutTransI8"].phase = MEM_PHASE;
+      return false;
+    }
+    specs.push_back({ Wout, W1, W2, I });
   }
   if (specs.empty()) {
+    CACHE.evictTrans();
     LEVERS["pf80.goutTransI8"].decided = true;
     LEVERS["pf80.goutTransI8"].taken = false;
     if (LEVERS["pf80.goutTransI8"].phase.empty()) LEVERS["pf80.goutTransI8"].phase = MEM_PHASE;
@@ -2149,11 +2226,27 @@ inline bool admitGoutTrans() {
 
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
-  if (!lever("pf80.goutTransI8", totalBytes)) return false;
+  const size_t heldBytes = CACHE.transSlab ? CACHE.transBytes : 0;
+  const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
+  if (!lever("pf80.goutTransI8", extra)) {
+    const bool hadSlab = CACHE.transSlab != nullptr;
+    CACHE.evictTrans();
+    if (hadSlab) ROOM_ANSWERED.erase({ extra, "" });
+    return false;
+  }
 
+  bool reuse = (CACHE.transSlab != nullptr && CACHE.transBytes == totalBytes && CACHE.trans.size() == specs.size());
+  if (reuse) {
+    for (const auto& s : specs) {
+      if (!CACHE.trans.count(std::make_tuple(s.Wout, s.W1, s.W2, s.I))) { reuse = false; break; }
+    }
+  }
+  if (reuse) return true;
+
+  CACHE.evictTrans();
   uint8_t* slab = nullptr;
-  if (keptMalloc(&slab, totalBytes) != cudaSuccess) {
-    cudaGetLastError();
+  bool fromPool = false;
+  if (!allocHeldPack(slab, totalBytes, fromPool)) {
     LEVERS["pf80.goutTransI8"].decided = true;
     LEVERS["pf80.goutTransI8"].taken = false;
     return false;
@@ -2161,18 +2254,16 @@ inline bool admitGoutTrans() {
 
   size_t off = 0;
   for (const auto& s : specs) {
-    const half* Wout = Wh(s.woutName);
-    const half* W1   = Wh(s.w1Name);
-    const half* W2   = Wh(s.w2Name);
     uint8_t* dOut = slab + off; off += WOUT_PACKED_BYTES;
     uint8_t* dTr  = slab + off; off += transPackedBytes(s.I);
-    packWoutI8K<<<128, 128, 0, STREAM>>>(Wout, dOut);
-    packTransW1I8K<<<(unsigned)(2 * s.I), 128, 0, STREAM>>>(W1, dTr, s.I);
-    packTransW2I8K<<<128, 128, 0, STREAM>>>(W2, dTr, s.I);
-    CACHE.trans[std::make_tuple(Wout, W1, W2, s.I)] = { dOut, dTr };
+    packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    packTransW1I8K<<<(unsigned)(2 * s.I), 128, 0, STREAM>>>(s.W1, dTr, s.I);
+    packTransW2I8K<<<128, 128, 0, STREAM>>>(s.W2, dTr, s.I);
+    CACHE.trans[std::make_tuple(s.Wout, s.W1, s.W2, s.I)] = { dOut, dTr };
   }
   CACHE.transSlab = slab;
   CACHE.transBytes = totalBytes;
+  CACHE.transFromPool = fromPool;
   return true;
 #else
   return false;
@@ -2201,7 +2292,13 @@ inline bool admitOptionalLever(const char* leverName, size_t perBlockBytes) {
   if (lit != LEVERS.end() && lit->second.decided) return lit->second.taken;
   if (capturingNow()) return false;
   const size_t cnt = countC128OptBlocks();
-  return cnt > 0 && lever(leverName, cnt * perBlockBytes);
+  const size_t need = cnt * perBlockBytes;
+  const size_t extra = need > CACHE.optBytes ? need - CACHE.optBytes : 0;
+  if (cnt == 0 || !lever(leverName, extra)) {
+    CACHE.evictOpt();
+    return false;
+  }
+  return true;
 }
 
 inline const uint8_t* getWoutOpt(const half* Wout) {
@@ -2211,6 +2308,7 @@ inline const uint8_t* getWoutOpt(const half* Wout) {
   if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WOUT_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+  CACHE.optBytes += WOUT_PACKED_BYTES;
   packWoutI8K<<<128, 128, 0, STREAM>>>(Wout, d);
   return CACHE.woutOpt[Wout] = d;
 }
@@ -2222,6 +2320,7 @@ inline const uint8_t* getWtIn(const half* WtIn) {
   if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WTIN_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+  CACHE.optBytes += WTIN_PACKED_BYTES;
   packWtInI8K<<<640, 128, 0, STREAM>>>(WtIn, d);
   return CACHE.wtin[WtIn] = d;
 }
@@ -2234,6 +2333,7 @@ inline const uint8_t* getWGin(const half* Wq, const half* Wb, int heads) {
   if (capturingNow()) return nullptr;
   uint8_t* d = nullptr;
   if (keptMalloc(&d, WGIN_PACKED_BYTES) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+  CACHE.optBytes += WGIN_PACKED_BYTES;
   packWqkvgWbI8K<<<528, 128, 0, STREAM>>>(Wq, Wb, heads, d);
   return CACHE.wgin[key] = d;
 }
