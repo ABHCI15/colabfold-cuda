@@ -616,7 +616,7 @@ inline bool deepMsaFits(int n, int C, bool fast) {
   }
   const double left = shortPairRoomHere() - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
   const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
-  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + FOLD_CACHE_BYTES;
+  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + pendingCacheBytes();
   return true;
 }
 // ---------------------------------------------------------------- the fold's pair in bf16
@@ -3256,7 +3256,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
   // (the fused form always in blocks of rows: whole, the per-head weighted sum is one GEMM of Smax x d columns, and
   // cuBLAS's kernel for it was 2.6x slower than for the blocks' - Boltz-2 8ivx, 1,033 tokens, A100: 1,191 against 464 ms)
-  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
+  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + pendingCacheBytes(), {"msaatt.vg", "msaatt.ln"});
   // Chai-1's parallel branches share the original MSA. When the value projection fits in one chunk (msapwa90.cuh's), consume
   // it before updating the MSA in place, avoiding the full normalized half copy.
   const size_t elem90 = use90_16 ? 2u : 1u;
@@ -3269,7 +3269,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // The transition updates the whole MSA, so all original rows must have been consumed first.
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 && chaiMask &&
                      (tri90::smCount() == 114 || (chaiPwa && tri90::smCount() >= 128 && (size_t)t.Smax <= cap90)) &&
-                     !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
+                     !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + pendingCacheBytes(), {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = ((use90 || cm8Ln) && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
@@ -3314,7 +3314,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
-      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
+      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + pendingCacheBytes(), {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
       int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : defer ? S : (int)std::min<size_t>(S, cap90);
       if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
