@@ -130,8 +130,9 @@ constexpr int ET_LDW1 = ET_I + 8, ET_LDW2 = ET_C + 8, ET_LDX = ET_C + 8;
 constexpr size_t ET_SMEM = (size_t)ET_C * ET_LDW1 * 2 + (size_t)ET_I * ET_LDW2 * 2 +
                            (size_t)ET_WARPS * 16 * ET_LDX * 2 + (size_t)(2 * ET_C + ET_I + ET_C) * 4 + 128;
 
+// (the caller gives one array as both: a row group is read whole before it is written, so neither pointer is __restrict__)
 __global__ void __launch_bounds__(ET_WARPS * 32, 2)
-extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __restrict__ extraOut, size_t rows,
+extraTransBf16K(const __nv_bfloat16* extraIn, __nv_bfloat16* extraOut, size_t rows,
                 const float* __restrict__ lnS, const float* __restrict__ lnO,
                 const half* __restrict__ w1, const float* __restrict__ b1,
                 const half* __restrict__ w2, const float* __restrict__ b2) {
