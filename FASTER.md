@@ -744,6 +744,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #741 | daylight-00; idea KITE | OpenDDE, OpenDDE-v2 | A line with the times of the expansion onto structural tokens and of the refiner, which no stage timer covered. The fold line is unchanged. |
 | #734 `LF_AF2_MSA_ADA`, off | aozalevsky; review KITE, CODEX | RTX 40, AlphaFold 2, 8-bit | The main MSA's row and column attention and its transition in 8-bit with fewer kernels. Author, L40: folds 8.7 to 18.3% shorter. Merged with one fix: scores from 8,192 on lost their scale. Off until scored. |
 | #742 `LF_AF2_OPM_ADA`, off | aozalevsky; review KITE, CODEX | RTX 40, AlphaFold 2, 8-bit | The deep outer product mean in one kernel, without its intermediate in memory. Author, L40: folds 0.9 to 3.0% shorter. Off until scored. |
+| #611 `LF_DIFF_BIAS_STEP_RES`, on | rdk; daylight-00 (with #639); review KITE | Cards with 16 GB or less, long inputs | The encoder's finished buffers are given back, and the biases kept for the diffusion leave room for its first step. Author, 16 GB: OpenBind-0 and RosettaFold3 at 4,000 tokens and Boltz-2 at 3,000 fold with `--approx` where they ran out of memory. |
 | #739 `LF_GRIDOUT80_I8_SM89`, off | rdk; from #640 (CubeJerry) | RTX 40, default 8-bit, 320 channels and wider | The A100's INT8 output kernel of the wide pair attention. Author, RTX 4090: Mol-1 0.4 to 0.6% shorter. Off until scored. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
