@@ -3,7 +3,7 @@
 // Off by default (LF_TRI_BEAN80=0); build with --define=LF_TRI_BEAN80=1 to enable opt-in under --approx
 // (lfmath::allowApprox()). Default --approx=0 and --f32 are completely untouched.
 // Separate translation unit (tribean80_tu.cu) with zero runtime env vars, zero dlopen, and zero global pointer maps.
-// All scratch memory lives inside cf-af3's scratch arena (gated by lever("tri.bean80", ...)).
+// Temporary storage uses cf-af3's scratch arena and the as-yet unwritten output.
 //
 // Algorithm (100% single-step, every block computed afresh, coordinate-free, multi-chain safe, 0 B spills):
 //   Discovered by open-ended CuBeans evolution (CuBeans/pfkernels/cbean_tri_sparse_evo.py, 306 evals, Pareto #16):
@@ -54,11 +54,20 @@ inline bool eligible(int cc, int np, size_t cs, int C,
     return false;
   const int nb = (np + TILE_K - 1) / TILE_K;
   if (C * nb > MAX_CNB) return false;
+  // Incoming transposes each input through p before the final product overwrites it.
+  if (!a || !b || !p) return false;
+  const size_t bytes = (size_t)C * cs * sizeof(__nv_bfloat16);
+  const uintptr_t dst = reinterpret_cast<uintptr_t>(p);
+  const void* inputs[] = {a, b};
+  for (const void* src : inputs) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+    if ((dst < addr ? addr - dst : dst - addr) < bytes) return false;
+  }
   return true;
 }
 
 struct ScratchLayout {
-  size_t offTmpT, offAq, offBq, offSA, offSB, offAn, offBn, offBlkIdx, offNb1Buf;
+  size_t offAq, offBq, offSA, offSB, offAn, offBn, offBlkIdx, offNb1Buf;
   size_t totalBytes;
 };
 
@@ -68,7 +77,6 @@ inline ScratchLayout scratchLayout(int np, int C) {
   const int nb  = (np + TILE_K  - 1) / TILE_K;
   ScratchLayout l{};
   size_t cur = 0;
-  l.offTmpT   = cur; cur = align16(cur + (size_t)C * plane * sizeof(__nv_bfloat16));
   l.offAq     = cur; cur = align16(cur + (size_t)C * plane * sizeof(int8_t));
   l.offBq     = cur; cur = align16(cur + (size_t)C * plane * sizeof(int8_t));
   l.offSA     = cur; cur = align16(cur + (size_t)C * (size_t)np * sizeof(float));
@@ -87,7 +95,7 @@ inline size_t scratchBytes(int np, int C) { return scratchLayout(np, C).totalByt
 bool ready();
 
 // Full single-step triangle contraction (outgoing: alpha * A @ B^T; incoming: alpha * B^T @ A).
-// CUDA-Graph capture/replay safe.
+// As checked by eligible(), out must be disjoint from both inputs.
 void run(bool outgoing, int np, int C, float alpha,
          const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
          void* scratchBuf, cudaStream_t stream);

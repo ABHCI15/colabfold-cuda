@@ -1394,7 +1394,6 @@ void run(bool outgoing, int np, int C, float alpha,
          void* scratchBuf, cudaStream_t stream) {
   auto* base = static_cast<unsigned char*>(scratchBuf);
   const auto l = scratchLayout(np, C);
-  auto* tmpT   = reinterpret_cast<__nv_bfloat16*>(base + l.offTmpT);
   auto* Aq     = reinterpret_cast<signed char*>(base + l.offAq);
   auto* Bq     = reinterpret_cast<signed char*>(base + l.offBq);
   auto* SA     = reinterpret_cast<float*>(base + l.offSA);
@@ -1419,6 +1418,8 @@ void run(bool outgoing, int np, int C, float alpha,
     tribean80_mask_ij<<<gMask, 256, 0, stream>>>(An, Bn, BlkIdx, C, ntm, nb, LF_TRI_BEAN80_ETHR);
     tri_p0_i8_64_kernel<<<gSk, 64, 8192, stream>>>(Aq, Bq, SA, SB, BlkIdx, NB1b, T, C, np, np, np, ntm, ntm, nb, nb1);
   } else {
+    // Ordered on stream. Each prep finishes reading out before the next write.
+    auto* tmpT = out;
     const dim3 gTr((unsigned)((np + 31) / 32), (unsigned)((np + 31) / 32), (unsigned)C);
     const dim3 bTr(32u, 8u, 1u);
     tribean80_transpose_bf16<<<gTr, bTr, 0, stream>>>(b, tmpT, C, np);

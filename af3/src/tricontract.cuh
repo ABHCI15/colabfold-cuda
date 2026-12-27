@@ -572,7 +572,7 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
 #if LF_TRI_BEAN80 && defined(LF_AF3_MAIN_TU)
   if (lfmath::allowApprox() && tribean80::eligible(ccOf(), np, cs, C, a, b, p) && tribean80::ready()) {
     const size_t tbBytes = tribean80::scratchBytes(np, C);
-    if (lever("tri.bean80", tbBytes)) {
+    if (leverForScratch("tri.bean80", { {"tri.bean80", tbBytes} })) {
       unsigned char* tbBuf = scratch<unsigned char>("tri.bean80", tbBytes);
       tribean80::run(outgoing, np, C, alpha, a, b, p, tbBuf, STREAM);
       return;
