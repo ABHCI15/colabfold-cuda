@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -139,6 +140,276 @@ inline std::vector<std::array<float, 3>> chainAtoms(const std::vector<Token>& T,
   return x;
 }
 
+namespace detail {
+
+struct BoxF32 {
+  float lo[3] = {INFINITY, INFINITY, INFINITY};
+  float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+};
+
+struct BoxF64 {
+  double lo[3] = {INFINITY, INFINITY, INFINITY};
+  double hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+  double mid[3] = {0.0, 0.0, 0.0};
+  double rad = 0.0;  // max L_inf radius around mid over all atoms
+};
+
+// IEEE-754 exact comparison `boxLowerBound32(A, B) < cutoff` avoiding float32 sqrt outside a 1e-5 relative band.
+inline bool boxWithin32(const BoxF32& A, const BoxF32& B, double cutoff, float c2Lo, float c2Hi) {
+  const float dx = std::max(0.0f, std::max(A.lo[0] - B.hi[0], B.lo[0] - A.hi[0]));
+  const float dy = std::max(0.0f, std::max(A.lo[1] - B.hi[1], B.lo[1] - A.hi[1]));
+  const float dz = std::max(0.0f, std::max(A.lo[2] - B.hi[2], B.lo[2] - A.hi[2]));
+  const float s = ((dx * dx) + (dy * dy)) + (dz * dz);
+  if (s > c2Hi) return false;
+  if (s < c2Lo) return true;
+  return (double)std::sqrt(s) < cutoff;
+}
+
+inline bool atomWithin32(const std::array<float, 3>& p, const std::array<float, 3>& q,
+                         double cutoff, float c2Lo, float c2Hi) {
+  const float a = p[0] - q[0], b = p[1] - q[1], c = p[2] - q[2];
+  const float s = ((a * a) + (b * b)) + (c * c);
+  if (s > c2Hi) return false;
+  if (s < c2Lo) return true;
+  return (double)std::sqrt(s) < cutoff;
+}
+
+// IEEE-754 exact comparison `boxLowerBound64(A, B) < cutoff` avoiding float64 sqrt outside a 1e-13 relative band.
+inline bool boxWithin64(const BoxF64& A, const BoxF64& B, double cutoff, double c2Lo, double c2Hi) {
+  double s = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    const double d = std::max(0.0, std::max(A.lo[k] - B.hi[k], B.lo[k] - A.hi[k]));
+    s += d * d;
+  }
+  if (s > c2Hi) return false;
+  if (s < c2Lo) return true;
+  return std::sqrt(s) < cutoff;
+}
+
+// Exact fast equivalent of within64(A, B, cutoff) when both A and B are non-empty and all-finite (no NaN possible).
+inline bool within64Finite(const std::vector<std::array<float, 3>>& A,
+                           const std::vector<std::array<float, 3>>& B,
+                           double cutoff, double c2Lo, double c2Hi) {
+  for (const auto& a : A) {
+    for (const auto& b : B) {
+      const double d0 = (double)a[0] - (double)b[0];
+      const double d1 = (double)a[1] - (double)b[1];
+      const double d2 = (double)a[2] - (double)b[2];
+      const double s = (d0 * d0 + d1 * d1) + d2 * d2;
+      if (s > c2Hi) continue;
+      if (s < c2Lo || std::sqrt(s) < cutoff) return true;
+    }
+  }
+  return false;
+}
+
+// Spatial hash grid over token midpoints with inflated cell size H > cutoff + 2 * maxRad, guaranteeing
+// that any touching token pair lies within the 3x3x3 neighbor cells with zero false negatives.
+struct TokenVoxelGrid {
+  double origin[3] = {0.0, 0.0, 0.0};
+  double invH = 0.0;
+  double maxR = 0.0;
+  bool valid = false;
+  size_t mask = 0;
+  std::vector<uint64_t> slotKey;
+  std::vector<int> slotHead;
+  std::vector<int> nextTok;
+  std::vector<int> nodeTok;
+
+  static uint64_t packCell(int ix, int iy, int iz) {
+    return ((uint64_t)(uint32_t)ix * 73856093ULL) ^
+           ((uint64_t)(uint32_t)iy * 19349663ULL) ^
+           ((uint64_t)(uint32_t)iz * 83492791ULL);
+  }
+  static uint64_t exactCellKey(int ix, int iy, int iz) {
+    // 21 bits signed per axis (valid up to +-1,000,000 cells; guarded by span check below)
+    const uint64_t ux = (uint64_t)(uint32_t)(ix + (1 << 20)) & 0x1FFFFFULL;
+    const uint64_t uy = (uint64_t)(uint32_t)(iy + (1 << 20)) & 0x1FFFFFULL;
+    const uint64_t uz = (uint64_t)(uint32_t)(iz + (1 << 20)) & 0x1FFFFFULL;
+    return (ux << 42) | (uy << 21) | uz;
+  }
+
+  void build(const std::vector<int>& tokIds, const std::vector<BoxF64>& boxes, double cutoff) {
+    valid = false;
+    if (tokIds.size() < 24 || !(cutoff > 0.0) || !std::isfinite(cutoff)) return;
+    double lo[3] = {INFINITY, INFINITY, INFINITY};
+    double hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    double maxR = 0.0;
+    for (int t : tokIds) {
+      const BoxF64& b = boxes[t];
+      for (int k = 0; k < 3; ++k) {
+        if (b.mid[k] < lo[k]) lo[k] = b.mid[k];
+        if (b.mid[k] > hi[k]) hi[k] = b.mid[k];
+      }
+      if (b.rad > maxR) maxR = b.rad;
+    }
+    this->maxR = maxR;
+    const double H = (cutoff + 2.0 * maxR) * (1.0 + 1e-9) + 1e-6;
+    if (!(H > 1e-6) || !std::isfinite(H)) return;
+    for (int k = 0; k < 3; ++k) {
+      const double span = hi[k] - lo[k];
+      if (!std::isfinite(span) || !(span <= 500000.0 * H)) return;
+      origin[k] = lo[k];
+    }
+    invH = 1.0 / H;
+    if (!std::isfinite(invH) || !(invH > 0.0)) return;
+
+    size_t cap = 32;
+    while (cap < tokIds.size() * 2 + 16) cap <<= 1;
+    mask = cap - 1;
+    slotKey.assign(cap, 0);
+    slotHead.assign(cap, -1);
+    nextTok.resize(tokIds.size());
+    nodeTok.resize(tokIds.size());
+
+    for (size_t idx = 0; idx < tokIds.size(); ++idx) {
+      const int t = tokIds[idx];
+      const BoxF64& b = boxes[t];
+      const int ix = (int)std::floor((b.mid[0] - origin[0]) * invH);
+      const int iy = (int)std::floor((b.mid[1] - origin[1]) * invH);
+      const int iz = (int)std::floor((b.mid[2] - origin[2]) * invH);
+      const uint64_t key = exactCellKey(ix, iy, iz);
+      size_t s = (size_t)packCell(ix, iy, iz) & mask;
+      while (slotHead[s] >= 0 && slotKey[s] != key) s = (s + 1) & mask;
+      slotKey[s] = key;
+      nodeTok[idx] = t;
+      nextTok[idx] = slotHead[s];
+      slotHead[s] = (int)idx;
+    }
+    valid = true;
+  }
+
+  template <typename Fn>
+  bool queryBox(const BoxF64& qbox, Fn&& visit) const {
+    if (qbox.rad > maxR) {
+      for (int t : nodeTok) {
+        if (!visit(t)) return false;
+      }
+      return true;
+    }
+    const double* mid = qbox.mid;
+    for (int k = 0; k < 3; ++k) {
+      const double rel = (mid[k] - origin[k]) * invH;
+      if (!std::isfinite(rel) || rel < -2.0 || rel > 500002.0) return true;
+    }
+    const int cx = (int)std::floor((mid[0] - origin[0]) * invH);
+    const int cy = (int)std::floor((mid[1] - origin[1]) * invH);
+    const int cz = (int)std::floor((mid[2] - origin[2]) * invH);
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dz = -1; dz <= 1; ++dz) {
+          const int ix = cx + dx, iy = cy + dy, iz = cz + dz;
+          const uint64_t key = exactCellKey(ix, iy, iz);
+          size_t s = (size_t)packCell(ix, iy, iz) & mask;
+          while (slotHead[s] >= 0) {
+            if (slotKey[s] == key) {
+              for (int node = slotHead[s]; node >= 0; node = nextTok[node]) {
+                if (!visit(nodeTok[node])) return false;
+              }
+              break;
+            }
+            s = (s + 1) & mask;
+          }
+        }
+      }
+    }
+    return true;
+  }
+};
+
+struct SampleAccel {
+  int n = 0;
+  std::vector<char> tokFinite;
+  std::vector<BoxF32> tokBox32;
+  std::vector<BoxF64> tokBox64;
+
+  std::vector<int> allAsyms;
+  std::vector<std::vector<int>> chainToks;       // chainIdx -> all token indices in ascending order
+  std::vector<std::vector<int>> chainNonEmpty;   // chainIdx -> non-empty token indices in ascending order
+  std::vector<size_t> chainAtomCount;
+  std::vector<char> chainAllFinite;
+  std::vector<BoxF32> chainBox32;
+  std::vector<BoxF64> chainBox64;
+
+  int findChainIdx(int asym) const {
+    auto it = std::lower_bound(allAsyms.begin(), allAsyms.end(), asym);
+    return (it != allAsyms.end() && *it == asym) ? (int)(it - allAsyms.begin()) : -1;
+  }
+
+  void init(const std::vector<Token>& T) {
+    n = (int)T.size();
+    tokFinite.assign((size_t)n, 1);
+    tokBox32.resize((size_t)n);
+    tokBox64.resize((size_t)n);
+
+    allAsyms.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) allAsyms.push_back(T[i].asym);
+    std::sort(allAsyms.begin(), allAsyms.end());
+    allAsyms.erase(std::unique(allAsyms.begin(), allAsyms.end()), allAsyms.end());
+
+    const size_t C = allAsyms.size();
+    chainToks.assign(C, {});
+    chainNonEmpty.assign(C, {});
+    chainAtomCount.assign(C, 0);
+    chainAllFinite.assign(C, 1);
+    chainBox32.assign(C, BoxF32{});
+    chainBox64.assign(C, BoxF64{});
+
+    for (int i = 0; i < n; ++i) {
+      const Token& t = T[i];
+      const int ci = findChainIdx(t.asym);
+      chainToks[ci].push_back(i);
+      if (t.atoms.empty()) continue;
+      chainNonEmpty[ci].push_back(i);
+      chainAtomCount[ci] += t.atoms.size();
+
+      BoxF32 b32;
+      BoxF64 b64;
+      bool fin = true;
+      for (const auto& a : t.atoms) {
+        if (!std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(a[2])) {
+          fin = false;
+          break;
+        }
+        for (int k = 0; k < 3; ++k) {
+          if (a[k] < b32.lo[k]) b32.lo[k] = a[k];
+          if (a[k] > b32.hi[k]) b32.hi[k] = a[k];
+          const double d = (double)a[k];
+          if (d < b64.lo[k]) b64.lo[k] = d;
+          if (d > b64.hi[k]) b64.hi[k] = d;
+        }
+      }
+      tokFinite[i] = fin ? 1 : 0;
+      if (!fin) {
+        chainAllFinite[ci] = 0;
+        continue;
+      }
+      for (int k = 0; k < 3; ++k) b64.mid[k] = 0.5 * (b64.lo[k] + b64.hi[k]);
+      double r = 0.0;
+      for (const auto& a : t.atoms) {
+        for (int k = 0; k < 3; ++k) {
+          const double d = std::fabs((double)a[k] - b64.mid[k]);
+          if (d > r) r = d;
+        }
+      }
+      b64.rad = r;
+      tokBox32[i] = b32;
+      tokBox64[i] = b64;
+
+      BoxF32& cb32 = chainBox32[ci];
+      BoxF64& cb64 = chainBox64[ci];
+      for (int k = 0; k < 3; ++k) {
+        if (b32.lo[k] < cb32.lo[k]) cb32.lo[k] = b32.lo[k];
+        if (b32.hi[k] > cb32.hi[k]) cb32.hi[k] = b32.hi[k];
+        if (b64.lo[k] < cb64.lo[k]) cb64.lo[k] = b64.lo[k];
+        if (b64.hi[k] > cb64.hi[k]) cb64.hi[k] = b64.hi[k];
+      }
+    }
+  }
+};
+
+}  // namespace detail
+
 // The conditioning for one (cropped) example. Throws where Boltz raises.
 inline Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r) {
   if (!std::isfinite(o.pocketProp) || o.pocketProp < 0.0 || o.pocketProp > 1.0)
@@ -149,11 +420,30 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
     throw std::invalid_argument("b2contact::sample: invalid cutoff range");
   if (!std::isfinite(o.geometricP) || o.geometricP < 0.0 || o.geometricP > 1.0)
     throw std::invalid_argument("b2contact::sample: geometricP must be in [0, 1]");
+
   const int n = (int)T.size();
-  Conditioning C; C.n = n;
-  C.cls.assign((size_t)n * n, UNSELECTED);
-  std::vector<double> thr((size_t)n * n, 0.0);
+  Conditioning C;
+  C.n = n;
+  bool any = false;
+  auto ensureBuffers = [&] {
+    if (C.cls.empty() && n > 0) {
+      C.cls.assign((size_t)n * n, (int)UNSELECTED);
+      C.thr.assign((size_t)n * n, 0.0f);
+    }
+  };
+
+  detail::SampleAccel acc;
+  bool accReady = false;
+  auto getAcc = [&]() -> const detail::SampleAccel& {
+    if (!accReady) {
+      acc.init(T);
+      accReady = true;
+    }
+    return acc;
+  };
+
   auto sampleD = [&] { return o.cutoffMin * std::pow(o.cutoffMax / o.cutoffMin, r.random()); };
+
   if (o.pocketProp > 0) {
     std::vector<int> binders = uniqueAsym(T, NONPOLYMER);
     if (binders.empty() && !o.onlyLigandBinderPocket) binders = uniqueAsym(T);
@@ -162,85 +452,281 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
       const int pocketAsym = binders[r.pick((int)binders.size())];
       binders.erase(std::find(binders.begin(), binders.end(), pocketAsym));
       const double cutoff = sampleD();
-      const auto bx = chainAtoms(T, pocketAsym);
-      std::vector<char> pocket(n, 0);
+      const double c2 = cutoff * cutoff;
+      const float c2Lo32 = std::isfinite(c2) && c2 < 1e38 ? (float)(c2 * (1.0 - 1e-5)) : 0.0f;
+      const float c2Hi32 = std::isfinite(c2) && c2 < 1e38 ? (float)(c2 * (1.0 + 1e-5)) : INFINITY;
+      const auto& A = getAcc();
+      const int bci = A.findChainIdx(pocketAsym);
+      const bool bxEmpty = (bci < 0 || A.chainAtomCount[bci] == 0);
+      const bool bxFinite = (!bxEmpty && A.chainAllFinite[bci]);
+
+      std::vector<std::array<float, 3>> bxFallback;
+      if (!bxEmpty && !bxFinite) bxFallback = chainAtoms(T, pocketAsym);
+
+      std::vector<char> pocket((size_t)n, 0);
       int count = 0;
       for (int i = 0; i < n; ++i) {
         const Token& t = T[i];
         if (t.mol == NONPOLYMER || t.asym == pocketAsym || !t.resolved) continue;
-        if (t.atoms.empty() || bx.empty()) throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
-        float m = INFINITY;
-        bool hasNan = false;
-        for (const auto& a : t.atoms) {
-          for (const auto& b : bx) {
-            const float d = dist32(a, b);
-            if (std::isnan(d)) { hasNan = true; break; }
-            if (d < m) m = d;
+        if (t.atoms.empty() || bxEmpty)
+          throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
+
+        if (bxFinite && A.tokFinite[i]) {
+          if (!detail::boxWithin32(A.tokBox32[i], A.chainBox32[bci], cutoff, c2Lo32, c2Hi32)) continue;
+          bool hit = false;
+          for (int bt : A.chainNonEmpty[bci]) {
+            if (!detail::boxWithin32(A.tokBox32[i], A.tokBox32[bt], cutoff, c2Lo32, c2Hi32)) continue;
+            for (const auto& a : t.atoms) {
+              for (const auto& b : T[bt].atoms) {
+                if (detail::atomWithin32(a, b, cutoff, c2Lo32, c2Hi32)) { hit = true; break; }
+              }
+              if (hit) break;
+            }
+            if (hit) break;
           }
-          if (hasNan) break;
+          if (hit) { pocket[i] = 1; ++count; }
+        } else {
+          if (bxFallback.empty()) bxFallback = chainAtoms(T, pocketAsym);
+          float m = INFINITY;
+          bool hasNan = false;
+          for (const auto& a : t.atoms) {
+            for (const auto& b : bxFallback) {
+              const float d = dist32(a, b);
+              if (std::isnan(d)) { hasNan = true; break; }
+              if (d < m) m = d;
+            }
+            if (hasNan) break;
+          }
+          if (!hasNan && (double)m < cutoff) { pocket[i] = 1; ++count; }
         }
-        if (!hasNan && (double)m < cutoff) { pocket[i] = 1; ++count; }
       }
       if (!count) continue;
+
+      std::vector<int> pocketIdx;
+      pocketIdx.reserve((size_t)count);
+      for (int i = 0; i < n; ++i) if (pocket[i]) pocketIdx.push_back(i);
+
       if (o.geometricP > 0) {    // select_subset_from_mask
         const long g = r.geometric(o.geometricP);
         if (g < 1) throw std::invalid_argument("b2contact::sample: geometric draw must be >= 1");
         const int k = (g >= (long)count - 1) ? count : (int)(g + 1);
-        std::vector<int> trueIdx; for (int i = 0; i < n; ++i) if (pocket[i]) trueIdx.push_back(i);
         const std::vector<int> pickd = r.sample(count, k);
-        std::fill(pocket.begin(), pocket.end(), 0);
-        for (int s : pickd) pocket[trueIdx[s]] = 1;
+        std::vector<int> subIdx;
+        subIdx.reserve(pickd.size());
+        for (int s : pickd) subIdx.push_back(pocketIdx[s]);
+        std::sort(subIdx.begin(), subIdx.end());
+        pocketIdx = std::move(subIdx);
       }
-      for (int i = 0; i < n; ++i) if (T[i].asym == pocketAsym) for (int j = 0; j < n; ++j) if (pocket[j]) {
-        C.cls[(size_t)i * n + j] = BINDER_POCKET; thr[(size_t)i * n + j] = cutoff; }
-      for (int i = 0; i < n; ++i) if (pocket[i]) for (int j = 0; j < n; ++j) if (T[j].asym == pocketAsym) {
-        C.cls[(size_t)i * n + j] = POCKET_BINDER; thr[(size_t)i * n + j] = cutoff; }
+
+      if (!pocketIdx.empty() && bci >= 0 && !A.chainToks[bci].empty()) {
+        ensureBuffers();
+        const float fcut = (float)cutoff;
+        for (int i : A.chainToks[bci]) {
+          for (int j : pocketIdx) {
+            C.cls[(size_t)i * n + j] = BINDER_POCKET;
+            C.thr[(size_t)i * n + j] = fcut;
+            any = true;
+          }
+        }
+        for (int i : pocketIdx) {
+          for (int j : A.chainToks[bci]) {
+            C.cls[(size_t)i * n + j] = POCKET_BINDER;
+            C.thr[(size_t)i * n + j] = fcut;
+            any = true;
+          }
+        }
+      }
     }
   }
-  auto setContact = [&](int a, int b) { C.cls[(size_t)a * n + b] = CONTACT; C.cls[(size_t)b * n + a] = CONTACT; };
+
+  auto setContact = [&](int a, int b) {
+    ensureBuffers();
+    C.cls[(size_t)a * n + b] = CONTACT;
+    C.cls[(size_t)b * n + a] = CONTACT;
+    any = true;
+  };
+
   if (o.contactProp > 0) {
+    std::vector<int> chainsCache;
+    bool chainsReady = false;
+    detail::TokenVoxelGrid grid;
+    std::vector<int> candB;
+
     while (r.random() < o.contactProp) {
       const double cutoff = sampleD();
-      const std::vector<int> chains = o.onlyPPContact ? uniqueAsym(T, PROTEIN) : uniqueAsym(T);
+      const double c2 = cutoff * cutoff;
+      const double c2Lo64 = std::isfinite(c2) ? c2 * (1.0 - 1e-13) : 0.0;
+      const double c2Hi64 = std::isfinite(c2) ? c2 * (1.0 + 1e-13) : INFINITY;
+      if (!chainsReady) {
+        chainsCache = o.onlyPPContact ? uniqueAsym(T, PROTEIN) : uniqueAsym(T);
+        chainsReady = true;
+      }
+      const std::vector<int>& chains = chainsCache;
+      const auto& A = getAcc();
+
       if (chains.size() > 1) {
         const int chain = chains[r.pick((int)chains.size())];
-        const auto cx = chainAtoms(T, chain);
+        const int ci = A.findChainIdx(chain);
+        const bool cxEmpty = (ci < 0 || A.chainAtomCount[ci] == 0);
+        const bool cxFinite = (!cxEmpty && A.chainAllFinite[ci]);
+
+        std::vector<std::array<float, 3>> cxFallback;
+        bool gridBuilt = false;
+
         std::vector<int> others;
         for (int other : chains) {
           if (other == chain) continue;
-          for (const auto& t : T) {
-            if (t.asym != other || t.atoms.empty()) continue;
-            if (within64(cx, t.atoms, cutoff)) { others.push_back(other); break; }
+          const int oi = A.findChainIdx(other);
+          if (oi < 0 || A.chainNonEmpty[oi].empty()) continue;
+          if (cxEmpty)
+            throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
+
+          if (cxFinite && A.chainAllFinite[oi]) {
+            if (!detail::boxWithin64(A.chainBox64[ci], A.chainBox64[oi], cutoff, c2Lo64, c2Hi64)) continue;
+            if (!gridBuilt) {
+              grid.build(A.chainNonEmpty[ci], A.tokBox64, cutoff);
+              gridBuilt = true;
+            }
+            bool touches = false;
+            if (grid.valid) {
+              for (int b : A.chainNonEmpty[oi]) {
+                if (!detail::boxWithin64(A.chainBox64[ci], A.tokBox64[b], cutoff, c2Lo64, c2Hi64)) continue;
+                grid.queryBox(A.tokBox64[b], [&](int a) {
+                  if (detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                      detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                    touches = true;
+                    return false;
+                  }
+                  return true;
+                });
+                if (touches) break;
+              }
+            } else {
+              for (int b : A.chainNonEmpty[oi]) {
+                if (!detail::boxWithin64(A.chainBox64[ci], A.tokBox64[b], cutoff, c2Lo64, c2Hi64)) continue;
+                for (int a : A.chainNonEmpty[ci]) {
+                  if (detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                      detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                    touches = true;
+                    break;
+                  }
+                }
+                if (touches) break;
+              }
+            }
+            if (touches) others.push_back(other);
+          } else {
+            if (cxFallback.empty()) cxFallback = chainAtoms(T, chain);
+            for (int b : A.chainNonEmpty[oi]) {
+              if (within64(cxFallback, T[b].atoms, cutoff)) {
+                others.push_back(other);
+                break;
+              }
+            }
           }
         }
         if (others.empty()) continue;
+
         const int other = others[r.pick((int)others.size())];
+        const int oi = A.findChainIdx(other);
         std::vector<std::pair<int, int>> pairs;
-        for (int a = 0; a < n; ++a) {
-          if (T[a].asym != chain || T[a].atoms.empty()) continue;
-          for (int b = 0; b < n; ++b)
-            if (T[b].asym == other && !T[b].atoms.empty() && within64(T[a].atoms, T[b].atoms, cutoff)) pairs.push_back({a, b});
+        if (cxFinite && oi >= 0 && A.chainAllFinite[oi]) {
+          grid.build(A.chainNonEmpty[oi], A.tokBox64, cutoff);
+          if (grid.valid) {
+            for (int a : A.chainNonEmpty[ci]) {
+              if (!detail::boxWithin64(A.tokBox64[a], A.chainBox64[oi], cutoff, c2Lo64, c2Hi64)) continue;
+              candB.clear();
+              grid.queryBox(A.tokBox64[a], [&](int b) {
+                if (detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                    detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                  candB.push_back(b);
+                }
+                return true;
+              });
+              if (candB.size() > 1) std::sort(candB.begin(), candB.end());
+              for (int b : candB) pairs.push_back({a, b});
+            }
+          } else {
+            for (int a : A.chainNonEmpty[ci]) {
+              if (!detail::boxWithin64(A.tokBox64[a], A.chainBox64[oi], cutoff, c2Lo64, c2Hi64)) continue;
+              for (int b : A.chainNonEmpty[oi]) {
+                if (detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                    detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                  pairs.push_back({a, b});
+                }
+              }
+            }
+          }
+        } else if (ci >= 0 && oi >= 0) {
+          for (int a : A.chainNonEmpty[ci]) {
+            for (int b : A.chainNonEmpty[oi]) {
+              if (within64(T[a].atoms, T[b].atoms, cutoff)) pairs.push_back({a, b});
+            }
+          }
         }
         if (pairs.empty()) throw std::runtime_error("assert len(pairs) > 0");
         const auto p = pairs[r.pick((int)pairs.size())];
         setContact(p.first, p.second);
       } else if (!o.onlyPPContact) {
         std::vector<std::pair<int, int>> pairs;
-        for (int a = 0; a < n; ++a) {
-          if (T[a].atoms.empty()) continue;
-          for (int b = 0; b < n; ++b) {
-            if (std::llabs((long long)T[a].res - (long long)T[b].res) <= 8 || T[b].atoms.empty()) continue;
-            if (within64(T[a].atoms, T[b].atoms, cutoff)) pairs.push_back({a, b});
+        bool allFin = true;
+        std::vector<int> nonEmptyToks;
+        nonEmptyToks.reserve((size_t)n);
+        for (int i = 0; i < n; ++i) {
+          if (T[i].atoms.empty()) continue;
+          nonEmptyToks.push_back(i);
+          if (!A.tokFinite[i]) allFin = false;
+        }
+        if (allFin) {
+          grid.build(nonEmptyToks, A.tokBox64, cutoff);
+          if (grid.valid) {
+            for (int a : nonEmptyToks) {
+              grid.queryBox(A.tokBox64[a], [&](int b) {
+                if (b > a && std::llabs((long long)T[a].res - (long long)T[b].res) > 8 &&
+                    detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                    detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                  pairs.push_back({a, b});
+                  pairs.push_back({b, a});
+                }
+                return true;
+              });
+            }
+            std::sort(pairs.begin(), pairs.end());
+          } else {
+            for (size_t ia = 0; ia < nonEmptyToks.size(); ++ia) {
+              const int a = nonEmptyToks[ia];
+              for (size_t ib = ia + 1; ib < nonEmptyToks.size(); ++ib) {
+                const int b = nonEmptyToks[ib];
+                if (std::llabs((long long)T[a].res - (long long)T[b].res) <= 8) continue;
+                if (detail::boxWithin64(A.tokBox64[a], A.tokBox64[b], cutoff, c2Lo64, c2Hi64) &&
+                    detail::within64Finite(T[a].atoms, T[b].atoms, cutoff, c2Lo64, c2Hi64)) {
+                  pairs.push_back({a, b});
+                  pairs.push_back({b, a});
+                }
+              }
+            }
+            std::sort(pairs.begin(), pairs.end());
+          }
+        } else {
+          for (int a : nonEmptyToks) {
+            for (int b : nonEmptyToks) {
+              if (std::llabs((long long)T[a].res - (long long)T[b].res) <= 8) continue;
+              if (within64(T[a].atoms, T[b].atoms, cutoff)) pairs.push_back({a, b});
+            }
           }
         }
-        if (!pairs.empty()) { const auto p = pairs[r.pick((int)pairs.size())]; setContact(p.first, p.second); }
+        if (!pairs.empty()) {
+          const auto p = pairs[r.pick((int)pairs.size())];
+          setContact(p.first, p.second);
+        }
       }
     }
   }
-  bool any = false; for (int c : C.cls) any = any || c != UNSELECTED;
-  if (!any) std::fill(C.cls.begin(), C.cls.end(), (int)UNSPECIFIED);
-  C.thr.resize(thr.size());
-  for (size_t k = 0; k < thr.size(); ++k) C.thr[k] = (float)thr[k];
+
+  if (!any) {
+    C.cls.assign((size_t)n * n, (int)UNSPECIFIED);
+    C.thr.assign((size_t)n * n, 0.0f);
+  }
   return C;
 }
 
