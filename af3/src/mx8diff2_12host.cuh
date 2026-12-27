@@ -85,8 +85,14 @@ inline bool active() {
 }
 
 #if (LF_MXFP8_DIFF2_SM12 & 4)
-// Hybrid QKVg projection (C -> 4*Wd): exact FP16-F32 Q+K via cublasGemmEx + 2-CTA MXFP8 V+G (strided ldy=4*Wd).
-inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {
+struct QkvPlan {
+  const WEntry* weVG = nullptr;
+  uint8_t* x8 = nullptr;
+  uint32_t* sfX = nullptr;
+  unsigned* ovf = nullptr;
+};
+
+inline bool planQkvHybrid(QkvPlan& p, const half* X, const half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {
   if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || Wd <= 0 || (Wd & 15) != 0 ||
       !X || !qkvg || X == qkvg || (((uintptr_t)X | (uintptr_t)qkvg) & 15u) != 0)
     return false;
@@ -95,22 +101,35 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
       rows > (size_t)INT_MAX / (size_t)std::max(C, ldy) ||
       lenW(wqName) != (size_t)C * (size_t)ldy)
     return false;
-  unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
+  if (!ensureReady(p.ovf)) return false;
   const half* wPtr = Wh(wqName);
-  const WEntry* weVG = packedWeight(wPtr, C, nHalf, ldy, nHalf, 0, ovf);
-  if (!weVG) return false;
+  p.weVG = packedWeight(wPtr, C, nHalf, ldy, nHalf, 0, p.ovf);
+  if (!p.weVG) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
-  uint8_t* x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
-  uint32_t* sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
+  p.x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
+  p.sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
+  return true;
+}
+
+// Hybrid QKVg projection (C -> 4*Wd): exact FP16-F32 Q+K via cublasGemmEx + 2-CTA MXFP8 V+G (strided ldy=4*Wd).
+inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName, bool quantized = false) {
+  QkvPlan p;
+  if (!planQkvHybrid(p, X, qkvg, rows, C, Wd, wqName)) {
+    if (quantized) { fprintf(stderr, "diffusion: mx8df2 hybrid QKV did not take pre-quantized input\n"); lfExit(1); }
+    return false;
+  }
+  const int nHalf = 2 * Wd, ldy = 4 * Wd;
+  const half* wPtr = Wh(wqName);
+  const int M = (int)rows;
+  const int Mp = (M + 127) & ~127;
   const float one = 1.f, zero = 0.f;
   CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
                   X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   fl90::PV_HACC_USED = true;
-  quantF16(X, x8, sfX, M, Mp, C, ovf, STREAM);
-  return launchGemm(x8, sfX, weVG->w8, weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, weVG->Np, ldy, 1.f, ovf, STREAM);
+  if (!quantized) quantF16(X, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
+  return launchGemm(p.x8, p.sfX, p.weVG->w8, p.weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, p.weVG->Np, ldy, 1.f, p.ovf, STREAM);
 }
 #endif
 
@@ -138,27 +157,47 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
 #endif
 
 #if (LF_MXFP8_DIFF2_SM12 & 1)
-// Fused 2-way SwiGLU FFW (!up), supporting both standard and noResidual (RosettaFold-3, incl. DT_FORK side stream).
-inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
-                        const std::string& w1Name, const std::string& w2Name) {
+struct FfwPlan {
+  const WEntry* we1 = nullptr;
+  const WEntry* we2 = nullptr;
+  uint8_t* x8 = nullptr;
+  uint32_t* sfX = nullptr;
+  unsigned* ovf = nullptr;
+};
+
+inline bool planFfw(FfwPlan& p, const half* tn, const half* proj, size_t rows, int C, int I,
+                    const std::string& w1Name, const std::string& w2Name) {
   const int upCols = 2 * I;
   if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
       !tn || !proj || tn == proj || (((uintptr_t)tn | (uintptr_t)proj) & 15u) != 0 ||
       rows > (size_t)INT_MAX / (size_t)upCols ||
       lenW(w1Name) != (size_t)C * (size_t)upCols || lenW(w2Name) != (size_t)I * (size_t)C)
     return false;
-  unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
+  if (!ensureReady(p.ovf)) return false;
   const half* w1Ptr = Wh(w1Name);
   const half* w2Ptr = Wh(w2Name);
-  const WEntry* we1 = packedWeight(w1Ptr, C, upCols, upCols, 0, 1, ovf);
-  const WEntry* we2 = packedWeight(w2Ptr, I, C, C, 0, 0, ovf);
-  if (!we1 || !we2) return false;
+  p.we1 = packedWeight(w1Ptr, C, upCols, upCols, 0, 1, p.ovf);
+  p.we2 = packedWeight(w2Ptr, I, C, C, 0, 0, p.ovf);
+  if (!p.we1 || !p.we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
-  uint8_t* x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
-  uint32_t* sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
+  p.x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
+  p.sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
+  return true;
+}
+
+// Fused 2-way SwiGLU FFW (!up), supporting both standard and noResidual (RosettaFold-3, incl. DT_FORK side stream).
+inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
+                        const std::string& w1Name, const std::string& w2Name, bool quantized = false) {
+  FfwPlan p;
+  if (!planFfw(p, tn, proj, rows, C, I, w1Name, w2Name)) {
+    if (quantized) { fprintf(stderr, "diffusion: mx8df2 FFW did not take pre-quantized input\n"); lfExit(1); }
+    return false;
+  }
+  const int M = (int)rows;
+  const int Mp = (M + 127) & ~127;
+  const bool isSide = (DT_FORK && STREAM == sideStream().s);
   uint8_t* g8 = scratch<uint8_t>(isSide ? "dt.mx8g2.s" : "dt.mx8g2", (size_t)M * (size_t)I);
   uint32_t* sfG = scratch<uint32_t>(isSide ? "dt.mx8sfg2.s" : "dt.mx8sfg2", (size_t)(I >> 7) * (size_t)Mp);
   if (FORKS && !isSide && !capturingNow()) {   // (the graph's transition runs on the side stream: its scratch, before the capture)
@@ -168,9 +207,12 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
     scratch<uint32_t>("dt.mx8sfg2.s", (size_t)(I >> 7) * (size_t)Mp);
   }
   fl90::PV_HACC_USED = true;
-  quantF16(tn, x8, sfX, M, Mp, C, ovf, STREAM);
-  if (!launchUpSwiglu2(x8, sfX, we1->w8, we1->sf, g8, sfG, M, I, C, Mp, we1->Np, ovf, STREAM)) return false;
-  return launchGemm(g8, sfG, we2->w8, we2->sf, proj, M, C, I, Mp, we2->Np, C, 1.f, ovf, STREAM);
+  if (!quantized) quantF16(tn, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
+  const bool ok =
+      launchUpSwiglu2(p.x8, p.sfX, p.we1->w8, p.we1->sf, g8, sfG, M, I, C, Mp, p.we1->Np, p.ovf, STREAM) &&
+      launchGemm(g8, sfG, p.we2->w8, p.we2->sf, proj, M, C, I, Mp, p.we2->Np, C, 1.f, p.ovf, STREAM);
+  if (!ok && quantized) { fprintf(stderr, "diffusion: mx8df2 FFW launch failed on pre-quantized input\n"); lfExit(1); }
+  return ok;
 }
 #endif
 
