@@ -824,7 +824,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | (this commit) Chai-1 in little memory | PLUMB; fix by CODEX | H100, H200, pairs 256 wide with 4 heads of 64 | At 1,109 tokens held to 12 GB the second fold of a process ended in a row chunk of 44, which another kernel computes, so its bytes differed from the first fold's. No last chunk is under 64 rows now. |
 | (this commit) `LF_GOUT_TRANS8H_ADA_SMS_LONG` 60 | aozalevsky's kernel (#793), timed by daylight-00 | RTX 40 cards with 60 to 139 SMs, `--fp8 --approx`, 128-wide pair, from 768 tokens | #793's joined column output and pair transition now runs on these cards too. RTX 4070 Ti: OpenBind-0 trunk 3.0 to 4.5% shorter at 768 to 1,400 tokens, RosettaFold3 3.0% and Boltz-2 3.6% at 1,000. Same bytes. |
 | #801, #805 | andorfc | `omm-relax` | It stops with a message instead of aborting; an output it cannot write is an error too. |
-| #809 | andorfc; review PLUMB | three Python tests | Each names the message of the guard it tests; another error used to satisfy it. |
+| #809, #810 | andorfc; review PLUMB | Python tests | Three assertions name the message of the guard they test; another error used to satisfy them. RFD4-Proteina's gate test finds its stand-in program on macOS too. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
