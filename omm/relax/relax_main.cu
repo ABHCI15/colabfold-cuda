@@ -28,6 +28,7 @@ static int run(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     RelaxResult r = relaxProtein(readPdb(text), opt);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // (checked, as --pdb is above: an unwritable --out printed the energies and exited 0 with no file)
     std::ofstream f(out); f << writePdb(r.relaxed); f.close();
     if (!f) throw std::runtime_error("cannot write " + out);
     printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
