@@ -9,9 +9,16 @@
 // It replaces two cuBLAS GEMMs (384 -> 1024 and 384 -> 384) and `gatePlanes`, a pass that read four plane sets and
 // wrote two: the gated a and b are the only thing that reaches memory.
 #pragma once
+#ifndef RFD4P_HOPPER_TRI
+#define RFD4P_HOPPER_TRI 1
+#endif
+#include <climits>
 #include "../../af3/src/triingemm.cuh"
 
 namespace rfd4p {
+void triIn90Launch(const half* X, const float* mask, const half* W90, half* a, half* b, half* t2,
+                   size_t pairs, size_t cs, const float2* stats, const float2* uv90,
+                   unsigned gn, unsigned gnp, cudaStream_t stream);
 // X: the LN'd rows [pairs][C] f16; a, b: [H][cs] planes (cs the plane stride); t2: [pairs][C], linear_g's raw output
 // RAW: X is z itself, un-normed. A LayerNorm is affine a row, so LN(z) W = (z (g W) - mean u) / std + v with
 // u = sum_c g_c W_c and v = sum_c b_c W_c a column: the GEMM runs on the raw rows against the folded weight and the
@@ -116,20 +123,23 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
 // gates - then C / 128 tiles of linear_g. `raw`: the triangle's layer_norm_in folded in (g into the weight; u, v a
 // column beside it). Made once a triangle and form.
 struct TriInW { const half* w; const float2* uv; };
-inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
+inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw, bool hopper = false) {
   static LF_TLS std::map<std::string, TriInW> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
-      for (auto& [k, v] : cache) {
-        if (v.w) CK(cudaFree(const_cast<half*>(v.w)));
-        if (v.uv) CK(cudaFree(const_cast<float2*>(v.uv)));
+      if (!cache.empty()) {
+        for (auto& [k, v] : cache) {
+          if (v.w) CK(lfFree(const_cast<half*>(v.w)));
+          if (v.uv) CK(lfFree(const_cast<float2*>(v.uv)));
+        }
+        cache.clear();
+        ++MEM_GEN;
       }
-      cache.clear();
     });
     hooked = true;
   }
-  const std::string key = pre + (raw ? "|raw" : "");
+  const std::string key = pre + (raw ? "|raw" : "") + (hopper ? "|h90" : "");
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   auto host = [&](const std::string& name, size_t want) {
@@ -151,7 +161,11 @@ inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
   std::vector<half> q((size_t)NT * C * 128);
   std::vector<float2> uv((size_t)NT * 128);
   for (int t = 0; t < NT; ++t)
-    for (int cl = 0; cl < 128; ++cl) {
+    for (int nn = 0; nn < 128; ++nn) {
+      // Hopper gate tiles permute each 32-column group (4x4 half2 transpose) for coalesced uint4 stores.
+      const int cl = (hopper && t >= NAB)
+          ? ((nn & ~31) + ((nn >> 1) & 3) * 8 + ((nn >> 3) & 3) * 2 + (nn & 1))
+          : nn;
       const float* w;
       if (t < NAB) {
         const int seg = cl >> 5, p = t * 64 + (seg >> 1) * 32 + (cl & 31), ch = p >> 1;
@@ -163,16 +177,17 @@ inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
       double u = 0, v = 0;
       for (int k = 0; k < C; ++k) {
         const half hq = __float2half(w[k] * g[k]);
-        q[((size_t)t * C + k) * 128 + cl] = hq;
+        if (hopper) q[((size_t)t * 128 + nn) * C + k] = hq;
+        else        q[((size_t)t * C + k) * 128 + nn] = hq;
         u += (double)__half2float(hq);          // (the rounded weight the GEMM multiplies by: the mean cancels exactly)
         v += (double)w[k] * be[k];
       }
-      uv[(size_t)t * 128 + cl] = make_float2((float)u, (float)v);
+      uv[(size_t)t * 128 + nn] = make_float2((float)u, (float)v);
     }
-  half* d; float2* duv;
-  CK(cudaMalloc(&d, q.size() * sizeof(half)));
+  half* d = nullptr; float2* duv = nullptr;
+  CK(devMalloc(&d, q.size() * sizeof(half)));
   CK(cudaMemcpy(d, q.data(), q.size() * sizeof(half), cudaMemcpyHostToDevice));
-  CK(cudaMalloc(&duv, uv.size() * sizeof(float2)));
+  CK(devMalloc(&duv, uv.size() * sizeof(float2)));
   CK(cudaMemcpy(duv, uv.data(), uv.size() * sizeof(float2), cudaMemcpyHostToDevice));
   return cache.emplace(key, TriInW{d, duv}).first->second;
 }
@@ -186,7 +201,14 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
                   bool hasInBias = false) {
   constexpr size_t smem = triInGemmSmem();
   if (hasInBias || !triInAvailable(C, H)) return false;
-  const TriInW w = triInWeights(pre, C, H, stats != nullptr);
+#if RFD4P_HOPPER_TRI
+  if (hopperKernels() && pairs >= 8192 && cs >= pairs && cs >= 64 && cs <= (size_t)INT_MAX && (cs & 7) == 0) {
+    const TriInW w = triInWeights(pre, C, H, stats != nullptr, true);
+    triIn90Launch(X, mask, w.w, a, b, t2, pairs, cs, stats, stats ? w.uv : nullptr, gn, gnp, STREAM);
+    return true;
+  }
+#endif
+  const TriInW w = triInWeights(pre, C, H, stats != nullptr, false);
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;
   const dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);

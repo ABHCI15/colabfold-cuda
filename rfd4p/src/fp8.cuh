@@ -17,6 +17,10 @@
 #include <map>
 #include <tuple>
 
+#ifndef RFD4P_LT_WS_FIRST
+#define RFD4P_LT_WS_FIRST 1
+#endif
+
 namespace rfd4p {
 using F8 = __nv_fp8_e4m3;
 
@@ -83,7 +87,10 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
     CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[4];
     int got = 0;
-    for (size_t ws : {(size_t)0, (size_t)32 << 20}) {
+    const bool wsFirst = RFD4P_LT_WS_FIRST && hopperKernels();      // (measured on a Hopper alone)
+    const size_t wsList[2] = {wsFirst ? ((size_t)32 << 20) : (size_t)0, wsFirst ? (size_t)0 : ((size_t)32 << 20)};
+    for (size_t ws : wsList) {
+      got = 0;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
         pl.algo = res[0].algo;
