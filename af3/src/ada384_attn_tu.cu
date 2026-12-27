@@ -1077,6 +1077,12 @@ __global__ void packTriIn8K(const half* __restrict__ Wp, const half* __restrict_
   out[idx] = F8(v * s);
 }
 
+#if SM89_DEV
+__device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
 template <bool FULL_TILE>
 __global__ void __launch_bounds__(128, 2)
 fp8GemmTN_128_2S_H16K(int m, int n, int k,
@@ -1147,7 +1153,7 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
   };
 
   issue(0);
-  uint32_t acc[4][8][2] = {}, tot[4][8][2] = {};
+  float acc[4][8][4] = {};      // (FP32 sums: 64 terms alone can pass FP16's range from 300 tokens on)
   uint32_t af[2][4][4], bf[2][4][4];
   auto load = [&](int buf, int st, int ks_) {
     const unsigned char *a0 = As(st) + (aBase ^ (ks_ * 32));
@@ -1162,8 +1168,8 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
     for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
       for (int nj = 0; nj < 4; ++nj) {
-        mma8h(acc[mi][2 * nj],     af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
-        mma8h(acc[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+        mma8f(acc[mi][2 * nj],     af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        mma8f(acc[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
       }
   };
   cpWait<0>(); __syncthreads();
@@ -1173,38 +1179,26 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
     load(1, kc & 1, 1); mmas(0);
     if (kc + 1 < KC) { cpWait<0>(); __syncthreads(); issue(kc + 2); load(0, (kc + 1) & 1, 0); }
     mmas(1);
-    if ((kc & 1) == 1 || kc + 1 == KC) {      // 128 terms at a time, added at 1/64: the whole sum passes FP16's range from 400 tokens
-      const __half2 down = __float2half2_rn(1.f / 64.f);
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-        for (int j = 0; j < 8; ++j)
-#pragma unroll
-          for (int h = 0; h < 2; ++h) { tot[mi][j][h] = asU32(__hfma2(asH2(acc[mi][j][h]), down, asH2(tot[mi][j][h]))); acc[mi][j][h] = 0u; }
-    }
   }
   cpWait<0>();
   __syncthreads();
 
-  // (the FP16 sums, before the clamp to E4M3 hides an overflow)
-  uint32_t top = 0u;
+  // This warp's 64 x 64 products share a scale: a few channels hold sums a thousand times the others', and one scale for all of them
+  // clamps those or loses the rest
+  uint32_t top = 0u;      // (as bits, where infinities and NaNs are the largest)
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-    for (int j = 0; j < 8; ++j) top = maxAbs(top, maxAbs(tot[mi][j][0], tot[mi][j][1]));
-  if (__any_sync(~0u, notFinite(top) != 0u) && lane == 0) atomicExch(ovf, 1u);
-  // This warp's 64 x 64 products share a scale: a few channels hold sums a thousand times the others', and one scale for all of them
-  // clamps those or loses the rest
-  top &= 0x7fff7fffu;      // (maxAbs leaves the signs' parity in the sign bits)
-  top = max(top & 0xffffu, top >> 16);
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int h = 0; h < 4; ++h) top = max(top, __float_as_uint(acc[mi][j][h]) & 0x7fffffffu);
 #pragma unroll
   for (int b = 16; b; b >>= 1) top = max(top, __shfl_xor_sync(~0u, top, b));
-  const float peak = __half2float(__ushort_as_half((unsigned short)top));
-  const __half fit = __float2half_rd(peak > 0.f ? fminf(448.f / peak, 32768.f) : 1.f);
-  const __half2 ah = __half2half2(fit);
+  if (top >= 0x7f800000u && lane == 0) atomicExch(ovf, 1u);
+  const float fit = top ? fminf(448.f / __uint_as_float(top), 1048576.f) : 1.f;
   if (lane == 0) {
     const int r64 = 2 * tr + wm, c64 = 2 * tc + wn, T = (n + 63) >> 6;
-    if (r64 < T && c64 < T) scale[((size_t)r64 * T + c64) * C + bIdx] = 64.f / __half2float(fit);
+    if (r64 < T && c64 < T) scale[((size_t)r64 * T + c64) * C + bIdx] = 1.f / fit;
   }
   unsigned char* Os = smem + warp * 4096;
 #pragma unroll
@@ -1213,8 +1207,8 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int col = j * 8 + tig * 2;
-      const uint32_t h0 = asU32(__hmul2(asH2(tot[mi][j][0]), ah));
-      const uint32_t h1 = asU32(__hmul2(asH2(tot[mi][j][1]), ah));
+      const uint32_t h0 = asU32(__floats2half2_rn(acc[mi][j][0] * fit, acc[mi][j][1] * fit));
+      const uint32_t h1 = asU32(__floats2half2_rn(acc[mi][j][2] * fit, acc[mi][j][3] * fit));
       *reinterpret_cast<unsigned short*>(Os + sw64b(rA, col) + (col & 15)) = (unsigned short)e4m3x2h(h0);
       *reinterpret_cast<unsigned short*>(Os + sw64b(rB, col) + (col & 15)) = (unsigned short)e4m3x2h(h1);
     }
