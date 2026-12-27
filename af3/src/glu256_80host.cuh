@@ -6,10 +6,17 @@
 #if LF_GLU256_80 && defined(LF_AF3_MAIN_TU)
 namespace glu256_80 {
 
+// (the output weights in the pair's own type, straight from the file's numbers, as the older kernels take them)
+#if LF_PAIR_FP16
+inline const OutW* outWeight(const std::string& k) { return Wh(k); }
+#else
+inline const OutW* outWeight(const std::string& k) { return Wbf(k); }
+#endif
+
 struct PackedEntry {
   uint16_t* pk = nullptr;
   const half* w1 = nullptr;
-  const half* w2 = nullptr;
+  const void* w2 = nullptr;
   int I = 0;
 };
 
@@ -22,7 +29,7 @@ inline bool ensureReady() {
   return state > 0;
 }
 
-inline const uint16_t* packedWeights(const std::string& key, const half* W1, const half* W2, int I) {
+inline const uint16_t* packedWeights(const std::string& key, const half* W1, const OutW* W2, int I) {
   static LF_TLS std::map<std::string, PackedEntry> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -82,14 +89,15 @@ inline void prepare() {
     if (w1 % 512u != 0) continue;
     const int I = (int)(w1 / 512u);
     if (I < 16 || (I & 15) != 0 || w2 != (size_t)I * 256u) continue;
-    packedWeights(pre, Wh(n1), Wh(n2), I);
+    packedWeights(pre, Wh(n1), outWeight(n2), I);
   }
 }
 
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
   if (!PAIR16 || C != 256 || I < 16 || (I & 15) != 0 || rows < 1024) return false;
   if (hopperKernels() || !bf16Kernels() || !ensureReady()) return false;
-  const uint16_t* pk = packedWeights(pre, Wh(pre + ".transition1"), Wh(pre + ".transition2"), I);
+  if (lenW(pre + ".transition2") != (size_t)I * 256u || lenW(pre + ".inputLayerNormScale") != 256u || lenW(pre + ".inputLayerNormOffset") != 256u) return false;
+  const uint16_t* pk = packedWeights(pre, Wh(pre + ".transition1"), outWeight(pre + ".transition2"), I);
   if (!pk) return false;
   return launch(x, dst, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), pk, rows, I, STREAM);
 }

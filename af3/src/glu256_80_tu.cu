@@ -71,13 +71,13 @@ __device__ __forceinline__ int sw16(int r, int k8) {
 }
 #endif
 
-// Pack W1 [256, 2*I] (half) and W2 [I, 256] (half -> P16) into the shifted unified-sw16 layout:
+// Pack W1 [256, 2*I] (half) and W2 [I, 256] (P16) into the shifted unified-sw16 layout:
 //   [0 .. 8192)               : W1a(0), W1b(0)                     (16 KB, half)
 //   j = 1..nC-1 (12288 elts)  : W1a(j), W1b(j), W2(j-1)            (24 KB, half/half/P16)
 //   tail (4096 elts)          : W2(nC-1)                           (8 KB, P16)
 // Grid: (nC * 3) blocks x 256 threads.
 __global__ void __launch_bounds__(256, 4)
-packGlu256_80K(const half* __restrict__ W1, const half* __restrict__ W2, uint16_t* __restrict__ out, int I) {
+packGlu256_80K(const half* __restrict__ W1, const OutW* __restrict__ W2, uint16_t* __restrict__ out, int I) {
 #if LF_GLU256_80_DEV
   const int nC = I >> 4;
   const int b = (int)blockIdx.x;
@@ -105,13 +105,8 @@ packGlu256_80K(const half* __restrict__ W1, const half* __restrict__ W2, uint16_
     const size_t row = (size_t)(j * 16 + h);
 #pragma unroll
     for (int q = 0; q < 16; ++q) {
-      half w = W2[row * 256u + (size_t)(q * 16 + ci)];
-#if LF_PAIR_FP16
+      const OutW w = W2[row * 256u + (size_t)(q * 16 + ci)];
       dst[q * 256 + ci * 16 + h] = *reinterpret_cast<const uint16_t*>(&w);
-#else
-      __nv_bfloat16 bf = __float2bfloat16(__half2float(w));
-      dst[q * 256 + ci * 16 + h] = *reinterpret_cast<const uint16_t*>(&bf);
-#endif
     }
   }
 #else
@@ -388,7 +383,7 @@ size_t packedBytes(int I) {
   return (size_t)(I >> 4) * (size_t)12288u * sizeof(uint16_t);
 }
 
-void pack(const half* W1, const half* W2, uint16_t* out, int I, cudaStream_t stream) {
+void pack(const half* W1, const OutW* W2, uint16_t* out, int I, cudaStream_t stream) {
   const int nC = I >> 4;
   packGlu256_80K<<<(unsigned)(nC * 3), 256, 0, stream>>>(W1, W2, out, I);
 }

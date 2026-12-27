@@ -13,6 +13,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -23,9 +24,16 @@
 #if LF_GLU256_80
 namespace glu256_80 {
 
+// (the output weights in the pair's own type)
+#if LF_PAIR_FP16
+using OutW = half;
+#else
+using OutW = __nv_bfloat16;
+#endif
+
 bool ready();
 size_t packedBytes(int I);
-void pack(const half* W1, const half* W2, uint16_t* out, int I, cudaStream_t stream);
+void pack(const half* W1, const OutW* W2, uint16_t* out, int I, cudaStream_t stream);
 bool launch(const float* x, float* dst, const float* lnScale, const float* lnOffset,
             const uint16_t* Wpk, size_t rows, int I, cudaStream_t stream);
 

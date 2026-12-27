@@ -401,6 +401,8 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   std::vector<std::thread> workers;
   workers.reserve(S);
   float* initX = pinned + (size_t)steps * S * A * 3;
+  // (joined on the way out too: a thread that cannot be started, or a step that throws, must not end the server)
+  struct Join { std::vector<std::thread>& w; ~Join() { for (auto& th : w) if (th.joinable()) th.join(); } } joinWorkers{workers};
   for (int k = 0; k < S; ++k) {
     workers.emplace_back([&, k, noise = pinned, frames = pinnedFr] {
       std::mt19937_64 rng(seeds[k]);

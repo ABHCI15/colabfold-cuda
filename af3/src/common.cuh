@@ -1969,7 +1969,10 @@ struct Model {
       if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess ||
           cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) return false;
     const char* src = (const char*)s.data; char* dst = (char*)s.device;     // (src: only if already mapped)
-    size_t run = 0; bool readOk = true;
+    // (the readers take the file's number, not the segment: a [=] of a reference copies all it refers to, its runs too, for
+    // every piece - while another thread may be adding to it)
+    const int fd = s.fd; std::atomic<bool> readOk{true};
+    size_t run = 0;
     for (size_t off = 0, i = 0; off < s.bytes; off += CH, ++i) {
       int b = (int)(i % NB);
       if (i >= (size_t)NB && cudaEventSynchronize(ev[b]) != cudaSuccess) return false;
@@ -1978,10 +1981,10 @@ struct Model {
       for (int t = 0; t < THREADS; ++t) {
         size_t lo = t * per; if (lo >= n) break;
         size_t len = std::min(per, n - lo);
-        if (src) pool.emplace_back([=] { memcpy(stage[b] + lo, src + off + lo, len); });
-        else pool.emplace_back([=, &readOk] {
+        if (src) pool.emplace_back([len, at = stage[b] + lo, from = src + off + lo] { memcpy(at, from, len); });
+        else pool.emplace_back([fd, len, at = stage[b] + lo, from = off + lo, &readOk] {
           for (size_t got = 0; got < len;) {
-            ssize_t r = pread(s.fd, stage[b] + lo + got, len - got, (off_t)(off + lo + got));
+            ssize_t r = pread(fd, at + got, len - got, (off_t)(from + got));
             if (r <= 0) { readOk = false; return; }
             got += (size_t)r;
           }
