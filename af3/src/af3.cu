@@ -879,8 +879,31 @@ static int foldMain(int argc, char** argv) {
   // crossover not measured, ~1,700 (their geometric middle); over NVLink (~60 GB/s) the split trunk wins at 988 already.
   const size_t nRuns = seedList.size() * samples;
   const size_t batchRuns = std::max<size_t>(samples, 10);
+  bool replicaMsaRoom = true;
+#if LF_FOLD_FITS_V2
+  // makeTrunk reserves the whole native pool on every rank even on passes drawing very few rows.
+  // Only the pair is split. Count a lower bound on simultaneous arrays, before timing the link.
+  if (mg::WORLD > 1 && MSA_DRAW != "prefix" && M.flag("trunk.dialect.msaNativeSample") &&
+      M.meta("batch.numMsa", 0) >= 1024 && M.meta("batch.sequences") > 1024) {
+    size_t f, t; deviceMemInfo(&f, &t);
+    for (auto& [name, slot] : SCRATCH) f += slot.second;
+    const size_t least = mg::minOverRanks(f);
+    const int rows = (int)M.meta("batch.sequences");
+    const double channels = M.meta("trunk.embedder.msaChannels") + 3.0 + (M.meta("batch.msaPairedBits", 0) > 0);
+    const double common = (double)rows * tokens * channels * 4 + (double)tokens * tokens * 4;  // incl. pairMask
+    const double pairRow = (double)tokens * pairCh * 2;     // at least bf16
+    const double shard = common + sh::maxStored(tokens) * pairRow;
+    if (shard > least) {
+      if (mg::RANK == 0)
+        fprintf(stderr, "%d tokens with %d MSA rows need at least %.2f GB per GPU even sharded, %.2f GB available "
+                "on the smallest rank - try --max-msa below 1024\n", tokens, rows, shard / 1e9, least / 1e9);
+      return 1;
+    }
+    replicaMsaRoom = common + tokens * pairRow <= least;
+  }
+#endif
   bool repl = false;
-  if (mg::WORLD > 1 && nRuns > 1 && nRuns <= batchRuns) {
+  if (mg::WORLD > 1 && replicaMsaRoom && nRuns > 1 && nRuns <= batchRuns) {
     const int Cp = (int)M.meta("trunk.embedder.pairChannels");
     if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, pairStays16(tokens, Cp, fast, keep16), true))) {
       const double rate = mg::pushRate();
@@ -890,7 +913,8 @@ static int foldMain(int argc, char** argv) {
     }
   }
   if (repl) sh::ON = false;
-  if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairKeeps16)) return 1;
+  // Replication needs a whole trunk on every rank. Agree before any rank moves on.
+  if (!(mg::WORLD > 1 && sh::ON) && !mg::minOverRanks(foldFits(tokens, pairCh, pairKeeps16))) return 1;
   // (an input featurised for another model has none of the structural tokens OpenDDE folds on past its trunk)
   if (M.flag("trunk.dialect.structuralTokens") && !embeddingsOnly) {
     if (!M.has("sbatch.tokens")) {
@@ -931,13 +955,13 @@ static int foldMain(int argc, char** argv) {
   const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
     mg::minOverRanks(foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
                      wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels")));
-  // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
-  // where that pair would not fit one GPU)
+  // Only rank 0 allocates the gathered pair in pairOntoRank0. All peers leave before the head.
   const bool confOnRank0 = mg::WORLD > 1 && sh::ON && !confidenceShardable();
-  if (confOnRank0 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                               pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true)) {
-    fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit one GPU\n", tokens);
-    return 1;
+  if (confOnRank0) {
+    const bool fits = mg::RANK != 0 || foldFits(tokens, pairCh, pairStays16(tokens, pairCh, fast, keep16), true);
+    if (!fits)
+      fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit GPU 0\n", tokens);
+    if (!mg::minOverRanks(fits)) return 1;
   }
   if (mg::WORLD > 1 && sh::ON) {
     // The other ranks leave after one batch, even when each takes a whole pair for the sampler.
