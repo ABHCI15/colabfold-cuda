@@ -276,11 +276,12 @@ static void writeStructure(const std::string& dir, const std::string& path, cons
 // PAE or pTM, because the checkpoint has no confidence head; they are null, not invented
 static void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
   std::ifstream in(dir + "/confidence.template.json");
-  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)\n", dir.c_str()); lfExit(1); }
+  // (lfFailJob, as the pdb.template beside it in sampler.cuh: foldInput's catch frees the job and the server stays up)
+  if (!in) lfFailJob("no " + dir + "/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)");
   Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
   std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
   const int n = (int)order.size();
-  if (n != T) { fprintf(stderr, "confidence.template.json names %d tokens of %d\n", n, T); lfExit(1); }
+  if (n != T) lfFailJob("confidence.template.json names " + std::to_string(n) + " tokens of " + std::to_string(T));
   std::vector<float> c((size_t)n * n);
   for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) c[(size_t)i * n + k] = contacts[(size_t)order[i] * T + order[k]];
   const std::string stem = stemOf(pdb);
