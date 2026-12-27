@@ -4335,11 +4335,12 @@ inline bool use(int T, int K, int Hd) {
 inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, int permMode = 0, int drop = 0, int trOv = -1, int covB = -1) {
   const int tr = covTrim("dtu.", covB, K, trOv >= 0 ? trOv : w8TrimDiff());
   if (trOv < 0) if (const int lt = w8TrimDiffPrimeLate(tr); lt >= 0) (void)packUpW8(w, K, Hd, parts, permMode, drop, lt, covB);
-  static LF_TLS std::map<std::tuple<const half*, int, int>, std::pair<uint8_t*, float>> cache;
+  static LF_TLS std::map<std::tuple<const half*, int, int, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
   const int mode = (parts == 2 && (permMode == 2 || permMode == 4)) ? 2 : (parts == 2 && permMode == 3) ? 3 : 0;
-  auto& w8 = cache[std::make_tuple(w, parts * 4 + mode, drop * 4 + tr)];
+  const int cvKey = covHas("dtu.", covB, K) ? covB : -1;
+  auto& w8 = cache[std::make_tuple(w, parts * 4 + mode, drop * 4 + tr, cvKey)];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);

@@ -2861,6 +2861,16 @@ inline bool pTrim16On(int n) {
   static const bool on = !(getenv("AF3_PTRIM16") && !atoi(getenv("AF3_PTRIM16")));
   return on && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
+// (#1163) 8a2 QKV8 analytic scaled truncation on E4M3 Q/K/V at toutGin90K / goutgGin90K (1-op mask + hoisted prescale):
+// mode 1 (default): Q=E4M1 (1.14x & 0xfc), K=E4M2 (1.045x & 0xfe), V=E4M0 (1.33x & 0xf8);
+// mode 2: Q=E4M1, K=E4M2, V=E4M1 (1.14x & 0xfc); mode 3: Q=E4M1, K=E4M1, V=E4M1; mode 0: off.
+// Per-row raw nonfinite check on sa/va/invA routes NaN/Inf to pvOvf so truncation cannot hide invalid inputs.
+inline uint8_t kvRnd8Mode(int n) {
+  static const int mode = getenv("AF3_KVRND8") ? std::clamp(atoi(getenv("AF3_KVRND8")), 0, 3) : 1;
+  static const int minL = getenv("AF3_KVRND8_MIN") ? atoi(getenv("AF3_KVRND8_MIN")) : 577;
+  static const bool pvOff = (getenv("AF3_FL_PV_HACC") && !atoi(getenv("AF3_FL_PV_HACC")));
+  return (mode > 0 && !pvOff && n >= minL && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? (uint8_t)mode : 0u;
+}
 template <int T>
 __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
   if constexpr (T <= 0) return w;
@@ -2977,8 +2987,10 @@ inline const half* covRound(CovTmp& tmp, const char* site, int b, const half* w,
       const float* l = L + (size_t)o[j] * R; double den = D[o[j]];
       for (int r = 0; r < R; ++r) { v[r] = 0.; for (int c = 0; c < R; ++c) v[r] += P[r * R + c] * l[c]; }
       for (int r = 0; r < R; ++r) den += l[r] * v[r];
-      for (int r = 0; r < R; ++r) for (int c = 0; c < R; ++c) P[r * R + c] -= v[r] * v[c] / den;
-      ho[j] = o[j]; for (int r = 0; r < R; ++r) { hL[(size_t)j * R + r] = l[r]; hG[(size_t)j * R + r] = (float)(v[r] / den); }      // (P after the update times l / D = v / den)
+      if (den > 0.) {
+        for (int r = 0; r < R; ++r) for (int c = 0; c < R; ++c) P[r * R + c] -= v[r] * v[c] / den;
+      }
+      ho[j] = o[j]; for (int r = 0; r < R; ++r) { hL[(size_t)j * R + r] = l[r]; hG[(size_t)j * R + r] = den > 0. ? (float)(v[r] / den) : 0.f; }      // (P after the update times l / D = v / den)
     }
     CK(cudaMalloc(&s.dev, h.size())); CK(cudaMemcpy(s.dev, h.data(), h.size(), cudaMemcpyHostToDevice));
   }

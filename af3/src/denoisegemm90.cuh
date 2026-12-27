@@ -5459,18 +5459,14 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       for (int s = 0; s < ST; ++s) mbar_init(bars + ST + s, 4 * NW);
     }
     fence_barrier_init();
-    if constexpr (NW == 1) {
-      constexpr int PRE_W = 2;
+    // (#1167: pre-stage more W chunks before PDL_WAIT for L=200 NW==1 OUT/DOWN (4) and NW==2 BLK QKV (2); bit-exact)
+    constexpr int PRE_W = (NW == 1) ? ((ST < 4) ? ST : 4) : ((NW == 2 && BLK && ST >= 2) ? 2 : 1);
 #pragma unroll
-      for (int s = 0; s < PRE_W; ++s) {
-        if (s < nch) {
-          mbar_expect(bars + s, SB);
-          loadB(s, s);
-        }
+    for (int s = 0; s < PRE_W; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        loadB(s, s);
       }
-    } else if (nch > 0) {
-      mbar_expect(bars + 0, SB);
-      loadB(0, 0);
     }
   }
   // (claude #540: QK8's q bias is a fold constant: the Q column tiles stage their BN floats in smem behind the barriers
@@ -5509,29 +5505,17 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     if (qbStage) reinterpret_cast<float2*>(sQb)[tid] = make_float2(__fmul_rn(qbPre.x, p.qkS), __fmul_rn(qbPre.y, p.qkS));
   }
   if (tid == 0) {
-    if (nch > 0) loadA(0, 0);
-    if constexpr (NW == 1) {
-      constexpr int PRE_W = 2;
+    constexpr int PRE_W = (NW == 1) ? ((ST < 4) ? ST : 4) : ((NW == 2 && BLK && ST >= 2) ? 2 : 1);
 #pragma unroll
-      for (int s = 1; s < PRE_W; ++s) {
-        if (s < nch) loadA(s, s);
-      }
+    for (int s = 0; s < PRE_W; ++s) {
+      if (s < nch) loadA(s, s);
+    }
 #pragma unroll
-      for (int s = PRE_W; s < ST; ++s) {
-        if (s < nch) {
-          mbar_expect(bars + s, SB);
-          loadB(s, s);
-          loadA(s, s);
-        }
-      }
-    } else {
-#pragma unroll
-      for (int s = 1; s < ST; ++s) {
-        if (s < nch) {
-          mbar_expect(bars + s, SB);
-          loadB(s, s);
-          loadA(s, s);
-        }
+    for (int s = PRE_W; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        loadB(s, s);
+        loadA(s, s);
       }
     }
   }

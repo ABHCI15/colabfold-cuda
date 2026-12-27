@@ -87,6 +87,7 @@ struct ParamsGG {
   int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
   CUtensorMap mv8t;
   bool q8_16 = false;   // (#1122 BIO-RAT Q8E4: store pre-scaled 16a2 Q in E4M3, decoded to FP16 in flash90)
+  uint8_t kvrnd8 = 0;   // (#1163: 8a2 QKV8 analytic scaled truncation: 0=off, 1=q1k2v0, 2=q1k2v1, 3=q1k1v1)
   unsigned* pvOvf = nullptr;
 };
 
@@ -924,6 +925,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const float mxB = eqB ? 0.25f : fmaxf(fmaxf(fabsf(fmaf(xMaxB, i1, mi1)), fabsf(fmaf(xMinB, i1, mi1))), 1e-6f);
       const float scA = 127.f / mxA, scB = 127.f / mxB;
       const float invA = mxA * (1.f / 127.f), invB = mxB * (1.f / 127.f);
+      if (p.kvrnd8 && q == 0 && p.pvOvf) {
+        const bool liveA = (EDGE && isEdge) ? (ar + (rl >> 4) < p.n && b0 + (rl & 15) < p.n) : (b0 + rl < p.n);
+        const bool liveB = (EDGE && isEdge) ? (ar + ((rl + 8) >> 4) < p.n && b0 + ((rl + 8) & 15) < p.n) : (b0 + rl + 8 < p.n);
+        if ((liveA && (!isfinite(s0) || !isfinite(v0) || !isfinite(invA))) ||
+            (liveB && (!isfinite(s1) || !isfinite(v1) || !isfinite(invB))))
+          atomicExch(p.pvOvf, 1u);
+      }
       const float rAs = eqA ? 0.f : (i0 * scA), mAs = eqA ? 127.f : (mi0 * scA);
       const float rBs = eqB ? 0.f : (i1 * scB), mBs = eqB ? 127.f : (mi1 * scB);
       uint32_t ax8[4][4];
@@ -944,7 +952,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           barSync(1 + cw);
         }
         if constexpr (blk == 0 || blk == 1) {
-          const float mSc = (blk == 1) ? 4.f : p.q8s;
+          const uint8_t kr = p.kvrnd8;
+          const float krSc = (kr == 0u) ? 1.f
+                           : (blk == 0) ? 1.14f
+                                        : (kr == 3u ? 1.14f : 1.045f);
+          const uint16_t krMask = (kr == 0u) ? (uint16_t)0xffffu
+                                : (blk == 0) ? (uint16_t)0xfcfcu
+                                             : (kr == 3u ? (uint16_t)0xfcfcu : (uint16_t)0xfefeu);
+          const float mSc = ((blk == 1) ? 4.f : p.q8s) * krSc;
           const float sA0 = invA * (sQkvSc[4 * blk + 0] * mSc), sB0 = invB * (sQkvSc[4 * blk + 0] * mSc);
           const float sA1 = invA * (sQkvSc[4 * blk + 1] * mSc), sB1 = invB * (sQkvSc[4 * blk + 1] * mSc);
           const float sA2 = invA * (sQkvSc[4 * blk + 2] * mSc), sB2 = invB * (sQkvSc[4 * blk + 2] * mSc);
@@ -963,6 +978,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               uint16_t e0, e1;
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+              e0 &= krMask; e1 &= krMask;
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
             }
@@ -1013,6 +1029,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               uint16_t e0, e1;
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+              e0 &= krMask; e1 &= krMask;
               *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
               *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
             }
@@ -1034,11 +1051,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           // blk == 2 (V): v8Direct 1-PRMT 0x5140 + stmatrix.x4.trans; else f16 V fallback
           const bool v8Direct = !EDGE && (p.v8t && p.v8only);
           if (v8Direct) {
+            const uint8_t kr = p.kvrnd8;
+            const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u ? 1.33f : 1.14f));
+            const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
             const uint32_t ysA = su(Ys);
 #pragma unroll
             for (int grp = 0; grp < 4; ++grp) {
-              const float sA = invA * (sQkvSc[8 + grp] * 0.0625f);
-              const float sB = invB * (sQkvSc[8 + grp] * 0.0625f);
+              const float sA = invA * (sQkvSc[8 + grp] * vSc);
+              const float sB = invB * (sQkvSc[8 + grp] * vSc);
               uint32_t rg[4];
 #pragma unroll
               for (int ii = 0; ii < 4; ++ii) {
@@ -1046,7 +1066,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 uint16_t eA, eB;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
-                rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u);
+                rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
               }
               const uint32_t c = (uint32_t)(32 * grp + lane);
               asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
@@ -2265,6 +2285,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                          { (uint64_t)C, (uint64_t)384 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.wbKm = reinterpret_cast<const half*>(qs8.wB);
     p.gmQ  = qs8.dSc;
+    p.kvrnd8 = kvRnd8Mode(n);
+    if (p.kvrnd8) p.pvOvf = fl90::pvOvfPtr();
     return true;
   };
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
