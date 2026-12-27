@@ -6898,7 +6898,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // and 200.7 -> 177.9 at 512 with both; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level; folds byte-identical)
   const int forkOn = LF_AF3_FORK == 2 && hopperKernels() ? 3 : LF_AF3_FORK;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  // Form 2 needs the side stream only for noResidual blocks or the SM120 sample split.
+  const bool wantSide = (forkOn & 1) || ((forkOn & 2) && (ccOf() == 120 || M.flag("diffusion.transformer.noResidual")));
+  const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
