@@ -2826,7 +2826,14 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
   *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
 #endif
 }
-// flash8's one barrier a tile and staged 16-byte epilogue: sm_120 only (an L40S's trunk was 0.5-1% slower with the epilogue)
+// On small Ada GPUs the non-SPEC 4x1 path also runs in --approx. Four prepacked heads fit
+// 32-bit offsets below 1024 tokens. Make the head the low two bits of blockIdx.y so this
+// form has no runtime division, and reuse the sm_120 copy schedule and final tile.
+#ifndef LF_F8_SMALL_SM89
+#define LF_F8_SMALL_SM89 0
+#endif
+// flash8's one barrier per tile and staged 16-byte epilogue are standard on sm_120.
+// Keep the L40S on its original epilogue (the staged one slowed the trunk by 0.5-1%).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 #define F8_STAGED 1
 #else
@@ -2842,10 +2849,18 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_LAST
 #define F8_LAST 1
-#define F8_ISLAST last
-#define F8_PAD(key) (last && (key) >= live)                         // (from this key on the tile is padding)
 #else
 #define F8_LAST 0
+#endif
+#if LF_F8_SMALL_SM89 && LF_FP8_DEVICE && LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 890
+#define F8_SMALL_DEVICE 1
+#else
+#define F8_SMALL_DEVICE 0
+#endif
+#if F8_LAST || F8_SMALL_DEVICE
+#define F8_ISLAST last
+#define F8_PAD(key) (TAIL && last && (key) >= live)
+#else
 #define F8_ISLAST (tile == tiles - 1)
 #define F8_PAD(key) false
 #endif
@@ -2893,11 +2908,17 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #define F8_LINES_DEVICE 0
 #endif
 // one block: at(rg, h, qt, rl) gives its head, query tile (of 64) and the grid row of its row group rg
-template <int WARPS, int BK, int MT, int RR, bool SPEC, bool NOGATE, bool LINES, class At>
+template <int WARPS, int BK, int MT, int RR, bool SPEC, bool NOGATE, bool LINES, bool SMALL = false, class At>
 __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
     int heads, size_t rows, float scale, const float* __restrict__ qBias, bool q8) {
 #if LF_FP8_DEVICE
+  static_assert(!SMALL || (WARPS == 4 && BK == 64 && MT == 1 && RR == 3 && !SPEC && !NOGATE && !LINES));
+  constexpr bool STAGED = F8_STAGED || SMALL;
+#if F8_LAST || F8_SMALL_DEVICE
+  constexpr bool TAIL = F8_LAST || SMALL;
+#endif
+  using Offset = std::conditional_t<SMALL, unsigned, size_t>;
   constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
   constexpr int KROW = D, VROW = BK;                                  // bytes: a key's row, a dim's row of the tile
   constexpr int KT = BK * KROW, VT = D * VROW;                        // a tile's K and V bytes, per grid row
@@ -2905,7 +2926,7 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
   extern __shared__ __align__(16) unsigned char smem[];
   const int rg = (int)threadIdx.x / NTR, tr = (int)threadIdx.x % NTR;
   const int warp = tr >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  int h; unsigned qt; size_t rl; at(rg, h, qt, rl);
+  int h; unsigned qt; Offset rl; at(rg, h, qt, rl);
   const bool live = rl < rows; if (!live) rl = rows - 1;
   const int W = heads * D;
   const int q0 = (int)qt * (WARPS == 6 ? 64 : BQ);
@@ -2916,35 +2937,35 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
   auto kOff = [](int r, int c) { return r * KROW + ((c ^ ((r >> 2) & 1)) << 4); };
   auto vOff = [](int r, int c) { return r * VROW + ((c ^ ((r >> 1) & (BK / 16 - 1))) << 4); };
   const int kStep = LINES ? D : W, vStep = LINES ? D : 1;               // (from a key to the next: K's bytes, V's)
-  const uint8_t* kRow = LINES ? K8 + ((rl * heads + h) * (size_t)D) * NK : K8 + (rl * n) * (size_t)W + h * D;   // + key * kStep
-  const uint8_t* vRow = Vt8 + ((rl * heads + h) * (size_t)D) * NK;      // + dim * NK + key; LINES: + key tile * 64 D + dim * 64
+  const uint8_t* kRow = LINES ? K8 + ((rl * heads + h) * (size_t)D) * NK : K8 + (rl * n) * (Offset)W + h * D;   // + key * kStep
+  const uint8_t* vRow = Vt8 + ((rl * heads + h) * (Offset)D) * NK;      // + dim * NK + key; LINES: + key tile * 64 D + dim * 64
 #if !LF_FLASH8_NOSPILL
-  const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;         // + pos * 4W: q, then (+3W) the gate
+  const half* base = qkvg + (rl * n) * (Offset)(4 * W) + h * D;         // + pos * 4W: q, then (+3W) the gate
   const half* biasHead = bias + (size_t)h * n * biasStride;
 #endif
-#if F8_HOIST
-  constexpr bool HOIST = (WARPS == 4 || WARPS == 6) && BK == 64 && MT == 1;                 // (see LF_F8_HOIST)
+#if F8_HOIST || F8_SMALL_DEVICE
+  constexpr bool HOIST = SMALL || (F8_HOIST && (WARPS == 4 || WARPS == 6) && BK == 64 && MT == 1);
   const int hT = WARPS == 4 ? tr : tr & (BK * 2 - 1);                       // (of six warps two copy bias alone)
   const int hKr = hT >> 1, hKc = hT & 1, hVr = hT / (BK / 16), hVc = hT % (BK / 16);
   const int hQi = (int)threadIdx.x / (BK / 8), hBc = ((int)threadIdx.x % (BK / 8)) * 8;
   const uint32_t hKd = (uint32_t)((size_t)rg * (KT + VT) + kOff(hKr, hKc)), hVd = (uint32_t)((size_t)rg * (KT + VT) + KT + vOff(hVr, hVc));
   const uint32_t hBd = (uint32_t)((size_t)RR * (KT + VT) + (size_t)(hQi * LDB + hBc) * 2);
   const uint8_t* const hKp = kRow + (size_t)hKr * kStep + hKc * 16;   // + j0 * kStep
-  const uint8_t* const hVp = vRow + (size_t)hVr * (LINES ? BK : NK) + hVc * 16;      // + j0 * vStep
+  const uint8_t* const hVp = vRow + (Offset)hVr * (LINES ? BK : NK) + hVc * 16;      // + j0 * vStep
   const bool hB0 = q0 + hQi < n, hB1 = (int)threadIdx.x + NT < BQ * (BK / 8) && q0 + hQi + NT / (BK / 8) < n;
-  const half* const hBp = bias + ((size_t)h * n + q0 + hQi) * biasStride + hBc;   // + j0 (+ NT / 8 rows for the second)
+  const half* const hBp = bias + ((Offset)h * n + q0 + hQi) * biasStride + hBc;   // + j0 (+ NT / 8 rows for the second)
 #else
   constexpr bool HOIST = false;
 #endif
   auto issue = [&](int j0, int st) {
-#if F8_HOIST
+#if F8_HOIST || F8_SMALL_DEVICE
     if constexpr (HOIST) {
       static_assert(BK * 2 <= NTR && D * (BK / 16) == BK * 2 && BQ * (BK / 8) >= NT && BQ * (BK / 8) <= 2 * NT, "one K and one V chunk a thread, one or two of bias");
       uint8_t* S = smem + st * STAGE;
       const bool kOk = j0 + hKr < n, bOk = j0 + hBc < n;
       if (WARPS == 4 || tr < BK * 2) {
-        cpAsync16(S + hKd, kOk ? hKp + (size_t)j0 * kStep : kRow + hKc * 16, kOk);
-        cpAsync16(S + hVd, hVp + (size_t)j0 * vStep, true);
+        cpAsync16(S + hKd, kOk ? hKp + (Offset)j0 * kStep : kRow + hKc * 16, kOk);
+        cpAsync16(S + hVd, hVp + (Offset)j0 * vStep, true);
       }
       cpAsync16(S + hBd, hB0 && bOk ? hBp + j0 : bias, hB0 && bOk);
       if ((int)threadIdx.x + NT < BQ * (BK / 8))
@@ -2984,10 +3005,10 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
     if (i >= n) return 0u;
 #if LF_GRID_Q8_DEVICE
     if constexpr (LINES) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg) + (rl * n + i) * (size_t)W + h * D + e);
-    if (q8) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * (size_t)(4 * W)) + h * D + e);
+    if (q8) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * (Offset)(4 * W)) + h * D + e);
 #endif
 #if LF_FLASH8_NOSPILL
-    const half* qBase = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
+    const half* qBase = qkvg + (rl * n) * (Offset)(4 * W) + h * D;
     const half* p = qBase + (size_t)i * (4 * W) + e;
 #else
     const half* p = base + (size_t)i * (4 * W) + e;
@@ -3013,22 +3034,22 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
   const int tiles = (n + BK - 1) / BK;
   issue(0, 0);
-#if F8_LAST
+#if F8_LAST || F8_SMALL_DEVICE
   auto body = [&](const int tile, const bool last) {
     const int live = n - tile * BK;                                    // (the last tile's real keys)
 #else
   for (int tile = 0; tile < tiles; ++tile) {
 #endif
     int st = tile & 1;
-#if F8_STAGED
-    // (one barrier a tile: past it every warp is done with the tile before, so its stage can take the next one)
-    cpWait<0>();
-    __syncthreads();
-    if constexpr (!(HOIST && SPEC)) { if (HOIST ? !F8_ISLAST : tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1); }
-#else
-    if (tile + 1 < tiles) { issue((tile + 1) * BK, st ^ 1); cpWait<1>(); } else cpWait<0>();
-    __syncthreads();
-#endif
+    if constexpr (STAGED) {
+      // (one barrier a tile: past it every warp is done with the tile before, so its stage can take the next one)
+      cpWait<0>();
+      __syncthreads();
+      if constexpr (!(HOIST && SPEC)) { if (HOIST ? !F8_ISLAST : tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1); }
+    } else {
+      if (tile + 1 < tiles) { issue((tile + 1) * BK, st ^ 1); cpWait<1>(); } else cpWait<0>();
+      __syncthreads();
+    }
     const uint8_t* Ks = Kst(st); const uint8_t* Vs = Vst(st); const half* Bs = Bst(st);
     uint32_t sh[MT][BK / 8][2];                                        // the scores, starting from the bias
 #pragma unroll
@@ -3054,16 +3075,10 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
     for (int nt = 0; nt < BK / 8; nt += 2) {
       uint32_t kb[4];
       int qm = lane >> 3, key = nt * 8 + (qm >> 1) * 8 + (lane & 7);
-#if F8_LAST
-      if (last && nt * 8 >= live) continue;                            // (padding: K is zero and the score -inf already)
+      if (F8_PAD(nt * 8)) continue;                            // (padding: K is zero and the score -inf already)
       ldsm4(kb, Ks + kOff(key, qm & 1));
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); if (!last || (nt + 1) * 8 < live) mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
-#else
-      ldsm4(kb, Ks + kOff(key, qm & 1));
-#pragma unroll
-      for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
-#endif
+      for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); if (!F8_PAD((nt + 1) * 8)) mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
     }
     // the running max (rounded to f16, as the f16 kernel's), the rescale; P = 2^(s - (m - 8))
     // SPEC (flashGrid2R's speculative softmax): a tile whose rows stay within 0.5 of the warp's running maximum keeps it -
@@ -3168,99 +3183,114 @@ __device__ __forceinline__ void flash8Unit(const At& at, const half* __restrict_
       }
     }
 #endif
-#if !F8_STAGED
-    __syncthreads();
-#endif
-#if F8_LAST
+    if constexpr (!STAGED) __syncthreads();
+#if F8_LAST || F8_SMALL_DEVICE
   };
-  for (int tile = 0; tile < tiles - 1; ++tile) body(tile, false);
-  body(tiles - 1, true);
+  if constexpr (TAIL) {
+    for (int tile = 0; tile < tiles - 1; ++tile) body(tile, false);
+    body(tiles - 1, true);
+  } else {
+    for (int tile = 0; tile < tiles; ++tile) body(tile, tile == tiles - 1);
+  }
 #else
   }
 #endif
 #if LF_FLASH8_NOSPILL
-  const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
+  const half* base = qkvg + (rl * n) * (Offset)(4 * W) + h * D;
 #endif
-#if F8_STAGED
-  __syncthreads();
-  // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
-  // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
-  constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
-  static_assert((size_t)WARPS * RR * EW <= 2 * STAGE, "the staged rows fit the stages' memory");
-  uint8_t* Es = smem + (size_t)(threadIdx.x >> 5) * EW;
+  if constexpr (STAGED) {
+    __syncthreads();
+    // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
+    // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
+    constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
+    static_assert((size_t)WARPS * RR * EW <= 2 * STAGE, "the staged rows fit the stages' memory");
+    uint8_t* Es = smem + (size_t)(threadIdx.x >> 5) * EW;
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt) {
-    float l0 = lsum[mt][0], l1 = lsum[mt][LF_FLASH8_NOSPILL ? 1 : 2];
+    for (int mt = 0; mt < MT; ++mt) {
+      float l0 = lsum[mt][0], l1 = lsum[mt][LF_FLASH8_NOSPILL ? 1 : 2];
 #pragma unroll
-    for (int et = 0; et < D / 8; ++et) {
-      int e = et * 8 + tig * 2;
-      *reinterpret_cast<float2*>(Es + g * ES + e * 4) = make_float2(o[mt][et][0] / l0, o[mt][et][1] / l0);
-      *reinterpret_cast<float2*>(Es + (g + 8) * ES + e * 4) = make_float2(o[mt][et][2] / l1, o[mt][et][3] / l1);
-    }
-    __syncwarp();
+      for (int et = 0; et < D / 8; ++et) {
+        int e = et * 8 + tig * 2;
+        *reinterpret_cast<float2*>(Es + g * ES + e * 4) = make_float2(o[mt][et][0] / l0, o[mt][et][1] / l0);
+        *reinterpret_cast<float2*>(Es + (g + 8) * ES + e * 4) = make_float2(o[mt][et][2] / l1, o[mt][et][3] / l1);
+      }
+      __syncwarp();
 #pragma unroll
-    for (int u = lane; u < 16 * (D / 8); u += 32) {
-      const int r = u / (D / 8), e = u % (D / 8) * 8, i = q0 + warp * 16 * MT + mt * 16 + r;
-      if (!live || i >= n) continue;
-      const float4* v = reinterpret_cast<const float4*>(Es + r * ES + e * 4);
+      for (int u = lane; u < 16 * (D / 8); u += 32) {
+        const int r = u / (D / 8), e = u % (D / 8) * 8, i = q0 + warp * 16 * MT + mt * 16 + r;
+        if (!live || i >= n) continue;
+        const float4* v = reinterpret_cast<const float4*>(Es + r * ES + e * 4);
 #if LF_GATE_OUT_SM12
-      if constexpr (NOGATE) {
+        if constexpr (NOGATE) {
+          const float4 v0 = v[0], v1 = v[1];
+          auto pk = [](float x, float y) -> uint32_t { half2 z = __floats2half2_rn(x, y); return *reinterpret_cast<uint32_t*>(&z); };
+          *reinterpret_cast<uint4*>(out + (rl * n + i) * (Offset)W + h * D + e) =
+            make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
+          continue;
+        }
+#endif
+        const uint4 gt = *reinterpret_cast<const uint4*>(base + (Offset)i * (4 * W) + 3 * W + e);
+        auto gated = [](float x, float y, uint32_t f) -> uint32_t {
+          float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
+          half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
+          return *reinterpret_cast<uint32_t*>(&z);
+        };
         const float4 v0 = v[0], v1 = v[1];
-        auto pk = [](float x, float y) -> uint32_t { half2 z = __floats2half2_rn(x, y); return *reinterpret_cast<uint32_t*>(&z); };
-        *reinterpret_cast<uint4*>(out + (rl * n + i) * (size_t)W + h * D + e) =
-          make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
-        continue;
+        *reinterpret_cast<uint4*>(out + (rl * n + i) * (Offset)W + h * D + e) =
+          make_uint4(gated(v0.x, v0.y, gt.x), gated(v0.z, v0.w, gt.y), gated(v1.x, v1.y, gt.z), gated(v1.z, v1.w, gt.w));
       }
-#endif
-      const uint4 gt = *reinterpret_cast<const uint4*>(base + (size_t)i * (4 * W) + 3 * W + e);
-      auto gated = [](float x, float y, uint32_t f) -> uint32_t {
-        float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
-        half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
-        return *reinterpret_cast<uint32_t*>(&z);
-      };
-      const float4 v0 = v[0], v1 = v[1];
-      *reinterpret_cast<uint4*>(out + (rl * n + i) * (size_t)W + h * D + e) =
-        make_uint4(gated(v0.x, v0.y, gt.x), gated(v0.z, v0.w, gt.y), gated(v1.x, v1.y, gt.z), gated(v1.z, v1.w, gt.w));
+      __syncwarp();
     }
-    __syncwarp();
-  }
-#else
-  // out = O / l * sigmoid(gate)
+  } else {
+    // out = O / l * sigmoid(gate)
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt) {
-    int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
+    for (int mt = 0; mt < MT; ++mt) {
+      int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
 #if LF_FLASH8_NOSPILL
-    float l0 = lsum[mt][0], l1 = lsum[mt][1];
+      float l0 = lsum[mt][0], l1 = lsum[mt][1];
 #else
-    float l0 = lsum[mt][0], l1 = lsum[mt][2];
+      float l0 = lsum[mt][0], l1 = lsum[mt][2];
 #endif
 #pragma unroll
-    for (int et = 0; et < D / 8; ++et) {
-      int e = et * 8 + tig * 2;
+      for (int et = 0; et < D / 8; ++et) {
+        int e = et * 8 + tig * 2;
 #if LF_GATE_OUT_SM12
-      if constexpr (NOGATE) {
-        if (live && i0 < n)
-          *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][0] / l0, o[mt][et][1] / l0);
-        if (live && i1 < n)
-          *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][2] / l1, o[mt][et][3] / l1);
-        continue;
-      }
+        if constexpr (NOGATE) {
+          if (live && i0 < n)
+            *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][0] / l0, o[mt][et][1] / l0);
+          if (live && i1 < n)
+            *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][2] / l1, o[mt][et][3] / l1);
+          continue;
+        }
 #endif
-      if (live && i0 < n) {
-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
-      }
-      if (live && i1 < n) {
-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+        if (live && i0 < n) {
+          float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
+          *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
+            __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+        }
+        if (live && i1 < n) {
+          float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
+          *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
+            __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+        }
       }
     }
   }
-#endif
 #endif
 }
+#undef F8_PAD
+#if LF_F8_SMALL_SM89
+// The small Ada form uses interleaved Q and gate values, independent of Blackwell's LINES layouts.
+__global__ void __launch_bounds__(384, 2) flash8Small89(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
+    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK, size_t rows) {
+#if F8_SMALL_DEVICE
+  auto at = [](int rg, int& h, unsigned& qt, unsigned& rl) {
+    h = blockIdx.y & 3; qt = blockIdx.x; rl = (blockIdx.y >> 2) * 3 + rg;
+  };
+  flash8Unit<4, 64, 1, 3, false, false, false, true>(at, qkvg, K8, Vt8, bias, biasStride, out, n, NK, 4, rows, 0.f, nullptr, true);
+#endif
+}
+#endif
 #if LF_GATE_OUT_SM12
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false, bool NOGATE = false, bool LINES = false>     // (NOGATE: go12's, O / l ungated)
 #else
@@ -3828,6 +3858,18 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
       flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
       return;
     }
+#if LF_F8_SMALL_SM89
+    // Four 128-channel planes of n * rows half values, NK <= 1024, bias at most four padded squares.
+    if constexpr (WARPS == 4) {
+      if (q8 && heads == 4 && n > 0 && n < 1024 && rows <= (size_t)n && stride >= n && stride <= 1024 &&
+          ccOf() == 89 && gemm16Sms() <= 70) {
+        static LF_TLS bool attrSmall = false;
+        if (!attrSmall) { smemAttr(flash8Small89, bytes); attrSmall = true; }
+        flash8Small89<<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, rows);
+        return;
+      }
+    }
+#endif
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
     flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
