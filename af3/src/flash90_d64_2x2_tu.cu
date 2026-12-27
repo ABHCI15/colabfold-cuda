@@ -211,7 +211,11 @@ FL90_DEVI float2 e4pair(uint32_t u16) {
 }
 #endif
 
-template <bool F8, bool HACCQ, int LAST>
+#ifndef LF_FL64_2X2_ROT
+#define LF_FL64_2X2_ROT 1
+#endif
+
+template <bool F8, bool HACCQ, int LAST, bool ROT = false>
 __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<F8>;
@@ -239,8 +243,10 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
   auto itemAt = [&](int k, int& q0, int& row0, int& h, int& kind) -> bool {
     const int item = (int)blockIdx.x + k * G;
     if (item >= total) return false;
-    const int qi = item % nq, grp = item / nq;
+    const int grp = item / nq;
     const int sg = grp / heads; h = grp - sg * heads;
+    int qi = item - grp * nq;
+    if constexpr (ROT) qi = (qi + sg) % nq;
     row0 = 2 * sg; q0 = 2 * qi * BQ;
     kind = min(2, qt - 2 * qi);
     return true;
@@ -489,17 +495,15 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 #endif
 }
 
-template <bool F8, bool HACCQ, int LAST>
-static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
-  auto kernel = stream64x2x2K<F8, HACCQ, LAST>;
+template <bool F8, bool HACCQ, int LAST, bool ROT>
+static void launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x2x2K<F8, HACCQ, LAST, ROT>;
   constexpr size_t SM = Lay<F8>::BYTES;
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64_2x2: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
   };
   static thread_local bool ready = false;
   if (!ready) { check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM), "cudaFuncSetAttribute"); ready = true; }
-  const int qt = (p.n + BQ - 1) / BQ, nq = (qt + 1) / 2, rg = (p.rows + 1) / 2;
-  const unsigned grid = (unsigned)std::min(rg * p.heads * nq, sms);
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(grid); cfg.blockDim = dim3(640); cfg.dynamicSmemBytes = SM; cfg.stream = stream;
@@ -509,6 +513,20 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
     cfg.attrs = at; cfg.numAttrs = 1;
     check(cudaLaunchKernelEx(&cfg, kernel, p), "cudaLaunchKernelEx");
   } else kernel<<<grid, 640, SM, stream>>>(p);
+}
+
+static inline int gcdInt(int a, int b) {
+  while (b) { int t = a % b; a = b; b = t; }
+  return a;
+}
+
+template <bool F8, bool HACCQ, int LAST>
+static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  const int qt = (p.n + BQ - 1) / BQ, nq = (qt + 1) / 2, rg = (p.rows + 1) / 2;
+  const unsigned grid = (unsigned)std::min(rg * p.heads * nq, sms);
+  const bool rot = LF_FL64_2X2_ROT && ((qt & 1) != 0) && (gcdInt((int)grid, nq) > 1);
+  if (rot) launchOne<F8, HACCQ, LAST, true>(p, grid, stream, usePdl);
+  else     launchOne<F8, HACCQ, LAST, false>(p, grid, stream, usePdl);
 }
 
 }  // namespace d64_2x2
