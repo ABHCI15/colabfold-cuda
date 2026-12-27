@@ -7014,7 +7014,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
-    if (f.graph) CK(cudaGraphExecDestroy(f.graph));
+    if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
     cudaGraph_t g;
     pdlClearPack();
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));

@@ -1947,17 +1947,23 @@ static int foldMain(int argc, char** argv) {
     if (!fastAffinity) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
     printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples (%s)\n", recycles, steps, samples, fast ? "fast" : "float32");
     const int seg2 = (int)M.segs.size();
-    const int code = runInput(1);
+    bool done = false;
+    auto restore = [&] {
+      recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
+      saveEmbeddings = embeddings0; saveDistogram = distogram0;
+      fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
+      inputs = {first}; outs = {firstOut}; out = firstOut;
+      done = affinityDone;
+      affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+    };
+    int code = 0;
+    // (a pass that fails throws in a server: its next job took itself for the second pass of this one, in this one's precision - CODEX)
+    try { code = runInput(1); } catch (...) { restore(); throw; }
     CK(cudaDeviceSynchronize());
     freeTrunk(t);
     CHIRALITY = Chirality{};
     forgetEntries(M.unload(seg2));
-    recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
-    saveEmbeddings = embeddings0; saveDistogram = distogram0;
-    fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
-    inputs = {first}; outs = {firstOut}; out = firstOut;
-    const bool done = affinityDone;
-    affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+    restore();
     if (code) return code;
     if (!done) { fprintf(stderr, "--affinity: the pass gave no affinity\n"); return 1; }
     const std::string ext = cifPath(firstOut) ? ".cif" : ".pdb";
@@ -2082,7 +2088,10 @@ static int foldMain(int argc, char** argv) {
       catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
-      if (code) (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+      if (code) {
+        (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+        NS = 1; affinityFirstX.clear();
+      }
       freeTrunk(t); CHIRALITY = Chirality{};
       if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
