@@ -66,6 +66,7 @@ inline const half* packedSlice(const half* wPtr, int K, int N, int ldw, int colO
     return nullptr;
   }
   packWeightSlice(wPtr, wt, K, N, ldw, colOff, STREAM);
+  if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { CK(lfFree(wt)); CK(e); }   // (never keep a copy that was not made)
   pdlMarkPack();
   cache[key] = wt;
   return wt;
@@ -85,7 +86,9 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < 3 * sms) return false;
   const half* wt = packedSlice(wPtr, K, N, ldw, colOff);
   if (!wt) return false;
-  return launchGemm(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM);
+  const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM);
+  if (ran) CK(cudaGetLastError());
+  return ran;
 }
 
 // Named-weight full projection entry point (used inside diffLinear16F<half> for exact FP16-F32).
@@ -104,7 +107,9 @@ inline bool run(const half* X, half* Y, size_t rows, int K, int N, const std::st
   const half* wPtr = Wh(wName);
   const half* wt = packedSlice(wPtr, K, N, N, 0);
   if (!wt) return false;
-  return launchGemm(X, wt, Y, (int)rows, N, K, N, alpha, STREAM);
+  const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, N, alpha, STREAM);
+  if (ran) CK(cudaGetLastError());
+  return ran;
 }
 
 }  // namespace dtf16_12
