@@ -101,6 +101,15 @@ def cases(q, base, route):
     assert bounds(base, inputs, route) == (inputs, None)
     host, fingerprint = q["stage_dispatch"](inputs, route)
     assert toggle in host and fingerprint == q["stage_dispatch"](base, route)[1]
+    if "fillItemDiv(" in launcher:
+        assert host.count("inline void fillItemDiv(") == 1
+        if route == "flash16x2":
+            for old_arg, new_arg in (("fillItemDiv(ps,", "fillItemDiv(p,"),
+                                     ("trunkPdlMask(false, ps.n)", "trunkPdlMask(false, p.n)"),
+                                     ("SMEM, ps);", "SMEM, p);")):
+                wrong = launcher.replace(old_arg, new_arg, 1)
+                assert wrong != launcher
+                reject(bounds, base, {**base, key: text.replace(launcher, wrong).encode()}, route)
 
     if route in ("flash16x2", "flashd16"):
         reject(bounds, base, trial, route)

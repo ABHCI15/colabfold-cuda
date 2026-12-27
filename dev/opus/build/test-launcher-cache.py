@@ -16,6 +16,18 @@ from unittest.mock import Mock, patch
 HERE = Path(__file__).resolve().parent
 
 
+class FlashLaunchers(unittest.TestCase):
+    def test_short_bias_callers(self):
+        launcher = runpy.run_path(str(HERE / "warp-quick.py"))["FLASH_LAUNCHER"]
+        for last in (16, 32, 48, 64):
+            suffix = f"ILi{last}EEEvRKNS_6ParamsEj"
+            for name in ("12shortBias200", "14shortBias200_8"):
+                with self.subTest(name=name, last=last):
+                    self.assertRegex("_ZN4fl90" + name + suffix, launcher)
+            self.assertNotRegex("_ZN4fl9014shortBias200_9" + suffix, launcher)
+            self.assertNotRegex("_ZN4fl9012shortBias200_8" + suffix, launcher)
+
+
 class LauncherCache(unittest.TestCase):
     def test_all_routes(self):
         main = runpy.run_path(str(HERE / "check-launchers.py"))["main"]

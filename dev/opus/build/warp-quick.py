@@ -1001,7 +1001,7 @@ def projection_headers(files, name, src, kernel_name):
 
 
 FLASH_LAUNCHER = re.compile(
-    r"^(?:_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|10oddQueries|4runR)I"
+    r"^(?:_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|14shortBias200_8|10oddQueries|4runR)I"
     r"|_ZN4fl9015launchQ6FoldCl2ILi2ELi[45]EEEbRKNS_6ParamsEj$"
     r"|_ZN4fl9015fl90Hacc16Cl2OkEi$)"
 )
@@ -2660,6 +2660,8 @@ def flash_expand(files, route):
         + block(s, "inline bool fillSplit16(", "\n}")
         + limit
     )
+    if "fillItemDiv(" in fun_chk:
+        src += block(s, "inline void fillItemDiv(", "\n}")
     if any(k in fun_chk for k in ("flFz(", "flFzMode(", "flFrozen16(", "flFrozen8(")):
         require(
             s.count("constexpr int flFz(") == 1
@@ -4664,8 +4666,14 @@ def flash_bound_change(base, inp, route):
         require(before == after, "Use a fresh split to change block size with BS83")
         launcher, found = re.subn(flash_bs83_call(launcher), "", launcher)
         require(found == 1, "Unknown BS83 block size")
-    call = flash_kernel_call(launcher, route.startswith("flash8"), "p" if fixed else "ps")
-    arg = "p4?" if route == "flashd16" else "p" if fixed else "ps"
+    params = "p" if fixed else "ps"
+    if route == "flash16x2" and "inline void fillItemDiv(" in current:
+        # C320 fills a copy. The PDL mask and the launch must use that same copy.
+        require(launcher.count("Params ps = p;") == 1 and launcher.count("fillItemDiv(ps,") == 1,
+                "Unknown 4x2 item map setup")
+        params = "ps"
+    call = flash_kernel_call(launcher, route.startswith("flash8"), params)
+    arg = "p4?" if route == "flashd16" else params
     calls = re.findall(r"(?m)^[ \t]*" + call + r"[^\n;]*?, dim3\((\d+)\), \w+, " + arg + r"\);[ \t]*$", launcher)
     require(calls and set(calls) == {t[1]} and len(calls) == launcher.count("trunkPdlLaunch")
             and "<<<" not in launcher and "pdlLaunch(" not in launcher,
