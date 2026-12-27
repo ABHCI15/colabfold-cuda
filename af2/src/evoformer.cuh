@@ -1023,7 +1023,8 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         const float* trLnS = P(ln + "/scale", blk);
         const float* trLnO = P(ln + "/offset", blk);
 #if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
-        const bool tryFused = coltr90::canRunE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+        const coltr90::E8Plan e8Plan = coltr90::prepareE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+        const bool tryFused = e8Plan.ok;
 #else
         constexpr bool tryFused = false;
 #endif
@@ -1031,7 +1032,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows, tryFused)) {
           colfp8_90::runColAttn(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
 #if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
-          if (tryFused && coltr90::runE8(o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
+          if (tryFused && coltr90::runE8(e8Plan, o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
             transitionDone = true;
             return;
           }

@@ -9,6 +9,9 @@
 #ifndef LF_AF2_COLTR90_E8
 #define LF_AF2_COLTR90_E8 1
 #endif
+#ifndef LF_AF2_COLTR90_PIPE
+#define LF_AF2_COLTR90_PIPE 1
+#endif
 
 // Portable builds can take host registrations from the generic PTX pass.
 // Keep both launch specializations visible in every pass.
@@ -88,25 +91,61 @@ __device__ __forceinline__ void normalize(uint8_t* x, B* res, const Params& p, i
 template <bool E8, bool OE8 = false>
 __device__ __forceinline__ void weights(const Params& p, uint8_t* w, uint64_t* full, uint64_t* empty,
                                         uint64_t* retired) {
+  static_assert(!OE8 || E8);
+  static_assert(I % 128 == 0);
   using namespace msatr90;
   constexpr int slots = E8 ? 4 : 3, width = E8 ? 128 : 64;
   if constexpr (!OE8) barWait(retired, 0);
-#pragma unroll 1
-  for (int i = 0; i < 2 * I / width; ++i) {
-    if constexpr (OE8) {
-      if (i == 2) barWait(retired, 0);
-    }
-    const int s = i % slots;
-    const int ps = OE8 ? ((s + 2) & 3) : s;
-    if (i >= slots) barWait(empty + s, (i / slots - 1) & 1);
-    barExpect(full + s, SLOT);
-    const uint32_t addr = su(w + ps * SLOT);
-    if ((i & 1) == 0) {
+#if LF_AF2_COLTR90_PIPE
+  if constexpr (!E8) {
+    uint32_t idx = 0;
+    const uint32_t sWu = su(w);
+    auto loadW1 = [&](int hc) __attribute__((always_inline)) {
+      const int s = idx % slots;
+      const uint32_t u = idx / slots;
+      ++idx;
+      if (u > 0) barWait(empty + s, (u - 1) & 1);
+      barExpect(full + s, SLOT);
+      const uint32_t addr = sWu + s * SLOT;
 #pragma unroll
       for (int j = 0; j < C / width; ++j)
-        tma3(addr + j * width * 128, &p.w1, full + s, width * j, width * (i / 2));
-    } else {
-      tma3(addr, &p.w2, full + s, width * (i / 2), 0);
+        tma3(addr + j * width * 128, &p.w1, full + s, width * j, width * hc);
+    };
+    auto loadW2 = [&](int hc) __attribute__((always_inline)) {
+      const int s = idx % slots;
+      const uint32_t u = idx / slots;
+      ++idx;
+      if (u > 0) barWait(empty + s, (u - 1) & 1);
+      barExpect(full + s, SLOT);
+      tma3(sWu + s * SLOT, &p.w2, full + s, width * hc, 0);
+    };
+#pragma unroll 1
+    for (int hc = 0; hc < I / width; hc += 2) {
+      loadW1(hc);
+      loadW1(hc + 1);
+      loadW2(hc);
+      loadW2(hc + 1);
+    }
+  } else
+#endif
+  {
+#pragma unroll 1
+    for (int i = 0; i < 2 * I / width; ++i) {
+      if constexpr (OE8) {
+        if (i == 2) barWait(retired, 0);
+      }
+      const int s = i % slots;
+      const int ps = OE8 ? ((s + 2) & 3) : s;
+      if (i >= slots) barWait(empty + s, (i / slots - 1) & 1);
+      barExpect(full + s, SLOT);
+      const uint32_t addr = su(w + ps * SLOT);
+      if ((i & 1) == 0) {
+#pragma unroll
+        for (int j = 0; j < C / width; ++j)
+          tma3(addr + j * width * 128, &p.w1, full + s, width * j, width * (i / 2));
+      } else {
+        tma3(addr, &p.w2, full + s, width * (i / 2), 0);
+      }
     }
   }
 }
@@ -116,15 +155,174 @@ __device__ __forceinline__ void weights(const Params& p, uint8_t* w, uint64_t* f
 template <bool E8, bool OE8 = false>
 __device__ __forceinline__ void transition(const Params& p, uint8_t* x, uint8_t* w, uint64_t* full,
                                            uint64_t* empty, int cw, int lane, float (&out)[128]) {
+  static_assert(!OE8 || E8);
   using namespace msatr90;
   constexpr int slots = E8 ? 4 : 3;
   const int q = lane & 3;
   const uint64_t dx = desc(su(x) + cw * 8192);
-  float a[32];
-  uint32_t h[E8 ? 2 : 4][4];
 #pragma unroll
   for (int e = 0; e < 128; ++e) out[e] = 0.f;
   fenceF(out);
+#if LF_AF2_COLTR90_PIPE
+  const uint32_t sWu = su(w);
+  if constexpr (E8) {
+    float a0[32], a1[32];
+    uint32_t hf8[2][2][4];
+    auto quantHalf = [&](uint32_t (&hf)[2][4], const float (&a)[32], int base) __attribute__((always_inline)) {
+#pragma unroll
+      for (int sl = 0; sl < 2; ++sl) {
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+          const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
+          const float2 u0 = __ldg(reinterpret_cast<const float2*>(p.b1 + base + 8 * c0 + 2 * q));
+          const float2 u1 = __ldg(reinterpret_cast<const float2*>(p.b1 + base + 8 * c1 + 2 * q));
+          const float b0x = u0.x * f8m::MID_SCALE, b0y = u0.y * f8m::MID_SCALE;
+          const float b1x = u1.x * f8m::MID_SCALE, b1y = u1.y * f8m::MID_SCALE;
+          const float r00 = fmaxf(fmaf(a[4 * c0 + 0], p.s1m, b0x), 0.f);
+          const float r01 = fmaxf(fmaf(a[4 * c0 + 1], p.s1m, b0y), 0.f);
+          const float r10 = fmaxf(fmaf(a[4 * c1 + 0], p.s1m, b1x), 0.f);
+          const float r11 = fmaxf(fmaf(a[4 * c1 + 1], p.s1m, b1y), 0.f);
+          const float r20 = fmaxf(fmaf(a[4 * c0 + 2], p.s1m, b0x), 0.f);
+          const float r21 = fmaxf(fmaf(a[4 * c0 + 3], p.s1m, b0y), 0.f);
+          const float r30 = fmaxf(fmaf(a[4 * c1 + 2], p.s1m, b1x), 0.f);
+          const float r31 = fmaxf(fmaf(a[4 * c1 + 3], p.s1m, b1y), 0.f);
+          hf[sl][2 * hh]     = msatr90f8::e8x2(r00, r01) | (msatr90f8::e8x2(r10, r11) << 16);
+          hf[sl][2 * hh + 1] = msatr90f8::e8x2(r20, r21) | (msatr90f8::e8x2(r30, r31) << 16);
+        }
+      }
+    };
+    auto runSlice = [&](int j, auto hasPrevTag) __attribute__((always_inline)) {
+      constexpr bool HAS_PREV = decltype(hasPrevTag)::value;
+      const int idx = 2 * j;
+      const int s1 = idx & 3, s2 = (idx + 1) & 3, sPrev = (idx - 1) & 3;
+      const int ps1 = OE8 ? ((s1 + 2) & 3) : s1, ps2 = OE8 ? ((s2 + 2) & 3) : s2;
+      const uint32_t ph = (uint32_t)(idx >> 2) & 1u;
+      barWait(full + s1, ph);
+      wgFence();
+      msatr90f8::upChainE8_64(a0, dx, desc(sWu + ps1 * SLOT));
+      wgCommit();
+      if constexpr (HAS_PREV) {
+        wgWait1();
+        fenceR4(hf8[1][0]); fenceR4(hf8[1][1]);
+        __syncwarp();
+        if (lane == 0) barArrive(empty + sPrev);
+      }
+      wgFence();
+      msatr90f8::upChainE8_64(a1, dx, desc(sWu + ps1 * SLOT + 8192));
+      wgCommit();
+      wgWait1();
+      fenceF(a0);
+      quantHalf(hf8[0], a0, 128 * j);
+      barWait(full + s2, ph);
+      const uint64_t dw2 = desc(sWu + ps2 * SLOT);
+      const uint32_t lo = (uint32_t)dw2, hi = (uint32_t)(dw2 >> 32);
+      wgFence();
+      msatr90f8::mmaDownE8<0>(out, hf8[0][0], lo, hi);
+      msatr90f8::mmaDownE8<32>(out, hf8[0][1], lo, hi);
+      wgCommit();
+      wgWait1();
+      fenceF(a1);
+      __syncwarp();
+      if (lane == 0) barArrive(empty + s1);
+      quantHalf(hf8[1], a1, 128 * j + 64);
+      wgFence();
+      msatr90f8::mmaDownE8<64>(out, hf8[1][0], lo, hi);
+      msatr90f8::mmaDownE8<96>(out, hf8[1][1], lo, hi);
+      wgCommit();
+      wgWait1();
+      fenceR4(hf8[0][0]); fenceR4(hf8[0][1]);
+    };
+    runSlice(0, std::integral_constant<bool, false>{});
+#pragma unroll 1
+    for (int j = 1; j < I / 128; ++j) {
+      runSlice(j, std::integral_constant<bool, true>{});
+    }
+    wgWait0();
+    fenceF(out);
+    fenceR4(hf8[1][0]); fenceR4(hf8[1][1]);
+  } else {
+    float a0[32], a1[32];
+    uint32_t hf0[4][4], hf1[4][4];
+    uint32_t idx = 0;
+    auto issueUp = [&](float (&dst)[32], int& slotOut) __attribute__((always_inline)) {
+      const int s = idx % slots;
+      const uint32_t ph = (idx / slots) & 1u;
+      ++idx;
+      barWait(full + s, ph);
+      wgFence();
+      upChain(dst, dx, desc(sWu + s * SLOT));
+      wgCommit();
+      slotOut = s;
+    };
+    auto reluPack = [&](uint32_t (&hf)[4][4], const float (&a)[32], int hc) __attribute__((always_inline)) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int c0 = 2 * s, c1 = 2 * s + 1;
+        const float2 u0 = __ldg(reinterpret_cast<const float2*>(p.b1 + 64 * hc + 8 * c0 + 2 * q));
+        const float2 u1 = __ldg(reinterpret_cast<const float2*>(p.b1 + 64 * hc + 8 * c1 + 2 * q));
+        hf[s][0] = packH(fmaxf(a[4 * c0 + 0] + u0.x, 0.f), fmaxf(a[4 * c0 + 1] + u0.y, 0.f));
+        hf[s][1] = packH(fmaxf(a[4 * c0 + 2] + u0.x, 0.f), fmaxf(a[4 * c0 + 3] + u0.y, 0.f));
+        hf[s][2] = packH(fmaxf(a[4 * c1 + 0] + u1.x, 0.f), fmaxf(a[4 * c1 + 1] + u1.y, 0.f));
+        hf[s][3] = packH(fmaxf(a[4 * c1 + 2] + u1.x, 0.f), fmaxf(a[4 * c1 + 3] + u1.y, 0.f));
+      }
+    };
+    auto issueDown = [&](uint32_t (&hf)[4][4], int& slotOut) __attribute__((always_inline)) {
+      const int s = idx % slots;
+      const uint32_t ph = (idx / slots) & 1u;
+      ++idx;
+      barWait(full + s, ph);
+      const uint64_t dw2 = desc(sWu + s * SLOT);
+      const uint32_t lo = (uint32_t)dw2, hi = (uint32_t)(dw2 >> 32);
+      wgFence();
+      mmaDown<0>(out, hf[0], lo, hi); mmaDown<32>(out, hf[1], lo, hi);
+      mmaDown<64>(out, hf[2], lo, hi); mmaDown<96>(out, hf[3], lo, hi);
+      wgCommit();
+      slotOut = s;
+    };
+    int s2Prev = -1;
+    auto runPair = [&](int hc, auto hasPrevTag) __attribute__((always_inline)) {
+      constexpr bool HAS_PREV = decltype(hasPrevTag)::value;
+      int s1a, s1b, s2a;
+      issueUp(a0, s1a);
+      if constexpr (HAS_PREV) {
+        wgWait1();
+#pragma unroll
+        for (int s = 0; s < 4; ++s) fenceR4(hf1[s]);
+        __syncwarp();
+        if (lane == 0) barArrive(empty + s2Prev);
+      }
+      issueUp(a1, s1b);
+      wgWait1();
+      fenceF(a0);
+      __syncwarp();
+      if (lane == 0) barArrive(empty + s1a);
+      reluPack(hf0, a0, hc);
+      issueDown(hf0, s2a);
+      wgWait1();
+      fenceF(a1);
+      __syncwarp();
+      if (lane == 0) barArrive(empty + s1b);
+      reluPack(hf1, a1, hc + 1);
+      issueDown(hf1, s2Prev);
+      wgWait1();
+#pragma unroll
+      for (int s = 0; s < 4; ++s) fenceR4(hf0[s]);
+      __syncwarp();
+      if (lane == 0) barArrive(empty + s2a);
+    };
+    runPair(0, std::integral_constant<bool, false>{});
+#pragma unroll 1
+    for (int hc = 2; hc < I / 64; hc += 2) {
+      runPair(hc, std::integral_constant<bool, true>{});
+    }
+    wgWait0();
+    fenceF(out);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) fenceR4(hf1[s]);
+  }
+#else
+  float a[32];
+  uint32_t h[E8 ? 2 : 4][4];
 #pragma unroll 1
   for (int j = 0; j < 16; ++j) {
     const int i = E8 ? j & ~1 : j * 2;
@@ -185,6 +383,7 @@ __device__ __forceinline__ void transition(const Params& p, uint8_t* x, uint8_t*
   fenceF(out);
 #pragma unroll
   for (int e = 0; e < (E8 ? 2 : 4); ++e) fenceR4(h[e]);
+#endif
 }
 #if LF_AF2_COLTR90_E8
 #define CTR8_REGS \
@@ -427,21 +626,30 @@ inline bool run(const B* o, const half* wo, const float* bo, B* msa, size_t rows
 }
 
 #if LF_AF2_COLTR90_E8
-inline bool canRunE8(const uint8_t* o8, const f8m::W& wo8, const float* bo, const B* msa, size_t rows,
-                     const std::string& T, int blk) {
+struct E8Plan {
+  const float *scale = nullptr, *offset = nullptr, *b1 = nullptr, *b2 = nullptr;
+  bool ok = false;
+};
+
+inline E8Plan prepareE8(const uint8_t* o8, const f8m::W& wo8, const float* bo, const B* msa, size_t rows,
+                        const std::string& T, int blk) {
+  E8Plan pl{};
   if (!outln90::on() || !msatr90f8::on() || AF2_TIGHT || lfmath::allowApprox() ||
       fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF || rows <= 2048 || rows > 0x7fffffffU ||
-      !fitsSmem(SMEM) || dimW(T + "/transition1/weights", 2) != I || LF_FP8_EMULATE) return false;
-  const float *scale = P(T + "/input_layer_norm/scale", blk), *offset = P(T + "/input_layer_norm/offset", blk);
-  const float *b1 = P(T + "/transition1/bias", blk), *b2 = P(T + "/transition2/bias", blk);
-  if ((((uintptr_t)o8 | (uintptr_t)wo8.wt | (uintptr_t)msa | (uintptr_t)scale | (uintptr_t)offset) & 15u) != 0 ||
-      (((uintptr_t)bo | (uintptr_t)b1 | (uintptr_t)b2) & 7u) != 0) return false;
-  return true;
+      !fitsSmem(SMEM) || dimW(T + "/transition1/weights", 2) != I || LF_FP8_EMULATE) return pl;
+  pl.scale = P(T + "/input_layer_norm/scale", blk);
+  pl.offset = P(T + "/input_layer_norm/offset", blk);
+  pl.b1 = P(T + "/transition1/bias", blk);
+  pl.b2 = P(T + "/transition2/bias", blk);
+  if ((((uintptr_t)o8 | (uintptr_t)wo8.wt | (uintptr_t)msa | (uintptr_t)pl.scale | (uintptr_t)pl.offset) & 15u) != 0 ||
+      (((uintptr_t)bo | (uintptr_t)pl.b1 | (uintptr_t)pl.b2) & 7u) != 0) return pl;
+  pl.ok = true;
+  return pl;
 }
 
-inline bool runE8(const uint8_t* o8, const f8m::W& wo8, float outScale, const float* bo, B* msa, size_t rows,
-                  const std::string& T, int blk) {
-  if (!canRunE8(o8, wo8, bo, msa, rows, T, blk)) return false;
+inline bool runE8(const E8Plan& pl, const uint8_t* o8, const f8m::W& wo8, float outScale, const float* bo,
+                  B* msa, size_t rows, const std::string& T, int blk) {
+  if (!pl.ok) return false;
   static LF_TLS bool attr = false;
   if (!attr) {
     cudaStreamCaptureStatus cs;
@@ -468,8 +676,8 @@ inline bool runE8(const uint8_t* o8, const f8m::W& wo8, float outScale, const fl
   p.so = outScale;
   p.s1m = (u.inv / f8m::XN_SCALE) * f8m::MID_SCALE;
   p.s2 = v.inv / f8m::MID_SCALE;
-  p.scale = P(T + "/input_layer_norm/scale", blk); p.offset = P(T + "/input_layer_norm/offset", blk);
-  p.b1 = P(T + "/transition1/bias", blk); p.b2 = P(T + "/transition2/bias", blk);
+  p.scale = pl.scale; p.offset = pl.offset;
+  p.b1 = pl.b1; p.b2 = pl.b2;
   colTr90K<true, true><<<(unsigned)((rows + BM - 1) / BM), NTHR, SMEM, STREAM>>>(p);
   CK(cudaGetLastError());
   return true;
