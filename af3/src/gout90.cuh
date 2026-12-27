@@ -9,6 +9,13 @@
 #include "q16bytes.h"
 #include <cuda/annotated_ptr>
 #include "gridbias90.cuh"
+// (LF_GT3_HA: all of goutTrans3K's products summed in 16 bits, from opus-55-opt-h100's HACC_ALL; --fp8 --approx only. The weights are packed
+// to a largest value of 3.5 to 7, not 224 to 448, so the rows keep their scale and the sums their room: e4m3 holds a weight to three
+// bits down to 1/448 of the largest, below that in steps of 1/3584 of it)
+#ifndef LF_GT3_HA
+#define LF_GT3_HA 0
+#endif
+constexpr float GT3_HA_WMAX = 7.f;
 #if !defined(LF_GOUT90_TU)
 #include "gin90.cuh"
 #endif
@@ -2013,13 +2020,7 @@ TR90_DEVI void downFirstE8h(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t 
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "r"(j));
 }
 #endif
-// (LF_GT3_HA: all of its products summed in 16 bits, from opus-55-opt-h100's HACC_ALL; --fp8 --approx only. The weights are packed
-// to a largest value of 3.5 to 7, not 224 to 448, so the rows keep their scale and the sums their room: e4m3 holds a weight to three
-// bits down to 1/448 of the largest, below that in steps of 1/3584 of it)
-#ifndef LF_GT3_HA
-#define LF_GT3_HA 0
-#endif
-constexpr float GT3_HA_WMAX = 7.f;
+// (HA: LF_GT3_HA, at the top)
 // (AB: W1 from m1p, a quarter's gate and up in ONE m64n64k32 chain - half the n32 instructions, whose floor is 13.5 ns
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
 template <typename PT, bool AB = false, bool W1H = false, bool GO_E8 = false, bool W2RES = false, bool X_E8 = false, bool HA = false>
@@ -4591,7 +4592,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      launchTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl(), false);
+      launchTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl(), false, false);
     }
 #else
     auto launchE = [&](auto kern, bool& attr) {
@@ -4692,7 +4693,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      launchTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl(), false);
+      launchTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl(), false, false);
     }
   }
 #else
