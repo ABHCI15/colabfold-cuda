@@ -4370,6 +4370,7 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   bool tr = fitsSmem((size_t)16 * 4 * 2 * (128 + 8) * 2 + 2 * ftStage<128, 16>()) && I % 16 == 0;
   return (narrow || wide) && grid && tr;
 }
+#include "ada384.cuh"
 // The five pair updates of a pairformer/MSA/template block, in AF3's order.
 // releaseBetween: each update's scratch given back before the next (the template stack on a card short of room,
 // where the triangle's whole-form buffers - 1.8 GB at 1530 tokens - otherwise sat beside the grid attention's) -
@@ -4377,6 +4378,10 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
+#if LF_ADA384_ON
+  if constexpr (std::is_same_v<T, half>)
+    if (ada384::block(into(pair), mask, n, C, pre, swap, divide, releaseBetween)) { stage("pair block"); return; }
+#endif
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutTin16On = true &&
                                     true;

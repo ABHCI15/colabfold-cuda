@@ -1086,7 +1086,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     return f < pairs * (wide + 2 * 64 + 5) * sizeof(float) + spareKept(tt, 20);
   }();
   if (shortPair(pairs, C) || headsTight) {
-    releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16." });
+    releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16.", "ada384." });
     if (gridChainF8(n)) releaseScratch({ "attn.vt8" });
   }
   memReport("confidence: blocks done");
@@ -1496,14 +1496,14 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   if (!czTp) {        // (a card short of room, the blocks' exchange buffers given back first: the triangle's product share
                       //  idle beside a new z^T share was 9 GB too many a rank at 11,856 tokens on 4)
-    releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." }); trimPool();
+    releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." }); trimPool();
     mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.zTc", "sh.bias" }, mg::FREE);
     czTp = &mg::shared("sh.czT", slab);
   }
   const mg::Shared& czT = *czTp;
   sh::transpose(cz, czT, n, C);              // (the PDE's transposed rows)
   PAIR16 = was16;
-  releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
   // (helixfold3's top edge is 32 A: colabfold-jax HELIXFOLD3_SETTINGS heads.confidence.max_error_bin)
   const int NB = 64; double step = (M.has(P + ".maxErrorBin") ? M.meta(P + ".maxErrorBin") : 31.0) / (NB - 2);
   std::vector<float> centres(NB);

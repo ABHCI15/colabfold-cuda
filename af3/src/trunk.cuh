@@ -4364,7 +4364,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       fused = extraFused = true;
     } else {
       PAIR16 = pair16;
-      fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
+      if (made12) { TRANS_HEADS.made = false; fused = true; }
+      else fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
                           B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection");
       PAIR16 = false;
     }
@@ -4590,6 +4591,14 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   singleTrackJoin();      // (a block before may have forked where this one, its attention dead or its logits larger, does not - CODEX's finding)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
+// (ada384.cuh's block ends with the single track's pair logits too)
+inline bool ada384On(int C) {
+#if LF_ADA384_ON
+  return C == ada384::C && ada384::MODEL_ON;
+#else
+  (void)C; return false;
+#endif
+}
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
@@ -4606,7 +4615,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   // pair logits off the rows it writes. Their buffer is the previous block's until its single track, on the second stream,
   // is done with it: joined before the kernel, not after)
   const int cc = ccOf();
-  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && C == 128 && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
+  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C)) && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
                        (cc == 120 || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
                        !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
   TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)
@@ -5092,14 +5101,23 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+#if LF_ADA384_ON
+  ada384::loopStart();
+  for (; k < blocks_; ++k) {
+    if (k + 1 < blocks_ && !sharded(t)) ada384::NEXT_B = "trunk.pairformerBlocks." + std::to_string(k + 1);
+    pairformerBlock<T>(t, k);
+  }
+  ada384::loopStart();
+#else
   for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
+#endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
-  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }
