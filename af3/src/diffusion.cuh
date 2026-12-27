@@ -1731,7 +1731,9 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 // gatedAddAdaLnVecK's bytes (the gate by sigm) with a token's five samples in one block, a warp each (the shape of WARP's gatedAddAdaLnW32K V8 on
 // opus-55-opt-h100): a lane has eight neighbouring channels of three groups, and everything an earlier kernel wrote is read before
 // the wait, so only the projection's output is left to load after it. MODE 0: f16 out. 1: e4m3 at e8. 2: e4m3 at a scale a row.
-template <int MODE>
+// GH: the gate by sigmH, and so the bytes of SamplesK, BundledK and W32K, whose sums are taken in this order too.
+// ADROP: W32K's rounding of the f16 output, for the lengths that have it.
+template <int MODE, bool GH = false, int ADROP = 0>
 __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
                  half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
@@ -1765,7 +1767,7 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       v[h][j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&aRaw[h])[j]);
-      const float sgv = sigm(hf(gC[h], j));
+      const float sgv = GH ? sigmH(hf(gC[h], j)) : sigm(hf(gC[h], j));
       v[h][j] += hf(upd[h], j) * sgv;
     }
     uint4 st;
@@ -1803,6 +1805,16 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
       uint4 pk;
 #pragma unroll
       for (int j = 0; j < 8; ++j) reinterpret_cast<half*>(&pk)[j] = __float2half(v[h][j]);
+      if constexpr (ADROP > 0) {
+        constexpr uint32_t kHalf = ((1u << (ADROP - 1)) - 1u) * 0x00010001u;
+        constexpr uint32_t kMask = (~((1u << ADROP) - 1u) & 0xffffu) * 0x00010001u;
+        const __half2 lim = __float2half2_rn(64512.f);
+        auto r2 = [&](uint32_t u) -> uint32_t {
+          const uint32_t q = (u + kHalf + ((u >> ADROP) & 0x00010001u)) & kMask;
+          return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&u)), lim) ? q : u;
+        };
+        pk.x = r2(pk.x); pk.y = r2(pk.y); pk.z = r2(pk.z); pk.w = r2(pk.w);
+      }
       *reinterpret_cast<uint4*>(out + base + h * 256) = pk;
     }
   }
@@ -3089,6 +3101,14 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
 #ifndef LF_ADALN_W8
 #define LF_ADALN_W8 1
 #endif
+// The same kernel with sigmH's gate from 195 tokens to this many, in place of the three-warp forms there (a sample's 768 channels in 96 threads, whose sums
+// meet in shared memory): one warp a sample, half the loads and stores, no barrier. Same bytes. --define=LF_ADALN_W8_MAX=194: those forms
+#ifndef LF_ADALN_W8_MAX
+#define LF_ADALN_W8_MAX 448
+#endif
+#ifndef LF_ADALN_W8_CC
+#define LF_ADALN_W8_CC 90
+#endif
 // Two or three samples, as each chain of LF_DT_SPLIT holds: the same kernel on those, so the conditioning is still read once a chain
 // and not once a row. Same bytes. RTX PRO 4000, --approx, five samples, the diffusion: 600 tokens -1.9%, 640 -3.4%, 800 to 1,400 level;
 // the default mode's f16 output is slower with it. --define=LF_ADA_SPLIT12=0: five samples only
@@ -3272,7 +3292,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
           if constexpr (A16 && !R)
-            if (LF_ADALN_W8 && ccOf() >= 90 && y && gate && !noRes && !out2 && !y2 && period < 195 && rows == 5 * period &&
+            if (LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && y && gate && !noRes && !out2 && !y2 && period <= std::max(194, LF_ADALN_W8_MAX) && rows == 5 * period &&
                 !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
                 ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                   reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
@@ -3280,11 +3300,17 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
               auto* bf = reinterpret_cast<__nv_bfloat16*>(actPtr);
               const dim3 g((unsigned)period), b(160);
-              if (ADALN_E8 > 0.f) pdlLaunch(gatedAddAdaLnW8K<1>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
+              const bool gh = period >= 195;
+              if (ADALN_E8 > 0.f) pdlLaunch(gh ? gatedAddAdaLnW8K<1, true> : gatedAddAdaLnW8K<1>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
               else if (ADALN_DUAL8) {
                 ADALN_DUAL_DONE = true;
-                pdlLaunch(gatedAddAdaLnW8K<2>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
-              } else pdlLaunch(gatedAddAdaLnW8K<0>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                pdlLaunch(gh ? gatedAddAdaLnW8K<2, true> : gatedAddAdaLnW8K<2>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
+              } else {
+                // (W32K's lengths, and its rounding there with --approx's 16-bit denoiser)
+                const bool drop = gh && period >= 384 && period > 2 * tri90::smCount() && lfmath::allowApprox() && !fp8Denoiser() && !fp8Tensor() &&
+                                  !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
+                pdlLaunch(drop ? gatedAddAdaLnW8K<0, true, 3> : gh ? gatedAddAdaLnW8K<0, true> : gatedAddAdaLnW8K<0>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+              }
               return;
             }
           static const bool adalnS8 = true;
