@@ -38,4 +38,5 @@ static int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {   // (the engine's errors are exceptions, as omm-md's and cf-plm's main: stop with the message)
     try { return run(argc, argv); } catch (const std::exception& e) { fprintf(stderr, "omm-relax: %s\n", e.what()); return 1; }
+    catch (...) { fprintf(stderr, "omm-relax: unknown error\n"); return 1; }
 }
