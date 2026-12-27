@@ -972,10 +972,10 @@ def projection_headers(files, name, src, kernel_name):
     h += src[src.index("struct ParamsT {"):src.index("#if LF_GIN90\ntemplate <int OFF>\nTR90_DEVI void mma64e8(")]
     h += src[src.index("struct LayT3 {"):span(src, "goutTrans3K")[0]]
     # Leave the host-only approximation policy in the original launcher.
-    policy = "inline bool gt3Pnorm(int n) {"
-    if policy in h:
-        h = h.replace(block(h, policy, "\n}"), "", 1)
-        require("gt3Pnorm(" not in h, "Unexpected gate policy reference")
+    for policy in ("inline bool gt3Pnorm(int n) {", "inline bool gt3TinPnorm() {"):
+        if policy in h:
+            h = h.replace(block(h, policy, "\n}"), "", 1)
+    require("gt3Pnorm(" not in h and "gt3TinPnorm(" not in h, "Unexpected gate policy reference")
     if kernel_name == "goutTrans3F16K":
         gap = src[span(src, "goutTrans3K")[2]:span(src, kernel_name)[0]]
         gap = re.sub(r"//.*", "", gap)
@@ -1151,12 +1151,13 @@ def gt_pinned_stubs(p0, specs):
             args = pt + rest
         else:
             f = re.fullmatch(
-                r"void gout90::(goutTrans3TinE8K)<((?:true|false), (?:true|false)), (gout90::ParamsTTin8E?)>\(\3\)", row
+                r"void gout90::(goutTrans3TinE8K)<((?:true|false), (?:true|false)), (gout90::ParamsTTin8E?)((?:, (?:true|false))?)>\(\3\)", row
             )
             if not f:
                 continue
-            k, flags, pt = f.groups()
-            args = flags + ", " + pt
+            # #1137 adds one trailing bool. Older splits omit it entirely.
+            k, flags, pt, pn = f.groups()
+            args = flags + ", " + pt + pn
         line = f"template __global__ void gout90::{k}<{args}>(const __grid_constant__ {pt});"
         require(line not in specs.get(k, []) and signature(line) not in out, "Ambiguous split wrapper " + row)
         specs.setdefault(k, []).append(line)
