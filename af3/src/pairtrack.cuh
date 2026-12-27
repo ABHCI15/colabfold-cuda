@@ -3218,20 +3218,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
       // token pass
-      size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+      size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row), spFixed = 0;
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str()))
-        perRow += sparsegrid80::bytesPerRow(n);
+      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+        perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
+      }
 #endif
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-      R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+      R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16) + spFixed)));
       // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where
       // the old last chunk was under 64 rows (e.g. 1044 -> 502 + 502 + 40), unlocking Hopper fusion on every row.
       static const bool chain = true;
       static const int chainMax = 2048;
       if (chain && !lean && !f8 && n <= chainMax && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
-        const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
+        const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
             ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain()) &&
@@ -3260,7 +3261,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool q8 = k8;
         if (fl90::rowItems(n, (int)R, heads, k8, q8) > 0) {
           const size_t up = std::min<size_t>((size_t)n - 1,
-                                             std::max(R, leverRows("grid.rows", perRow, R + R / 16, spareKept(cardBytes(), 16))));
+                                             std::max(R, leverRows("grid.rows", perRow, R + R / 16, spareKept(cardBytes(), 16) + spFixed)));
           const size_t minPairs = (size_t)h90Min() * h90Min();
           auto fits = [&](size_t r) { const size_t t = n % r; return r * n >= minPairs && (t == 0 || (t >= 64 && t * n >= minPairs)); };
           auto waves = [&](size_t r) -> size_t {
@@ -4508,18 +4509,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const int heads = (int)M.meta(gPre + ".heads"), D = (int)M.meta(gPre + ".dimension"), Wd = heads * D;
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
       if (heads <= 16 && Wd == 128 && !f8) {
-        size_t perRow = (size_t)n * (5 * Wd * 2);
+        size_t perRow = (size_t)n * (5 * Wd * 2), spFixed = 0;
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         // (the row attention this arms runs every row at once: its sparse form's two buffers are in the plan too - CODEX's finding)
-        if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str()))
-          perRow += sparsegrid80::bytesPerRow(n);
+        if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
+          perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
+        }
 #endif
         const size_t maxR = std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
         size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
-        R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+        R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16) + spFixed)));
         const int stride = gridBiasStride(n);
         if (n <= 2048 && R == maxR && R < (size_t)n) {
-          const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
+          const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half) +
                                (size_t)heads * n * (size_t)stride * sizeof(half);
           if ((!hasW(gPre + ".outputProjectionBias") && !hasW(gPre + ".gatingQueryBias")) &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))

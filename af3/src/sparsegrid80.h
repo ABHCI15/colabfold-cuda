@@ -135,12 +135,16 @@ inline MetaLayout layout(int n, size_t rows) {
 
 inline size_t metaBytes(int n, size_t rows) { return layout(n, rows).totalBytes; }
 
-// what the two buffers take for each row of a chunk (the room the caller plans with)
-inline size_t bytesPerRow(int n) { return ((metaBytes(n, 256) + 255) / 256) + (size_t)HEADS * n * K_KEEP * sizeof(half) / RB; }
 inline size_t biasSelElements(int n, size_t rows) {
   const size_t G = (rows + RB - 1) / RB;
   return G * HEADS * (size_t)n * (size_t)K_KEEP;
 }
+// what the two buffers take, for the room the caller plans with: fixedBytes once a chunk (the bias tables, and the last group
+// of eight rows when it is not full), bytesPerRow for each of its rows (WARP: spread over 256 rows, the tables were 2.7 MB
+// short for a chunk of 32 at 4,096 tokens)
+inline size_t groupBytes(int n) { return metaBytes(n, RB) - metaBytes(n, 0) + biasSelElements(n, RB) * sizeof(half); }
+inline size_t bytesPerRow(int n) { return (groupBytes(n) + RB - 1) / RB; }
+inline size_t fixedBytes(int n) { return metaBytes(n, 0) + groupBytes(n); }
 
 // True iff the compiled binary contains sm_80+ device code for the Bean kernel. Call outside capture.
 bool ready();

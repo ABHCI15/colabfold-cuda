@@ -11,7 +11,8 @@
 // Full CZ numerical safety: two-pass centered variance (+1e-5f), uint32_t bit-max NaN detection,
 // branchless 2-op FP16-max inline exact-FP32 fixup (0 B spills), CTA-uniform overflow guard in
 // goutTrans80I8K (0 B spills), 0 B stack/spills across sm_75..sm_120a, CUDA-Graph safe.
-// Off until scored on an A100 (LF_PAIRFUSE80_I8 1 turns it on).
+// On for OpenBind-0, Boltz-2 and RosettaFold3 since FoldBench passed them on an A100 (--fp8, seeds 42 and 43);
+// --define=LF_PAIRFUSE80_I8=0: off. MODEL_ON is set as a model loads.
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -37,7 +38,7 @@ typedef unsigned long long size_t;
 #endif
 
 #ifndef LF_PAIRFUSE80_I8
-#define LF_PAIRFUSE80_I8 0
+#define LF_PAIRFUSE80_I8 1
 #endif
 // Calibration rule (sm_86 vs sm_80): goutTrans80I8K (555 F/B compute-bound) clears >2.2x on sm_86 (2.65x);
 // toutTin/toutGin/goutGin (82-110 F/B) are HBM-bound on sm_80 & sm_86 (1.03-1.12x) -> keep #411 16-bit by default.
@@ -2045,10 +2046,11 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 // -----------------------------------------------------------------------------
 #ifndef LF_PAIRFUSE80_I8_STANDALONE
 
+inline bool MODEL_ON = false;
 inline bool enabled() {
 #if LF_PAIRFUSE80_I8 && !LF_REG_STAGES && !LF_PAIR_FP16
   const int cc = ccOf();
-  return cc >= 80 && cc < 89 && bf16Kernels() && int8Asked() && PAIR16;
+  return MODEL_ON && cc >= 80 && cc < 89 && bf16Kernels() && int8Asked() && PAIR16;
 #else
   return false;
 #endif
