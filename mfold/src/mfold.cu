@@ -375,9 +375,9 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--name=", 7)) {
       name = argv[i] + 7;      // single-record metadata only, never a directory
       if (name.empty()) { fprintf(stderr, "Error: --name cannot be empty\n"); return 1; }
-    } else if (!strncmp(argv[i], "--ensemble=", 11)) ensemble = atoi(argv[i] + 11);
+    } else if (!strncmp(argv[i], "--ensemble=", 11)) { if (!lf::intFlag("--ensemble", argv[i] + 11, ensemble, 1)) return 1; }
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; }
-    else if (!strncmp(argv[i], "--top=", 6)) top = atoi(argv[i] + 6);
+    else if (!strncmp(argv[i], "--top=", 6)) { if (!lf::intFlag("--top", argv[i] + 6, top, 0)) return 1; }
     else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
