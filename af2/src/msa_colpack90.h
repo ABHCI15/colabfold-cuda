@@ -27,6 +27,9 @@
 #include <cmath>
 #include <array>
 
+#ifndef LF_AF2_LASTROUND
+#define LF_AF2_LASTROUND 1     // (the partly filled last round of the MSA kernels shared out, same bytes)
+#endif
 #ifndef LF_AF2_COLPACK90
 #define LF_AF2_COLPACK90 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
@@ -46,6 +49,7 @@ struct ColQkvgE8PackParams {
   unsigned* pvOvf;
   float sQ, sK, sV, sG, gbScale;
   int L, N, KT, kGroups, totalTiles;
+  int full, parts;         // tiles in whole rounds; blocks a tile of the last round is split over (set by the launcher)
   int secBytes;            // KT * 2048
   int vtSecBytes;          // KT * 2560
   int itemBytes;           // 3 * secBytes + vtSecBytes
@@ -72,6 +76,7 @@ struct ColQkvgF16PackParams {
   unsigned* pvOvf;
   float sQ, sV;            // sQ = scale * LOG2E, sV = 2^-5
   int L, N, KT, kGroups, totalTiles;
+  int full, parts;         // tiles in whole rounds; blocks a tile of the last round is split over (set by the launcher)
   int secBytes;            // KT * 4096
   int gSecBytes;           // KT * 2048 (G8) or KT * 4096 (F16)
   int itemBytes;           // 3 * secBytes

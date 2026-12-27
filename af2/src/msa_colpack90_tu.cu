@@ -288,7 +288,10 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.totalTiles ? (p.totalTiles - first + stride - 1) / stride : 0;
+  // Whole rounds of tiles; the tiles of the last round are split over `parts` blocks each by pairs of weight slabs.
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0;
+  const int nIter = nFull + (first < (p.totalTiles - p.full) * p.parts ? 1 : 0);
+  const int tailTile = p.full + first / p.parts, tailN = 4 / p.parts, tailJp = (first % p.parts) * tailN;
 
   if (tid < 256) sGb[tid] = p.gb ? (p.gb[tid] * p.gbScale) : 0.f;
   // Pre-fill the 512 B Ones tails (0x18 = 1/16 in E4M3) inside EVERY ping-pong Ys buffer ONCE!
@@ -314,7 +317,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
     if (warp == 0 && lane == 0) {
       uint32_t uW = 0;
       for (int it = 0; it < nIter; ++it) {
-        const int tile = first + it * stride;
+        const bool isTail = it >= nFull;
+        const int tile = isTail ? tailTile : first + it * stride;
+        const int jLo = isTail ? 2 * tailJp : 0, jHi = isTail ? 2 * (tailJp + tailN) : 8;
         const int col = tile / p.kGroups;
         const int kg  = tile - col * p.kGroups;
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
@@ -326,7 +331,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
           tma3(su(sX) + 32768u + (uint32_t)cw * 8192u, &p.tm_x, xFull, 128, k0, col);
         }
 #pragma unroll 1
-        for (int j = 0; j < 8; ++j, ++uW) {
+        for (int j = jLo; j < jHi; ++j, ++uW) {
           const int s = (int)(uW & 1u);
           const uint32_t ph = uW >> 1;
           if (ph > 0) barWait(wEmpty + s, (ph - 1) & 1);
@@ -360,7 +365,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
   int pending = 0;
 
   for (int it = 0; it < nIter; ++it) {
-    const int tile = first + it * stride;
+    const bool isTail = it >= nFull;
+    const int tile = isTail ? tailTile : first + it * stride;
+    const int jpLo = isTail ? tailJp : 0, jpHi = isTail ? tailJp + tailN : 4;
     const int col = tile / p.kGroups;
     const int kg  = tile - col * p.kGroups;
     const int kt  = kg * 4 + cw;
@@ -487,9 +494,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJ(7)!
     uint32_t acc0[32], acc1[32];
 #pragma unroll 1
-    for (int jp = 0; jp < 4; ++jp) {
+    for (int jp = jpLo; jp < jpHi; ++jp) {
       const int j0 = 2 * jp, j1 = 2 * jp + 1;
-      const uint32_t u0 = uW + (uint32_t)j0, u1 = uW + (uint32_t)j1;
+      const uint32_t u0 = uW + (uint32_t)(2 * (jp - jpLo)), u1 = u0 + 1u;
       issueJE8(acc0, u0);
       issueJE8(acc1, u1);
       wgWait1();
@@ -503,7 +510,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
       __syncwarp();
       if (lane == 0) {
         barArrive(wEmpty + (u1 & 1u));
-        if (jp == 3) barArrive(xEmpty);
+        if (jp == jpHi - 1) barArrive(xEmpty);
       }
       epilogueJE8(acc1, j1);
     }
@@ -877,7 +884,10 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.totalTiles ? (p.totalTiles - first + stride - 1) / stride : 0;
+  // Whole rounds of tiles; the tiles of the last round are split over `parts` blocks each by pairs of weight slabs.
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0;
+  const int nIter = nFull + (first < (p.totalTiles - p.full) * p.parts ? 1 : 0);
+  const int tailTile = p.full + first / p.parts, tailN = 4 / p.parts, tailJp = (first % p.parts) * tailN;
 
   if (tid < 256) sGb[tid] = p.gb ? p.gb[tid] : 0.f;
   if (tid == 0) {
@@ -894,7 +904,9 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
     if (warp == 0 && lane == 0) {
       uint32_t uW = 0;
       for (int it = 0; it < nIter; ++it) {
-        const int tile = first + it * stride;
+        const bool isTail = it >= nFull;
+        const int tile = isTail ? tailTile : first + it * stride;
+        const int jLo = isTail ? 2 * tailJp : 0, jHi = isTail ? 2 * (tailJp + tailN) : 8;
         const int col = tile / p.kGroups;
         const int kg  = tile - col * p.kGroups;
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
@@ -908,7 +920,7 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
           }
         }
 #pragma unroll 1
-        for (int j = 0; j < 8; ++j) {
+        for (int j = jLo; j < jHi; ++j) {
 #pragma unroll
           for (int kh = 0; kh < 2; ++kh, ++uW) {
             const int s = (int)(uW & 1u);
@@ -941,7 +953,9 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
   int pending = 0;
 
   for (int it = 0; it < nIter; ++it) {
-    const int tile = first + it * stride;
+    const bool isTail = it >= nFull;
+    const int tile = isTail ? tailTile : first + it * stride;
+    const int jpLo = isTail ? tailJp : 0, jpHi = isTail ? tailJp + tailN : 4;
     const int col = tile / p.kGroups;
     const int kg  = tile - col * p.kGroups;
     const int kt  = kg * 4 + cw;
@@ -1065,10 +1079,10 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJF16(7)!
     uint32_t acc0[32], acc1[32];
 #pragma unroll 1
-    for (int jp = 0; jp < 4; ++jp) {
+    for (int jp = jpLo; jp < jpHi; ++jp) {
       const int j0 = 2 * jp, j1 = 2 * jp + 1;
-      const uint32_t u0 = uW + (uint32_t)(2 * j0);
-      const uint32_t u1 = uW + (uint32_t)(2 * j1);
+      const uint32_t u0 = uW + (uint32_t)(4 * (jp - jpLo));
+      const uint32_t u1 = u0 + 2u;
       issueKHF16(acc0, u0 + 0u, std::integral_constant<int, 0>{});
       issueKHF16(acc0, u0 + 1u, std::integral_constant<int, 1>{});
       wgWait1();
@@ -1090,7 +1104,7 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
       __syncwarp();
       if (lane == 0) {
         barArrive(wEmpty + ((u1 + 1u) & 1u));
-        if (jp == 3) barArrive(xEmpty);
+        if (jp == jpHi - 1) barArrive(xEmpty);
       }
       epilogueJF16(acc1, j1);
     }
@@ -1440,11 +1454,22 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 }
 
 // ---- Host launch wrappers ----
+// (2 L tiles at 512 alignment rows: at 200 residues three rounds of 132 blocks and four tiles)
+template <class P> static void lastRound(P& p, int grid) {
+  p.full = p.totalTiles; p.parts = 1;
+#if LF_AF2_LASTROUND
+  const int rem = p.totalTiles % grid;
+  p.full -= rem;
+  while (rem && p.parts < 4 && rem * p.parts * 2 <= grid) p.parts *= 2;
+#endif
+}
+
 void tu_launchColQkvgE8Pack(const ColQkvgE8PackParams* p, int sms, cudaStream_t stream) {
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce(msaColQkvgE8PackK, a, (size_t)LayColQkvgE8Pack::SMEM, "colpack90::msaColQkvgE8PackK");
   const unsigned grid = (unsigned)std::min(p->totalTiles, sms);
-  msaColQkvgE8PackK<<<grid, LayColQkvgE8Pack::NTHR, LayColQkvgE8Pack::SMEM, stream>>>(*p);
+  ColQkvgE8PackParams q = *p; lastRound(q, (int)grid);
+  msaColQkvgE8PackK<<<grid, LayColQkvgE8Pack::NTHR, LayColQkvgE8Pack::SMEM, stream>>>(q);
 }
 
 void tu_launchColFlashE8Pack(bool approx, const ColFlashE8PackParams* p, int sms, cudaStream_t stream) {
@@ -1464,7 +1489,8 @@ void tu_launchColQkvgF16Pack(const ColQkvgF16PackParams* p, int sms, cudaStream_
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce(msaColQkvgF16PackK, a, (size_t)LayColQkvgF16Pack::SMEM, "colpack90::msaColQkvgF16PackK");
   const unsigned grid = (unsigned)std::min(p->totalTiles, sms);
-  msaColQkvgF16PackK<<<grid, LayColQkvgF16Pack::NTHR, LayColQkvgF16Pack::SMEM, stream>>>(*p);
+  ColQkvgF16PackParams q = *p; lastRound(q, (int)grid);
+  msaColQkvgF16PackK<<<grid, LayColQkvgF16Pack::NTHR, LayColQkvgF16Pack::SMEM, stream>>>(q);
 }
 
 void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int sms, cudaStream_t stream) {

@@ -19,7 +19,11 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include "msa_rowqkvg90.h"
 
+#ifndef LF_AF2_LASTROUND
+#define LF_AF2_LASTROUND 1     // (the partly filled last round of the MSA kernels shared out, same bytes)
+#endif
 #ifndef LF_AF2_MSA90
 #define LF_AF2_MSA90 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
@@ -73,6 +77,7 @@ struct OutLnE8Params {
   long long rows;
   int tiles;
   int N, L;                 // used when TRANSPOSE_XN = true
+  int full, units;          // tiles in whole rounds, 64-row units in all (set by the launcher)
 };
 
 struct ColFlashParams {
@@ -167,6 +172,23 @@ inline bool runRowQkvgE8(const __nv_bfloat16* msa, const float* lnS, const float
   p.sV = base * vScale;
   p.sG = base * 16.f;
   p.gbScale = 16.f;
+#if LF_AF2_ROWQKVG90
+  // The same bytes from 256-row blocks, bulk writes and a shared-out last round (msa_rowqkvg90.h).
+  if (rowqkvg90::ready() && ((uintptr_t)qkvg8 & 127u) == 0) {
+    rowqkvg90::Params q{};
+    q.tm_w = p.tm_w;
+    q.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg8,
+                        { 2048ull, rows, 1ull }, { 2048ull, rows * 2048ull },
+                        { 128u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
+    q.msa = msa; q.lnS = lnS; q.lnO = lnO; q.gb = gateBias; q.pvOvf = p.pvOvf;
+    q.sQ = p.sQ; q.sK = p.sK; q.sV = p.sV; q.sG = p.sG; q.gbScale = p.gbScale;
+    q.rows = (long long)rows;
+    q.tiles = (int)((rows + 255) / 256);
+    rowqkvg90::launch(&q, smCount(), STREAM);
+    CK(cudaGetLastError());
+    return true;
+  }
+#endif
   p.rows = (long long)rows;
   p.tiles = (int)((rows + 191) / 192);
   tu_launchMsaQkvgE8(true, true, &p, smCount(), STREAM);
@@ -242,7 +264,7 @@ inline bool runOutLnE8(const uint8_t* O8, const W8Hacc& w8, const float* bias, _
   OutLnE8Params p{};
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, O8,
                       { 256ull, rows, 1ull }, { 256ull, rows * 256ull },
-                      { 128u, 192u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
+                      { 128u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.wt,
                       { 256ull, 256ull, 1ull }, { 256ull, 256ull * 256ull },
                       { 128u, 256u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);

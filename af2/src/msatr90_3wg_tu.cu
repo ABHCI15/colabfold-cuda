@@ -191,7 +191,12 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  // Whole rounds of 192-row tiles, then what is left dealt out as 64-row units, one product group each (lastRound below).
+  const int stride = (int)gridDim.x, first = (int)blockIdx.x;
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0, nIter = nFull + (first < p.units - 3 * p.full ? 1 : 0);
+  auto unitOf = [&](int t, int w) __attribute__((always_inline)) {
+    return t < nFull ? (first + t * stride) * 3 + w : 3 * p.full + first + w * stride;
+  };
 
   for (int i = tid; i < L::I; i += L::NTHR) sB1h[i] = __float2half(p.b1[i]);
   if (tid < L::C) sB2[tid] = p.b2[tid];
@@ -227,10 +232,11 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
       };
       for (int t = 0; t < nIter; ++t) {
         if (t > 0) barWait(xEmpty, (t - 1) & 1);
-        const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * L::BM;
         barExpect(xFull, L::X_BYTES);
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc) tma3(sXu + kc * 24576u, &p.tm_x, xFull, 64 * kc, row0);
+        for (int w = 0; w < 3; ++w)
+#pragma unroll
+          for (int kc = 0; kc < 4; ++kc) tma3(sXu + kc * 24576u + w * 8192u, &p.tm_x, xFull, 64 * kc, min(unitOf(t, w), p.units) * 64);
         // Paired W1(hc), W1(hc+1), W2(hc), W2(hc+1) -> ZERO cross-backedge up0/up1, ZERO C7514!
 #pragma unroll 1
         for (int hc = 0; hc < L::NHC; hc += 2) {
@@ -295,6 +301,18 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
   };
 
   for (int t = 0; t < nIter; ++t) {
+    // A group without rows in the last round only keeps the producer's count: it frees each weight slab as it arrives.
+    if (t >= nFull && unitOf(t, cw) >= p.units) {
+      if (wiw == 0 && lane == 0) {
+        barWait(xFull, t & 1);
+        for (int u = 0; u < 2 * L::NHC; ++u, ++uW) {
+          barWait(wFull + (int)(uW % L::NSLOT), (int)(uW / L::NSLOT) & 1);
+          barArrive(wEmpty + (int)(uW % L::NSLOT));
+        }
+        barArrive(xEmpty);
+      }
+      break;
+    }
     uint32_t outH[64];
 #pragma unroll
     for (int i = 0; i < 64; ++i) outH[i] = 0u;
@@ -342,7 +360,7 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
     }
 
     // Prefetch first 8 rows x 128 cols (256B coalesced) of p.msa while final W2(15) runs on tensor cores!
-    const long long rowBase = ((long long)blockIdx.x + (long long)t * gridDim.x) * L::BM + 64 * cw + 16 * wiw;
+    const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
     __nv_bfloat16* sM = reinterpret_cast<__nv_bfloat16*>(stg);
     constexpr int MLD = 136;
     const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
@@ -437,7 +455,12 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  // Whole rounds of 192-row tiles, then what is left dealt out as 64-row units, one product group each (lastRound below).
+  const int stride = (int)gridDim.x, first = (int)blockIdx.x;
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0, nIter = nFull + (first < p.units - 3 * p.full ? 1 : 0);
+  auto unitOf = [&](int t, int w) __attribute__((always_inline)) {
+    return t < nFull ? (first + t * stride) * 3 + w : 3 * p.full + first + w * stride;
+  };
 
   for (int i = tid; i < L::I; i += L::NTHR) sB1h[i] = __float2half(p.b1[i] * p.midScale);
   if (tid < L::C) sB2[tid] = p.b2[tid];
@@ -456,10 +479,13 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
       const uint32_t sXu = su(sX), sWu = su(sW);
       for (int t = 0; t < nIter; ++t) {
         if (t > 0) barWait(xEmpty, (t - 1) & 1);
-        const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * L::BM;
         barExpect(xFull, L::X_BYTES);
-        tma3(sXu,         &p.tm_x, xFull, 0,   row0);
-        tma3(sXu + 24576, &p.tm_x, xFull, 128, row0);
+#pragma unroll
+        for (int w = 0; w < 3; ++w) {
+          const int row0 = min(unitOf(t, w), p.units) * 64;
+          tma3(sXu + w * 8192u,         &p.tm_x, xFull, 0,   row0);
+          tma3(sXu + 24576 + w * 8192u, &p.tm_x, xFull, 128, row0);
+        }
 #pragma unroll 1
         for (int hc = 0; hc < L::NHC; ++hc) {
           {
@@ -496,6 +522,18 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
   uint32_t uW = 0, ovfH = 0u;
 
   for (int t = 0; t < nIter; ++t) {
+    // A group without rows in the last round only keeps the producer's count: it frees each weight slab as it arrives.
+    if (t >= nFull && unitOf(t, cw) >= p.units) {
+      if (wiw == 0 && lane == 0) {
+        barWait(xFull, t & 1);
+        for (int u = 0; u < 2 * L::NHC; ++u, ++uW) {
+          barWait(wFull + (int)(uW % L::NSLOT), (int)(uW / L::NSLOT) & 1);
+          barArrive(wEmpty + (int)(uW % L::NSLOT));
+        }
+        barArrive(xEmpty);
+      }
+      break;
+    }
     uint32_t outH[64];
 #pragma unroll
     for (int i = 0; i < 64; ++i) outH[i] = 0u;
@@ -602,7 +640,7 @@ __global__ void __launch_bounds__(LayE8::NTHR, 1) msaTrans3WgE8K(const __grid_co
       stepHcE8(hc, std::integral_constant<bool, true>{});
     }
     // Prefetch first 8 rows x 128 cols (256B coalesced) of p.msa while final mmaDown runs on tensor cores!
-    const long long rowBase = ((long long)blockIdx.x + (long long)t * gridDim.x) * L::BM + 64 * cw + 16 * wiw;
+    const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
     __nv_bfloat16* sM = reinterpret_cast<__nv_bfloat16*>(sStg + (cw * 4 + wiw) * 16 * L::STG_LD);
     constexpr int MLD = 136;
     const int cpRow = lane >> 4, cpCol = (lane & 15) * 8;
@@ -668,18 +706,32 @@ static void setSmem(const void* fn, int bytes, const char* name) {
   if (err != cudaSuccess) { fprintf(stderr, "msatr90_3wg cudaFuncSetAttribute(%s, %d) failed: %s\n", name, bytes, cudaGetErrorString(err)); exit(1); }
 }
 
+// 512 alignment rows by L residues are seldom a whole number of rounds: at 200 residues 534 tiles on 132 blocks is four rounds and six
+// tiles, a fifth round for six blocks. Those tiles go out as 64-row units instead, one a block (two or three where more is left).
+template <class P> static void lastRound(P& p, int grid) {
+  p.units = (int)((p.rows + 63) / 64);
+#if LF_AF2_LASTROUND
+  p.full = p.tiles - p.tiles % grid;
+  if (3 * p.full > p.units) p.full -= grid;    // (the last tile of the last whole round is short: every unit still has its place)
+#else
+  p.full = p.tiles;
+#endif
+}
+
 void tu_launchF16(const ParamsF16* p, int sms, cudaStream_t stream) {
   static thread_local bool ready = false;
   if (!ready) { setSmem((const void*)msaTrans3WgF16K, LayF16::SMEM, "msaTrans3WgF16K"); ready = true; }
   const unsigned grid = (unsigned)std::min(p->tiles, sms);
-  msaTrans3WgF16K<<<grid, LayF16::NTHR, LayF16::SMEM, stream>>>(*p);
+  ParamsF16 q = *p; lastRound(q, (int)grid);
+  msaTrans3WgF16K<<<grid, LayF16::NTHR, LayF16::SMEM, stream>>>(q);
 }
 
 void tu_launchE8(const ParamsE8* p, int sms, cudaStream_t stream) {
   static thread_local bool ready = false;
   if (!ready) { setSmem((const void*)msaTrans3WgE8K, LayE8::SMEM, "msaTrans3WgE8K"); ready = true; }
   const unsigned grid = (unsigned)std::min(p->tiles, sms);
-  msaTrans3WgE8K<<<grid, LayE8::NTHR, LayE8::SMEM, stream>>>(*p);
+  ParamsE8 q = *p; lastRound(q, (int)grid);
+  msaTrans3WgE8K<<<grid, LayE8::NTHR, LayE8::SMEM, stream>>>(q);
 }
 
 }  // namespace msatr90_3wg
