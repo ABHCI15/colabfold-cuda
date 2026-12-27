@@ -280,6 +280,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         if constexpr (L::F16) {
 #if LF_GLU90_RES_FAST
 #if LF_GLU90_RES_STMATRIX
+          static_assert(M == 128 || (M == 64 && (H / 8) % 2 == 0), "a stored fragment takes two row groups, or an even and an odd j");   // (GENIE)
           uint32_t words[4];
           const int sr = w * 16 + (l & 15);
 #else
