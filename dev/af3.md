@@ -2383,6 +2383,17 @@ this section, and every edit to it renames those 55 symbols and changes every md
 record; when these numbers move (another fixture, another seed, a re-measurement), change them here. The source
 comment should be a pointer to this section, edited only when the file is touched for another reason.
 
+**Every comparison here is `.pdb`.** Two builds of `cf-af3` fold to the same bytes in the same directory, a
+different directory, and under different output *names* - four runs of one binary at one input and seed give one
+md5. What moves with the name is `.cif` output, and it moves in the writer rather than in the fold: `o.cif` and
+`aaaa.cif` differ in exactly two lines, the `data_` block name and `_entry.id`, both of which carry the output
+name; remove those two lines and the remaining 2,685 lines have no difference at all, coordinates included, with
+the same pLDDT 95.35 and pTM 0.9481 in all six runs. So a `.cif` byte comparison between differently named arms
+measures the name, not the structure - which is what a report of "the name of the output file moves the fold" turned
+out to be. The same content also reappears under fifteen different output names across six separate jobs, which is
+the same statement over a longer span than one controlled run. `af3/gate.py` writes `.pdb` for every case (every
+`--out` carries that suffix and `.cif` never appears in it), so the gate's two columns are outside this effect too.
+
 ### 🔴 10,127 tokens on Colab's RTX PRO 6000: 7.4 minutes, 6.9 with FP8 (2026-10-09)
 
 (With the triangle's contraction in FP8 - docs/EF2FAST.md, "FP8 for the triangle's contraction" - the same fold's

@@ -31,6 +31,7 @@ and the traps that repeat across ports, are in [`CLAUDE.md`](../CLAUDE.md).
 | script | |
 |---|---|
 | `dev/scratch_proof.py` | the shared-scratch proof: TEST builds of the ports (`build.sh --define=LF_SCRATCH_PROOF=`) held to the unshared control |
+| `dev/check_if_constexpr.py` | finds the unbraced `if constexpr` bodies after which nvcc can delete a loop; no GPU, under a second |
 | `dev/tools/crosscheck.sh` | the same folds on any GPU, to hold one machine's ports against another's |
 | `dev/tools/af2/export_weights.py` | AlphaFold 2's float32 weights from DeepMind's parameters, for `cf-af2 --weights=` (the oracle arm) |
 | `dev/tools/af3/scores_oracle.py` | `has_clash`, `fraction_disordered` and the ranking score against AlphaFold 3's own functions (af3-any-model's environment) |

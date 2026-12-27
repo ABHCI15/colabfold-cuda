@@ -1108,7 +1108,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
             emitT(0, pw0); emitT(1, pw1); emitT(2, pw2);
           }
         }
-      } else
+      } else {      // (braced: dev/check_if_constexpr.py)
 #pragma unroll 1
       for (int rr = 0; rr < 2; ++rr) {
         const int iq = iqIdx();
@@ -1205,6 +1205,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
             }
           }
         }
+      }
       }
       __syncthreads();
       if (qB + 1 < 4) storeOsQuarter(qB + 1);
