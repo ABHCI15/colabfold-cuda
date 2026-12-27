@@ -408,10 +408,14 @@ static int foldMain(int argc, char** argv) {
   // 100 for it: cuBLAS unpacks each family on the CPU, which three threads do at once)
   auto warm = [](int part) {
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0: every rank left a context there)
-    cublasHandle_t h; cudaStream_t s;
+    struct Res {      // (given back on every way out)
+      cublasHandle_t h = nullptr; cudaStream_t s = nullptr; void* buf = nullptr;
+      ~Res() { if (s) cudaStreamSynchronize(s); if (buf) cudaFree(buf); if (h) cublasDestroy(h); if (s) cudaStreamDestroy(s); }
+    } res;
+    cublasHandle_t& h = res.h; cudaStream_t& s = res.s; void*& buf = res.buf;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
     cublasSetStream(h, s);
-    void* buf; if (cudaMalloc(&buf, (size_t)3 << 20) != cudaSuccess) return;
+    if (cudaMalloc(&buf, (size_t)3 << 20) != cudaSuccess) return;
     char* b = (char*)buf; const float one = 1.f, zero = 0.f;
     if (part == 0)
       cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
@@ -424,15 +428,13 @@ static int foldMain(int argc, char** argv) {
       cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 256, 128, &one, b, CUDA_R_32F, 512, b + (1 << 20), CUDA_R_32F, 128, &zero,
                    b + (2 << 20), CUDA_R_32F, 512, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
-    if (part == 2 && ccMajor() >= 8)      // (bf16: the fused triangle's contraction, Ampere on - a T4 runs the unfused path)
+    if (part == 2)      // (bf16: the fused triangle's contraction, Ampere on - a T4 runs the unfused path)
       cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 96, 96, 96, &one, b, CUDA_R_16BF, 96, 9216, b + (1 << 20),
                                  CUDA_R_16BF, 96, 9216, &zero, b + (2 << 20), CUDA_R_16BF, 96, 9216, 8, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    cudaStreamSynchronize(s);
-    cudaFree(buf); cublasDestroy(h); cudaStreamDestroy(s);
   };
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
-  for (int part = 0; part < 3; ++part) cublasWarm.t[part] = std::thread(warm, part);
+  for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);
   Trunk t{};
   if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
