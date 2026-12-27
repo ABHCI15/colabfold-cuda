@@ -3292,7 +3292,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
           if constexpr (A16 && !R)
-            if (LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && y && gate && !noRes && !out2 && !y2 && period <= std::max(194, LF_ADALN_W8_MAX) && rows == 5 * period &&
+            if (LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && y && gate && !noRes && !out2 && !y2 && (period <= 194 || (period <= LF_ADALN_W8_MAX && period <= 65535 && adaTokGrid(A16) && tri90::smCount() >= 114)) && rows == 5 * period &&
                 !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
                 ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                   reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
