@@ -2047,7 +2047,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if defined(LF_AF3_MAIN_TU)
-      if (!hacc) {      // 32-bit sums: the warpgroups take 128-column blocks in turns
+      // 32-bit sums: the warpgroups take 128-column blocks in turns. (512 channels under --approx too: ptxas runs the products of
+      // ginw90F16K256<512, true> one at a time, C7520, five times this kernel's time)
+      if (!hacc || (C == 512 && q8s == 0.f)) {
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         launchF16TurnTU(C, grid, p, STREAM);
