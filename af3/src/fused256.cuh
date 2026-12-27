@@ -651,7 +651,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
           if (lane % W == 0) { stat[r + e] = mean; stat[R + r + e] = rsqrtf(var + 1e-5f); }
         }
       }
-    } else
+    } else {      // (braced: dev/check_if_constexpr.py)
     for (int r = 2 * warp; r < R; r += 2 * WARPS) {
       float va[C / 32], vb[C / 32];
 #pragma unroll
@@ -660,6 +660,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
         va[k] = (float)reinterpret_cast<const TT*>(&w)[0]; vb[k] = (float)reinterpret_cast<const TT*>(&w)[1];
       }
       rowStats(r, va); rowStats(r + 1, vb);
+    }
     }
     __syncthreads();
     ma = stat[ra]; ia = stat[R + ra]; mb = stat[rb]; ib = stat[R + rb];
