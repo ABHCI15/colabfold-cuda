@@ -67,8 +67,13 @@ FL90_DEVI uint64_t descV16(uint32_t v, uint32_t ones) {
 }
 // 64B-swizzled rows whose eight-row groups lie 1,024 B apart: two rows' transposed values share a block, 512 B of each in turn
 FL90_DEVI uint64_t desc64_1024(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)2 << 62); }
+// For d = score - c, the linear e4m3 code 64 + 8*d zeroes d = -8, -9, -10
+// (2^(1+d) has codes 4, 2, 1). Add three exponent steps to put those
+// weights in the normal range. The common factor of eight cancels in O/l.
+// Reduce the lazy peak margin by three too, keeping 88 + 8*2.5 = 108 (weight 96).
+constexpr float PV8_SLACK = 2.f;   // plus 0.5 below 1024
 FL90_DEVI uint32_t foldB(uint32_t c) {
-  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00400040u)); return b;
+  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00580058u)); return b;
 }
 FL90_DEVI uint32_t code8(uint32_t s, uint32_t b) {
   uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b)); return r;
@@ -132,7 +137,7 @@ FL90_DEVI void softmaxPV(uint32_t (&S)[16], Acc& acc, __half2& threshold, uint32
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
-    if constexpr (!IS_FIRST) { cOld = h2floor(__hsub2(threshold, __float2half2_rn(5.f))); both = __hmax2_nan(both, cOld); }
+    if constexpr (!IS_FIRST) { cOld = h2floor(__hsub2(threshold, __float2half2_rn(PV8_SLACK))); both = __hmax2_nan(both, cOld); }
     const float2 nf = __half22float2(both);
     if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
     if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
@@ -146,8 +151,8 @@ FL90_DEVI void softmaxPV(uint32_t (&S)[16], Acc& acc, __half2& threshold, uint32
       const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
       acc.scaleH2(asU32(__low2half2(sch)), asU32(__high2half2(sch)));
     }
-    const __half2 th5 = __hadd2(cNew, __float2half2_rn(5.f));
-    threshold = __hfma2(__hlt2(th5, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), th5);
+    const __half2 limit = __hadd2(cNew, __float2half2_rn(PV8_SLACK));
+    threshold = __hfma2(__hlt2(limit, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), limit);
     bFold = foldB(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
