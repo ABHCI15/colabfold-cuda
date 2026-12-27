@@ -21,6 +21,7 @@
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 #include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
+#include "af2_pair_ada.h"  // (Ada sm_89: C=128 Pairformer FP8 engine, LF_AF2_PAIR_ADA)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -2648,6 +2649,9 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf" }
 #include "af2triout12host.cuh" // (Blackwell: 4-CTA/SM NC=32 VST C=128 triangleOut with AF2 bias, LF_AF2_TRIOUT12)
 #include "af2_pairfuse80host.cuh" // (Non-Hopper sm_80/86/87/89/120/121: C=128 4-boundary pairformer fusion, LF_AF2_PAIRFUSE80)
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+#include "af2_pair_ada_host.cuh"
+#endif
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -2743,6 +2747,17 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       // the e4m3 input kernel writes the gate e4m3 (half the bytes the output kernel - at this card's memory bandwidth
       // on its 1 KB a row - reads back); the f16 kernel's gate stays half
       const bool t28 = f8p::triIn8Applies(C);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+      const bool skipTinAda = !outgoing && af2_pair_ada::FUSE_TIN.done &&
+                              af2_pair_ada::FUSE_TIN.aIn == a8 && af2_pair_ada::FUSE_TIN.bIn == b8 &&
+                              af2_pair_ada::FUSE_TIN.np8 == np8 && af2_pair_ada::FUSE_TIN.cs8 == cs8;
+      const F8* t2InAda = skipTinAda ? af2_pair_ada::FUSE_TIN.t2In : nullptr;
+      if (skipTinAda) af2_pair_ada::FUSE_TIN = {};
+#else
+      constexpr bool skipTinAda = false;
+      const F8* t2InAda = nullptr;
+#endif
+      if (!skipTinAda)
       if (!f8p::triIn8(T + "#" + std::to_string(blk), pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, t28, L, np8, cs8, w.bias, rm, 128)) {
         WITH_PAIR_T(
           static LF_TLS bool attr = false;
@@ -2750,15 +2765,40 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
           triIn256K<128, 4, F8, 1, true, PT, 2><<<(unsigned)((cs8 + 127) / 128), 128, smem, STREAM>>>(
             pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, L, np8, cs8, w.bias, rm));
       }
-      if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+      F8* t2SecondHalf = reinterpret_cast<F8*>(t2) + cs8 * (size_t)C;
+      const bool adaFuseTin = outgoing && dst == pair && t28 &&
+                              af2_pair_ada::canRunTriOutTin(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                                            PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk),
+                                                            reinterpret_cast<const F8*>(t2), dst, a8, b8, t2SecondHalf, L, np8, t28);
+#else
+      constexpr bool adaFuseTin = false;
+#endif
+      if (outgoing && !adaFuseTin) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+      if (adaFuseTin) {
+        if (!af2_pair_ada::runTriOutTin(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                        PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk),
+                                        reinterpret_cast<const F8*>(t2), dst, a8, b8, t2SecondHalf, L, np8, cs8, t28)) {
+          fprintf(stderr, "af2_pair_ada: FUSE_TIN armed with swapped contraction but did not run\n");
+          lfExit(1);
+        }
+        return;
+      }
+#endif
       if (t28) {
+        const F8* t2Use = skipTinAda ? t2InAda : reinterpret_cast<const F8*>(t2);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+        if (!af2_pair_ada::runTriOut(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                     PH(T + "/output_projection/weights", blk), t2Use, dst, L, np8, P(T + "/output_projection/bias", blk), t28))
+#endif
 #if LF_AF2_TRIOUT12
         if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                              PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk)))
+                              PH(T + "/output_projection/weights", blk), t2Use, dst, L, np8, P(T + "/output_projection/bias", blk)))
 #endif
         triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                  PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                                  PH(T + "/output_projection/weights", blk), t2Use, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
       } else {
 #if LF_AF2_TRIOUT12
         if (!af2triout12::run(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
@@ -3143,6 +3183,14 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+    if (!fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80 && !FLASH_QHI &&
+        af2_pair_ada::canUseGrid(f8, PAIR16, C, Wp, w.Dp, mask != nullptr, dst == pair, H, L)) {
+      if (af2_pair_ada::runGridAttn(A + "#" + std::to_string(blk), pair, lnS, lnO, w, ob, Wb, bias,
+                                    L, H, stride, tr, scale))
+        return;
+    }
+#endif
     half* qkvg = fusedRowGin ? tout90::FUSE_GIN.out
                : fusedColGin ? gout90::FUSE_GIN.out
                : fusedRowGin80 ? af2pf80::FUSE_GIN.out
@@ -3570,12 +3618,27 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
                           winW.wt, winW.bias, nullptr, nullptr, nullptr, L, 0, 0 };
   }
 #endif
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+  af2_pair_ada::FUSE_TIN = {};
+  if (FAST && PAIR16 && C == 128 && fp8Tensor() && !shortPair((size_t)L * L, 128) &&
+      af2_pair_ada::canArmFuseTin(L, PAIR16, keep != nullptr, attentionFirst)) {
+    const std::string Tin = S + "triangle_multiplication_incoming";
+    TriFused winW = triFusedWeights(Tin, blk, 128);
+    af2_pair_ada::FUSE_TIN = { true, false, ones ? nullptr : mask,
+                               P(Tin + "/left_norm_input/scale", blk), P(Tin + "/left_norm_input/offset", blk),
+                               Tin + "#" + std::to_string(blk), winW.wt, winW.bias,
+                               nullptr, nullptr, nullptr, L, 0, 0 };
+  }
+#endif
   update(af2drop::Outgoing);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
 #endif
 #if LF_AF2_PAIRFUSE80
   if (!af2pf80::FUSE_TIN.done) af2pf80::FUSE_TIN = {};
+#endif
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+  if (!af2_pair_ada::FUSE_TIN.done) af2_pair_ada::FUSE_TIN = {};
 #endif
 #if LF_AF2_PAIR_FUSE
   const bool pairFuseOk = FAST && PAIR16 && C == 128 && ones && !attentionFirst && !keep && hopperKernels() &&
@@ -3627,6 +3690,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
 #if LF_AF2_PAIRFUSE80
   af2pf80::FUSE_TIN = {};
   if (!af2pf80::FUSE_GIN.done) af2pf80::FUSE_GIN = {};
+#endif
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+  af2_pair_ada::FUSE_TIN = {};
 #endif
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!attentionFirst) {
@@ -3723,6 +3789,17 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
                             PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
                             PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trI };
 #endif
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+  if (blk == 0) af2_pair_ada::warm();
+  af2_pair_ada::FUSE_TRANS = {};
+  const int trIAda = (int)dimW(trT + "/transition1/weights", 2);
+  if (FAST && PAIR16 && fp8Tensor() && !shortPair((size_t)t.L * t.L, 128) &&
+      af2_pair_ada::canArmFuseTrans(t.L, PAIR16, keep != nullptr, trIAda))
+    af2_pair_ada::FUSE_TRANS = { true, 0, trT + "#" + std::to_string(blk),
+                                 P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
+                                 PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
+                                 PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trIAda };
+#endif
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);
   const size_t pairs = (size_t)t.L * t.L;
   const bool transDone = gout90::FUSE_TRANS.doneRows == pairs;
@@ -3735,7 +3812,14 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
 #else
   constexpr bool transDone80 = false;
 #endif
-  if (!transDone && !transDone80) transition(t.pair, pairs, 128, trT, blk);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+  const bool transDoneAda = af2_pair_ada::FUSE_TRANS.doneRows == pairs;
+  if (af2_pair_ada::FUSE_TRANS.doneRows && !transDoneAda) { fprintf(stderr, "evoformerBlock: partial af2_pair_ada fusion\n"); lfExit(1); }
+  af2_pair_ada::FUSE_TRANS = {};
+#else
+  constexpr bool transDoneAda = false;
+#endif
+  if (!transDone && !transDone80 && !transDoneAda) transition(t.pair, pairs, 128, trT, blk);
   PAIR16 = false;
 }
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones
