@@ -365,6 +365,21 @@ static inline bool shortTail(int sms) {
   static const int forced = -1;
   return forced >= 0 ? forced != 0 : (sms == 114 || sms == 132);
 }
+#if defined(LF_FLASH90_TU)
+[[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads);
+#elif defined(LF_FLASH90_LINKED)
+[[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads) {
+  const std::string msg = std::string("flash90: ") + name + " item-index domain overflow (n=" +
+                          std::to_string(n) + ", rows=" + std::to_string(rows) + ", heads=" + std::to_string(heads) + ")";
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+    fprintf(stderr, "%s\n", msg.c_str());
+    lfExit(1);
+  }
+  lfFailJob(msg);
+}
+#endif
+
 #if !defined(LF_FLASH90_LINKED)
 // Above the resident bias limit (833..1400 tokens on 114 SMs, H100A 82bbbee / d378f349), share one streamed
 // bias tile over four rows with 16- or 32-key tail trimming and optional 6-stage panel prefix.
@@ -1809,7 +1824,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                 p.items = qtp3 * rg4 * heads;
-                launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+                if (!launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3))
+                  failLong4xDomain("streamRows16_4x3", p.n, p.rows, p.heads);
               }
             } else {
               if (pl16.mode == 1 || pl16.mode == 2) {
@@ -1819,7 +1835,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               } else if (vScale != 1.f) {
                 fprintf(stderr, "flash90: scaled V reached FP32 16b 4x2 kernel (n=%d)\n", p.n); lfExit(1);
               }
-              launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), pl16.mode, STREAM, usePdl3);
+              if (!launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), pl16.mode, STREAM, usePdl3))
+                failLong4xDomain("streamRows16_4x2", p.n, p.rows, p.heads);
             }
           }
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
@@ -2037,7 +2054,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                   p.items = qtp3 * rg4 * heads;
-                  launchStreamRows8_4x3TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
+                  if (!launchStreamRows8_4x3TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3))
+                    failLong4xDomain("streamRows8_4x3", p.n, p.rows, p.heads);
                 }
               } else {
                 p.items = qtp * rg4 * heads;
@@ -2048,7 +2066,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 } else if (vScale != 1.f) {
                   fprintf(stderr, "flash90: scaled V reached FP32 8b 4x2 kernel (n=%d)\n", p.n); lfExit(1);
                 }
-                launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), pl8.mode, STREAM, usePdl3);
+                if (!launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), pl8.mode, STREAM, usePdl3))
+                  failLong4xDomain("streamRows8_4x2", p.n, p.rows, p.heads);
               }
               continue;
             }

@@ -66,8 +66,8 @@ static inline int gcdInt4x(int a, int b) {
   return a;
 }
 
-static inline ItemDiv4x buildItemDiv4x(const Params& p, int sms, int qtp, int rotMode, bool is4x3) {
-  ItemDiv4x d{};
+static inline bool buildItemDiv4x(const Params& p, int sms, int qtp, int rotMode, bool is4x3, ItemDiv4x& d) {
+  d = ItemDiv4x{};
   const int G = std::min(p.items, sms);
   const int rg4 = (p.rows + 3) / 4;
   d.rotMode = (uint8_t)rotMode;
@@ -89,10 +89,10 @@ static inline ItemDiv4x buildItemDiv4x(const Params& p, int sms, int qtp, int ro
         maxGrp * (uint64_t)std::max(rg4, 1) > 0xffffffffull) {
       fprintf(stderr, "flash90_long: buildItemDiv4x domain overflow (items=%d G=%d rows=%d heads=%d qtp=%d)\n",
               p.items, G, p.rows, p.heads, qtp);
-      exit(1);
+      return false;
     }
   }
-  return d;
+  return true;
 }
 
 template <class K>
@@ -703,7 +703,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 #endif
 }
 
-void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
+bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                               int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s16EfEnv = -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
@@ -715,7 +715,8 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   const int sm = (!oddSolo || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
                : (gcdInt4x(G, qtp) == 2 && ((G & 1) == 0) && ((qtp & 3) == 2)) ? 1
                : (gcdInt4x(G + 1, qtp) == 1) ? 2 : 3;
-  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, sm, false);
+  ItemDiv4x div{};
+  if (!buildItemDiv4x(p, sms, qtp, sm, false, div)) return false;
 #endif
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -765,6 +766,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   else if (last <= 32) goSolo(std::integral_constant<int, 32>{});
   else if (last <= 48) goSolo(std::integral_constant<int, 48>{});
   else                 goSolo(std::integral_constant<int, BK>{});
+  return true;
 }
 
 // OPUS 5b41766c / 85fa174e: 8-bit R=4 rows x TQ=2 query tiles (5.0 KiB/unit, NST=4, QSLOTS=2, ODD_SOLO, HACC_PV).
@@ -1271,7 +1273,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 #endif
 }
 
-void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
+bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                              int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s8EfEnv = -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
@@ -1283,7 +1285,8 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   const int sm = (!oddSolo || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
                : (gcdInt4x(G, qtp) == 2 && ((G & 1) == 0) && ((qtp & 3) == 2)) ? 1
                : (gcdInt4x(G + 1, qtp) == 1) ? 2 : 3;
-  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, sm, false);
+  ItemDiv4x div{};
+  if (!buildItemDiv4x(p, sms, qtp, sm, false, div)) return false;
 #endif
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -1333,6 +1336,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   else if (last <= 32) goSolo(std::integral_constant<int, 32>{});
   else if (last <= 48) goSolo(std::integral_constant<int, 48>{});
   else                 goSolo(std::integral_constant<int, BK>{});
+  return true;
 }
 
 template <int PREFIX, bool QQ, bool RH, int LAST>
@@ -1822,7 +1826,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 }
 
 template <int LAST>
-static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
+static bool run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223296;
 #if LF_FLASH90_LONG_RCP
   const int qt1 = (p.n + BQ - 1) / BQ;
@@ -1833,7 +1837,8 @@ static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakSh
   const int rm = (nPair == 0 || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
                : (gcdInt4x(G + 1, qtp) == 1) ? 1
                : (gcdInt4x(G + 3, qtp) == 1) ? 3 : 5;
-  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, rm, true);
+  ItemDiv4x div{};
+  if (!buildItemDiv4x(p, sms, qtp, rm, true, div)) return false;
 #endif
   auto go = [&](auto rhTag, auto efTag, auto psTag) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value, decltype(psTag)::value>;
@@ -1849,11 +1854,11 @@ static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakSh
     if (!p.approx) {
       if (useRh) go(std::true_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
       else       go(std::false_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
-      return;
+      return true;
     }
     if (useRh) go(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     else       go(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
-    return;
+    return true;
   }
   auto goEf = [&](auto rhTag) {
     if (!p.approx) go(rhTag, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
@@ -1862,14 +1867,15 @@ static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakSh
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
+  return true;
 }
 
-void launchStreamRows16_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
+bool launchStreamRows16_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl) {
-  if (last <= 16)      run16_4x3<16>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else if (last <= 32) run16_4x3<32>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else if (last <= 48) run16_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else                 run16_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  if (last <= 16)      return run16_4x3<16>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else if (last <= 32) return run16_4x3<32>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else if (last <= 48) return run16_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else                 return run16_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
 }
 
 // OPUS 669ce00a: 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=3 query tiles (PV_HACC, NST=4, QSLOTS=1, 223,312 B SMEM).
@@ -2195,7 +2201,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 }
 
 template <int LAST>
-static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
+static bool run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223312;
 #if LF_FLASH90_LONG_RCP
   const int qt1 = (p.n + BQ - 1) / BQ;
@@ -2206,7 +2212,8 @@ static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShi
   const int rm = (nPair == 0 || G <= 1 || gcdInt4x(G, qtp) == 1) ? 0
                : (gcdInt4x(G + 1, qtp) == 1) ? 1
                : (gcdInt4x(G + 3, qtp) == 1) ? 3 : 5;
-  const ItemDiv4x div = buildItemDiv4x(p, sms, qtp, rm, true);
+  ItemDiv4x div{};
+  if (!buildItemDiv4x(p, sms, qtp, rm, true, div)) return false;
 #endif
   auto go = [&](auto rhTag, auto efTag, auto psTag) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value, decltype(psTag)::value>;
@@ -2222,11 +2229,11 @@ static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShi
     if (!p.approx) {
       if (useRh) go(std::true_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
       else       go(std::false_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
-      return;
+      return true;
     }
     if (useRh) go(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     else       go(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
-    return;
+    return true;
   }
   auto goEf = [&](auto rhTag) {
     if (!p.approx) go(rhTag, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
@@ -2235,13 +2242,14 @@ static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShi
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
+  return true;
 }
 
-void launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
+bool launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                              int peakShift, cudaStream_t stream, bool usePdl) {
-  if (last <= 16)      run8_4x3<16>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else if (last <= 32) run8_4x3<32>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else if (last <= 48) run8_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
-  else                 run8_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  if (last <= 16)      return run8_4x3<16>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else if (last <= 32) return run8_4x3<32>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else if (last <= 48) return run8_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
+  else                 return run8_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
 }
 }  // namespace fl90
