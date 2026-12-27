@@ -32,7 +32,7 @@
 #define LF_DIFF_I8_BOLTZ2 1
 #endif
 #ifndef LF_DIFF_I8_OB0_HYB
-#define LF_DIFF_I8_OB0_HYB 0
+#define LF_DIFF_I8_OB0_HYB 1
 #endif
 // Opt-in switches for FoldBench / A100 evaluation of additional models on Ampere --fp8:
 //   LF_DIFF_I8_RF3=1      : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1)
