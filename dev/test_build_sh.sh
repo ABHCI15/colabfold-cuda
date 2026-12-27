@@ -12,6 +12,9 @@ bash -n "$TMP/clean_build.sh"
 make_sandbox() {
   local root="$1"
   mkdir -p "$root/cpp/featurise" "$root/cpp/rfd4p/featurise" "$root/cpp/rfd4p/src" "$root/bin"
+  # Even an explicit --archs probes the card. Keep every sandbox offline.
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$root/bin/nvidia-smi"
+  chmod +x "$root/bin/nvidia-smi"
   touch "$root/cpp/featurise/featurise.cpp" "$root/cpp/featurise/standalone.cpp" \
         "$root/cpp/featurise/a.h" "$root/cpp/featurise/a.inc" \
         "$root/cpp/rfd4p/featurise/featurise.cpp" "$root/cpp/rfd4p/featurise/a.h" \
@@ -262,11 +265,12 @@ cat > "$SB4/bin/nvcc" <<'EOF'
 set -eu
 if [ "${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
 echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
-out="" src="" mf="" mt="" dep="" link="" hdr="" has_b=""
+out="" src="" mf="" mt="" dep="" link="" hdr="" inc="" has_b=""
 if [ "${NVCC_PREPEND_FLAGS-}" = -DB=2 ] || [ "${NVCC_APPEND_FLAGS-}" = -DB=2 ]; then has_b=1; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -DB=2) has_b=1 ;;
+    -I*) inc="${1#-I}" ;;
     -o) out="$2"; shift ;;
     -c) src="$2"; shift ;;
     -M) dep=1; src="$2"; shift ;;
@@ -283,6 +287,7 @@ fi
 if grep -q '^#include <overlay.cuh>' "$src"; then
   hdr="${CPATH%%:*}/overlay.cuh"
   [ -f "$hdr" ] || hdr="${CPATH#*:}/overlay.cuh"
+  if [ -n "$inc" ] && [ -f "$inc/overlay.cuh" ]; then hdr="$inc/overlay.cuh"; fi
 fi
 if [ -n "$dep" ] && [ "${src##*/}" = "${STUB_PROBE_FAIL:-none}" ]; then exit 1; fi
 if [ -n "$mf" ] && { [ -n "$dep" ] || [ "${src##*/}" != "${STUB_NO_MD:-none}" ]; }; then
@@ -410,6 +415,16 @@ run4
   run4 --incremental
   want4 "retry after shadow removal" 0 1 0
   grep -qx second "$SB4/cf-af3" || { echo "FAIL: stale executable after retry" >&2; exit 1; }
+  # The same -I can start shadowing CPATH without a change to any old dependency.
+  kit="$TMP/kit"
+  mkdir -p "$kit/extras/CUPTI/include"
+  touch "$kit/extras/CUPTI/include/cupti.h"
+  run4 --incremental --cuda-home="$kit"
+  want4 "added toolkit include path" 1 1 1
+  printf 'toolkit\n' > "$kit/extras/CUPTI/include/overlay.cuh"
+  run4 --incremental --cuda-home="$kit"
+  want4 "earlier -I header appeared" 0 1 0
+  grep -qx toolkit "$SB4/cf-af3" || { echo "FAIL: stale executable after -I shadow" >&2; exit 1; }
   mv "$TMP/unshadowed.cu" "$SB4/af3/src/tu_one.cu"
 )
 
@@ -450,6 +465,12 @@ want4 "unchanged NVCC_CCBIN=cc-b" 0 0 0
 unset NVCC_CCBIN
 run4 --incremental
 want4 "removed NVCC_CCBIN" 1 1 1
+run4 --incremental --archs=90a
+want4 "changed incremental architecture" 1 1 1
+run4 --incremental --archs=90a
+want4 "unchanged incremental architecture" 0 0 0
+run4 --incremental --archs=80
+want4 "restored incremental architecture" 1 1 1
 
 # 14. Direct g++ link (including spaces and relative --cuda-home) and NVCC fallback on overrides.
 unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
@@ -513,6 +534,59 @@ for env_case in "NVCC_PREPEND_FLAGS=--cudart=shared" "NVCC_APPEND_FLAGS=-L/alt/l
   if grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
     echo "FAIL: nvcc linked after clearing $env_case" >&2; exit 1
   fi
+done
+
+# 15. Only the quoted-include walk can see these files outside the stamp globs.
+# Cross a batch boundary, a directory symlink, a file symlink and a cycle.
+mkdir -p "$SB4/left" "$SB4/right side"
+ln -s left "$SB4/alias"
+ln -s "../right side/start.h" "$SB4/left/link.h"
+printf '#include "../../alias/first.h"\n' >> "$SB4/af3/src/af3.cu"
+for i in {1..70}; do
+  printf '#include "sibling%s.h"\n' "$i" >> "$SB4/left/first.h"
+  touch "$SB4/left/sibling$i.h"
+done
+printf '#include "leaf.h"\n#include "link.h"\n' > "$SB4/left/sibling1.h"
+printf '#include "leaf.h"\n#include "../left/first.h"\n' > "$SB4/right side/start.h"
+touch "$SB4/left/leaf.h" "$SB4/right side/leaf.h" "$SB4/left/unused.h"
+# Count just the sibling scans. A time threshold would depend on host load.
+cat > "$SB4/bin/sed" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in */left/sibling*.h*) echo "$(( $# - 2 ))" >> "$SCANS" ;; esac
+exec "$REAL_SED" "$@"
+EOF
+chmod +x "$SB4/bin/sed"
+REAL_SED="$(command -v sed)" SCANS="$SB4/scans" run4
+rm "$SB4/bin/sed"
+want4 "new include graph" 1 1 1
+awk '$1 > 64 { bad=1 } { n+=$1 } END { exit (bad || n != 70 || NR != 2) }' "$SB4/scans" ||
+  { echo "FAIL: expected two bounded scans of 70 siblings, got $(wc -l < "$SB4/scans")" >&2; exit 1; }
+echo change > "$SB4/left/unused.h"
+run4
+want4 "unreferenced sibling" 0 0 0
+for leaf in "right side/leaf.h" left/leaf.h left/sibling70.h; do
+  echo change > "$SB4/$leaf"
+  run4
+  want4 "edit to $leaf" 1 1 1
+  run4
+  want4 "unchanged after $leaf" 0 0 0
+done
+
+# 16. The second host tool reaches top-level headers through cpp/rfd4p/src.
+rf="$SB4/cpp/rfd4p/featurise"
+mkdir -p "$SB4/rfd4p/src"
+echo '#include "../src/generate.cuh"' > "$rf/featurise.cpp"
+printf '#include "../../../rfd4p/src/decoder.cuh"\n#include "../../../rfd4p/src/sampler.cuh"\n' \
+  > "$SB4/cpp/rfd4p/src/generate.cuh"
+touch "$SB4/rfd4p/src/"{decoder,sampler}.cuh
+run4
+for name in decoder sampler; do
+  before="$(cat "$rf/rfd4p-featurise.stamp")"
+  echo change > "$SB4/rfd4p/src/$name.cuh"
+  run4
+  [ "$(cat "$rf/rfd4p-featurise.stamp")" != "$before" ] ||
+    { echo "FAIL: missed transitive rfd4p header $name.cuh" >&2; exit 1; }
+  want4 "host-only edit to $name.cuh" 0 0 0
 done
 
 echo "PASS test_build_sh"
