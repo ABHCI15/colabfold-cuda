@@ -14,11 +14,12 @@ import oracle_input
 class OracleInputTests(unittest.TestCase):
     def test_decode_rejects_unsupported_dtype_and_shape_mismatch(self):
         f64_b64 = base64.b64encode(struct.pack("<d", 1.5)).decode("ascii")
-        with self.assertRaises(ValueError):
+        # (each by its own message: one float64 read as float32 is two values, which the shape check refuses too)
+        with self.assertRaisesRegex(ValueError, "unsupported oracle array dtype"):
             oracle_input.decode({"dtype": "f64", "shape": [1], "b64": f64_b64})
 
         f32_two = base64.b64encode(struct.pack("<2f", 1.0, 2.0)).decode("ascii")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "does not match shape"):
             oracle_input.decode({"dtype": "f32", "shape": [3], "b64": f32_two})
 
         # Valid f32 and i32 still decode cleanly.
@@ -50,7 +51,7 @@ class OracleInputTests(unittest.TestCase):
                 json.dump(bad_dump, f)
 
             with mock.patch.object(sys, "argv", ["oracle_input.py", dump_path, out_dir]):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "unsupported oracle array dtype"):
                     oracle_input.main()
 
             self.assertEqual(open(bin_path, "rb").read(), orig_bin)
