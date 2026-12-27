@@ -267,12 +267,12 @@ static inline float gated4x4VScale(int n, int heads, int D) {
   static_assert(LO_APPROX > 5 * BQ && LO > 5 * BQ, "streamRows4x4: one, two or five query tiles have no split into fours and threes");
   const int lo = pv8ApproxOn() ? LO_APPROX : LO;
   if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || PV_HACC_OFF || PV_HACC_HOLD) return 1.f;
-  // From 2,049 to 4,096 tokens under --approx: values at 2^-6, as the four-headed models' kernel has them there (twice the keys, the same
+  // From 2,048 to 4,096 tokens under --approx: values at 2^-6, as the four-headed models' kernel has them there (twice the keys, the same
   // room in a 16-bit sum). OpenDDE's refiner works on two tokens a residue, so this is its last four blocks from 1,025 residues.
 #ifndef LF_GATED_4X4_LONG
 #define LF_GATED_4X4_LONG 1
 #endif
-  if (LF_GATED_4X4_LONG && n > 2048 && n <= 4096 && pvHaccVScaleK(n) == 6) return ldexpf(1.f, -6);
+  if (LF_GATED_4X4_LONG && n >= 2048 && n <= 4096 && pvHaccVScaleK(std::max(n, 2049)) == 6) return ldexpf(1.f, -6);
   if (n > 2047 || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
