@@ -6,6 +6,10 @@
 // Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
 
+#ifndef LF_E8UP_X6_WIDE
+#define LF_E8UP_X6_WIDE 1  // allow exact divisors nPer in {3, 4, 6} in runE8_128x256 X-resident dispatch; 0 restores nPer==2 only
+#endif
+
 namespace upsw90 {
 
 struct Params {
@@ -4426,16 +4430,27 @@ UPSW_IMPL void runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t
   makeMap2D128(&p.tmW, w8Perm64, 2 * Hd, K, BN, BK);
   p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
-  if (LF_E8UP_X6 && K == 768 && p.nTiles == 12 && p.numTiles > sms && p.mTiles * 6 <= sms) {
-    constexpr int smemX6 = 6 * BM * BK + ST * BN * BK + 256;
-    static_assert(smemX6 <= 232448, "upSwigluE8_128x256X6K smem");
-    p.rot9 = 2;
-    const unsigned gridX6 = (unsigned)(p.mTiles * 6);
-    static LF_TLS bool attrX6 = false;
-    if (!attrX6) { CK(cudaFuncSetAttribute(upSwigluE8_128x256X6K<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemX6)); attrX6 = true; }
-    if (usePdl) pdlLaunch(upSwigluE8_128x256X6K<768>, dim3(gridX6), dim3(384), smemX6, p);
-    else        upSwigluE8_128x256X6K<768><<<gridX6, 384, smemX6, STREAM>>>(p);
-    return;
+  if (LF_E8UP_X6 && K == 768 && p.nTiles == 12 && p.numTiles > sms) {
+#if LF_E8UP_X6_WIDE
+    const int minPer = (p.numTiles + sms - 1) / sms;
+    const int nPer = (p.mTiles * 6 <= sms) ? 2
+                   : (minPer == 3 && p.mTiles * 4 <= sms) ? 3
+                   : (minPer == 4 && p.mTiles * 3 <= sms) ? 4
+                   : (minPer == 6 && p.mTiles * 2 <= sms) ? 6 : 0;
+#else
+    const int nPer = (p.mTiles * 6 <= sms) ? 2 : 0;
+#endif
+    if (nPer > 0) {
+      constexpr int smemX6 = 6 * BM * BK + ST * BN * BK + 256;
+      static_assert(smemX6 <= 232448, "upSwigluE8_128x256X6K smem");
+      p.rot9 = nPer;
+      const unsigned gridX6 = (unsigned)(p.mTiles * (12 / nPer));
+      static LF_TLS bool attrX6 = false;
+      if (!attrX6) { CK(cudaFuncSetAttribute(upSwigluE8_128x256X6K<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemX6)); attrX6 = true; }
+      if (usePdl) pdlLaunch(upSwigluE8_128x256X6K<768>, dim3(gridX6), dim3(384), smemX6, p);
+      else        upSwigluE8_128x256X6K<768><<<gridX6, 384, smemX6, STREAM>>>(p);
+      return;
+    }
   }
   static const int rmEnv = 1;
   p.rot9 = (rmEnv > 0 && p.nTiles == 12) ? 3 : 0;
