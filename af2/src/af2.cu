@@ -776,6 +776,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto tf = std::chrono::steady_clock::now();
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
+  auto extra16Base = [&](bool check) {
+    return lfmath::allowApprox() && FAST && !check && !dropout.enabled && !AF2_TIGHT &&
+           AF2_P16 && extra90::on() && bf16Kernels() && t.E > 0 && L >= 64;
+  };
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
@@ -795,12 +799,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
     // (with --approx alone: held in bf16 the default fold's output changes, and its time does not)
-    extra90::EXTRA16 = lfmath::allowApprox() && FAST && !check && !dropout.enabled && !t.extraZeros && !AF2_TIGHT &&
-                       AF2_P16 && extra90::on() && t.extraOnes && t.E > 0 && L >= 64;
+    extra90::EXTRA16 = extra16Base(check) && !t.extraZeros && t.extraOnes;
     if (extra90::EXTRA16) {
-      const size_t en = (size_t)t.E * L * 64;
-      t.extra16 = reinterpret_cast<float*>(scratch<__nv_bfloat16>("extra16", en));
-      extra90::tu_f32ToBf16(t.extra, reinterpret_cast<__nv_bfloat16*>(t.extra16), en, STREAM);
+      if (t.extra16Direct) {
+        t.extra16 = t.extra;
+      } else {
+        const size_t en = (size_t)t.E * L * 64;
+        t.extra16 = reinterpret_cast<float*>(scratch<__nv_bfloat16>("extra16", en));
+        extra90::tu_f32ToBf16(t.extra, reinterpret_cast<__nv_bfloat16*>(t.extra16), en, STREAM);
+      }
     }
     for (int b = 0; b < extraBlocks; ++b) {
       evoformerBlock(t, true, b, extra.block(b), b + 1 == extraBlocks);
@@ -1113,7 +1120,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
     if (dropout.enabled) af2drop::probe(out, pass, extra, main, tmpl);
 #endif
-    embed(t, pass, prevRow, prevPair, prevPos);
+    embed(t, pass, prevRow, prevPair, prevPos, extra16Base(check));
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
