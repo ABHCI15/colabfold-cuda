@@ -28,6 +28,7 @@ struct Trunk {
   float* extra;                 // [E, L, 64]
   float* extra16 = nullptr;     // BF16 extra MSA while extra blocks run (extra90::EXTRA16), else null
   bool extra16Direct = false;   // extraEmbedBf16K wrote BF16 straight into extra (reused by rest() & graph capture)
+  bool extraHalfAlloc = false;  // t.extra allocated at BF16 size (only valid when every pass is extraZeros or extra16Direct)
   float* pair;                  // [L, L, 128]
   const float* msaMask;         // [N, L]
   const float* extraMask;       // [E, L]
@@ -345,6 +346,7 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1),
         reinterpret_cast<__nv_bfloat16*>(t.extra), erows);
     } else {
+      if (t.extraHalfAlloc) { fprintf(stderr, "af2: FP32 extra embed into BF16-sized t.extra\n"); lfExit(1); }
       extraEmbedK<<<blocks(erows * 64), 256, 0, STREAM>>>(
         Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1), t.extra, erows);
@@ -1023,7 +1025,8 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         const float* trLnS = P(ln + "/scale", blk);
         const float* trLnO = P(ln + "/offset", blk);
 #if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
-        const bool tryFused = coltr90::canRunE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+        const coltr90::E8Plan e8Plan = coltr90::prepareE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+        const bool tryFused = e8Plan.ok;
 #else
         constexpr bool tryFused = false;
 #endif
@@ -1031,7 +1034,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows, tryFused)) {
           colfp8_90::runColAttn(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
 #if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
-          if (tryFused && coltr90::runE8(o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
+          if (tryFused && coltr90::runE8(e8Plan, o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
             transitionDone = true;
             return;
           }
