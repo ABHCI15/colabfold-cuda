@@ -208,8 +208,11 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
   }
   fl90::PV_HACC_USED = true;
   if (!quantized) quantF16(tn, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
-  if (!launchUpSwiglu2(p.x8, p.sfX, p.we1->w8, p.we1->sf, g8, sfG, M, I, C, Mp, p.we1->Np, p.ovf, STREAM)) return false;
-  return launchGemm(g8, sfG, p.we2->w8, p.we2->sf, proj, M, C, I, Mp, p.we2->Np, C, 1.f, p.ovf, STREAM);
+  const bool ok =
+      launchUpSwiglu2(p.x8, p.sfX, p.we1->w8, p.we1->sf, g8, sfG, M, I, C, Mp, p.we1->Np, p.ovf, STREAM) &&
+      launchGemm(g8, sfG, p.we2->w8, p.we2->sf, proj, M, C, I, Mp, p.we2->Np, C, 1.f, p.ovf, STREAM);
+  if (!ok && quantized) { fprintf(stderr, "diffusion: mx8df2 FFW launch failed on pre-quantized input\n"); lfExit(1); }
+  return ok;
 }
 #endif
 

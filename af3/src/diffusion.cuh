@@ -5560,6 +5560,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             mx8df2::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx2)) {
           upSwF16Done = sp24Done = true;
         }
+#if LF_ADA_MX2_SM12
+        if (tnMx2 && !upSwF16Done) { fprintf(stderr, "diffusion: mx8df2 FFW did not consume pre-quantized input\n"); lfExit(1); }
+#endif
       }
 #endif
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
