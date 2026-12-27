@@ -3817,12 +3817,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
 #if LF_STRUCTURAL_FAST
-  // gFused (gin256 / ginw90) allocates only grid.qkvg (4*Wd*2, with kvPack carved inside) + grid.gathered/g8 (<= Wd*2):
-  // never grid.norm, grid.act, grid.rawbias, or grid.out16. Using perRowDirect (= 5*Wd*2) avoids 2x overcounting so
-  // Hopper whole-plane ginw90 + kvPack + single-GEMM fp8GemmTN reach n = 2,000 at C = 384 (OpenDDE refiner at 1,000 res).
-  const size_t perRow = ((LF_GRID_DIRECT && directOut) || gFused) ? perRowDirect : perRowFull;
+  // gFused (gin256 / ginw90) never allocates grid.norm, grid.act, or grid.rawbias; it allocates grid.qkvg
+  // ((rows*n + 128)*4*Wd*sizeof(T)) + grid.gathered (<= rows*n*Wd*sizeof(T)), plus a fallback output buffer
+  // whenever output is not proven direct (grid.out16 for PAIR16 && !outBias when tr && !RESIDUAL_UNTRANSPOSED,
+  // or grid.out for outBias / !PAIR16). Pricing both the fallback output buffer and the 128-row qkvg tail pad
+  // preserves whole-plane ginw90 on all-ones OpenDDE refiner (n = 2,000, C = 384) without under-budgeting
+  // masked, output-biased, or non-direct fallback chunks.
+  const bool gFusedProvenDirect = gFused && PAIR16 && !outBias &&
+      (!tr || RESIDUAL_UNTRANSPOSED || (LF_GRID_DIRECT && directOut && !flashRegStaged() && !FLASH_QHI));
+  const size_t gFusedOutRow = (!gFused || gFusedProvenDirect) ? 0
+                            : (std::is_same_v<T, half> && PAIR16 && !outBias) ? ((size_t)n * C * sizeof(T))
+                            : ((size_t)n * C * sizeof(float));
+  const size_t perRow = gFused ? (perRowDirect + gFusedOutRow)
+                      : (LF_GRID_DIRECT && directOut) ? perRowDirect
+                      : perRowFull;
+  const size_t qkvgPadReserve = gFused ? (size_t)128 * 4 * Wd * sizeof(T) : 0;
 #else
   const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
+  const size_t qkvgPadReserve = 0;
 #endif
   // (a tail chunk below minDirectRows falls back from flashGrid2RDirect to grid.out16 while the prior chunk's larger
   // qkvg/gathered buffers stay in scratch; reserve that worst-case tail out16 buffer up front)
@@ -3841,7 +3853,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_WHOLE 1
 #endif
   constexpr bool gridWhole = LF_GRID_WHOLE;
-  if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
+  if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n + qkvgPadReserve <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
   // (when streamNorm is set, grid80::runI8 still holds no grid.norm/rawbias/act — allow up to n rows when
   // leverRows and <= cardBytes()/4 permit, releasing grid.qkvg/grid.gathered right after gridAttention so
@@ -3858,12 +3870,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   else {
     // (g80StreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
     // of a few rows, which another kernel computes)
-    if (g80StreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve) >= (size_t)n) maxR = n;
-    R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve)));
+    if (g80StreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve + qkvgPadReserve) >= (size_t)n) maxR = n;
+    R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve + qkvgPadReserve)));
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
       const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T);
-      R = std::min<size_t>(R, std::max<size_t>(1, leverRows("grid.rows", perRowFb, maxR, baseSpare)));
+      R = std::min<size_t>(R, std::max<size_t>(1, leverRows("grid.rows", perRowFb, maxR, baseSpare + qkvgPadReserve)));
     }
   }
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
