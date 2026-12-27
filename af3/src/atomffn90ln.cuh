@@ -119,6 +119,14 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
+#ifndef LF_ATOM90_MOD64
+#define LF_ATOM90_MOD64 1
+#endif
+#if LF_ATOM90_MOD64
+// Defined in atomffn90t.cuh below. The 64-row kernels receive the same floor(UINT_MAX / q1).
+__device__ __forceinline__ int fastMod(int row, int q1, unsigned invQ);
+#endif
+
 template <bool PRE_NORMED>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
@@ -169,7 +177,11 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         const int row = a0 + warp * 4 + r;
+#if LF_ATOM90_MOD64
+        pr4[r] = fastMod(row, p.q1, p.invQ);
+#else
         pr4[r] = (row < p.q1) ? row : (row % p.q1);
+#endif
         v[r] = (row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
       }
       if (p.prevY || p.prevAtt) {
@@ -407,7 +419,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     for (int r = 0; r < 8; ++r) {
       const int row = a0 + cwarp * 8 + r;
       if (row < p.A) {
+#if LF_ATOM90_MOD64
+        const int pr = fastMod(row, p.q1, p.invQ);
+#else
         const int pr = (row < p.q1) ? row : (row % p.q1);
+#endif
         xr8[r] = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         if constexpr (!NO_RES) { g8[r] = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane); }
         sc8[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
@@ -468,7 +484,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     for (int r = 0; r < 8; ++r) {
       const int row = a0 + cwarp * 8 + r;
       if (row < p.A) {
+#if LF_ATOM90_MOD64
+        const int pr = fastMod(row, p.q1, p.invQ);
+#else
         const int pr = (row < p.q1) ? row : (row % p.q1);
+#endif
         xr8[r] = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         if constexpr (!NO_RES) {
           y8[r] = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
@@ -613,7 +633,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
       } else {
+#if LF_ATOM90_MOD64
+        const int pr = fastMod(row, p.q1, p.invQ);
+#else
         const int pr = (row < p.q1) ? row : (row % p.q1);
+#endif
         float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         if constexpr (NO_RES) {
           const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
