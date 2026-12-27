@@ -33,6 +33,10 @@
 #ifndef LF_AF2_COLPACK90
 #define LF_AF2_COLPACK90 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
+// The column attention's next scores under way while a softmax runs (449 to 512 rows; same bytes)
+#ifndef LF_AF2_COLATT_AHEAD
+#define LF_AF2_COLATT_AHEAD 1
+#endif
 #ifndef LF_AF2_COLPACK_G8
 #define LF_AF2_COLPACK_G8 1
 #endif
