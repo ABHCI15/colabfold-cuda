@@ -6662,10 +6662,19 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
 #ifndef LF_ZY16_QKV90
 #define LF_ZY16_QKV90 1
 #endif
+inline bool qkvWResZyOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("LF_QKV_E8_WRES");
+    return (!e || !*e) ? true : (std::atoi(e) != 0);
+  }();
+  return on;
+}
 inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_ZY8_90 && LF_ZY8_QKV90 && sms >= 128 && fp8Denoiser() && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) &&
-         M >= 64 && ((M + 255) / 256) * 16 <= sms;
+  if (!LF_ZY8_90 || !LF_ZY8_QKV90 || !fp8Denoiser() || !hopperKernels() || N != 3072 || K != 768 || ((uintptr_t)out & 15) || M < 64) return false;
+  const bool oneWave = sms >= 128 && ((M + 255) / 256) * 16 <= sms;
+  const bool wRes = qkvWResZyOn() && sms >= 112 && ((M + 255) / 256) * 16 > sms;
+  return oneWave || wRes;
 }
 inline void runZy8Qkv(const uint8_t* x8, const uint8_t* w8Perm, const float* xSc, const float* wSc, half* out, int M) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
