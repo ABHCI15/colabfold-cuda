@@ -6,6 +6,10 @@
 #ifndef LF_DT_F16_SM12_MIN_SMS
 #define LF_DT_F16_SM12_MIN_SMS 150   // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
 #endif
+// (the queries and keys beside 8-bit values: an RTX PRO 6000's diffusion, OpenBind-0, takes 5% less at 2,000 rows and 2% more at 5,000; an RTX 5090's 0.8% less at 2,800)
+#ifndef LF_DT_F16_SM12_SLICE_MAX
+#define LF_DT_F16_SM12_SLICE_MAX 3000
+#endif
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include <climits>
 #include <map>
@@ -75,6 +79,7 @@ inline const half* packedSlice(const half* wPtr, int K, int N, int ldw, int colO
 // Direct slice entry point (used for exact Q+K [0..2*Wd) inside hybrid QKVg with ldw=ldy=4*Wd).
 inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int K, int N,
                      int ldw, int colOff, int ldy, float alpha = 1.f) {
+  if (rows > LF_DT_F16_SM12_SLICE_MAX) return false;
   if (!active() || rows < 256 || K <= 0 || (K & 31) != 0 || N < 64 || (N & 7) != 0 ||
       colOff < 0 || ldw < colOff + N || ldy < N || (ldy & 7) != 0 ||
       !X || !wPtr || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
