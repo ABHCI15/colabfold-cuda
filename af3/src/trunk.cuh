@@ -1290,17 +1290,20 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     linear<float, float>(t.single, fromSingle, n, t.Cs, t.Cm, E + "extraMsaTargetFeat");
     size_t rows = (size_t)t.S * n;
     if (lenW(E + "msaActivations") != (size_t)41 * t.Cm) { fprintf(stderr, "chai's msa features are not 41 wide\n"); lfExit(1); }
-    int chains = 1;
-    { const int* asym = M.i("batch.features.asymId"); for (int k = 0; k < n; ++k) chains = std::max(chains, asym[k] + 1); }
-    int* chainHit = scratch<int>("emb.chainHit", (size_t)t.S * chains);
-    CK(cudaMemsetAsync(chainHit, 0, (size_t)t.S * chains * sizeof(int), STREAM));
-    chaiChainHitK<<<blocks(rows), 256, 0, STREAM>>>(t.msaRows, t.msaMask, Idev("batch.features.asymId"), chainHit, rows, n, chains);
     // (the paired block's row count: a batch without it - a dump's - has none, as af3-any-model's num_paired None)
-    int pairedRows = M.has("batch.pairedRows") ? (int)M.meta("batch.pairedRows") : 0;
+    const int pairedRows = M.has("batch.pairedRows") ? (int)M.meta("batch.pairedRows") : 0;
+    const bool perCell = M.has("batch.msaPaired") && M.has("batch.msaSource");
+    int chains = 1; int* chainHit = nullptr;
+    if (!perCell && pairedRows > 1) {     // (read only where the batch does not give each cell's pairing itself)
+      const int* asym = M.i("batch.features.asymId"); for (int k = 0; k < n; ++k) chains = std::max(chains, asym[k] + 1);
+      chainHit = scratch<int>("emb.chainHit", (size_t)t.S * chains);
+      CK(cudaMemsetAsync(chainHit, 0, (size_t)t.S * chains * sizeof(int), STREAM));
+      chaiChainHitK<<<blocks(rows), 256, 0, STREAM>>>(t.msaRows, t.msaMask, Idev("batch.features.asymId"), chainHit, rows, n, chains);
+    }
     chaiMsaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, Idev("batch.features.asymId"),
       chainHit, chains, pairedRows, M.has("batch.isLigand") ? Idev("batch.isLigand") : nullptr, W(E + "msaActivations"),
       W(E + "msaActivationsBias"), fromSingle, t.msa, rows, n, t.Cm,
-      M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr, M.has("batch.msaPaired") ? Idev("batch.msaPaired") : nullptr);
+      M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr, perCell ? Idev("batch.msaPaired") : nullptr);
     ++t.pass;
     return;
   }
