@@ -3115,6 +3115,26 @@ inline bool gridChainF8(int n) {
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
+  // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
+  // that pair are closed here (PLUMB, issue 5 #8114137399).
+  //
+  // 1. A PASS THAT NEVER RUNS must not leave the latch armed. isDeadGridAttention returns below
+  //    without reaching any consumer, so a dead pass used to carry one block's verdict into the
+  //    next: row A arms, column A is dead, row B is dead, and column B then normalises B's pair
+  //    with A's moments. VERIFY cannot see it, because LF_GOUT_SKIP_ROW's skipped row still runs
+  //    the row gin that clears. A row pass may always clear on entry -- it is the producer, and
+  //    its own gin reads nothing -- and a column pass clears on the way out by whichever road it
+  //    leaves, which is a no-op whenever its consumer already cleared.
+  // 2. THE TWO PASSES MUST NORMALISE THE SAME TENSOR. Under trunk.cuh's parallelPairUpdates (and
+  //    anywhere else RESIDUAL_INTO is set) the row pass adds into the block's running sum while
+  //    the column pass reads the pair ENTERING the block, so the moments describe a plane the
+  //    consumer never sees. Refusing on either side is enough; this refuses on both, since
+  //    RESIDUAL_INTO is thread-local and need not agree between the two passes.
+  if (!tr || RESIDUAL_INTO) { lf_stats::ARMED = false; lf_stats::ARMED_N = 0; }
+  struct ArmGuard {
+    bool on;
+    ~ArmGuard() { if (on) { lf_stats::ARMED = false; lf_stats::ARMED_N = 0; } }
+  } armGuard{tr};
   if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
@@ -3966,8 +3986,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // with 256 rows a chunk clears the prs floor on every chunk and publishes on none,
             // so 128 MiB of named capacity was held with zero writers. No OOM was observed; it
             // is capacity that was never going to be filled.
+            // !RESIDUAL_INTO: the producer does not even arm where the two passes would be
+            // normalising different tensors (PLUMB, issue 5 #8114137399). gridAttention refuses
+            // at the reader as well; this keeps the plane from being reserved at all.
             const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
-            if (ginmoments::at(C) && gpWhole && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
+            if (ginmoments::at(C) && gpWhole && !RESIDUAL_INTO && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
               gp.stats = scratch<float2>("gout.moments", (size_t)n * (size_t)n);
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
