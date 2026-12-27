@@ -70,15 +70,15 @@ inline LF_TLS cudaStream_t STREAM = cudaStreamPerThread;
 // share one. Side{after}: the launches that follow go to the second stream, starting once `after` (an event recorded on
 // the main stream) has passed; join() puts them back and makes the main stream wait for them. In a capture these are the
 // graph's edges; eager, real waits. The arithmetic is the main chain's own - only its order in time changes.
-struct SideStream { cudaStream_t s = nullptr; cublasHandle_t h = nullptr; cudaEvent_t ev[4] = {}; };
+struct SideStream { cudaStream_t s = nullptr; cublasHandle_t h = nullptr; cudaEvent_t ev[4] = {}; void* ws = nullptr; };
+inline LF_TLS SideStream SIDE_STREAM;
 inline SideStream& sideStream() {
-  static LF_TLS SideStream x;
+  SideStream& x = SIDE_STREAM;
   if (!x.s) {
     if (cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&x.h) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream\n"); exit(1); }
     cublasSetStream(x.h, x.s);
     cublasMath_t mode; if (cublasGetMathMode(H, &mode) == CUBLAS_STATUS_SUCCESS) cublasSetMathMode(x.h, mode);
-    void* ws = nullptr;
-    if (cudaMalloc(&ws, 64 << 20) != cudaSuccess || cublasSetWorkspace(x.h, ws, 64 << 20) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream's workspace\n"); exit(1); }
+    if (cudaMalloc(&x.ws, 64 << 20) != cudaSuccess || cublasSetWorkspace(x.h, x.ws, 64 << 20) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream's workspace\n"); exit(1); }
     for (auto& e : x.ev) if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { fprintf(stderr, "no event\n"); exit(1); }
   }
   return x;
@@ -109,6 +109,18 @@ inline bool capturingNow() {
 // whether this (captured) step may use the second stream: made in an EAGER step - cuBLAS cannot create a handle inside a
 // capture - so a step forks only once an eager one has run with the switch on
 inline LF_TLS bool SIDE_READY = false;
+// the second stream given back, its workspace with it (made again at its next use): between jobs, with no graph left that names it
+inline void sideStreamGiveBack() {
+  SideStream& x = SIDE_STREAM;
+  SIDE_READY = false;
+  if (!x.s) return;
+  cudaStreamSynchronize(x.s);
+  for (auto& e : x.ev) if (e) cudaEventDestroy(e);
+  if (x.h) cublasDestroy(x.h);
+  if (x.ws) cudaFree(x.ws);
+  cudaStreamDestroy(x.s);
+  x = SideStream{};
+}
 inline bool sideForCapture(bool wanted) {
   if (!wanted) return false;
   if (!capturingNow()) { sideStream(); SIDE_READY = true; return false; }
