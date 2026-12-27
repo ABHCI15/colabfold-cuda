@@ -1,0 +1,19 @@
+// Pure-Bean 3D Block-Sparse-K INT8 Tensor Core Triangle Multiplication Kernel (P=0, zero coarse pass!)
+// Evolved by CuBeans open-ended Bitter-Lesson search (cbean_tri_sparse_evo.py, 306 evals, Winner #16: 2.48x, valLN=0.0075, cos=0.9991)
+// Lowered & emitted verbatim by bean-lang 0.5.3 (tile=64x64x64, warps=2, pipe_stages=1, swz_B=4, unroll=2, 0 B spills, 8192 B SMEM)
+bean tri_p0_i8_64(
+  A: i8[C, M, K], B: i8[C, N, K], SA: f32[C, M], SB: f32[C, N],
+  BlkIdx: i32[C, NTM, NTN, NB], NB1_buf: i32[NB1]
+) -> (T: bf16[C, M, N]) {
+  par c in 0..C {
+    par m in 0..M {
+      par n in 0..N {
+        let acc = tile_fold bk in 0..NB using Sum {
+          let k0 = clamp_idx(BlkIdx[c, clamp_idx(idiv(m, 64), NTM), clamp_idx(idiv(n, 64), NTN), bk], NB1) * 64
+          contract(A[c, m, k0..k0 + 64], B[c, n, k0..k0 + 64]^T)
+        }
+        T[c, m, n] := bf16(f32(acc) * SA[c, m] * SB[c, n])
+      }
+    }
+  }
+}
