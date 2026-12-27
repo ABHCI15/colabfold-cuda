@@ -1,0 +1,25 @@
+// sg80_aniso_score.bean - CuBeans-evolved Anisotropic Per-Channel Triangle Attention Block Scorer
+//
+// Discovered via unconstrained elementary tensor-DAG evolution (cbean_triattn_open_dag_evo.py + v2):
+//   score(g, h, qb, kb) = (dot(Qm, Km) + 1.5 * dot(Qstd, Kstd)) * scale + B_lse + 0.35 * relu(B_mean)
+//                       = dot64(Q64[g,h,qb,:], K64[g,h,kb,:]) * scale + B_lse + 0.35 * relu(B_mean)
+// Drops isotropic L2 radii (q_rad, k_rad) AND b_pm softmax pass completely while cutting unseen r2 error!
+
+bean sg80_aniso_score(
+    Q64: f16[G, H, NQ, D2],
+    K64: f16[G, H, NK, D2],
+    B_lse: f32[H, NQ, NK],
+    B_mean: f32[H, NQ, NK],
+    scale: f32
+) -> (S: f32[G, H, NQ, NK]) {
+  par g in 0..G {
+    par h in 0..H {
+      par qb in 0..NQ {
+        par kb in 0..NK {
+          let qk_env = contract(Q64[g, h, qb, :], K64[g, h, kb, :]^T) * scale
+          S[g, h, qb, kb] := qk_env + B_lse[h, qb, kb] + 0.35 * max(B_mean[h, qb, kb], 0.0)
+        }
+      }
+    }
+  }
+}

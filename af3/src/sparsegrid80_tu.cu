@@ -28,10 +28,11 @@ namespace {
 
 #if SPARSEGRID80_DEV
 constexpr float INV_LOG2E = 0.6931471805599453f;
-constexpr float C_ENV = 0.45f;
-constexpr float W_PM = 3.0f;
 constexpr float W_BM = 0.35f;
 constexpr float W_LSE = 1.0f;
+#if !LF_SPARSE_GRID80_ANISO
+constexpr float C_ENV = 0.45f;
+constexpr float W_PM = 3.0f;
 constexpr float INV_T_PM = 1.0f / 1.25f;
 
 // K is written once and read by every query block. Group four channels
@@ -40,6 +41,11 @@ __device__ __forceinline__ size_t k_mean_offset(int gh, int nb, int blk, int d) 
   return (((size_t)gh * (D_HEAD / 4) + d / 4) * nb + blk) * 4 + d % 4;
 }
 #endif
+#endif
+}  // namespace
+
+#if !LF_SPARSE_GRID80_ANISO
+namespace {
 
 // ---------------------------------------------------------------------------
 // Kernel 1: Direct-QKVg Warp-Per-Block Pooler (1 warp = 32 threads = D=32)
@@ -1752,9 +1758,462 @@ sparseFixed128K(const half* __restrict__ qkvg, const half* __restrict__ selected
 }
 }  // namespace
 #endif
+#endif  // !LF_SPARSE_GRID80_ANISO
+
+#if LF_SPARSE_GRID80_ANISO
+namespace aniso {
+
+static_assert((K_KEEP % 32) == 0 && K_KEEP >= 32 && NK_KEEP <= 32,
+              "LF_SPARSE_GRID80_ANISO requires K_KEEP multiple of 32 in [32, 256]");
+static_assert(LF_SPARSE_GRID80_ANISO_STRIDE == 1 || LF_SPARSE_GRID80_ANISO_STRIDE == 2 ||
+              LF_SPARSE_GRID80_ANISO_STRIDE == 4 || LF_SPARSE_GRID80_ANISO_STRIDE == 8,
+              "LF_SPARSE_GRID80_ANISO_STRIDE must divide RB=8");
+
+constexpr float LOG2E = 1.4426950408889634f;
+constexpr int ANISO_STRIDE = LF_SPARSE_GRID80_ANISO_STRIDE;
+
+#if SPARSEGRID80_DEV
+constexpr float SQRT_ALPHA = 1.224744871391589f;  // sqrt(1.5): evolved anisotropic channel-std weight
+constexpr int ANISO_SLABS = K_KEEP / 32;
+
+__device__ __forceinline__ uint32_t smem_ptr(const void* p) {
+  return (uint32_t)__cvta_generic_to_shared(p);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+  uint32_t a = smem_ptr(dst);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void cp_wait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+__device__ __forceinline__ void ldmx4(unsigned d[4], const void* p) {
+  uint32_t a = smem_ptr(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldmx4t(unsigned d[4], const void* p) {
+  uint32_t a = smem_ptr(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+__device__ __forceinline__ void mma16816(float c[4], const unsigned a[4], const unsigned b[2]) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ unsigned pack_h2(float a, float b) {
+  half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<const unsigned*>(&h);
+}
+#endif
+
+// Kernel 1 (Aniso): Single-Pass Per-Channel (mean, sqrt(1.5)*std) Envelope Pooler.
+//   ZERO second pass over QKVg, ZERO warp shuffles inside loop, ZERO sqrtf inside loop, ZERO SMEM, 0 B spills!
+//   Warps 0..3 pool Q[h=0..3], warps 4..7 pool K[h=0..3] (4 BK=8 sub-blocks) reading contiguous 512B/token.
+template <int ROW_STRIDE>
+__global__ void __launch_bounds__(256)
+pool_aniso64_k(
+    const half* __restrict__ qkvg,
+    half* __restrict__ q64,  // [G*4, nqBlk, 64]
+    half* __restrict__ k64,  // [G*4, nkBlk, 64]
+    int B, int N, int nqBlk, int nkBlk) {
+#if SPARSEGRID80_DEV
+  const int qb  = (int)blockIdx.x;
+  const int g   = (int)blockIdx.y;
+  const int wid = (int)threadIdx.x >> 5;
+  const int d   = (int)threadIdx.x & 31;
+  const int isK = wid >> 2;
+  const int h   = wid & 3;
+  const int gh  = g * HEADS + h;
+  const int b0  = g * RB;
+  const int b1  = min(B, b0 + RB);
+
+  if (!isK) {
+    const int t0 = qb * QB;
+    const int t1 = min(N, t0 + QB);
+    const int tcnt = t1 - t0;
+    float s1 = 0.f, s2 = 0.f;
+    int cnt = 0;
+    for (int b = b0; b < b1; b += ROW_STRIDE) {
+      const half* row = qkvg + ((size_t)b * N + t0) * 512 + h * 32 + d;
+      for (int t = 0; t < tcnt; ++t) {
+        float x = __half2float(row[(size_t)t * 512]);
+        s1 += x;
+        s2 = fmaf(x, x, s2);
+        ++cnt;
+      }
+    }
+    const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+    const float mu  = s1 * inv;
+    const float var = fmaxf(s2 * inv - mu * mu, 0.f);
+    half* dst = q64 + ((size_t)gh * nqBlk + qb) * 64;
+    dst[d]      = __float2half(mu);
+    dst[d + 32] = __float2half(sqrtf(var) * SQRT_ALPHA);
+  } else {
+    const int kb0 = qb * 4;
+    for (int sub = 0; sub < 4; ++sub) {
+      const int kb = kb0 + sub;
+      if (kb >= nkBlk) break;
+      const int kt0 = kb * BK;
+      const int kt1 = min(N, kt0 + BK);
+      const int kcnt = kt1 - kt0;
+      float s1 = 0.f, s2 = 0.f;
+      int cnt = 0;
+      for (int b = b0; b < b1; b += ROW_STRIDE) {
+        const half* row = qkvg + ((size_t)b * N + kt0) * 512 + (4 + h) * 32 + d;
+        for (int t = 0; t < kcnt; ++t) {
+          float x = __half2float(row[(size_t)t * 512]);
+          s1 += x;
+          s2 = fmaf(x, x, s2);
+          ++cnt;
+        }
+      }
+      const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+      const float mu  = s1 * inv;
+      const float var = fmaxf(s2 * inv - mu * mu, 0.f);
+      half* dst = k64 + ((size_t)gh * nkBlk + kb) * 64;
+      dst[d]      = __float2half(mu);
+      dst[d + 32] = __float2half(sqrtf(var) * SQRT_ALPHA);
+    }
+  }
+#else
+  (void)qkvg; (void)q64; (void)k64; (void)B; (void)N; (void)nqBlk; (void)nkBlk;
+#endif
+}
+
+// Kernel 2 (Aniso): Fast Bias Aggregator (b_pm softmax eliminated -> b_lse + b_mean only, NaN-safe, 0 B spills).
+__global__ void __launch_bounds__(128)
+agg_bias_aniso_k(
+    const half* __restrict__ bias,
+    float* __restrict__ b_lse,
+    float* __restrict__ b_mean,
+    int N, int stride, int nqBlk, int nkBlk) {
+#if SPARSEGRID80_DEV
+  const int qb  = (int)blockIdx.x;
+  const int h   = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int q0  = qb * QB;
+  const int q1  = min(N, q0 + QB);
+  const int qcnt = q1 - q0;
+  const half* biasH = bias + (size_t)h * N * stride;
+  const size_t outBase = ((size_t)h * nqBlk + qb) * nkBlk;
+
+  for (int kb = tid; kb < nkBlk; kb += 128) {
+    const int k0 = kb * BK;
+    const int k1 = min(N, k0 + BK);
+    const int kcnt = k1 - k0;
+    float mx = -1e30f, bsum = 0.f;
+    bool has_nan = false;
+    for (int q = q0; q < q1; ++q) {
+      const half* row = biasH + (size_t)q * stride + k0;
+      for (int k = 0; k < kcnt; ++k) {
+        float v = __half2float(row[k]) * INV_LOG2E;
+        if (!isfinite(v)) has_nan = true;
+        else { mx = fmaxf(mx, v); bsum += v; }
+      }
+    }
+    float esum = 0.f;
+    if (!has_nan) {
+      for (int q = q0; q < q1; ++q) {
+        const half* row = biasH + (size_t)q * stride + k0;
+        for (int k = 0; k < kcnt; ++k) {
+          float v = __half2float(row[k]) * INV_LOG2E;
+          esum += __expf(v - mx);
+        }
+      }
+    }
+    const float cnt = (float)max(qcnt * kcnt, 1);
+    b_lse[outBase + kb]  = has_nan ? -1e30f : (mx + logf(fmaxf(esum, 1e-30f)) - logf(cnt));
+    b_mean[outBase + kb] = has_nan ? 0.f : (bsum / cnt);
+  }
+#else
+  (void)bias; (void)b_lse; (void)b_mean; (void)N; (void)stride; (void)nqBlk; (void)nkBlk;
+#endif
+}
+
+// Kernel 3 (Aniso): Zero-Gather 4-QB-Per-CTA FP16-Packed 64-dim Anisotropic Dot + Warp Top-K + Bitonic Sort.
+template <int NK_SEL>
+__global__ void __launch_bounds__(128, 2)
+select_topk_aniso_k(
+    const half* __restrict__ q64,    // [G*4, nqBlk, 64]
+    const half* __restrict__ k64,    // [G*4, nkBlk, 64]
+    const float* __restrict__ b_lse,
+    const float* __restrict__ b_mean,
+    int32_t* __restrict__ blkIdx,
+    int nqBlk, int nkBlk, float scale) {
+#if SPARSEGRID80_DEV
+  const int qb0  = (int)blockIdx.x * 4;
+  const int gh   = (int)blockIdx.y;
+  const int h    = gh & 3;
+  const int tid  = (int)threadIdx.x;
+  const int wid  = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ half2 sm_q[4][32];  // 4 query blocks x 64 halves = 512 B!
+  __shared__ float sm_sc[4][MAX_NK_BLK];
+
+  if ((qb0 + wid) < nqBlk) {
+    const half2* qp = reinterpret_cast<const half2*>(q64 + ((size_t)gh * nqBlk + (qb0 + wid)) * 64);
+    sm_q[wid][lane] = qp[lane];
+  }
+  __syncthreads();
+
+  const half* kBase = k64 + (size_t)gh * nkBlk * 64;
+  const int nqValid = min(4, nqBlk - qb0);
+
+  for (int kb = tid; kb < nkBlk; kb += 128) {
+    const uint4* kp = reinterpret_cast<const uint4*>(kBase + (size_t)kb * 64);
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    for (int u = 0; u < 8; ++u) {
+      uint4 kv = kp[u];
+      const half2* kh = reinterpret_cast<const half2*>(&kv);
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float2 kf = __half22float2(kh[p]);
+        int idx = u * 4 + p;
+        float2 q0f = __half22float2(sm_q[0][idx]);
+        d0 = fmaf(q0f.x, kf.x, fmaf(q0f.y, kf.y, d0));
+        if (nqValid > 1) { float2 q1f = __half22float2(sm_q[1][idx]); d1 = fmaf(q1f.x, kf.x, fmaf(q1f.y, kf.y, d1)); }
+        if (nqValid > 2) { float2 q2f = __half22float2(sm_q[2][idx]); d2 = fmaf(q2f.x, kf.x, fmaf(q2f.y, kf.y, d2)); }
+        if (nqValid > 3) { float2 q3f = __half22float2(sm_q[3][idx]); d3 = fmaf(q3f.x, kf.x, fmaf(q3f.y, kf.y, d3)); }
+      }
+    }
+    const float dots[4] = {d0, d1, d2, d3};
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      if (q < nqValid) {
+        size_t bo = ((size_t)h * nqBlk + (qb0 + q)) * nkBlk + kb;
+        float sc = dots[q] * scale + W_LSE * b_lse[bo] + W_BM * fmaxf(b_mean[bo], 0.f);
+        sm_sc[q][kb] = isfinite(sc) ? sc : -1e30f;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (wid >= nqValid) return;
+  const int qb = qb0 + wid;
+  float* my_sc = sm_sc[wid];
+
+  int sel_i = 0x7fffffff;
+  for (int k = 0; k < NK_SEL; ++k) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int kb = lane; kb < nkBlk; kb += 32) {
+      float v = my_sc[kb];
+      if (v > bv || (v == bv && kb < bi)) { bv = v; bi = kb; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+      int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == k) sel_i = bi;
+    if (lane == 0 && bi < nkBlk) my_sc[bi] = -INFINITY;
+    __syncwarp();
+  }
+  for (int sz = 2; sz <= 32; sz <<= 1) {
+    bool asc = ((lane & sz) == 0);
+    for (int st = sz >> 1; st > 0; st >>= 1) {
+      int peer = __shfl_xor_sync(0xffffffffu, sel_i, st);
+      bool up = ((lane & st) == 0);
+      if ((up == asc) ? (sel_i > peer) : (sel_i < peer)) sel_i = peer;
+    }
+  }
+  if (lane < NK_SEL) {
+    blkIdx[((size_t)gh * nqBlk + qb) * NK_SEL + lane] = sel_i;
+  }
+#else
+  (void)q64; (void)k64; (void)b_lse; (void)b_mean; (void)blkIdx; (void)nqBlk; (void)nkBlk; (void)scale;
+#endif
+}
+
+// Kernel 4 (Aniso): Zero-Gather Direct-Bias Tensor Core Attention (70 regs, 8 KB SMEM, 0 B spills, exp2f, exact tail).
+__global__ void __launch_bounds__(64)
+direct_bias_exp2_aniso_k(
+    const half* __restrict__ qkvg,
+    const half* __restrict__ pairBias,
+    const int32_t* __restrict__ blkIdx,
+    half* __restrict__ out,
+    int B, int N, int stride, int NQ, float scaleLog2) {
+#if SPARSEGRID80_DEV
+  extern __shared__ half sm[];
+  const int qb = (int)blockIdx.x;
+  const int by = (int)blockIdx.y;
+  const int b  = by >> 2;
+  const int h  = by & 3;
+  const int g  = b / RB;
+  const int gh = g * HEADS + h;
+
+  const int tid  = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int mg   = lane >> 2;
+  const int mt   = lane & 3;
+  const int pair = mt * 2;
+  const int q0   = qb * QB + warp * 16 + mg;
+
+  const int32_t* bIdx = blkIdx + ((size_t)gh * NQ + qb) * NK_KEEP;
+  const half* base    = qkvg + (size_t)b * N * 512 + h * 32;
+  const half* biasH   = pairBias + (size_t)h * N * stride;
+
+  auto load_slab = [&](int slab, int stage) {
+    half* ks = sm + stage * 2048;
+    half* vs = ks + 1024;
+    #pragma unroll
+    for (int idx = tid; idx < 128; idx += 64) {
+      int r = idx >> 2, c8 = idx & 3;
+      int bk_id = bIdx[slab * 4 + (r >> 3)];
+      int kpos = min(bk_id * 8 + (r & 7), N - 1);
+      int sc = c8 ^ (r & 3);
+      cp16(ks + r * 32 + sc * 8, base + (size_t)kpos * 512 + 128 + c8 * 8);
+      cp16(vs + r * 32 + sc * 8, base + (size_t)kpos * 512 + 256 + c8 * 8);
+    }
+    cp_commit();
+  };
+
+  load_slab(0, 0);
+
+  unsigned q[2][4];
+  #pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int pos = min(q0 + 8 * j, N - 1);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+      q[k >> 1][2 * (k & 1) + j] = *reinterpret_cast<const unsigned*>(base + (size_t)pos * 512 + k * 8 + pair);
+  }
+
+  float acc[4][4] = {};
+  float mx[2] = {-1e30f, -1e30f};
+  float denom[2] = {0.f, 0.f};
+
+  #pragma unroll 1
+  for (int s = 0; s < ANISO_SLABS; ++s) {
+    if (s + 1 < ANISO_SLABS) load_slab(s + 1, (s + 1) & 1);
+    int b0 = bIdx[s * 4 + 0] * 8, b1 = bIdx[s * 4 + 1] * 8;
+    int b2 = bIdx[s * 4 + 2] * 8, b3 = bIdx[s * 4 + 3] * 8;
+    half2 bias[2][4];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int pos = min(q0 + 8 * j, N - 1);
+      const half* br = biasH + (size_t)pos * stride;
+      bias[j][0] = *reinterpret_cast<const half2*>(br + min(b0 + pair, stride - 2));
+      bias[j][1] = *reinterpret_cast<const half2*>(br + min(b1 + pair, stride - 2));
+      bias[j][2] = *reinterpret_cast<const half2*>(br + min(b2 + pair, stride - 2));
+      bias[j][3] = *reinterpret_cast<const half2*>(br + min(b3 + pair, stride - 2));
+    }
+    if (s + 1 < ANISO_SLABS) cp_wait<1>(); else cp_wait<0>();
+    __syncthreads();
+
+    const half* ks = sm + (s & 1) * 2048;
+    const half* vs = ks + 1024;
+    float score[4][4] = {};
+    #pragma unroll
+    for (int d = 0; d < 2; ++d) {
+      #pragma unroll
+      for (int t = 0; t < 2; ++t) {
+        unsigned frag[4];
+        int r = t * 16 + (lane >> 4) * 8 + (lane & 7);
+        int c = 2 * d + ((lane >> 3) & 1);
+        ldmx4(frag, ks + r * 32 + (c ^ (r & 3)) * 8);
+        mma16816(score[2 * t],     q[d], frag);
+        mma16816(score[2 * t + 1], q[d], frag + 2);
+      }
+    }
+
+    int bk_base[4] = {b0, b1, b2, b3};
+    unsigned prob[4][2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float peak = -1e30f;
+      #pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        float2 y = __half22float2(bias[j][t]);
+        float* x = &score[t][2 * j];
+        int k0 = bk_base[t] + pair;
+        x[0] = (k0 < N)     ? fmaf(x[0], scaleLog2, y.x) : -1e30f;
+        x[1] = (k0 + 1 < N) ? fmaf(x[1], scaleLog2, y.y) : -1e30f;
+        peak = fmaxf(fmaxf(peak, x[0]), x[1]);
+      }
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+      float next = fmaxf(mx[j], peak);
+      float ref = next > -1e29f ? next : 0.f;
+      if (s > 0 && next > mx[j] && denom[j] > 0.f) {
+        float rescale = exp2f(mx[j] - ref);
+        denom[j] *= rescale;
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          acc[d][2 * j]     *= rescale;
+          acc[d][2 * j + 1] *= rescale;
+        }
+      }
+      mx[j] = next;
+      float sum = 0.f;
+      #pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        float p0 = exp2f(score[t][2 * j]     - ref);
+        float p1 = exp2f(score[t][2 * j + 1] - ref);
+        sum += p0 + p1;
+        prob[t][j] = pack_h2(p0, p1);
+      }
+      sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+      denom[j] += sum;
+    }
+
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      unsigned p[4] = {prob[2 * t][0], prob[2 * t][1], prob[2 * t + 1][0], prob[2 * t + 1][1]};
+      #pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        unsigned frag[4];
+        int r = t * 16 + (lane & 15), c = 2 * d + (lane >> 4);
+        ldmx4t(frag, vs + r * 32 + (c ^ (r & 3)) * 8);
+        mma16816(acc[2 * d],     p, frag);
+        mma16816(acc[2 * d + 1], p, frag + 2);
+      }
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int pos = q0 + 8 * j;
+    if (pos >= N) continue;
+    const half* gate = base + (size_t)pos * 512 + 384 + pair;
+    half* dst = out + ((size_t)b * N + pos) * 128 + h * 32 + pair;
+    float invd = (denom[j] == 0.f) ? 0.f : (1.f / denom[j]);
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {
+      float2 gv = __half22float2(*reinterpret_cast<const half2*>(gate + 8 * d));
+      float sx = 1.f / (1.f + __expf(-gv.x));
+      float sy = 1.f / (1.f + __expf(-gv.y));
+      *reinterpret_cast<half2*>(dst + 8 * d) = __floats2half2_rn(
+          acc[d][2 * j] * invd * sx, acc[d][2 * j + 1] * invd * sy);
+    }
+  }
+#else
+  (void)qkvg; (void)pairBias; (void)blkIdx; (void)out;
+  (void)B; (void)N; (void)stride; (void)NQ; (void)scaleLog2;
+#endif
+}
+
+}  // namespace aniso
+#endif
 
 bool ready() {
   cudaFuncAttributes a{};
+#if LF_SPARSE_GRID80_ANISO
+  if (cudaFuncGetAttributes(&a, aniso::direct_bias_exp2_aniso_k) != cudaSuccess ||
+      (a.ptxVersion < 80 && a.binaryVersion < 80)) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
+#else
   if (cudaFuncGetAttributes(&a, bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8) != cudaSuccess || a.ptxVersion < 80) {
     (void)cudaGetLastError();
     return false;
@@ -1770,6 +2229,7 @@ bool ready() {
             major == 8 && minor == 0;
 #endif
   return true;
+#endif
 }
 
 void launch(const half* qkvg, const half* bias, int stride, half* out,
@@ -1781,14 +2241,29 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
 
   const MetaLayout m = layout(n, rows);
   char* base = static_cast<char*>(metaBuf);
+  float* b_lse = reinterpret_cast<float*>(base + m.offBlse);
+  float* b_mean = reinterpret_cast<float*>(base + m.offBmean);
+  int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
+
+#if LF_SPARSE_GRID80_ANISO
+  (void)biasSelBuf;
+  half* Q64 = reinterpret_cast<half*>(base + m.offQblk);
+  half* K64 = reinterpret_cast<half*>(base + m.offKblk);
+  aniso::pool_aniso64_k<aniso::ANISO_STRIDE><<<dim3((unsigned)nqBlk, (unsigned)G), 256, 0, stream>>>(
+      qkvg, Q64, K64, B, n, nqBlk, nkBlk);
+  aniso::agg_bias_aniso_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, 0, stream>>>(
+      bias, b_lse, b_mean, n, stride, nqBlk, nkBlk);
+  aniso::select_topk_aniso_k<NK_KEEP><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * HEADS)), 128, 0, stream>>>(
+      Q64, K64, b_lse, b_mean, BlkIdx, nqBlk, nkBlk, scale);
+  const dim3 attGrid((unsigned)nqBlk, (unsigned)(HEADS * B), 1u);
+  aniso::direct_bias_exp2_aniso_k<<<attGrid, 64, SMEM_BYTES, stream>>>(
+      qkvg, bias, BlkIdx, out, B, n, stride, nqBlk, scale * aniso::LOG2E);
+#else
   float* Q_blk = reinterpret_cast<float*>(base + m.offQblk);
   float* q_rad = reinterpret_cast<float*>(base + m.offQrad);
   float* K_blk = reinterpret_cast<float*>(base + m.offKblk);
   float* k_rad = reinterpret_cast<float*>(base + m.offKrad);
-  float* b_lse = reinterpret_cast<float*>(base + m.offBlse);
-  float* b_mean = reinterpret_cast<float*>(base + m.offBmean);
   float* b_pm = reinterpret_cast<float*>(base + m.offBpm);
-  int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
 
   pool_direct_qkvg_k<QB, false><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * HEADS)), 128, 0, stream>>>(
       qkvg, Q_blk, q_rad, B, n, G, nqBlk, 0);
@@ -1814,6 +2289,7 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
       scale,
       reinterpret_cast<unsigned short*>(out),
       B, n, 16, D_HEAD, G, HEADS, K_KEEP, nqBlk, NK_KEEP);
+#endif
 }
 
 }  // namespace sparsegrid80

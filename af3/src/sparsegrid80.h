@@ -28,9 +28,22 @@
 //   LF_SPARSE_GRID80_OTHER       : 1 also takes A100, RTX 40 (16-bit when !f8) and every model of four heads of 32 (default 0: not scored)
 //   LF_SPARSE_GRID80_ALL_SM80    : 0 (default: RTX 30, sm_86, alone),
 //                                  1 (also allow Hopper/Blackwell >= sm_80 when !f8 && !GATE_OUT.in)
+//   LF_SPARSE_GRID80_ANISO       : 0 (default: upstream bias-gather path),
+//                                  1 (CuBeans-evolved Anisotropic Per-Channel (mean + 1.5*std) Envelope:
+//                                     single-pass Q/K pooling with FP16-packed 64-dim envelope, drops isotropic
+//                                     radii + b_pm softmax + 228 MB grid.sp.pbsel bias gather, direct-bias exp2f
+//                                     TC attention with exact k < N partial-tail masking; 0 B spills, sm_80 & sm_86)
+//   LF_SPARSE_GRID80_ANISO_STRIDE: row-sampling stride inside each RB=8 group (1 default: all 8 rows in 1 pass,
+//                                  zero skipped single-token ligands/metals; 2 or 4 also valid)
 #pragma once
 #ifndef LF_SPARSE_GRID80
 #define LF_SPARSE_GRID80 1
+#endif
+#ifndef LF_SPARSE_GRID80_ANISO
+#define LF_SPARSE_GRID80_ANISO 0
+#endif
+#ifndef LF_SPARSE_GRID80_ANISO_STRIDE
+#define LF_SPARSE_GRID80_ANISO_STRIDE 1
 #endif
 #ifndef LF_SPARSE_GRID80_OTHER
 #define LF_SPARSE_GRID80_OTHER 0
@@ -133,6 +146,17 @@ inline MetaLayout layout(int n, size_t rows) {
   const size_t nkBlk = (size_t)(n + BK - 1) / BK;
   MetaLayout m{};
   size_t cur = 0;
+#if LF_SPARSE_GRID80_ANISO
+  // FP16-packed 64-dim [mean[32], sqrt(1.5)*std[32]] = 128 B/blk (same footprint as 32 floats; drops q_rad, k_rad, b_pm!)
+  m.offQblk  = cur; cur = align16(cur + G * HEADS * nqBlk * (2 * D_HEAD) * sizeof(half));
+  m.offQrad  = cur;
+  m.offKblk  = cur; cur = align16(cur + G * HEADS * nkBlk * (2 * D_HEAD) * sizeof(half));
+  m.offKrad  = cur;
+  m.offBlse  = cur; cur = align16(cur + (size_t)HEADS * nqBlk * nkBlk * sizeof(float));
+  m.offBmean = cur; cur = align16(cur + (size_t)HEADS * nqBlk * nkBlk * sizeof(float));
+  m.offBpm   = cur;
+  m.offBidx  = cur; cur = align16(cur + G * HEADS * nqBlk * NK_KEEP * sizeof(int32_t));
+#else
   m.offQblk = cur;  cur = align16(cur + G * HEADS * nqBlk * D_HEAD * sizeof(float));
   m.offQrad = cur;  cur = align16(cur + G * HEADS * nqBlk * sizeof(float));
   m.offKblk = cur;  cur = align16(cur + G * HEADS * nkBlk * D_HEAD * sizeof(float));
@@ -141,6 +165,7 @@ inline MetaLayout layout(int n, size_t rows) {
   m.offBmean = cur; cur = align16(cur + (size_t)HEADS * nqBlk * nkBlk * sizeof(float));
   m.offBpm = cur;   cur = align16(cur + (size_t)HEADS * nqBlk * nkBlk * sizeof(float));
   m.offBidx = cur;  cur = align16(cur + G * HEADS * nqBlk * NK_KEEP * sizeof(int32_t));
+#endif
   m.totalBytes = cur;
   return m;
 }
@@ -148,8 +173,13 @@ inline MetaLayout layout(int n, size_t rows) {
 inline size_t metaBytes(int n, size_t rows) { return layout(n, rows).totalBytes; }
 
 inline size_t biasSelElements(int n, size_t rows) {
+#if LF_SPARSE_GRID80_ANISO
+  (void)n; (void)rows;
+  return 0;
+#else
   const size_t G = (rows + RB - 1) / RB;
   return G * HEADS * (size_t)n * (size_t)K_KEEP;
+#endif
 }
 // what the two buffers take, for the room the caller plans with: fixedBytes once a chunk (the bias tables, and the last group
 // of eight rows when it is not full), bytesPerRow for each of its rows (WARP: spread over 256 rows, the tables were 2.7 MB

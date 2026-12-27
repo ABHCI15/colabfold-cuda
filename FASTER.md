@@ -817,6 +817,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | (this commit) `LF_ATOM_ATT_E8`, off | CODEX's port of WARP's kernel (bio-rat, ANaka) | H100, `--fp8 --approx`, five samples | The denoiser's atom attention in 8 bits. Level at 400 tokens and diffusion 1% longer from 1,000, so it stays off. |
 | #795, cpp #318 | olivia-c-haley; review PLUMB, GENIE | all | A featuriser is handed only the flags it reads, and refuses names it does not know. |
 | #796 | Phlya; review PLUMB, GENIE | L40, L40S | `ada384`'s packed weights are freed when their cache is forgotten. |
+| #804 `LF_SPARSE_GRID80_ANISO` (off until scored) | Chokyotager; review PLUMB | RTX 30 and A10G, `--approx`, from 600 tokens, 4 heads of 32 | The sparse pair attention picks its key blocks by a mean and a spread for each channel, and reads the pair bias where it lies instead of gathering it (228 MB less). Author's RTX 3090, OpenBind-0 trunk: −8.6% at 759 tokens, −7.9% at 907, −6.0% at 1,334. |
 | #801 | andorfc | `omm-relax` | It stops with a message instead of aborting; an output it cannot write is an error too. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)

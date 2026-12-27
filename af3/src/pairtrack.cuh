@@ -3578,7 +3578,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
                  && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytes(n, rows));
-          half* spBias = scratch<half>("grid.sp.pbsel", sparsegrid80::biasSelElements(n, rows));
+          const size_t spBiasElems = sparsegrid80::biasSelElements(n, rows);
+          half* spBias = spBiasElems ? scratch<half>("grid.sp.pbsel", spBiasElems) : nullptr;
           sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias, STREAM);
           CK(cudaGetLastError());
         }

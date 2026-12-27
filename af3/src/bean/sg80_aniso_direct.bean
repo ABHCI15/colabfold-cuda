@@ -1,0 +1,41 @@
+// sg80_aniso_direct.bean - Zero-Gather Direct-Bias O(N^2 K) Triangle Attention Spec
+//
+// Pairs with sg80_aniso_pool.bean + sg80_aniso_score.bean:
+//   - Reads original PairBias[h, q, phys_k] directly (14.3 MB at N=1334, stays L2-hot across RB=8 rows!),
+//     eliminating the entire 228 MB PairBias_sel[G, H, N, K] gather buffer and gather pass!
+//   - Exact partial-tail masking `mask(raw_k < N, ..., absent)` prevents last-token double-counting when N % 8 != 0.
+
+bean sg80_aniso_direct(
+    QKVg: f16[B, N, FH, D],
+    PairBias: f16[H, N, N_STR],
+    BlkIdx: i32[G, H, NQ_BLK, NK_BLK],
+    KB_dim: i32[KB],
+    eff_scale: f32
+) -> (O: f16[B, N, H, D]) {
+  par h in 0..H {
+    par b in 0..B {
+      par q in 0..N {
+        let g = clamp_idx(idiv(b, 8), G)
+        let qblk = clamp_idx(idiv(q, 32), NQ_BLK)
+        let hq = clamp_idx(h, FH)
+        let hk = clamp_idx(4 + h, FH)
+        let hv = clamp_idx(8 + h, FH)
+        let hg = clamp_idx(12 + h, FH)
+        let (m, l, O_vec) = tile_fold kv in 0..KB using OnlineSoftmax(D) {
+          let kb = clamp_idx(idiv(kv, 8), NK_BLK)
+          let off = kv % 8
+          let raw_k = BlkIdx[g, h, qblk, kb] * 8 + off
+          let phys_k = clamp_idx(raw_k, N)
+          let phys_kb = clamp_idx(raw_k, N_STR)
+          let sc = contract(QKVg[b, q, hq, :], QKVg[b, phys_k, hk, :]^T) * eff_scale + f32(PairBias[h, q, phys_kb]) * 0.69314718
+          mask(raw_k < N, (lift_lse(sc), QKVg[b, phys_k, hv, :]), absent)
+        }
+        par d in 0..D {
+          let gv = f32(QKVg[b, q, hg, d])
+          let sig = 1.0 / (1.0 + exp(-gv))
+          O[b, q, h, d] := f16(mask(l > 0.0, (O_vec[d] / l) * sig, 0.0))
+        }
+      }
+    }
+  }
+}
