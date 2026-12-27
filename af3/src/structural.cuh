@@ -153,7 +153,7 @@ __global__ void attentionBiasK(float* bias, const int* sameParent, const int* tw
 // parkTrunk: the residue trunk's pair (parkBytes long) - read by the expander alone. The refiner, the diffusion and the
 // sampler run on the structural pair, and the confidence head (af3.cu) brings it back where it finds it parked
 inline Structural expandStructural(const float* trunkSingle, const float* trunkPair, const float* targetFeat, int nRes,
-                                   bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0) {
+                                   bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0, cudaEvent_t expanded = nullptr) {
   const std::string E = "expander.";
   Structural s;
   s.n = (int)M.meta("sbatch.tokens");
@@ -248,6 +248,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   CK(cudaMemcpyAsync(s.seqMask, M.f("sbatch.seqMask"), n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   outerMaskK<<<blocks(pairs), 256, 0, STREAM>>>(s.seqMask, s.pairMask, n);
   stage("structural.expand");
+  if (expanded) CK(cudaEventRecord(expanded, STREAM));
   // the refiner: four pairformer blocks, each adding the expander's attention bias
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };

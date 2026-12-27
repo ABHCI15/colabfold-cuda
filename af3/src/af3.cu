@@ -857,6 +857,7 @@ static int foldMain(int argc, char** argv) {
     printf("trunk: one for every seed on several GPUs, its MSA rows drawn from seed %llu's stream\n", (unsigned long long)seedList[0]);
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
+  double expandMs = 0, refineMs = 0;
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
@@ -881,7 +882,7 @@ static int foldMain(int argc, char** argv) {
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
     if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now();
-      diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
+      expandMs = refineMs = diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); bestPath.clear(); ranking.clear();
     }
     if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
@@ -1218,12 +1219,20 @@ static int foldMain(int argc, char** argv) {
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
     int nD = t.n;
     std::vector<int> resAsym(M.i("batch.asymId"), M.i("batch.asymId") + t.n);
+    cudaEvent_t structuralTime[3] = {};
+    AtExit timeGuard{ [&] { for (auto ev : structuralTime) if (ev) cudaEventDestroy(ev); } };
     if (structural) {
       // (a large input's trunk scratch given back BEFORE the expansion, not after: its structural pair - ~2 tokens a
       // residue - takes two f32 [pairs, C] buffers of its own, 6.8 GB each at 1080 residues, which beside the trunk's
       // ordinary-path scratch ran out of a 40 GB card)
       releaseScratch();
-      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      // The refiner has its own nested stage marks. Time both intervals on the stream without draining it here.
+      for (auto& ev : structuralTime) CK(cudaEventCreate(&ev));
+      if (STAGES) stage(nullptr);
+      CK(cudaEventRecord(structuralTime[0], STREAM));
+      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), structuralTime[1]);
+      CK(cudaEventRecord(structuralTime[2], STREAM));
+      if (STAGES) STAGE_MS.clear();     // keep the refiner's marks out of the diffusion breakdown
       swapBatch();
       dS = st.single; dP = st.pair; dTf = st.targetFeat; dSeq = st.seqMask; nD = st.n;
       DIFF_EXTRA_BIAS = st.bias;     // (every diffusion transformer block reads it: diffusion.cuh)
@@ -1877,7 +1886,12 @@ static int foldMain(int argc, char** argv) {
       conf = std::move(kept->conf); x = std::move(kept->x); bestContact = std::move(kept->contact); bestPath = kept->path;
       affinityX = std::move(kept->affX); affinityIptm = kept->affIptm;
     }
-    if (structural) freeStructural();
+    if (structural) {
+      freeStructural();
+      float elapsed;
+      CK(cudaEventElapsedTime(&elapsed, structuralTime[0], structuralTime[1])); expandMs += elapsed;
+      CK(cudaEventElapsedTime(&elapsed, structuralTime[1], structuralTime[2])); refineMs += elapsed;
+    }
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
@@ -1930,6 +1944,7 @@ static int foldMain(int argc, char** argv) {
       if (conf.ptmRna == conf.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", conf.ptmRna);
       printf("mean pLDDT %.2f  pTM %.4f%s%s%s\n", conf.meanPlddt, conf.ptm, ip, staged ? "" : "  -> ", staged ? "" : out.c_str());
     }
+    if (structural) printf("structural: expand %.1f ms, refine %.1f ms\n", expandMs, refineMs);
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
