@@ -1502,7 +1502,8 @@ static int foldMain(int argc, char** argv) {
     }
     if (!framesDir.empty() && c0 == 0 && gi == 0) {          // (the first seed's first batch's first sample)
       TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
-      frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
+      frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr,
+                   (size_t)t.n * dense);
     }
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
@@ -1742,8 +1743,12 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMallocHost(&pinBeta, betaNeed * sizeof(float)));
       pinBetaCap = betaNeed;
     }
-    if (atomsRead.valid()) atomsRead.get();
-    const FoldAtoms& inputAtoms = foldAtoms();                     // (built here, before any thread reads it)
+    const FoldAtoms& inputAtoms = [&]() -> const FoldAtoms& {       // (built here, before any thread reads it)
+      try {
+        if (atomsRead.valid()) atomsRead.get();
+        return foldAtoms();
+      } catch (const std::exception& e) { lfFailJob(e.what()); }
+    }();
     renderContacts();                // (a sharded pair's, read above; or the async contact result)
     // the clash and disorder terms need the coordinates alone: every sample's on a thread from here, beside the heads
     std::vector<matrixjson::Task<StructureScores>> scoring;

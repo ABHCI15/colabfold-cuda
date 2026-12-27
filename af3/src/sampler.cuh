@@ -1286,6 +1286,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   std::vector<size_t> order;
   std::ifstream tf(heldPath(DATA_DIR + "/template.pdb"));
   if (tf) {
+    const size_t slots = std::min(x.size() / 3, (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense"));
     // (one buffer, one write: a snprintf of five numbers and a fprintf a line was 10 ms of a 1,000-token sample's clock.
     // appendFixed3/2 give "%.3f" and "%.2f"'s bytes)
     std::string line, out, num;
@@ -1302,6 +1303,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
         if (at < end && line[at] == '.') { ++at; while (at < end && line[at] == '0') ++at; }
         plain &= at == end;
         if (!plain) slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
+        if (slot >= slots) throw std::runtime_error("template.pdb slot " + std::to_string(slot) + " is outside the batch");
         order.push_back(slot);
         out.append(line, 0, 30);
         for (int d = 0; d < 3; ++d) { structure_detail::appendFixed3(num, x[slot * 3 + d]); field(8); }
@@ -1388,13 +1390,21 @@ struct FrameStreamer {
   ~FrameStreamer() { if (active) try { finish(); } catch (...) {} }   // (left early: the first error is on its way out already)
   static bool isAtom(const std::string& l) { return l.size() >= 66 && (!l.compare(0, 4, "ATOM") || !l.compare(0, 6, "HETATM")); }
   static int planned(int steps) { return std::min(steps, MAX) + 1; }
-  bool start(const std::string& d, size_t atoms3, int totalSteps, const int* residueAtomGather = nullptr) {
+  bool start(const std::string& d, size_t atoms3, int totalSteps, const int* residueAtomGather = nullptr, size_t gatherCount = 0) {
     gather = residueAtomGather;
+    // The template always names residue slots, even when the sampled coordinates are in structural order.
+    const size_t count = gather ? gatherCount : atoms3 / 3;
     std::ifstream tf(heldPath(DATA_DIR + "/template.pdb"));
     if (!tf) { fprintf(stderr, "frames: no %s/template.pdb, none written\n", DATA_DIR.c_str()); return false; }
     for (std::string l; std::getline(tf, l);) {
       lines.push_back(l);
-      if (isAtom(l)) slots.push_back((size_t)std::lround(std::stod(l.substr(30, 8))));
+      if (isAtom(l)) {
+        size_t slot;
+        try { slot = (size_t)std::lround(std::stod(l.substr(30, 8 + templateSpill(l)))); }
+        catch (const std::exception&) { lfFailJob("invalid atom slot in template.pdb"); }
+        if (slot >= count) lfFailJob("template.pdb slot " + std::to_string(slot) + " is outside the batch");
+        slots.push_back(slot);
+      }
     }
     dir = d; n3 = atoms3; steps = totalSteps;
     stride = std::max(1, (steps + MAX - 1) / MAX);
