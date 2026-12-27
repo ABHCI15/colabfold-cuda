@@ -7,8 +7,9 @@
 //
 // Algorithm (discovered by open-ended evolution in CuBeans/pfkernels/open_ended_diff_v2.py):
 //   - Refresh steps (step % 40 == 0, 5 out of 200 steps, run eagerly outside CUDA Graph):
-//       1. Exact Tensor-Core multi-sample block mass stats & V norms averaged symmetrically across ALL S samples
-//          (permutation-invariant across all samples!) ranked by p_sum + 0.30 * pv_sum at QB=16, BK=8.
+//       1. Exact Tensor-Core multi-sample block mass stats & V norms averaged with equal weight across ALL S samples
+//          (same-order repeat deterministic; FP32 sample-order accumulation, so not bitwise permutation-invariant)
+//          ranked by p_sum + 0.30 * pv_sum at QB=16, BK=8.
 //       2. 3-iter parallel weighted k-means on [K/stdK, 0.5*V/stdV] (w = p_key^0.75) -> M=48 super-tokens
 //          (cluster assignment cid uses sample 0's K/V geometry; per-step fast pooling computes each sample's own Kc/Vc).
 //       3. Static mean cluster bias Bc_eff[h, q, c] = mean_{j in c}(Bias_log2[h, q, j]) + log2(unm_cnt[qt, c]).
