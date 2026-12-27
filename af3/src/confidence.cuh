@@ -10,10 +10,21 @@
 #include <random>
 #include <thread>
 
+#ifndef LF_PAE_INTER90
+#define LF_PAE_INTER90 1
+#endif
+
 namespace gout90 {
 void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
                          const float* centres, const float* perBin, const int* chainOf, const float* tables,
                          float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms, cudaStream_t stream);
+#if LF_PAE_INTER90
+void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
+                              const float* mask, const float* centres, const float* perBin,
+                              const int* asymOf, const int* chainOf, const float* tables,
+                              float* paeOut, float* tmOut, float* tmChainOut,
+                              size_t pairs, int n, int nc, int sms, cudaStream_t stream);
+#endif
 }
 
 // pair[i][j] += left[j] + right[i] + W_dgram[bin(|b_i - b_j|^2)] * mask
@@ -1267,16 +1278,32 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
       return maj == 9 && hopperKernels() ? sms : 0;      // (the kernel is in a Hopper card's own build alone)
     }();
-    const bool usePaeFused = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
-                             lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers && !tmRna &&
-                             lenW(P + ".paeLogits") == (size_t)C * NB &&   // (another length: linear's own check names it)
+    const bool usePaeBase = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
+                            lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers && !tmRna &&
+                            !hasW(P + ".paeLogitsBias") &&
+                            lenW(P + ".paeLogits") == (size_t)C * NB;   // (another length: linear's own check names it)
+    const bool usePaeFused = usePaeBase &&
                              hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
                              !hasW(P + ".paeInterLogits");
+#if LF_PAE_INTER90 && !LF_PAIR_FP16
+    const bool usePaeInterFused = usePaeBase &&
+                                  !hasW(P + ".paeLogitsLnScale") && !hasW(P + ".paeLogitsLnOffset") &&
+                                  hasW(P + ".paeInterLogits") && !hasW(P + ".paeInterLogitsBias") &&
+                                  lenW(P + ".paeInterLogits") == (size_t)C * NB;
+#else
+    const bool usePaeInterFused = false;
+#endif
     if (usePaeFused) {
       gout90::tu_launchPaeFused90(pair, ptc::kMajor(Wh(P + ".paeLogits"), 128, 64),
                                   W(P + ".paeLogitsLnScale"), W(P + ".paeLogitsLnOffset"), pairMask,
                                   dCentres, dPerBin, ct.chainOf, ct.tables,
                                   pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
+#if LF_PAE_INTER90 && !LF_PAIR_FP16
+    } else if (usePaeInterFused) {
+      gout90::tu_launchPaeInterFused90(pair, Wbf(P + ".paeLogits"), Wbf(P + ".paeInterLogits"), pairMask,
+                                       dCentres, dPerBin, asymDev, ct.chainOf, ct.tables,
+                                       pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
+#endif
     } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* xn = nullptr;
