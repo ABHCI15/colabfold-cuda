@@ -2828,7 +2828,11 @@ template <int C, int WARPS, class PT = float,
 __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __restrict__ x, const float* __restrict__ scale,
     const float* __restrict__ offset, const half* __restrict__ Wp, half* __restrict__ norm, float* __restrict__ out,
     size_t rows, int heads, int ntr, half* __restrict__ biasOut = nullptr, int biasN = 0, int biasStride = 0,
-    bool biasSwap = false, float biasScale = 1.f) {
+    bool biasSwap = false, float biasScale = 1.f
+#if LF_STRUCTURAL_FAST
+    , const float* __restrict__ extraBias = nullptr
+#endif
+    ) {
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem; half* Ws = Xs + R * C;
@@ -3046,7 +3050,12 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     for (int h = warp; h < heads; h += WARPS) {
 #pragma unroll
       for (int r = lane; r < R; r += 32)
-        if (row0 + r < rows) out[(size_t)h * rows + row0 + r] = Os[h * LDO + r];
+        if (row0 + r < rows)
+#if LF_STRUCTURAL_FAST
+          out[(size_t)h * rows + row0 + r] = extraBias ? Os[h * LDO + r] + extraBias[row0 + r] : Os[h * LDO + r];
+#else
+          out[(size_t)h * rows + row0 + r] = Os[h * LDO + r];
+#endif
     }
   }
 }
@@ -3058,13 +3067,21 @@ template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16
 #endif
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
                         const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0,
-                        half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f) {
+                        half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f
+#if LF_STRUCTURAL_FAST
+                        , const float* extraBias = nullptr
+#endif
+                        ) {
   if (heads > 16) return false;
   const bool wideOk = (C == 256 || C == 384 || C == 512 || (LF_LNH_MOL1 && (C == 320 || C == 448)));
   if (!norm && !biasOut && raw && wideOk && lnh90::canRunWide(PAIR16, C, pair, rows, heads)) {
     std::string wb = heads == 16 ? projName
                                  : concatColumns(projName + "~pad16", C, {{projName, heads, false}, {"", 16 - heads, false}});
+#if LF_STRUCTURAL_FAST
+    if (lnh90::runWide(PAIR16, C, pair, W(scaleName), W(offsetName), Wh(wb), raw, rows, heads, extraBias)) return true;
+#else
     if (lnh90::runWide(PAIR16, C, pair, W(scaleName), W(offsetName), Wh(wb), raw, rows, heads)) return true;
+#endif
   }
   auto runW = [&](auto width, auto warpsTag) -> bool {
     constexpr int CC = decltype(width)::value, WARPS = decltype(warpsTag)::value, R = 16 * WARPS;   // (8 warps: no faster; 2 warps: 48 KB at C 512 on T4)
@@ -3076,7 +3093,11 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((lnNormHeadsK<CC, WARPS, PT>), (int)smem); attr = true; }
       lnNormHeadsK<CC, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr, biasOut, biasN, biasStride, biasSwap, biasScale));
+        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr, biasOut, biasN, biasStride, biasSwap, biasScale
+#if LF_STRUCTURAL_FAST
+        , extraBias
+#endif
+        ));
     return true;
   };
   auto run = [&](auto width) -> bool {
