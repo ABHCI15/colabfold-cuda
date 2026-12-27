@@ -884,19 +884,6 @@ inline bool doubleFlag(const char* name, const char* arg, double& value, double 
 }
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
-// a float flag that is not a number, refused by name as --steps and --recycles are (#194): digits or a leading
-// '.', the whole string, finite, and at least `least`. strtod alone stops at the first character it cannot use,
-// so "1,6" would be taken as 1.0 and "0x10" as 16.
-inline bool doubleFlag(const char* name, const char* arg, double& value, double least) {
-  const size_t len = arg ? strlen(arg) : 0;
-  bool plain = len > 0 && (isdigit((unsigned char)arg[0]) || arg[0] == '.');
-  for (size_t i = 0; plain && i < len; ++i) plain = arg[i] != 'x' && arg[i] != 'X';
-  char* end = nullptr;
-  const double parsed = plain ? strtod(arg, &end) : 0;
-  if (plain && end == arg + len && std::isfinite(parsed) && parsed >= least) { value = parsed; return true; }
-  fprintf(stderr, "%s takes a number >= %g, not %s\n", name, least, arg ? arg : "");
-  return false;
-}
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
