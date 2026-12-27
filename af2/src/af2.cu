@@ -1378,7 +1378,8 @@ static int foldMain(int argc, char** argv) {
       int seg = (int)M.segs.size();
       int code = 1;
       try {
-        M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
+        { std::string err; if (!M.tryLoad(input, err)) lfFailJob(err); }   // (a job's input it cannot read: the job ends and the server stays up - #196 wired writeCif, not this load)
+        loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
         code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
       } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
