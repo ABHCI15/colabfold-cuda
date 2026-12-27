@@ -1,8 +1,11 @@
 // af2_msa_ada.h - Ada Lovelace (sm_89) Main MSA16 (C=256, H=8, D=32, I=1024) E4M3 engine for cf-af2.
 //
-// Opt-in compile-time flag (default 0; default builds emit an empty TU and stay 100% SASS-invariant):
-//   - LF_AF2_MSA_ADA=0 : off (default until scored on FoldBench)
-//   - LF_AF2_MSA_ADA=1 : enables Ada sm_89 FP8 Main MSA16 Row Attention, Packed Resident-KV Column
+// Compile-time switch:
+//   - LF_AF2_MSA_ADA=0 : off (an empty unit)
+//   - LF_AF2_MSA_ADA=1 : on, but not with --approx: with LF_AF2_OPM_ADA, 81 FoldBench complexes x 2 seeds kept every acceptable
+//                        interface in the default mode; with --approx the interval reached -2.29 points, past the -2 allowed
+//   - LF_AF2_MSA_ADA=2 : with --approx too
+//                        It enables Ada sm_89 FP8 Main MSA16 Row Attention, Packed Resident-KV Column
 //                        Attention, and Fused ColOut + MSA Transition (plus standalone fast MSA Transition).
 //
 // Architecture & safety contract:
@@ -16,7 +19,7 @@
 #pragma once
 
 #ifndef LF_AF2_MSA_ADA
-#define LF_AF2_MSA_ADA 0
+#define LF_AF2_MSA_ADA 1
 #endif
 
 #if LF_AF2_MSA_ADA

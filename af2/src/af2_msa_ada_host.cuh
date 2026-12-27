@@ -27,6 +27,7 @@ inline bool eligibleTransBase(int cc, bool fp8Ok, bool f8mOn, bool emul, bool pv
 // Primed once at load / eager pass 0 (outside capture); never returns false solely due to capture
 // and never calls roomFor(), guaranteeing identical cold vs --serve / capture vs replay behavior.
 inline bool ensureReady(unsigned*& ovfOut) {
+  if (LF_AF2_MSA_ADA < 2 && lfmath::allowApprox()) return false;     // (a flag of the process: af2_msa_ada.h)
   static LF_TLS int st = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (st < 0) {

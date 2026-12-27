@@ -6,12 +6,13 @@
 // Separate translation unit (af2_opm_ada_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_OPM_ADA=0 restores
 // stock SASS 100% bit-exact across every architecture.
 //
-// Compile-time switch (default 0 until FoldBench-scored; opt-in via build.sh --define=LF_AF2_OPM_ADA=1):
+// Compile-time switch:
 //   0 : compiled out (empty TU, 0-instruction SASS diff)
-//   1 : active on sm_89 for deep OPM (S > 128, n >= 192, O=32, C=128) in FP8 mode (exact FP32 mma8f, CUDA 12.4+)
+//   1 : active on sm_89 for deep OPM (S > 128, n >= 192, O=32, C=128) in FP8 mode (exact FP32 mma8f, CUDA 12.4+), but not with --approx (af2_msa_ada.h)
+//   2 : with --approx too
 #pragma once
 #ifndef LF_AF2_OPM_ADA
-#define LF_AF2_OPM_ADA 0
+#define LF_AF2_OPM_ADA 1
 #endif
 
 #if LF_AF2_OPM_ADA
