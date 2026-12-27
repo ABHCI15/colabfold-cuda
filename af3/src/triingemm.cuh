@@ -608,7 +608,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C, bool direct =
 }
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
-                      half* t2, int n, int np, size_t cs, bool tr = false, int inputPlanes = 0) {
+                      half* t2, int n, int np, size_t cs, bool tr = false, int products = 0) {
   // (from 384 channels: at 256 the LN pass it needs costs more than the GEMM saves - protenix2's trunk 713 -> 719 ms,
   // where OpenDDE's goes 1453 -> 1422 and IntelliFold-2's 2309 -> 2261; on FP8 tensor-core cards (sm_89, sm_120),
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
@@ -642,7 +642,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
 #endif
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
-  const int K = inputPlanes ? inputPlanes : live::planes(pre, C);
+  const int K = products ? ((products + 31) & ~31) : live::planes(pre, C);
   const int liveAb = (K > 0 && K < C && K % 32 == 0) ? (K / 32) : (C / 32);
   const int ntLive = liveAb + (C + 127) / 128;
   dim3 grid = rowTiles <= 65535 ? dim3((unsigned)ntLive, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * ntLive), 1);
