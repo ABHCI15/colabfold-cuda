@@ -9,11 +9,26 @@
 #include <cstdlib>
 #include <cmath>
 
+#ifndef LF_AF2_IPA_KS_SWIZZLE
+#define LF_AF2_IPA_KS_SWIZZLE 1
+#endif
+
 namespace ipa90 {
 
 namespace {
 
 constexpr int HH = 12, CS = 16, PQ = 4, PV = 8, C2 = 128;
+
+// Permute float4 columns within a scalar-key row. Eight consecutive keys then
+// hit all eight four-bank groups instead of only two; the cooperative stores
+// stay conflict-free too. No extra SMEM or floating-point operations.
+__device__ __forceinline__ int ksVecCol(int k, int c4) {
+#if LF_AF2_IPA_KS_SWIZZLE
+  return c4 ^ ((k >> 1) & 3);
+#else
+  return c4;
+#endif
+}
 
 __device__ __forceinline__ void rapply(const float* r, const float* p, float* o) {
   for (int a = 0; a < 3; ++a)
@@ -172,7 +187,7 @@ ipaWeightsTileK(const float* __restrict__ qs, const float* __restrict__ ks,
     {
       const int kk = tid >> 2, c4 = tid & 3;
       if (kk < kt)
-        reinterpret_cast<float4*>(sKs + kk * CS)[c4] =
+        reinterpret_cast<float4*>(sKs + kk * CS)[ksVecCol(kk, c4)] =
             __ldg(reinterpret_cast<const float4*>(ksHead + (size_t)(k0 + kk) * CS) + c4);
     }
     // Load sKp: 192 float4s
@@ -197,7 +212,8 @@ ipaWeightsTileK(const float* __restrict__ qs, const float* __restrict__ ks,
         dx = qp1.z - kp1.z; dy = qp1.w - kp1.w; dz = qp2.x - kp2.x; d2 += dx * dx + dy * dy + dz * dz;
         dx = qp2.y - kp2.y; dy = qp2.z - kp2.z; dz = qp2.w - kp2.w; d2 += dx * dx + dy * dy + dz * dz;
         const float4* ksk = reinterpret_cast<const float4*>(sKs + kk * CS);
-        const float4 v0 = ksk[0], v1 = ksk[1], v2 = ksk[2], v3 = ksk[3];
+        const float4 v0 = ksk[ksVecCol(kk, 0)], v1 = ksk[ksVecCol(kk, 1)];
+        const float4 v2 = ksk[ksVecCol(kk, 2)], v3 = ksk[ksVecCol(kk, 3)];
         float sc = qv0.x * v0.x + qv0.y * v0.y + qv0.z * v0.z + qv0.w * v0.w
                  + qv1.x * v1.x + qv1.y * v1.y + qv1.z * v1.z + qv1.w * v1.w
                  + qv2.x * v2.x + qv2.y * v2.y + qv2.z * v2.z + qv2.w * v2.w
