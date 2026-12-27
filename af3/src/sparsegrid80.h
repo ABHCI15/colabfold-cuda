@@ -22,6 +22,8 @@
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
 //   LF_SPARSE_GRID80_MIN_A100    : the same on an A100 (default 1100)
+//   LF_SPARSE_GRID80_SM80        : 1 opts in sm_80 (A100/A30) under --approx for FoldBench-scored models only (OpenBind-0, Boltz-2; default 0)
+//   LF_SPARSE_GRID80_MIN_SM80    : minimum sequence length N when LF_SPARSE_GRID80_SM80=1 (default 600)
 //   LF_SPARSE_GRID80_SKIP_BLOCKS : leading blocks kept dense per pass/recycle (default 2)
 //   LF_SPARSE_GRID80_OTHER       : 1 also takes A100, RTX 40 (16-bit when !f8) and every model of four heads of 32 (default 0: not scored)
 //   LF_SPARSE_GRID80_ALL_SM80    : 0 (default: RTX 30, sm_86, alone),
@@ -33,6 +35,9 @@
 #ifndef LF_SPARSE_GRID80_OTHER
 #define LF_SPARSE_GRID80_OTHER 0
 #endif
+#ifndef LF_SPARSE_GRID80_SM80
+#define LF_SPARSE_GRID80_SM80 0
+#endif
 #ifndef LF_SPARSE_GRID80_K
 #define LF_SPARSE_GRID80_K 128
 #endif
@@ -43,6 +48,9 @@
 // tokens, Boltz-2's +10, +5, 0, -9%)
 #ifndef LF_SPARSE_GRID80_MIN_A100
 #define LF_SPARSE_GRID80_MIN_A100 1100
+#endif
+#ifndef LF_SPARSE_GRID80_MIN_SM80
+#define LF_SPARSE_GRID80_MIN_SM80 600
 #endif
 #ifndef LF_SPARSE_GRID80_SKIP_BLOCKS
 #define LF_SPARSE_GRID80_SKIP_BLOCKS 2
@@ -97,10 +105,14 @@ inline bool isEarlyBlock(const char* pre) {
 // a capture answered "no" and that pass ran dense.
 inline bool ON = false;
 
-inline int minTokens(int cc) { return cc == 80 ? LF_SPARSE_GRID80_MIN_A100 : LF_SPARSE_GRID80_MIN_N; }
+inline int minTokens(int cc) {
+  if (cc == 80) return LF_SPARSE_GRID80_SM80 ? LF_SPARSE_GRID80_MIN_SM80 : LF_SPARSE_GRID80_MIN_A100;
+  return LF_SPARSE_GRID80_MIN_N;
+}
 
 inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
-  const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80) : (cc == 86 || (LF_SPARSE_GRID80_OTHER && cc >= 80 && cc < 90));
+  const bool archOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80)
+                    : (cc == 86 || (LF_SPARSE_GRID80_SM80 && cc == 80) || (LF_SPARSE_GRID80_OTHER && cc >= 80 && cc < 90));
   if (!ON || !archOk || heads != HEADS || d != D_HEAD || rows == 0) return false;
   if (n < minTokens(cc) || n <= K_KEEP + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
