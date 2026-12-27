@@ -483,8 +483,11 @@ __device__ __forceinline__ void swaCpAsync16(void* smem, const void* gmem, bool 
 #endif
 }
 // Tensor Core m16n8k16 (bf16 on sm_80+, m16n8k8 f16 on sm_75) sliding-window atom attention for D == 32, halfWindow <= 64:
-// 1 warp (32 threads, 16 queries x 1 head per block, 18 KB smem -> higher occupancy and SM balance), 144 keys in XOR-swizzled 16-bit smem,
+// 16 queries x 1 head per warp, 144 keys per window in XOR-swizzled 16-bit smem,
 // split K/V cp.async groups (overlaps V loads with Q K^T) and hardware ex2.approx.ftz.f32 (rounded immediately to 7-bit bf16).
+#ifndef LF_EF2_SWA_SHARE4
+#define LF_EF2_SWA_SHARE4 1
+#endif
 constexpr int SWA_MMA_Q = 16, SWA_MMA_KT = 144;
 __device__ __forceinline__ float swaEx2f(float x) {
   float y;
@@ -492,20 +495,34 @@ __device__ __forceinline__ float swaEx2f(float x) {
   return y;
 }
 // (GH: the gate f16, [A][gateStride] halves)
-template <bool BF16 = true, bool GH = false>
-__global__ void __launch_bounds__(32, 8)
+template <bool BF16 = true, bool GH = false, int WARPS = 1>
+__global__ void __launch_bounds__(32 * WARPS, 8 / WARPS)
 swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate,
               const int* __restrict__ valid, int nValid,
               float* __restrict__ ctx, half* __restrict__ ctxh, int C, int halfWindow,
               float scale, int gateStride = 0, int A0 = 0) {
-  __shared__ __align__(16) uint16_t Kw[SWA_MMA_KT * 32];
-  __shared__ __align__(16) uint16_t Vw[SWA_MMA_KT * 32];
+  // Four consecutive 16-query windows share 192 rows instead of staging 4 x 144.
+  // The one-warp form keeps arbitrary radii and small grids.
+  static_assert(WARPS == 1 || WARPS == 4);
+  constexpr int ROWS = SWA_MMA_KT + (WARPS - 1) * SWA_MMA_Q, COPIES = ROWS / (8 * WARPS);
+  __shared__ __align__(16) uint16_t Ks[ROWS * 32], Vs[ROWS * 32];
+  const int warp = WARPS == 1 ? 0 : ((int)threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int head = blockIdx.y;
   const int g = lane >> 2, tig = lane & 3;
-  const int r0 = blockIdx.x * SWA_MMA_Q, r1 = min(nValid, r0 + SWA_MMA_Q) - 1;
-  const int klo = max(0, r0 - halfWindow), khi = min(nValid - 1, r1 + halfWindow);
-  const int nKeys = khi - klo + 1;
+  const int first = blockIdx.x * (WARPS * SWA_MMA_Q), r0 = first + warp * SWA_MMA_Q;
+  const int hw = WARPS == 4 ? 64 : halfWindow;
+  const int base = max(0, first - hw), klo = max(0, r0 - hw);
+  int nKeys, staged;
+  if constexpr (WARPS == 1) {
+    const int r1 = min(nValid, r0 + SWA_MMA_Q) - 1;
+    nKeys = staged = min(nValid - 1, r1 + hw) - klo + 1;
+  } else {
+    nKeys = min(nValid - klo, r0 - klo + SWA_MMA_Q + hw);
+    staged = min(nValid - base, first - base + WARPS * SWA_MMA_Q + hw);
+  }
+  // Each warp starts at a multiple of 16 rows, preserving the XOR swizzle and MMA slots.
+  const uint16_t *Kw = Ks + (klo - base) * 32, *Vw = Vs + (klo - base) * 32;
   const int gs = gateStride ? gateStride : 4 * C;
   if (A0) {
     const size_t s = (size_t)blockIdx.z;
@@ -515,23 +532,23 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     if (ctxh) ctxh += s * (size_t)A0 * C;
     if (ctx) ctx += s * (size_t)A0 * C;
   }
-  int atoms[SWA_MMA_KT / 8];
+  int atoms[COPIES];
   #pragma unroll
-  for (int i = 0; i < SWA_MMA_KT / 8; ++i) {
-    int key = i * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
-    bool live = (key < nKeys);
-    int atom = live ? __ldg(valid + klo + key) : -1;
+  for (int i = 0; i < COPIES; ++i) {
+    int key = (i * WARPS + warp) * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
+    bool live = (key < staged);
+    int atom = live ? __ldg(valid + base + key) : -1;
     atoms[i] = atom;
-    swaCpAsync16(Kw + key * 32 + cs, qkv16 + ((size_t)(live ? atom : 0) * 3 + 1) * C + head * 32 + c, live);
+    swaCpAsync16(Ks + key * 32 + cs, qkv16 + ((size_t)(live ? atom : 0) * 3 + 1) * C + head * 32 + c, live);
   }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
   #pragma unroll
-  for (int i = 0; i < SWA_MMA_KT / 8; ++i) {
-    int key = i * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
+  for (int i = 0; i < COPIES; ++i) {
+    int key = (i * WARPS + warp) * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
     bool live = (atoms[i] >= 0);
-    swaCpAsync16(Vw + key * 32 + cs, qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c, live);
+    swaCpAsync16(Vs + key * 32 + cs, qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c, live);
   }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -550,25 +567,43 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 #endif
-  __syncwarp();
+  if constexpr (WARPS == 1) __syncwarp(); else __syncthreads();
   const float scaleLog2 = scale * 1.4426950408889634f;
   float sv[SWA_MMA_KT / 8][4];
   float m0 = -1e30f, m1 = -1e30f;
+  // At the left edge all four windows start at rank zero. Shorter windows end
+  // at 80, 96 or 112: redirect whole missing fragments to the zero rows at 128
+  // so even a non-finite V outside the original window cannot enter the product.
+  auto slot = [&](int k) { return WARPS == 4 && first == 0 && k >= nKeys ? 128 : k; };
   uint32_t kb[2][4];
   swaLdsm4(kb[0], Kw + (lane & 7) * 32 + ((lane >> 3) ^ (lane & 3)) * 8);
   #pragma unroll
   for (int nt = 0; nt < SWA_MMA_KT / 8; ++nt) {
     const int cur = nt & 1;
     if (nt + 1 < SWA_MMA_KT / 8)
-      swaLdsm4(kb[cur ^ 1], Kw + ((nt + 1) * 8 + (lane & 7)) * 32 + ((lane >> 3) ^ (lane & 3)) * 8);
+      swaLdsm4(kb[cur ^ 1], Kw + (slot((nt + 1) * 8) + (lane & 7)) * 32 + ((lane >> 3) ^ (lane & 3)) * 8);
     sv[nt][0] = sv[nt][1] = sv[nt][2] = sv[nt][3] = 0.f;
     swaMma16816<BF16>(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
     swaMma16816<BF16>(sv[nt], qa[1], kb[cur][2], kb[cur][3]);
-    int idx = nt * 8 + tig * 2, kr = klo + idx;
-    sv[nt][0] = (idx < nKeys && abs(kr - rq0) <= halfWindow) ? sv[nt][0] * scaleLog2 : -1e30f;
-    sv[nt][1] = (idx + 1 < nKeys && abs(kr + 1 - rq0) <= halfWindow) ? sv[nt][1] * scaleLog2 : -1e30f;
-    sv[nt][2] = (idx < nKeys && abs(kr - rq1) <= halfWindow) ? sv[nt][2] * scaleLog2 : -1e30f;
-    sv[nt][3] = (idx + 1 < nKeys && abs(kr + 1 - rq1) <= halfWindow) ? sv[nt][3] * scaleLog2 : -1e30f;
+    if constexpr (WARPS == 4) {
+      // Only slots 0..15 can cross the lower bound. Those slots always precede
+      // the upper bound for radius 64, including the final group.
+      const int idx = nt * 8 + tig * 2;
+      auto keep = [&](int key, int rq) {
+        const int q = rq - klo;
+        return nt < 2 ? key >= q - 64 : key <= min(q + 64, nKeys - 1);
+      };
+      sv[nt][0] = keep(idx, rq0) ? sv[nt][0] * scaleLog2 : -1e30f;
+      sv[nt][1] = keep(idx + 1, rq0) ? sv[nt][1] * scaleLog2 : -1e30f;
+      sv[nt][2] = keep(idx, rq1) ? sv[nt][2] * scaleLog2 : -1e30f;
+      sv[nt][3] = keep(idx + 1, rq1) ? sv[nt][3] * scaleLog2 : -1e30f;
+    } else {
+      int idx = nt * 8 + tig * 2, kr = klo + idx;
+      sv[nt][0] = (idx < nKeys && abs(kr - rq0) <= halfWindow) ? sv[nt][0] * scaleLog2 : -1e30f;
+      sv[nt][1] = (idx + 1 < nKeys && abs(kr + 1 - rq0) <= halfWindow) ? sv[nt][1] * scaleLog2 : -1e30f;
+      sv[nt][2] = (idx < nKeys && abs(kr - rq1) <= halfWindow) ? sv[nt][2] * scaleLog2 : -1e30f;
+      sv[nt][3] = (idx + 1 < nKeys && abs(kr + 1 - rq1) <= halfWindow) ? sv[nt][3] * scaleLog2 : -1e30f;
+    }
     m0 = fmaxf(m0, fmaxf(sv[nt][0], sv[nt][1]));
     m1 = fmaxf(m1, fmaxf(sv[nt][2], sv[nt][3]));
   }
@@ -594,7 +629,7 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
-  __syncwarp();
+  if constexpr (WARPS == 1) __syncwarp(); else __syncthreads();
   float o[4][4] = {};
   uint32_t vb0[2][4], vb1[2][4];
   swaLdsm4t(vb0[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ (lane & 3)) * 8);
@@ -603,8 +638,8 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
   for (int t = 0; t < SWA_MMA_KT / 16; ++t) {
     const int cur = t & 1;
     if (t + 1 < SWA_MMA_KT / 16) {
-      swaLdsm4t(vb0[cur ^ 1], Vw + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ (lane & 3)) * 8);
-      swaLdsm4t(vb1[cur ^ 1], Vw + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      swaLdsm4t(vb0[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ (lane & 3)) * 8);
+      swaLdsm4t(vb1[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
     }
     const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
     swaMma16816<BF16>(o[0], pa, vb0[cur][0], vb0[cur][1]);
@@ -646,6 +681,24 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
       }
     }
   }
+}
+
+template <bool BF16, bool GH = false>
+inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* valid, int nValid, half* ctxh,
+                        int C, int hw, int gs, int A0, int S) {
+  auto launch = [&](auto count) {
+    constexpr int W = decltype(count)::value, Q = W * SWA_MMA_Q;
+    const dim3 grid(((unsigned)nValid + Q - 1) / Q, 4u, (unsigned)S);
+    swaWindowMMAK<BF16, GH, W><<<grid, W * 32, 0, STREAM>>>(
+        qkv16, gate, valid, nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), gs, A0);
+  };
+#if LF_EF2_SWA_SHARE4
+  // Keep at least 256 blocks across four heads and samples. The first group
+  // needs 128 valid ranks so its clipped windows end on 16-row boundaries.
+  if (hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
+    return launch(std::integral_constant<int, 4>{});
+#endif
+  launch(std::integral_constant<int, 1>{});
 }
 template <class TY = float>
 __global__ void gateLiveK(const float* __restrict__ ctx, const float* __restrict__ gate,
@@ -766,8 +819,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       affn90::runQkv(x, reinterpret_cast<const half*>(mod), a.cosT, a.sinT, Wh(wqkvg), qkv16, gateH, (int)A1, S);
       if (zeroCtx && a.nValid < (int)A1) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
       if (a.nValid)
-        swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u, (unsigned)S), 32, 0, STREAM>>>(
-            qkv16, reinterpret_cast<const float*>(gateH), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), C, A0);
+        swaWindow16<true, true>(qkv16, reinterpret_cast<const float*>(gateH), a.valid, a.nValid, ctxh, C, hw, C, A0, S);
       if (dH && !fuseOut && affn90::use(C, a.hidden, A1)) {
         affn90::run(x, ctxh, reinterpret_cast<const half*>(mod),
                     Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A1, a.hidden, S);
@@ -799,20 +851,18 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
           qkvPrepare128K<true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16, A0);
           if (zeroCtx && a.nValid < (int)A1) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
           if (a.nValid)
-            swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u, (unsigned)S), 32, 0, STREAM>>>(
-                qkv16, reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkvg) + 3 * C), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C, A0);
+            swaWindow16<true, true>(qkv16, reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkvg) + 3 * C),
+                                    a.valid, a.nValid, ctxh, C, hw, 4 * C, A0, S);
         } else if (bf16Kernels()) {
           qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16, A0);
           if (zeroCtx && a.nValid < (int)A1) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
           if (a.nValid)
-            swaWindowMMAK<true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u, (unsigned)S), 32, 0, STREAM>>>(
-                qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C, A0);
+            swaWindow16<true>(qkv16, qkvg + 3 * C, a.valid, a.nValid, ctxh, C, hw, 4 * C, A0, S);
         } else {
           qkvPrepare128K<false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16, A0);
           if (zeroCtx && a.nValid < (int)A1) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
           if (a.nValid)
-            swaWindowMMAK<false><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u, (unsigned)S), 32, 0, STREAM>>>(
-                qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C, A0);
+            swaWindow16<false>(qkv16, qkvg + 3 * C, a.valid, a.nValid, ctxh, C, hw, 4 * C, A0, S);
         }
       } else {
         qkvPrepareK<<<blocks(A * a.heads * 32, 256), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, C, a.heads, ATOM_BF16, 4 * C, nullptr, A0);
