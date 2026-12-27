@@ -1131,6 +1131,9 @@ inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS
 #ifndef LF_TRANS_HEADS
 #define LF_TRANS_HEADS 1      // 0: lnHeadsK reads the pair again
 #endif
+#ifndef LF_TRANS_HEADS_SM89
+#define LF_TRANS_HEADS_SM89 1 // 0: off on Ada (sm_89)
+#endif
 // arm(): called where the kernel is about to run, to give the buffer (trunk.cuh, pairformerBlockAt)
 struct TransHeads { std::function<void()> arm; size_t rows = 0; const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; bool made = false; };
 inline LF_TLS TransHeads TRANS_HEADS;
