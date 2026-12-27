@@ -4136,7 +4136,7 @@ extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
         host += takes
     host += decl(c,"inline uint8_t* v8tScratch(")+"}\n"
     # Match the trunk rounding and per-site dispatchers in the pinned main object.
-    for marker in ("inline int wRound16(", "inline bool kvRnd16On("):
+    for marker in ("inline int wRound16(", "inline bool kvRnd16On(", "inline uint8_t kvRnd8Mode("):
         if marker in c:
             host += decl(c, marker)
     host += part(go, "namespace gout90 {","#if LF_GIN90")
