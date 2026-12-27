@@ -1483,6 +1483,7 @@ inline void runPackSafe(Fn fn) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     fn(STREAM);
+    pdlMarkPack();          // (the kernel after it reads the weight before its PDL_WAIT: launched ordinarily - CODEX)
   } else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
