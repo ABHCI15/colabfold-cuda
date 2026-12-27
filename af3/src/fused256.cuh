@@ -2023,8 +2023,12 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (!smallSetsCard()) return false;
   const size_t nb64 = (plane + 63) / 64;
+#ifndef LF_AF2_TRI_IN_SETS90
+#define LF_AF2_TRI_IN_SETS90 1
+#endif
+  // AF2 supplies the bias. On Hopper use just the four-set, one-block-per-SM form.
+  if (!smallSetsCard() && !(LF_AF2_TRI_IN_SETS90 && bias && ccOf() == 90 && nb64 <= (size_t)sms)) return false;
   const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
   const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
 #define TRI_IN_SETS(RW, SETS, smem, nb) \
@@ -2039,7 +2043,7 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
       triInSK<128, RW, SETS, B, PT, false><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
     })
   if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
-  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
+  if (smallSetsCard() && nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
 #undef TRI_IN_SETS
   return false;
 }
