@@ -4034,6 +4034,7 @@ inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, O
       fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
     else
       fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    CK(cudaGetLastError());
     return true;
   }
 }

@@ -39,7 +39,7 @@ constexpr size_t STAGE = (size_t)RR * 2 * BK * 32 * 2 + (size_t)BQ * BK * 2;  //
 constexpr size_t SMEM = 2 * STAGE;                                   // 24,576 B (4 CTAs/SM on 100 KB sm_86)
 
 // Load-time probe + dynamic SMEM attribute configuration for all 4 instantiations outside CUDA Graph
-// capture. Verifies cc == 86, per-SM SMEM >= 100 KB, and native sm_86 device code (ptxVersion == 86)
+// capture. Verifies cc == 86, per-SM SMEM >= 100 KB, and device code built for sm_86 (ptxVersion == 86)
 // so JIT-only or T4-only builds never launch a stub.
 void warm();
 
