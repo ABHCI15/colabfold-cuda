@@ -568,7 +568,7 @@ static int flagInto(const std::string& f, Opts& o) {
     o.samplesGiven = true;
   }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
-  else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
+  else if (!f.compare(0, 13, "--step-scale=")) { if (!lf::doubleFlag("--step-scale", f.c_str() + 13, o.stepScale, 0)) return -1; }
   else if (!f.compare(0, 9, "--passes=")) { if (!lf::intFlag("--passes", f.c_str() + 9, o.passes, 1, 1000)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);

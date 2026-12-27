@@ -210,15 +210,15 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
     else if (!strncmp(argv[i], "--steps=", 8)) { if (!lf::intFlag("--steps", argv[i] + 8, steps, 1, 100000)) return 1; }
     else if (!strncmp(argv[i], "--recycles=", 11)) { if (!lf::intFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
-    else if (!strncmp(argv[i], "--memory=", 9)) { if (!doubleFlag("--memory", argv[i] + 9, memoryGB, 0)) return 1; }   // GB this process may hold (common.cuh, memBudget)
-    else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!doubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0)) return 1; }   // angstroms; 0 off
+    else if (!strncmp(argv[i], "--memory=", 9)) { if (!lf::doubleFlag("--memory", argv[i] + 9, memoryGB, 0)) return 1; }   // GB this process may hold (common.cuh, memBudget)
+    else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!lf::doubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0)) return 1; }   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
     else if (!strcmp(argv[i], "--native-sampler")) nativeSampler = true;   // upstream Euler/Karras + pass MSA draw
     else if (!strncmp(argv[i], "--msa-draw=", 11)) { if (!msaDrawFlag(argv[i] + 11)) return 1; }   // slot (default) | pass
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
-    else if (!strncmp(argv[i], "--sigma-max=", 12)) { if (!doubleFlag("--sigma-max", argv[i] + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }   // where diffusion starts
+    else if (!strncmp(argv[i], "--sigma-max=", 12)) { if (!lf::doubleFlag("--sigma-max", argv[i] + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strncmp(argv[i], "--profile-trace=", 16)) { profile = true; prof::tracePath = argv[i] + 16; }   // one row a launch, with its stream
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
@@ -1990,7 +1990,7 @@ static int foldMain(int argc, char** argv) {
           if (!f.compare(0, 9, "--update=")) setUpdate = true;
           if (!f.compare(0, 11, "--schedule=") || !f.compare(0, 17, "--schedule-split=")) setSchedule = true;
         }
-        else if (!f.compare(0, 12, "--sigma-max=")) { if (!doubleFlag("--sigma-max", f.c_str() + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }
+        else if (!f.compare(0, 12, "--sigma-max=")) { if (!lf::doubleFlag("--sigma-max", f.c_str() + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", f.c_str() + 11, recycles, 0, 1000)) return 1; setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
@@ -1999,7 +1999,7 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--defaults") jobModelDefaults = true;
         else if (f == "--native-sampler") jobNativeSampler = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
-        else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!doubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0)) return 1; }
+        else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!lf::doubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0)) return 1; }
         else if (!f.compare(0, 13, "--confidence=")) {
           if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
         }
