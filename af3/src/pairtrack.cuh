@@ -3578,7 +3578,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if constexpr (std::is_same_v<T, half>) {
     if (mx8PairIn) {
 #if LF_MXFP8_GRID_BIAS_SM12
-      mx8FuseBias = mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+      mx8FuseBias = (LF_LNH_MOL1 || (C != 320 && C != 448)) &&
+                    mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
       if (mx8FuseBias) {
         biasFused = true;
       } else
@@ -3714,9 +3715,26 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
 #if LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
+  auto emitFallbackBias = [&] {
+    if constexpr (std::is_same_v<T, half>) {
+      if (!lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0, bias, n, stride, tr && swapBias, LOG2E)) {
+        float* fbRaw = scratch<float>("grid.rawbias", pairs * heads);
+        size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
+        T* lnc = scratch<T>("grid.normChunk", per * C);
+        for (size_t k0 = 0; k0 < pairs; k0 += per) {
+          size_t kr = std::min(per, pairs - k0);
+          if (PAIR16) lnPairRows<T>(pair, k0, lnc, kr, C, pre + ".actNormScale", pre + ".actNormOffset");
+          else layerNorm2<float, T>(pair + k0 * C, lnc, kr, C, pre + ".actNormScale", pre + ".actNormOffset");
+          linear<T, float>(lnc, fbRaw + k0 * heads, kr, C, heads, pre + ".pairBiasProjection");
+        }
+        biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
+          fbRaw, bias, n, stride, heads, tr && swapBias, LOG2E);
+      }
+    }
+  };
   if constexpr (std::is_same_v<T, half>) {
     if (mx8FuseBias && (glo != 0 || ghi != n || R < (size_t)n)) {
-      lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0, bias, n, stride, tr && swapBias, LOG2E);
+      emitFallbackBias();
       mx8FuseBias = false;
     }
   }
@@ -3837,7 +3855,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                              Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
                                              heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr);
             if (!made) {
-              lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0, bias, n, stride, tr && swapBias, LOG2E);
+              emitFallbackBias();
               mx8FuseBias = false;
             }
           } else
