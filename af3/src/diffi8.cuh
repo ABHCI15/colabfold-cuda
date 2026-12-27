@@ -35,11 +35,13 @@
 #define LF_DIFF_I8_OB0_HYB 1
 #endif
 // Opt-in switches for FoldBench / A100 evaluation of additional models on Ampere --fp8:
-//   LF_DIFF_I8_RF3=1      : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1)
-//   LF_DIFF_I8_RF3_HYB=1  : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G
-//   LF_DIFF_I8_MOL1=1     : enable Mol-1 (full INT8 QKVg unless LF_DIFF_I8_MOL1_HYB=1)
-//   LF_DIFF_I8_MOL1_HYB=1 : enable Mol-1 with Hybrid FP16 Q/K + INT8 V/G
-//   LF_DIFF_I8_ALL=1|2    : enable all non-Chai-1 models (1 = full INT8 except Boltz-2/OB0; 2 = Hybrid FP16 Q/K on newly enabled)
+//   LF_DIFF_I8_RF3=1            : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1)
+//   LF_DIFF_I8_RF3_HYB=1        : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_MOL1=1           : enable Mol-1 (full INT8 QKVg unless LF_DIFF_I8_MOL1_HYB=1)
+//   LF_DIFF_I8_MOL1_HYB=1       : enable Mol-1 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_OPENDDE_V2=1     : enable OpenDDE-v2 (full INT8 QKVg unless LF_DIFF_I8_OPENDDE_V2_HYB=1)
+//   LF_DIFF_I8_OPENDDE_V2_HYB=1 : enable OpenDDE-v2 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_ALL=1|2          : enable all non-Chai-1 models (1 = full INT8 except Boltz-2/OB0; 2 = Hybrid FP16 Q/K on newly enabled)
 #ifndef LF_DIFF_I8_RF3
 #define LF_DIFF_I8_RF3 0
 #endif
@@ -51,6 +53,12 @@
 #endif
 #ifndef LF_DIFF_I8_MOL1_HYB
 #define LF_DIFF_I8_MOL1_HYB 0
+#endif
+#ifndef LF_DIFF_I8_OPENDDE_V2
+#define LF_DIFF_I8_OPENDDE_V2 0
+#endif
+#ifndef LF_DIFF_I8_OPENDDE_V2_HYB
+#define LF_DIFF_I8_OPENDDE_V2_HYB 0
 #endif
 #ifndef LF_DIFF_I8_ALL
 #define LF_DIFF_I8_ALL 0
