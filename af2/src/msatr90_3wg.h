@@ -17,7 +17,7 @@
 #include <string>
 
 #ifndef LF_AF2_MSATR3WG
-#define LF_AF2_MSATR3WG 0      // (new --approx arithmetic: off until its accuracy score)
+#define LF_AF2_MSATR3WG 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
 
 namespace msatr90_3wg {

@@ -28,7 +28,7 @@
 #include <array>
 
 #ifndef LF_AF2_COLPACK90
-#define LF_AF2_COLPACK90 0      // (new --approx arithmetic: off until its accuracy score)
+#define LF_AF2_COLPACK90 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
 #ifndef LF_AF2_COLPACK_G8
 #define LF_AF2_COLPACK_G8 1

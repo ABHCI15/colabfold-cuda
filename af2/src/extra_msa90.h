@@ -15,10 +15,10 @@
 #include <string>
 
 #ifndef LF_AF2_EXTRA16
-#define LF_AF2_EXTRA16 0      // (new --approx arithmetic: off until its accuracy score)
+#define LF_AF2_EXTRA16 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
 #ifndef LF_AF2_EXTRA_D8
-#define LF_AF2_EXTRA_D8 0      // (new --approx arithmetic: off until its accuracy score)
+#define LF_AF2_EXTRA_D8 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
 
 namespace extra90 {
