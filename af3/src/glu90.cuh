@@ -19,6 +19,9 @@
 #ifndef LF_GLU90_OPT
 #define LF_GLU90_OPT 1
 #endif
+#ifndef LF_GLU90_STSM
+#define LF_GLU90_STSM 1
+#endif
 #ifndef LF_GLU90_RES
 #define LF_GLU90_RES 1      // 0: the widenings stream their weights (glu90KOpt, glu90Fp8CoopK)
 #endif
@@ -89,6 +92,33 @@ G90_DEVI void fence_regs(float (&a)[128]) {
 }
 G90_DEVI float sigm(float g) { float t; asm("tanh.approx.f32 %0, %1;\n" : "=f"(t) : "f"(0.5f * g)); return fmaf(0.5f, t, 0.5f); }
 G90_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+
+// Each lane produces two packed pairs, eight rows apart. Save even j so each
+// odd j writes a 16x16 tile within one of the two 64x64 SW128 output boxes.
+template <class T>
+G90_DEVI void stageOut16(T* out, int w, int l, int j, uint2& prev, uint32_t a, uint32_t b) {
+#if LF_GLU90_STSM
+  if ((j & 1) == 0) {
+    prev = make_uint2(a, b);
+    return;
+  }
+  // Eight address lanes per matrix, top then bottom for each column group.
+  // The row starts are 128-byte aligned, so SW128 only XORs address bits 4..6.
+  const int row = w * 16 + (l & 15);
+  const uint32_t base = su32(out) + row * 128 + (((row & 7) ^ (l >> 4)) * 16);
+  const uint32_t addr = (base ^ ((j & 6) * 16)) + (j / 8) * (64 * 128);
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+               :: "r"(addr), "r"(prev.x), "r"(prev.y), "r"(a), "r"(b) : "memory");
+#else
+  const int rl = w * 16 + l / 4;
+  const uint32_t sw = (uint32_t)(rl & 7) << 3;
+  const int c = 8 * j + 2 * (l & 3);
+  T* half_ = out + (c / 64) * 64 * 64;
+  *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw)) = a;
+  *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw)) = b;
+#endif
+}
+
 // D[64x256 f32] += A[64x16 bf16] B[16x256 bf16], both from shared memory descriptors
 template <int SD = 1>
 G90_DEVI void mma256(float (&d)[128], uint64_t da, uint64_t db) {
@@ -313,10 +343,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
     const long long r = m0 + rl;
     const float2 s0v = r < p.rows ? __ldg(p.stats + r) : make_float2(0.f, 0.f);
     const float2 s1v = r + 8 < p.rows ? __ldg(p.stats + r + 8) : make_float2(0.f, 0.f);
-    const uint32_t sw0 = (uint32_t)(rl & 7) << 3;
-    const uint32_t sw1 = (uint32_t)((rl + 8) & 7) << 3;
     if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+    uint2 prevOut{};
 #pragma unroll
     for (int j = 0; j < HN / 8; ++j) {
       const int c = 8 * j + 2 * (l % 4);
@@ -332,9 +361,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
         const float ya = fmaf(st.y, acc[4 * j + e] - st.x * csa, bia), yb = fmaf(st.y, acc[4 * (j + HN / 8) + e] - st.x * csb, bib);
         h[e] = ya * sigm(ya) * yb;
       }
-      __nv_bfloat16* half_ = outs + (c / 64) * 64 * 64;
-      *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw0)) = pack_bf16(h[0], h[1]);
-      *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw1)) = pack_bf16(h[2], h[3]);
+      stageOut16(outs, w, l, j, prevOut, pack_bf16(h[0], h[1]), pack_bf16(h[2], h[3]));
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1106,20 +1133,15 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__
       }
     } else {
       __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(outs);
-      const uint32_t sw0 = (uint32_t)(rl & 7) << 3;
-      const uint32_t sw1 = (uint32_t)((rl + 8) & 7) << 3;
+      uint2 prevOut{};
 #pragma unroll
       for (int j = 0; j < HN / 8; ++j) {
-        const int c = 8 * j + 2 * q;
         const float ya0 = acc[4 * j + 0] * inv1, yb0 = acc[4 * (j + HN / 8) + 0] * inv1;
         const float ya1 = acc[4 * j + 1] * inv1, yb1 = acc[4 * (j + HN / 8) + 1] * inv1;
         const float ya2 = acc[4 * j + 2] * inv1, yb2 = acc[4 * (j + HN / 8) + 2] * inv1;
         const float ya3 = acc[4 * j + 3] * inv1, yb3 = acc[4 * (j + HN / 8) + 3] * inv1;
-        __nv_bfloat16* half_ = ob + (c / 64) * 64 * 64;
-        *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw0)) =
-            pack_bf16(ya0 * sigm(ya0) * yb0, ya1 * sigm(ya1) * yb1);
-        *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw1)) =
-            pack_bf16(ya2 * sigm(ya2) * yb2, ya3 * sigm(ya3) * yb3);
+        stageOut16(ob, w, l, j, prevOut, pack_bf16(ya0 * sigm(ya0) * yb0, ya1 * sigm(ya1) * yb1),
+                   pack_bf16(ya2 * sigm(ya2) * yb2, ya3 * sigm(ya3) * yb3));
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -1714,28 +1736,22 @@ __global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_consta
     }
 #pragma unroll
     for (int i = 0; i < 64; ++i) { asm volatile("" : "+r"(acc[i]) :: "memory"); }
-    const int rl = w * 16 + l / 4, q = l & 3;
     if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
-    const uint32_t sw0 = (uint32_t)(rl & 7) << 3;
-    const uint32_t sw1 = (uint32_t)((rl + 8) & 7) << 3;
+    uint2 prevOut{};
 #pragma unroll
     for (int j = 0; j < HN / 8; ++j) {
-      const int c = 8 * j + 2 * q;
       const uint32_t r0 = siluMulH2(acc[2 * j + 0], acc[2 * (j + HN / 8) + 0]);
       const uint32_t r1 = siluMulH2(acc[2 * j + 1], acc[2 * (j + HN / 8) + 1]);
-      uint16_t* half_ = outs + (c / 64) * 64 * 64;
       if constexpr (OUT_BF16) {
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
-        *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw0)) = pack_bf16(f0.x, f0.y);
-        *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw1)) = pack_bf16(f1.x, f1.y);
+        stageOut16(outs, w, l, j, prevOut, pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
       } else {
         uint32_t s0, s1;
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(r0), "r"(hscH2));
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(r1), "r"(hscH2));
-        *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw0)) = s0;
-        *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw1)) = s1;
+        stageOut16(outs, w, l, j, prevOut, s0, s1);
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
