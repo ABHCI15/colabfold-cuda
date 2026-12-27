@@ -11,6 +11,7 @@
 #include "../../cpp/featurise/run_flags.h"
 #include <dirent.h>
 #include <future>
+#include <optional>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
 // the fused pair kernels four blocks deep (LF_SM_SMEM >= 164 KB: an A100, a Hopper part), which hides their latency -
 // AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
@@ -876,10 +877,10 @@ static int foldMain(int argc, char** argv) {
       }
       t.pass = 0;
     }
-    // (what the groups before this one left, which a group thrown away goes back to: empty for a fold's first)
-    const auto keptScore = std::make_tuple(bestScore, best, bestSeed, bestSS); const size_t keptRanked = ranking.size();
-    const ConfidenceOut keptConf = conf; const std::vector<float> keptX = x, keptContact = bestContact, keptAffX = affinityX;
-    const auto keptAffIptm = affinityIptm; const std::string keptPath = bestPath;
+    // (what the groups before this one left, which a group thrown away goes back to: copied only where a batch is ranked with another of the
+    // group's still to run. A group's first batch is looked at for an overflow before anything of it is ranked - CODEX)
+    struct Kept { double score; int best; uint64_t seed; StructureScores ss; size_t ranked; ConfidenceOut conf; std::vector<float> x, contact, affX; decltype(affinityIptm) affIptm; std::string path; };
+    std::optional<Kept> kept;
     bool bestHere = false;        // (the best sample so far is this group's)
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
@@ -1173,6 +1174,14 @@ static int foldMain(int argc, char** argv) {
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
     bool structural = M.flag("trunk.dialect.structuralTokens");
     Structural st;
+    // (a served job that fails throws past the frees below: these are given back then, or its next jobs run short of the card - CODEX)
+    auto freeStructural = [&st] {
+      if (!st.pair && !st.single) return;
+      DIFF_EXTRA_BIAS = nullptr;
+      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) if (p) CK(cudaFree(p));
+      st = Structural{};
+    };
+    struct OnThrow { std::function<void()> f; int at = std::uncaught_exceptions(); ~OnThrow() { if (std::uncaught_exceptions() > at) f(); } } stGuard{ freeStructural };
     // (chai-1's diffusion reads its own projection of the token features, not the trunk's: SEPARATE_STRUCTURE_TARGET_FEAT)
     const float *dS = t.single, *dP = t.pair, *dSeq = t.seqMask;
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
@@ -1232,6 +1241,7 @@ static int foldMain(int argc, char** argv) {
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
     DiffusionFold df;
+    OnThrow dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
@@ -1290,7 +1300,7 @@ static int foldMain(int argc, char** argv) {
       MEM_PHASE = "diffusion";
       LEVER_FLOOR = 0;
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -1776,6 +1786,7 @@ static int foldMain(int argc, char** argv) {
     }
     if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
     if (retryGroup()) break;
+    if (!kept && c0 + cn < runs.size()) kept = Kept{ bestScore, best, bestSeed, bestSS, ranking.size(), conf, x, bestContact, affinityX, affinityIptm, bestPath };
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1823,14 +1834,12 @@ static int foldMain(int argc, char** argv) {
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
       closeOut(rf, native(stem + "_ranking_scores.csv"));
     }
-    if (pvOverflow) {
-      std::tie(bestScore, best, bestSeed, bestSS) = keptScore; ranking.resize(keptRanked);
-      conf = keptConf; x = keptX; bestContact = keptContact; bestPath = keptPath; affinityX = keptAffX; affinityIptm = keptAffIptm;
+    if (pvOverflow && kept) {
+      bestScore = kept->score; best = kept->best; bestSeed = kept->seed; bestSS = kept->ss; ranking.resize(kept->ranked);
+      conf = std::move(kept->conf); x = std::move(kept->x); bestContact = std::move(kept->contact); bestPath = kept->path;
+      affinityX = std::move(kept->affX); affinityIptm = kept->affIptm;
     }
-    if (structural) {
-      DIFF_EXTRA_BIAS = nullptr;
-      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) CK(cudaFree(p));
-    }
+    if (structural) freeStructural();
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
@@ -1890,7 +1899,7 @@ static int foldMain(int argc, char** argv) {
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
     df.preSingle = df.preSnProj = nullptr;
     DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;
@@ -2073,6 +2082,7 @@ static int foldMain(int argc, char** argv) {
       catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
+      if (code) (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
       freeTrunk(t); CHIRALITY = Chirality{};
       if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
