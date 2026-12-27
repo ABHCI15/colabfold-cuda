@@ -8,6 +8,10 @@
 #include <map>
 #include <tuple>
 
+#ifndef RFD4P_LT_WS_FIRST
+#define RFD4P_LT_WS_FIRST 1
+#endif
+
 namespace rfd4p {
 // D (m x n column-major, ld m, f16) = epi(A^T B + beta * D + bias): A k x m f16 (a weight [out][in]), B k x n f16.
 inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, half* D, cublasLtEpilogue_t epi,
@@ -48,7 +52,10 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
     CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[1];
     int got = 0;
-    for (size_t ws : {(size_t)0, (size_t)32 << 20}) {
+    const bool wsFirst = (RFD4P_LT_WS_FIRST != 0) && (ccOf() >= 90);
+    const size_t wsList[2] = {wsFirst ? ((size_t)32 << 20) : (size_t)0, wsFirst ? (size_t)0 : ((size_t)32 << 20)};
+    for (size_t ws : wsList) {
+      got = 0;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.ld, pl.ld, pref, 1, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
         pl.algo = res[0].algo;

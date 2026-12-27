@@ -356,10 +356,15 @@ __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict_
     const int c0 = q * 128 + lane * 4;
     float4 x = quad4(z + row * C + c0);
     if (live) {
-      x.x += update(c0);
-      x.y += update(c0 + 1);
-      x.z += update(c0 + 2);
-      x.w += update(c0 + 3);
+      if constexpr (std::is_same_v<decltype(update(c0)), float4>) {
+        const float4 u = update(c0);
+        x.x += u.x; x.y += u.y; x.z += u.z; x.w += u.w;
+      } else {
+        x.x += update(c0);
+        x.y += update(c0 + 1);
+        x.z += update(c0 + 2);
+        x.w += update(c0 + 3);
+      }
       store4(z + row * C + c0, x);
       // RAW triIn reads the rounded z. Only its statistics need the store's half rounding.
       if constexpr (std::is_same_v<TZ, __half>) {
@@ -400,6 +405,10 @@ __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict_
   }
 }
 
+#ifndef RFD4P_HADAMARD_VEC4
+#define RFD4P_HADAMARD_VEC4 1
+#endif
+
 // `z += pij[j] * pij[i + P]` (or `pij[j] + pij[i + P]` when SUM=true), then the norm the next stage wants.
 template <class TZ, class TO, int K, bool SUM = false>
 __global__ void __launch_bounds__(256)
@@ -410,6 +419,19 @@ hadamardThenLnK(const float* __restrict__ pij, const float* __restrict__ pairMas
   if (row >= (size_t)n * n) return;
   const int i = (int)(row / n), j = (int)(row % n);
   const bool live = !pairMask || pairMask[row] != 0.f;
+#if RFD4P_HADAMARD_VEC4
+  if ((((uintptr_t)pij) & 15) == 0 && (C & 3) == 0) {
+    const float* pj = pij + (size_t)j * 2 * C;
+    const float* pi = pij + (size_t)i * 2 * C + C;
+    updateThenLn<TZ, TO, K>(z, out, lnW, lnB, row, C, live, [&](int c0) -> float4 {
+      const float4 a = __ldg(reinterpret_cast<const float4*>(pj + c0));
+      const float4 b = __ldg(reinterpret_cast<const float4*>(pi + c0));
+      if constexpr (SUM) return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+      else return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+    }, statsOut);
+    return;
+  }
+#endif
   updateThenLn<TZ, TO, K>(z, out, lnW, lnB, row, C, live, [&](int c) {
     const float a = pij[(size_t)j * 2 * C + c], b = pij[(size_t)i * 2 * C + C + c];
     if constexpr (SUM) { return a + b; }

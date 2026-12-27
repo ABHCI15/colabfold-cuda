@@ -6,11 +6,20 @@
 // Replaces foldedZ + planeStatsK + linear_z cublasGemmEx + foldGateAddThenLnK (eliminating the 50 MB y0 round-trip
 // at 256 tokens).
 #pragma once
+#ifndef RFD4P_HOPPER_TRI
+#define RFD4P_HOPPER_TRI 1
+#endif
+#include <climits>
 #include "ops.cuh"
 #include "fp8.cuh"
 #include "../../af3/src/fusedtriangle.cuh"
 
 namespace rfd4p {
+void triOut90Launch(const half* xT, const float* cnScale, const float* cnOffset,
+                    const half* wout, const float* zBias, const half* gate,
+                    const float* pairMask, half* z, void* nextNorm, bool nextIsF8,
+                    const float* nextW, const float* nextB, float2* statsOut,
+                    size_t rows, size_t ps, unsigned gn, unsigned gnp, cudaStream_t stream);
 
 // Pack linear_z.weight [cZ, cH] row-major into [cZ / NC, cH, NC] tiles for streaming MMA.
 __global__ void tileWoutK(const half* __restrict__ w, int cZ, int cH, int NC, half* __restrict__ out) {
@@ -405,13 +414,26 @@ inline bool triOut(const half* xT, const float* lnOutW, const float* lnOutB,
   } else {
     // Ampere on (matching triInAvailable; sm_75 is not A/B timed).
     if (ccOf() < 80 || cH != 256 || cZ != 384 || rows == 0 || ps < rows || (ps & 7) != 0) return false;
+    if (nextNorm == nullptr && !nextStats) return false;
+    if constexpr (std::is_same_v<TN, F8>) {
+      if (nextNorm != nullptr && ccOf() < 89) return false;
+    }
+#if RFD4P_HOPPER_TRI
+    constexpr bool tnOk = std::is_same_v<TN, half> || std::is_same_v<TN, F8>;
+    if (hopperKernels() && rows >= 8192 && ps >= 64 && ps <= (size_t)INT_MAX && (tnOk || nextNorm == nullptr)) {
+      if (lenW(wzName) != (size_t)cZ * cH) {
+        fprintf(stderr, "%s has %zu elements, not %d x %d\n", wzName.c_str(), lenW(wzName), cZ, cH);
+        lfExit(1);
+      }
+      triOut90Launch(xT, lnOutW, lnOutB, Wh(wzName), zBias, gate, pairMask, z,
+                     nextNorm, std::is_same_v<TN, F8>, nextW, nextB, nextStats,
+                     rows, ps, gn, gnp, STREAM);
+      return true;
+    }
+#endif
     if (nextNorm == nullptr) {
-      if (!nextStats) return false;
       return launchTriOut<256, 384, 4, 32, half, false>(
           xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, (half*)nullptr, nullptr, nullptr, nextStats, rows, ps, gn, gnp);
-    }
-    if constexpr (std::is_same_v<TN, F8>) {
-      if (ccOf() < 89) return false;
     }
     return launchTriOut<256, 384, 4, 32, TN, true>(
         xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps, gn, gnp);
