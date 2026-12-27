@@ -551,4 +551,198 @@ void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, con
   if (grid) paeFused90K<<<grid, 256, SMEM, stream>>>(p);
 }
 
+#ifndef LF_PAE_INTER90
+#define LF_PAE_INTER90 1
+#endif
+#if LF_PAE_INTER90
+// Boltz-2 split intra/inter-chain PAE + global TM + chain TM in one Hopper BF16 SS-WGMMA pass.
+// Reads raw BF16 pair once (no LayerNorm), selects intra (wIntra) vs inter (wInter) strictly by
+// asymOf[ri] != asymOf[rj] (batch.asymId), and looks up chain-TM tables by chainOf (outputAsymId).
+struct PaeInterFused90P {
+  const __nv_bfloat16* pair;
+  const __nv_bfloat16* wIntra;  // [128][64] row-major bf16 (confidence.paeLogits)
+  const __nv_bfloat16* wInter;  // [128][64] row-major bf16 (confidence.paeInterLogits)
+  const float* mask;
+  const float* centres;
+  const float* perBin;
+  const int* asymOf;            // batch.asymId [n]: intra vs inter-chain selector
+  const int* chainOf;           // ct.chainOf   [n]: chain-TM table index (may prefer outputAsymId)
+  const float* tables;
+  float* paeOut;
+  float* tmOut;
+  float* tmChainOut;
+  size_t pairs;
+  int n;
+  int nc;
+};
+
+__global__ void __launch_bounds__(256, 2) paeInterFused90K(const __grid_constant__ PaeInterFused90P p) {
+#if LF_GIN90
+  using namespace tr90;
+  // SMEM: sWIntra (16 KB) + sWInter (16 KB) + sP[2] (32 KB) + sC (256 B) + sD (256 B) + sFlags (16 B) = 66,064 B
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sWIntra = smem;
+  uint8_t* sWInter = smem + 16384;
+  uint8_t* sPAll   = smem + 32768;
+  float* sC        = reinterpret_cast<float*>(smem + 65536);
+  float* sD        = sC + 64;
+  uint32_t* sFlags = reinterpret_cast<uint32_t*>(sD + 64);
+
+  const int tid = threadIdx.x, cw = tid >> 7, t = tid & 127;
+  const int wiw = (t >> 5) & 3, lane = t & 31, g = lane >> 2, q = lane & 3;
+
+  // Prologue: transpose row-major [K=128][N=64] BF16 weights into 128B-swizzled K-major [N=64][K=128]
+  auto loadW = [&](const __nv_bfloat16* src, uint8_t* dst) __attribute__((always_inline)) {
+#pragma unroll
+    for (int rep = 0; rep < 4; ++rep) {
+      const int i = tid + rep * 256;          // 0..1023 uint4 = 16 KB
+      const uint32_t k = (uint32_t)(i >> 3);  // 0..127
+      const uint32_t n0 = (uint32_t)((i & 7) << 3);
+      const uint4 v = reinterpret_cast<const uint4*>(src)[i];
+      const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&v);
+      const uint32_t sl = k >> 6, colByte = (k & 63u) << 1;
+#pragma unroll
+      for (uint32_t u = 0; u < 8; ++u) {
+        *reinterpret_cast<__nv_bfloat16*>(dst + sl * 8192u + swz(n0 + u, colByte)) = vp[u];
+      }
+    }
+  };
+  loadW(p.wIntra, sWIntra);
+  loadW(p.wInter, sWInter);
+  if (tid < 64) { sC[tid] = p.centres[tid]; sD[tid] = p.perBin[tid]; }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  __syncthreads();
+
+  uint8_t* sP = sPAll + (size_t)cw * 16384u;
+  const uint64_t dp  = desc(su(sP));
+  const uint32_t dpLo = (uint32_t)dp, dpHi = (uint32_t)(dp >> 32);
+  const uint64_t dw0 = desc(su(sWIntra));
+  const uint32_t dw0Lo = (uint32_t)dw0, dw0Hi = (uint32_t)(dw0 >> 32);
+  const uint64_t dw1 = desc(su(sWInter));
+  const uint32_t dw1Lo = (uint32_t)dw1, dw1Hi = (uint32_t)(dw1 >> 32);
+
+  const size_t totalTiles = (p.pairs + 63u) >> 6;
+  const size_t stride = (size_t)gridDim.x * 2u;
+  for (size_t tile = (size_t)blockIdx.x * 2u + (size_t)cw; tile < totalTiles; tile += stride) {
+    const size_t rTile = tile << 6;
+    // Coalesced load of 64 rows x 128 bf16 (16 KB) into 128B-swizzled sP
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t idx = (uint32_t)(u * 128 + t);
+      const uint32_t row = idx >> 4, c16 = idx & 15u;
+      const uint32_t sl = c16 >> 3, col = (c16 & 7u) * 16u;
+      const size_t gr = rTile + (size_t)row;
+      const uint4 v = (gr < p.pairs) ? reinterpret_cast<const uint4*>(p.pair + gr * 128u)[c16] : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(sP + sl * 8192u + swz(row, col)) = v;
+    }
+    // Classify tile pairs (intra vs inter) strictly via batch.asymId (p.asymOf)
+    if (wiw < 2) {
+      const size_t gr = rTile + (size_t)t;
+      bool isIntra = false, isInter = false;
+      if (gr < p.pairs) {
+        const int ri = (int)(gr / (size_t)p.n), rj = (int)(gr - (size_t)ri * (size_t)p.n);
+        isInter = (p.asymOf[ri] != p.asymOf[rj]);
+        isIntra = !isInter;
+      }
+      const uint32_t bi = __ballot_sync(0xffffffffu, isIntra);
+      const uint32_t bx = __ballot_sync(0xffffffffu, isInter);
+      if (lane == 0) sFlags[cw * 2 + wiw] = (bi ? 1u : 0u) | (bx ? 2u : 0u);
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + cw);
+
+    const uint32_t fl = sFlags[cw * 2] | sFlags[cw * 2 + 1];
+    const bool anyIntra = (fl & 1u) != 0u;
+    const bool anyInter = (fl & 2u) != 0u;
+
+    float acc[32];
+    auto runMatmulAndReduce = [&](uint32_t dwLo, uint32_t dwHi, bool wantInter) __attribute__((always_inline)) {
+      wgFence();
+      mmaSS0Bf<0, 0>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<32, 32>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<64, 64>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<96, 96>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<8192, 8192>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<8192 + 32, 8192 + 32>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<8192 + 64, 8192 + 64>(acc, dpLo, dpHi, dwLo, dwHi);
+      mmaSSBf<8192 + 96, 8192 + 96>(acc, dpLo, dpHi, dwLo, dwHi);
+      wgCommit();
+      wgWait0();
+      fenceF(acc);
+
+      auto reduceRow = [&](size_t row, int side) __attribute__((always_inline)) {
+        const bool inBounds = (row < p.pairs);
+        const size_t safeR = inBounds ? row : 0u;
+        const int ri = (int)(safeR / (size_t)p.n), rj = (int)(safeR - (size_t)ri * (size_t)p.n);
+        const bool isInter = inBounds && (p.asymOf[ri] != p.asymOf[rj]);
+        const bool writeRow = inBounds && (isInter == wantInter);
+
+        float mx = -INFINITY;
+#pragma unroll
+        for (int nb = 0; nb < 8; ++nb) {
+          mx = fmaxf(mx, acc[4 * nb + 2 * side]);
+          mx = fmaxf(mx, acc[4 * nb + 2 * side + 1]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+
+        const int ca = (writeRow && p.chainOf) ? p.chainOf[ri] : -1;
+        const int cb = (writeRow && p.chainOf) ? p.chainOf[rj] : -1;
+        const bool hasChain = writeRow && p.tables && (ca >= 0 && cb >= 0 && ca < p.nc && cb < p.nc);
+        const float* ct = hasChain ? (p.tables + ((size_t)ca * (size_t)p.nc + (size_t)cb) * 64u) : nullptr;
+
+        float total = 0.f, wPae = 0.f, wTm = 0.f, wCh = 0.f;
+#pragma unroll
+        for (int nb = 0; nb < 8; ++nb) {
+          const int b0 = 8 * nb + 2 * q;
+          const float p0 = expf(acc[4 * nb + 2 * side]     - mx);
+          const float p1 = expf(acc[4 * nb + 2 * side + 1] - mx);
+          total += p0 + p1;
+          wPae = fmaf(p0, sC[b0], fmaf(p1, sC[b0 + 1], wPae));
+          wTm  = fmaf(p0, sD[b0], fmaf(p1, sD[b0 + 1], wTm));
+          if (ct) {
+            const float2 t2 = __ldg(reinterpret_cast<const float2*>(ct + b0));
+            wCh = fmaf(p0, t2.x, fmaf(p1, t2.y, wCh));
+          }
+        }
+        total += __shfl_xor_sync(0xffffffffu, total, 1); total += __shfl_xor_sync(0xffffffffu, total, 2);
+        wPae  += __shfl_xor_sync(0xffffffffu, wPae, 1);  wPae  += __shfl_xor_sync(0xffffffffu, wPae, 2);
+        wTm   += __shfl_xor_sync(0xffffffffu, wTm, 1);   wTm   += __shfl_xor_sync(0xffffffffu, wTm, 2);
+        wCh   += __shfl_xor_sync(0xffffffffu, wCh, 1);   wCh   += __shfl_xor_sync(0xffffffffu, wCh, 2);
+
+        if (q == 0 && writeRow) {
+          const float inv = 1.f / total;
+          p.paeOut[row]     = wPae * inv * (p.mask ? p.mask[row] : 1.f);
+          p.tmOut[row]      = wTm * inv;
+          p.tmChainOut[row] = hasChain ? (wCh * inv) : 0.f;
+        }
+      };
+      const size_t rowA = rTile + (size_t)(16 * wiw + g);
+      reduceRow(rowA, 0);
+      reduceRow(rowA + 8u, 1);
+      fenceF(acc);
+    };
+
+    if (anyIntra) runMatmulAndReduce(dw0Lo, dw0Hi, false);
+    if (anyInter) runMatmulAndReduce(dw1Lo, dw1Hi, true);
+    barSync(1 + cw);
+  }
+#endif
+}
+
+void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
+                              const float* mask, const float* centres, const float* perBin,
+                              const int* asymOf, const int* chainOf, const float* tables,
+                              float* paeOut, float* tmOut, float* tmChainOut,
+                              size_t pairs, int n, int nc, int sms, cudaStream_t stream) {
+  PaeInterFused90P p{ reinterpret_cast<const __nv_bfloat16*>(pair), wIntra, wInter, mask, centres, perBin,
+                      asymOf, chainOf, tables, paeOut, tmOut, tmChainOut, pairs, n, nc };
+  constexpr size_t SMEM = 66064;
+  static LF_TLS bool ready = false;
+  lf_tu::setSmemOnce(paeInterFused90K, ready, SMEM, "gout90::paeInterFused90K");
+  const unsigned grid = (unsigned)std::min<size_t>((pairs + 127u) >> 7, (size_t)sms * 4u);
+  if (grid) paeInterFused90K<<<grid, 256, SMEM, stream>>>(p);
+}
+#endif
+
 }  // namespace gout90
