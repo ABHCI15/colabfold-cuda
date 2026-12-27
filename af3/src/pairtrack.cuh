@@ -690,6 +690,7 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
 #include "../../ef2/src/trii8.cuh"
+#include "triin80.cuh"
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
 gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
@@ -2102,6 +2103,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.cs == cs;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
+          if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
+          if (!i8In && C == CC && PAIR16 && int8Asked() &&
+              triin80::run<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                               pre, ab, bb, t2, n, np, cs, K)) {
+            i8In = true;
+          }
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (!i8In && C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
