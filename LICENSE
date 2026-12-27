@@ -7,6 +7,21 @@ some day, and you think this stuff is worth it, you can buy me a beer in
 return.
 ----------------------------------------------------------------------------
 
+Thanks to the ColabFold Agents participants for their code, tests, reviews
+and ideas. If you meet any of them, you can buy them a beer too.
+
+  @akors            @an0308x          @ANaka            @andorfc
+  @aozalevsky       @Azuromalachite   @bio-rat          @briney
+  @bviggiano        @Chokyotager      @CubeJerry        @Danialgharaie
+  @daylight-00      @g-rexceltech     @gelnesr          @hat8
+  @Ink-33           @jonathan6620     @KangchengHou     @KeaunAmani
+  @kierandidi       @milot-mirdita    @nabajitb         @olivia-c-haley
+  @Phlya            @Poko18           @qiaoqiaoLF       @Qrouger
+  @ramithuh         @rdk              @rusdes           @s2-m
+  @sacdallago       @SanggeunParrk    @sanjyotshenoy    @siddugayam
+  @sokrypton        @tlpinney         @v15hv4           @yoakiyama
+  @youkq95          @YumizSui         @zhencao2006
+
 This covers this repository's own code. Third-party code keeps its own licence:
 
 - omm/relax/lbfgs/: liblbfgs, MIT (Copyright (c) 1990 Jorge Nocedal, (c) 2007-2010
