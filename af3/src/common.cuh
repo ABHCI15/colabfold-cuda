@@ -3964,7 +3964,8 @@ struct AsyncTap {
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
   std::exception_ptr error;
   std::thread writer; int dropped = 0;
-  // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
+  // at least `count` slots of at least `bytes` each (allocating, so: before a fold). Only as many are grown as are asked
+  // for: a served fold's 64 small coordinate slots each took the next one's whole contact map, 2 GB at 4,096 tokens (CODEX)
   void reserve(int count, size_t bytes) {
     bytes = (bytes + 255) / 256 * 256;         // (an offer rounds each part so)
     if (!copy) {
@@ -3972,11 +3973,12 @@ struct AsyncTap {
       writer = std::thread([this] { loop(); });
     }
     drain();
-    for (auto& sl : slots) if (sl.cap < bytes) {
+    int fit = 0; for (auto& sl : slots) fit += sl.cap >= bytes;
+    for (auto& sl : slots) if (sl.cap < bytes && fit < count) {
       CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host));
-      CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
+      CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes; ++fit;
     }
-    while ((int)slots.size() < count) {
+    for (; fit < count; ++fit) {
       Slot sl; CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
       CK(cudaEventCreateWithFlags(&sl.ready, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&sl.copied, cudaEventDisableTiming));
       slots.push_back(sl);

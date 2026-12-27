@@ -2247,9 +2247,7 @@ inline bool admitGoutTrans() {
   const size_t heldBytes = CACHE.transSlab ? CACHE.transBytes : 0;
   const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
   if (!lever("pf80.goutTransI8", extra)) {
-    const bool hadSlab = CACHE.transSlab != nullptr;
     CACHE.evictTrans();
-    if (hadSlab) ROOM_ANSWERED.erase({ extra, "" });
     return false;
   }
 
@@ -2322,9 +2320,7 @@ inline bool admitOptionalLever(const char* leverName, M1& map1, const K1& key1, 
   if (!map2.count(key2) && miss2 == 0) miss2 = 1;
   const size_t extra = miss1 * bytes1 + miss2 * bytes2;
   if (!lever(leverName, extra)) {
-    const bool had = !map1.empty() || !map2.empty();
     CACHE.evictOptPair(map1, map2);
-    if (had) ROOM_ANSWERED.erase({ extra, "" });
     return false;
   }
   return true;
