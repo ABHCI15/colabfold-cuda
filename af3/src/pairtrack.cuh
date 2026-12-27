@@ -3075,6 +3075,7 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
   out[e] = *reinterpret_cast<const uint8_t*>(&q);
 }
 #include "grid80.cuh"
+#include "gridout80.cuh"
 #include "grid128_80.cuh"
 struct GridJoinState {
   bool want = false, done8 = false, done16 = false;
@@ -3999,20 +4000,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           endG256K8();
           if (trOutChunk) {
+            bool didOut = false;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-            bool didMx8Out = mx8g12::runGridOutTrChunk(pre, g16, Wh(pre + ".outputProjection"),
-                                                       into(pair), C, Wd, n, r0, rows);
-            if (!didMx8Out)
+            didOut = mx8g12::runGridOutTrChunk(pre, g16, Wh(pre + ".outputProjection"),
+                                               into(pair), C, Wd, n, r0, rows);
 #endif
-            linearStrided<P16, P16>(g16, Wd, rows * Wd, reinterpret_cast<P16*>(pairRow(into(pair), r0, C)), C,
-                                    (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
+            if (!didOut)
+              didOut = gridout80::tryRun<gridout80::LAYOUT_TR_CHUNK, false>(
+                  pre, g16, nullptr, into(pair), Wd, C, n, r0, rows, prs);
+            if (!didOut)
+              linearStrided<P16, P16>(g16, Wd, rows * Wd, reinterpret_cast<P16*>(pairRow(into(pair), r0, C)), C,
+                                      (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
           } else {
+            bool didOutC = false;
 #if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
-            bool didMx8OutC = mx8go12::runContig(pre, g16,
-                                                 reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
-            if (!didMx8OutC)
+            didOutC = mx8go12::runContig(pre, g16,
+                                         reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
 #endif
-            linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+            if (!didOutC)
+              didOutC = gridout80::tryRun<gridout80::LAYOUT_CONTIG, false>(
+                  pre, g16, nullptr, into(pair), Wd, C, n, r0, rows, prs);
+            if (!didOutC)
+              linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           }
           continue;
         }
@@ -4043,11 +4052,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
     endG256K8();
     if (!tr && !outBias) {
+      if constexpr (std::is_same_v<T, half>)
+        if (PAIR16 && gridout80::tryRun<gridout80::LAYOUT_CONTIG, true>(pre, gathered, nullptr, into(pair), Wd, C, n, r0, rows, prs)) continue;
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");
       continue;
     }
     if (tr && !outBias && RESIDUAL_UNTRANSPOSED) {
       // the residual kept untransposed (the parallel pair block's): added at the rows' own positions
+      if constexpr (std::is_same_v<T, half>)
+        if (PAIR16 && gridout80::tryRun<gridout80::LAYOUT_CONTIG, true>(pre, gathered, nullptr, into(pair), Wd, C, n, r0, rows, prs)) continue;
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");
       continue;
     }
@@ -4062,10 +4075,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     if constexpr (std::is_same_v<T, half>) {
       if (PAIR16 && !outBias) {     // (a bf16 pair: the product in f16, added where it belongs)
+        if (tr && !RESIDUAL_UNTRANSPOSED &&
+            gridout80::tryRun<gridout80::LAYOUT_TR_SCATTER, true>(pre, gathered, nullptr, into(pair), Wd, C, n, r0, rows, prs)) continue;
         T* o16 = scratch<T>("grid.out16", prs * C);
         linear<T, T>(gathered, o16, prs, Wd, C, pre + ".outputProjection");
         addGridK<P16, T><<<blocks((C & 7) == 0 ? prs * C / 8 : prs * C / 4), 256, 0, STREAM>>>(into(pair), o16, n, C, r0, rows, tr);
         continue;
+      }
+      if (PAIR16 && outBias) {
+        if ((!tr || RESIDUAL_UNTRANSPOSED) &&
+            gridout80::tryRun<gridout80::LAYOUT_CONTIG, true>(pre, gathered, outBias, into(pair), Wd, C, n, r0, rows, prs)) continue;
+        if (tr && !RESIDUAL_UNTRANSPOSED &&
+            gridout80::tryRun<gridout80::LAYOUT_TR_SCATTER, true>(pre, gathered, outBias, into(pair), Wd, C, n, r0, rows, prs)) continue;
       }
     }
     float* o = scratch<float>("grid.out", prs * C);
