@@ -2644,6 +2644,10 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
       go1(pt, H, F{}, T{});
       return;
     }
+#if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
+    if constexpr (V16 && !decltype(H)::value && std::is_same_v<decltype(pt), __nv_bfloat16>)
+      if (vt16 && !qb && GRID_Q8.qs != 0.f && gp12::runGatedQ8(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs)) { GRID_Q8.done = true; return; }
+#endif
     if constexpr (V16) if (vt16) { go1(pt, H, T{}, F{}); return; }
     go1(pt, H, F{}, F{});
   };
