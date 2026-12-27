@@ -2299,6 +2299,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
 #include "tc5gluhost.cuh"
 #endif
+#include "glu256_80.h"
+#if LF_GLU256_80 && defined(LF_AF3_MAIN_TU)
+#include "glu256_80host.cuh"
+#endif
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -2488,6 +2492,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {
+#if LF_GLU256_80 && defined(LF_AF3_MAIN_TU)
+    if (!xnGiven && PAIR16 && !(bf16Kernels() && glutc::use(C, I, rows)) &&
+        glu256_80::run(x, into(x), rows, C, I, pre))
+      return;
+#endif
 #if LF_WIDEGEMM80
     if (!xnGiven && PAIR16 && !(bf16Kernels() && glutc::use(C, I, rows)) &&
         widegemm80::runTransition(x, into(x), rows, C, I, pre, neverWhole, rowsMost))
