@@ -154,11 +154,6 @@ includes() {
     base="$(readlink -f "${dir:-/}")" || base="$dir"
     while [ ${#todo[@]} -gt 0 ] && [ "${todo[-1]%/*}" = "$dir" ] && [ ${#batch[@]} -lt 64 ]; do
       f="${todo[-1]}"; unset 'todo[-1]'
-      # A symlink's target can have a different parent. Scan it with that directory.
-      if [ -L "$f" ]; then
-        todo+=("$(readlink -f "$f")")
-        continue
-      fi
       f="${base%/}/${f##*/}"
       [ -z "${seen[$f]+x}" ] || continue
       seen[$f]=1; batch+=("$f")

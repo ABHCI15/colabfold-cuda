@@ -546,7 +546,8 @@ for i in {1..70}; do
   printf '#include "sibling%s.h"\n' "$i" >> "$SB4/left/first.h"
   touch "$SB4/left/sibling$i.h"
 done
-printf '#include "leaf.h"\n#include "link.h"\n' > "$SB4/left/sibling1.h"
+printf '#include "../right side/leaf.h"\n#include "link.h"\n' > "$SB4/left/sibling1.h"
+# The compiler looks up leaf.h beside left/link.h, not beside its target.
 printf '#include "leaf.h"\n#include "../left/first.h"\n' > "$SB4/right side/start.h"
 touch "$SB4/left/leaf.h" "$SB4/right side/leaf.h" "$SB4/left/unused.h"
 # Count just the sibling scans. A time threshold would depend on host load.
