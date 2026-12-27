@@ -643,7 +643,7 @@ static int foldMain(int argc, char** argv) {
       int seg = (int)M.segs.size();
       int code = 1;
       try {
-        M.load(input);
+        { std::string err; if (!M.tryLoad(input, err)) lfFailJob(err); }   // (a job's input it cannot read: the job ends and the server stays up - #196)
         code = foldInput(j);
       } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
