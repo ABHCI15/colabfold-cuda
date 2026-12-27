@@ -2887,6 +2887,14 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// Every scratch buffer given back, and which names share a slot forgotten: the map is made in the order a process first asks for its large
+// buffers, so a long job after a short one held its scratch otherwise than alone, and sized its chunks by another free figure (CODEX).
+// Between jobs only: no graph may be left that names a buffer
+inline void forgetScratch() {
+  releaseScratch();
+  SHARED_SLOT.clear(); SLOT_CAPTURED.clear(); SLOT_FAMILIES.clear(); SLOT_MOST.clear(); SCRATCH_ASKED.clear();
+  SCRATCH_DIRECT = false;
+}
 // a prefix on every scratch name, the buffers private (no shared slot): work on a second stream beside the main one's
 // (trunk.cuh's single track, merge review R51; ESMFold2's samples walked together, ef2/src/sampler.cuh's sampleMany -
 // a slot's families take turns on ONE stream, and a buffer live on a second stream at the same time could be any of

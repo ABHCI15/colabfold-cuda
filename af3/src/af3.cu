@@ -503,6 +503,7 @@ static int foldMain(int argc, char** argv) {
     if (26 * pair + 6e9 < (double)roomNow()) return;
     forgetDerivedWeights();
     CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
+    forgetScratch();
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)
     pdlClearPack();                         // (a pack marked on the stream just given back: all of it has finished)
     if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
@@ -1163,6 +1164,7 @@ static int foldMain(int argc, char** argv) {
     TRI_PROD8.end();
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
+    SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
