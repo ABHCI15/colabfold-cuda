@@ -58,6 +58,18 @@ void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float
                                                                                                         reinterpret_cast<__nv_bfloat16*>(pair), n, np, tr);
 #endif
 }
+bool triProd8Compiled() {
+#if LF_TRI8_PROD12 && LF_TRI8_PROD12_SM89 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, triProd8K<8, 1, 1, 8, 64, 3, 2>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return a.ptxVersion >= 89;
+#else
+  return false;
+#endif
+}
 void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
                     int C, float alpha, cudaStream_t stream) {
   static_assert(tp8Smem<8, 1, 1, 8, 64, 3>() == (int)triProd8Smem(), "fp8pair.h's size is this form's");
