@@ -5,7 +5,8 @@
 //   3. Ampere (80 <= cc < 89) W10 NS=5 Full-Stack Super-Kernels (320 th = 5 samples x 2 N-warps, M=80 = 5 samples x 16 atoms):
 //      - atomQkvW10K<CHAINED, START_SRC>: fuses EncoderStart (1) or DecoderBroadcastSkip (2) + 5x-shared exact-f32
 //        AdaLN (unchained or chained) + 4-matrix QKV GEMM into 1 kernel (44.5 KB SMEM, 0 B spills on sm_80).
-//      - atomFfnW10K<SACT, FUSE_QKV, CHAINED>: fuses Transition2 + 5x-shared exact-f32 AdaLN + NC=32 SwiGLU FFN +
+//      - atomFfnW10K<SACT, UP, FUSE_QKV, CHAINED>: fuses Transition2 + 5x-shared exact-f32 AdaLN + SwiGLU FFN
+//        (NC=32 for !UP, 2-stage NC=16 3-branch up-gated SwiGLU for Boltz-2 UP when LF_ATOM80_BOLTZ_W10=1) +
 //        exact-f32 residual/postMask/act16Out epilogue + optional next-block AdaLN (unchained/chained) + 4-matrix
 //        QKV GEMM into 1 super-kernel (48 KB !SACT, 80 KB SACT = 2 CTAs/SM on A100/A30 eliminating intermediate
 //        act HBM traffic; 0 B spills on sm_80). Exact f32 residual & conditioning (no --approx needed).
@@ -42,6 +43,11 @@
 #endif
 #ifndef LF_ATOM80_ATT2H_SM12
 #define LF_ATOM80_ATT2H_SM12 1
+#endif
+// Opt-in: Boltz-2 up-gated (UP=true) exact 16-bit W10 super-kernel on Ampere (sm_80..sm_88).
+// Default 0 until FoldBench-scored; enable with --define=LF_ATOM80_BOLTZ_W10=1.
+#ifndef LF_ATOM80_BOLTZ_W10
+#define LF_ATOM80_BOLTZ_W10 0
 #endif
 
 namespace atom80 {
@@ -913,10 +919,14 @@ struct FqW10Args {
 //   !SACT (48 KB): 2-stage NC=32 -> 2 CTAs/SM (20 warps/SM) on 100 KB cards.
 //    SACT (80 KB): 40 KB sAct + 32 KB 2-stage W1 + 8 KB W2 -> 2 CTAs/SM (20 warps/SM) on A100/A30 with 0 act HBM round-trip.
 //   0 B stack / 0 B spills on sm_80, 8 bytes of stack on sm_120 (freshTid/freshBid prevents ptxas live-range hoisting across Phase 3).
-template <bool SACT, bool FUSE_QKV, bool CHAINED>
+template <bool SACT, bool UP, bool FUSE_QKV, bool CHAINED>
 __global__ void __launch_bounds__(320, fitBlocks(2, ffnW10Smem<SACT>()))
 atomFfnW10K(const FqW10Args p) {
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
+  if constexpr (UP && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 890)) {
+    (void)p;
+    return;
+  } else {
   constexpr int SACT_B = SACT ? 40960 : 0;
   extern __shared__ __align__(16) uint8_t smem[];
 
@@ -1048,7 +1058,72 @@ atomFfnW10K(const FqW10Args p) {
     __syncthreads();
 
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl8 = (lane >> 4) * 8;
-    const int upCol = nw * 16, nCol = nw * 64;
+    const int nCol = nw * 64;
+
+    if constexpr (UP) {
+      // Boltz-2 UP=true: 2-stage NC=16 (W1a 4KB + W1b 4KB + W1u 4KB + W2 4KB = 16 KB/stage x 2 = 32 KB <= 40 KB work).
+      constexpr int STG_B = 16384;
+      const int chunks = p.I >> 4;
+      auto W1a = [&](int st) -> half* { return reinterpret_cast<half*>(work + st * STG_B); };
+      auto W1b = [&](int st) -> half* { return W1a(st) + 128 * 16; };
+      auto W1u = [&](int st) -> half* { return W1b(st) + 128 * 16; };
+      auto W2s = [&](int st) -> half* { return W1u(st) + 128 * 16; };
+      auto issueUp = [&](int j, int st) {
+        half *a = W1a(st), *b = W1b(st), *u = W1u(st), *w2p = W2s(st);
+        const size_t base1 = (size_t)j * 128 * 16, base2 = (size_t)j * 16 * 128;
+        if (tid < 256) {
+          const size_t so = (size_t)tid * 8;
+          const int sw1 = stageSw<16>(tid >> 1, (tid & 1) * 8);
+          cpAsync16(a + sw1, p.w1t + base1 + so, true);
+          cpAsync16(b + sw1, p.w1t + (size_t)128 * p.I + base1 + so, true);
+          cpAsync16(u + sw1, p.w1t + (size_t)2 * 128 * p.I + base1 + so, true);
+          cpAsync16(w2p + w2Sw<128>(tid >> 4, (tid & 15) * 8), p.w2 + base2 + so, true);
+        }
+        cpCommit();
+      };
+      issueUp(0, 0);
+      if (chunks > 1) issueUp(1, 1);
+#pragma unroll 1
+      for (int j = 0; j < chunks; ++j) {
+        const int st = j & 1;
+        if (j + 1 < chunks) cpWait<1>(); else cpWait<0>();
+        __syncthreads();
+        half *a = W1a(st), *b = W1b(st), *u = W1u(st), *w2p = W2s(st);
+        float ha[4] = {}, hb[4] = {}, hu[4] = {};
+        uint32_t f[4];
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+          const int off = stageSw<16>(ks * 16 + kl, cl8);
+          ldsm4t(f, a + off);
+          mma16816(ha, xa[ks], nw ? f[2] : f[0], nw ? f[3] : f[1]);
+          ldsm4t(f, b + off);
+          mma16816(hb, xa[ks], nw ? f[2] : f[0], nw ? f[3] : f[1]);
+          ldsm4t(f, u + off);
+          mma16816(hu, xa[ks], nw ? f[2] : f[0], nw ? f[3] : f[1]);
+        }
+        auto gt = [&](int e) { const float v = ha[e]; return v * sigmH(v) * hb[e] * hu[e]; };
+        const uint32_t p0 = pack2(gt(0), gt(1)), p1 = pack2(gt(2), gt(3));
+        __syncthreads();
+        uint32_t* exch = reinterpret_cast<uint32_t*>(a);
+        exch[((sw * 2 + nw) * 2 + 0) * 32 + lane] = p0;
+        exch[((sw * 2 + nw) * 2 + 1) * 32 + lane] = p1;
+        __syncthreads();
+        uint32_t pa[4];
+        pa[0] = (nw == 0) ? p0 : exch[((sw * 2 + 0) * 2 + 0) * 32 + lane];
+        pa[1] = (nw == 0) ? p1 : exch[((sw * 2 + 0) * 2 + 1) * 32 + lane];
+        pa[2] = (nw == 1) ? p0 : exch[((sw * 2 + 1) * 2 + 0) * 32 + lane];
+        pa[3] = (nw == 1) ? p1 : exch[((sw * 2 + 1) * 2 + 1) * 32 + lane];
+        uint32_t vb[4];
+#pragma unroll
+        for (int e2 = 0; e2 < 4; ++e2) {
+          ldsm4t(vb, w2p + w2Sw<128>(kl, nCol + e2 * 16 + cl8));
+          mma16816(acc[2 * e2],     pa, vb[0], vb[1]);
+          mma16816(acc[2 * e2 + 1], pa, vb[2], vb[3]);
+        }
+        if (j + 2 < chunks) { __syncthreads(); issueUp(j + 2, st); }
+      }
+    } else {
+    const int upCol = nw * 16;
     const int chunks = p.I >> 5;
 
     auto computeUp = [&](half* a, half* b, uint32_t (&pm)[4]) {
@@ -1170,6 +1245,7 @@ atomFfnW10K(const FqW10Args p) {
         computeDown(sW2, exch, pm);
         if (j + 1 < chunks) { __syncthreads(); issueW2(j + 1); }
       }
+    }
     }
   }
 
@@ -1352,6 +1428,7 @@ atomFfnW10K(const FqW10Args p) {
       if (qrB < p.q1) *reinterpret_cast<uint4*>(dstBase + (size_t)(baseRow + rl0 + 8) * 256 + outOff) = *reinterpret_cast<const uint4*>(myOut + (rl0 + 8) * 40 + col8);
       __syncwarp();
     }
+  }
   }
 #else
   (void)p;
@@ -1746,6 +1823,27 @@ inline bool useFq80(size_t q1) {
 #endif
 }
 
+inline bool boltzW10Ready() {
+#if !LF_ATOM80 || !LF_ATOM80_S5 || !LF_ATOM80_BOLTZ_W10
+  return false;
+#else
+  const int cc = ccOf();
+  if (hopperKernels() || !bf16Kernels() || cc < 80 || cc >= 89) return false;
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, atomFfnW10K<false, true, true, false>) != cudaSuccess) {
+      cudaGetLastError();
+      ready = 0;
+    } else {
+      ready = (a.ptxVersion >= 80 && a.ptxVersion < 89) ? 1 : 0;
+    }
+  }
+  return ready == 1;
+#endif
+}
+
 template <bool CHAINED, int START_SRC>
 inline void launchStartQkvW10(const QkvW10Args& p, bool fresh) {
   static LF_TLS bool attr = false;
@@ -1780,31 +1878,31 @@ inline void runStartQkv80(int src, float* act,
   }
 }
 
-template <bool SACT, bool FUSE_QKV, bool CHAINED>
+template <bool SACT, bool UP, bool FUSE_QKV, bool CHAINED>
 inline void launchFfnW10(const FqW10Args& p, bool fresh) {
   constexpr int SM = ffnW10Smem<SACT>();
   static LF_TLS bool attr = false;
   if (!attr) {
-    smemAttr((atomFfnW10K<SACT, FUSE_QKV, CHAINED>), SM);
+    smemAttr((atomFfnW10K<SACT, UP, FUSE_QKV, CHAINED>), SM);
     attr = true;
   }
   const unsigned nb = (unsigned)((p.q1 + 15) / 16);
   if (!fresh && pdlOn()) {
-    pdlLaunch(atomFfnW10K<SACT, FUSE_QKV, CHAINED>, dim3(nb), dim3(320), (size_t)SM, p);
+    pdlLaunch(atomFfnW10K<SACT, UP, FUSE_QKV, CHAINED>, dim3(nb), dim3(320), (size_t)SM, p);
   } else {
-    atomFfnW10K<SACT, FUSE_QKV, CHAINED><<<nb, 320, SM, STREAM>>>(p);
+    atomFfnW10K<SACT, UP, FUSE_QKV, CHAINED><<<nb, 320, SM, STREAM>>>(p);
   }
 }
 
-inline const half* packFfnW1Cached(const half* w1, int I, bool& fresh) {
-  static LF_TLS std::set<const half*> seenW1;
+inline const half* packFfnW1Cached(const half* w1, int I, bool up, bool& fresh) {
+  static LF_TLS std::set<std::pair<const half*, bool>> seenW1;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { seenW1.clear(); });
     hooked = true;
   }
-  const bool f = seenW1.insert(w1).second;
-  const half* w1t = transitionW1Tiles<false>(w1, 128, I, 32);
+  const bool f = seenW1.insert({w1, up}).second;
+  const half* w1t = up ? upW1Tiles(w1, 128, I, 16) : transitionW1Tiles<false>(w1, 128, I, 32);
   if (f && pdlOn()) pdlMarkPack();
   fresh = fresh || f;
   return w1t;
@@ -1817,21 +1915,35 @@ inline void runFfnQkv80(float* act, const half* y,
                         const float* nextQScale, const float* nextQShift,
                         const float* nextKScale, const float* nextKShift,
                         const half* nWq, const half* nWg, const half* nWk, const half* nWv,
-                        half* qg, half* kv, int q1, int I, bool nextChained) {
+                        half* qg, half* kv, int q1, int I, bool nextChained, bool up = false) {
   bool fresh = false;
-  const half* w1t = packFfnW1Cached(w1, I, fresh);
+  const half* w1t = packFfnW1Cached(w1, I, up, fresh);
   bool qFresh = false;
   const half* wQkv = packQkvW(nWq, nWg, nWk, nWv, qFresh);
   fresh = fresh || qFresh;
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, nullptr,
               nextQScale, nextQShift, nextKScale, nextKShift, wQkv, qg, kv, q1, I, 1};
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
+#if LF_ATOM80_BOLTZ_W10
+  if (up) {
+    if (useSact) {
+      if (nextChained) launchFfnW10<true,  true, true, true >(p, fresh);
+      else             launchFfnW10<true,  true, true, false>(p, fresh);
+    } else {
+      if (nextChained) launchFfnW10<false, true, true, true >(p, fresh);
+      else             launchFfnW10<false, true, true, false>(p, fresh);
+    }
+    return;
+  }
+#else
+  (void)up;
+#endif
   if (useSact) {
-    if (nextChained) launchFfnW10<true, true, true>(p, fresh);
-    else             launchFfnW10<true, true, false>(p, fresh);
+    if (nextChained) launchFfnW10<true,  false, true, true >(p, fresh);
+    else             launchFfnW10<true,  false, true, false>(p, fresh);
   } else {
-    if (nextChained) launchFfnW10<false, true, true>(p, fresh);
-    else             launchFfnW10<false, true, false>(p, fresh);
+    if (nextChained) launchFfnW10<false, false, true, true >(p, fresh);
+    else             launchFfnW10<false, false, true, false>(p, fresh);
   }
 }
 
@@ -1839,14 +1951,23 @@ inline void runFfnLast80(float* act, const half* y,
                          const float* gate, const float* scale, const float* shift,
                          const half* wTr2, const half* w1, const half* w2,
                          const float* tg, const float* postMask, half* act16Out,
-                         int q1, int I, bool roundOut) {
+                         int q1, int I, bool roundOut, bool up = false) {
   bool fresh = false;
-  const half* w1t = packFfnW1Cached(w1, I, fresh);
+  const half* w1t = packFfnW1Cached(w1, I, up, fresh);
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out,
               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, q1, I, roundOut ? 1 : 0};
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
-  if (useSact) launchFfnW10<true, false, false>(p, fresh);
-  else         launchFfnW10<false, false, false>(p, fresh);
+#if LF_ATOM80_BOLTZ_W10
+  if (up) {
+    if (useSact) launchFfnW10<true,  true,  false, false>(p, fresh);
+    else         launchFfnW10<false, true,  false, false>(p, fresh);
+    return;
+  }
+#else
+  (void)up;
+#endif
+  if (useSact) launchFfnW10<true,  false, false, false>(p, fresh);
+  else         launchFfnW10<false, false, false, false>(p, fresh);
 }
 
 inline bool useAtt2H80(int heads, int subs) {
