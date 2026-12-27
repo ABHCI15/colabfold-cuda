@@ -8,7 +8,7 @@
 #include <utility>
 
 namespace rowfp8_90 {
-#if LF_AF2_ROW_FP8
+#if LF_AF2_ROW_FP8 || LF_AF2_COL_FP8
 namespace {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -54,9 +54,11 @@ R8_DEVI void fence128(float (&a)[128]) {
 #pragma unroll
   for (int i = 0; i < 128; ++i) asm volatile("" : "+f"(a[i]) :: "memory");
 }
+#if LF_AF2_ROW_FP8
 R8_DEVI uint32_t packH(float lo, float hi) {
   uint32_t r; asm("cvt.rn.f16x2.f32 %0, %2, %1;\n" : "=r"(r) : "f"(lo), "f"(hi)); return r;
 }
+#endif
 R8_DEVI uint32_t e8x2(float lo, float hi) {
   uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r;
 }
@@ -122,6 +124,7 @@ R8_DEVI void chainE8_256(float (&acc)[128], uint64_t da, uint64_t db) {
 #undef R8_DEVI
 #endif
 
+#if LF_AF2_ROW_FP8
 // =================================================================================================
 // Kernel 1: rowQkvgE8F32K (W-resident FP32-accum E4M3 -> Q8 / K8 / V16 / G8)
 // =================================================================================================
@@ -261,6 +264,8 @@ __global__ void __launch_bounds__(LayQkvg::NTHR, 1) rowQkvgE8F32K(const __grid_c
 #endif
 }
 
+#endif  // LF_AF2_ROW_FP8
+
 // =================================================================================================
 // Kernel 2: outLn90E8F32K (W-resident double-buffered FP32-accum E4M3 O8 * W8^T + msa + exact 2-pass LN)
 // =================================================================================================
@@ -278,6 +283,7 @@ struct LayOutLn {
 };
 static_assert(LayOutLn::SMEM <= 232448, "outLn90E8F32K shared memory");
 
+template <int TRANS_MODE = 0>
 __global__ void __launch_bounds__(LayOutLn::NTHR, 1) outLn90E8F32K(const __grid_constant__ OutLnParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = LayOutLn;
@@ -359,6 +365,12 @@ __global__ void __launch_bounds__(LayOutLn::NTHR, 1) outLn90E8F32K(const __grid_
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (wiw == 0 && lane == 0) barArrive(oEmpty + slot);
 
+    int sr = 0, lr = 0;
+    if constexpr (TRANS_MODE == 1) {
+      const int r0 = (int)rowBase;
+      sr = r0 / p.L;
+      lr = r0 - sr * p.L;
+    }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       if (h == 1 && rowBase + 8 >= p.rows) break;
@@ -415,7 +427,14 @@ __global__ void __launch_bounds__(LayOutLn::NTHR, 1) outLn90E8F32K(const __grid_
         const float k6 = (v[6] - mean) * inv * sc[6] + of[6], k7 = (v[7] - mean) * inv * sc[7] + of[7];
         const uint32_t p0 = e8x2(k0 * 16.f, k1 * 16.f) | (e8x2(k2 * 16.f, k3 * 16.f) << 16);
         const uint32_t p1 = e8x2(k4 * 16.f, k5 * 16.f) | (e8x2(k6 * 16.f, k7 * 16.f) << 16);
-        *reinterpret_cast<uint2*>(p.xn + (size_t)row * L::C + c0) = make_uint2(p0, p1);
+        if constexpr (TRANS_MODE == 1) {
+          const size_t dstRow = (size_t)lr * (size_t)p.N + (size_t)sr;
+          if (++lr == p.L) { lr = 0; ++sr; }
+          asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                       :: "l"(p.xn + dstRow * L::C + c0), "r"(p0), "r"(p1) : "memory");
+        } else {
+          *reinterpret_cast<uint2*>(p.xn + (size_t)row * L::C + c0) = make_uint2(p0, p1);
+        }
       }
     }
   }
@@ -434,7 +453,29 @@ bool enableKernel(K kern, size_t bytes) {
 
 }  // namespace
 
+bool tu_outLnReady(cudaStream_t stream) {
+  static thread_local std::map<int, bool> devices;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  auto it = devices.find(dev);
+  if (it != devices.end()) return it->second;
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return false;
+  int major = 0, minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+  bool ok = false;
+  if (major == 9 && minor == 0) {
+    ok = enableKernel(outLn90E8F32K<0>, LayOutLn::SMEM);
+#if LF_AF2_ROW_FP8 && LF_AF2_COL_FP8
+    ok = ok && enableKernel(outLn90E8F32K<1>, LayOutLn::SMEM);
+#endif
+  }
+  return devices.emplace(dev, ok).first->second;
+}
+
 bool tu_ready(cudaStream_t stream) {
+#if LF_AF2_ROW_FP8
   static thread_local std::map<int, bool> devices;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -448,20 +489,35 @@ bool tu_ready(cudaStream_t stream) {
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return false;
   bool ok = false;
   if (major == 9 && minor == 0 && sms >= 4)
-    ok = enableKernel(rowQkvgE8F32K, LayQkvg::SMEM) && enableKernel(outLn90E8F32K, LayOutLn::SMEM);
+    ok = enableKernel(rowQkvgE8F32K, LayQkvg::SMEM) && tu_outLnReady(stream);
   return devices.emplace(dev, ok).first->second;
+#else
+  (void)stream;
+  return false;
+#endif
 }
 
 void tu_launchRowQkvgE8F32(const QkvgParams* p, int grid, cudaStream_t stream) {
+#if LF_AF2_ROW_FP8
   rowQkvgE8F32K<<<(unsigned)grid, LayQkvg::NTHR, LayQkvg::SMEM, stream>>>(*p);
+#else
+  (void)p; (void)grid; (void)stream;
+#endif
 }
 
 void tu_launchOutLn90E8F32(const OutLnParams* p, int grid, cudaStream_t stream) {
-  outLn90E8F32K<<<(unsigned)grid, LayOutLn::NTHR, LayOutLn::SMEM, stream>>>(*p);
+#if LF_AF2_ROW_FP8 && LF_AF2_COL_FP8
+  if (p->transMode == 1) {
+    outLn90E8F32K<1><<<(unsigned)grid, LayOutLn::NTHR, LayOutLn::SMEM, stream>>>(*p);
+    return;
+  }
+#endif
+  outLn90E8F32K<0><<<(unsigned)grid, LayOutLn::NTHR, LayOutLn::SMEM, stream>>>(*p);
 }
 
 #else
 bool tu_ready(cudaStream_t) { return false; }
+bool tu_outLnReady(cudaStream_t) { return false; }
 void tu_launchRowQkvgE8F32(const QkvgParams*, int, cudaStream_t) {}
 void tu_launchOutLn90E8F32(const OutLnParams*, int, cudaStream_t) {}
 #endif
