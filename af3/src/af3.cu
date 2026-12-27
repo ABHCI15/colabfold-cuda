@@ -914,11 +914,14 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
-    LEVERS.clear(); MEM_PHASE = "trunk";
-    SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
-    LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
-    ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
+    auto trunkRoom = [&] {     // (after trunkMsa where there is a trunk: the room is what its MSA leaves)
+      LEVERS.clear(); MEM_PHASE = "trunk";
+      SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
+      LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
+      ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
+    };
     if (loadEmbeddings) {
+      trunkRoom();
       if (!readNpyToDevice(loadSinglePath, t.single, {(size_t)t.n, (size_t)t.Cs}) ||
           !readNpyToDevice(loadPairPath, t.pair, {(size_t)t.n, (size_t)t.n, (size_t)t.C}))
         return 1;
@@ -927,6 +930,7 @@ static int foldMain(int argc, char** argv) {
       printf("trunk: bypassed (loaded %s, %s)\n", loadSinglePath.c_str(), loadPairPath.c_str());
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
+    trunkRoom();
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
