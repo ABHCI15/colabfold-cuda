@@ -4008,6 +4008,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t gridBody = gridTotal > lastRows ? gridTotal - lastRows : 0, bodyChunks = evenR ? (gridBody + evenR - 1) / evenR : 0;
   const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 80 && gridTotal > R && gridBody >= 64 &&
                           gridBody >= 64 * bodyChunks + (lastRows > 64 ? 16 : 0);      // (else a middle one falls under 64)
+  // 64-wide Hopper heads with contiguous 16-bit output need 64 rows for flash90, but no multiple of 16.
+  // At R=71, 1109 rows used to finish with 44 on another kernel. Reserve 64 for each later chunk
+  // when they all fit, keeping the same cap and chunk count even before the scratch buffers exist.
+  const bool keep64 = LF_GRID_EVEN_CHUNKS && D == 64 && R >= 64 && R < 80 && gridTotal > R &&
+                      gridTotal >= 64 * ((gridTotal - 1) / R + 1) && !GRID_JOIN.want && (!tr || RESIDUAL_UNTRANSPOSED) &&
+                      minDirectRows <= 64 && !fp8TriHopper() && fl90::use(n, R);
   // Ada's 64-wide heads switch from 32-key tiles to 64 below 16 rows. Keep row pairs together and the
   // first chunk largest. With an odd total the last needs at least 17 rows, so the first needs 18.
   const bool ada64 = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 64 && gridTotal > R && R >= 16 &&
@@ -4015,6 +4021,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t pairR = R / 2 * 2;
   const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {
+    if (keep64) return std::min(R, left - 64 * ((left - 1) / R));
     if (ada64) {
       const size_t cap = paired ? pairR : R;
       if (left <= cap) return left;
