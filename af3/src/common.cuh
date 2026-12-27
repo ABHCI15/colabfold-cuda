@@ -3751,6 +3751,22 @@ inline bool isDeadGridAttention(const std::string& pre) {
 inline bool isDeadTransition(const std::string& pre) {
   return isZeroWeight(pre + ".transition2");
 }
+// The trunk's last pair transition stays in 16-bit when the fold is in 8-bit. A few pair channels grow through the whole trunk
+// (OpenDDE's channel 175: 76% of the pair's energy at the last block) and this one update takes them back out: 627 rms goes in, 49 comes out. An
+// 8-bit float's 3 mantissa bits on the normalised input leave a few percent of the large term behind, and no later block repairs
+// it. Error of the layer-normed pair that leaves the block, 8-bit against f32, on a real complex: 0.08 to 0.17 here, 0.012 or less
+// in the other trunk blocks looked at - OpenBind-0, Mol-1, Protenix-2, OpenDDE. (AZ-CLAUDE's finding)
+#ifndef LF_LAST_TRANS16
+#define LF_LAST_TRANS16 1
+#endif
+inline bool lastTrunkTransition(const std::string& pre) {
+  static const std::string head = "trunk.pairformerBlocks.";
+  if (!LF_LAST_TRANS16 || pre.compare(0, head.size(), head) != 0) return false;
+  const size_t dot = pre.find('.', head.size());
+  if (dot == std::string::npos || dot == head.size() || pre.compare(dot, 15, ".pairTransition") != 0) return false;
+  const int k = std::atoi(pre.c_str() + head.size());
+  return !hasW(head + std::to_string(k + 1) + ".pairTransition.transition1");
+}
 inline bool isDeadSingleAttention(const std::string& B) {
   return isZeroWeight(B + ".singleAttention.outputProjection");
 }

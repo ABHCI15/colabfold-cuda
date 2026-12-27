@@ -2333,7 +2333,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8w12::run(x, into(x), rows, C, I, pre)) return;
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !lastTrunkTransition(pre) && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
@@ -2346,7 +2346,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // same seed 0.07 A from --no-fp8, pLDDT -0.00, dev/ef2.md - and here: Protenix-2 on 5CAJ with its alignment 94.89 with glu90,
     // 94.87 f16, 95.02 e4m3, each within 0.03 A of the first. A GH200, warm trunk: 245 -> 225 (f16) -> 214 ms at 256 tokens,
     // 1,020 -> 944 -> 907 at 512. Chai-1's parallel updates come this way since the kernels took a residual of their own (dst).)
-    tri90::transition(x, rows, pre + ".", true, into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
+    tri90::transition(x, rows, pre + ".", !lastTrunkTransition(pre), into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
     return;
   }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows)) {
@@ -2378,7 +2378,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows)) {
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows) && !lastTrunkTransition(pre)) {
     // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
     // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.
     using B16 = __nv_bfloat16;
@@ -2435,7 +2435,8 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     using B16 = __nv_bfloat16;
     // (all the rows in one chunk where they fit the budget: rounding a single chunk down to BM rows launched every
     // transition twice, the second for a tail of fewer than BM rows - NEON's 450aa28a)
-    const size_t budget = ((size_t)1 << 29) / I;
+    // (in an 8-bit fold this is one block's, beside the 8-bit blocks' own scratch: smaller chunks)
+    const size_t budget = ((size_t)1 << (fp8Asked90() ? 27 : 29)) / I;
     const size_t rowsPer = rows <= budget ? rows : std::max<size_t>(glu90::BM, budget / glu90::BM * glu90::BM);
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
@@ -4713,6 +4714,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string trP = pre + ".pairTransition";
       if (!isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
           !mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
+          !(fp8Asked90() && lastTrunkTransition(trP)) &&      // (in 16-bit, on its own)
           lenW(trP + ".transition1") == (size_t)2 * 128 * 512) {
         gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
