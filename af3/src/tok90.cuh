@@ -6145,6 +6145,9 @@ struct Lay5s3q_T {
 using Lay5s3q = Lay5s3q_T<false>;
 static_assert(Lay5s3q_T<false>::BYTES <= 232448 && Lay5s3q_T<true>::BYTES <= 232448, "Lay5s3q smem");
 
+#ifndef LF_TOK_5S3Q_CLEAN
+#define LF_TOK_5S3Q_CLEAN 1
+#endif
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false, bool SHORT_LAST = false>
 __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(const __grid_constant__ Params p) {
 #if LF_FL90
@@ -6362,35 +6365,55 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     const uint32_t v128Lo = kd128_0 + vSD;
     [[maybe_unused]] __half2 a01{}, a23{}, b01{}, b23{};
     acc.fence();
+    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST) {
 #pragma unroll
-    for (int kk = 0; kk < keys / 16; ++kk) {
-      uint32_t* z = S + 4 * kk;
-      z[0] = tokExpSub<PV_HACC, APPROX>(z[0], p0h, bf0);
-      z[1] = tokExpSub<PV_HACC, APPROX>(z[1], p1h, bf1);
-      z[2] = tokExpSub<PV_HACC, APPROX>(z[2], p0h, bf0);
-      z[3] = tokExpSub<PV_HACC, APPROX>(z[3], p1h, bf1);
-      if constexpr (!MAT_L) {
-        const __half2 ak = __hadd2(asH2(z[0]), asH2(z[2]));
-        const __half2 bk = __hadd2(asH2(z[1]), asH2(z[3]));
-        if (kk == 0)      { a01 = ak; b01 = bk; }
-        else if (kk == 1) { a01 = __hadd2(a01, ak); b01 = __hadd2(b01, bk); }
-        else if (kk == 2) { a23 = ak; b23 = bk; }
-        else              { a23 = __hadd2(a23, ak); b23 = __hadd2(b23, bk); }
+      for (int kk = 0; kk < keys / 16; ++kk) {
+        uint32_t* z = S + 4 * kk;
+        z[0] = tokExpSub<PV_HACC, APPROX>(z[0], p0h, bf0);
+        z[1] = tokExpSub<PV_HACC, APPROX>(z[1], p1h, bf1);
+        z[2] = tokExpSub<PV_HACC, APPROX>(z[2], p0h, bf0);
+        z[3] = tokExpSub<PV_HACC, APPROX>(z[3], p1h, bf1);
+        asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       }
-      asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
-      if (kk == 0 && vsWait >= 0) barWait(kvFull + vsWait, vphWait);
+      if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);
       wgFence();
-      acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
-    }
-    wgCommit();
-    if constexpr (!MAT_L) {
-      const float2 fa0 = __half22float2(a01), fb0 = __half22float2(b01);
-      float p0 = fa0.x + fa0.y, p1 = fb0.x + fb0.y;
-      if constexpr (keys > 32) {
-        const float2 fa1 = __half22float2(a23), fb1 = __half22float2(b23);
-        p0 += fa1.x + fa1.y; p1 += fb1.x + fb1.y;
+#pragma unroll
+      for (int kk = 0; kk < keys / 16; ++kk) {
+        uint32_t* z = S + 4 * kk;
+        acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
       }
-      l0 += p0; l1 += p1;
+      wgCommit();
+    } else {
+#pragma unroll
+      for (int kk = 0; kk < keys / 16; ++kk) {
+        uint32_t* z = S + 4 * kk;
+        z[0] = tokExpSub<PV_HACC, APPROX>(z[0], p0h, bf0);
+        z[1] = tokExpSub<PV_HACC, APPROX>(z[1], p1h, bf1);
+        z[2] = tokExpSub<PV_HACC, APPROX>(z[2], p0h, bf0);
+        z[3] = tokExpSub<PV_HACC, APPROX>(z[3], p1h, bf1);
+        if constexpr (!MAT_L) {
+          const __half2 ak = __hadd2(asH2(z[0]), asH2(z[2]));
+          const __half2 bk = __hadd2(asH2(z[1]), asH2(z[3]));
+          if (kk == 0)      { a01 = ak; b01 = bk; }
+          else if (kk == 1) { a01 = __hadd2(a01, ak); b01 = __hadd2(b01, bk); }
+          else if (kk == 2) { a23 = ak; b23 = bk; }
+          else              { a23 = __hadd2(a23, ak); b23 = __hadd2(b23, bk); }
+        }
+        asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+        if (kk == 0 && vsWait >= 0) barWait(kvFull + vsWait, vphWait);
+        wgFence();
+        acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
+      }
+      wgCommit();
+      if constexpr (!MAT_L) {
+        const float2 fa0 = __half22float2(a01), fb0 = __half22float2(b01);
+        float p0 = fa0.x + fa0.y, p1 = fb0.x + fb0.y;
+        if constexpr (keys > 32) {
+          const float2 fa1 = __half22float2(a23), fb1 = __half22float2(b23);
+          p0 += fa1.x + fa1.y; p1 += fb1.x + fb1.y;
+        }
+        l0 += p0; l1 += p1;
+      }
     }
     wgWait0(); fenceR(S); acc.fence();
   };
@@ -6399,11 +6422,17 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
     doQ(0, t, kSD, vSD, kSlot, kPh, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, l0_0, l1_0, keysTag, firstTag, lastTag);
-    if (hasQ2) {
-      doQ(1, t, kSD, vSD, -1, 0u, -1,    -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
-      doQ(2, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);
+    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST) {
+      doQ(1, t, kSD, vSD, -1, 0u, hasQ2 ? -1 : kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+      if (hasQ2)
+        doQ(2, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);
     } else {
-      doQ(1, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+      if (hasQ2) {
+        doQ(1, t, kSD, vSD, -1, 0u, -1,    -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+        doQ(2, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);
+      } else {
+        doQ(1, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+      }
     }
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
