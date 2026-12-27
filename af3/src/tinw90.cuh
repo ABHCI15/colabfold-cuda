@@ -1627,6 +1627,9 @@ __device__ __forceinline__ void chunk16s8(float (&acc)[8], uint64_t da, uint64_t
 }
 
 
+#ifndef LF_TINW8_STMATRIX
+#define LF_TINW8_STMATRIX 1
+#endif
 template <int C, bool T2_E8 = false>
 __device__ __forceinline__ void store8_256(const Params& p, const float* acc, float inv, float m0, float m1,
                                            long long row0, int t, int wg, uint16_t* sOa) {
@@ -1634,6 +1637,47 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
   constexpr int NAB = C / 32;
   const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31, g = lane >> 2, q4 = lane & 3;
   if (t < NAB) {
+#if LF_TINW8_STMATRIX
+    // run() selects PP or Many for mode 3. The non-PP instantiations share
+    // this projection layout too. Gate tiles bypass the 4 KiB scratch.
+    // Address lane 8*j + 2*q + plane supplies the address for channel 16*h + 4*j + q.
+    // Vector v = 2 * channel + plane in warp w's 64-vector slice.
+    // Each transposed 8x8 writes all eight 16B bank groups. XOR w into
+    // bits 0 and 2 so a load (two channels x four warps, channel parity
+    // in bit 1) also hits each group once.
+    auto slot = [](int w, int v) { return 64 * w + (v ^ (w & 1) ^ ((w & 2) << 1)); };
+    auto* vec = reinterpret_cast<uint4*>(sOa);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint32_t r[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int u = 4 * (h * 8 + j);
+        // Pack rows g and g+8 together, A in the low half and B in the high half.
+        const uint32_t a = e8x2(acc[u] * inv * sigmH(acc[u+16] * inv) * m0,
+                                acc[u+2] * inv * sigmH(acc[u+18] * inv) * m1);
+        const uint32_t b = e8x2(acc[u+1] * inv * sigmH(acc[u+17] * inv) * m0,
+                                acc[u+3] * inv * sigmH(acc[u+19] * inv) * m1);
+        r[j] = a | (b << 16);
+      }
+      const uint32_t dst = su(vec + slot(warp, h * 32 + lane));
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(dst), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
+    }
+    barSync(1 + wg);
+    const int ch = wt >> 2, w16 = wt & 3;
+    const long long qq = row0 + w16 * 16;
+    auto unpack = [](uint4 v) {
+      // (0,8,1,9,...,7,15) -> (0,1,...,15) in each plane.
+      return make_uint4(__byte_perm(v.x, v.y, 0x6420), __byte_perm(v.z, v.w, 0x6420),
+                        __byte_perm(v.x, v.y, 0x7531), __byte_perm(v.z, v.w, 0x7531));
+    };
+    if (qq < p.cs) {
+      const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
+      *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.a) + at) = unpack(vec[slot(w16, 2 * ch)]);
+      *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = unpack(vec[slot(w16, 2 * ch + 1)]);
+    }
+#else
     const int r0 = 16 * warp + g;
     (void)r0;
 #pragma unroll
@@ -1659,6 +1703,7 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
       *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.a) + at) = make_uint4(pick(lo, 0), pick(hi, 0), pick(lo, 16), pick(hi, 16));
       *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = make_uint4(pick(lo, 8), pick(hi, 8), pick(lo, 24), pick(hi, 24));
     }
+#endif
     barSync(1 + wg);
   } else {
     // vectorGate=true weight order: each lane writes 8 consecutive halfs (uint4 STG.128) for both qa and qb!

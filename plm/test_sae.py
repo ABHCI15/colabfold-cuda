@@ -127,6 +127,20 @@ def check_selection(work, cli):
     subprocess.run([*cmd, "--out=tied"], cwd=work, check=True)
     assert json.loads((work / "tied_sae.json").read_text())["encoder_fingerprint"] != meta["encoder_fingerprint"]
     np.testing.assert_array_equal(outputs(work / "tied")[1], [[0, 1, 2, 3]] * 129)
+
+    # Different record boundaries with the same total length pass the annotation reader's shape checks.
+    fasta = work / "records.fa"
+    fasta.write_text(">a\nACDE\n>b\nFGHI\n")
+    batch = [*cli, "--model=esmc-300m", "--layer=0", "--fasta=records.fa", "--out=records"]
+    subprocess.run([*batch, f"--sae={work}"], cwd=work, check=True)
+    before = {p: p.read_bytes() for p in work.glob("records_*")}
+    fasta.write_text(">c\nKLM\n>d\nNPQRS\n")
+    bad = subprocess.run(batch, cwd=work, capture_output=True)
+    assert bad.returncode == 1 and b"records_sae.json" in bad.stderr
+    assert all(p.read_bytes() == data for p, data in before.items())
+    subprocess.run([*batch, f"--sae={work}"], cwd=work, check=True)
+    np.testing.assert_array_equal(np.load(work / "records_offsets.npy"), [0, 3, 8])
+
     stats["max"][0] = 0
     save_file({**tensors, **stats}, shard)
     bad = subprocess.run([*cmd, "--sae-normalize", "--out=scaled"], cwd=work, capture_output=True)

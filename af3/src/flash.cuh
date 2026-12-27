@@ -1526,16 +1526,27 @@ static_assert(fa2LaunchMinBlocks<32, 2, 32, 2, 2, false, true>() == 3, "sm_89/sm
 static_assert(fa2LaunchMinBlocks<8, 2, 64, 2, 2, false, true>() == 4, "sm_89/sm_12x AF2 D=8 BK=64 keeps 4");
 static_assert(fa2LaunchMinBlocks<32, 2, 64, 2, 2, false, true>() == 3, "sm_12x AF2 D=32 BK=64 keeps 3");
 #endif
-#if LF_GATE_OUT_SM12
-// (NOGATE: go12's form - the gate quarter neither read nor applied, O / l written ungated)
-template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16,
-          bool NOGATE = false>
-#else
-template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
+#ifndef LF_GRID48_FIXED80
+#define LF_GRID48_FIXED80 0
 #endif
+template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16
+#if LF_GATE_OUT_SM12
+          , bool NOGATE = false  // (go12 reads no gate and writes O / l ungated)
+#endif
+#if LF_GRID48_FIXED80
+          , bool GRID48 = false
+#endif
+          >
 __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, BK, MT, RR, ONE, A16>()) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+#if LF_GRID48_FIXED80
+  if constexpr (GRID48) {
+    static_assert(D == 32 && BK == 48 && WARPS == 2 && RR == 2 && MT == 2 && !NB && !ONE && SPEC && A16);
+    heads = 4; qBias = nullptr; sw = 0; posStride = 512; rowStride = (size_t)n * 512;
+    outPosStride = 128; outRowStride = (size_t)n * 128;
+  }
+#endif
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
   // (n * 4W, 4W, n * W, W); AF2's attention ACROSS a tensor's leading axis passes its own
   constexpr int BQ = 16 * MT * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * RR * 32, NTR = WARPS * 32;
@@ -2598,6 +2609,7 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 }
 #endif
 #include "flash80_v2.cuh"
+#include "flash80_64k.cuh"
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
@@ -2606,6 +2618,13 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
     if (flash80v2::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+  }
+#endif
+#if LF_FLASH80_64K
+  if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+                (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+    if (flash80_64k::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
       return;
   }
 #endif
@@ -2622,6 +2641,24 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   // (the output is staged in the stages' memory, and one stage (ONE) can be smaller than its tiles' staging - four
   // tiles a warp overflowed it, an illegal access)
   const int bytes = std::max((ONE ? 1 : 2) * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
+#if LF_GRID48_FIXED80 && defined(LF_AF3_MAIN_TU)
+  if constexpr (D == 32 && WARPS == 2 && BK == 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 && std::is_same_v<OT, half>) {
+    if (n >= 768 && n < 3500 && heads == 4 && !qBias && bias && stride >= n && stride % 8 == 0 &&
+        posStride == 512 && rowStride == (size_t)n * 512 && outPosStride == 128 && outRowStride == (size_t)n * 128 &&
+        rows && rows <= 32766 && ccOf() == 80 && !(((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15)) {
+      dim3 grid((n + 63) / 64, (unsigned)((rows + 1) / 2 * 4));
+      // A contiguous, four-head half grid fixes all four strides and the
+      // position of the head. Leave the generic tile order and copies intact.
+      flashGrid2R<32, 2, 48, 2, 2, false, false, half, true, true,
+#if LF_GATE_OUT_SM12
+                  false,
+#endif
+                  true><<<grid, 128, bytes, STREAM>>>(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
+                                                       rowStride, posStride, outRowStride, outPosStride, 0);
+      return;
+    }
+  }
+#endif
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16>), bytes); attr = true; }
   const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
@@ -2830,7 +2867,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 // 32-bit offsets below 1024 tokens. Make the head the low two bits of blockIdx.y so this
 // form has no runtime division, and reuse the sm_120 copy schedule and final tile.
 #ifndef LF_F8_SMALL_SM89
-#define LF_F8_SMALL_SM89 0
+#define LF_F8_SMALL_SM89 1
 #endif
 // flash8's one barrier per tile and staged 16-byte epilogue are standard on sm_120.
 // Keep the L40S on its original epilogue (the staged one slowed the trunk by 0.5-1%).

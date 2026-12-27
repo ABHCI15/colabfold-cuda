@@ -24,6 +24,10 @@ namespace colattn90 {
 
 #if LF_AF2_COLATTN90
 
+#ifndef LF_AF2_COLATTN90_TMA4
+#define LF_AF2_COLATTN90_TMA4 1
+#endif
+
 static constexpr int D = 32;
 static constexpr int BQ = 64, BK = 64;
 static constexpr int MAX_T = 8;                        // up to 512 positions (8 x 64) resident per bank
@@ -42,8 +46,8 @@ static_assert(O_ONES < (1 << 18), "colattn90 O_ONES must fit 14-bit WGMMA LBO");
 static_assert(SMEM_BYTES <= 232448, "colattn90 shared memory exceeds H100 limit");
 
 struct Params {
-  CUtensorMap mkv;   // qkvg f16 [rows][n][4W], box {32, 64, 1}, SWIZZLE_64B (K & V)
-  CUtensorMap mqg;   // qkvg f16 [rows][n][4W], box {32, 64, 1}, SWIZZLE_NONE (Q & G)
+  CUtensorMap mkv;   // K then V, one 4 KiB plane each
+  CUtensorMap mqg;   // Q then G, same tile size
   void* out;
   size_t outRowStride, outPosStride;
   int n, heads, rows, totalItems;
@@ -77,10 +81,22 @@ CA90_DEVI void barWait(uint64_t* b, uint32_t phase) {
     asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
                  : "=r"(ok) : "r"(su(b)), "r"(phase) : "memory");
 }
+#if LF_AF2_COLATTN90_TMA4
+static_assert(D == 32 && BQ == 64 && BK == BQ && O_QG % 512 == 0, "SW64 tile layout");
+CA90_DEVI void tmaPair(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int col, int pos, int row) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, 0, %5}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(col), "r"(pos), "r"(row) : "memory");
+}
+CA90_DEVI void ldsm4(uint32_t (&v)[4], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(addr) : "memory");
+}
+#else
 CA90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
 }
+#endif
 CA90_DEVI void readsDone() {
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncwarp();
@@ -136,7 +152,9 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
   const int n = p.n;
   const int tiles = (n + BK - 1) / BK;
   const int nPass = (tiles + 3) >> 2;          // 1 for n <= 256, 2 for 257..512
+#if !LF_AF2_COLATTN90_TMA4
   const int Wd = p.heads * D;
+#endif
 
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.mkv), "l"(&p.mqg));
@@ -166,8 +184,12 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
       const int row = itemIdx / p.heads;
       const int hOff = (itemIdx - row * p.heads) * D;
       barExpect(qgFull + wg, QG_WG);
+#if LF_AF2_COLATTN90_TMA4
+      tmaPair(qgDst, &p.mqg, qgFull + wg, hOff, qt * BQ, row);
+#else
       tma3(qgDst,        &p.mqg, qgFull + wg, hOff,          qt * BQ, row);
       tma3(qgDst + KV_B, &p.mqg, qgFull + wg, 3 * Wd + hOff, qt * BQ, row);
+#endif
     }
   };
   auto loadKV = [&](int itemIdx, int bank) {
@@ -178,8 +200,12 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
       uint64_t* fb = kvFull + bank * MAX_T + t;
       const uint32_t kt = bankBase + (uint32_t)(t * KV_TILE);
       barExpect(fb, KV_TILE);
+#if LF_AF2_COLATTN90_TMA4
+      tmaPair(kt, &p.mkv, fb, hOff, t * BK, row);
+#else
       tma3(kt,        &p.mkv, fb, Wd + hOff,     t * BK, row);
       tma3(kt + KV_B, &p.mkv, fb, 2 * Wd + hOff, t * BK, row);
+#endif
     }
   };
 
@@ -189,7 +215,13 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
   }
 
   const int g = lane >> 2, tig = lane & 3;
+#if LF_AF2_COLATTN90_TMA4
+  // Four 8x8 matrices: top, bottom, then the same rows eight channels to the right.
+  // SW64 XORs the 16-byte column with bits 1:2 of the row. Both planes start on a 512-byte boundary.
+  const uint32_t qAddr = qgDst + (warp * 16 + (lane & 15)) * 64 + (((lane >> 4) ^ ((lane >> 1) & 3)) * 16);
+#else
   const int ql = warp * 16 + g;
+#endif
   const float qs = p.scale * 1.44269504088896340736f;
   const uint32_t onesSu = su(smem + O_ONES);
   const bool hasTail = (n & (BK - 1)) != 0;
@@ -212,6 +244,22 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
       if (qt < tiles) {
         barWait(qgFull + wg, qgPhase);
         qgPhase ^= 1u;
+#if LF_AF2_COLATTN90_TMA4
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          const uint32_t addr = qAddr ^ (ks * 32u);
+          uint32_t gate[4];
+          ldsm4(qa[ks], addr);
+          ldsm4(gate, addr + KV_B);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(asH2(qa[ks][i]));
+            qa[ks][i] = pack2(f.x * qs, f.y * qs);
+          }
+          ga[2 * ks] = gate[0]; gb[2 * ks] = gate[1];
+          ga[2 * ks + 1] = gate[2]; gb[2 * ks + 1] = gate[3];
+        }
+#else
         const half* Qs = reinterpret_cast<const half*>(smem + O_QG + wg * QG_WG);
         const half* Gs = Qs + BQ * D;
         auto q2 = [&](int r, int e) -> uint32_t {
@@ -232,6 +280,7 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
           ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
           gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
         }
+#endif
         readsDone();
       }
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
@@ -406,11 +455,25 @@ bool run(const half* qkvg, void* out, int n, int heads, size_t rows, float scale
     cudaFuncSetAttribute(colAttn90K<half>,          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
     attrReady = true;
   }
+  Params p{};
+#if LF_AF2_COLATTN90_TMA4
+  // The third axis gathers two planes into the existing 8 KiB slot. K/V are adjacent,
+  // Q/G are three projections apart. Keep the position axis bounded by n for tail zero fill.
+  auto mapPair = [&](CUtensorMap& m, const half* base, size_t planeStride) {
+    const cuuint64_t dims[] = {W, (uint64_t)n, 2, rows};
+    const cuuint64_t strides[] = {inPosStride * 2, planeStride * 2, inRowStride * 2};
+    const cuuint32_t box[] = {D, BQ, 2, 1}, step[] = {1, 1, 1, 1};
+    return lf_tu::tmaEncoder()(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(base), dims, strides, box, step,
+                               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                               CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  };
+  if (mapPair(p.mkv, qkvg + W, W) != CUDA_SUCCESS || mapPair(p.mqg, qkvg, 3 * W) != CUDA_SUCCESS) return false;
+#else
   const std::array<uint64_t, 3> dims = { (uint64_t)(4 * W), (uint64_t)n, (uint64_t)rows };
   const std::array<uint64_t, 2> strides = { (uint64_t)inPosStride * 2, (uint64_t)inRowStride * 2 };
-  Params p{};
   p.mkv = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, (uint32_t)BK, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
   p.mqg = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, (uint32_t)BQ, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+#endif
   p.out = out;
   p.outRowStride = outRowStride;
   p.outPosStride = outPosStride;

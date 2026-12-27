@@ -8,6 +8,15 @@
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 #include "diffi8.cuh"
+#if defined(LF_AF3_MAIN_TU)
+#include "diffcluster80.h"
+#endif
+
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+inline LF_TLS int DC_STEP_CALL = -1;
+inline LF_TLS bool DC_FORCE_REFRESH = false;
+inline LF_TLS bool DC_ROOM_OK = false;
+#endif
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1036,18 +1045,31 @@ __global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ o
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[(size_t)n * K + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
+inline size_t& diffE8ResidentBytes() {
+  static LF_TLS size_t bytes = 0;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { bytes = 0; }), true);
+  (void)hook;
+  return bytes;
+}
 // Ada --approx: the maximum is unchanged by a plain transpose. Pack straight from
 // the source instead of retaining an f16 K-major copy alongside each e4m3 weight.
 #ifndef LF_DIFF_E8_DIRECT
 #define LF_DIFF_E8_DIRECT 1
 #endif
+inline bool directDenW8(bool perm) {
+  return LF_DIFF_E8_DIRECT && !perm && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
+}
+inline size_t denW8Bytes(size_t elements, bool direct) {
+  return elements * (direct ? 1 : 3);
+}
 inline void packDenW8(std::pair<uint8_t*, float>& w8, const half* w, int K, int N, bool perm) {
-  const bool direct = LF_DIFF_E8_DIRECT && !perm && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
+  const bool direct = directDenW8(perm);
   const half* src = direct ? w : ptc::kMajor(w, K, N);
   const size_t e = (size_t)K * N;
   const float mx = tri90::absMaxH(src, e);
   w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
   w8.first = tri90_wpool8(e);
+  diffE8ResidentBytes() += denW8Bytes(e, direct);
   if (direct) condW8TransK<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, K, N);
   else if (perm) denW8PermK<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, K, N);
   else tri90::transW1e4K<<<blocks(e), 256, 0, STREAM>>>(src, w8.first, w8.second, e);
@@ -1731,7 +1753,9 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 // gatedAddAdaLnVecK's bytes (the gate by sigm) with a token's five samples in one block, a warp each (the shape of WARP's gatedAddAdaLnW32K V8 on
 // opus-55-opt-h100): a lane has eight neighbouring channels of three groups, and everything an earlier kernel wrote is read before
 // the wait, so only the projection's output is left to load after it. MODE 0: f16 out. 1: e4m3 at e8. 2: e4m3 at a scale a row.
-template <int MODE>
+// GH: the gate by sigmH, and so the bytes of SamplesK, BundledK and W32K, whose sums are taken in this order too.
+// ADROP: W32K's rounding of the f16 output, for the lengths that have it.
+template <int MODE, bool GH = false, int ADROP = 0>
 __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
                  half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
@@ -1765,7 +1789,7 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       v[h][j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&aRaw[h])[j]);
-      const float sgv = sigm(hf(gC[h], j));
+      const float sgv = GH ? sigmH(hf(gC[h], j)) : sigm(hf(gC[h], j));
       v[h][j] += hf(upd[h], j) * sgv;
     }
     uint4 st;
@@ -1803,6 +1827,16 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
       uint4 pk;
 #pragma unroll
       for (int j = 0; j < 8; ++j) reinterpret_cast<half*>(&pk)[j] = __float2half(v[h][j]);
+      if constexpr (ADROP > 0) {
+        constexpr uint32_t kHalf = ((1u << (ADROP - 1)) - 1u) * 0x00010001u;
+        constexpr uint32_t kMask = (~((1u << ADROP) - 1u) & 0xffffu) * 0x00010001u;
+        const __half2 lim = __float2half2_rn(64512.f);
+        auto r2 = [&](uint32_t u) -> uint32_t {
+          const uint32_t q = (u + kHalf + ((u >> ADROP) & 0x00010001u)) & kMask;
+          return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&u)), lim) ? q : u;
+        };
+        pk.x = r2(pk.x); pk.y = r2(pk.y); pk.z = r2(pk.z); pk.w = r2(pk.w);
+      }
       *reinterpret_cast<uint4*>(out + base + h * 256) = pk;
     }
   }
@@ -2611,6 +2645,7 @@ inline LF_TLS float* ADALN_DUALSC = nullptr;
 inline LF_TLS bool ADALN_DUAL_DONE = false;
 struct AdaMx { uint8_t* q8 = nullptr; uint32_t* sf = nullptr; unsigned* ovf = nullptr; bool done = false; };
 inline LF_TLS AdaMx ADALN_MX;              // (set around a call: MXFP8 in place of `out`; done: the call wrote it, and `out` holds nothing)
+#include "adamx2_12.cuh"
 inline LF_TLS __nv_bfloat16* ADALN_ACT_BF = nullptr;      // (set around a call: read/write BF16 evolving residual act)
 inline LF_TLS __nv_bfloat16* ADALN_ACT_BF_INIT = nullptr; // (set on b==0 y==nullptr: seed BF16 residual act from FP32 act)
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
@@ -2922,7 +2957,7 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
                       const half* y2, const half* gate2, half* out16 = nullptr,
                       __nv_bfloat16* __restrict__ actBfInit = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) {
       scale += oN; shift += oN; if (gate) gate += oR;
@@ -3089,6 +3124,14 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
 #ifndef LF_ADALN_W8
 #define LF_ADALN_W8 1
 #endif
+// The same kernel with sigmH's gate from 195 tokens to this many, in place of the three-warp forms there (a sample's 768 channels in 96 threads, whose sums
+// meet in shared memory): one warp a sample, half the loads and stores, no barrier. Same bytes. --define=LF_ADALN_W8_MAX=194: those forms
+#ifndef LF_ADALN_W8_MAX
+#define LF_ADALN_W8_MAX 448
+#endif
+#ifndef LF_ADALN_W8_CC
+#define LF_ADALN_W8_CC 90
+#endif
 // Two or three samples, as each chain of LF_DT_SPLIT holds: the same kernel on those, so the conditioning is still read once a chain
 // and not once a row. Same bytes. RTX PRO 4000, --approx, five samples, the diffusion: 600 tokens -1.9%, 640 -3.4%, 800 to 1,400 level;
 // the default mode's f16 output is slower with it. --define=LF_ADA_SPLIT12=0: five samples only
@@ -3129,7 +3172,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (A16) {
             if (!noRes && !out2 && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC) {
+              if ((ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && ADALN_I8_OUT && ADALN_I8_SC) {
                 if (y && period >= 195 && period <= 65535 && rows == 5 * period) {
                   if (LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
                     gatedAddAdaLnSamples80I8K<R, false, true, true><<<dim3(5, period), th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds,
@@ -3169,7 +3212,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           }
 #if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
           if constexpr (!A16) {
-            if (bfInit && !y && !out2 && !noRes && ADALN_I8_OUT && ADALN_I8_SC && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f)) {
+            if (bfInit && !y && !out2 && !noRes && ADALN_I8_OUT && ADALN_I8_SC && ccOf() >= 80 && (ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && !(ADALN_E8 > 0.f)) {
               const uintptr_t alignBits =
                   reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(bfInit) |
                   reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift) |
@@ -3195,7 +3238,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!A16)
             if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
+              if ((ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
                 if (out2 && LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
                   gatedAddAdaLnSamples80I8K<R, true, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
                       ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, out);
@@ -3219,7 +3262,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
 #if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
           if constexpr (!A16)
-            if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f) &&
+            if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && (ccOf() < 89 || (LF_DIFF_I8_SM89 && ccOf() == 89)) && !(ADALN_E8 > 0.f) &&
                 (!y || gate != nullptr) && (!y2 || (y != nullptr && gate2 != nullptr)) && ((ldg | lds) & 7) == 0 &&
                 (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
               const uintptr_t alignBits =
@@ -3247,14 +3290,50 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               }
             }
 #endif
-#if LF_ADA_MX12_ON
-          // (5 samples, or a chain's 3 or 2: any other count keeps the f16 rows)
+#if LF_ADA_MX2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
           if constexpr (!R && !A16)
-            if (ADALN_MX.q8 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
-                (rows == 5 * period || rows == 3 * period || rows == 2 * period)) {
+            if (adamx2_12::ADALN_MX2.q8 && y && out && !noRes && !out2 && period >= 195 && period <= 65535 &&
+                rows == 5 * period && (ccOf() == 120 || ccOf() == 121) && tri90::smCount() >= 114) {
+              using A = cuda::access_property;
+              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              if (period > 448) {
+                static LF_TLS bool carveMxTok = false;
+                if (!carveMxTok && !capturingNow()) {
+                  cudaFuncSetAttribute(adamx2_12::gatedAddAdaLnTokMxK<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                  cudaFuncSetAttribute(adamx2_12::gatedAddAdaLnTokMxK<true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                  carveMxTok = true;
+                }
+                if (adamx2_12::ADALN_MX2.dualHalf)
+                  pdlLaunch(adamx2_12::gatedAddAdaLnTokMxK<true>, dim3((unsigned)period), dim3(96), 0,
+                            actPtr, y, gate, ldg, scale, shift, lds, out,
+                            adamx2_12::ADALN_MX2.q8, adamx2_12::ADALN_MX2.sf, adamx2_12::ADALN_MX2.ovf, period, aProp);
+                else
+                  pdlLaunch(adamx2_12::gatedAddAdaLnTokMxK<false>, dim3((unsigned)period), dim3(96), 0,
+                            actPtr, y, gate, ldg, scale, shift, lds, out,
+                            adamx2_12::ADALN_MX2.q8, adamx2_12::ADALN_MX2.sf, adamx2_12::ADALN_MX2.ovf, period, aProp);
+              } else {
+                if (adamx2_12::ADALN_MX2.dualHalf)
+                  pdlLaunch(adamx2_12::gatedAddAdaLnW32MxK<true>, dim3((unsigned)period), dim3(160), 0,
+                            actPtr, y, gate, ldg, scale, shift, lds, out,
+                            adamx2_12::ADALN_MX2.q8, adamx2_12::ADALN_MX2.sf, adamx2_12::ADALN_MX2.ovf, period, aProp);
+                else
+                  pdlLaunch(adamx2_12::gatedAddAdaLnW32MxK<false>, dim3((unsigned)period), dim3(160), 0,
+                            actPtr, y, gate, ldg, scale, shift, lds, out,
+                            adamx2_12::ADALN_MX2.q8, adamx2_12::ADALN_MX2.sf, adamx2_12::ADALN_MX2.ovf, period, aProp);
+              }
+              adamx2_12::ADALN_MX2.done = true;
+              return;
+            }
+#endif
+#if LF_ADA_MX12_ON
+          // (5 samples, one, or a chain's 3 or 2: any other count keeps the f16 rows)
+          if constexpr (!R && !A16)
+            if (ADALN_MX.q8 && y && out && !noRes && !out2 && (period >= 128 || rows == period) && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
+                (rows == 5 * period || rows == 3 * period || rows == 2 * period || rows == period)) {
               auto kernel = rows == 5 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 5, true>
                           : rows == 3 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 3, true>
-                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>;
+                          : rows == 2 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>
+                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 1, true>;
               kernel<<<period, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, nullptr, period, 0.f, (uint64_t)ADALN_MX.ovf, ADALN_MX.q8, reinterpret_cast<float*>(ADALN_MX.sf));
               ADALN_MX.done = true;
               return;
@@ -3272,7 +3351,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
           if constexpr (A16 && !R)
-            if (LF_ADALN_W8 && ccOf() >= 90 && y && gate && !noRes && !out2 && !y2 && period < 195 && rows == 5 * period &&
+            if (LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && y && gate && !noRes && !out2 && !y2 && (period <= 194 || (period <= LF_ADALN_W8_MAX && period <= 65535 && adaTokGrid(A16) && tri90::smCount() >= 114)) && rows == 5 * period &&
                 !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
                 ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                   reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
@@ -3280,11 +3359,17 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
               auto* bf = reinterpret_cast<__nv_bfloat16*>(actPtr);
               const dim3 g((unsigned)period), b(160);
-              if (ADALN_E8 > 0.f) pdlLaunch(gatedAddAdaLnW8K<1>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
+              const bool gh = period >= 195;
+              if (ADALN_E8 > 0.f) pdlLaunch(gh ? gatedAddAdaLnW8K<1, true> : gatedAddAdaLnW8K<1>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
               else if (ADALN_DUAL8) {
                 ADALN_DUAL_DONE = true;
-                pdlLaunch(gatedAddAdaLnW8K<2>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
-              } else pdlLaunch(gatedAddAdaLnW8K<0>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                pdlLaunch(gh ? gatedAddAdaLnW8K<2, true> : gatedAddAdaLnW8K<2>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
+              } else {
+                // (W32K's lengths, and its rounding there with --approx's 16-bit denoiser)
+                const bool drop = gh && period >= 384 && period > 2 * tri90::smCount() && lfmath::allowApprox() && !fp8Denoiser() && !fp8Tensor() &&
+                                  !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
+                pdlLaunch(drop ? gatedAddAdaLnW8K<0, true, 3> : gh ? gatedAddAdaLnW8K<0, true> : gatedAddAdaLnW8K<0>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+              }
               return;
             }
           static const bool adalnS8 = true;
@@ -3988,6 +4073,12 @@ inline int diffusionBiasStride(int n, int heads) {
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 
+#ifndef LF_DIFF_BIAS_STEP_RES
+#define LF_DIFF_BIAS_STEP_RES 1
+#endif
+#ifndef LF_DIFF_OUT_E8
+#define LF_DIFF_OUT_E8 1
+#endif
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
@@ -4144,15 +4235,38 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     for (auto& [k, v] : SCRATCH) if ((!k.compare(0, 5, "dt.bh") && k.compare(0, 7, "dt.bh8.")) || (!given && k == "dt.pn16")) held += v.second;
     // (each count its own lever: a lever declined stays declined for the fold, and under one name the first "no", to all of them, answered
     // for every smaller count: none was kept where most fitted - CZ)
-    auto fits = [&](size_t need, const char* tier) {
-      return lever((std::string("diff.biasesHeld") + tier).c_str(), need > held ? need - held : 0); };
-    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB + (useBiasE8 ? pnBytes : 0), "") ? nSB : 0;
-    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str())) ++kept;   // kept + the shared set
+#if LF_DIFF_BIAS_STEP_RES
+    const size_t ldnS = (size_t)tc.nblocks * 4 * C, ldrS = (size_t)tc.nblocks * 2 * C;
+    const bool anyUp = hasW(T + ".superBlocks.0.blocks.0.ffwAToB");
+    const int I = C * (M.has(T + ".transitionFactor") ? (int)M.meta(T + ".transitionFactor") : 2);
+    const bool noRes = M.flag(T + ".noResidual");
+    const size_t w8PerBlk =
+        ((!anyUp && C == 768) ? (size_t)4 * C * C : 0) +
+        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !useBiasE8 && C == 768) ? (size_t)C * C : 0) +
+        ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
+        ((I == 1536) ? (size_t)I * C : 0);
+    // The permuted output and down packs are Hopper-only. Ada uses the plain layout for all four.
+    const size_t stepW8Total = diffE8Lt() ? denW8Bytes((size_t)tc.nblocks * w8PerBlk, directDenW8(false)) : 0;
+    const size_t stepW8Res = diffE8ResidentBytes();
+    const size_t stepW8 = stepW8Total > stepW8Res ? stepW8Total - stepW8Res : 0;
+    const size_t stepAfter = (size_t)n * (ldnS + ldrS) * 2 + (size_t)n * 360000 + stepW8;
+    const size_t pnFreed = (given && sh::DLO < 0) ? pairs * Cz * 2 : 0;   // !lazy releases dt.pn16 before step 0
+    const size_t stepAfterAll = stepAfter > pnFreed ? stepAfter - pnFreed : 0;
+#else
+    const size_t stepAfter = 0, stepAfterAll = 0;
+#endif
+    auto fits = [&](size_t need, const char* tier, size_t after = 0) {
+      const size_t extra = need > held ? need - held : 0;
+      if (after && !roomFor(extra + after)) return false;
+      return lever((std::string("diff.biasesHeld") + tier).c_str(), extra);
+    };
+    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB + (useBiasE8 ? pnBytes : 0), "", stepAfterAll) ? nSB : 0;
+    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str(), stepAfter)) ++kept;   // kept + the shared set
     bool lazy = kept < nSB;
     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
     // reaches each block - the f16 pair read four times a super block where it was read once, so only there (AF3's
     // fused shape: 128 channels, 4 blocks of 16 heads)
-    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1");
+    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1", stepAfter);
     if (given || lazy || useBiasE8) {
       // the LayerNorm'd pair kept in f16 (half the f32 pair it is made from); with `lazy`, biases for one
       // super block at a time, made as the step reaches it - 24 blocks' biases held were 768 bytes a pair,
@@ -4587,6 +4701,10 @@ inline LF_TLS bool DT_FORK = false;
 #ifndef LF_DIFF_BLK16_SM89
 #define LF_DIFF_BLK16_SM89 0
 #endif
+#include "dtf16_12.h"
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "dtf16_12host.cuh"
+#endif
 #include "mx8diff12.h"
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
@@ -4594,6 +4712,10 @@ inline LF_TLS bool DT_FORK = false;
 #include "mx8diff2_12.h"
 #if LF_MXFP8_DIFF2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff2_12host.cuh"
+#endif
+#include "diff_ada_fp8.h"
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "diff_ada_fp8_host.cuh"
 #endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -4646,6 +4768,11 @@ inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int ou
   }
 #else
   (void)on;
+#endif
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if constexpr (std::is_same_v<T, half>) {
+    if (!on && !transposed && beta == 0.f && dtf16_12::run(X, Y, rows, in, out, w, alpha)) return;
+  }
 #endif
   linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
 }
@@ -4879,6 +5006,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
     bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
+    [[maybe_unused]] bool qkvMx2 = false;
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
     const bool diffI8Hyb = anyUp || DIFF_I8_HYB_QK;
     if constexpr (std::is_same_v<T, half>) {
@@ -4935,10 +5063,24 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (b == 0) ADALN_ACT_BF_INIT = actBf;
           else        ADALN_ACT_BF = actBf;
         }
+#if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>) {
+          if (b > 0 && !qkv8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !tok && !shardedQ && !rope && !anyUp &&
+              !wQkvI8 && !wQkvVgI8 && C == 768 && grows && !hopperKernels()) {
+            mx8df2::QkvPlan qp;
+            if (mx8df2::planQkvHybrid(qp, at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, qkvgWeight(B, C, Wd, false)))
+              adamx2_12::ADALN_MX2 = {qp.x8, qp.sfX, qp.ovf, true, false};
+          }
+        }
+#endif
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
+#if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        qkvMx2 = adamx2_12::ADALN_MX2.done;
+        adamx2_12::ADALN_MX2 = {};
+#endif
         ADALN_E8 = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
         ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
@@ -4946,6 +5088,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+#if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    dtf16_12::ForkGuard dtF16Fork(bfork);
+#endif
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool qkvEarly = false;
 #ifndef LF_TOK_V512_KQNORM
@@ -5153,11 +5298,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && !shardedQ && !rope && !anyUp &&
-              mx8df2::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
+              mx8df2::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq, qkvMx2)) qDone = true;
 #endif
 #if (LF_MXFP8_DIFF_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && mx8df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
+#endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!qDone && !blk16 && !tok && !shardedQ && !rope &&
+              diff_ada_fp8::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
 #endif
         if constexpr (std::is_same_v<T, half>) {
           if (!qDone && wQkvI8) {
@@ -5253,28 +5403,56 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_BIASPRE = false; tk90::TOK90_BIAS_E8 = false;
         if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
       } else if (!shardedQ || sh::DROWS) {
-        tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
-        tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
-        tk90::TOK90_V512 = useTokV512;
-        tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
-#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-        if (tc.biasHasI8 && !tok && !shardedQ && MASK_ALL_ONES && b < (int)tc.biasI8.size() && tc.biasI8[b]) {
-          diffattn80::CUR_BIAS8 = tc.biasI8[b];
-          diffattn80::CUR_BIAS8_SC = reinterpret_cast<const half*>(tc.biasI8[b] + diffattn80::bias8DataBytes(heads, n));
-          diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
+        bool dcDone = false;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+        if (lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+            diffcluster80::eligible(ccOf(), n, heads, D) && DC_STEP_CALL >= 0) {
+          static LF_TLS int dcState = -1;
+          if (dcState < 0 && !capturingNow()) {
+            dcState = diffcluster80::ready() ? 1 : 0;
+          }
+          if (dcState == 1) {
+            const size_t needPersist = diffcluster80::persistBytes(tc.nblocks, n);
+            const size_t needTmp     = diffcluster80::tmpBytes((int)NS, n);
+            uint8_t* dcPersist = scratch<uint8_t>("dc.persist", needPersist);
+            uint8_t* dcTmp     = scratch<uint8_t>("dc.tmp", needTmp);
+            const float* qbPtr = (kqNorm || rope) ? nullptr : W(B + ".qBias");
+            const bool isRef = DC_FORCE_REFRESH || (DC_STEP_CALL % diffcluster80::REFRESH_CADENCE == 0);
+            if (isRef) {
+              diffcluster80::refresh(qkvg, biasPtr, tc.stride, n, (int)NS, 1.f / sqrtf((float)D), qbPtr, b, dcPersist, dcTmp, STREAM);
+              CK(cudaGetLastError());
+            } else {
+              diffcluster80::runFast(qkvg, biasPtr, tc.stride, o, n, (int)NS, 1.f / sqrtf((float)D), qbPtr, b, dcPersist, dcTmp, STREAM);
+              CK(cudaGetLastError());
+              dcDone = true;
+            }
+          }
         }
 #endif
-        flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+        if (!dcDone) {
+          tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
+          tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
+          tk90::TOK90_V512 = useTokV512;
+          tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
 #if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-        diffattn80::CUR_BIAS8 = nullptr;
-        diffattn80::CUR_BIAS8_SC = nullptr;
-        diffattn80::CUR_BIAS8_STRIDE = 0;
+          if (tc.biasHasI8 && !tok && !shardedQ && MASK_ALL_ONES && b < (int)tc.biasI8.size() && tc.biasI8[b]) {
+            diffattn80::CUR_BIAS8 = tc.biasI8[b];
+            diffattn80::CUR_BIAS8_SC = reinterpret_cast<const half*>(tc.biasI8[b] + diffattn80::bias8DataBytes(heads, n));
+            diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
+          }
 #endif
-        tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
-        tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
-        if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
-        if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+          flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
+                          1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+          diffattn80::CUR_BIAS8 = nullptr;
+          diffattn80::CUR_BIAS8_SC = nullptr;
+          diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
+          tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
+          tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+          if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
+          if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+        }
       }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
@@ -5335,6 +5513,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>)
         if (!oDone && !blk16 && !tok && mx8df12::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>)
+        if (!oDone && !blk16 && !tok && !shardedQ &&
+            diff_ada_fp8::runOut(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
+#endif
       if constexpr (std::is_same_v<T, half>) {
         if (!oDone && useDiffI8 && !blk16 &&
             diffi8::runLinear(at(o, Wd), i8O, i8OSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f))
@@ -5346,6 +5529,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const float downScale = down8Scale();
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
     bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
+    [[maybe_unused]] bool tnMx2 = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8Denoiser();
       static const bool dOn = fp8Denoiser();
@@ -5412,10 +5596,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (krows && !noResidual && !up8) {
       if (wUpI8 && (!useAct16 || LF_ACTBF_SM8X)) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false; }
       if (useAct16) ADALN_ACT_BF = actBf;
+#if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        mx8df2::FfwPlan p2;
+        if (!useAct16 && !blk16 && !tok && !shardedQ && !up && !wUpI8 && C == 768 && grows &&
+            mx8df2::planFfw(p2, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2"))
+          adamx2_12::ADALN_MX2 = {p2.x8, p2.sfX, p2.ovf, false, false};
+      }
+#endif
 #if LF_ADA_MX12_ON && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         mx8df12::FfwPlan p;
-        if (!useAct16 && !blk16 && !tok && !up && !wUpI8 && C == 768 && grows &&
+        if (
+#if LF_ADA_MX2_SM12
+            !adamx2_12::ADALN_MX2.q8 && tri90::smCount() < 114 &&
+#endif
+            !useAct16 && !blk16 && !tok && !up && !wUpI8 && C == 768 && grows &&
             mx8df12::planFfw(p, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) ADALN_MX = {p.x8, p.sfX, p.ovf, false};
       }
 #endif
@@ -5423,6 +5619,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tnI8Ready = ADALN_I8_DONE;
       ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
       tnMx = ADALN_MX.done; ADALN_MX = {};
+#if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      tnMx2 = adamx2_12::ADALN_MX2.done; adamx2_12::ADALN_MX2 = {};
+#endif
       ADALN_ACT_BF = nullptr;
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
@@ -5450,15 +5649,26 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&
-            mx8df2::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+            mx8df2::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx2)) {
           upSwF16Done = sp24Done = true;
         }
+#if LF_ADA_MX2_SM12
+        if (tnMx2 && !upSwF16Done) lfFailJob("the denoiser's transition did not take its 8-bit input (mx8df2)");
+#endif
       }
 #endif
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !up && !noResidual &&
             mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx)) {
+          upSwF16Done = sp24Done = true;
+        }
+      }
+#endif
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ &&
+            diff_ada_fp8::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, up, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }
       }
@@ -6207,6 +6417,9 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+  int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
+#endif
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -6335,6 +6548,9 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
     if (shardedPair) mg::release({ "sh.enc.tp" });   // (read by the encoder's preparation alone, folded into its atom pairs)
+#if LF_DIFF_BIAS_STEP_RES
+    else releaseScratch({ "enc.tp", "enc.h1", "enc.h2" });
+#endif
     f.dec = prepareDecoder(f.enc);
     PN16_GIVEN = pn16;
     prepareTransformer(nullptr, n);
@@ -6496,10 +6712,20 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
     cond8Win[w] = cond8[level * words8 + w % words8];
   }
 }
+#ifndef LF_PREG_WIN12_SM80
+#define LF_PREG_WIN12_SM80 1
+#endif
 inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
   const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
-  if (!planOnly)
+  // On SM80 the host knows the window start. The compact tables already
+  // contain consecutive Cc-wide rows. Keep staging for device indexing,
+  // clamped final windows and byte inputs.
+  const bool direct = LF_PREG_WIN12_SM80 && ccOf() == 80 && !dStepIdx && !f.preCond8 &&
+                      f.preCc == 384 && s >= 0 && s <= f.preS - levels;
+  const half* cn = direct ? f.preCn + (size_t)s * perLevel : f.preCnWin;
+  const half* raw = direct ? f.preCondT + (size_t)s * perLevel : f.preCondTWin;
+  if (!planOnly && !direct)
   preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
       reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
@@ -6508,13 +6734,13 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
   for (size_t r0 = 0; r0 < rows; r0 += perN)
-    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
+    preGLtGemm(f.preWn, cn + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
                nullptr, nullptr, planOnly, !f.preNorm16Safe);
   for (size_t r0 = 0; r0 < rows; r0 += perR) {
     const int r = (int)std::min(perR, rows - r0);
     if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
                                f.preDInvSc, f.preDInvScX, planOnly);
-    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
+    else preGLtGemm(f.preWr, raw + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
                     nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
 }
@@ -6642,9 +6868,13 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #ifndef LF_PREG_WIN12_SM89
 #define LF_PREG_WIN12_SM89 1
 #endif
-    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89))) {
+    // Bound the SM80 window to 256 MiB of outputs. At 384 conditioning
+    // channels and 24 blocks this batches six levels at 200 tokens and two at 600.
+    const bool win80 = LF_PREG_WIN12_SM80 && ccOf() == 80 && af3OrOb0Pre && Cc == 384 && C == 768 && tc.nblocks == 24;
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
       const size_t level = (size_t)n * (ldn + ldr) * 2;
-      const int w = std::min<int>(S, (int)std::min<size_t>(16, ((size_t)1 << 30) / level));
+      const size_t budget = (size_t)1 << (win80 ? 28 : 30);
+      const int w = std::min<int>(S, (int)std::min<size_t>(16, budget / level));
       // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)
       if (w > 1 && roomFor((size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4 + othersReserved("diff.preGWin"),
                            { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) winLevels = w;
@@ -7010,10 +7240,33 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+  bool dcNeedRef = false;
+  if (lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
+    const int dcCurCall = f.dcCalls++;
+    if (!f.dcRoomChecked || newShape) {
+      const int nBlocks = M.has("diffusion.transformer.blocks") ? (int)M.meta("diffusion.transformer.blocks") : 24;
+      const size_t needBytes = diffcluster80::persistBytes(nBlocks, f.n) + diffcluster80::tmpBytes((int)NS, f.n);
+      f.dcRoomOk = roomFor(needBytes);
+      f.dcRoomChecked = true;
+    }
+    DC_STEP_CALL = dcCurCall;
+    DC_FORCE_REFRESH = (dcCurCall == 0) || newShape;
+    DC_ROOM_OK = f.dcRoomOk;
+    dcNeedRef = f.dcRoomOk && (DC_FORCE_REFRESH || (dcCurCall % diffcluster80::REFRESH_CADENCE == 0));
+  } else {
+    DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
+  }
+  if (!GRAPHS || STAGES || f.calls++ == 0 || dcNeedRef || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
+#else
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
+#endif
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
     cudaGraph_t g;

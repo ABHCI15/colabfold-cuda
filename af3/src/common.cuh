@@ -1969,7 +1969,10 @@ struct Model {
       if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess ||
           cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) return false;
     const char* src = (const char*)s.data; char* dst = (char*)s.device;     // (src: only if already mapped)
-    size_t run = 0; bool readOk = true;
+    // (the readers take the file's number, not the segment: a [=] of a reference copies all it refers to, its runs too, for
+    // every piece - while another thread may be adding to it)
+    const int fd = s.fd; std::atomic<bool> readOk{true};
+    size_t run = 0;
     for (size_t off = 0, i = 0; off < s.bytes; off += CH, ++i) {
       int b = (int)(i % NB);
       if (i >= (size_t)NB && cudaEventSynchronize(ev[b]) != cudaSuccess) return false;
@@ -1978,10 +1981,10 @@ struct Model {
       for (int t = 0; t < THREADS; ++t) {
         size_t lo = t * per; if (lo >= n) break;
         size_t len = std::min(per, n - lo);
-        if (src) pool.emplace_back([=] { memcpy(stage[b] + lo, src + off + lo, len); });
-        else pool.emplace_back([=, &readOk] {
+        if (src) pool.emplace_back([len, at = stage[b] + lo, from = src + off + lo] { memcpy(at, from, len); });
+        else pool.emplace_back([fd, len, at = stage[b] + lo, from = off + lo, &readOk] {
           for (size_t got = 0; got < len;) {
-            ssize_t r = pread(s.fd, stage[b] + lo + got, len - got, (off_t)(off + lo + got));
+            ssize_t r = pread(fd, at + got, len - got, (off_t)(from + got));
             if (r <= 0) { readOk = false; return; }
             got += (size_t)r;
           }
@@ -3545,6 +3548,17 @@ inline const __nv_bfloat16* Wbf(const std::string& k) {
   toBf16WK<<<blocks(nbf), 256, 0, STREAM>>>(f, b, n);
   return cache[k] = b;
 }
+// What the first Wh() of these names will allocate: segmentHalf() converts a file's whole group, not the one tensor (KITE, CODEX, #752)
+inline size_t coldHalfBytes(const std::vector<std::string>& names) {
+  std::map<std::pair<int, std::string>, bool> groups; size_t bytes = 0;
+  for (const auto& k : names) {
+    if (WH.count(k) || WH_AT.count(k)) continue;
+    if (M.has(k)) groups[{(int)M.at(k).seg, halfGroup(k)}] = true; else bytes += lenW(k) * sizeof(half);
+  }
+  for (const auto& [name, e] : M.index)
+    if (e.kind == 't' && groups.count({(int)e.seg, halfGroup(name)})) bytes += (e.length + 7) / 8 * 8 * sizeof(half) + (e.length + 65535) / 65536 * 3 * sizeof(size_t);
+  return bytes;
+}
 inline const half* Wh(const std::string& k) {
   auto it = WH.find(k);
   if (it != WH.end()) return it->second;
@@ -3695,7 +3709,8 @@ inline void scanZeroWeights(int seg) {
 #endif
 }
 inline bool isDeadTriangle(const std::string& pre) {
-  return isZeroWeight(pre + ".outputProjection");
+  if (!isZeroWeight(pre + ".outputProjection")) return false;      // (helixfold3's triangles have an output bias: alive with a zero matrix - CODEX)
+  return !hasW(pre + ".outputProjectionBias") || isZeroWeight(pre + ".outputProjectionBias");
 }
 inline bool isDeadGridAttention(const std::string& pre) {
   if (!isZeroWeight(pre + ".outputProjection")) return false;
@@ -3872,8 +3887,16 @@ inline bool gemm16LtLinear(size_t rows, int in, int out) {
 // 1.8 of 20's, so a part-filled last wave decides. On an RTX PRO 4000 (70 SMs), 2,304 and 3,072 columns, 1,000 to 6,000 rows: 24
 // takes up to 15% less where the rule picks it. It holds on an RTX PRO 6000 (188) for the seven
 // shapes timed that gemm16LtLinear lets through: 24 at 3,904 rows, 20 at 2,000 and 4,000
+// Nucleo's 768 -> 3,072 diffusion projection on an RTX 5090. Above 1,792 rows tile 20
+// (128 x 128) starts a third wave (24 x 15 blocks on 170 SMs). Use tile 15 (64 x 64) to 1,984,
+// then tile 18 (128 x 64) through 2,240. As before, f32 accumulation and no split K.
+#ifndef LF_NUCLEO_TILES12
+#define LF_NUCLEO_TILES12 1
+#endif
 inline int gemm16First(int m, int n) {
   const int sms = gemm16Sms();
+  if (LF_NUCLEO_TILES12 && m == 3072 && n > 1792 && n <= 2240 && sms == 170 && ccOf() == 120 && M.flag("trunk.dialect.rnaPtm"))
+    return n <= 1984 ? 15 : 18;
   const auto waves = [&](int tm) { const long long b = (long long)((m + tm - 1) / tm) * ((n + 127) / 128); return (b + sms - 1) / sms; };
   return 9 * waves(256) <= 5 * waves(128) ? 24 : 20;
 }

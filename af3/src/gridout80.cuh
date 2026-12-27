@@ -43,6 +43,9 @@
 #ifndef LF_GRIDOUT80_MIN_C
 #define LF_GRIDOUT80_MIN_C 320
 #endif
+#ifndef LF_GRIDOUT80_I8_SM89
+#define LF_GRIDOUT80_I8_SM89 0
+#endif
 
 namespace gridout80 {
 
@@ -202,7 +205,7 @@ __global__ void __launch_bounds__(128, i8MinBlocks<Wd>())
 gridOutI8K80(const OT* __restrict__ O, const uint8_t* __restrict__ packedW,
              const float* __restrict__ outBias, PT* __restrict__ pair,
              int C, int n, size_t r0, size_t chunkRows, size_t prs) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRIDOUT80_I8_SM89 && __CUDA_ARCH__ == 890))
   constexpr int KS = Wd / 32, KC = Wd / 64;
   constexpr int WARP_X = 16 * Wd;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -646,7 +649,7 @@ gridOutI8K80(const OT* __restrict__ O, const uint8_t* __restrict__ packedW,
 // ============================================================================
 #ifndef LF_GRIDOUT80_STANDALONE
 
-#if LF_GRIDOUT80_I8
+#if LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
 inline bool supportedWd(int Wd) {
   return Wd == 256 || Wd == 320 || Wd == 384 || Wd == 448 || Wd == 512;
 }
@@ -664,7 +667,10 @@ inline int deviceSms() {
 
 inline bool eligibleAmpereCard() {
   static LF_TLS int ok = -1;
-  if (ok < 0) ok = (bf16Kernels() && ccOf() >= 80 && ccOf() < 89) ? 1 : 0;
+  if (ok < 0) {
+    const int cc = ccOf();
+    ok = (bf16Kernels() && ((LF_GRIDOUT80_I8 && cc >= 80 && cc < 89) || (LF_GRIDOUT80_I8_SM89 && cc == 89))) ? 1 : 0;
+  }
   return ok == 1;
 }
 
@@ -851,30 +857,31 @@ inline bool ensureAttr() {
   if (state == 0) {
     if (capturingNow()) return false;
     if (!smHolds(1, smem)) { state = -1; return false; }
+    const int needPtx = (ccOf() == 89) ? 89 : 80;
     cudaFuncAttributes a{};
     cudaError_t err = cudaErrorInvalidDeviceFunction;
     if constexpr (O_IS_HALF) {
 #if LF_PAIR_FP16
       err = cudaFuncGetAttributes(&a, (gridOutI8K80<Wd, half, half, LAYOUT, WHOLE_K>));
-      if (err == cudaSuccess && a.ptxVersion >= 80)
+      if (err == cudaSuccess && a.ptxVersion >= needPtx)
         smemAttr((gridOutI8K80<Wd, half, half, LAYOUT, WHOLE_K>), (int)smem);
 #else
       err = cudaFuncGetAttributes(&a, (gridOutI8K80<Wd, half, __nv_bfloat16, LAYOUT, WHOLE_K>));
-      if (err == cudaSuccess && a.ptxVersion >= 80)
+      if (err == cudaSuccess && a.ptxVersion >= needPtx)
         smemAttr((gridOutI8K80<Wd, half, __nv_bfloat16, LAYOUT, WHOLE_K>), (int)smem);
 #endif
     } else {
 #if LF_PAIR_FP16
       err = cudaFuncGetAttributes(&a, (gridOutI8K80<Wd, half, half, LAYOUT, WHOLE_K>));
-      if (err == cudaSuccess && a.ptxVersion >= 80)
+      if (err == cudaSuccess && a.ptxVersion >= needPtx)
         smemAttr((gridOutI8K80<Wd, half, half, LAYOUT, WHOLE_K>), (int)smem);
 #else
       err = cudaFuncGetAttributes(&a, (gridOutI8K80<Wd, __nv_bfloat16, __nv_bfloat16, LAYOUT, WHOLE_K>));
-      if (err == cudaSuccess && a.ptxVersion >= 80)
+      if (err == cudaSuccess && a.ptxVersion >= needPtx)
         smemAttr((gridOutI8K80<Wd, __nv_bfloat16, __nv_bfloat16, LAYOUT, WHOLE_K>), (int)smem);
 #endif
     }
-    if (err != cudaSuccess || a.ptxVersion < 80) {
+    if (err != cudaSuccess || a.ptxVersion < needPtx) {
       cudaGetLastError();
       state = -1;
       return false;
@@ -934,13 +941,15 @@ inline bool runTypedWidth(const std::string& pre, const void* O, const float* ou
   }
   return true;
 }
-#endif  // LF_GRIDOUT80_I8
+#endif  // LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
 
 template <int LAYOUT, bool O_IS_HALF>
 inline bool tryRun(const std::string& pre, const void* O, const float* outBias, float* pairRaw,
                    int Wd, int C, int n, size_t r0, size_t chunkRows, size_t prs) {
-#if LF_GRIDOUT80_I8
-  if (!eligibleAmpereCard() || !int8Asked() || !PAIR16) return false;
+#if LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
+  const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && !lfmath::allowApprox())
+                                     : (LF_GRIDOUT80_I8 && int8Asked());
+  if (!eligibleAmpereCard() || !modeOk || !PAIR16) return false;
   if (!supportedWd(Wd) || C < LF_GRIDOUT80_MIN_C || C <= 0 || (C & 63) != 0) return false;
   if (n <= 0 || prs == 0 || prs > (size_t)UINT32_MAX) return false;
   if constexpr (LAYOUT == LAYOUT_TR_CHUNK) {

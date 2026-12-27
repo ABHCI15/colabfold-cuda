@@ -616,7 +616,7 @@ inline bool deepMsaFits(int n, int C, bool fast) {
   }
   const double left = shortPairRoomHere() - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
   const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
-  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + FOLD_CACHE_BYTES;
+  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + pendingCacheBytes();
   return true;
 }
 // ---------------------------------------------------------------- the fold's pair in bf16
@@ -3256,7 +3256,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
   // (the fused form always in blocks of rows: whole, the per-head weighted sum is one GEMM of Smax x d columns, and
   // cuBLAS's kernel for it was 2.6x slower than for the blocks' - Boltz-2 8ivx, 1,033 tokens, A100: 1,191 against 464 ms)
-  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
+  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + pendingCacheBytes(), {"msaatt.vg", "msaatt.ln"});
   // Chai-1's parallel branches share the original MSA. When the value projection fits in one chunk (msapwa90.cuh's), consume
   // it before updating the MSA in place, avoiding the full normalized half copy.
   const size_t elem90 = use90_16 ? 2u : 1u;
@@ -3269,7 +3269,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // The transition updates the whole MSA, so all original rows must have been consumed first.
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 && chaiMask &&
                      (tri90::smCount() == 114 || (chaiPwa && tri90::smCount() >= 128 && (size_t)t.Smax <= cap90)) &&
-                     !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
+                     !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + pendingCacheBytes(), {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = ((use90 || cm8Ln) && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
@@ -3314,7 +3314,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
-      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
+      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + pendingCacheBytes(), {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
       int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : defer ? S : (int)std::min<size_t>(S, cap90);
       if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
@@ -4258,7 +4258,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   // (6.9 GB at 6000 tokens). The softmax is a row's alone and the projection is per pair position.
   const bool sharded = shardLo >= 0;
   if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); lfExit(1); }
-  if ((shortPair(pairs, C) && !extraBias) || sharded) {
+  // (not where the pair transition writes this block's pair logits: it asks for their buffer - phase 3 - and leaves them whole)
+  if ((shortPair(pairs, C) && !extraBias && phase != 3 && !TRANS_HEADS.made) || sharded) {
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
     float* pl = scratch<float>("st.pl", (size_t)heads * R * n);
@@ -4364,7 +4365,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       fused = extraFused = true;
     } else {
       PAIR16 = pair16;
-      fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
+      if (made12) { TRANS_HEADS.made = false; fused = true; }
+      else fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
                           B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection");
       PAIR16 = false;
     }
@@ -4587,7 +4589,16 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1));
     return;
   }
+  singleTrackJoin();      // (a block before may have forked where this one, its attention dead or its logits larger, does not - CODEX's finding)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
+}
+// (ada384.cuh's block ends with the single track's pair logits too)
+inline bool ada384On(int C) {
+#if LF_ADA384_ON
+  return C == ada384::C && ada384::MODEL_ON;
+#else
+  (void)C; return false;
+#endif
 }
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
@@ -4605,7 +4616,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   // pair logits off the rows it writes. Their buffer is the previous block's until its single track, on the second stream,
   // is done with it: joined before the kernel, not after)
   const int cc = ccOf();
-  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && C == 128 && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
+  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C)) && !extraBias && !STAGES && (ada384On(C) || !shortPair((size_t)n * n, C)) &&
                        (cc == 120 || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
                        !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
   TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)
@@ -5091,14 +5102,23 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+#if LF_ADA384_ON
+  ada384::loopStart();
+  for (; k < blocks_; ++k) {
+    if (k + 1 < blocks_ && !sharded(t)) ada384::NEXT_B = "trunk.pairformerBlocks." + std::to_string(k + 1);
+    pairformerBlock<T>(t, k);
+  }
+  ada384::loopStart();
+#else
   for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
+#endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
-  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }

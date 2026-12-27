@@ -11,6 +11,9 @@
 #define LF_MXFP8_TRIIN_SM12 1      // (FoldBench, RTX PRO 6000, five wide models, seeds 42 and 43: share acceptable +0.29 [-0.78, +1.30] points)
 #endif
 #if LF_MXFP8_TRIIN_SM12
+#ifndef LF_MXFP8_TRIIN_1P256_SM12
+#define LF_MXFP8_TRIIN_1P256_SM12 1  // single-pass zero-scratch C=256 (0-ULP bit-exact to 2-pass mx8ti12<256>)
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -23,6 +26,10 @@ constexpr uint32_t A_BYTES = 128u * 64u;
 constexpr uint32_t B_BYTES = 128u * 64u;
 constexpr uint32_t STG_BYTES = A_BYTES + B_BYTES;
 constexpr size_t SMEM = 512u + (size_t)3 * STG_BYTES + 6 * 8;   // 49,712 B <= 50,176 B -> 2 CTAs/SM
+#if LF_MXFP8_TRIIN_1P256_SM12
+constexpr size_t SMEM_1P256 = 512u + (size_t)3 * (64u * 64u) + (size_t)4 * (128u * 64u) +
+                              (size_t)8 * (2u * 8u * 32u) + 6u * 8u;  // 49,712 B <= 50,176 B -> 2 CTAs/SM
+#endif
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot X8 chunk (<= 16% of RTX 5090 L2)
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS (verified via runtime probe launch-bound == 32),

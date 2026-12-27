@@ -60,6 +60,7 @@ template <int N> CP90_DEVI void regsDec() { asm volatile("setmaxnreg.dec.sync.al
 CP90_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 CP90_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 CP90_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
+CP90_DEVI void wgWait2() { asm volatile("wgmma.wait_group.sync.aligned 2;\n" ::: "memory"); }
 CP90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 template <int N> CP90_DEVI void fenceR(uint32_t (&a)[N]) {
 #pragma unroll
@@ -288,7 +289,10 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.totalTiles ? (p.totalTiles - first + stride - 1) / stride : 0;
+  // Whole rounds of tiles; the tiles of the last round are split over `parts` blocks each by pairs of weight slabs.
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0;
+  const int nIter = nFull + (first < (p.totalTiles - p.full) * p.parts ? 1 : 0);
+  const int tailTile = p.full + first / p.parts, tailN = 4 / p.parts, tailJp = (first % p.parts) * tailN;
 
   if (tid < 256) sGb[tid] = p.gb ? (p.gb[tid] * p.gbScale) : 0.f;
   // Pre-fill the 512 B Ones tails (0x18 = 1/16 in E4M3) inside EVERY ping-pong Ys buffer ONCE!
@@ -314,7 +318,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
     if (warp == 0 && lane == 0) {
       uint32_t uW = 0;
       for (int it = 0; it < nIter; ++it) {
-        const int tile = first + it * stride;
+        const bool isTail = it >= nFull;
+        const int tile = isTail ? tailTile : first + it * stride;
+        const int jLo = isTail ? 2 * tailJp : 0, jHi = isTail ? 2 * (tailJp + tailN) : 8;
         const int col = tile / p.kGroups;
         const int kg  = tile - col * p.kGroups;
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
@@ -326,7 +332,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
           tma3(su(sX) + 32768u + (uint32_t)cw * 8192u, &p.tm_x, xFull, 128, k0, col);
         }
 #pragma unroll 1
-        for (int j = 0; j < 8; ++j, ++uW) {
+        for (int j = jLo; j < jHi; ++j, ++uW) {
           const int s = (int)(uW & 1u);
           const uint32_t ph = uW >> 1;
           if (ph > 0) barWait(wEmpty + s, (ph - 1) & 1);
@@ -360,7 +366,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
   int pending = 0;
 
   for (int it = 0; it < nIter; ++it) {
-    const int tile = first + it * stride;
+    const bool isTail = it >= nFull;
+    const int tile = isTail ? tailTile : first + it * stride;
+    const int jpLo = isTail ? tailJp : 0, jpHi = isTail ? tailJp + tailN : 4;
     const int col = tile / p.kGroups;
     const int kg  = tile - col * p.kGroups;
     const int kt  = kg * 4 + cw;
@@ -487,9 +495,9 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJ(7)!
     uint32_t acc0[32], acc1[32];
 #pragma unroll 1
-    for (int jp = 0; jp < 4; ++jp) {
+    for (int jp = jpLo; jp < jpHi; ++jp) {
       const int j0 = 2 * jp, j1 = 2 * jp + 1;
-      const uint32_t u0 = uW + (uint32_t)j0, u1 = uW + (uint32_t)j1;
+      const uint32_t u0 = uW + (uint32_t)(2 * (jp - jpLo)), u1 = u0 + 1u;
       issueJE8(acc0, u0);
       issueJE8(acc1, u1);
       wgWait1();
@@ -503,7 +511,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
       __syncwarp();
       if (lane == 0) {
         barArrive(wEmpty + (u1 & 1u));
-        if (jp == 3) barArrive(xEmpty);
+        if (jp == jpHi - 1) barArrive(xEmpty);
       }
       epilogueJE8(acc1, j1);
     }
@@ -533,7 +541,7 @@ struct LayColFlashE8Pack {
 };
 static_assert(LayColFlashE8Pack::SMEM <= 232448, "msaColFlash90E8PackK shared memory");
 
-template <bool APPROX>
+template <bool APPROX, bool AHEAD>
 __global__ void __launch_bounds__(LayColFlashE8Pack::NTHR, 1)
 msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -726,6 +734,31 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
     uint32_t o0[8] = {}, l0[2] = {}, o1[8] = {}, l1[2] = {};
     fenceR(o0); fenceR(l0); fenceR(o1); fenceR(l1);
 
+    if constexpr (AHEAD) {
+      // Eight key tiles, unrolled: the next product of scores runs while this one's softmax does, up to four groups in flight. (Across a
+      // loop's back edge the compiler would put every product one after the other.)
+      uint32_t sc0[16], sc1[16], w0[8], w1[8];
+      wgFence(); mmaS_E8_SS_h(sc0, dq0, desc32(kBaseA)); wgCommit();
+#pragma unroll
+      for (int kt = 0; kt < 8; ++kt) {
+        const bool isLast = (kt == 7);
+        const uint64_t vd0 = desc64(vtBaseA + (uint32_t)kt * 2560u);
+        wgFence(); mmaS_E8_SS_h(sc1, dq1, desc32(kBaseA + (uint32_t)kt * 2048u)); wgCommit();
+        if (kt == 0) wgWait1(); else wgWait2();                      // (Q0*K(kt), and P0*V(kt-1) before it)
+        fenceR(sc0); if (kt) { fenceR(w0); fenceR(o0); fenceR(l0); }
+        doSoftmaxE8(sc0, w0, kt, isLast, kt == 0, peaks0, thresh0, bFold0, o0, l0, vd0);
+        if (!isLast) {
+          wgFence(); mmaS_E8_SS_h(sc0, dq0, desc32(kBaseA + (uint32_t)(kt + 1) * 2048u)); wgCommit();
+          wgWait2();                                                 // (Q1*K(kt), and P1*V(kt-1) before it)
+        } else {
+          wgWait1();
+        }
+        fenceR(sc1); if (kt) { fenceR(w1); fenceR(o1); fenceR(l1); }
+        doSoftmaxE8(sc1, w1, kt, isLast, kt == 0, peaks1, thresh1, bFold1, o1, l1, vd0);
+      }
+      wgWait0();
+      fenceR(w0); fenceR(o0); fenceR(l0); fenceR(w1); fenceR(o1); fenceR(l1);
+    } else {
     uint32_t sc0[16], sc1[16], w0[8];
     // Prologue: launch Q0*K(0)
     {
@@ -773,6 +806,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
           fenceR(w0); fenceR(o0); fenceR(l0);
         }
       }
+    }
     }
 
     // Epilogue: check overflow, apply SMEM gate G, write to myOstg -> 3D TMA store into out8[L, N, 256]!
@@ -877,7 +911,10 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.totalTiles ? (p.totalTiles - first + stride - 1) / stride : 0;
+  // Whole rounds of tiles; the tiles of the last round are split over `parts` blocks each by pairs of weight slabs.
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0;
+  const int nIter = nFull + (first < (p.totalTiles - p.full) * p.parts ? 1 : 0);
+  const int tailTile = p.full + first / p.parts, tailN = 4 / p.parts, tailJp = (first % p.parts) * tailN;
 
   if (tid < 256) sGb[tid] = p.gb ? p.gb[tid] : 0.f;
   if (tid == 0) {
@@ -894,7 +931,9 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
     if (warp == 0 && lane == 0) {
       uint32_t uW = 0;
       for (int it = 0; it < nIter; ++it) {
-        const int tile = first + it * stride;
+        const bool isTail = it >= nFull;
+        const int tile = isTail ? tailTile : first + it * stride;
+        const int jLo = isTail ? 2 * tailJp : 0, jHi = isTail ? 2 * (tailJp + tailN) : 8;
         const int col = tile / p.kGroups;
         const int kg  = tile - col * p.kGroups;
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
@@ -908,7 +947,7 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
           }
         }
 #pragma unroll 1
-        for (int j = 0; j < 8; ++j) {
+        for (int j = jLo; j < jHi; ++j) {
 #pragma unroll
           for (int kh = 0; kh < 2; ++kh, ++uW) {
             const int s = (int)(uW & 1u);
@@ -941,7 +980,9 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
   int pending = 0;
 
   for (int it = 0; it < nIter; ++it) {
-    const int tile = first + it * stride;
+    const bool isTail = it >= nFull;
+    const int tile = isTail ? tailTile : first + it * stride;
+    const int jpLo = isTail ? tailJp : 0, jpHi = isTail ? tailJp + tailN : 4;
     const int col = tile / p.kGroups;
     const int kg  = tile - col * p.kGroups;
     const int kt  = kg * 4 + cw;
@@ -1065,10 +1106,10 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJF16(7)!
     uint32_t acc0[32], acc1[32];
 #pragma unroll 1
-    for (int jp = 0; jp < 4; ++jp) {
+    for (int jp = jpLo; jp < jpHi; ++jp) {
       const int j0 = 2 * jp, j1 = 2 * jp + 1;
-      const uint32_t u0 = uW + (uint32_t)(2 * j0);
-      const uint32_t u1 = uW + (uint32_t)(2 * j1);
+      const uint32_t u0 = uW + (uint32_t)(4 * (jp - jpLo));
+      const uint32_t u1 = u0 + 2u;
       issueKHF16(acc0, u0 + 0u, std::integral_constant<int, 0>{});
       issueKHF16(acc0, u0 + 1u, std::integral_constant<int, 1>{});
       wgWait1();
@@ -1090,7 +1131,7 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
       __syncwarp();
       if (lane == 0) {
         barArrive(wEmpty + ((u1 + 1u) & 1u));
-        if (jp == 3) barArrive(xEmpty);
+        if (jp == jpHi - 1) barArrive(xEmpty);
       }
       epilogueJF16(acc1, j1);
     }
@@ -1121,7 +1162,7 @@ struct LayColFlashF16Pack {
 };
 static_assert(LayColFlashF16Pack::SMEM <= 232448, "msaColFlash90F16PackK shared memory");
 
-template <bool APPROX>
+template <bool APPROX, bool AHEAD>
 __global__ void __launch_bounds__(LayColFlashF16Pack::NTHR, 1)
 msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1266,6 +1307,55 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     uint32_t o0[8] = {}, l0[2] = {}, o1[8] = {}, l1[2] = {};
     fenceR(o0); fenceR(l0); fenceR(o1); fenceR(l1);
 
+    if constexpr (AHEAD) {
+      // Eight key tiles, unrolled, the two query tiles in turn: step t is tile t & 1 against key tile t / 2. The next step's scores are
+      // under way while this one's softmax runs. Three sets of registers go round: a step's probabilities are read by its product
+      // with the values until two steps later.
+      uint32_t sb[3][16];
+      auto scores = [&](uint32_t (&S)[16], int t) __attribute__((always_inline)) {
+        const uint64_t dq = (t & 1) ? dq1 : dq0, dk = desc64(kBaseA + (uint32_t)(t >> 1) * 4096u);
+        wgFence(); mmaS_F16_SS_h<0>(S, dq, dk); mmaS_F16_SS_h<1>(S, dq + 2ull, dk + 2ull); wgCommit();
+      };
+      scores(sb[0], 0);
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const int kt = t >> 1;
+        if (t >= 2) {                                                // (step t - 2's product with the values: its registers and its sums)
+          wgWait2(); fenceR(sb[(t + 1) % 3]);
+          if (t & 1) { fenceR(o1); fenceR(l1); } else { fenceR(o0); fenceR(l0); }
+        }
+        if (t < 15) scores(sb[(t + 1) % 3], t + 1);
+        if (t == 0 || t == 15) wgWait1(); else wgWait2();            // (step t's scores)
+        fenceR(sb[t % 3]);
+        const uint32_t vAddr = vBaseA + (uint32_t)kt * 4096u;
+        if (t & 1) doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, peaks1, thresh1, bFold1, o1, l1, vAddr);
+        else       doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, peaks0, thresh0, bFold0, o0, l0, vAddr);
+      }
+      // Wait for previous item's 3D TMA store to finish and prefetch G tiles via cp.async while final P1*V runs!
+      if (it > 0) {
+        if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+      }
+      const int ltid = (wiw << 5) | lane;
+      const uint32_t myOstgU = su(smem + L::OSTG_O + cw * L::O_STG_WG);
+      const uint8_t* gItemB = p.gPack + (size_t)item * (size_t)p.gSecBytes;
+#if LF_AF2_COLPACK_G8
+      const uint8_t* g0Src = gItemB + (size_t)qTile0 * 2048u + (size_t)ltid * 16u;
+      const uint8_t* g1Src = gItemB + (size_t)qTile1 * 2048u + (size_t)ltid * 16u;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + (uint32_t)ltid * 16u),         "l"(g0Src) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + 4096u + (uint32_t)ltid * 16u), "l"(g1Src) : "memory");
+#else
+      const uint8_t* g0Src = gItemB + (size_t)qTile0 * 4096u + (size_t)ltid * 16u;
+      const uint8_t* g1Src = gItemB + (size_t)qTile1 * 4096u + (size_t)ltid * 16u;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + (uint32_t)ltid * 16u),          "l"(g0Src)        : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + 2048u + (uint32_t)ltid * 16u),  "l"(g0Src + 2048) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + 4096u + (uint32_t)ltid * 16u),  "l"(g1Src)        : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + 6144u + (uint32_t)ltid * 16u),  "l"(g1Src + 2048) : "memory");
+#endif
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+      wgWait0();
+      fenceR(sb[0]); fenceR(sb[2]); fenceR(o0); fenceR(l0); fenceR(o1); fenceR(l1);
+    } else {
     uint32_t sc0[16], sc1[16];
     {
       const uint64_t dk0 = desc64(kBaseA);
@@ -1347,6 +1437,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
           fenceR(sc0); fenceR(o0); fenceR(l0);
         }
       }
+    }
     }
 
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1440,23 +1531,41 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 }
 
 // ---- Host launch wrappers ----
+// (2 L tiles at 512 alignment rows: at 200 residues three rounds of 132 blocks and four tiles)
+template <class P> static void lastRound(P& p, int grid) {
+  p.full = p.totalTiles; p.parts = 1;
+#if LF_AF2_LASTROUND
+  const int rem = p.totalTiles % grid;
+  p.full -= rem;
+  while (rem && p.parts < 4 && rem * p.parts * 2 <= grid) p.parts *= 2;
+#endif
+}
+
 void tu_launchColQkvgE8Pack(const ColQkvgE8PackParams* p, int sms, cudaStream_t stream) {
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce(msaColQkvgE8PackK, a, (size_t)LayColQkvgE8Pack::SMEM, "colpack90::msaColQkvgE8PackK");
   const unsigned grid = (unsigned)std::min(p->totalTiles, sms);
-  msaColQkvgE8PackK<<<grid, LayColQkvgE8Pack::NTHR, LayColQkvgE8Pack::SMEM, stream>>>(*p);
+  ColQkvgE8PackParams q = *p; lastRound(q, (int)grid);
+  msaColQkvgE8PackK<<<grid, LayColQkvgE8Pack::NTHR, LayColQkvgE8Pack::SMEM, stream>>>(q);
 }
 
 void tu_launchColFlashE8Pack(bool approx, const ColFlashE8PackParams* p, int sms, cudaStream_t stream) {
   const unsigned grid = (unsigned)std::min(p->items, sms);
+#if LF_AF2_COLATT_AHEAD
+  if (approx && p->KT == 8) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce(msaColFlash90E8PackK<true, true>, a, (size_t)LayColFlashE8Pack::SMEM, "colpack90::msaColFlash90E8PackK<1, 1>");
+    msaColFlash90E8PackK<true, true><<<grid, LayColFlashE8Pack::NTHR, LayColFlashE8Pack::SMEM, stream>>>(*p);
+  } else
+#endif
   if (approx) {
     static LF_TLS bool a = false;
-    lf_tu::setSmemOnce(msaColFlash90E8PackK<true>, a, (size_t)LayColFlashE8Pack::SMEM, "colpack90::msaColFlash90E8PackK<1>");
-    msaColFlash90E8PackK<true><<<grid, LayColFlashE8Pack::NTHR, LayColFlashE8Pack::SMEM, stream>>>(*p);
+    lf_tu::setSmemOnce(msaColFlash90E8PackK<true, false>, a, (size_t)LayColFlashE8Pack::SMEM, "colpack90::msaColFlash90E8PackK<1>");
+    msaColFlash90E8PackK<true, false><<<grid, LayColFlashE8Pack::NTHR, LayColFlashE8Pack::SMEM, stream>>>(*p);
   } else {
     static LF_TLS bool a = false;
-    lf_tu::setSmemOnce(msaColFlash90E8PackK<false>, a, (size_t)LayColFlashE8Pack::SMEM, "colpack90::msaColFlash90E8PackK<0>");
-    msaColFlash90E8PackK<false><<<grid, LayColFlashE8Pack::NTHR, LayColFlashE8Pack::SMEM, stream>>>(*p);
+    lf_tu::setSmemOnce(msaColFlash90E8PackK<false, false>, a, (size_t)LayColFlashE8Pack::SMEM, "colpack90::msaColFlash90E8PackK<0>");
+    msaColFlash90E8PackK<false, false><<<grid, LayColFlashE8Pack::NTHR, LayColFlashE8Pack::SMEM, stream>>>(*p);
   }
 }
 
@@ -1464,19 +1573,27 @@ void tu_launchColQkvgF16Pack(const ColQkvgF16PackParams* p, int sms, cudaStream_
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce(msaColQkvgF16PackK, a, (size_t)LayColQkvgF16Pack::SMEM, "colpack90::msaColQkvgF16PackK");
   const unsigned grid = (unsigned)std::min(p->totalTiles, sms);
-  msaColQkvgF16PackK<<<grid, LayColQkvgF16Pack::NTHR, LayColQkvgF16Pack::SMEM, stream>>>(*p);
+  ColQkvgF16PackParams q = *p; lastRound(q, (int)grid);
+  msaColQkvgF16PackK<<<grid, LayColQkvgF16Pack::NTHR, LayColQkvgF16Pack::SMEM, stream>>>(q);
 }
 
 void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int sms, cudaStream_t stream) {
   const unsigned grid = (unsigned)std::min(p->items, sms);
+#if LF_AF2_COLATT_AHEAD
+  if (approx && p->KT == 8) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce(msaColFlash90F16PackK<true, true>, a, (size_t)LayColFlashF16Pack::SMEM, "colpack90::msaColFlash90F16PackK<1, 1>");
+    msaColFlash90F16PackK<true, true><<<grid, LayColFlashF16Pack::NTHR, LayColFlashF16Pack::SMEM, stream>>>(*p);
+  } else
+#endif
   if (approx) {
     static LF_TLS bool a = false;
-    lf_tu::setSmemOnce(msaColFlash90F16PackK<true>, a, (size_t)LayColFlashF16Pack::SMEM, "colpack90::msaColFlash90F16PackK<1>");
-    msaColFlash90F16PackK<true><<<grid, LayColFlashF16Pack::NTHR, LayColFlashF16Pack::SMEM, stream>>>(*p);
+    lf_tu::setSmemOnce(msaColFlash90F16PackK<true, false>, a, (size_t)LayColFlashF16Pack::SMEM, "colpack90::msaColFlash90F16PackK<1>");
+    msaColFlash90F16PackK<true, false><<<grid, LayColFlashF16Pack::NTHR, LayColFlashF16Pack::SMEM, stream>>>(*p);
   } else {
     static LF_TLS bool a = false;
-    lf_tu::setSmemOnce(msaColFlash90F16PackK<false>, a, (size_t)LayColFlashF16Pack::SMEM, "colpack90::msaColFlash90F16PackK<0>");
-    msaColFlash90F16PackK<false><<<grid, LayColFlashF16Pack::NTHR, LayColFlashF16Pack::SMEM, stream>>>(*p);
+    lf_tu::setSmemOnce(msaColFlash90F16PackK<false, false>, a, (size_t)LayColFlashF16Pack::SMEM, "colpack90::msaColFlash90F16PackK<0>");
+    msaColFlash90F16PackK<false, false><<<grid, LayColFlashF16Pack::NTHR, LayColFlashF16Pack::SMEM, stream>>>(*p);
   }
 }
 

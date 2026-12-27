@@ -121,7 +121,7 @@ build grad/test-opendde -O1 --default-stream per-thread grad/test_opendde.cu af3
 build grad/test-opendde-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_opendde.cu af3/src/fp8pair.cu
 build grad/test-rfd4p -O1 grad/test_rfd4p.cu
 build grad/test-rfd4p-f64 -O2 -DGRAD_F64 grad/test_rfd4p.cu
-build grad/test-rfd4trunk -O1 grad/test_rfd4trunk.cu
+build grad/test-rfd4trunk -O1 grad/test_rfd4trunk.cu rfd4p/src/tri90.cu
 build grad/test-rfd4trunk-f64 -O2 -DGRAD_F64 grad/test_rfd4trunk.cu
 build grad/test-rfd4ae -O1 grad/test_rfd4ae.cu
 build grad/test-rfd4ae-f64 -O2 -DGRAD_F64 grad/test_rfd4ae.cu

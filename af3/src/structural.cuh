@@ -79,6 +79,14 @@ __global__ void singleStructK(float* out, const float* a, const float* b, const 
   int i = (int)(t / C), c = (int)(t % C);
   out[t] = a[t] + b[t] + roleEmb[(size_t)role[i] * C + c];
 }
+// where each structural pair stands once they are sorted by the matrix their two roles name, in order within one: the pairs of roles
+// (u, v) are u's tokens by v's tokens, so a pair's place is its matrix's first + (i's rank among u's) * (how many v's) + j's rank among v's
+__global__ void pairOrderK(int* order, const int* role, const int* rank, const int* count, const int* start, int n) {
+  const size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (ij >= (size_t)n * n) return;
+  const int i = (int)(ij / n), j = (int)(ij % n), u = role[i], v = role[j];
+  order[(size_t)start[u * DDE_ROLES + v] + (size_t)rank[i] * count[v] + rank[j]] = (int)ij;
+}
 // the residue pair under each structural pair, in matrix-group order
 __global__ void gatherPairSortedK(const float* pair, const int* order, const int* parent, float* out, int n, int nRes,
                                   int C, size_t rows) {       // (rows: of `order`, from its pointer - a chunk of it)
@@ -145,7 +153,7 @@ __global__ void attentionBiasK(float* bias, const int* sameParent, const int* tw
 // parkTrunk: the residue trunk's pair (parkBytes long) - read by the expander alone. The refiner, the diffusion and the
 // sampler run on the structural pair, and the confidence head (af3.cu) brings it back where it finds it parked
 inline Structural expandStructural(const float* trunkSingle, const float* trunkPair, const float* targetFeat, int nRes,
-                                   bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0) {
+                                   bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0, cudaEvent_t expanded = nullptr) {
   const std::string E = "expander.";
   Structural s;
   s.n = (int)M.meta("sbatch.tokens");
@@ -153,6 +161,20 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   int F = (int)M.meta(E + "singleInputChannels"), Cs = (int)M.meta(E + "singleChannels"), C = (int)M.meta(E + "pairChannels");
   if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); lfExit(1); }
   size_t pairs = (size_t)n * n;
+  // the seven roles' counts, each matrix's first pair and a token's rank among its role's: the pairs are sorted from these on the card
+  // (sorting n^2 of them here and sending them up kept it waiting). Checked before any kernel reads through them
+  constexpr int NK = DDE_ROLES * DDE_ROLES;
+  const int *hr = M.i("structural.role"), *hp = M.i("structural.parent");
+  if (n <= 0 || pairs > (size_t)INT_MAX || M.len("structural.role") < (size_t)n || M.len("structural.parent") < (size_t)n)
+    lfFailJob("the structural tokens (" + std::to_string(n) + ") do not fit their roles and parents");
+  std::vector<int> table(DDE_ROLES + NK + 1 + (size_t)n, 0);
+  int *count = table.data(), *start = count + DDE_ROLES, *rank = start + NK + 1;
+  for (int i = 0; i < n; ++i) {
+    if (hr[i] < 0 || hr[i] >= DDE_ROLES || hp[i] < 0 || hp[i] >= nRes)
+      lfFailJob("structural token " + std::to_string(i) + ": role " + std::to_string(hr[i]) + ", parent " + std::to_string(hp[i]) + " of " + std::to_string(nRes));
+    rank[i] = count[hr[i]]++;
+  }
+  for (int k = 0; k < NK; ++k) start[k + 1] = start[k] + count[k / DDE_ROLES] * count[k % DDE_ROLES];
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
   // s_inputs and the single
@@ -174,15 +196,10 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   structuralTap("expander.single", s.single, n, Cs);
   // the pair: each structural pair through the matrix its two roles name (49 of them), as one
   // GEMM per matrix over the pairs sorted by it
-  const int* hp = M.i("structural.parent"); const int* hr = M.i("structural.role");
-  std::vector<int> order(pairs), start(DDE_ROLES * DDE_ROLES + 1, 0);
-  for (size_t ij = 0; ij < pairs; ++ij) ++start[hr[ij / n] * DDE_ROLES + hr[ij % n] + 1];
-  for (int k = 0; k < DDE_ROLES * DDE_ROLES; ++k) start[k + 1] += start[k];
-  { std::vector<int> fill(start.begin(), start.end() - 1);
-    for (size_t ij = 0; ij < pairs; ++ij) order[fill[hr[ij / n] * DDE_ROLES + hr[ij % n]]++] = (int)ij; }
-  (void)hp;
   int* dOrder = scratch<int>("st.order", pairs);
-  CK(cudaMemcpyAsync(dOrder, order.data(), pairs * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  int* dTable = scratch<int>("st.table", table.size());
+  CK(cudaMemcpyAsync(dTable, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  pairOrderK<<<blocks(pairs), 256, 0, STREAM>>>(dOrder, role, dTable + DDE_ROLES + NK + 1, dTable, dTable + DDE_ROLES, n);
   if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); lfExit(1); }
   // the structural pair in bf16 on the fast path, as the trunk's (PAIR16): half the bytes of the stage's largest tensor -
   // 18 GB of 36 at 4,204 structural tokens (OpenDDE-v2's CASP17 9yrq) - and the refiner's blocks on their bf16 forms
@@ -221,7 +238,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   // the two f32 [pairs, C] work buffers read by nothing past the scatter: given back before the refiner, whose
   // pairformer blocks over the same structural pair need the room (9.8 GB each at 1300 residues, 2530 subtokens,
   // which is what the refiner's triangle ran out beside) - cheap through the scratch pool
-  releaseScratch({ "st.gathered", "st.projected", "st.order" });
+  releaseScratch({ "st.gathered", "st.projected", "st.order", "st.table" });
   // ...and on a card short of room the residue trunk's pair waits in host memory from here to the confidence head:
   // read by nothing until then, it sat beside the refiner's structural pair - 5.1 GB of bf16 at 2,234 residues,
   // OpenDDE-v2's widest, where the structural pair and the refiner's triangle are the fold's peak
@@ -231,6 +248,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   CK(cudaMemcpyAsync(s.seqMask, M.f("sbatch.seqMask"), n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   outerMaskK<<<blocks(pairs), 256, 0, STREAM>>>(s.seqMask, s.pairMask, n);
   stage("structural.expand");
+  if (expanded) CK(cudaEventRecord(expanded, STREAM));
   // the refiner: four pairformer blocks, each adding the expander's attention bias
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
@@ -417,6 +435,9 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
     Pair16Scope scope(p16);
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
     mx8to12::Conf16Scope mx8to12Conf16Scope;
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    triwa::Conf16Scope triwaConf16Scope;
 #endif
     int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
     ForkScope forkScope(p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !bias && !shortPair(pairs, C));

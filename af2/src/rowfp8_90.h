@@ -17,7 +17,7 @@
 #define LF_AF2_ROW_FP8 1
 #endif
 #ifndef LF_AF2_COL_FP8
-#define LF_AF2_COL_FP8 0
+#define LF_AF2_COL_FP8 1
 #endif
 
 namespace rowfp8_90 {

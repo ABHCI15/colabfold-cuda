@@ -23,7 +23,7 @@
 #define LF_TRIATTN_ADA 0      // (until FoldBench has passed it)
 #endif
 #ifndef LF_TRIATTN_ADA_FP16IN
-#define LF_TRIATTN_ADA_FP16IN 0      // (142-SM Ada, --approx: FP16-input/weight FP32-accum mma16816 QKV + FP8 flash8hAdaV2)
+#define LF_TRIATTN_ADA_FP16IN 1      // (OpenDDE alone, ada::FP16IN_MODEL: Protenix-2 missed on FoldBench. 142-SM Ada, --approx: FP16-input/weight FP32-accum mma16816 QKV + FP8 flash8hAdaV2)
 #endif
 #ifndef LF_TRIATTN_ADA_FP16IN_H16
 #define LF_TRIATTN_ADA_FP16IN_H16 0  // (142-SM Ada, --approx: FP16-input/weight FP16-accum mma16816h QKV + FP8 flash8hAdaV2)

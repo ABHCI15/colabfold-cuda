@@ -100,6 +100,15 @@ M90_DEVI bool hOvfBad(uint32_t h) {
   return ((h & 0x7c00u) == 0x7c00u) || ((h & 0x7c000000u) == 0x7c000000u);
 }
 
+#ifndef LF_AF2_QKVG_E8_SWZ
+#define LF_AF2_QKVG_E8_SWZ 1
+#endif
+// Both 128 B and 256 B pitches put all eight rows of a warp store on the same banks.
+// XOR the 16 B sector with the row on both sides of the warp-local staging buffer.
+M90_DEVI int qkvgCol(int row, int byteCol) {
+  return LF_AF2_QKVG_E8_SWZ ? byteCol ^ ((row & 7) << 4) : byteCol;
+}
+
 M90_DEVI void lanes4x4w(int tig, uint32_t (&a)[4]) {
   const uint32_t t0 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? a[0] : a[1], 1);
   const uint32_t t1 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? a[2] : a[3], 1);
@@ -392,11 +401,26 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
           const uint32_t scH = packH(sc, sc);
 #pragma unroll
           for (int hh = 0; hh < 2; ++hh) {
+#if LF_AF2_QKVG_E8_SWZ
+            // Four adjacent 8x8 V fragments. Each octet supplies the eight row addresses
+            // of one matrix, while each quad still supplies a row of four half2 values.
+#pragma unroll
+            for (int nb = 0; nb < 16; nb += 4) {
+              const int r = lane & 7;
+              const int col = (nb + (lane >> 3)) * 16;
+              const uint32_t dst = su(wStg + r * 256 + qkvgCol(r, col));
+              const int k = 2 * nb + hh;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(dst), "r"(hmul2(a[k], scH)), "r"(hmul2(a[k + 2], scH)),
+                              "r"(hmul2(a[k + 4], scH)), "r"(hmul2(a[k + 6], scH)) : "memory");
+            }
+#else
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
               const int col = 8 * nb + 2 * tig;
               *reinterpret_cast<uint32_t*>(wStg + g * 256 + col * 2) = hmul2(a[2 * nb + hh], scH);
             }
+#endif
             __syncwarp();
             const int sr = lane >> 4, sc16 = (lane & 15) * 16;
 #pragma unroll
@@ -404,7 +428,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
               const long long gr = wRow0 + 8 * hh + r2 + sr;
               if (gr < p.rows)
                 *reinterpret_cast<uint4*>(p.out + (size_t)gr * 2048 + 1024 + halfJ * 256 + sc16) =
-                    *reinterpret_cast<const uint4*>(wStg + (r2 + sr) * 256 + sc16);
+                    *reinterpret_cast<const uint4*>(wStg + (r2 + sr) * 256 + qkvgCol(r2 + sr, sc16));
             }
             __syncwarp();
           }
@@ -417,8 +441,8 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
             if (kind == 3) { const float2 bv = *reinterpret_cast<const float2*>(sGb + halfJ * 128 + col); b0 = bv.x; b1 = bv.y; }
             const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb]));
             const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb + 1]));
-            *reinterpret_cast<uint16_t*>(wStg + g * 128 + col)       = (uint16_t)e8x2(fmaf(f0.x, sc, b0), fmaf(f0.y, sc, b1));
-            *reinterpret_cast<uint16_t*>(wStg + (g + 8) * 128 + col) = (uint16_t)e8x2(fmaf(f1.x, sc, b0), fmaf(f1.y, sc, b1));
+            *reinterpret_cast<uint16_t*>(wStg + g * 128 + qkvgCol(g, col))       = (uint16_t)e8x2(fmaf(f0.x, sc, b0), fmaf(f0.y, sc, b1));
+            *reinterpret_cast<uint16_t*>(wStg + (g + 8) * 128 + qkvgCol(g, col)) = (uint16_t)e8x2(fmaf(f1.x, sc, b0), fmaf(f1.y, sc, b1));
           }
           __syncwarp();
           const int sr = lane >> 3, sc16 = (lane & 7) * 16;
@@ -427,7 +451,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
             const long long gr = wRow0 + r4 + sr;
             if (gr < p.rows)
               *reinterpret_cast<uint4*>(p.out + (size_t)gr * 2048 + baseOff + sc16) =
-                  *reinterpret_cast<const uint4*>(wStg + (r4 + sr) * 128 + sc16);
+                  *reinterpret_cast<const uint4*>(wStg + (r4 + sr) * 128 + qkvgCol(r4 + sr, sc16));
           }
           __syncwarp();
         }
@@ -440,8 +464,8 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
           if (kind == 3) { const float2 bv = *reinterpret_cast<const float2*>(sGb + halfJ * 128 + col); b0 = bv.x; b1 = bv.y; }
           const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb]));
           const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb + 1]));
-          *reinterpret_cast<uint16_t*>(wStg + g * 128 + col)       = (uint16_t)e8x2(fmaf(f0.x, sc, b0), fmaf(f0.y, sc, b1));
-          *reinterpret_cast<uint16_t*>(wStg + (g + 8) * 128 + col) = (uint16_t)e8x2(fmaf(f1.x, sc, b0), fmaf(f1.y, sc, b1));
+          *reinterpret_cast<uint16_t*>(wStg + g * 128 + qkvgCol(g, col))       = (uint16_t)e8x2(fmaf(f0.x, sc, b0), fmaf(f0.y, sc, b1));
+          *reinterpret_cast<uint16_t*>(wStg + (g + 8) * 128 + qkvgCol(g, col)) = (uint16_t)e8x2(fmaf(f1.x, sc, b0), fmaf(f1.y, sc, b1));
         }
         __syncwarp();
         const int sr = lane >> 3, sc16 = (lane & 7) * 16;
@@ -450,7 +474,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
           const long long gr = wRow0 + r4 + sr;
           if (gr < p.rows)
             *reinterpret_cast<uint4*>(p.out + (size_t)gr * 1024 + baseOff + sc16) =
-                *reinterpret_cast<const uint4*>(wStg + (r4 + sr) * 128 + sc16);
+                *reinterpret_cast<const uint4*>(wStg + (r4 + sr) * 128 + qkvgCol(r4 + sr, sc16));
         }
         __syncwarp();
       }
@@ -508,7 +532,12 @@ __global__ void __launch_bounds__(LayOutLnE8::NTHR, 1) outLn90E8K(const __grid_c
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  // Whole rounds of 192-row tiles, then what is left dealt out as 64-row units, one product group each (as msatr90_3wg_tu.cu).
+  const int stride = (int)gridDim.x, first = (int)blockIdx.x;
+  const int nFull = first < p.full ? (p.full - first + stride - 1) / stride : 0, nIter = nFull + (first < p.units - 3 * p.full ? 1 : 0);
+  auto unitOf = [&](int t, int w) __attribute__((always_inline)) {
+    return t < nFull ? (first + t * stride) * 3 + w : 3 * p.full + first + w * stride;
+  };
 
   if (tid < L::C) sB[tid] = p.bias[tid];
   if (tid == 0) {
@@ -529,11 +558,14 @@ __global__ void __launch_bounds__(LayOutLnE8::NTHR, 1) outLn90E8K(const __grid_c
       for (int t = 0; t < nIter; ++t) {
         const int s = t & 1;
         if (t >= 2) barWait(oEmpty + s, ((t >> 1) - 1) & 1);
-        const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * L::BM;
         const uint32_t dst = sOu + (uint32_t)s * L::O_BYTES;
         barExpect(oFull + s, L::O_BYTES);
-        tma3(dst,         &p.tm_o, oFull + s, 0,   row0);
-        tma3(dst + 24576, &p.tm_o, oFull + s, 128, row0);
+#pragma unroll
+        for (int w = 0; w < 3; ++w) {
+          const int row0 = min(unitOf(t, w), p.units) * 64;
+          tma3(dst + w * 8192u,         &p.tm_o, oFull + s, 0,   row0);
+          tma3(dst + 24576 + w * 8192u, &p.tm_o, oFull + s, 128, row0);
+        }
       }
     }
     __syncwarp();
@@ -552,7 +584,8 @@ __global__ void __launch_bounds__(LayOutLnE8::NTHR, 1) outLn90E8K(const __grid_c
   barWait(wRes, 0);
   for (int t = 0; t < nIter; ++t) {
     const int s = t & 1;
-    const long long rowBase = ((long long)blockIdx.x + (long long)t * gridDim.x) * L::BM + 64 * cw + 16 * wiw;
+    if (t >= nFull && unitOf(t, cw) >= p.units) break;    // (the last round, and no rows for this group: nothing waits for it)
+    const long long rowBase = 64ll * unitOf(t, cw) + 16 * wiw;
     barWait(oFull + s, (t >> 1) & 1);
     const uint64_t doa = desc128(sOu + (uint32_t)s * L::O_BYTES);
     const uint32_t olo = (uint32_t)doa, ohi = (uint32_t)(doa >> 32);
@@ -1489,7 +1522,15 @@ void tu_launchOutLnE8(int transMode, const OutLnE8Params* p, int sms, cudaStream
   auto go = [&](auto kern, bool& a, const char* nm) {
     const unsigned grid = (unsigned)std::min(p->tiles, sms);
     lf_tu::setSmemOnce(kern, a, (size_t)LayOutLnE8::SMEM, nm);
-    kern<<<grid, LayOutLnE8::NTHR, LayOutLnE8::SMEM, stream>>>(*p);
+    OutLnE8Params q = *p;
+    q.units = (int)((q.rows + 63) / 64);
+#if LF_AF2_LASTROUND
+    q.full = q.tiles - q.tiles % (int)grid;
+    if (3 * q.full > q.units) q.full -= (int)grid;
+#else
+    q.full = q.tiles;
+#endif
+    kern<<<grid, LayOutLnE8::NTHR, LayOutLnE8::SMEM, stream>>>(q);
   };
   if (transMode == 2)      { static LF_TLS bool a = false; go(outLn90E8K<2>, a, "msa90::outLn90E8K<TI>"); }
   else if (transMode == 1) { static LF_TLS bool a = false; go(outLn90E8K<1>, a, "msa90::outLn90E8K<T>"); }

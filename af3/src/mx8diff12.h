@@ -67,9 +67,21 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
 #ifndef LF_DT_OUT12
 #define LF_DT_OUT12 1
 #endif
+// More tiles for the row counts between, on exactly 70 SMs, the same bytes: launchFew's of 64 and 96 rows for all four products to 704 rows (one
+// sample, or five of a short chain); above them, to 3,008, the attention's two products pick by waves (qkv16Cols, mx8diff2_12_tu.cu's launchGemm)
+#ifndef LF_DT_TILES12
+#define LF_DT_TILES12 1      // 0: the tiles above alone
+#endif
+#if LF_DT_TILES12
+bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+               half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream);
+#endif
 #if LF_DT_QKV12
-bool takesQkv16(int M, int N, int K);
-bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cudaStream_t stream);
+// side: the shorter of two chains that run side by side (diffusion.cuh, LF_DT_SPLIT) keeps today's tiles. The costs here are of a chain alone: new
+// tiles on the shorter one as well gained nothing more at 600 to 1,000 tokens, and on it alone lost 1 to 2% of the diffusion at 800 and 880
+enum class Qkv16 { no, yes, roomy };      // roomy: cuBLASLt's tile until LF_DT_TILES12, so wt is a copy the fold would not hold otherwise
+Qkv16 takesQkv16(int M, int N, int K, bool side);
+bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream);
 #endif
 }  // namespace mx8df12
 #endif

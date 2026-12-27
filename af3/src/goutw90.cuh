@@ -20,14 +20,16 @@
 // At C == Wd == 128 the layout and the MMA chain are gout90K's exactly, which is what
 // test_goutw90x.cu checks byte for byte before any wider instantiation is believed.
 
-// Off until FoldBench has passed it: with it, Protenix-2 under --fp8 --approx against the 16-bit default is -0.94 x100 of mean DockQ
+// On with --approx for 256 (Protenix-2) and 320 channels (Mol-1), with the row sums handed on (ginmoments.cuh): FoldBench, 150 targets,
+// seeds 42 and 43, on against off: Protenix-2 mean DockQ x100 +0.15 [-0.91, +1.28], Mol-1 -0.53 [-1.27, -0.03], shares of acceptable
+// interfaces +0.7 [-1.6, +3.2] and -0.4 [-1.7, +0.8] points. The earlier score, without the hand-over: with it, Protenix-2 under --fp8 --approx against the 16-bit default is -0.94 x100 of mean DockQ
 // [-3.07, +0.92] over seeds 42 and 43, past the limit of -2. Without it the mode reads -1.10 [-2.82, +0.55] on the same seeds, and the
 // two against each other +0.17 [-0.74, +1.05]: the kernel is not what moves it.
-// Build with --define=LF_GOUTW90=1 to turn it on; at 0 the call site in pairtrack.cuh keeps its
+// Build with --define=LF_GOUTW90=0 to turn it off; at 0 the call site in pairtrack.cuh keeps its
 // cuBLAS GEMM: that is the control arm, so the two benchmark arms come from one tree and differ by
 // one predicate. Every number quoted at the gate in pairtrack.cuh is such a pair.
 #ifndef LF_GOUTW90
-#define LF_GOUTW90 0
+#define LF_GOUTW90 1
 #endif
 #include "ginmoments.cuh"   // (the moment handoff's per-width switches; both sides read it)
 // The top k slab of a padded width is half TMA zero fill, so half its k-steps multiply by zero and

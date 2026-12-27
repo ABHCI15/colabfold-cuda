@@ -690,6 +690,7 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
 #include "../../ef2/src/trii8.cuh"
+#include "triin80.cuh"
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
 gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
@@ -1056,7 +1057,7 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   const half* tdWd = nullptr;
   const std::string t2w = pre + ".transition2";
   if (I >= 64 && (I & 63) == 0 && (C == 320 || C == 448 || C == 512) &&
-      (ccOf() == 120 || ccOf() == 121) && lfmath::allowApprox() && haccAllowed() &&
+      (ccOf() == 120 || ccOf() == 121 || (LF_WIDE_H16_SM89 && ccOf() == 89)) && lfmath::allowApprox() && haccAllowed() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(gated)) & 15) == 0 &&
       lenW(t2w) == (size_t)I * (size_t)C && h16KernReady<transDownGemm80K>()) {
@@ -1749,7 +1750,10 @@ inline void runOut(const float* prod, const float* cnS, const float* cnO, const 
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
-  if (isDeadTriangle(pre)) return;
+  if (isDeadTriangle(pre)) {
+    if (tin90::LNH.want) tin90::lnhStandalone();      // (the block before's pair logits, asked of this triangle: made before an update writes the pair - CODEX's finding)
+    return;
+  }
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
@@ -1977,7 +1981,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inMx12 = false;
 #endif
-          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+          const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
+            triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                         Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                         a8, b8, t2, n, np8, cs8, C, K, !outgoing);
+#else
+          constexpr bool inAda = false;
+#endif
+          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
@@ -2004,8 +2016,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (outG8) {
             if (!in8) { fprintf(stderr, "triOutG8K wants triIn8K\n"); lfExit(1); }
             f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
-          } else if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+          } else if (in8 || inAda) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                        Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
         });
@@ -2102,6 +2114,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.cs == cs;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
+          if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
+          if (!i8In && C == CC && PAIR16 && int8Asked() &&
+              triin80::run<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                               pre, ab, bb, t2, n, np, cs, K)) {
+            i8In = true;
+          }
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (!i8In && C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -2266,6 +2284,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8wide12host.cuh"
 #endif
+#include "trans_wide_ada.h"
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#include "trans_wide_ada_host.cuh"
+#endif
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
@@ -2276,6 +2298,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "tc5glu.h"
 #if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
 #include "tc5gluhost.cuh"
+#endif
+#include "glu256_80.h"
+#if LF_GLU256_80 && defined(LF_AF3_MAIN_TU)
+#include "glu256_80host.cuh"
 #endif
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
@@ -2300,6 +2326,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #endif
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8w12::run(x, into(x), rows, C, I, pre)) return;
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
@@ -2463,6 +2492,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {
+#if LF_GLU256_80 && defined(LF_AF3_MAIN_TU)
+    if (!xnGiven && PAIR16 && !(bf16Kernels() && glutc::use(C, I, rows)) &&
+        glu256_80::run(x, into(x), rows, C, I, pre))
+      return;
+#endif
 #if LF_WIDEGEMM80
     if (!xnGiven && PAIR16 && !(bf16Kernels() && glutc::use(C, I, rows)) &&
         widegemm80::runTransition(x, into(x), rows, C, I, pre, neverWhole, rowsMost))
@@ -3781,12 +3815,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   constexpr bool gridWhole = LF_GRID_WHOLE;
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
-  // (when streamNorm is set, stay chunked so grid.qkvg/o fit beside the pair)
+  // (when streamNorm is set, grid80::runI8 still holds no grid.norm/rawbias/act — allow up to n rows when
+  // leverRows and <= cardBytes()/4 permit, releasing grid.qkvg/grid.gathered right after gridAttention so
+  // triangle/pairTransition retain full VRAM headroom)
   if (anyI8 && !streamNorm) maxR = n;
+#ifndef LF_GRID80_STREAM_WHOLE
+#define LF_GRID80_STREAM_WHOLE 1
+#endif
+  const bool g80StreamWhole = LF_GRID80_STREAM_WHOLE && g80I8 && streamNorm && !GRID_JOIN.want && !capturingNow() &&
+                              perRow * (size_t)n <= cardBytes() / 4;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16);
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else {
+    // (g80StreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
+    // of a few rows, which another kernel computes)
+    if (g80StreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve) >= (size_t)n) maxR = n;
     R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve)));
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
@@ -4060,7 +4104,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // e4m3 product at the same scales. Accuracy against stock at n=800: pLDDT 90.04 -> 90.02,
           // pTM 0.5161 -> 0.5172.
           //
-          // Off by default (goutw90.cuh); on with --define=LF_GOUTW90=1.
+          // With --approx only: its accuracy was scored there (goutw90.cuh).
           // A card of 132 SMs or more, where it was timed, and launches of 360,000 rows and up (n = 600 whole): a chunk of a few
           // rows would pay for the resident weight over few tiles (KITE).
 #if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
@@ -4082,7 +4126,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
           const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
-          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384)) &&
+          if (haccAllowed() && !trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384)) &&
               ((D == 32 && C != 512) || gwMore) && gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -4234,6 +4278,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
+  if (g80StreamWhole && R >= (size_t)n && !capturingNow()) {
+    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+  }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
 
@@ -4360,6 +4407,7 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   bool tr = fitsSmem((size_t)16 * 4 * 2 * (128 + 8) * 2 + 2 * ftStage<128, 16>()) && I % 16 == 0;
   return (narrow || wide) && grid && tr;
 }
+#include "ada384.cuh"
 // The five pair updates of a pairformer/MSA/template block, in AF3's order.
 // releaseBetween: each update's scratch given back before the next (the template stack on a card short of room,
 // where the triangle's whole-form buffers - 1.8 GB at 1530 tokens - otherwise sat beside the grid attention's) -
@@ -4367,6 +4415,10 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
+#if LF_ADA384_ON
+  if constexpr (std::is_same_v<T, half>)
+    if (ada384::block(into(pair), mask, n, C, pre, swap, divide, releaseBetween)) { stage("pair block"); return; }
+#endif
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutTin16On = true &&
                                     true;

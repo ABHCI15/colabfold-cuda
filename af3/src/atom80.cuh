@@ -23,6 +23,9 @@
 #ifndef LF_ATOM80
 #define LF_ATOM80 1
 #endif
+#ifndef LF_ATOM80_SAMPLE_LOADS
+#define LF_ATOM80_SAMPLE_LOADS 1
+#endif
 #ifndef LF_ATOM80_S5
 #define LF_ATOM80_S5 1
 #endif
@@ -647,6 +650,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   }
 }
 
+#include "atomfew12.cuh"
 struct QkvW10Args {
   float* act;
   const float *qScale, *qShift, *kScale, *kShift;
@@ -658,6 +662,44 @@ struct QkvW10Args {
   size_t stN;
   int q1, stDense;
 };
+
+#if LF_ATOM80_SAMPLE_LOADS && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#define LF_ATOM80_SAMPLE_DEVICE 1
+#else
+#define LF_ATOM80_SAMPLE_DEVICE 0
+#endif
+#if LF_ATOM80_SAMPLE_DEVICE
+// During normalization, keep a query's conditioning in registers
+// across samples. Each warp handles eight rows and writes the usual sample-major layout.
+struct SampleCond {
+  float4 qs, qh, ks, kh, tg;
+};
+template <bool GATE, class Row>
+__device__ __forceinline__ void sampleRows(int warp, int q0, int q1, int c4,
+    const float* qScale, const float* qShift, const float* kScale, const float* kShift, const float* tg, Row row) {
+  auto group = [&](int lr, int start, int count) {
+    const int qr = q0 + lr;
+    SampleCond v{};
+    if (qr < q1) {
+      const size_t i = (size_t)qr * 128 + c4;
+      v.qs = __ldg(reinterpret_cast<const float4*>(qScale + i));
+      v.qh = __ldg(reinterpret_cast<const float4*>(qShift + i));
+      v.ks = __ldg(reinterpret_cast<const float4*>(kScale + i));
+      v.kh = __ldg(reinterpret_cast<const float4*>(kShift + i));
+      if constexpr (GATE) v.tg = __ldg(reinterpret_cast<const float4*>(tg + i));
+    }
+#pragma unroll
+    for (int s = 0; s < count; ++s) row(lr, start + s, v);
+  };
+  if (warp < 8) {
+    group(warp, 0, 5);
+    group(warp + 8, 0, 3);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) group(8 + (warp - 8) * 4 + i, 3, 2);
+  }
+}
+#endif
 
 // W10 NS=5 Start+QKV kernel (320 threads = 5 samples x 2 sides, M=80 = 5 samples x 16 atoms):
 //   START_SRC == 0: read existing act
@@ -688,9 +730,15 @@ atomQkvW10K(const QkvW10Args p) {
   PDL_TRIGGER();
 
   // Phase 1: 10 warps x 8 rows/warp -> exact f32 act + f16 sXq/sXk (5x L1-shared conditioning across 5 samples)
+#if LF_ATOM80_SAMPLE_DEVICE
+  sampleRows<false>(warp, q0, p.q1, c4, p.qScale, p.qShift, p.kScale, p.kShift, nullptr,
+                    [&](int lr, int sw, const SampleCond& cond) {
+    const int baseRow = sw * p.q1 + q0;
+#else
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int lr = nw * 8 + i;
+#endif
     const int qr = q0 + lr;
     uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
     if (qr < p.q1) {
@@ -747,12 +795,18 @@ atomQkvW10K(const QkvW10Args p) {
       const float inv = rsqrtf(qv * (1.f / 128.f) + 1e-5f);
       const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
 #endif
+#if LF_ATOM80_SAMPLE_DEVICE
+      const float4 qs = cond.qs, qh = cond.qh, ks = cond.ks, kh = cond.kh;
+#else
       const float4 qs = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)qr * 128 + c4));
       const float4 qh = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)qr * 128 + c4));
+#endif
       const float q0v = qs.x * n0 + qh.x, q1v = qs.y * n1 + qh.y, q2v = qs.z * n2 + qh.z, q3v = qs.w * n3 + qh.w;
       hq = f4u2(q0v, q1v, q2v, q3v);
+#if !LF_ATOM80_SAMPLE_DEVICE
       const float4 ks = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)qr * 128 + c4));
       const float4 kh = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)qr * 128 + c4));
+#endif
       if constexpr (CHAINED) {
         float s2 = (q0v + q1v) + (q2v + q3v);
 #pragma unroll
@@ -770,7 +824,11 @@ atomQkvW10K(const QkvW10Args p) {
     }
     *reinterpret_cast<uint2*>(sXq + xSw128(sw * 16 + lr, c4)) = hq;
     *reinterpret_cast<uint2*>(sXk + xSw128(sw * 16 + lr, c4)) = hk;
+#if LF_ATOM80_SAMPLE_DEVICE
+  });
+#else
   }
+#endif
   __syncthreads();
 
   // Phase 2: Load each warp's 16x128 A-fragments (nw=0 -> QG from sXq, nw=1 -> KV from sXk)
@@ -1172,17 +1230,27 @@ atomFfnW10K(const FqW10Args p) {
     if constexpr (!SACT) cpWait<0>();
     __syncthreads();
     const int c4 = lane << 2;
+#if LF_ATOM80_SAMPLE_DEVICE
+    sampleRows<SACT>(warp, q0, p.q1, c4, p.nextQScale, p.nextQShift, p.nextKScale, p.nextKShift, p.tg,
+                     [&](int lr, int sw, const SampleCond& cond) {
+      const int baseRow = sw * p.q1 + q0, qr = q0 + lr;
+#else
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int lr = nw * 8 + i, qr = q0 + lr;
+#endif
       uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
       if (qr < p.q1) {
         const int row = baseRow + lr;
         float4 xv = SACT ? *reinterpret_cast<const float4*>(sAct + (size_t)(sw * 16 + lr) * 128 + c4)
                          : *reinterpret_cast<const float4*>(p.act + (size_t)row * 128 + c4);
         const float4 a4 = u2f4(*reinterpret_cast<const uint2*>(sFfnH + xSw128(sw * 16 + lr, c4)));
+#if LF_ATOM80_SAMPLE_DEVICE
+        const float4 tgv = SACT ? cond.tg : *reinterpret_cast<const float4*>(sTg + lr * 128 + c4);
+#else
         const float4 tgv = SACT ? __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)qr * 128 + c4))
                                 : *reinterpret_cast<const float4*>(sTg + lr * 128 + c4);
+#endif
         xv.x += a4.x * tgv.x; xv.y += a4.y * tgv.y; xv.z += a4.z * tgv.z; xv.w += a4.w * tgv.w;
         if (p.postMask) {
           const float m = __ldg(p.postMask + qr);
@@ -1199,12 +1267,18 @@ atomFfnW10K(const FqW10Args p) {
         for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
         const float inv = rsqrtf(qv * (1.f / 128.f) + 1e-5f);
         const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+#if LF_ATOM80_SAMPLE_DEVICE
+        const float4 qs = cond.qs, qh = cond.qh, ks = cond.ks, kh = cond.kh;
+#else
         const float4 qs = __ldg(reinterpret_cast<const float4*>(p.nextQScale + (size_t)qr * 128 + c4));
         const float4 qh = __ldg(reinterpret_cast<const float4*>(p.nextQShift + (size_t)qr * 128 + c4));
+#endif
         const float q0v = qs.x * n0 + qh.x, q1v = qs.y * n1 + qh.y, q2v = qs.z * n2 + qh.z, q3v = qs.w * n3 + qh.w;
         hq = f4u2(q0v, q1v, q2v, q3v);
+#if !LF_ATOM80_SAMPLE_DEVICE
         const float4 ks = __ldg(reinterpret_cast<const float4*>(p.nextKScale + (size_t)qr * 128 + c4));
         const float4 kh = __ldg(reinterpret_cast<const float4*>(p.nextKShift + (size_t)qr * 128 + c4));
+#endif
         if constexpr (CHAINED) {
           float s2 = (q0v + q1v) + (q2v + q3v);
 #pragma unroll
@@ -1222,7 +1296,11 @@ atomFfnW10K(const FqW10Args p) {
       }
       *reinterpret_cast<uint2*>(sFfnH + xSw128(sw * 16 + lr, c4)) = hq;
       *reinterpret_cast<uint2*>(sXk   + xSw128(sw * 16 + lr, c4)) = hk;
+#if LF_ATOM80_SAMPLE_DEVICE
+    });
+#else
     }
+#endif
     __syncthreads();
     const half* myX = nw ? sXk : sFfnH;
     uint32_t xq[8][4];
@@ -1279,6 +1357,8 @@ atomFfnW10K(const FqW10Args p) {
   (void)p;
 #endif
 }
+
+#undef LF_ATOM80_SAMPLE_DEVICE
 
 // 2-Head CTA AtomAttention on sm_80+ (128 th = 4 warps = 2 adjacent heads x 2 query halves, 32 KB SMEM):
 //   - Full 128B cache-line cp.async K/V loads spanning both adjacent heads (h0, h0+1) simultaneously
@@ -1836,6 +1916,14 @@ inline void runFfnLn(float* act, const half* y, const float* gate, const float* 
   const bool hasTr2 = wTr2 != nullptr;
   const int ro = roundOut ? 1 : 0;
 
+#if LF_ATOM_FEW12
+  // an sm_120 under 114 SMs, atoms that leave SMs empty: atomfew12.cuh, one block an SM
+  if (!up && hasTr2 && !noRes && !raw && !out && !attOut && ccOf() == 120 && smallSm120()) {
+    const int sms = tri90::smCount();
+    if (A <= 32 * sms && fitsSmem((size_t)few12Smem<2>())) { launchFfnFew12<2>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+    if (A <= 64 * sms && fitsSmem((size_t)few12Smem<4>())) { launchFfnFew12<4>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+  }
+#endif
   if (noRes) {
     // NO_RES path (Chai-1 / RF3): SACT unused; UP always false here (guarded by caller)
     if (hasTr2) {

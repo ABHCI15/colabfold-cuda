@@ -20,10 +20,18 @@
 #define LF_AF2_MSATR3WG 1      // (--approx arithmetic; scored on 81 complexes, four seeds: FASTER.md)
 #endif
 
+#ifndef LF_AF2_LASTROUND
+#define LF_AF2_LASTROUND 1     // (the partly filled last round of the MSA kernels shared out, same bytes)
+#endif
+
+#ifndef LF_AF2_MSATR_AHEAD
+#define LF_AF2_MSATR_AHEAD 1   // (the old msa's rows read before the last product ends, not after it; same bytes)
+#endif
+
 namespace msatr90_3wg {
 
 struct ParamsF16 {
-  CUtensorMap tm_x;     // xn half [rows][256]: dims {256, rows, 1}, box {64, 192, 1}, SW128B
+  CUtensorMap tm_x;     // xn half [rows][256]: dims {256, rows, 1}, box {64, 64, 1}, SW128B
   CUtensorMap tm_w1;    // W1 K-major half [1024 n][256 k]: box {64, 64, 1}, SW128B
   CUtensorMap tm_w2;    // W2 K-major half [256 n][1024 k]: box {64, 256, 1}, SW128B
   __nv_bfloat16* msa;
@@ -32,10 +40,11 @@ struct ParamsF16 {
   unsigned* pvOvf;
   long long rows;
   int tiles;
+  int full, units;      // tiles in whole rounds, 64-row units in all (set by the launcher)
 };
 
 struct ParamsE8 {
-  CUtensorMap tm_x;     // xn8 e4m3 [rows][256]: dims {256, rows, 1}, box {128, 192, 1}, SW128B
+  CUtensorMap tm_x;     // xn8 e4m3 [rows][256]: dims {256, rows, 1}, box {128, 64, 1}, SW128B
   CUtensorMap tm_w1;    // W1 K-major e4m3 [1024 n][256 k]: box {128, 128, 1}, SW128B
   CUtensorMap tm_w2;    // W2 K-major e4m3 (K-permuted) [256 n][1024 k]: box {128, 256, 1}, SW128B
   __nv_bfloat16* msa;
@@ -45,6 +54,7 @@ struct ParamsE8 {
   float s1m, s2, midScale;
   long long rows;
   int tiles;
+  int full, units;      // tiles in whole rounds, 64-row units in all (set by the launcher)
 };
 
 void tu_launchF16(const ParamsF16* p, int sms, cudaStream_t stream);
@@ -121,7 +131,7 @@ inline bool runF16(__nv_bfloat16* msa, const half* xn, size_t rows,
   const half* w1k = ptc::kMajor(w1, 256, 1024);
   const half* w2k = ptc::kMajor(w2, 1024, 256);
   ParamsF16 p{};
-  p.tm_x  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, xn,  { 256ull, rows, 1ull }, { 256ull * 2, rows * 256ull * 2 }, { 64u, 192u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_x  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, xn,  { 256ull, rows, 1ull }, { 256ull * 2, rows * 256ull * 2 }, { 64u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w1k, { 256ull, 1024ull, 1ull }, { 256ull * 2, 1024ull * 256ull * 2 }, { 64u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w2k, { 1024ull, 256ull, 1ull }, { 1024ull * 2, 256ull * 1024ull * 2 }, { 64u, 256u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.msa = msa; p.b1 = b1; p.b2 = b2;
@@ -142,7 +152,7 @@ inline bool runE8(__nv_bfloat16* msa, const f8m::F8* xn8, size_t rows,
   const W8Tgt& t1 = weightTgt(keyPrefix + "/w1_8", w1, 256, 1024, 8.f, false);
   const W8Tgt& t2 = weightTgt(keyPrefix + "/w2_4", w2, 1024, 256, 4.f, true);
   ParamsE8 p{};
-  p.tm_x  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, xn8,    { 256ull, rows, 1ull }, { 256ull, rows * 256ull }, { 128u, 192u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_x  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, xn8,    { 256ull, rows, 1ull }, { 256ull, rows * 256ull }, { 128u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, t1.wt,  { 256ull, 1024ull, 1ull }, { 256ull, 1024ull * 256ull }, { 128u, 128u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, t2.wtp, { 1024ull, 256ull, 1ull }, { 1024ull, 256ull * 1024ull }, { 128u, 256u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.msa = msa; p.b1 = b1; p.b2 = b2;

@@ -19,7 +19,7 @@
 #include <algorithm>
 
 #ifndef LF_AF2_COL_FP8
-#define LF_AF2_COL_FP8 0
+#define LF_AF2_COL_FP8 1
 #endif
 
 namespace colfp8_90 {
@@ -81,8 +81,8 @@ inline bool wantTrans(int rowsN, size_t rows, size_t msaLive) {
 inline bool canRun(const void* xn8, const void* wq8, const void* wo8,
                    const void* colPack, const void* o8, const void* outBias,
                    const void* msa, const void* xt, const float* lnS, const float* lnO,
-                   int L, int N, size_t rows) {
-  if (!on() || !xn8 || !wq8 || !wo8 || !colPack || !o8 || !outBias || !msa || !xt || !lnS || !lnO) return false;
+                   int L, int N, size_t rows, bool allowNullXt = false) {
+  if (!on() || !xn8 || !wq8 || !wo8 || !colPack || !o8 || !outBias || !msa || (!xt && !allowNullXt) || !lnS || !lnO) return false;
   if (L < 1 || N < MIN_ROWS || N > MAX_ROWS || rows <= 2048 || rows > (size_t)0x7fffffff) return false;
   if ((((uintptr_t)xn8 | (uintptr_t)wq8 | (uintptr_t)wo8 | (uintptr_t)colPack | (uintptr_t)o8 |
         (uintptr_t)msa | (uintptr_t)xt | (uintptr_t)lnS | (uintptr_t)lnO) & 15u) != 0)

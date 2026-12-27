@@ -5,7 +5,7 @@
 //   2. -DGRAD_F64: the backward against central differences on a small random trunk (two layers, an update between),
 //      every head a cotangent.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-rfd4trunk grad/test_rfd4trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-rfd4trunk grad/test_rfd4trunk.cu rfd4p/src/tri90.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-rfd4trunk [--weights=rfd4p/weights-f32] [--input=rfd4p/data-n54]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-rfd4trunk-f64 grad/test_rfd4trunk.cu -lcublas -lcurand
 #ifndef GRAD_F64

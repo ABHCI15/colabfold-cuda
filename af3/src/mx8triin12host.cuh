@@ -100,6 +100,14 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
 
+#if LF_MXFP8_TRIIN_1P256_SM12
+  if (C == 256) {
+    const int liveAb = (K + 31) / 32;
+    fl90::PV_HACC_USED = true;
+    return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
+                  nullptr, nullptr, 0, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
+  }
+#endif
   const int rChunk = std::max(128, (int)((CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
   const int allocRows = (int)std::min<size_t>((size_t)rChunk, cs);
   const int allocPad = (allocRows + 127) & ~127;

@@ -605,6 +605,9 @@ __device__ __forceinline__ void epilogueFinish(
 }
 
 
+#ifndef LF_TOUTW90_ACC_TRANSPOSE
+#define LF_TOUTW90_ACC_TRANSPOSE 1
+#endif
 template <int C, bool EVICT = false>
 __device__ __forceinline__ void epilogueFinishH(
     const uint32_t (&acc)[C / 8], const uint4 (&t20)[(C / 2) / 32], const uint4 (&p0)[(C / 2) / 32],
@@ -618,6 +621,18 @@ __device__ __forceinline__ void epilogueFinishH(
   __nv_bfloat16* p_r1 = v1 ? (pair + ((size_t)myI * L + r1) * C + colBase + q * 8) : nullptr;
   const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
   uint4 t21[NG], p1[NG];
+  // R2/R3 dispatch through 448 channels. In a quad, acc[b + 2*j] in lane q
+  // holds channels 8*j + 2*q and +1. Transpose those packed pairs once so
+  // both inputs and the result stay in vector load/store order.
+  constexpr bool TRANSPOSE_ACC = LF_TOUTW90_ACC_TRANSPOSE && C <= 448;
+  auto finish = [&](int b, uint4 gate, uint4 residual) {
+    const uint4 a = transpose4x4(make_uint4(acc[b], acc[b + 2], acc[b + 4], acc[b + 6]), q);
+#if LF_T2_BYTES16
+    if (t2b) gate = t2Widen8(gate);
+#endif
+    return make_uint4(gateAdd2H(residual.x, gate.x, a.x), gateAdd2H(residual.y, gate.y, a.y),
+                      gateAdd2H(residual.z, gate.z, a.z), gateAdd2H(residual.w, gate.w, a.w));
+  };
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const size_t off = (size_t)gg * 32;
@@ -625,8 +640,7 @@ __device__ __forceinline__ void epilogueFinishH(
     if (t2b) {
       t21[gg] = v1 ? t2Load8(t2, ((size_t)myI * Lp + r1) * C, colBase + q * 8 + off) : z4;
       p1[gg] = v1 ? (EVICT ? ldg128Evict(p_r1 + off) : *reinterpret_cast<const uint4*>(p_r1 + off)) : z4;
-      continue;
-    }
+    } else
 #endif
     if constexpr (EVICT) {
       t21[gg] = v1 ? ldg128Evict(t2_r1 + off) : z4;
@@ -635,47 +649,68 @@ __device__ __forceinline__ void epilogueFinishH(
       t21[gg] = v1 ? __ldg(reinterpret_cast<const uint4*>(t2_r1 + off)) : z4;
       p1[gg]  = v1 ? *reinterpret_cast<const uint4*>(p_r1 + off) : z4;
     }
-  }
-#pragma unroll
-  for (int gg = 0; gg < NG; ++gg) {
-    const int b = gg * 8;
-    const size_t off = (size_t)gg * 32;
-#if LF_T2_BYTES16
-    const uint4 tg0 = transpose4x4(t2b ? t2Widen8(t20[gg]) : t20[gg], q);
-#else
-    const uint4 tg0 = transpose4x4(t20[gg], q);
-#endif
-    const uint4 pg0 = transpose4x4(p0[gg], q);
-    uint4 o0;
-    o0.x = gateAdd2H(pg0.x, tg0.x, acc[b + 0]);
-    o0.y = gateAdd2H(pg0.y, tg0.y, acc[b + 2]);
-    o0.z = gateAdd2H(pg0.z, tg0.z, acc[b + 4]);
-    o0.w = gateAdd2H(pg0.w, tg0.w, acc[b + 6]);
-    const uint4 out0 = transpose4x4(o0, q);
-    if (v0) {
-      if constexpr (EVICT) { stg128Evict(p_r0 + off, out0); }
-      else { *reinterpret_cast<uint4*>(p_r0 + off) = out0; }
+    // Overlap the second row's loads with work on the first. Keep all
+    // lanes in the shuffle even when the store is out of bounds.
+    if constexpr (TRANSPOSE_ACC) {
+      const uint4 out0 = finish(gg * 8, t20[gg], p0[gg]);
+      if (v0) {
+        if constexpr (EVICT) { stg128Evict(p_r0 + off, out0); }
+        else { *reinterpret_cast<uint4*>(p_r0 + off) = out0; }
+      }
     }
   }
+  if constexpr (TRANSPOSE_ACC) {
 #pragma unroll
-  for (int gg = 0; gg < NG; ++gg) {
-    const int b = gg * 8;
-    const size_t off = (size_t)gg * 32;
+    for (int gg = 0; gg < NG; ++gg) {
+      const size_t off = (size_t)gg * 32;
+      const uint4 out1 = finish(gg * 8 + 1, t21[gg], p1[gg]);
+      if (v1) {
+        if constexpr (EVICT) { stg128Evict(p_r1 + off, out1); }
+        else { *reinterpret_cast<uint4*>(p_r1 + off) = out1; }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int gg = 0; gg < NG; ++gg) {
+      const int b = gg * 8;
+      const size_t off = (size_t)gg * 32;
 #if LF_T2_BYTES16
-    const uint4 tg1 = transpose4x4(t2b ? t2Widen8(t21[gg]) : t21[gg], q);
+      const uint4 tg0 = transpose4x4(t2b ? t2Widen8(t20[gg]) : t20[gg], q);
 #else
-    const uint4 tg1 = transpose4x4(t21[gg], q);
+      const uint4 tg0 = transpose4x4(t20[gg], q);
 #endif
-    const uint4 pg1 = transpose4x4(p1[gg], q);
-    uint4 o1;
-    o1.x = gateAdd2H(pg1.x, tg1.x, acc[b + 1]);
-    o1.y = gateAdd2H(pg1.y, tg1.y, acc[b + 3]);
-    o1.z = gateAdd2H(pg1.z, tg1.z, acc[b + 5]);
-    o1.w = gateAdd2H(pg1.w, tg1.w, acc[b + 7]);
-    const uint4 out1 = transpose4x4(o1, q);
-    if (v1) {
-      if constexpr (EVICT) { stg128Evict(p_r1 + off, out1); }
-      else { *reinterpret_cast<uint4*>(p_r1 + off) = out1; }
+      const uint4 pg0 = transpose4x4(p0[gg], q);
+      uint4 o0;
+      o0.x = gateAdd2H(pg0.x, tg0.x, acc[b + 0]);
+      o0.y = gateAdd2H(pg0.y, tg0.y, acc[b + 2]);
+      o0.z = gateAdd2H(pg0.z, tg0.z, acc[b + 4]);
+      o0.w = gateAdd2H(pg0.w, tg0.w, acc[b + 6]);
+      const uint4 out0 = transpose4x4(o0, q);
+      if (v0) {
+        if constexpr (EVICT) { stg128Evict(p_r0 + off, out0); }
+        else { *reinterpret_cast<uint4*>(p_r0 + off) = out0; }
+      }
+    }
+#pragma unroll
+    for (int gg = 0; gg < NG; ++gg) {
+      const int b = gg * 8;
+      const size_t off = (size_t)gg * 32;
+#if LF_T2_BYTES16
+      const uint4 tg1 = transpose4x4(t2b ? t2Widen8(t21[gg]) : t21[gg], q);
+#else
+      const uint4 tg1 = transpose4x4(t21[gg], q);
+#endif
+      const uint4 pg1 = transpose4x4(p1[gg], q);
+      uint4 o1;
+      o1.x = gateAdd2H(pg1.x, tg1.x, acc[b + 1]);
+      o1.y = gateAdd2H(pg1.y, tg1.y, acc[b + 3]);
+      o1.z = gateAdd2H(pg1.z, tg1.z, acc[b + 5]);
+      o1.w = gateAdd2H(pg1.w, tg1.w, acc[b + 7]);
+      const uint4 out1 = transpose4x4(o1, q);
+      if (v1) {
+        if constexpr (EVICT) { stg128Evict(p_r1 + off, out1); }
+        else { *reinterpret_cast<uint4*>(p_r1 + off) = out1; }
+      }
     }
   }
 }

@@ -266,7 +266,14 @@ static inline float gated4x4VScale(int n, int heads, int D) {
   constexpr int LO_APPROX = LF_GATED_4X4_LO_APPROX, LO = LF_GATED_4X4_LO;
   static_assert(LO_APPROX > 5 * BQ && LO > 5 * BQ, "streamRows4x4: one, two or five query tiles have no split into fours and threes");
   const int lo = pv8ApproxOn() ? LO_APPROX : LO;
-  if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
+  if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || PV_HACC_OFF || PV_HACC_HOLD) return 1.f;
+  // From 2,048 to 4,096 tokens under --approx: values at 2^-6, as the four-headed models' kernel has them there (twice the keys, the same
+  // room in a 16-bit sum). OpenDDE's refiner works on two tokens a residue, so this is its last four blocks from 1,025 residues.
+#ifndef LF_GATED_4X4_LONG
+#define LF_GATED_4X4_LONG 1
+#endif
+  if (LF_GATED_4X4_LONG && n >= 2048 && n <= 4096 && pvHaccVScaleK(std::max(n, 2049)) == 6) return ldexpf(1.f, -6);
+  if (n > 2047 || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
 // 64-wide heads under --fp8 --approx (Chai-1): whether flash90_d64v8_tu.cu's kernel folds them, so that gin256 packs its keys and
@@ -275,6 +282,9 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 // not (-0.72 points [-3.28, +1.63], the limit being -2); the f16 form below likewise (-0.55 [-1.58, +0.22]; -0.72 [-2.26, +0.68]).
 #ifndef LF_FLASH64_V8T
 #define LF_FLASH64_V8T 0
+#endif
+#ifndef LF_FLASH64_V8T_MIN
+#define LF_FLASH64_V8T_MIN 577    // (H100 trunk: +4.0% at 200 tokens, +1.6% at 400, -2.0% at 600, -3.3% at 800)
 #endif
 // ...and under --approx alone, its f16 form: the scale gin256F16 writes the values at for it, 1 where flash90K runs
 #ifndef LF_FLASH64_4X2
@@ -292,7 +302,7 @@ void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStr
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 static inline bool d64v8Takes(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= 193 && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
+  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 }
 static inline float d64f16VScale(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

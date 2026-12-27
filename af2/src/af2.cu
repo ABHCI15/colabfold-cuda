@@ -678,10 +678,47 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   int passes = (int)M.meta("meta/passes");
   if (recycles >= 0) passes = std::min(passes, recycles + 1);
   float positionScale = (float)M.meta("meta/position_scale");
+#ifndef LF_AF2_EXTRA_HALF_ALLOC
+#define LF_AF2_EXTRA_HALF_ALLOC 1
+#endif
   int L = t.L; size_t pairs = (size_t)L * L;
-  t.msa = dalloc((size_t)(t.N + t.T) * L * 256); t.extra = dalloc((size_t)t.E * L * 64);
+  auto extra16Base = [&](bool check, bool tightFlag, bool pair16) {
+    return lfmath::allowApprox() && FAST && !check && !dropout.enabled && !tightFlag &&
+           pair16 && extra90::on() && bf16Kernels() && t.E > 0 && L >= 64;
+  };
+  bool extraHalfCand = false;
+  if (LF_AF2_EXTRA_DIRECT_BF16 && LF_AF2_EXTRA_HALF_ALLOC && extra16Base(!oracle.empty(), false, true)) {
+    const int nPasses = warm ? 1 : passes;
+    const size_t erows = (size_t)t.E * L;
+    extraHalfCand = true;
+    for (int p = 0; p < nPasses && extraHalfCand; ++p) {
+      const std::string key = "f" + std::to_string(p) + "/extra_msa_mask";
+      if (!M.has(key) || M.len(key) < erows) { extraHalfCand = false; break; }
+      const float* h = M.f(key);
+      bool all1 = true, all0 = true;
+      for (size_t i = 0; i < erows; ++i) {
+        if (h[i] != 1.f) all1 = false;
+        if (h[i] != 0.f) all0 = false;
+        if (!all1 && !all0) { extraHalfCand = false; break; }
+      }
+    }
+  }
+  t.msa = dalloc((size_t)(t.N + t.T) * L * 256);
+  if (!extraHalfCand) t.extra = dalloc((size_t)t.E * L * 64);
   // (the pair in bf16 where every update takes it - evoformer.cuh, AF2_P16; not under an oracle, which reads it f32)
-  AF2_P16 = oracle.empty() && af2Pair16Ok(L);
+  {
+    struct KeepGuard {
+      size_t prev;
+      KeepGuard(size_t add) : prev(SHORT_PAIR_COLD_KEEP) { SHORT_PAIR_COLD_KEEP += add; }
+      ~KeepGuard() { SHORT_PAIR_COLD_KEEP = prev; }
+    } keepExtra(extraHalfCand ? (size_t)t.E * L * 64 * sizeof(float) : 0);
+    AF2_P16 = oracle.empty() && af2Pair16Ok(L);
+  }
+  if (extraHalfCand) {
+    t.extraHalfAlloc = AF2_P16;
+    t.extra = t.extraHalfAlloc ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)t.E * L * 64))
+                               : dalloc((size_t)t.E * L * 64);
+  }
   t.pair = AF2_P16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pairs * 128)) : dalloc(pairs * 128);
   t.pairMask = dalloc(pairs);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
@@ -776,10 +813,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto tf = std::chrono::steady_clock::now();
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
-  auto extra16Base = [&](bool check) {
-    return lfmath::allowApprox() && FAST && !check && !dropout.enabled && !AF2_TIGHT &&
-           AF2_P16 && extra90::on() && bf16Kernels() && t.E > 0 && L >= 64;
-  };
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
@@ -799,7 +832,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
     // (with --approx alone: held in bf16 the default fold's output changes, and its time does not)
-    extra90::EXTRA16 = extra16Base(check) && !t.extraZeros && t.extraOnes;
+    extra90::EXTRA16 = extra16Base(check, AF2_TIGHT, AF2_P16) && !t.extraZeros && t.extraOnes;
     if (extra90::EXTRA16) {
       if (t.extra16Direct) {
         t.extra16 = t.extra;
@@ -1108,6 +1141,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // accumulators. An oracle, --frames and the embeddings, written as the passes run, take f32 accumulators from the start.)
   fl90::resetJobPvHacc();
   fl90::PV_HACC_HOLD = !oracle.empty() || writeFrames || saveEmbeddings;
+#if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
+  af2opm89::prepareModel();
+#endif
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
@@ -1120,7 +1156,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
     if (dropout.enabled) af2drop::probe(out, pass, extra, main, tmpl);
 #endif
-    embed(t, pass, prevRow, prevPair, prevPos, extra16Base(check));
+    embed(t, pass, prevRow, prevPair, prevPos, extra16Base(check, AF2_TIGHT, AF2_P16));
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
@@ -1470,9 +1506,21 @@ static int foldMain(int argc, char** argv) {
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
       SHARED_NESTED.push_back(p);
+#if LF_AF2_PAIRFUSE80
+    if (!fp8Tensor() && af2pf80::onToutGin()) {
+      SHARED_FAMILIES.push_back("ftriab.");
+      for (const char* outer : { "tmpl.", "mtmpl." }) SHARED_NESTED.push_back({ outer, "ftriab." });
+      SHARED_NESTED.push_back({ "ftri.", "ftriab." });
+      SHARED_NESTED.push_back({ "ftri.", "fatt." });
+      SHARED_NESTED.push_back({ "ftri.", "fbias." });
+    }
+#endif
   }
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
   M.upload(0);
+#if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
+  af2opm89::prepareModel();
+#endif
   if (!warmShape.empty()) {
     int wl = 0, wn = 1, we = 1, wt = 0;
     if (sscanf(warmShape.c_str(), "%d,%d,%d,%d", &wl, &wn, &we, &wt) < 1 || wl < 1) { fprintf(stderr, "--warm=L,N,E,T\n"); return 1; }

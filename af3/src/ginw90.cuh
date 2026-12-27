@@ -45,6 +45,9 @@ inline unsigned long long* ginVerifyBuf() {
   }
   return lf_stats::VCNT;
 }
+#ifndef LF_GINW90_V_STMATRIX
+#define LF_GINW90_V_STMATRIX 1
+#endif
 #ifndef LF_GIN_KTAIL
 #define LF_GIN_KTAIL 1
 #endif
@@ -146,6 +149,34 @@ GW90_DEVI void tma_wait_all() { asm volatile("cp.async.bulk.wait_group.read 0;\n
 GW90_DEVI void stsm_x4(uint32_t a, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
   asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(a), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
 }
+// PACK V needs keys 0,1,8,9,2,3,10,11,... in each 16B vector. Map physical
+// accumulator rows g and g+8 to one such pair. Reverse odd pairs so Q/K/G
+// still span all eight bank groups. Q/K/G and bias use the logical row.
+GW90_DEVI int packRow(int r) {
+  return (r & ~9) | ((r & 1) << 3) | ((r ^ (r >> 3)) & 1);
+}
+// Inverse of packRow for staging the normalized input.
+GW90_DEVI int packSlot(int r) {
+  return (r & ~9) | ((r >> 3) & 1) | (((r << 3) ^ r) & 8);
+}
+#if LF_GINW90_V_STMATRIX
+GW90_DEVI uint32_t packV(const float* a, float scale, int g) {
+  const uint32_t lo = cvt_e4x2(a[0] * scale, a[1] * scale);
+  const uint32_t hi = cvt_e4x2(a[2] * scale, a[3] * scale);
+  // [A0,A1,B0,B1] -> [A0,B0,A1,B1] (B first on odd g).
+  return __byte_perm(lo | (hi << 16), 0u, (g & 1) ? 0x1302u : 0x3120u);
+}
+GW90_DEVI void storeV(uint32_t sb, int wiw, int lane, const uint32_t* v) {
+  // Address lane 8*j + d selects channel 8*j + d in each 32-channel head.
+  const uint32_t at = sb + lane * 64u + ((wiw ^ ((lane >> 1) & 3)) << 4);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t* x = v + 4 * h;
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                 :: "r"(at + h * 2048u), "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]) : "memory");
+  }
+}
+#endif
 GW90_DEVI void bulk_store(uint64_t d, uint32_t s, uint32_t bytes) {
   asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n" :: "l"(d), "r"(s), "r"(bytes) : "memory");
 }
@@ -866,6 +897,7 @@ static_assert(smemBytes8_256<320>() <= 232448 && smemBytes8_256<384>() <= 232448
 template <int C, bool K8Q8, bool PP = false, bool PACK = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
   constexpr int KC = CP / 128;          // 3 or 4 slabs of [128][128] e4m3 (16 KB each)
   constexpr int NSL64 = C / 64;         // 5, 6, 7, or 8
@@ -948,8 +980,10 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
         const size_t qq = base + u4 + sg;
         size_t src = p.q0 + qq;
         bool ok = qq < p.rows;
+        // Rows four apart use opposite bank halves in each 16-lane STS.64.
+        const int key = 4 * sg + u4 / 4;
         if constexpr (PACK) {
-          const unsigned tok = kt * 64u + 16u * wiw + u4 + sg;
+          const unsigned tok = V_STM ? kt * 64u + 16u * wiw + key : kt * 64u + 16u * wiw + u4 + sg;
           ok = tok < n && prow < n;
           src = p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok;
         } else if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
@@ -974,7 +1008,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
         const float mean = s * (1.f / C);
         const float r = rsqrtf(fmaxf(ss * (1.f / C) - mean * mean, 0.f) + 1e-5f);
         const float nmr = -mean * r;
-        const uint32_t trow = (uint32_t)(64 * cw + 16 * wiw + u4 + sg);
+        const uint32_t trow = V_STM ? 64 * cw + 16 * wiw + packSlot(key) : 64 * cw + 16 * wiw + u4 + sg;
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl) {
           const int ch = sl * 64 + (slane << 3);
@@ -1058,7 +1092,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 
     auto epilogue256 = [&](float (&acc)[128], int b) {
       fence_regs(acc);
-      const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
+      const int mtx = lane >> 3;
+      const int srow = V_STM ? 16 * wiw + packRow(lane & 15) : 16 * wiw + (lane & 7) + 8 * (mtx & 1);
       const uint32_t sw128 = (uint32_t)(srow & 7);
       const uint32_t sw64  = (uint32_t)((srow >> 1) & 3);
 #pragma unroll
@@ -1122,10 +1157,17 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
+#if LF_GINW90_V_STMATRIX
+            v8[c] = packV(acc + 4 * cc, invV, g);
+#else
             v8[c] = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
+#endif
           }
           if (elect) { tma_wait_read1(); }
           named_bar_sync(bar, 128);
+#if LF_GINW90_V_STMATRIX
+          storeV(sb_u, wiw, lane, v8);
+#else
           const uint32_t kOff = (uint32_t)(16 * wiw + 4 * (g >> 1));
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
@@ -1134,6 +1176,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
             const uint32_t chan = (uint32_t)(8 * (c & 3) + 2 * q + (g & 1));
             asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(sb_u + (uint32_t)(c >> 2) * 2048u + chan * 64u + (kOff ^ (((chan >> 1) & 3u) << 4))), "r"(u) : "memory");
           }
+#endif
           fence_proxy_async();
           named_bar_sync(bar, 128);
           if (elect) {
@@ -1176,7 +1219,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
         unsigned qa, qb_;
         if constexpr (PACK) {
-          qa = prow; qb_ = kt * 64u + 16u * wiw + g + 8u * rr;
+          qa = prow;
+          qb_ = V_STM ? kt * 64u + 16u * wiw + packRow(g + 8 * rr) : kt * 64u + 16u * wiw + g + 8u * rr;
           if (qb_ >= n || qa >= n) { continue; }
         } else {
           if (row >= p.rows) { continue; }

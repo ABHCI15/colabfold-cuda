@@ -1704,6 +1704,10 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC, bool m8 = f
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triout12host.cuh"
 #endif
+#include "triwide_ada.h"      // (wide-pair Ada sm_89 --approx FP8 triIn & triOut)
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#include "triwide_ada_host.cuh"
+#endif
 #ifndef LF_TC5_WIDE
 #define LF_TC5_WIDE 1
 #endif
@@ -1764,6 +1768,13 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
         mx8to12::run<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                std::is_same_v<TP, __nv_bfloat16> &&
+                (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>))
+    if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
+        triwa::runOut<C, T2>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
 #endif
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES
@@ -2012,8 +2023,12 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (!smallSetsCard()) return false;
   const size_t nb64 = (plane + 63) / 64;
+#ifndef LF_AF2_TRI_IN_SETS90
+#define LF_AF2_TRI_IN_SETS90 1
+#endif
+  // AF2 supplies the bias. On Hopper use just the four-set, one-block-per-SM form.
+  if (!smallSetsCard() && !(LF_AF2_TRI_IN_SETS90 && bias && ccOf() == 90 && nb64 <= (size_t)sms)) return false;
   const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
   const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
 #define TRI_IN_SETS(RW, SETS, smem, nb) \
@@ -2028,7 +2043,7 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
       triInSK<128, RW, SETS, B, PT, false><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
     })
   if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
-  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
+  if (smallSetsCard() && nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
 #undef TRI_IN_SETS
   return false;
 }

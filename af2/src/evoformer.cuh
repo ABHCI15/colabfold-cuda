@@ -20,6 +20,7 @@
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
+#include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -28,6 +29,7 @@ struct Trunk {
   float* extra;                 // [E, L, 64]
   float* extra16 = nullptr;     // BF16 extra MSA while extra blocks run (extra90::EXTRA16), else null
   bool extra16Direct = false;   // extraEmbedBf16K wrote BF16 straight into extra (reused by rest() & graph capture)
+  bool extraHalfAlloc = false;  // t.extra allocated at BF16 size (only valid when every pass is extraZeros or extra16Direct)
   float* pair;                  // [L, L, 128]
   const float* msaMask;         // [N, L]
   const float* extraMask;       // [E, L]
@@ -345,6 +347,7 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1),
         reinterpret_cast<__nv_bfloat16*>(t.extra), erows);
     } else {
+      if (t.extraHalfAlloc) { fprintf(stderr, "af2: FP32 extra embed into BF16-sized t.extra\n"); lfExit(1); }
       extraEmbedK<<<blocks(erows * 64), 256, 0, STREAM>>>(
         Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
         P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1), t.extra, erows);
@@ -436,12 +439,13 @@ __global__ void scaleVColumnsK(const half* __restrict__ w, half* __restrict__ ou
 }
 inline const half* scaledV(const half* w, int C, int Wp, float s) {
   if (s == 1.f) return w;
-  static LF_TLS std::map<const half*, half*> made;
-  auto it = made.find(w);
+  static LF_TLS std::map<std::pair<const half*, float>, half*> made;      // (the scale goes by length: one process folds several)
+  const auto key = std::make_pair(w, s);
+  auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d = wpool<half>((size_t)C * 4 * Wp);
   scaleVColumnsK<<<blocks((size_t)C * 4 * Wp), 256, 0, STREAM>>>(w, d, C, Wp, s);
-  return made[w] = d;
+  return made[key] = d;
 }
 
 #if LF_AF2_QKVG90
@@ -503,6 +507,7 @@ inline float msaRowVScale(int L, int H, int D) {
 #if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
 #include "tc5af2attnhost.cuh"
 #endif
+#include "af2flash16_12host.cuh"
 // the MSA16 stack's row (NB false: the pair bias) and column (NB: none) attention, bf16 out, with the pair track's
 // speculative softmax (flashGrid2R's SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
 // (flash2RWideKeysFor: unless 48-key tiles pad n meaningfully less). A100, 1,000 residues, 508 rows: the row attention 914 -> 862 ms, the column 524 -> 511 (64 keys
@@ -556,6 +561,10 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
     fl90::runStrided<B16>(qkvg, b, stride, o, n, heads, rows, scale, outRowStride ? outRowStride : (size_t)n * W, outPosStride ? outPosStride : W, irs, ips);
     return;
   }
+#if LF_AF2_FLASH16_12
+  if (af2flash16::runMsa<NB>(qkvg, bias, stride, o, n, heads, rows, scale, rowStride, posStride, outRowStride, outPosStride))
+    return;
+#endif
   if (!NB && flash2RWideKeysFor(n))
     flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
   else
@@ -679,6 +688,9 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
 #define LF_AF2_EXTRA_D16_MINL 513
 #endif
 
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+#include "af2_msa_ada_host.cuh"
+#endif
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                             const float* msaMask, const unsigned char* keep) {
   auto add = [&](auto project) {
@@ -783,9 +795,21 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             return;
           }
         }
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+        if (emitLn && !keep) {
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+          bool didTrans = false;
+          if (af2_msa_ada::runRowAttn(xn8, bias, stride, R, blk, w, P(R + "/attention/output_b", blk), m16,
+                                      P(ln + "/scale", blk), P(ln + "/offset", blk), xn2,
+                                      L, rowsN, rows, t.msaLive, t.msaOnes, keep != nullptr, didTrans)) {
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, didTrans };
+            return;
+          }
+        }
+#endif
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
-        msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
+        msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? std::string("/qkvg") : "/qkvg.vs" + std::to_string(-ilogbf(vs))), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
         if (!t.msaOnes) {
           half* oh = scratch<half>("fatt.o", rows * Wp);
           flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
@@ -1014,17 +1038,47 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         const f8m::W& wo8 = f8m::weight(A + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
         uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colfp8_90::colPackBytes(L, rowsN));
         uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
-        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         const float* outBias = P(A + "/attention/output_b", blk);
         const float* trLnS = P(ln + "/scale", blk);
         const float* trLnO = P(ln + "/offset", blk);
-        if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows)) {
+#if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
+        const coltr90::E8Plan e8Plan = coltr90::prepareE8(o8, wo8, outBias, m16, live, S + "msa_transition", blk);
+        const bool tryFused = e8Plan.ok;
+#else
+        constexpr bool tryFused = false;
+#endif
+        F8* xt = tryFused ? nullptr : scratch<F8>(F8_TR_LN, rows * C);
+        if (colfp8_90::canRun(xn8, wq8.wt, wo8.wt, colBuf, o8, outBias, m16, xt, trLnS, trLnO, L, rowsN, rows, tryFused)) {
           colfp8_90::runColAttn(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
+#if LF_AF2_COLTR90 && LF_AF2_COLTR90_E8
+          if (tryFused && coltr90::runE8(e8Plan, o8, wo8, wo8.inv / rowfp8_90::OUT_E8_SCALE, outBias, m16, live, S + "msa_transition", blk)) {
+            transitionDone = true;
+            return;
+          }
+#endif
+          if (!xt) xt = scratch<F8>(F8_TR_LN, rows * C);
           rowfp8_90::runOutLn(o8, wo8, outBias, m16, trLnS, trLnO, xt, live);
           EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
           return;
         }
       }
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+      if (em == xn8 && xnTrans) {
+        bool adaTrDone = false;
+        F8* adaXt = nullptr;
+        if (af2_msa_ada::runColAttn(xn8, xnTrans, A, S + "msa_transition", blk, w,
+                                    P(A + "/attention/output_b", blk), m16,
+                                    P(ln + "/scale", blk), P(ln + "/offset", blk),
+                                    L, rowsN, rows, live, t.msaOnes, emit, adaTrDone, adaXt)) {
+          if (adaTrDone) {
+            transitionDone = true;
+            return;
+          }
+          EMITTED_LN = EmittedLn{ ln, blk, msa, adaXt, live };
+          return;
+        }
+      }
+#endif
       if (em != xn8 || xnTrans)
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
@@ -1321,6 +1375,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                      P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                      PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                      P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+      return;
+#endif
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+    if (msa16F8 &&
+        af2_msa_ada::runTransition(T + "#" + std::to_string(blk), x, emittedF8, rows, I,
+                                   P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                   PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                   P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
       return;
 #endif
     if (msa16F8 &&
@@ -2070,6 +2132,7 @@ __global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict
 template <int WARPS, int JB> constexpr size_t opmUpdate1Smem() { return (size_t)32 * 136 * 2 + (size_t)16 * WARPS * 40 * 2 + (size_t)WARPS * 16 * 68 * 4; }
 constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 columns a block: level at 68, 261 and 522 residues)
 #include "af2opm12host.cuh"  // (Blackwell: single-kernel fused MXFP8 deep OPM, 128 < S <= 1024, LF_AF2_OPM12)
+#include "af2_opm_ada_host.cuh"  // (Ada sm_89: single-kernel fused FP8 deep OPM, S > 128, LF_AF2_OPM_ADA)
 
 inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
                              const float* msaMask, bool last = true) {
@@ -2351,6 +2414,12 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
                           norm, t.pair, L, rowsN, O))
       return;
 #endif
+#if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
+    if (af2opm89::runHost(Op + "#" + std::to_string(blk), lt, rt,
+                          PH(Op + "/output_w", blk), P(Op + "/output_b", blk),
+                          norm, t.pair, L, rowsN, O))
+      return;
+#endif
     half* Pm = scratch<half>("fopm.P", (size_t)Bi * per);
     // FP8 where the card has FP8 tensor instructions (fp8Tensor): both operands e4m3 over the rows padded to 16. From
     // Ampere on the output projection reads the product in place (opmOutK). RTX PRO 6000, 1,000 residues at 508 + 5,120
@@ -2576,8 +2645,9 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
   releaseScratch({ "trib." });
 }
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
-#define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
+#define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf" }
 #include "af2triout12host.cuh" // (Blackwell: 4-CTA/SM NC=32 VST C=128 triangleOut with AF2 bias, LF_AF2_TRIOUT12)
+#include "af2_pairfuse80host.cuh" // (Non-Hopper sm_80/86/87/89/120/121: C=128 4-boundary pairformer fusion, LF_AF2_PAIRFUSE80)
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -2586,7 +2656,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   if (FAST && shortPair(pairs, C)) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
-      releaseScratch({ "ftri." });
+      releaseScratch({ "ftri.", "ftriab." });
       needF32Pair("af2 blocked triangle");
       if (C == 128 && af2Wide128() && L >= AF2_WIDE_L &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
@@ -2699,23 +2769,54 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       }
       return;
     }
+#if LF_AF2_PAIRFUSE80
+    const bool splitAb = !fp8Tensor() && af2pf80::onToutGin();
+    __nv_bfloat16* a = scratch<__nv_bfloat16>(splitAb ? "ftriab.abf" : "ftri.abf", plane * C);
+    __nv_bfloat16* b = scratch<__nv_bfloat16>(splitAb ? "ftriab.bbf" : "ftri.bbf", plane * C);
+#else
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
+#endif
     half* t2 = scratch<half>("ftri.t2", plane * C);
+#if LF_AF2_PAIRFUSE80
+    const bool skipTin80 = !outgoing && af2pf80::FUSE_TIN.done &&
+                           af2pf80::FUSE_TIN.a == a && af2pf80::FUSE_TIN.b == b &&
+                           af2pf80::FUSE_TIN.t2 == t2 && af2pf80::FUSE_TIN.np == Lp &&
+                           af2pf80::FUSE_TIN.cs == plane;
+    if (skipTin80) af2pf80::FUSE_TIN = {};
+#else
+    constexpr bool skipTin80 = false;
+#endif
     const size_t smem = triIn256Smem<__nv_bfloat16>(128, 8);
-    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias))
-    WITH_PAIR_T(
-      static LF_TLS bool attr = false;
-      if (!attr) { smemAttr((triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2>), (int)smem); attr = true; }
-      triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2><<<(unsigned)((plane + 127) / 128), 128, smem, STREAM>>>(
-        pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias));
+    if (!skipTin80) {
+      if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias))
+      WITH_PAIR_T(
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr((triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2>), (int)smem); attr = true; }
+        triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2><<<(unsigned)((plane + 127) / 128), 128, smem, STREAM>>>(
+          pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias));
+    }
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+#if LF_AF2_PAIRFUSE80
+    bool outFused80 = false;
+    if (dst == pair && outgoing && af2pf80::FUSE_TIN.want)
+      outFused80 = af2pf80::runToutTin(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                       PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk),
+                                       t2, dst, a, b, L, Lp, plane);
+    else if (dst == pair && !outgoing && af2pf80::FUSE_GIN.want)
+      outFused80 = af2pf80::runToutGin(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                       PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk),
+                                       t2, dst, L, Lp, plane);
+    if (!outFused80)
+#endif
+    {
 #if LF_AF2_TRIOUT12
     if (!af2triout12::run(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                           PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk)))
 #endif
     triangleOutRun<128, 4, __nv_bfloat16>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                           PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
+    }
     return;
   }
   if (FAST && C == 64 && fitsSmem(std::max(triIn256Smem<half>(64, 8), triangleOutSmem<64, 4, float, 32, float>()))) {
@@ -2747,7 +2848,13 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
     int Lp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
+#if LF_AF2_PAIRFUSE80
+    const bool splitAb = !fp8Tensor() && af2pf80::onToutGin();
+    __nv_bfloat16* a = scratch<__nv_bfloat16>(splitAb ? "ftriab.abf" : "ftri.abf", plane * C);
+    __nv_bfloat16* b = scratch<__nv_bfloat16>(splitAb ? "ftriab.bbf" : "ftri.bbf", plane * C);
+#else
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
+#endif
     half* t2 = scratch<half>("ftri.t2", plane * C);
     if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
       triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
@@ -2984,9 +3091,17 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #else
   constexpr bool fusedRowGin = false, fusedColGin = false;
 #endif
+#if LF_AF2_PAIRFUSE80
+  const bool fusedRowGin80 = (C == 128) && !tr && af2pf80::FUSE_GIN.done && af2pf80::FUSE_GIN.n == L;
+  const bool fusedColGin80 = (C == 128) &&  tr && af2pf80::FUSE_GOUT_GIN.done && af2pf80::FUSE_GOUT_GIN.n == L;
+#else
+  constexpr bool fusedRowGin80 = false, fusedColGin80 = false;
+#endif
   int H = w.H, Wp = H * w.Dp;
   int stride = fusedRowGin ? tout90::FUSE_GIN.stride
              : fusedColGin ? gout90::FUSE_GIN.stride
+             : fusedRowGin80 ? af2pf80::FUSE_GIN.stride
+             : fusedColGin80 ? af2pf80::FUSE_GOUT_GIN.stride
              : (LF_AF2_PAIR_FUSE && C == 128 && PAIR16 && hopperKernels() ? af2GridBiasStride(L) : (L + 7) / 8 * 8);
   const float *lnS = P(A + "/query_norm/scale", blk), *lnO = P(A + "/query_norm/offset", blk);
   const float* ob = P(A + "/attention/output_b", blk);
@@ -2994,8 +3109,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   size_t biasN = (size_t)H * L * stride;
   half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
              : fusedColGin ? gout90::FUSE_GIN.bias
+             : fusedRowGin80 ? af2pf80::FUSE_GIN.bias
+             : fusedColGin80 ? af2pf80::FUSE_GOUT_GIN.bias
              : scratch<half>("fbias.bias", biasN);
-  if (!fusedRowGin && !fusedColGin) zeroTriangleBiasPadding(bias, H, L, stride);
+  if (!fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80) zeroTriangleBiasPadding(bias, H, L, stride);
   const float* mask = pairOnes ? nullptr : pairMask;
   float scale = 1.f / sqrtf((float)w.D);
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection
@@ -3004,9 +3121,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
-  const bool useAf2Grid12 = !fusedRowGin && !fusedColGin && !FLASH_QHI &&
+  const bool pf80Block12 = fusedRowGin80 || fusedColGin80 ||
+                           (C == 128 && !tr && dst == pair && af2pf80::FUSE_GOUT_GIN.want) ||
+                           (C == 128 &&  tr && dst == pair && af2pf80::FUSE_TRANS.want);
+  const bool useAf2Grid12 = !fusedRowGin && !fusedColGin && !pf80Block12 && !FLASH_QHI &&
                             af2grid12::canUse(f8, PAIR16, C, Wp, w.Dp, mask != nullptr, dst == pair, H);
-  const bool useGo12F16 = !fusedRowGin && !fusedColGin && !FLASH_QHI && !useAf2Grid12 && !f8 && !f8m::on() &&
+  const bool useGo12F16 = !fusedRowGin && !fusedColGin && !pf80Block12 && !FLASH_QHI && !useAf2Grid12 && !f8 && !f8m::on() &&
                           go12::on() && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wp == 128 && w.Dp == 32 &&
                           !mask && dst == pair && fitsSmem(go12::gridOutGSmem());
 #else
@@ -3020,11 +3140,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s
   size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
-  if (fusedRowGin || fusedColGin ||
+  if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
+              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
     half* qkvg = fusedRowGin ? tout90::FUSE_GIN.out
                : fusedColGin ? gout90::FUSE_GIN.out
+               : fusedRowGin80 ? af2pf80::FUSE_GIN.out
+               : fusedColGin80 ? af2pf80::FUSE_GOUT_GIN.out
                : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form from L >= 512, or L >= 256 with coalesced af2grid12)
@@ -3080,6 +3202,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
       fl90::GATE_OUT.qb = w.qkvgBias;
       gout90::FUSE_GIN = {};
+#if LF_AF2_PAIRFUSE80
+    } else if (fusedRowGin80) {
+      af2pf80::FUSE_GIN = {};
+    } else if (fusedColGin80) {
+      af2pf80::FUSE_GOUT_GIN = {};
+#endif
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     } else if (tc5af2grid::tryOnePass<C>(A + "#" + std::to_string(blk), f8, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
                                          L, pairs, tr, Wb, bias, H, Wp, stride, kv8, vt8)) {
@@ -3103,6 +3231,9 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     else if (!mask && !FLASH_QHI && w.Dp == 32 && !fl90::GATE_OUT.in &&
              tc5af2attn::tryRow<half>(qkvg, bias, stride, o, L, H, (size_t)L, scale, 0, 0, 0, 0, 1.f)) {}
 #endif
+#if LF_AF2_FLASH16_12
+    else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, (size_t)L, scale)) {}
+#endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
     if (gout90::FUSE_GIN.want) {
       if (!tr && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && gridbias90::enabled()) {
@@ -3118,12 +3249,24 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (an f32 pair on sm_12x too: there cuBLASLt runs that GEMM's bias-and-accumulate epilogue as a second kernel over the
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
+#if LF_AF2_PAIRFUSE80
+    bool outFused80 = false;
+    if (C == 128 && !tr && !f8 && dst == pair && af2pf80::FUSE_GOUT_GIN.want)
+      outFused80 = af2pf80::runGoutGin(o, w.out, ob, dst, qkvg, bias, L, H, stride);
+    else if (C == 128 && tr && dst == pair && af2pf80::FUSE_TRANS.want)
+      outFused80 = af2pf80::runGoutTrans(o, w.out, ob, dst,
+                                         [&] { return transitionW1Tiles<true>(af2pf80::FUSE_TRANS.W1, 128, af2pf80::FUSE_TRANS.I, 16); },
+                                         L, 0, (size_t)L);
+    if (!outFused80)
+#endif
+    {
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     if (af2grid12::runOut(o, w.out, ob, dst, L, 0, pairs, tr)) {}
     else
 #endif
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst, false, pairs, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
+    }
     if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "af2 triangle attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
     fl90::GATE_OUT = fl90::GateOut{};
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
@@ -3200,7 +3343,17 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #endif
       flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
     }
+#if LF_AF2_FLASH16_12
+    else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, bc, scale)) {}
+#endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
+#if LF_AF2_PAIRFUSE80
+    if (C == 128 && tr && dst == pair && af2pf80::FUSE_TRANS.want &&
+        af2pf80::runGoutTrans(o, w.out, ob, dst,
+                              [&] { return transitionW1Tiles<true>(af2pf80::FUSE_TRANS.W1, 128, af2pf80::FUSE_TRANS.I, 16); },
+                              L, b0, bc)) {}
+    else
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     if (af2grid12::runOut(o, w.out, ob, dst, L, b0 * L, rows, tr)) {}
     else
@@ -3357,6 +3510,13 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
       }
       triFusedWeights(S + "triangle_multiplication_outgoing", b, 128);
       triFusedWeights(S + "triangle_multiplication_incoming", b, 128);
+#if LF_AF2_PAIRFUSE80
+      if (!fp8Tensor() && af2pf80::onToutTin()) {
+        triangleOutTiles(PH(S + "triangle_multiplication_outgoing/output_projection/weights", b), 128, 32);
+        if (af2pf80::onToutGin())
+          triangleOutTiles(PH(S + "triangle_multiplication_incoming/output_projection/weights", b), 128, 32);
+      }
+#endif
       paddedFeat2dWeight(P(S + "triangle_attention_starting_node/feat_2d_weights", b), 128, Ht);
       paddedFeat2dWeight(P(S + "triangle_attention_ending_node/feat_2d_weights", b), 128, Ht);
       attnWeights(S + "triangle_attention_starting_node/attention", b, 128);
@@ -3375,6 +3535,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
         triangleMultiplication(pair, mask, L, C, S, blk, site == af2drop::Outgoing, ones, dst);
       else {
         gout90::FUSE_TRANS.want = site == af2drop::Ending && gout90::FUSE_TRANS.W1;     // (the last update carries the transition - evoformerBlock)
+#if LF_AF2_PAIRFUSE80
+        af2pf80::FUSE_TRANS.want = site == af2drop::Ending && af2pf80::FUSE_TRANS.W1;
+#endif
         triangleAttention(pair, mask, L, C, S, blk, site == af2drop::Starting, ones, dst);
       }
     });
@@ -3396,9 +3559,23 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     }
   }
 #endif
+#if LF_AF2_PAIRFUSE80
+  const bool pf80Base = FAST && PAIR16 && C == 128 && !attentionFirst && !keep && !fp8Tensor() && af2pf80::on() &&
+                        !shortPair((size_t)L * L, 128);
+  if (pf80Base && af2pf80::onToutTin() && af2Wide128() && L >= AF2_WIDE_L && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+    const std::string Tin = S + "triangle_multiplication_incoming";
+    TriFused winW = triFusedWeights(Tin, blk, 128);
+    af2pf80::FUSE_TIN = { true, false, ones ? nullptr : mask,
+                          P(Tin + "/left_norm_input/scale", blk), P(Tin + "/left_norm_input/offset", blk),
+                          winW.wt, winW.bias, nullptr, nullptr, nullptr, L, 0, 0 };
+  }
+#endif
   update(af2drop::Outgoing);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
+#endif
+#if LF_AF2_PAIRFUSE80
+  if (!af2pf80::FUSE_TIN.done) af2pf80::FUSE_TIN = {};
 #endif
 #if LF_AF2_PAIR_FUSE
   const bool pairFuseOk = FAST && PAIR16 && C == 128 && ones && !attentionFirst && !keep && hopperKernels() &&
@@ -3425,9 +3602,31 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     }
   }
 #endif
+#if LF_AF2_PAIRFUSE80
+  if (pf80Base && af2pf80::onToutGin() && !fp8Attn() && gridFusedFits(128) && af2Wide128() && L >= AF2_WIDE_L &&
+      fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+    const std::string A0 = S + "triangle_attention_starting_node";
+    AttnW w0 = attnWeights(A0 + "/attention", blk, 128);
+    if (w0.H * w0.Dp == 128 && w0.H <= 16) {
+      const size_t pairs = (size_t)L * L;
+      const int stride = (L + 7) / 8 * 8;
+      const size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
+      if (roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
+                  {"fbias.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+        const half* Wb0 = paddedFeat2dWeight(P(A0 + "/feat_2d_weights", blk), 128, w0.H);
+        af2pf80::FUSE_GIN = { true, false, P(A0 + "/query_norm/scale", blk), P(A0 + "/query_norm/offset", blk),
+                              w0.qkvg, Wb0, w0.qkvgBias ? w0.qkvgBias + 384 : nullptr, nullptr, nullptr, L, w0.H, stride };
+      }
+    }
+  }
+#endif
   update(af2drop::Incoming);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
   tout90::FUSE_TIN16 = {};
+#endif
+#if LF_AF2_PAIRFUSE80
+  af2pf80::FUSE_TIN = {};
+  if (!af2pf80::FUSE_GIN.done) af2pf80::FUSE_GIN = {};
 #endif
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!attentionFirst) {
@@ -3448,11 +3647,31 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
       }
     }
 #endif
+#if LF_AF2_PAIRFUSE80
+    if (pf80Base && af2pf80::onGoutGin() && !fp8Attn() && gridFusedFits(128)) {
+      const std::string A1 = S + "triangle_attention_ending_node";
+      AttnW w1 = attnWeights(A1 + "/attention", blk, 128);
+      // (the row pass's output kernel fills the column pass's bias with its own head count)
+      if (w1.H * w1.Dp == 128 && w1.H <= 16 && w1.H == attnWeights(S + "triangle_attention_starting_node/attention", blk, 128).H) {
+        af2pf80::FUSE_GOUT_GIN = { true, false, true, P(A1 + "/query_norm/scale", blk), P(A1 + "/query_norm/offset", blk),
+                                   w1.qkvg, paddedFeat2dWeight(P(A1 + "/feat_2d_weights", blk), 128, w1.H),
+                                   w1.qkvgBias ? w1.qkvgBias + 384 : nullptr, nullptr, nullptr, L, 0, 0 };
+      }
+    }
+#endif
     update(af2drop::Starting);
     tout90::FUSE_GIN = {};
     gout90::FUSE_GIN.want = false;
+#if LF_AF2_PAIRFUSE80
+    af2pf80::FUSE_GIN = {};
+    af2pf80::FUSE_GOUT_GIN.want = false;
+    if (!af2pf80::FUSE_GOUT_GIN.done) af2pf80::FUSE_GOUT_GIN = {};
+#endif
     update(af2drop::Ending);
     gout90::FUSE_GIN = {};
+#if LF_AF2_PAIRFUSE80
+    af2pf80::FUSE_GOUT_GIN = {};
+#endif
   }
 }
 
@@ -3472,6 +3691,9 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
   t.msaLive = !extraStack && last && t.opmFirst ? std::max<size_t>(t.L, transitionChunk((int)dimW(S + "msa_transition/transition1/weights", 2))) : 0;
   if (t.opmFirst) { PAIR16 = AF2_P16; outerProductMean(t, S, blk, msa, rowsN, C, mask); PAIR16 = false; }
   if (!skipMsa) {
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+    if (!extraStack && blk == 0) af2_msa_ada::warm();
+#endif
     PAIR16 = AF2_P16;
     msaRowAttention(t, S, blk, msa, rowsN, C, H, D, mask, keep ? keep + (size_t)4 * t.L * 128 : nullptr);
     PAIR16 = false;
@@ -3492,12 +3714,28 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
     gout90::FUSE_TRANS = { false, false, true, 0, P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
                            P(trT + "/transition1/bias", blk), P(trT + "/transition2/bias", blk),
                            PH(trT + "/transition1/weights", blk), PH(trT + "/transition2/weights", blk) };
+#if LF_AF2_PAIRFUSE80
+  af2pf80::FUSE_TRANS = {};
+  const int trI = (int)dimW(trT + "/transition1/weights", 2);
+  if (FAST && PAIR16 && !keep && !fp8Tensor() && af2pf80::onGoutTrans() && !shortPair((size_t)t.L * t.L, 128) &&
+      gridFusedFits(128) && trI > 0 && (trI % 16) == 0)
+    af2pf80::FUSE_TRANS = { false, 0, P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
+                            PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
+                            PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trI };
+#endif
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);
   const size_t pairs = (size_t)t.L * t.L;
   const bool transDone = gout90::FUSE_TRANS.doneRows == pairs;
   if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "evoformerBlock: partial goutTrans90 fusion\n"); lfExit(1); }
   gout90::FUSE_TRANS = {};
-  if (!transDone) transition(t.pair, pairs, 128, trT, blk);
+#if LF_AF2_PAIRFUSE80
+  const bool transDone80 = af2pf80::FUSE_TRANS.doneRows == pairs;
+  if (af2pf80::FUSE_TRANS.doneRows && !transDone80) { fprintf(stderr, "evoformerBlock: partial af2GoutTrans80 fusion\n"); lfExit(1); }
+  af2pf80::FUSE_TRANS = {};
+#else
+  constexpr bool transDone80 = false;
+#endif
+  if (!transDone && !transDone80) transition(t.pair, pairs, 128, trT, blk);
   PAIR16 = false;
 }
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones
@@ -3520,5 +3758,8 @@ inline bool af2Pair16Ok(int L) {
     int I = (int)dimW(std::string(S) + "pair_transition/transition1/weights", 2);
     if (!fusedTransitionFits((size_t)L * L, 128, I)) return false;
   }
+#if LF_AF2_PAIRFUSE80
+  (void)af2pf80::ensureReady();
+#endif
   return true;
 }

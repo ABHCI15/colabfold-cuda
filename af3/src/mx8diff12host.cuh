@@ -82,10 +82,15 @@ inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const st
   static LF_TLS int asked = 0;      // (ready() loads kernels: not inside a capture)
   if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
       lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
-  if (!takesQkv16((int)rows, N, K)) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
+  const bool side = SCRATCH_NS != nullptr;
+  const Qkv16 takes = takesQkv16((int)rows, N, K, side);
+  if (takes == Qkv16::no) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
   asked = 1;
   if (!roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks, and the output product's 28)
-  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, STREAM);
+  // (kept for the process, asked before the step's other memory levers: only beside a quarter of the PHYSICAL card, not
+  //  the --memory budget's smaller card, so a tight budget never carves out a kept copy a later, longer job then lacks)
+  if (takes == Qkv16::roomy && !roomFor((cardBytes() + MEM_BALLAST) / 4)) return false;
+  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, side, STREAM);
 }
 #endif
 
@@ -107,9 +112,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   uint8_t* x8 = scratch<uint8_t>("dt.mx8x", (size_t)M * C);
   uint32_t* sfX = scratch<uint32_t>("dt.mx8sfx", (size_t)(C >> 7) * Mp);
   // 1) Exact FP16-F32 Q+K directly into qkvg[:, 0..2*Wd)
-  const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
-                  X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  bool qkDone = false;
+#if LF_DT_F16_SM12
+  qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);
+#endif
+  if (!qkDone) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
+                    X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
   // 2) MXFP8 V+G directly into qkvg[:, 2*Wd..4*Wd)
   fl90::PV_HACC_USED = true;
   quantF16(X, x8, sfX, M, Mp, C, ovf, STREAM);

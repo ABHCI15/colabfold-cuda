@@ -275,8 +275,8 @@ static int foldMain(int argc, char** argv) {
   if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || mg::WORLD > 1 || !affinityChain.empty())) {
     fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, --affinity, or multi-GPU\n"); return 1;
   }
-  if (embeddingsOnly && (!framesDir.empty() || saveDistogram)) {
-    fprintf(stderr, "--embeddings-only requires no frames and no distogram\n"); return 1;
+  if (embeddingsOnly && !framesDir.empty()) {
+    fprintf(stderr, "--embeddings-only requires no frames\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (fastAffinity && !serveDir.empty()) {
@@ -441,8 +441,20 @@ static int foldMain(int argc, char** argv) {
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   Trunk t{};
   if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+#if LF_GLU256_80
+  if (haveWeights && fast) glu256_80::prepare();
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) trans_wide_ada::prepareModel();
+#endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (haveWeights && fast) diff_ada_fp8::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
@@ -453,6 +465,7 @@ static int foldMain(int argc, char** argv) {
   };
   const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
+    LEVER_FLOOR = 0;      // (the confidence head of the input before this one leaves its own: KITE)
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
@@ -480,6 +493,14 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
+  if (fast) {
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    triwa::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    trans_wide_ada::prepareModel();
+#endif
+  }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
@@ -556,9 +577,18 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
+#if LF_FLASH80_64K
+    flash80_64k::warm();
+#endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
+#if LF_ADA384_ON
+    ada384::MODEL_ON = m == "opendde";
+#endif
+#if (LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16) && !LF_PAIR_FP16
+    ada::FP16IN_MODEL = m == "opendde";
+#endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
 #endif
@@ -582,6 +612,9 @@ static int foldMain(int argc, char** argv) {
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (fast) diff_ada_fp8::ensurePrepared();
+#endif
   // (the arithmetic it runs in and the --approx level: a kept log says which mode it timed, MAIZE)
   const bool eight = fp8Tensor() || fp8Asked90() || int8Asked();
   const std::string level = lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : "";
@@ -851,6 +884,7 @@ static int foldMain(int argc, char** argv) {
     printf("trunk: one for every seed on several GPUs, its MSA rows drawn from seed %llu's stream\n", (unsigned long long)seedList[0]);
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
+  double expandMs = 0, refineMs = 0;
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
@@ -875,7 +909,7 @@ static int foldMain(int argc, char** argv) {
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
     if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now();
-      diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
+      expandMs = refineMs = diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); bestPath.clear(); ranking.clear();
     }
     if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
@@ -1026,6 +1060,9 @@ static int foldMain(int argc, char** argv) {
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
       }
       if (!trunkGraph) {
+#if LF_GLU256_80
+        if (fast && t.C == 256) glu256_80::prepare();
+#endif
         cudaGraph_t g;
         pdlClearPack();
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
@@ -1124,9 +1161,9 @@ static int foldMain(int argc, char** argv) {
     }
     struct ContactReady { std::vector<float> contact; std::vector<std::string> text; };
     std::vector<float> contact;
-    std::future<ContactReady> contactFuture;
+    matrixjson::Task<ContactReady> contactFuture;
     struct WaitContact {
-      std::future<ContactReady>& f;
+      matrixjson::Task<ContactReady>& f;
       ~WaitContact() { if (f.valid()) f.wait(); }
     } waitContact{contactFuture};
     if (!sharded(t) && needContact) {
@@ -1134,7 +1171,7 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
+        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
@@ -1148,6 +1185,7 @@ static int foldMain(int argc, char** argv) {
     // ...and their text, the same in every sample's file: rendered once, on a thread beside the diffusion (each sample's
     // writer rendered its own, half of what the fold waited for after its last confidence head)
     std::shared_future<std::vector<std::string>> contactText;
+    struct JoinText { std::shared_future<std::vector<std::string>>& f; ~JoinText() { if (f.valid()) f.wait(); } } joinText{contactText};
     auto renderContacts = [&] {
       if (contactFuture.valid()) {
         ContactReady cr = contactFuture.get();
@@ -1159,7 +1197,7 @@ static int foldMain(int argc, char** argv) {
         }
       }
       if (detailContacts && !contact.empty() && !contactText.valid())
-        contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
+        contactText = matrixjson::spawn([&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
     if (!contactFuture.valid()) renderContacts();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
@@ -1211,12 +1249,20 @@ static int foldMain(int argc, char** argv) {
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
     int nD = t.n;
     std::vector<int> resAsym(M.i("batch.asymId"), M.i("batch.asymId") + t.n);
+    cudaEvent_t structuralTime[3] = {};
+    AtExit timeGuard{ [&] { for (auto ev : structuralTime) if (ev) cudaEventDestroy(ev); } };
     if (structural) {
       // (a large input's trunk scratch given back BEFORE the expansion, not after: its structural pair - ~2 tokens a
       // residue - takes two f32 [pairs, C] buffers of its own, 6.8 GB each at 1080 residues, which beside the trunk's
       // ordinary-path scratch ran out of a 40 GB card)
       releaseScratch();
-      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      // The refiner has its own nested stage marks. Time both intervals on the stream without draining it here.
+      for (auto& ev : structuralTime) CK(cudaEventCreate(&ev));
+      if (STAGES) stage(nullptr);
+      CK(cudaEventRecord(structuralTime[0], STREAM));
+      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), structuralTime[1]);
+      CK(cudaEventRecord(structuralTime[2], STREAM));
+      if (STAGES) STAGE_MS.clear();     // keep the refiner's marks out of the diffusion breakdown
       swapBatch();
       dS = st.single; dP = st.pair; dTf = st.targetFeat; dSeq = st.seqMask; nD = st.n;
       DIFF_EXTRA_BIAS = st.bias;     // (every diffusion transformer block reads it: diffusion.cuh)
@@ -1298,8 +1344,8 @@ static int foldMain(int argc, char** argv) {
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
     // (the input's atoms and chains, which the scores and the files read: template.pdb parsed while the GPU samples)
-    std::future<void> atomsRead;
-    if (!structural && !noConfidence) atomsRead = std::async(std::launch::async, [ids = chainNames()] { chainNames() = ids; foldAtoms(); });
+    matrixjson::Task<void> atomsRead;
+    if (!structural && !noConfidence) atomsRead = matrixjson::spawn([ids = chainNames()] { chainNames() = ids; foldAtoms(); });
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
@@ -1585,9 +1631,9 @@ static int foldMain(int argc, char** argv) {
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; };
     std::vector<std::unique_ptr<SampleDone>> done;
-    std::vector<std::future<void>> hostWork;
+    std::vector<matrixjson::Task<void>> hostWork;
     struct JoinHost {
-      std::vector<std::future<void>>& v;
+      std::vector<matrixjson::Task<void>>& v;
       ~JoinHost() { for (auto& w : v) if (w.valid()) w.wait(); }
     } joinHost{hostWork};
     static LF_TLS std::vector<ConfDeferred> confSlots;
@@ -1620,16 +1666,22 @@ static int foldMain(int argc, char** argv) {
     const FoldAtoms& inputAtoms = foldAtoms();                     // (built here, before any thread reads it)
     renderContacts();                // (a sharded pair's, read above; or the async contact result)
     // the clash and disorder terms need the coordinates alone: every sample's on a thread from here, beside the heads
-    std::vector<std::future<StructureScores>> scoring;
+    std::vector<matrixjson::Task<StructureScores>> scoring;
     if (!structural)                 // (OpenDDE's read the residues' atoms, gathered below)
       for (size_t k = 0; k < cn; ++k)
-        scoring.push_back(std::async(std::launch::async, [&xs, &inputAtoms, k, cn, atoms3] {
+        scoring.push_back(matrixjson::spawn([&xs, &inputAtoms, k, cn, atoms3] {
           return scoresfast::structureScoresFast(std::vector<float>(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3), inputAtoms, (int)cn);
         }));
     // (the files' atom order, every sample's the same: the first structure written gives it, and a later sample's two files then
     // need not wait for each other)
     auto orderOut = std::make_shared<std::promise<std::vector<size_t>>>();
     const std::shared_future<std::vector<size_t>> atomOrder = orderOut->get_future().share();
+    // (what every sample's files share, or can be told of them before a head has run: sampler.cuh's ConfidencesAhead)
+    const bool filesAhead = LF_HOST_TAIL && many && detail;
+    const size_t headGuess = filesAhead ? confidencesHeadGuess(inputAtoms.atoms, t.n, dense, detailContacts && !contact.empty()) : 0;
+    std::shared_future<std::vector<double>> maxContact;
+    if (many && !contact.empty()) maxContact = matrixjson::spawn([&contact, n = t.n] { return confidencesMaxContact(contact, n); }).share();
+    struct JoinMax { std::shared_future<std::vector<double>>& f; ~JoinMax() { if (f.valid()) f.wait(); } } joinMax{maxContact};
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     struct ConfStateReset { ~ConfStateReset() { CONF_DEFER = nullptr; CONF_REUSE = false; CONF_HELD = false; } } confStateReset;
     ConfDeferred* lastDeferSlot = nullptr;
@@ -1746,40 +1798,21 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
-                                                         scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
+                                                         scoresLater = structural ? matrixjson::Task<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
         struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         try {
+          auto scores = std::move(scoresLater);     // (waited for in here, however this ends)
           chainNames() = ids;  // The writer thread has its own chain labels.
-          // (the PAE's text beside the structure's file)
-          std::future<std::vector<std::string>> paeText;
-          std::future<void> structure;
-          if (slot) {
-            confidenceFinishPlddt(*slot, dp->ck);
-            if (many) {
-              if (detail && dp->path != "/dev/null")
-                paeText = std::async(std::launch::async, [slot, n] { return matrixText2(confidencePae(*slot), n); });
-              structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
-                FailMode sfm(failThrows);
-                try {
-                  chainNames() = ids;
-                  auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-                  if (myOrder) myOrder->set_value(std::move(order));
-                } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
-              });
-            }
-            confidenceFinishPairs(*slot, dp->ck);
-          } else if (many && detail && dp->path != "/dev/null") {
-            paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
-          }
-          // AF3's clash and disorder terms, this sample's
-          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
-          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-          if (!many) return;
-          if (!structure.valid()) {
-            structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
+          // (the structure's file and the confidences' beside each other and the scores, each from the moment what it reads of
+          // the head is on the host)
+          const bool files = many && dp->path != "/dev/null";
+          ConfidencesAhead ahead;
+          matrixjson::Task<void> structure, confidences;
+          auto writeFiles = [&] {
+            structure = matrixjson::spawn([dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
               FailMode sfm(failThrows);
               try {
                 chainNames() = ids;
@@ -1787,12 +1820,29 @@ static int foldMain(int argc, char** argv) {
                 if (myOrder) myOrder->set_value(std::move(order));
               } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
             });
-          }
-          if (dp->path != "/dev/null")
-            writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                             contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
-                             dp->ck.ptmRna, detail, detailContacts);
+            if (!files || !detail) return;
+            confidences = matrixjson::spawn([&, dp, slot, n, dense, failThrows] {
+              FailMode sfm(failThrows);
+              chainNames() = ids;
+              writeConfidencesFile(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, contact, contactText.valid() ? &contactText.get() : nullptr,
+                                   [&] { return matrixText2(slot ? confidencePae(*slot) : dp->ck.pae.data(), n); }, detailContacts, &ahead);
+            });
+          };
+          if (slot) {
+            if (files && filesAhead) confidencesAhead(ahead, dp->path, headGuess, n, contactText.valid() ? &contactText.get() : nullptr);
+            confidenceFinishPlddt(*slot, dp->ck);
+            if (many) writeFiles();
+            confidenceFinishPairs(*slot, dp->ck);
+          } else if (many) writeFiles();
+          // AF3's clash and disorder terms, this sample's
+          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
+          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+          if (!many) return;
+          if (files)
+            writeConfidencesSummary(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                                    dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered, dp->ck.ptmRna,
+                                    maxContact.valid() ? &maxContact.get() : nullptr);
+          if (confidences.valid()) confidences.get();
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
@@ -1866,7 +1916,12 @@ static int foldMain(int argc, char** argv) {
       conf = std::move(kept->conf); x = std::move(kept->x); bestContact = std::move(kept->contact); bestPath = kept->path;
       affinityX = std::move(kept->affX); affinityIptm = kept->affIptm;
     }
-    if (structural) freeStructural();
+    if (structural) {
+      freeStructural();
+      float elapsed;
+      CK(cudaEventElapsedTime(&elapsed, structuralTime[0], structuralTime[1])); expandMs += elapsed;
+      CK(cudaEventElapsedTime(&elapsed, structuralTime[1], structuralTime[2])); refineMs += elapsed;
+    }
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
@@ -1919,6 +1974,7 @@ static int foldMain(int argc, char** argv) {
       if (conf.ptmRna == conf.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", conf.ptmRna);
       printf("mean pLDDT %.2f  pTM %.4f%s%s%s\n", conf.meanPlddt, conf.ptm, ip, staged ? "" : "  -> ", staged ? "" : out.c_str());
     }
+    if (structural) printf("structural: expand %.1f ms, refine %.1f ms\n", expandMs, refineMs);
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
@@ -2101,8 +2157,8 @@ static int foldMain(int argc, char** argv) {
       if (loadPairPath.empty() != loadSinglePath.empty()) { fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1; }
       if (!loadPairPath.empty() && (saveEmbeddings || embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings, --embeddings-only, or --affinity\n"); return 1; }
       if (pairFp32 && !embeddingsOnly) { fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1; }
-      if (embeddingsOnly && (!framesDir.empty() || saveDistogram || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
-        fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/distogram/affinity\n"); return 1;
+      if (embeddingsOnly && (!framesDir.empty() || !affinityChain.empty() || outStem(out) == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
+        fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/affinity\n"); return 1;
       }
       if (saveEmbeddings && outStem(out) == "/dev/null") {
         fprintf(stderr, "--save-embeddings requires an output path\n"); return 1;

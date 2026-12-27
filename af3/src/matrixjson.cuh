@@ -2,11 +2,27 @@
 #include <charconv>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
+
+// 1: a fold's host work (its samples' scores and files) runs on threads that are started once and sleep between folds,
+// and a confidences file's known half is written while its sample's head still runs (sampler.cuh). 0: a thread a task.
+// The files are the same bytes either way. From opus-55-opt-h100 (its host tail; the overlap SanggeunParrk's #316).
+#ifndef LF_HOST_TAIL
+#define LF_HOST_TAIL 1
+#endif
 
 // The confidence files use fixed two-place decimals. Store the separator
 // with each field so every common value needs one seven-byte copy.
@@ -93,31 +109,127 @@ inline int hostThreads(size_t work, size_t grain) {
   static const size_t cap = (size_t)std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / 2));
   return on ? (int)std::max<size_t>(1, std::min(cap, work / grain)) : 1;
 }
-// (fn(k, i0, i1) over [0, n) cut into `parts` ranges: range k on its own thread, range 0 on the caller; all joined)
+// A thread's start is ~100 us in this process, and a fold's last host work - on its clock - started ten to forty of them.
+// These are woken instead. A task is queued only when a sleeping worker is left for it; else a new worker starts with it, and
+// past CAP the caller runs it itself - so a task that waits for another never waits for a worker. Host work only: no launch,
+// no scratch<>() (a task may wait for an event)
+struct HostPool {
+  std::mutex m;
+  std::condition_variable cv;
+  std::deque<std::function<void()>> q;
+  int idle = 0, threads = 0;
+  static constexpr int CAP = 64;
+  void loop() {
+    std::unique_lock<std::mutex> lk(m);
+    for (;;) {
+      ++idle;
+      cv.wait(lk, [&] { return !q.empty(); });
+      --idle;
+      std::function<void()> f = std::move(q.front());
+      q.pop_front();
+      lk.unlock();
+      f();
+      f = nullptr;
+      lk.lock();
+    }
+  }
+  // true: a worker has f. false: none is free and no more may start - the caller runs it
+  bool give(const std::function<void()>& f) {
+    std::unique_lock<std::mutex> lk(m);
+    if (idle > (int)q.size()) { q.push_back(f); lk.unlock(); cv.notify_one(); return true; }
+    if (threads >= CAP) return false;
+    ++threads;
+    lk.unlock();
+    try { std::thread([this, g = std::function<void()>(f)]() mutable { g(); g = nullptr; loop(); }).detach(); }
+    catch (...) { std::lock_guard<std::mutex> g(m); --threads; return false; }
+    return true;
+  }
+};
+// (never destroyed: its workers sleep on it. One a PROCESS: a fork()ed child - multigpu.cuh's ranks - has a copy of the
+// parent's pool and none of its threads; it starts its own on first use and never touches the copy, whose mutex may have
+// been held at the fork)
+inline HostPool& hostPool() {
+  struct Owned { HostPool pool; long pid = 0; };
+  static std::atomic<Owned*> cur{nullptr};
+  const long me = (long)getpid();
+  Owned* o = cur.load(std::memory_order_acquire);
+  for (;;) {
+    if (o && o->pid == me) return o->pool;
+    Owned* fresh = new Owned;
+    fresh->pid = me;
+    if (cur.compare_exchange_strong(o, fresh, std::memory_order_acq_rel)) return fresh->pool;
+    delete fresh;        // (another thread of this process was first: o is its pool now)
+  }
+}
+// a pool task's future that waits for it when it goes, as std::async's does: a scope left by an exception still waits for the
+// tasks that read its locals (declare it after them; .share() gives that up)
+template <class R>
+struct Task : std::future<R> {
+  Task() = default;
+  Task(std::future<R>&& f) noexcept : std::future<R>(std::move(f)) {}
+  Task(Task&&) = default;
+  Task& operator=(Task&& o) { if (this != &o) { join(); std::future<R>::operator=(std::move(o)); } return *this; }
+  ~Task() { join(); }
+  void join() { if (this->valid()) this->wait(); }
+};
+// std::async(std::launch::async, f) on a worker
+template <class F>
+inline auto spawn(F&& f) -> Task<decltype(f())> {
+#if LF_HOST_TAIL
+  using R = decltype(f());
+  auto task = std::make_shared<std::packaged_task<R()>>(std::forward<F>(f));
+  std::function<void()> run = [task] { (*task)(); };      // (what f throws is kept for get(). Made BEFORE done, which would
+  Task<R> done(task->get_future());                       //  wait for ever if making it threw)
+  bool given = false;
+  try { given = hostPool().give(run); } catch (...) {}
+  if (!given) run();
+  return done;
+#else
+  return std::async(std::launch::async, std::forward<F>(f));
+#endif
+}
+// fn(k, i0, i1) over [0, n) cut into `parts` ranges, all done when this returns: taken one at a time by the caller and up to
+// parts - 1 workers, whoever is first. What a range throws is rethrown here, after every range taken has ended
 template <class Fn>
 inline void forRanges(int n, int parts, Fn&& fn) {
   parts = std::max(1, std::min(parts, std::max(n, 1)));
+#if LF_HOST_TAIL
+  if (parts == 1) { fn(0, 0, n); return; }
+  struct Job { std::atomic<int> next{0}, left{0}; std::mutex m; std::condition_variable cv; std::exception_ptr err; };
+  auto job = std::make_shared<Job>();
+  job->left.store(parts);
+  auto* fp = &fn;
+  std::function<void()> work = [job, fp, n, parts] {
+    for (;;) {
+      const int k = job->next.fetch_add(1);
+      if (k >= parts) return;
+      try { (*fp)(k, (int)((long long)n * k / parts), (int)((long long)n * (k + 1) / parts)); }
+      catch (...) { std::lock_guard<std::mutex> g(job->m); if (!job->err) job->err = std::current_exception(); }
+      if (job->left.fetch_sub(1) == 1) { std::lock_guard<std::mutex> g(job->m); job->cv.notify_all(); }
+    }
+  };
+  try { for (int k = 1; k < parts; ++k) if (!hostPool().give(work)) break; } catch (...) {}   // (no worker: the caller takes the ranges)
+  work();
+  { std::unique_lock<std::mutex> lk(job->m); job->cv.wait(lk, [&] { return job->left.load() == 0; }); }
+  if (job->err) std::rethrow_exception(job->err);
+#else
   std::vector<std::thread> th;
   th.reserve(parts - 1);
   for (int k = 1; k < parts; ++k) th.emplace_back([&fn, n, parts, k] { fn(k, (int)((long long)n * k / parts), (int)((long long)n * (k + 1) / parts)); });
   fn(0, 0, (int)((long long)n / parts));
   for (auto& t : th) t.join();
+#endif
 }
 inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
   if (n <= 0) return {"[]"};
   parts = std::max(1, std::min(parts, std::max(n, 1)));
   std::vector<std::string> piece(parts);
-  auto rows = [&](int k) {
-    const int i0 = (int)((long long)n * k / parts), i1 = (int)((long long)n * (k + 1) / parts);
+  forRanges(n, parts, [&](int k, int i0, int i1) {
     piece[k].reserve((size_t)(i1 - i0) * n * 7 + 16);
     if (k == 0) piece[k] += '[';
     appendRows(piece[k], values, n, i0, i1);
     if (k == parts - 1) piece[k] += ']';
-  };
-  std::vector<std::thread> th;
-  for (int k = 1; k < parts; ++k) th.emplace_back(rows, k);
-  rows(0);
-  for (auto& t : th) t.join();
+  });
   return piece;
 }
 }  // namespace matrixjson

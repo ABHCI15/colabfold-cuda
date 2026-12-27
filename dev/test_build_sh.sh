@@ -39,12 +39,21 @@ done
 [ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
 EOF
 chmod +x "$SB1/bin/g++"
+# The last quoted include can end at EOF. Its header is outside the featuriser glob.
+printf '#include "../tail.h"' > "$SB1/cpp/featurise/featurise.cpp"
+touch "$SB1/cpp/tail.h"
 err1="$SB1/stderr.txt"
 PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise 2>"$err1"
 if grep -q "nvcc" "$err1"; then
   echo "FAIL: CPU-only build.sh featurise emitted nvcc error: $(cat "$err1")" >&2
   exit 1
 fi
+
+stamp="$SB1/cpp/featurise/featurise.stamp"
+before="$(cat "$stamp")"
+echo '// edited' > "$SB1/cpp/tail.h"
+PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
+[ "$(cat "$stamp")" != "$before" ] || { echo "FAIL: missed final include without a newline" >&2; exit 1; }
 
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
 SB2="$TMP/sb2"
@@ -546,7 +555,8 @@ for i in {1..70}; do
   printf '#include "sibling%s.h"\n' "$i" >> "$SB4/left/first.h"
   touch "$SB4/left/sibling$i.h"
 done
-printf '#include "leaf.h"\n#include "link.h"\n' > "$SB4/left/sibling1.h"
+printf '#include "../right side/leaf.h"\n#include "link.h"\n' > "$SB4/left/sibling1.h"
+# The compiler looks up leaf.h beside left/link.h, not beside its target.
 printf '#include "leaf.h"\n#include "../left/first.h"\n' > "$SB4/right side/start.h"
 touch "$SB4/left/leaf.h" "$SB4/right side/leaf.h" "$SB4/left/unused.h"
 # Count just the sibling scans. A time threshold would depend on host load.
