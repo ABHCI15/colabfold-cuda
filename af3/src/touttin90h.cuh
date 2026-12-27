@@ -133,6 +133,11 @@ __device__ __forceinline__ void tt8Prod128E8(uint32_t (&acc)[32], const uint32_t
 #endif
 
 // PROD_MODE: the product bf16 (0), bf16 and its peak kept for the next call (1), e4m3 at *scalePtr (2)
+// (aozalevsky's #776 for WARP's kernel: a byte product fills half of its buffer, so A and B get an output buffer each and need no wait
+// between them, and the next tile's pair is asked for while the products run; --define=LF_TT8H_DBL_OUT=0 keeps one buffer)
+#ifndef LF_TT8H_DBL_OUT
+#define LF_TT8H_DBL_OUT 1
+#endif
 template <int PROD_MODE>
 __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8H p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -179,7 +184,8 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
   uint8_t* sP    = wgBase;
   uint8_t* sProd = wgBase + 16384;
   uint8_t* sOut  = wgBase + 32768;
-  const uint32_t uP = su(sP), uProd = su(sProd), uOut = su(sOut);
+  constexpr bool DBL_OUT = LF_TT8H_DBL_OUT && PROD_MODE == 2;
+  const uint32_t uP = su(sP), uProd = su(sProd), uOut = su(sOut), uOut0 = DBL_OUT ? uProd + 8192u : uOut;
 
   auto load3 = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
     asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
@@ -373,6 +379,9 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
       }
 
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      if constexpr (DBL_OUT) {   // the last tile's A and B have left both buffers before this tile fills them
+        if (issuer && k > 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+      }
       barSync(1 + wg);
       if (issuer) {
         store3(&p.mp, uP,        0,  i, j0);
@@ -412,12 +421,13 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
     // 6) Incoming Win 4x m64n128k32.f16.e4m3.e4m3 ping-pong -> sOut (8 KB)
     auto planes64H = [&](auto pcTag, const uint32_t* hacc) {
       constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
-      if constexpr (pc == 0) {
+      const uint32_t uOutBlk = blk == 0 ? uOut0 : uOut;
+      if constexpr (!DBL_OUT && pc == 0) {
         if (k > 0) {
           if (issuer) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
           barSync(1 + wg);
         }
-      } else if constexpr (pc == 4) {
+      } else if constexpr (!DBL_OUT && pc == 4) {
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
@@ -444,15 +454,15 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
       const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
       const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ ((ch >> 1) & 3u)) + 2048u * (uint32_t)(Gp & 1) + 256u * (uint32_t)n4;
       asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                   :: "r"(uOut + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                   :: "r"(uOutBlk + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
       if constexpr (pc == 3 || pc == 7) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          store3(&p.ma, uOut,         j0, i, 64 * blk);
-          store3(&p.mb, uOut + 4096u, j0, i, 64 * blk);
+          store3(&p.ma, uOutBlk,         j0, i, 64 * blk);
+          store3(&p.mb, uOutBlk + 4096u, j0, i, 64 * blk);
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-          if constexpr (pc == 3) {
+          if constexpr (!DBL_OUT && pc == 3) {
             if (k + 1 < nIter) {
               asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
               issueP(k + 1);
@@ -467,6 +477,12 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
     for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
     wgFence(); tt8Prod128E8<0>(accAH, fa8, winlo, winhi); wgCommit();
     wgFence(); tt8Prod128E8<1>(accBH, fa8, winlo, winhi); wgCommit();
+    if constexpr (DBL_OUT) {
+      if (issuer && k + 1 < nIter) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");   // this tile's pair has left its buffer
+        issueP(k + 1);
+      }
+    }
     wgWait1(); tgFenceR32(accAH);
     planes64H(std::integral_constant<int, 0>{}, accAH);
     planes64H(std::integral_constant<int, 1>{}, accAH + 16);
