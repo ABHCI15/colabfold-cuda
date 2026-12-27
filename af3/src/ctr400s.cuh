@@ -205,7 +205,7 @@ static_assert(SMEM_PB8 <= 232448, "ctr4s pb8 shared memory");
 
 inline bool pb8Applies(int np, int L) {
   if (!hopperKernels()) return false;
-  return L >= 384 && L <= 640 && (np % 16) == 0 && L <= np;
+  return L >= 384 && L <= 3 * BN && (np % 16) == 0 && L <= np;
 }
 
 #if LF_TC8
