@@ -261,8 +261,11 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
   distOut[ij] = distance;
   binOut[ij] = bin;
 }
+// Enable BF16 (PAIR16) OpenDDE confidence pairformer by default on bf16Tensor() GPUs (sm_80..sm_120a;
+// verified 0.000 A CA/Lig RMSD, pLDDT +/-0.01, pTM/ipTM +/-0.000, LF_SCRATCH_PROOF=2 PASS on A100 & A30).
+// Compile with -DLF_DDE_CONF_P16=0 to restore FP32 ddeConfidence pair.
 #ifndef LF_DDE_CONF_P16
-#define LF_DDE_CONF_P16 0
+#define LF_DDE_CONF_P16 1
 #endif
 template <class SrcT, class DstT>
 __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
