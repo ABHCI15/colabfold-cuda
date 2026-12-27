@@ -4444,7 +4444,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); CK(cudaFreeAsync(kv.second.w2q, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
   W8 w8;
   if (e8) {
-    const int trT = w8TrimE8(1);
+    const int trT = covTrim("tr1.", COV_BLOCK, C, w8TrimE8(1));
     W8& m = w8made[std::make_pair(ft.W1, trT)];
     if (!m.w1) {
       const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
@@ -4459,6 +4459,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       };
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
       CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
+      CovTmp cv1, cv2; k1 = covRound(cv1, "tr1.", COV_BLOCK, k1, 1, C, C, n1, m.s1, trT, STREAM); k2 = covRound(cv2, "tr2.", COV_BLOCK, k2, 1, tr90::I, tr90::I, C, m.s2, trT, STREAM);
       packMark();
       packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C, trT);
       // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)

@@ -2911,19 +2911,86 @@ __device__ __host__ __forceinline__ uint8_t e4m3TrimBits(float x, int trim) {
   if (q > maxFin) q = maxFin;
   return (uint8_t)(sgn | q);
 }
+// (#1153: covariance-aware weight codes for --approx=2, opt-in: AF3_COV=<sidecar file>. Rounding a weight row to few bits leaves an error e; what the product sees is
+//  e^T M e with M the second moment of the operand rows. The sidecar holds M as D + L L^T (diagonal + rank 32) a site and block, measured on other proteins. A row
+//  walks its channels in the order of falling moment with a running vector z: q_j = code(w_j - g_j . z), z += L_j (q_j - w_j), g_j = (I + sum over the
+//  channels from j on of L_l L_l^T / D_l)^-1 L_j / D_j: each code makes up for what the codes before it did. The packers after it find weights that lie on
+//  their grid and change nothing. No statistics for a site: its weights keep plain e4m3, untrimmed
+//  (but the trunk's 128 x 128 output / gate weights, which take AF3_COV_TRUNK's trim plainly).
+//  Records: "AF3COV01", uint32 count, then { char id[16]; uint32 K; float D[K]; float L[K][32] }. AF3_COV_DIFF / AF3_COV_TRUNK: mantissa bits dropped (diffusion 3 above 8.2 A and 2 below, trunk 1))
+inline constexpr int COV_R = 32;
+struct CovSite { int K = 0; std::vector<float> h; char* dev = nullptr; };      // (h: D, L as read; dev: int order[K], float L[K][32], float g[K][32] in that order)
+inline std::map<std::string, CovSite>& covSites() {
+  static std::map<std::string, CovSite> m = [] {
+    std::map<std::string, CovSite> r; const char* f = getenv("AF3_COV"); if (!f || !*f) return r;
+    FILE* h = fopen(f, "rb"); char mg[8]; unsigned n = 0;
+    auto bad = [&] { fprintf(stderr, "AF3_COV: %s is no statistics file\n", f); exit(1); };
+    if (!h || fread(mg, 1, 8, h) != 8 || memcmp(mg, "AF3COV01", 8) || fread(&n, 4, 1, h) != 1 || n > 4096) bad();
+    for (unsigned i = 0; i < n; ++i) {
+      char id[17] = {}; unsigned K = 0; if (fread(id, 1, 16, h) != 16 || fread(&K, 4, 1, h) != 1 || K == 0 || K > 4096) bad();
+      CovSite& s = r[id]; s.K = (int)K; s.h.resize((size_t)K * (1 + COV_R)); if (fread(s.h.data(), 4, s.h.size(), h) != s.h.size()) bad();
+    }
+    fclose(h); fprintf(stderr, "covariance-aware weight codes: %u sites from %s\n", n, f); return r;
+  }();
+  return m;
+}
+inline bool covOn() { return !covSites().empty(); }
+inline bool covHas(const char* site, int b, int K) {
+  if (b < 0 || !covOn()) return false;
+  auto it = covSites().find(site + std::to_string(b)); return it != covSites().end() && it->second.K == K;
+}
+inline int covTrim(const char* site, int b, int K, int tr) { return !covOn() || covHas(site, b, K) ? tr : 0; }      // (the trim a pack may use)
+__global__ void covRoundK(const half* __restrict__ w, half* __restrict__ out, size_t kS, size_t nS, int K, int N, const char* __restrict__ t, float scale, int trim) {   // (a thread a row)
+  const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x); if (n >= N) return;
+  const int* ord = reinterpret_cast<const int*>(t); const float* L = reinterpret_cast<const float*>(t + 4 * (size_t)K); const float* G = L + (size_t)K * COV_R;
+  float z[COV_R]; for (int r = 0; r < COV_R; ++r) z[r] = 0.f;
+  for (int j = 0; j < K; ++j, L += COV_R, G += COV_R) {
+    const size_t at = (size_t)ord[j] * kS + (size_t)n * nS; const float v = __half2float(w[at]); float a = v;
+    for (int r = 0; r < COV_R; ++r) a -= G[r] * z[r];
+    const uint8_t u = e4m3TrimBits(a * scale, trim); __nv_fp8_e4m3 c; *reinterpret_cast<uint8_t*>(&c) = u; const float q = (float)c / scale, e = q - v;
+    for (int r = 0; r < COV_R; ++r) z[r] += L[r] * e;
+    out[at] = __float2half_rn(q);
+  }
+}
+struct CovTmp { half* p = nullptr; cudaStream_t st = nullptr; ~CovTmp() { if (p) CK(cudaFreeAsync(p, st)); } };
+// weight w(k, n) = w[k * kS + n * nS], K x N, dense: its coarse copy (freed with tmp: pack from it at once), or w itself
+inline const half* covRound(CovTmp& tmp, const char* site, int b, const half* w, size_t kS, size_t nS, int K, int N, float scale, int trim, cudaStream_t st) {
+  if (!covHas(site, b, K)) return w;
+  CovSite& s = covSites()[site + std::to_string(b)];
+  if (!s.dev) {
+    constexpr int R = COV_R; const float *D = s.h.data(), *L = D + K; std::vector<double> P(R * R, 0.), v(R); std::vector<int> o(K); std::vector<float> d(K);
+    for (int k = 0; k < K; ++k) { o[k] = k; d[k] = D[k]; for (int r = 0; r < R; ++r) d[k] += L[k * R + r] * L[k * R + r]; }
+    std::stable_sort(o.begin(), o.end(), [&](int x, int y) { return d[x] > d[y]; });
+    for (int r = 0; r < R; ++r) P[r * R + r] = 1.;
+    std::vector<char> h((size_t)K * (4 + 8 * R)); int* ho = (int*)h.data(); float *hL = (float*)(h.data() + 4 * (size_t)K), *hG = hL + (size_t)K * R;
+    for (int j = K - 1; j >= 0; --j) {      // (P: the inverse over the channels from j on, by rank-one updates)
+      const float* l = L + (size_t)o[j] * R; double den = D[o[j]];
+      for (int r = 0; r < R; ++r) { v[r] = 0.; for (int c = 0; c < R; ++c) v[r] += P[r * R + c] * l[c]; }
+      for (int r = 0; r < R; ++r) den += l[r] * v[r];
+      for (int r = 0; r < R; ++r) for (int c = 0; c < R; ++c) P[r * R + c] -= v[r] * v[c] / den;
+      ho[j] = o[j]; for (int r = 0; r < R; ++r) { hL[(size_t)j * R + r] = l[r]; hG[(size_t)j * R + r] = (float)(v[r] / den); }      // (P after the update times l / D = v / den)
+    }
+    CK(cudaMalloc(&s.dev, h.size())); CK(cudaMemcpy(s.dev, h.data(), h.size(), cudaMemcpyHostToDevice));
+  }
+  tmp.st = st; CK(cudaMallocAsync(&tmp.p, (size_t)K * N * 2, st));
+  covRoundK<<<(unsigned)((N + 127) / 128), 128, 0, st>>>(w, tmp.p, kS, nS, K, N, s.dev, scale, trim);
+  return tmp.p;
+}
+inline LF_TLS int COV_BLOCK = -1;      // (the pairformer block whose pair weights are being packed)
+inline int covLevel(const char* env, int on) { const char* e = getenv(env); return !covOn() ? 0 : std::clamp(e ? atoi(e) : on, 0, 3); }
 inline int w8TrimE8(int siteBit) {
-  static const int v = getenv("AF3_W8_TRIM_E8") ? std::clamp(atoi(getenv("AF3_W8_TRIM_E8")), 0, 3) : 0;
+  static const int v = getenv("AF3_W8_TRIM_E8") ? std::clamp(atoi(getenv("AF3_W8_TRIM_E8")), 0, 3) : covLevel("AF3_COV_TRUNK", 1);
   static const int m = getenv("AF3_W8_TRIM_E8_MASK") ? atoi(getenv("AF3_W8_TRIM_E8_MASK")) : 15;
   return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (m & siteBit)) ? v : 0;
 }
 inline int w8TrimDiffEarly() {
   static const int v = getenv("AF3_W8_TRIM_DIFF_EARLY") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_EARLY")), 0, 3)
-                     : getenv("AF3_W8_TRIM_DIFF")       ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 0;
+                     : getenv("AF3_W8_TRIM_DIFF")       ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : covLevel("AF3_COV_DIFF", 3);
   return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? v : 0;
 }
 inline int w8TrimDiffLate() {
   static const int v = getenv("AF3_W8_TRIM_DIFF_LATE") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_LATE")), 0, 3)
-                     : getenv("AF3_W8_TRIM_DIFF")      ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : 0;
+                     : getenv("AF3_W8_TRIM_DIFF")      ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF")), 0, 3) : covLevel("AF3_COV_DIFF", 2);
   return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? v : 0;
 }
 inline int w8TrimDiff() {

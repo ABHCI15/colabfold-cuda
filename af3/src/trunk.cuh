@@ -5911,7 +5911,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
     const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
     const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
-    pairformerBlock<T>(t, k, nextB);
+    COV_BLOCK = k; pairformerBlock<T>(t, k, nextB); COV_BLOCK = -1;
     fl90::CONF_LAST_BLOCK = was;
   }
   gout90::FUSE_TIN8 = {};

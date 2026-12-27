@@ -3009,9 +3009,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             ((n >= 193 && n <= 207) || (n >= 257 && n <= 268) || (tinFast8 && tin90::edge513() && n >= 513 && n <= 528)) &&
             !(n <= 207 && !e8Edge8);
         if (!useEdge8 && (np8 % 16) == 0) {
+          const int covWas = COV_BLOCK; if (covWas >= 0) COV_BLOCK = covWas + 1;      // (the next block's weight)
           const uint8_t* win8 = tin90::tinE8Weight(tin90::packed4iFolded64<true>(
               Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
               W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset")));
+          COV_BLOCK = covWas;
           const size_t cs8 = (size_t)np8 * np8;
           if (win8 && lever("gt.tin8", 2 * cs8 * C, {"gt.a8", "gt.b8"})) {
             uint8_t* gtA8 = scratch<uint8_t>("gt.a8", cs8 * C);

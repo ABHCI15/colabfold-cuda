@@ -1647,7 +1647,7 @@ __global__ void tinPackE8CompK(const half* __restrict__ w, uint8_t* __restrict__
   }
 }
 inline const uint8_t* tinE8Weight(const half* w) {
-  const int tr = w8TrimE8(8);
+  const int tr = covTrim("tin.", COV_BLOCK, C, w8TrimE8(8));
   static LF_TLS std::map<std::pair<const half*, int>, uint8_t*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
@@ -1658,6 +1658,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return nullptr;     // (a first sight inside a capture: this call stays f16, nothing made)
   uint8_t* d; CK(cudaMalloc(&d, (size_t)512 * C));
+  CovTmp cvT; w = covRound(cvT, "tin.", COV_BLOCK, w, 1, C, C, 512, 1.f, tr, STREAM);
   // (v5, ChatGPT #289: the kernel's operand is z + 1/4 with mean(z) = 0, |z|^2 ~ 128, so a row's rounding error d adds z.d + (1/4) sum d:
   // the second term is the SAME at every position - a bias. At pack time, from round-to-nearest, each row greedily takes the
   // neighbouring e4m3 code that lowers J = 128/127 |d|^2 + (1/16 - 1/127) (sum d)^2 - the error's mean square for that operand -

@@ -4332,9 +4332,9 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, int permMode = 0, int drop = 0, int trOv = -1) {
-  const int tr = trOv >= 0 ? trOv : w8TrimDiff();
-  if (trOv < 0) if (const int lt = w8TrimDiffPrimeLate(tr); lt >= 0) (void)packUpW8(w, K, Hd, parts, permMode, drop, lt);
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, int permMode = 0, int drop = 0, int trOv = -1, int covB = -1) {
+  const int tr = covTrim("dtu.", covB, K, trOv >= 0 ? trOv : w8TrimDiff());
+  if (trOv < 0) if (const int lt = w8TrimDiffPrimeLate(tr); lt >= 0) (void)packUpW8(w, K, Hd, parts, permMode, drop, lt, covB);
   static LF_TLS std::map<std::tuple<const half*, int, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
@@ -4346,7 +4346,8 @@ inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int par
     w8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(drop) / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
     packMark();
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, mode, tr);
+    CovTmp cv; const half* const wc = covRound(cv, "dtu.", covB, w, (size_t)parts * Hd, 1, K, parts * Hd, w8.second, tr, STREAM);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(wc, w8.first, w8.second, K, Hd, parts, mode, tr);
   }
   return w8;
 }

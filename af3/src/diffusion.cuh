@@ -4547,7 +4547,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const bool hookQ8 = (FORGET_HOOKS.push_back([] { packedQ8.clear(); }), true);
             (void)hookQ8;
             const half* wqh = x8Mixed ? x8MixWeight(wq, C, 4 * Wd) : Wh(wq);      // (#867: the row-mixed twin where the writer mixed)
-            const int dropQ = tri90::w8DropUp(liveRows), trQ = w8TrimDiff();
+            const int dropQ = tri90::w8DropUp(liveRows), covQ = x8Mixed || b == 0 ? b : -1, trQ = covTrim("dtq.", covQ, C, w8TrimDiff());      // (the statistics are of the mixed row, block 0 plain)
             auto getQ8 = [&](int tr) -> Q8& {
               auto& e8 = packedQ8[std::make_pair(wqh, dropQ * 4 + tr)];
               if (!e8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
@@ -4558,9 +4558,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 for (int q = 0; q < 4; ++q) {
                   const float mx = tri90::absMaxH(km + q * e, e);
                   const float sc = mx > 0 ? exp2f(floorf(log2f(topQ / mx))) : 1.f;
-                  e8.a[q] = 1.f / (16.f * sc);
+                  e8.a[q] = 1.f / (16.f * sc); CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
                   packMark();
-                  tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km + q * e, e8.w + q * e, sc, e, tr);
+                  tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.w + q * e, sc, e, tr);
                 }
               }
               return e8;
@@ -4990,7 +4990,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8P32;
           static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
           (void)hookP32;
-          const int dropOD = tri90::w8DropOD((int)krows), trO = w8TrimDiff();
+          const int dropOD = tri90::w8DropOD((int)krows), trO = covTrim("dto.", b, Wd, w8TrimDiff());
           auto getO8 = [&](int tr) -> std::pair<uint8_t*, float>& {
             auto& e8 = packed8P32[std::make_pair(wo, dropOD * 4 + tr)];
             if (!e8.first) {
@@ -4999,8 +4999,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const float mx = tri90::absMaxH(km, e);
               e8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
               e8.first = tri90_wpool8(e);
-              packMark();
-              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, e8.first, e8.second, e, tr);
+              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, STREAM); packMark();
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
             }
             return e8;
           };
@@ -5019,7 +5019,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
-          const int trO = w8TrimDiff();
+          const int trO = covTrim("dto.", b, Wd, w8TrimDiff());
           auto getO8f = [&](int tr) -> std::pair<uint8_t*, float>& {
             auto& e8 = packed8[std::make_pair(wo, tr)];
             if (!e8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
@@ -5028,8 +5028,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const float mx = tri90::absMaxH(km, e);
               e8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
               e8.first = tri90_wpool8(e);
-              packMark();
-              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, e8.first, e8.second, e, tr);
+              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, STREAM); packMark();
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
             }
             return e8;
           };
@@ -5100,7 +5100,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
           const int dropU = (pm == 3) ? tri90::w8DropUp((int)krows) : 0;
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, dropU);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, dropU, -1, b);
           upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
@@ -5113,7 +5113,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
           const half* wu = Wh(w1);
-          const int trU = w8TrimDiff();
+          const int covU = up ? -1 : b, trU = covTrim("dtu.", covU, C, w8TrimDiff());
           auto getU8f = [&](int tr) -> std::pair<uint8_t*, float>& {
             auto& e8 = packed8[std::make_pair(wu, tr)];
             if (!e8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
@@ -5122,8 +5122,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const float mx = tri90::absMaxH(km, e);
               e8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
               e8.first = tri90_wpool8(e);
-              packMark();
-              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, e8.first, e8.second, e, tr);
+              CovTmp cv; const half* const cw = covRound(cv, "dtu.", covU, km, 1, C, C, N, e8.second, tr, STREAM); packMark();
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
             }
             return e8;
           };
@@ -5189,7 +5189,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8P32;
             static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
             (void)hookP32;
-            const int dropOD = tri90::w8DropOD((int)krows), trD = w8TrimDiff();
+            const int dropOD = tri90::w8DropOD((int)krows), trD = covTrim("dtd.", b, I, w8TrimDiff());
             auto getD8 = [&](int tr) -> std::pair<uint8_t*, float>& {
               auto& e8 = packed8P32[std::make_pair(w2, dropOD * 4 + tr)];
               if (!e8.first) {
@@ -5198,8 +5198,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 const float mx = tri90::absMaxH(km, e);
                 e8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
                 e8.first = tri90_wpool8(e);
-                packMark();
-                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, e8.first, e8.second, e, tr);
+                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, STREAM); packMark();
+                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
               }
               return e8;
             };
@@ -5217,7 +5217,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
             static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
             (void)hook;
-            const int trD = w8TrimDiff();
+            const int trD = covTrim("dtd.", b, I, w8TrimDiff());
             auto getD8f = [&](int tr) -> std::pair<uint8_t*, float>& {
               auto& e8 = packed8[std::make_pair(w2, tr)];
               if (!e8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
@@ -5226,8 +5226,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 const float mx = tri90::absMaxH(km, e);
                 e8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
                 e8.first = tri90_wpool8(e);
-                packMark();
-                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, e8.first, e8.second, e, tr);
+                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, STREAM); packMark();
+                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
               }
               return e8;
             };
