@@ -23,6 +23,13 @@ static_assert(STG + XW_BYTES + SX_BYTES <= SMEM && WARPS * 16 * YLD * 4 <= 2 * S
 constexpr int LDX = C + 8, LDH = HEADS + 8;
 constexpr size_t SMEM_H = SMEM + C * LDH * 2;      // 44,160 B: still two blocks an SM
 static_assert(R * LDX * 2 <= SMEM && HEADS % 16 == 0 && HEADS * 4 <= LDX * 2, "epilogue layout");
+// FAT: one block an SM of blockDim.x / 32 warps, 16 at most. Past 12 warps the normed rows outgrow the stages they overlay, and past 8 the
+// epilogue's staging with the pair logits does, so that form's logits weight sits behind whichever ends last
+__host__ __device__ constexpr size_t fatSmem(int warps, bool heads) {
+  const size_t x = STG + (size_t)warps * (16 * XLD * 4 + 16 * 4), y = heads ? (size_t)warps * 16 * LDX * 2 : 0, m = x > y ? x : y;
+  return m > SMEM ? m : SMEM;
+}
+static_assert(fatSmem(WARPS, true) == SMEM && fatSmem(16, true) + C * LDH * 2 <= 100 << 10, "a fat block's layout");
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
 #define MX8TR12_DEV 1
@@ -109,28 +116,30 @@ template <class PT> __device__ __forceinline__ void pairSt4(float* p, size_t i, 
 #endif
 
 // NH: the epilogue, the rows' NH pair logits into hd.out
-template <class PT, int NH>
-__global__ void __launch_bounds__(NTH, 2)
+template <class PT, int NH, bool FAT = false>
+__global__ void __launch_bounds__(FAT ? 512 : NTH, FAT ? 1 : 2)
 mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
             const uint8_t* __restrict__ wimg, size_t rows, int I, unsigned* __restrict__ ovf, Heads hd) {
 #if MX8TR12_DEV
   extern __shared__ __align__(128) unsigned char sm[];
   const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
   const uint32_t sb = su(sm);
+  const int nth = FAT ? (int)blockDim.x : (int)NTH, warps = nth >> 5;
+  const uint32_t hw = FAT ? (uint32_t)fatSmem(warps, true) : (uint32_t)SMEM;      // the pair logits' weight
   uint32_t* Xw = reinterpret_cast<uint32_t*>(sm + STG) + w * 16 * XLD;
-  uint32_t* sX = reinterpret_cast<uint32_t*>(sm + STG + XW_BYTES) + w * 16;
-  const size_t row0 = (size_t)blockIdx.x * R + (size_t)w * 16;
+  uint32_t* sX = reinterpret_cast<uint32_t*>(sm + STG + warps * (16 * XLD * 4)) + w * 16;
+  const size_t row0 = (size_t)blockIdx.x * (16 * warps) + (size_t)w * 16;
   const bool warpLive = row0 < rows;
   const int nch = I / NC;
   auto issue = [&](int j, int s) {
     const uint8_t* src = wimg + (size_t)j * STG;
     const uint32_t dst = sb + (uint32_t)(s * STG);
-    for (int p = tid; p < STG / 16; p += NTH) cp16(dst + 16u * p, src + 16 * p);
+    for (int p = tid; p < STG / 16; p += nth) cp16(dst + 16u * p, src + 16 * p);
   };
   if (0 < nch) issue(0, 0);
   if constexpr (NH > 0)
-    for (int p = tid; p < C * (NH / 8); p += NTH)
-      cp16(sb + SMEM + (uint32_t)((p / (NH / 8)) * LDH + (p % (NH / 8)) * 8) * 2, hd.w + p * 8);
+    for (int p = tid; p < C * (NH / 8); p += nth)
+      cp16(sb + hw + (uint32_t)((p / (NH / 8)) * LDH + (p % (NH / 8)) * 8) * 2, hd.w + p * 8);
   cpCommit();
   // LayerNorm + per-32 UE8M0 MXFP8 quantization (staged into overlaid stages 1..2)
   {
@@ -342,7 +351,7 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
 #pragma unroll
       for (int n2 = 0; n2 < NH / 16; ++n2) {
         uint32_t f[4];
-        ldsm4t(f, sb + SMEM + (uint32_t)((ks * 16 + (lane & 15)) * LDH + n2 * 16 + (lane >> 4) * 8) * 2);
+        ldsm4t(f, sb + hw + (uint32_t)((ks * 16 + (lane & 15)) * LDH + n2 * 16 + (lane >> 4) * 8) * 2);
         mma16(ho[2 * n2], a, f[0], f[1]); mma16(ho[2 * n2 + 1], a, f[2], f[3]);
       }
     }
@@ -401,6 +410,7 @@ __global__ void mx8TransPackWK(const half* __restrict__ W1, const half* __restri
 #endif
 }
 
+static bool FAT_OK = false;      // (the same answer from every thread that asks)
 bool ready() {
   cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8tr12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
@@ -419,7 +429,26 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_MX8TR_WAVES
+  FAT_OK = fits(mx8Trans12K<P16, 0, true>, fatSmem(16, false))
+#if LF_MXFP8_TRANS_HEADS
+           && fits(mx8Trans12K<P16, HEADS, true>, fatSmem(16, true) + C * LDH * 2)
+#endif
+      ;
+  if (!FAT_OK) (void)cudaGetLastError();
+#endif
   return true;
+}
+
+// A lone block's time is its sixteen weight chunks arriving in turn, whatever its warps, and two blocks on an SM slow each other. Between one
+// block an SM and a full wave the 2 x 8 form doubles up some SMs and the launch waits on those, so there the rows go as one block an SM of
+// just enough warps: {blocks, warps a block}, or {0, 0} where the 2 x 8 form stays. From two waves on it gains nothing. Timed on 70 SMs only
+struct Wave { unsigned blocks = 0; int warps = 0; };
+static Wave waveForm(size_t rows, int sms) {
+  const size_t tiles = (rows + 15) / 16;
+  if (sms >= 114 || tiles <= (size_t)sms * WARPS || tiles > (size_t)sms * 16) return {};
+  const int warps = (int)((tiles + sms - 1) / sms);
+  return {(unsigned)((tiles + warps - 1) / warps), warps};
 }
 
 void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream) {
@@ -431,6 +460,19 @@ void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset
             size_t rows, int I, unsigned* pvOvf, cudaStream_t stream, const Heads* heads) {
   if (rows == 0 || I <= 0) return;
   const unsigned grid = (unsigned)((rows + R - 1) / R);
+  if (FAT_OK && pairBf16) {
+    static thread_local int sms = 0;
+    if (!sms) { int dev = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev); }
+    if (const Wave f = waveForm(rows, sms); f.warps) {
+#if LF_MXFP8_TRANS_HEADS
+      if (heads)
+        mx8Trans12K<P16, HEADS, true><<<f.blocks, 32 * f.warps, fatSmem(f.warps, true) + C * LDH * 2, stream>>>(x, lnScale, lnOffset, wimg, rows, I, pvOvf, *heads);
+      else
+#endif
+        mx8Trans12K<P16, 0, true><<<f.blocks, 32 * f.warps, fatSmem(f.warps, false), stream>>>(x, lnScale, lnOffset, wimg, rows, I, pvOvf, Heads{});
+      return;
+    }
+  }
 #if LF_MXFP8_TRANS_HEADS
   if (heads && pairBf16) {
     mx8Trans12K<P16, HEADS><<<grid, NTH, SMEM_H, stream>>>(x, lnScale, lnOffset, wimg, rows, I, pvOvf, *heads);
