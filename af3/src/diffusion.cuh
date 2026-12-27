@@ -4241,6 +4241,13 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   maybeBuildBiasI8();
 }
 
+// token attention at 577 to 640 tokens with every operand in bytes (--fp8 --approx on a Hopper card; tok90v7.cuh). Off until OpenBind-0
+// is scored with it: LF_TOK_VT600=1. MODEL_ON is set in af3.cu, by the model's own name.
+#ifndef LF_TOK_VT600
+#define LF_TOK_VT600 0
+#endif
+namespace tokVt600 { inline bool MODEL_ON = false; }
+
 // One-time weight scaling helpers for tok90 --approx 2-op ex2h2Tok05f5 (V/512 paired with *512 epilogue inverse).
 __global__ void scaleColScV512K(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4945,8 +4952,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     static const int tokPv8tB0 = 1;
     static const int vt8K = 2;
     static const int tokQk8Env = 1;
-    const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
-                            !tc.biasIsE8 && !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
+    // (577 to 640 tokens on 128 SMs or more, where the bias is bytes already: tok90v7.cuh, which takes every operand in bytes and keeps
+    //  a row's peak nine doublings lower than the forms above)
+    const bool vt600 = tokVt600::MODEL_ON && tokQk8Env && qkvAllE8 && useO8 && !kqNorm && tc.biasIsE8 && n >= 577 && n <= 640 &&
+                       NS == 5 && heads == 16 && D == 48 && gemm16Sms() >= 128;
+    const bool useTokPv8t = std::is_same_v<T, half> && (vt600 || (tokPv8tEnv && !tc.biasIsE8)) && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
+                            !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
     const bool useTokQk8 = std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
     uint8_t* vtBlk = nullptr;
     uint8_t* qk8Buf = nullptr;
@@ -4987,10 +4998,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!w8.scVtQk8) {
             CK(keptMalloc(&w8.scVtQk8, (size_t)NQ * sizeof(float)));
             scaleColScQkVtK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVtQk8, NQ, Wd, qkScale, exp2f((float)vt8K - 8.f));
+            pdlMarkPack();
           }
           if (!w8.qBiasSc && hasW(B + ".qBias")) {
             CK(keptMalloc(&w8.qBiasSc, (size_t)Wd * sizeof(float)));
             scaleVecF32K<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale);
+            pdlMarkPack();
           }
           const int nT64 = (n + 63) / 64;
           const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
@@ -5057,6 +5070,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!w8.scVt) {
             CK(keptMalloc(&w8.scVt, (size_t)NVG * sizeof(float)));
             scaleColScMulK<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scVt, NVG, Wd, exp2f((float)vt8K - 8.f));
+            pdlMarkPack();
           }
           const int nT64 = (n + 63) / 64;
           const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
