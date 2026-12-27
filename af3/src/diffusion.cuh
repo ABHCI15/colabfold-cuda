@@ -4377,6 +4377,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
                                                                               b - b0, perSuper, heads, n, i0, rowsI);
       }
     }
+    releaseScratch({ "dt.pn", "dt.flat" });      // (up to 512 MB no step reads: GENIE)
     tc.n = n; tc.ready = true;
     maybeBuildBiasI8();
     return;
