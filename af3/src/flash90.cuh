@@ -274,6 +274,12 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_FLASH64_4X2
 #define LF_FLASH64_4X2 0
 #endif
+// Same-arithmetic Hopper 2Q x 2R overlapped D=64 attention (Chai-1, all 4 modes: 16b, 16b+ap, 8b, 8b+ap; unscaled FP16 V,
+// RS-mode Q, wait_group 1 QK/PV overlap, TMA-prefetched gate, coalesced uint4 stores). Off with LF_FL64_2X2=0.
+#ifndef LF_FL64_2X2
+#define LF_FL64_2X2 1
+#endif
+void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 static inline bool d64v8Takes(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -2268,6 +2274,29 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         launchStream64x4x2TU(p, false, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }
+      // D=64 FP16 (--no-fp8 Chai-1): 2Q x 2R overlapped streaming with RS-Q, separate O_Q/O_G & L2_NONE on K/V (LF_FL64_2X2=0 for mixedStream64).
+      if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
+        if (LF_FL64_2X2 && !p.noGate && !qBias && posS == 4 * W && sms >= 114 && qt1 >= 3 && (int)r >= 4) {
+          Params q = p;
+          q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
+          q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
+                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
+          q.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                         n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
+#ifdef LF_D16_PVOVF
+          q.pvOvf = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+          if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
+          const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
+          launchStream64x2x2TU(q, false, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+          continue;
+        }
+      }
       // D=64 FP16 (--no-fp8 Chai-1): four-warpgroup streaming 2Q x 2R + odd 1Q x 4R (AF3_FL_M64=0 for legacy 3Q/2R).
       if (sms >= 114 && m64 && qt1 >= 2 && (int)r >= 4) {
         launchMixedStream64<false, OT>(p, sms);
@@ -2663,6 +2692,27 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
 #endif
         launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        continue;
+      }
+      if (LF_FL64_2X2 && !p.noGate && sms >= 114 && qt1 >= 8 && (int)r >= 4) {
+        Params q = p;
+        q.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 64, 64, 2 },
+                        CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        q.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 2 },
+                        CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        q.mq8 = q.mk8;
+        q.mg  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 2 },
+                        CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        q.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                        { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                        n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
+#ifdef LF_D16_PVOVF
+        q.pvOvf = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+        if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
+        const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
+        launchStream64x2x2TU(q, true, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }
       static const bool m64 = true;
