@@ -8,6 +8,15 @@
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 #include "diffi8.cuh"
+#if defined(LF_AF3_MAIN_TU)
+#include "diffcluster80.h"
+#endif
+
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+inline LF_TLS int DC_STEP_CALL = -1;
+inline LF_TLS bool DC_FORCE_REFRESH = false;
+inline LF_TLS bool DC_ROOM_OK = false;
+#endif
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -5394,28 +5403,56 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_BIASPRE = false; tk90::TOK90_BIAS_E8 = false;
         if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
       } else if (!shardedQ || sh::DROWS) {
-        tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
-        tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
-        tk90::TOK90_V512 = useTokV512;
-        tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
-#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-        if (tc.biasHasI8 && !tok && !shardedQ && MASK_ALL_ONES && b < (int)tc.biasI8.size() && tc.biasI8[b]) {
-          diffattn80::CUR_BIAS8 = tc.biasI8[b];
-          diffattn80::CUR_BIAS8_SC = reinterpret_cast<const half*>(tc.biasI8[b] + diffattn80::bias8DataBytes(heads, n));
-          diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
+        bool dcDone = false;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+        if (lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+            diffcluster80::eligible(ccOf(), n, heads, D) && DC_STEP_CALL >= 0) {
+          static LF_TLS int dcState = -1;
+          if (dcState < 0 && !capturingNow()) {
+            dcState = diffcluster80::ready() ? 1 : 0;
+          }
+          if (dcState == 1) {
+            const size_t needPersist = diffcluster80::persistBytes(tc.nblocks, n);
+            const size_t needTmp     = diffcluster80::tmpBytes((int)NS, n);
+            uint8_t* dcPersist = scratch<uint8_t>("dc.persist", needPersist);
+            uint8_t* dcTmp     = scratch<uint8_t>("dc.tmp", needTmp);
+            const float* qbPtr = (kqNorm || rope) ? nullptr : W(B + ".qBias");
+            const bool isRef = DC_FORCE_REFRESH || (DC_STEP_CALL % diffcluster80::REFRESH_CADENCE == 0);
+            if (isRef) {
+              diffcluster80::refresh(qkvg, biasPtr, tc.stride, n, (int)NS, 1.f / sqrtf((float)D), qbPtr, b, dcPersist, dcTmp, STREAM);
+              CK(cudaGetLastError());
+            } else {
+              diffcluster80::runFast(qkvg, biasPtr, tc.stride, o, n, (int)NS, 1.f / sqrtf((float)D), qbPtr, b, dcPersist, dcTmp, STREAM);
+              CK(cudaGetLastError());
+              dcDone = true;
+            }
+          }
         }
 #endif
-        flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+        if (!dcDone) {
+          tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
+          tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
+          tk90::TOK90_V512 = useTokV512;
+          tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
 #if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-        diffattn80::CUR_BIAS8 = nullptr;
-        diffattn80::CUR_BIAS8_SC = nullptr;
-        diffattn80::CUR_BIAS8_STRIDE = 0;
+          if (tc.biasHasI8 && !tok && !shardedQ && MASK_ALL_ONES && b < (int)tc.biasI8.size() && tc.biasI8[b]) {
+            diffattn80::CUR_BIAS8 = tc.biasI8[b];
+            diffattn80::CUR_BIAS8_SC = reinterpret_cast<const half*>(tc.biasI8[b] + diffattn80::bias8DataBytes(heads, n));
+            diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
+          }
 #endif
-        tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
-        tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
-        if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
-        if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+          flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
+                          1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+          diffattn80::CUR_BIAS8 = nullptr;
+          diffattn80::CUR_BIAS8_SC = nullptr;
+          diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
+          tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
+          tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+          if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
+          if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+        }
       }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
@@ -6380,6 +6417,9 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+  int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
+#endif
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -7200,10 +7240,33 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+  bool dcNeedRef = false;
+  if (lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
+    const int dcCurCall = f.dcCalls++;
+    if (!f.dcRoomChecked || newShape) {
+      const int nBlocks = M.has("diffusion.transformer.blocks") ? (int)M.meta("diffusion.transformer.blocks") : 24;
+      const size_t needBytes = diffcluster80::persistBytes(nBlocks, f.n) + diffcluster80::tmpBytes((int)NS, f.n);
+      f.dcRoomOk = roomFor(needBytes);
+      f.dcRoomChecked = true;
+    }
+    DC_STEP_CALL = dcCurCall;
+    DC_FORCE_REFRESH = (dcCurCall == 0) || newShape;
+    DC_ROOM_OK = f.dcRoomOk;
+    dcNeedRef = f.dcRoomOk && (DC_FORCE_REFRESH || (dcCurCall % diffcluster80::REFRESH_CADENCE == 0));
+  } else {
+    DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
+  }
+  if (!GRAPHS || STAGES || f.calls++ == 0 || dcNeedRef || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
+#else
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
+#endif
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
     cudaGraph_t g;
