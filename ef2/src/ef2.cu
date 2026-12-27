@@ -1156,11 +1156,14 @@ static int foldMain(int argc, char** argv) {
   // warm-up's ~175 ms cost more than the cold kernels it saves (6MRR 0.78 -> 0.74 s command to structure, 5CAJ
   // 1.08 -> 1.01, 1TIM 1.56 -> 1.52, byte-identical). A search or a dictionary fetch still in flight keeps it
   if (warming && waitInput && serveDir.empty() && access((std::string(argv[1]) + "/model.idx").c_str(), R_OK) == 0) warming = false;
+  int wt = 0, wa = 0;
+  if (warming) {     // (read before the uploads start: leaving with one of their threads running ends the program with an abort - CODEX)
+    char past = 0;
+    if (sscanf(warmShape.c_str(), "%d,%d%c", &wt, &wa, &past) != 2 || wt < 1 || wa < 1) { cublasWarm.join(); fprintf(stderr, "--warm=T,A\n"); return 1; }
+  }
   for (int sgi = 0; sgi < weightSegs; ++sgi) { if (warming) M.uploadAsync(sgi); else M.upload(sgi); }
   cublasWarm.join();     // (beside the upload: both before any fold)
   if (warming) {
-    int wt = 0, wa = 0;
-    if (sscanf(warmShape.c_str(), "%d,%d", &wt, &wa) != 2 || wt < 1 || wa < 1) { fprintf(stderr, "--warm=T,A\n"); return 1; }
     // at most 96 tokens (past fused256MinTokens(), so a large input's kernels are the ones warmed): a warm
     // fold the input's size outlasted the upload it hides behind - 5CAJ's 261 made the fold 0.2 s slower
     if (wt > 96) { wa = std::max(1, (int)((long)wa * 96 / wt)); wt = 96; }

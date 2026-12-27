@@ -14,7 +14,7 @@ for a in "$@"; do
     *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>)" >&2; exit 1 ;;
   esac
 done
-case "$SM$J" in *[!0-9a]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
+case "$SM/$J" in *[!0-9a]*/*|*/*[!0-9]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
 cd "$(dirname "$0")/.."   # (this repository's root)
 NV="nvcc -std=c++17 -arch=sm_$SM"
 fail=0
