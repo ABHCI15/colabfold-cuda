@@ -616,10 +616,12 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  const bool haveBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
-  if (!warm && (haveBins || opts.distogram || opts.distogramProbs)) {
+  // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
+  const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
+  const bool haveBins = givenBins && (opts.confidenceMode == lf::ConfidenceMode::Full || !FRAMES_DIR.empty());
+  if (!warm && (givenBins || opts.distogram || opts.distogramProbs)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
-    if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
+    if (givenBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
       cleanupSplit();
@@ -628,6 +630,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (tight) releaseScratch();
       return 1;
     }
+    if (haveBins || opts.distogram || opts.distogramProbs) {
     size_t P = (size_t)T * T;
     // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
     // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
@@ -707,6 +710,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     }
     if (logits) closeNpy(logits, path);
     if (probFile) closeNpy(probFile, probsPath);
+    }
     if (tight) releaseScratch();
   }
   if (check) {                                   // (nothing else reads the distogram)
@@ -872,7 +876,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   };
   std::vector<std::string> contactText;
   const bool detail = opts.confidenceMode != lf::ConfidenceMode::Summary;
-  if (detail && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
+  if (opts.confidenceMode == lf::ConfidenceMode::Full && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   int best = 0;
   // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)
   std::shared_ptr<Confidence> bestConf; std::future<void> writing;
