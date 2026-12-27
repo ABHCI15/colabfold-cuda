@@ -3718,7 +3718,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
     i8In = !g80I8 && LF_GRID_I8 && !rawBias && !gFused && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
-           !GRID_JOIN.want && int8Asked() &&
+           !GRID_JOIN.want && int8Asked() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&      // (its half stores report nothing: not in a rerun)
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   }
