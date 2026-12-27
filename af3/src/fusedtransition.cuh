@@ -15,6 +15,30 @@
 
 constexpr int FT_NC = 32;
 
+// AF3's (SwiGLU) transition on Volta's own tensor core, through the same one-stage kernel AF2's ReLU form has used
+// since PR #86 (fusedTransitionK8): the V100 route that takes the transition's two GEMMs off the emulated m16n8k8.
+// The two halves of W1 ([C][2I]: the gate's I columns, then the linear's) become one stage's worth of extra shared
+// memory and a second accumulator per chunk; the gate the second GEMM consumes is fusedTransitionK's (f32, no bias).
+//
+// OFF UNTIL SCORED, the repository's rule for a route that is neither bit-exact nor yet gated - and this one has
+// been scored and did NOT pass: at a fixed seed and a fixed precision it changes the coordinates (0.0991 / 0.0413 A
+// per chain against the parent), and against the truncated seed-to-seed spread of 0.1372 A those are 0.2292 / 0.1764,
+// i.e. 1.67x and 1.29x OVER it. The fold is faster either way - 5CAJ 4434.9 -> 3293.0 ms, the trunk's transition
+// 1261.6 -> 147.5 ms and the confidence head's own four calls with it (23.96 ms -> under the profile's 3 ms cut),
+// REG 241 no spill - so the route stays reachable with `=1` and out of the default build. Flipping the default needs
+// a fixture where it passes, not a faster number.
+//
+// This gate is wider than "the trunk's pair transition": anything with C 128, MT 1, NC 16 and a single stage lands
+// here, which on a Volta image is every C=128 transition fusedTransitionRaw picks. Today that is the trunk's pair
+// transition (208 calls a fold), the confidence head's four calls, and - in the other port - AF2's ReLU transition.
+// A model whose MSA channels were 128 would have its MSA transition captured too (rows = S*n rather than n*n); no
+// model we run has that, which is why the route is safe to keep behind a default-off switch rather than needing a
+// shape test of its own. Left as a note rather than an assert: the gate is the shape, and asserting one caller's
+// shape inside it would put a caller's knowledge in the dispatching layer.
+#ifndef LF_FTRANS_SWIGLU_M8
+#define LF_FTRANS_SWIGLU_M8 0
+#endif
+
 template <int C, int NC = FT_NC, bool RELU = false>
 __host__ __device__ constexpr size_t ftStage() {   // W1 a (and b) chunks [C][NC] (stageSw), W2 chunk [NC][C] (w2Sw)
   return (size_t)(RELU ? 1 : 2) * C * NC * 2 + (size_t)NC * C * 2;
@@ -671,40 +695,46 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
 // The first GEMM's 16 x 16 a chunk is retiled into the m16n8k8 ha the gate reads; the output's is retiled ONCE when
 // the loop ends, so the accumulation carries the m8n8k4 grid the whole way (f32 throughout: LF_ACC16's f16 form is
 // the emulated path's). sm_80+ compiles the body away - nothing there launches it.
-template <int C, int WARPS, class PT>
+template <int C, int WARPS, class PT, bool RELU = true>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 fusedTransitionK8(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ W1t, const half* __restrict__ W2t, size_t rows, int I,
-    const float* __restrict__ b1, const float* __restrict__ b2) {
+    const float* __restrict__ b1, const float* __restrict__ b2, const half* __restrict__ W1bt = nullptr) {
 #if LF_M8N8K4
   constexpr int NC = 16, MT = 1, NST = 1;
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, NT = C / 8, N2 = NT / 2;
-  constexpr size_t STAGE = (size_t)C * NC * 2 + (size_t)NC * C * 2;
+  constexpr size_t STAGE = ftStage<C, NC, RELU>();
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;                                    // [FT_ROWS][LDX]
   unsigned char* stages = smem + (size_t)FT_ROWS * LDX * 2;
   auto W1a = [&](int s) { return (half*)(stages + s * STAGE); };
-  auto W2s = [&](int s) { return W1a(s) + C * NC; };
+  auto W1b = [&](int s) { return W1a(s) + (RELU ? 0 : C * NC); };
+  auto W2s = [&](int s) { return W1b(s) + C * NC; };
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, hi = lane >> 4;
   size_t row0 = (size_t)blockIdx.x * FT_ROWS;
   int chunks = I / NC;
   // whole 16-byte pieces with no swizzle: a stage is the [k/4][n][4] tile verbatim, so the copy is the identity and
   // the reads below already spread over the banks (two columns at one k4 is what a piece is)
-  constexpr int IT1 = C * NC / 8 / NTH, IT2 = NC * C / 8 / NTH;
+  constexpr int IT1 = C * NC / 8 / NTH, IT2 = NC * C / 8 / NTH, IW2 = (RELU ? IT1 : 2 * IT1), NPI = IW2 + IT2;
   static_assert((C * NC / 8) % NTH == 0 && (NC * C / 8) % NTH == 0, "whole stage loads");
   auto stage = [&](int j, int st, auto&& op) {
-    half* a = W1a(st); half* w2 = W2s(st);
+    half* a = W1a(st); half* b = W1b(st); half* w2 = W2s(st);
     const half* src1 = W1t + (size_t)j * C * NC;
     const half* src2 = W2t + (size_t)j * NC * C;
+    const half* src1b = RELU ? src1 : W1bt + (size_t)j * C * NC;
 #pragma unroll
-    for (int it = 0; it < IT1; ++it) { const int p = it * NTH + (int)threadIdx.x; op(it, a + p * 8, src1 + p * 8); }
+    for (int it = 0; it < IT1; ++it) {
+      const int p = it * NTH + (int)threadIdx.x;
+      op(it, a + p * 8, src1 + p * 8);
+      if constexpr (!RELU) op(IT1 + it, b + p * 8, src1b + p * 8);       // (the gate's and the linear's tiles alike)
+    }
 #pragma unroll
-    for (int it = 0; it < IT2; ++it) { const int p = it * NTH + (int)threadIdx.x; op(IT1 + it, w2 + p * 8, src2 + p * 8); }
+    for (int it = 0; it < IT2; ++it) { const int p = it * NTH + (int)threadIdx.x; op(IW2 + it, w2 + p * 8, src2 + p * 8); }
   };
   auto issue = [&](int j, int st) { stage(j, st, [](int, half* d, const half* s) { cpAsync16(d, s, true); }); cpCommit(); };
 #if LF_REG_STAGES
-  RegStage<IT1 + IT2> next;
+  RegStage<NPI> next;
 #endif
   issue(0, 0);
   lnRowsToShared<C, FT_ROWS, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
@@ -727,26 +757,41 @@ fusedTransitionK8(float* __restrict__ x, const float* __restrict__ lnScale, cons
 #else
     if (j > 0) { cpWait<0>(); __syncthreads(); }
 #endif
-    const half *a = W1a(0), *w2 = W2s(0);
+    const half *a = W1a(0), *b = W1b(0), *w2 = W2s(0);
     float2 b1v[NC / 8];
+    if constexpr (RELU) {
 #pragma unroll
-    for (int nt = 0; nt < NC / 8; ++nt) b1v[nt] = *reinterpret_cast<const float2*>(b1 + j * NC + nt * 8 + tig * 2);
-    float d8[8] = {};                                        // the chunk's 16 x 16: rows x 16 of the intermediate
+      for (int nt = 0; nt < NC / 8; ++nt) b1v[nt] = *reinterpret_cast<const float2*>(b1 + j * NC + nt * 8 + tig * 2);
+    }
+    float d8[8] = {}, d8g[8] = {};                           // the chunk's 16 x 16: rows x 16 of the intermediate
+                                                             // (SwiGLU: d8 the gate's half, d8g the linear's)
 #pragma unroll
     for (int k4 = 0; k4 < C / 4; ++k4) {
       const uint2 av = *reinterpret_cast<const uint2*>(Xw + 4 * k4);
       const uint2 bv = *reinterpret_cast<const uint2*>(a + (k4 * NC + bcol) * 4);
       mmaM8N8K4(d8, av.x, av.y, bv.x, bv.y);
+      if constexpr (!RELU) {
+        const uint2 bw = *reinterpret_cast<const uint2*>(b + (k4 * NC + bcol) * 4);
+        mmaM8N8K4(d8g, av.x, av.y, bw.x, bw.y);
+      }
     }
-    float ha[NC / 8][4];
+    float ha[NC / 8][4], hg[NC / 8][4];
 #pragma unroll
-    for (int nt = 0; nt < NC / 8; ++nt) m8Retile(d8, nt, ha[nt]);
-    // ReLU in f32, packed straight into A fragments of the second GEMM (the m16n8k8 layout, as the other forms do)
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      m8Retile(d8, nt, ha[nt]);
+      if constexpr (!RELU) m8Retile(d8g, nt, hg[nt]);
+    }
+    // ReLU, or fusedTransitionK's own SwiGLU gate (v * sigmH(v) * the linear half, f32, and no bias: AF3 passes
+    // none), packed straight into A fragments of the second GEMM (the m16n8k8 layout, as the other forms do)
     uint32_t pa[NC / 4];
 #pragma unroll
     for (int nt = 0; nt < NC / 8; ++nt) {
-      pa[2 * nt] = pack2(fmaxf(ha[nt][0] + b1v[nt].x, 0.f), fmaxf(ha[nt][1] + b1v[nt].y, 0.f));
-      pa[2 * nt + 1] = pack2(fmaxf(ha[nt][2] + b1v[nt].x, 0.f), fmaxf(ha[nt][3] + b1v[nt].y, 0.f));
+      auto gat = [&](int e) {
+        if constexpr (RELU) return fmaxf(ha[nt][e] + ((e & 1) ? b1v[nt].y : b1v[nt].x), 0.f);
+        else { const float v = ha[nt][e]; return v * sigmH(v) * hg[nt][e]; }
+      };
+      pa[2 * nt] = pack2(gat(0), gat(1));
+      pa[2 * nt + 1] = pack2(gat(2), gat(3));
     }
     // ...and from there onto the m8n8k4's A grid (a row's four k from the quads that hold them: flashGrid2R's PV
     // gather, the same map), each fragment feeding all C / 16 of the output's column blocks
@@ -802,14 +847,18 @@ fusedTransitionK8(float* __restrict__ x, const float* __restrict__ lnScale, cons
       if (row >= rows) continue;
       float4 a4 = *reinterpret_cast<const float4*>(Ys + (rl0 + i * LPR) * LDY + cl4);
       float4 v = pv[i];
-      float4 b4 = *reinterpret_cast<const float4*>(b2 + c);
-      a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
+      // (AF2 passes the transition's two biases; AF3's transition passes none, so the bias is the ReLU form's -
+      // reading it unconditionally was a null dereference on AF3's own call)
+      if constexpr (RELU) {
+        float4 b4 = *reinterpret_cast<const float4*>(b2 + c);
+        a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
+      }
       v.x += a4.x; v.y += a4.y; v.z += a4.z; v.w += a4.w; pairSt4<PT>(x, row * C + c, v);
     }
     if (hh == 0) __syncwarp();
   }
 #else
-  (void)x; (void)lnScale; (void)lnOffset; (void)W1t; (void)W2t; (void)rows; (void)I; (void)b1; (void)b2;
+  (void)x; (void)lnScale; (void)lnOffset; (void)W1t; (void)W2t; (void)rows; (void)I; (void)b1; (void)b2; (void)W1bt;
 #endif
 }
 
@@ -1147,16 +1196,21 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
   constexpr int R = 16 * WARPS * MT;
   // a V100 (sm_70): the one-tile/one-stage form AF2's ReLU transition picks there runs on Volta's own tensor core,
   // which needs both weights transposed - ftWeightsM8 makes those once. Every other device takes the form below.
-  if constexpr (RELU && C == 128 && MT == 1 && NC == 16 && NST == 1) {
+  // AF3's SwiGLU takes it too (LF_FTRANS_SWIGLU_M8): its W1 is [C][2I] where AF2's is [C][I], the gate's I columns
+  // and the linear's I, so it is tiled twice, at ld = 2I.
+  if constexpr ((RELU || LF_FTRANS_SWIGLU_M8) && C == 128 && MT == 1 && NC == 16 && NST == 1) {
     if (m8Runnable()) {
-      const size_t smem8 = (size_t)R * (C + 8) * 2 + (size_t)C * NC * 2 + (size_t)NC * C * 2;
+      const size_t smem8 = (size_t)R * (C + 8) * 2 + ftStage<C, NC, RELU>();
+      const int ld1 = RELU ? I : 2 * I;
       WITH_PAIR_T(
-        const half* w1t8 = ftWeightsM8(W1, I, C, NC, NC, I / NC, false);
+        const half* w1t8 = ftWeightsM8(W1, ld1, C, NC, NC, I / NC, false);
+        const half* w1bt8 = nullptr;
+        if constexpr (!RELU) w1bt8 = ftWeightsM8(W1 + I, ld1, C, NC, NC, I / NC, false);
         const half* w2t8 = ftWeightsM8(W2, C, NC, NC, C, I / NC, true);
         static LF_TLS bool attr8 = false;
-        if (!attr8) { smemAttr((fusedTransitionK8<C, WARPS, PT>), (int)smem8); attr8 = true; }
-        fusedTransitionK8<C, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem8, STREAM>>>(
-          x, lnScale, lnOffset, w1t8, w2t8, rows, I, b1, b2););
+        if (!attr8) { smemAttr((fusedTransitionK8<C, WARPS, PT, RELU>), (int)smem8); attr8 = true; }
+        fusedTransitionK8<C, WARPS, PT, RELU><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem8, STREAM>>>(
+          x, lnScale, lnOffset, w1t8, w2t8, rows, I, b1, b2, w1bt8););
       return;
     }
   }

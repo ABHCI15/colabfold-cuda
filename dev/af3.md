@@ -2224,6 +2224,160 @@ emulation-emptied floor is 3,538 ms. af2 is what was measured here: af3 and ef2 
 ABI change, and their kernels have not been built for sm_70.
 
 
+### A V100 (sm_70): AF3's own (SwiGLU) transition on the same route — measured, faster, and NOT scored (2026-12-27)
+
+The route that *A V100 (sm_70): its own tensor core, and the helpers' ABI (2026-12-19)* introduced
+(`fusedTransitionK8`) serves AF2's ReLU transition. AF3's transition is the SwiGLU one, and on a
+Volta image it took the emulated path: 208 calls a fold, 1,261.6 ms of a 4,434.9 ms fold's 4,357.0 ms kernel time
+(29.0%). This round widened the existing `if constexpr` gate in `fusedTransitionAt` from
+`RELU && C == 128 && MT == 1 && NC == 16 && NST == 1` to `(RELU || LF_FTRANS_SWIGLU_M8) && ...`, so the same kernel
+carries the SwiGLU form too: `W1` is `[C][2I]` where AF2's is `[C][I]`, so it is tiled twice (`ftWeightsM8(W1, 2I, …)`
+and `ftWeightsM8(W1 + I, 2I, …)`); the stage grows one `C*NC` tile (29,696 B a block); a chunk now has two
+accumulators (gate, linear) and the gate is `fusedTransitionK`'s own `v * sigmH(v) * l` in f32, no bias. **`LF_FTRANS_SWIGLU_M8` defaults to 0**, so the default build is the parent commit's behaviour and the route is reached
+only with `--define=LF_FTRANS_SWIGLU_M8=1`.
+
+| per fold, 5CAJ 261 aa, one job one node (113424 / 113437) | emulated (parent) | route on | |
+|---|---:|---:|---|
+| the transition kernel, one call | 1,261.59 ms | **147.47** ms | 8.55x |
+| 208 calls (same count both sides) | 1,261.59 | 147.47 | |
+| trunk | 2,764.0 | 1,648.2 | -1,115.8 |
+| diffusion | 1,609.0 | 1,605.1 | -3.9 |
+| confidence | 49.9 | 27.9 | **-22.0** |
+| fold, wall | 4,434.9 | 3,293.0 | -1,141.9 |
+
+The accounting closes: **-1,141.9 = -1,114.1 (the trunk's transition) - 22.0 (the confidence head's own transition)
+- 5.8 (the rest)**. Every term points at a named kernel; nothing is "the difference is the win".
+
+🔴 **THE GATE IS WIDER THAN "THE TRUNK'S TRANSITION".** It is a shape test, so it takes every `C 128 / MT 1 / NC 16 /
+NST 1` transition `fusedTransitionRaw` can pick. On a Volta image that is three live callers: the trunk's pair
+transition (208 calls), **the confidence head's four calls** (its own `fusedTransitionK<128,4,false,1,16,float,…>`,
+23.96 ms in the parent profile - the -22.0 above), and AF2's ReLU transition (the existing route). A model whose MSA
+channels were 128 would have its MSA transition captured as well (`rows = S*n`, not `n*n`); no model here has that,
+which is why this can stay behind a default-off switch instead of needing a shape test of its own. Read the four
+live callers before claiming the change is confined to one kernel.
+
+**Does it hurt the outputs? Yes — and that is why it is not the default.** `af3/gate.py` on the `=1` build against
+the shipping default, all nine cases (`ligand` / `nucleic` are the gate's own per-ligand and per-nucleic metrics):
+
+| gate case | pLDDT | pTM | other | |
+|---|---:|---:|---|---|
+| `af3-1brs-template` | 94.69 -> 94.69 | 0.9382 -> 0.9383 | rmsd 0.545 -> 0.545 | ok |
+| `af3-5caj-msa` | 95.48 -> 95.47 | 0.9517 -> 0.9515 | rmsd 2.029 -> 2.028 | ok |
+| `af3-5caj-template` | 94.90 -> 94.88 | 0.9505 -> 0.9500 | rmsd 0.490 -> 0.489 | ok |
+| `af3-6mrr` | 87.80 -> 87.77 | 0.7651 -> 0.7653 | rmsd 0.616 -> 0.617 | ok |
+| `af3-6mrr-gol-sep3` | 90.06 -> 90.03 | 0.8490 -> 0.8478 | ligand 0.037 -> 0.037 | ok |
+| `af3-dna-5cm` | 93.95 -> 93.99 | 0.8138 -> 0.8146 | ligand 0.045 -> 0.045, nucleic 0.044 | ok |
+| `af3-dna-duplex` | 93.44 -> 93.53 | 0.2060 -> 0.2065 | nucleic 0.038 | ok |
+| **`af3-glycan`** | **47.20 -> 44.35** | **0.4179 -> 0.4004** | ligand **0.015 -> 0.017** | **MOVED**, pLDDT -2.85, pTM -0.0175 (> 0.01) |
+| **`af3-kitchen-sink`** | **82.21 -> 81.60** | 0.8542 -> 0.8515 | ligand **0.045 -> 0.048**, nucleic 0.035 | **MOVED**, pLDDT -0.61 (> 0.5) |
+
+Both failures are glycan or glycan-containing structures, and the correlation is sharper than "the CCD cases": four
+cases here carry ligands, but **the only two whose ligand metric moved at all (0.015->0.017, 0.045->0.048) are the
+two that went out of tolerance** - the other two ligands (`6mrr-gol-sep3`, `dna-5cm`) did not move and their pLDDT
+changed by 0.03 / +0.04. The worst allowed change among the seven is |dpLDDT| 0.09 and |dpTM| 0.0012
+(`dna-duplex`, `6mrr-gol-sep3`), so the tolerance is not being nibbled at by the passing cases.
+
+The default build, by contrast, is green 9/9 at exit 0 and its recorded V100 baseline is `84a6ea14…`, the same md5
+as the factory tip's column - the default build's gate numbers are the parent's, which is the other half of the
+equivalence claim below.
+
+**And by the per-chain measure, it does not pass parity either.** At a fixed seed and a fixed precision the route
+moves the coordinates: 0.0991 / 0.0413 A per chain against the parent. Against the truncated seed-to-seed spread of
+0.1372 A those are **0.2292 / 0.1764 - 1.67x and 1.29x OVER it**. So: *run, and not passed* (not "not run"). A
+faster number is not an argument for flipping the default; a fixture where it passes is.
+
+**Why 8.55x here and 6.8x above: the two are not comparable, and the denominators are why.** The 6.8x
+(`fusedTransitionK` 814 -> 120 ms) was measured on AF2's call shape; this one on AF3's, whose emulated side is
+heavier per unit of work: two W1 tiles a chunk, two accumulators, `silu(g)*l` in f32 instead of `fmaxf`. Slack on
+our side, too: AF3 passes no biases, so this form reads no `b1` and adds no `b2`, and `RegStage` grows 4 -> 6 pieces
+while the register count stays at 241 (AF2's ReLU form: 244). The ratio of a substitution depends on how much of
+that kernel's time was the substitution, and the two kernels' shapes differ - so the honest statement is that both
+are the same substitution, not that the newer number is a better one.
+
+**Nothing here is past the hardware.** Per call the work is `6*R*C*I` = 26.786 GFLOP (the up-projection
+`2*R*C*2I` = 17.858, the down `2*R*I*C` = 8.929), 5.5715 TFLOP a fold at R = 68,121. The route's 147.47 ms is
+**37.78 TFLOP/s = 33.7% of a V100 PCIe's 112 TFLOPS**. The parent's 1,261.59 ms is 4.42 TFLOP/s, and the right
+denominator for that is not the tensor pipe at all: its SASS issues **no HMMA whatsoever** (0 HMMA, 128
+`CALL.REL.NOINC` into the software `mma1688Emu`). It is 32% of the 13.8 TFLOPS of fp32 CUDA cores. Each arm is
+about a third of the pipe it actually uses - which is the sane reading, and the one that keeps a suspiciously fast
+number from being mistaken for a broken measurement.
+
+**Mechanically, and precisely.** Both instances, one symbol each, from `cuobjdump -sass` of the two builds:
+
+| instance | lines | HMMA | CALL.REL | IMAD | FFMA | F2F | HADD2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fusedTransitionK8<128,4,bf16,false>` (route) | 6,085 | **384** | **0** | 240 | 104 | **40** | 0 |
+| `fusedTransitionK<128,4,false,1,16,bf16,1,1,0>` | 6,789 | **0** | **128** | 994 | 136 | **40** | 32 |
+
+`cuobjdump -res-usage`: **REG:241 STACK:0 LOCAL:0** for the dispatched (bf16) instance, 244 for the `PT=float`
+twin, against the emulated form's 224. No spill; 14 registers of headroom. (Read the resource usage of the
+instantiation that is actually dispatched, and print how many symbols a SASS window contains before counting
+anything in it: a window that matches `fusedTransitionK8` holds two PT variants, and adding their counts together
+doubles every number - 768 HMMA, 80 F2F - which is how this table was wrong once.)
+
+**The conversions are the baseline's, and there are exactly two.** On this path the narrowing to f16 happens at
+`lnRowsToShared`'s output (`__floats2half2_rn`, RNE) and at the gate's pack into the second GEMM's A fragments
+(`pack2`, the same function), and both kernels use the *same template instantiation* of `lnRowsToShared` for
+C 128 - same sites, same rounding. The residual store is f32 -> bf16 (the pair's storage type), not an f16 operand,
+and `LF_ACC16`'s f16 accumulator is unreachable here because `A16` requires `RELU`. So the route adds no narrowing
+site. The SASS agrees (F2F 40 on both sides) but that is not the argument: static instruction counts across two
+different kernel bodies are not comparable, and a matching count can be a coincidence. The argument is per element
+(identical by construction) plus the gate and parity above.
+
+**What it costs in memory, per weight, and why that is not a leak.** `ftWeightsM8` keeps one transposed tile set a
+weight, keyed on the weight's address and dropped by `FORGET_HOOKS` (`forgetDerivedWeights`). The route's is
+384 KB where `transitionW1Tiles` was 256 KB, and the route *replaces* it (the m8 branch returns before
+`transitionW1Tiles` is called), so it is not additive. With 52 transitions in the fold (208 calls / 4 passes) that
+is ~20 MB against ~13 MB, one more 8 MB pool chunk. It does not grow with the number of jobs a resident server
+folds: the keys are the resident weights, so N folds of one model reuse one set. The address in the key is the
+tree's existing hazard, unchanged by this route and covered by the same `forgetEntries -> forgetDerivedWeights`
+guard.
+
+🔴 **WITH THE ROUTE ON, TWO BENCH FILES COMPARE IT WITH ITSELF.** `af3/test_pair_tc5.cu` and
+`af3/test_trans90.cu` call `fusedTransitionRaw(...)` to mean "the `fusedTransitionK` reference". On a Volta image
+with `=1` that reference *is* the m8 route, so those A/B prints would put the new route on both sides. Not changed
+here (it is outside this cut); read them with the switch off, or accept that they compare the route with itself.
+
+**Default build == parent, and here is how that is known.** The switch is an `if constexpr`, so with it off the
+kernel is never odr-used and the symbol is not emitted at all (`cuobjdump -res-usage`: 0 `fusedTransitionK8`
+functions in the default build, 0 in the parent, 2 with the route on). The default build's device code is the
+parent's function for function - 5,089 functions, 2,554,448 instructions, the multiset of per-function instruction
+hashes `de2985eb…` on both sides. Its `cf-af3` md5 is *not* the parent's (`fbc93daa…`), and that is a name-level
+difference, not code: 55 internal-linkage symbols carry an anonymous-namespace hash derived from the translation
+unit, which changes when the header does, and the two binaries embed 12 build-path strings each. A control settles
+it: the **unpatched** parent source rebuilt in a fresh directory gives `fbc93daa…` exactly, so the build directory
+is not the variable - the header edit is, and it changes names only. Delivery: default
+`08c05ba873fdff6451c8830845999dc9`, route `fd49fce475d7634cb9a175df6ea0747c`; the measured binaries
+(`2b999a06…`, `92ef3507…`) have the same device code as those two, function for function (`de2985eb…`,
+`444ce44e…`), so the numbers above transfer to what ships. Folded, the default build gives the parent's PDB
+`e54c204a8960f2f8c97e27b6b5946d8a` at pLDDT 95.35 / pTM 0.9481 and E1 1261.80 / 1261.58 against the parent's
+1261.78 in the same job: +0.02 / -0.20 ms.
+
+**Compile gates.** sm_70 both switch states, sm_80 both (`SAME 5,174 / CHANGED 0`, the route's empty body 16
+instructions with HMMA 0, added 2 / disappeared 0), and sm_75: built here, 0 diagnostics, `--list-elf` all
+`cf-af3.N.sm_75.cubin`, 0 route symbols - and the default state is the only sm_75 form that can ship, since
+`LF_M8N8K4` is 0 on 750 (the body is empty) and `m8Runnable()` is `ptxVersion < 75`, so the route is never
+dispatched on a T4. sm_90a and sm_120 are **not** buildable here: this toolchain is CUDA 12.4.131, `nvcc
+--list-gpu-arch` stops at `compute_90`, and its ptxas rejects `cp.async.bulk.tensor` in `opmfused12_tu`'s sm_90a
+PTX with 68 identical diagnostics at the same first line (1020) on the **unpatched** parent tree as well, in a
+translation unit this change does not touch. On the current `faster` (`08fcb372`, its own `cpp` pin `9f15f3f5`) the
+patched file is unchanged upstream, so it drops in as a whole-file replacement: both switch states compile there,
+`rc=0`, 0 diagnostics, route symbols 0 and 2 - the same behaviour as on the measured base. No timing was taken
+there; the numbers above are the measured base's.
+
+**Two notes on how this was measured** (they are the reason the numbers can be trusted):
+`X` - the first GEMM's share - is **625.45 ms** from an A/B/A/B/A/B/A/B job with the first GEMM emptied
+(1,261.41 - 635.90), whose three paired differences agree to 0.24 ms (0.04%); the same figure taken across two
+different nodes had read 635.75, which is why every difference in this section is same-job same-node.
+And one earlier report's `sass_diff rc=0` for the sm_80 comparison was **void** - `python3` was not on the path
+after `module purge`, the diff file was 0 bytes, and the `rc` came from `tee` - so the sm_80 numbers quoted above
+are the ones two independent axes produced afterwards, not that job's.
+
+🔴 **NUMBERS DO NOT GO IN SOURCE COMMENTS.** The switch's comment in `fusedtransition.cuh` carries a summary of
+this section, and every edit to it renames those 55 symbols and changes every md5 above. This file is the copy of
+record; when these numbers move (another fixture, another seed, a re-measurement), change them here. The source
+comment should be a pointer to this section, edited only when the file is touched for another reason.
+
 ### 🔴 10,127 tokens on Colab's RTX PRO 6000: 7.4 minutes, 6.9 with FP8 (2026-10-09)
 
 (With the triangle's contraction in FP8 - docs/EF2FAST.md, "FP8 for the triangle's contraction" - the same fold's
