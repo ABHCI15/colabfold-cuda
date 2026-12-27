@@ -6546,8 +6546,12 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
   // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
+  // (from 64 tokens up, bio-rat's #779: it was 512)
+#ifndef LF_PAIR_MEGA_MIN
+#define LF_PAIR_MEGA_MIN 64
+#endif
   static const bool pairMegaOn = true;
-  if (pairMegaOn && n >= 512 && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
+  if (pairMegaOn && n >= LF_PAIR_MEGA_MIN && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
       hasW(E + ".embedTrunkPairCond") && !hasW(Pc + ".zTrunkProjection") && !hasW(Pc + ".relpeProjection") &&
       !M.flag("trunk.dialect.chaiDiffusionConditioning") &&
       (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&
