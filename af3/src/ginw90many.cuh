@@ -5,6 +5,7 @@
 // H100 SXM, 1,000 tokens: 256 channels -13%, 320 -7%, 384 -8%, 448 -5% (8-bit keys packed for the attention). Four warpgroups were level
 // at 256 to 384 channels and slower above. (ginw90_tu.cu's: after ginw90.cuh.)
 #pragma once
+#include "ginmoments.cuh"   // (the per-width moment switches; included directly so the file stands alone)
 #ifndef LF_GINW90_COEFF_SMEM
 #define LF_GINW90_COEFF_SMEM 1
 #endif
@@ -194,16 +195,56 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
         // this can. It also answers the stale-sink case without knowing where the schedule chunks
         // (KITE, issue 5 #8110502435): rows compared is reported alongside mismatches, so a run
         // that never armed is distinguishable from one that armed and agreed.
+        // A tolerance on the MOMENTS is not a tolerance on what the moments are used for
+        // (KITE, issue 5 #8112777578). At C=320 a row [1.5, 1, ..., 1] has (320.5, 321.25) and
+        // its all-ones neighbour (320, 320): 0.156% and 0.389% apart, both inside 1%, yet the
+        // variance is a small difference of two large numbers and goes 7.788e-4 -> 0, so the
+        // first channel normalises to 17.7470 instead of 158.1139, a difference of 140.3669 (the
+        // 1e-5f below is in BOTH variances, as the consumer has it). The check that matters is on the
+        // normalised channel, so that is what is measured here; the moment check is kept, with
+        // its comparisons inverted so that a NaN fails them instead of passing.
         if constexpr (VERIFY) {
-          if (ok && p.statsIn && slane == 0) {
-            const float2 st = __ldg(p.statsIn + src);
-            const bool bad = fabsf(st.x - s) > 1e-2f * fmaxf(1.f, fabsf(s)) ||
-                             fabsf(st.y - ss) > 1e-2f * fmaxf(1.f, fabsf(ss));
-            atomicAdd(p.vcnt + 0, 1ull);
-            if (bad) {
-              const unsigned long long m = atomicAdd(p.vcnt + 1, 1ull);
-              if (m < 5) printf("GIN-VERIFY MISMATCH src=%llu reduced=(%.4f,%.4f) stats=(%.4f,%.4f)\n",
-                                (unsigned long long)src, s, ss, st.x, st.y);
+          if (ok && p.statsIn) {
+            // The injected swap moves ONLY what the comparison reads, so the kernel's own output
+            // is untouched and the arm stays a pure measurement of the predicate. XOR 1 takes the
+            // neighbouring pair element, guarded so an odd n cannot step past the plane.
+            const size_t vsrc = (p.statsSwap && (src ^ (size_t)1) < (size_t)p.n * (size_t)p.n)
+                                    ? (src ^ (size_t)1) : src;
+            const float2 st = __ldg(p.statsIn + vsrc);
+            // Counted HERE, before the warp max and before anything derived from st
+            // (KITE, issue 5 #8112820000): a NaN moment makes every difference below NaN, and
+            // fmaxf returns its finite operand, so the maximum would quietly drop it.
+            const bool nf = !isfinite(st.x) || !isfinite(st.y);
+            if (nf && slane == 0) atomicAdd(p.vcnt + 2, 1ull);
+            const float mR = st.x * (1.f / C);
+            const float rR = rsqrtf(fmaxf(st.y * (1.f / C) - mR * mR, 0.f) + 1e-5f), nR = -mR * rR;
+            const float mL = s * (1.f / C);
+            const float rL = rsqrtf(fmaxf(ss * (1.f / C) - mL * mL, 0.f) + 1e-5f), nL = -mL * rL;
+            float worst = 0.f;
+#pragma unroll
+            for (int sl = 0; sl < NSL64; ++sl) {
+              auto d = [&](uint32_t u) {
+                const float a = bflo(u), b = bfhi(u);
+                worst = fmaxf(worst, fabsf(fmaf(a, rR, nR) - fmaf(a, rL, nL)));
+                worst = fmaxf(worst, fabsf(fmaf(b, rR, nR) - fmaf(b, rL, nL)));
+              };
+              d(raw[sl].x); d(raw[sl].y); d(raw[sl].z); d(raw[sl].w);
+            }
+#pragma unroll
+            for (int o = 4; o; o >>= 1) worst = fmaxf(worst, __shfl_xor_sync(sgMask, worst, o));
+            if (slane == 0) {
+              atomicAdd(p.vcnt + 0, 1ull);                       // rows compared, the coverage count
+              // worst normalised-channel difference over the whole run, as an ordered bit
+              // pattern (valid for non-negative floats; a NaN sorts above every finite one)
+              if (worst > 0.f || isnan(worst))
+                atomicMax(p.vcnt + 3, (unsigned long long)__float_as_uint(worst));
+              const bool bad = nf || !(fabsf(st.x - s) <= 1e-2f * fmaxf(1.f, fabsf(s))) ||
+                                     !(fabsf(st.y - ss) <= 1e-2f * fmaxf(1.f, fabsf(ss)));
+              if (bad) {
+                const unsigned long long m = atomicAdd(p.vcnt + 1, 1ull);
+                if (m < 5) printf("GIN-VERIFY MISMATCH src=%llu reduced=(%.4f,%.4f) stats=(%.4f,%.4f) worstNorm=%.4f\n",
+                                  (unsigned long long)src, s, ss, st.x, st.y, worst);
+              }
             }
           }
         }
@@ -437,7 +478,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
     if (pack) {
       // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
       // precedence and keeps STATSIN false, so its output is the stock output.
-      if constexpr (CC == 256 || CC == 320) {
+      if constexpr (ginmoments::at(CC)) {
         if (p.statsIn && p.vcnt) {
           static LF_TLS bool av = false;
           lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true>), av, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");

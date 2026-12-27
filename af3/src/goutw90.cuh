@@ -29,6 +29,7 @@
 #ifndef LF_GOUTW90
 #define LF_GOUTW90 0
 #endif
+#include "ginmoments.cuh"   // (the moment handoff's per-width switches; both sides read it)
 // The top k slab of a padded width is half TMA zero fill, so half its k-steps multiply by zero and
 // are skipped. Build with --define=LF_GOUTW_KTAIL=0 to emit the full tile instead: same results,
 // more work, which is the control that says what the trim is worth. (KITE's LF_TRI_KTAIL in
@@ -51,6 +52,13 @@
 #endif
 #ifndef LF_GOUTW448
 #define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)
+#endif
+// 384 channels, OpenDDE. The arm GOUTW_CASE(384, 384, 2, 1, true) has been built all along but the
+// width list at pairtrack.cuh never named 384, so nothing could reach it (GENIE, issue 5
+// #8112762916). It has no timing of its own, so it gets its own switch and waits for one like 448
+// and 512 do, rather than being folded into a neighbour's score (PLUMB, #8112920102).
+#ifndef LF_GOUTW384
+#define LF_GOUTW384 0
 #endif
 namespace goutw90 {
 

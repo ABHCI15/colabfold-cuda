@@ -150,7 +150,7 @@ inline void launchClusterPdl(K kernel, dim3 grid, dim3 block, size_t smem, int c
 
 // The producing goutw90K writes each pair row's LayerNorm moments here and the consuming
 // ginw90ManyK reads them instead of re-reducing (WARP, issue 5 #8106710556). Both units need the
-// pointer, so it lives here. Opt-in: LF_GIN_STATS=1. LF_GOUT_STATS=2 publishes both directions,
+// pointer, so it lives here. Opt-in per width: LF_GIN_MOMENTS_<C>. LF_GIN_MOMENTS_BOTH publishes both directions,
 // which exists only so the two can be compared.
 namespace lf_stats {
 inline float2* SINK = nullptr;
@@ -174,9 +174,15 @@ struct Dump {
   ~Dump() {
     fprintf(stderr, "[gout-stats] producer passes %llu, whole-plane %llu, stats launches %llu\n", PASSES, WHOLE, ARMS);
     if (VCNT) {
-      unsigned long long h[2] = {0, 0};
+      unsigned long long h[4] = {0, 0, 0, 0};
       cudaMemcpy(h, VCNT, sizeof(h), cudaMemcpyDeviceToHost);
-      fprintf(stderr, "[gin-verify] rows compared %llu, mismatches %llu\n", h[0], h[1]);
+      const unsigned wb = (unsigned)h[3];
+      float worst = 0.f;
+      memcpy(&worst, &wb, sizeof(worst));
+      fprintf(stderr,
+              "[gin-verify] rows compared %llu, mismatches %llu, nonfinite moments %llu, "
+              "worst normalised channel diff %.6g\n",
+              h[0], h[1], h[2], (double)worst);
     }
   }
 };

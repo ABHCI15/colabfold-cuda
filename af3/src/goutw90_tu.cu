@@ -124,26 +124,16 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // k-th row pass entirely, before either counter, while leaving both neighbouring column passes
   // eligible. A correct latch then loses exactly the one column plane that followed it: at 600
   // tokens, 799 arms and 287,640,000 rows compared instead of 800 and 288,000,000.
+#if LF_GIN_MOMENTS_DEBUG
   static const int skipRow = getenv("LF_GOUT_SKIP_ROW") ? atoi(getenv("LF_GOUT_SKIP_ROW")) : 0;
   if (skipRow && p.rowPass) { static int rowSeen = 0; if (++rowSeen == skipRow) return false; }
+#endif
   // The moment sink (WARP, issue 5 #8106710556): one n x n float2 plane that the producing
-  // goutw90K writes and the consuming ginw90ManyK reads. Grown on demand, kept between folds.
-  static const int statsOn = getenv("LF_GOUT_STATS") ? atoi(getenv("LF_GOUT_STATS")) : 0;
+  // goutw90K writes and the consuming ginw90ManyK reads. The CALLER owns it now - pairtrack takes
+  // it from the named scratch arena, which is fatal on failure - so there is no path where a
+  // short allocation silently turns the reader off and moves the summation order.
   Params pw = p;
-  if (statsOn) {
-    static float2* sink = nullptr;
-    static size_t have = 0;
-    const size_t need = (size_t)p.n * (size_t)p.n;
-    if (need > have) {
-      if (sink) cudaFree(sink);
-      // A failed allocation (a capture in progress, or a full card) leaves stats off rather than
-      // killing the fold: nothing arms, and the run simply measures the shipped path.
-      if (cudaMalloc(&sink, need * sizeof(float2)) != cudaSuccess) { cudaGetLastError(); sink = nullptr; have = 0; }
-      else have = need;
-    }
-    pw.stats = sink;
-    lf_stats::SINK = sink;
-  }
+  lf_stats::SINK = pw.stats;
   // WHOLE PLANE ONLY, and decided ONCE per pass before any launch, not per chunk
   // (PLUMB, issue 5 #8109424830). gp.tiles = (prs / n) * tilesRow, so the pass is one unchunked
   // plane exactly when tiles == n * tilesRow. There is then no schedule under which half a plane
@@ -151,9 +141,9 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // Mode 1 arms the ROW pass only -- p.rowPass, not !p.tr. Mode 2 keeps both directions as a
   // diagnostic; it writes 800 column planes at 600 tokens that no consumer ever reads.
   const bool wholePlane = p.tiles == p.n * p.tilesRow;
-  const bool armStats = statsOn && pw.stats && wholePlane && (statsOn == 2 || p.rowPass);
+  const bool armStats = pw.stats && wholePlane && (LF_GIN_MOMENTS_BOTH || p.rowPass);
   lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
-  if (statsOn) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
+  if (pw.stats) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
   // ONE table (KITE, issue 5 #8110975868). `go` forwards the SAME nine shape constants to either
   // the stats twin or the shipped kernel, with if constexpr restricting the twin to the widths
   // whose consumer can read moments. There is no second shape list, so the two cannot drift -- an
@@ -169,7 +159,7 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
     const unsigned grid = (unsigned)std::min((p.tiles + RGV - 1) / RGV, sms);
     // The moments are summed over the C channels the epilogue writes, so Wd does not enter; the
     // restriction is on the consumer, which reads them only in ginw90ManyK at 256 and 320.
-    constexpr bool STATS_OK = (CV == 256 || CV == 320);
+    constexpr bool STATS_OK = ginmoments::at(CV);
     if constexpr (STATS_OK) {
       if (armStats) {
         static LF_TLS bool as = false;

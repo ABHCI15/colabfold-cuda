@@ -3940,7 +3940,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
           const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
-          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448)) &&
+          if (!trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384)) &&
               ((D == 32 && C != 512) || gwMore) && gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -3952,6 +3952,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gp.n = n; gp.a0 = (int)r0; gp.tilesRow = (n + 63) / 64;
             gp.tiles = (int)(prs / n) * gp.tilesRow; gp.tr = false;
             gp.rowPass = !tr;   // the direction, as against gp.tr, which is the layout
+            // The moment sink comes from the named scratch arena, asked for on every armed pass
+            // and FATAL if it cannot be served (PLUMB, issue 5 #8111870104). The old form grew a
+            // private cudaMalloc and left the reader off when it failed, which changed the order
+            // the sums come in - so the last digits of a fold depended on how much memory was
+            // free. It is also released and counted like every other scratch buffer now.
+            if (ginmoments::at(C))
+              gp.stats = scratch<float2>("gout.moments", (size_t)n * (size_t)n);
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
           }

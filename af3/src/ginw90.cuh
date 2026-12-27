@@ -5,13 +5,29 @@
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
 #include "tu_common.cuh"
+#include "ginmoments.cuh"
 
 namespace ginw90 {
-// The moment reader (WARP, issue 5 #8106710556). LF_GIN_STATS=1 lets the COLUMN-direction
-// ginw90ManyK take the LayerNorm moments the row-direction goutw90K already wrote, instead of
-// re-deriving them. LF_GIN_VERIFY=1 additionally keeps the reduction, uses it, and compares.
-inline bool ginReaderOn() { static const bool v = getenv("LF_GIN_STATS") && atoi(getenv("LF_GIN_STATS")) != 0; return v; }
+// The moment reader (WARP, issue 5 #8106710556). At a width whose LF_GIN_MOMENTS_<C> is on, the
+// COLUMN-direction ginw90ManyK takes the LayerNorm moments the row-direction goutw90K already
+// wrote instead of re-deriving them. With LF_GIN_MOMENTS_DEBUG=1, LF_GIN_VERIFY=1 additionally
+// keeps the reduction, uses it, and compares the two (see ginmoments.cuh).
+// Per width, compile-time, shared with the producer (ginmoments.cuh).
+inline bool ginReaderOn(int C) { return ginmoments::at(C); }
+#if LF_GIN_MOMENTS_DEBUG
 inline bool ginVerifyRequested() { static const bool v = getenv("LF_GIN_VERIFY") && atoi(getenv("LF_GIN_VERIFY")) != 0; return v; }
+#else
+inline bool ginVerifyRequested() { return false; }
+#endif
+// Fault injection for VERIFY (KITE, issue 5 #8112777578), debug only: LF_GIN_SWAP_ROW=1 makes the
+// comparison read the ADJACENT pair element's moments instead of its own. A correct predicate must
+// trip on it; the old 1% moment check did not, because two neighbouring rows agree to 0.4% on the
+// sum of squares while their variances differ by all of themselves.
+#if LF_GIN_MOMENTS_DEBUG
+inline bool ginSwapRowRequested() { static const bool v = getenv("LF_GIN_SWAP_ROW") && atoi(getenv("LF_GIN_SWAP_ROW")) != 0; return v; }
+#else
+inline bool ginSwapRowRequested() { return false; }
+#endif
 // "Not asked for" and "asked for and unavailable" must not be the same answer (KITE, issue 5
 // #8111857578). Returning null for both let a VERIFY run whose counter failed to allocate fall
 // through to the plain reader arm in launchE4_ManyTU: an unverified run that still prints zero
@@ -19,10 +35,12 @@ inline bool ginVerifyRequested() { static const bool v = getenv("LF_GIN_VERIFY")
 inline unsigned long long* ginVerifyBuf() {
   if (!ginVerifyRequested()) return nullptr;
   if (!lf_stats::VCNT) {
-    if (cudaMalloc(&lf_stats::VCNT, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+    // [0] rows compared, [1] moment mismatches, [2] nonfinite moments, [3] worst normalised
+    // channel difference as a float bit pattern
+    if (cudaMalloc(&lf_stats::VCNT, 4 * sizeof(unsigned long long)) != cudaSuccess) {
       cudaGetLastError(); lf_stats::VCNT = nullptr; return nullptr;   // asked for and unavailable; the caller must stop
     }
-    cudaMemset(lf_stats::VCNT, 0, 2 * sizeof(unsigned long long));
+    cudaMemset(lf_stats::VCNT, 0, 4 * sizeof(unsigned long long));
     lf_stats::armDump();   // rows compared is reported beside the producer counts
   }
   return lf_stats::VCNT;
@@ -68,6 +86,7 @@ struct Params {
   float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
   // The LayerNorm moments the producing gout wrote, in pair-element order. null = reduce here.
   const float2* statsIn = nullptr;
+  bool statsSwap = false;               // VERIFY fault injection only (LF_GIN_SWAP_ROW)
   unsigned long long* vcnt = nullptr;   // VERIFY arm only (LF_GIN_VERIFY)
 };
 
@@ -2163,14 +2182,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       // moments to read. ARMED is the producer's whole-plane verdict for THIS pass, so the width
       // and n must match what it armed; it is cleared on every pass, so one whose producer never
       // ran cannot inherit a previous pass's true.
-      p.statsIn = (ginReaderOn() && tr && lf_stats::SINK && lf_stats::ARMED && lf_stats::ARMED_N == (int)n &&
-                   (C == 256 || C == 320)) ? lf_stats::SINK : nullptr;
+      p.statsIn = (ginReaderOn(C) && tr && lf_stats::SINK && lf_stats::ARMED &&
+                   lf_stats::ARMED_N == (int)n) ? lf_stats::SINK : nullptr;
       // Cleared on BOTH directions, not only after a read. The row-direction consumer runs
       // before the row-direction producer, so clearing here makes the latch exactly one
       // producer/consumer pair long: a column pass reads only what the row producer of its own
       // block armed, even when that producer is bypassed and never reaches its own clear
       // (PLUMB, issue 5 #8111879949).
       lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+      p.statsSwap = p.statsIn && ginSwapRowRequested();
       p.vcnt = p.statsIn ? ginVerifyBuf() : nullptr;
       // Asked for and unavailable is NOT the same as not asked for. Without this the launcher
       // below would pick the plain reader arm on a null counter and the run would still report
