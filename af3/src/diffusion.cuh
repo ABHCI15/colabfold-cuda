@@ -3525,6 +3525,17 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               if (dualTok && period >= 384 && (!fp8Denoiser() || pdl8)) {
                 if constexpr (A16 && !R) {
                   if (period > 448 && lfmath::allowApprox() && gaaA2On()) {
+#if LF_ADALN_A2_WARP90 && defined(LF_AF3_MAIN_TU)
+                    if (!out && gate && !ADALN_ACT_F16 && ADALN_DUALSC && hopperKernels() && ((ldg | lds) & 7) == 0 &&
+                        ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) |
+                          reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift)) & 15u) == 0 &&
+                        !(reinterpret_cast<uintptr_t>(ADALN_DUAL8) & 7u)) {
+                      pdlLaunch(adaf16::gatedAddAdaLnA2WarpK, dim3(period), dim3(160), 0,
+                                reinterpret_cast<__nv_bfloat16*>(actPtr), y, gate, ldg, scale, shift, lds,
+                                period, aProp, ADALN_DUAL8, ADALN_DUALSC);
+                      return;
+                    }
+#endif
                     static const bool carveDA2 = [] {
                       if (true)
                         cudaFuncSetAttribute((gatedAddAdaLnTokK<false, false, true, true, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);

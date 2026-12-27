@@ -130,4 +130,105 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
   }
 #endif
 }
+
+#ifndef LF_ADALN_A2_WARP90
+#define LF_ADALN_A2_WARP90 0
+#endif
+#if LF_ADALN_A2_WARP90 && defined(LF_AF3_MAIN_TU)
+// gatedAddAdaLnTokK<false,false,true,true,true> for a byte-only QKV input. Keep
+// the BF16 residual, A2 arithmetic and per-row scales. One warp now owns a sample's
+// entire row, so neither the moments nor the peak need a block-wide exchange.
+__global__ void __launch_bounds__(160, 5)
+gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg,
+                     const half* scale, const half* shift, int lds, int period, uint64_t aProp,
+                     uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
+#ifdef LF_ADAF16_ON
+  uint64_t aPol;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+  const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
+  scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const unsigned token = blockIdx.x, row = warp * (unsigned)period + token;
+  const unsigned c = lane * 8, base = row * 768u + c;
+  __shared__ uint4 cond[3][3][32];
+  uint4 v[3], upd[3];
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    const uint4* p = reinterpret_cast<const uint4*>(act + base + h * 256);
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v[h].x), "=r"(v[h].y), "=r"(v[h].z), "=r"(v[h].w) : "l"(p) : "memory");
+  }
+  if (warp < 3) {
+    const half* src = warp == 0 ? gate + (size_t)token * ldg :
+                      (warp == 1 ? scale : shift) + (size_t)token * lds;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+      uint4 z = __ldca(reinterpret_cast<const uint4*>(src + c + h * 256));
+      if (warp != 2) z = sig4(z, __float2half2_rn(0.5f));
+      cond[warp][h][lane] = z;
+    }
+  }
+  __syncthreads();
+  PDL_WAIT(); PDL_TRIGGER();
+#pragma unroll
+  for (int h = 0; h < 3; ++h) upd[h] = *reinterpret_cast<const uint4*>(y + base + h * 256);
+
+  // The original lane pair sums adjacent groups of four. Its second h (128
+  // channels away) becomes XOR 16 here, followed by the original XORs / 2.
+  float s[3], ss[3];
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    const uint4 g = cond[0][h][lane];
+    float t[2], tt[2];
+    uint2 st[2], vu[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float4 a = affn90::bf2f4(j ? make_uint2(v[h].z, v[h].w) : make_uint2(v[h].x, v[h].y));
+      const float2 d0 = __half22float2(__hmul2(h2(j ? upd[h].z : upd[h].x), h2(j ? g.z : g.x)));
+      const float2 d1 = __half22float2(__hmul2(h2(j ? upd[h].w : upd[h].y), h2(j ? g.w : g.y)));
+      a.x += d0.x; a.y += d0.y; a.z += d1.x; a.w += d1.y;
+      st[j] = affn90::f42bf2(a);
+      vu[j] = make_uint2(u2(__floats2half2_rn(a.x, a.y)), u2(__floats2half2_rn(a.z, a.w)));
+      t[j] = a.x + a.y + a.z + a.w;
+      tt[j] = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+    uint4* p = reinterpret_cast<uint4*>(act + base + h * 256);
+    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;\n" ::
+                 "l"(p), "r"(st[0].x), "r"(st[0].y), "r"(st[1].x), "r"(st[1].y), "l"(aPol) : "memory");
+    v[h] = make_uint4(vu[0].x, vu[0].y, vu[1].x, vu[1].y);
+    // TokK adds its first pair of four-channel sums to +0, including for signed zero.
+    s[h] = 0.f + (t[0] + t[1]); ss[h] = 0.f + (tt[0] + tt[1]);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+#pragma unroll
+    for (int h = 0; h < 3; ++h) { s[h] += __shfl_xor_sync(~0u, s[h], o); ss[h] += __shfl_xor_sync(~0u, ss[h], o); }
+  }
+  const float mean = (s[0] + s[1] + s[2]) * (1.f / 768.f);
+  const float inv = rsqrtf(fmaxf((ss[0] + ss[1] + ss[2]) * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f);
+  const __half2 negMean = __float2half2_rn(-mean), invH = __float2half2_rn(inv);
+  uint32_t mx = 0;
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    const uint4 sc = cond[1][h][lane], sh = cond[2][h][lane];
+    v[h].x = gaaAdaH2(v[h].x, negMean, invH, sc.x, sh.x);
+    v[h].y = gaaAdaH2(v[h].y, negMean, invH, sc.y, sh.y);
+    v[h].z = gaaAdaH2(v[h].z, negMean, invH, sc.z, sh.z);
+    v[h].w = gaaAdaH2(v[h].w, negMean, invH, sc.w, sh.w);
+    const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
+    mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+  }
+  const uint32_t peak = __reduce_max_sync(~0u, max(mx >> 16, mx & 0xffffu));
+  const uint16_t p16 = (uint16_t)peak;
+  const float amax = __half2float(*reinterpret_cast<const half*>(&p16));
+  const float sc = peak >= 0x7c00u ? NAN : (amax > 1e-6f ? fminf(416.f / amax, 65504.f) : 1.f);
+  if (!lane) dualSc[row] = 1.f / sc;  // TokK takes the reciprocal before conversion to half.
+  const __half2 q = __float2half2_rn(sc);
+#pragma unroll
+  for (int h = 0; h < 3; ++h)
+    *reinterpret_cast<uint2*>(dual8 + base + h * 256) =
+        make_uint2(e4m3x4(gaaMulH2(v[h].x, q), gaaMulH2(v[h].y, q)),
+                   e4m3x4(gaaMulH2(v[h].z, q), gaaMulH2(v[h].w, q)));
+#endif
+}
+#endif
 }  // namespace adaf16
