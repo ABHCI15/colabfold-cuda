@@ -1622,6 +1622,9 @@ inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const 
   };
   if (tc && a.D == 32 && tc5::ready()) {
     const HSrc qs_ = hsrc<32>(q, ldq, a.B, a.Q, a.H), ks_ = hsrc<32>(k, ldk, a.B, a.K, a.H), vs_ = hsrc<32>(v, ldv, a.B, a.K, a.H);
+#if LF_GRAD_TC5_OPT
+    if (launchGridFwdTcTma(a, bt, qs_, ks_, vs_, o, ldo, lse, gate, ldg, og, ldog, ka2, Npq, Npk)) return true;
+#else
     auto go = [&](auto Nc) {   // (three query tiles a block where the queries fill them, else two: no tile spent on padding)
       constexpr int NG = decltype(Nc)::value;
       static bool attr = false;
@@ -1631,6 +1634,7 @@ inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const 
     };
     if (a.Q % (3 * TQ) == 0) go(std::integral_constant<int, 3>{}); else go(std::integral_constant<int, 2>{});
     return true;
+#endif
   }
   if (a.D == 32) run(std::integral_constant<int, 32>{}); else run(std::integral_constant<int, 16>{});
   return true;

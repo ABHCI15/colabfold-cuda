@@ -254,7 +254,7 @@ inline GridSave gridForwardBf(const GridAttn& g, const Dialect& d, const real* p
     // (flash::gridForwardBf), where the shape has that kernel
     const Sdpa sd_ = gridSdpa(g, n, g.transpose ? maskT : mask, s.nb);
     s.lse = ARENA.get((size_t)2 * sd_.B * sd_.H * sd_.Q);
-    if (!FLASH || !flash::gridForwardBf(sd_, q, P, k, P, v, P, ob, HD, s.lse, gt, P, og, HD)) {
+    if (!FLASH || !flash::gridForwardBf(sd_, q, P, k, P, v, P, ob, HD, s.lse, gt, P, og, HD, LF_GRAD_TC5_OPT && n >= 256)) {
       gateSigLdBfK<<<blocks(nn * HD), 256, 0, STREAM>>>(gt, nn, HD, P);
       sdpaForwardBf(sd_, q, P, k, P, v, P, ob, HD, s.lse);
       gateMulBfK<<<blocks(nn * HD), 256, 0, STREAM>>>(og, ob, gt, nn, HD, P);
