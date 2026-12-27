@@ -3614,6 +3614,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const unsigned char* wq8 = nullptr;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
   bool mx8PairIn = false;
+#if LF_MXFP8_GRID_BIAS_SM12
+  bool mx8FuseBias = false;
+#endif
   if constexpr (std::is_same_v<T, half>) {
     mx8PairIn = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
@@ -3631,8 +3634,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
     if (mx8PairIn) {
-      biasFused = lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0,
-                              bias, n, stride, tr && swapBias, LOG2E);
+#if LF_MXFP8_GRID_BIAS_SM12
+      mx8FuseBias = mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+      if (mx8FuseBias) {
+        biasFused = true;
+      } else
+#endif
+      {
+        biasFused = lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0,
+                                bias, n, stride, tr && swapBias, LOG2E);
+      }
       if (!biasFused) {
         mx8PairIn = false;
         if (!streamNorm) norm = scratch<T>("grid.norm", pairs * C);
@@ -3728,7 +3739,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
 #if !defined(LF_GRID_WHOLE) || LF_GRID_WHOLE
+#if LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+  if (LF_GRID_DIRECT && directOut && PAIR16 && !outBias && MASK_ALL_ONES && (!shortPair(pairs, C) || mx8FuseBias) && perRow * n <= cardBytes() / 5) maxR = n;
+#else
   if (LF_GRID_DIRECT && directOut && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
+#endif
 #endif
   // (a Hopper card's fused form: a column direction with every row in one chunk writes its output where the pair wants it,
   // for the one GEMM into the pair, where a part of the rows took an f16 output, its own GEMM and a scatter - OpenDDE and Mol-1
@@ -3755,6 +3770,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
+#if LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    if (mx8FuseBias && (glo != 0 || ghi != n || R < (size_t)n)) {
+      lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0, bias, n, stride, tr && swapBias, LOG2E);
+      mx8FuseBias = false;
+    }
+  }
+#endif
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
@@ -3865,8 +3888,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
       if constexpr (std::is_same_v<T, half>) {
         if (mx8PairIn) {
-          made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
-                                       Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr);
+#if LF_MXFP8_GRID_BIAS_SM12
+          if (mx8FuseBias && r0 == 0) {
+            made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                             Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
+                                             heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr);
+            if (!made) {
+              lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0, bias, n, stride, tr && swapBias, LOG2E);
+              mx8FuseBias = false;
+            }
+          } else
+#endif
+          {
+            made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                         Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr);
+          }
           if (!made) {
             T* g = scratch<T>("grid.act", prs * C);
             if (tr) lnPairRowsTransposed<T>(pair, g, n, C, r0, rows, pre + ".actNormScale", pre + ".actNormOffset");
