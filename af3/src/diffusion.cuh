@@ -3268,13 +3268,14 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
 #endif
 #if LF_ADA_MX12_ON
-          // (5 samples, or a chain's 3 or 2: any other count keeps the f16 rows)
+          // (5 samples, one, or a chain's 3 or 2: any other count keeps the f16 rows)
           if constexpr (!R && !A16)
-            if (ADALN_MX.q8 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
-                (rows == 5 * period || rows == 3 * period || rows == 2 * period)) {
+            if (ADALN_MX.q8 && y && out && !noRes && !out2 && (period >= 128 || rows == period) && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
+                (rows == 5 * period || rows == 3 * period || rows == 2 * period || rows == period)) {
               auto kernel = rows == 5 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 5, true>
                           : rows == 3 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 3, true>
-                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>;
+                          : rows == 2 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>
+                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 1, true>;
               kernel<<<period, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, nullptr, period, 0.f, (uint64_t)ADALN_MX.ovf, ADALN_MX.q8, reinterpret_cast<float*>(ADALN_MX.sf));
               ADALN_MX.done = true;
               return;

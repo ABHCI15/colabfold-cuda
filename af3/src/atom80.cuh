@@ -650,6 +650,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   }
 }
 
+#include "atomfew12.cuh"
 struct QkvW10Args {
   float* act;
   const float *qScale, *qShift, *kScale, *kShift;
@@ -1915,6 +1916,14 @@ inline void runFfnLn(float* act, const half* y, const float* gate, const float* 
   const bool hasTr2 = wTr2 != nullptr;
   const int ro = roundOut ? 1 : 0;
 
+#if LF_ATOM_FEW12
+  // an sm_120 under 114 SMs, atoms that leave SMs empty: atomfew12.cuh, one block an SM
+  if (!up && hasTr2 && !noRes && !raw && !out && !attOut && ccOf() == 120 && smallSm120()) {
+    const int sms = tri90::smCount();
+    if (A <= 32 * sms && fitsSmem((size_t)few12Smem<2>())) { launchFfnFew12<2>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+    if (A <= 64 * sms && fitsSmem((size_t)few12Smem<4>())) { launchFfnFew12<4>(act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out, A, q1, I, ro); return; }
+  }
+#endif
   if (noRes) {
     // NO_RES path (Chai-1 / RF3): SACT unused; UP always false here (guarded by caller)
     if (hasTr2) {

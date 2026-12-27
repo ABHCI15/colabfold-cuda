@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(LayF16::NTHR, 1) msaTrans3WgF16K(const __grid_
 }
 
 // =================================================================================================
-// Kernel 2: msaTrans3WgE8K (NCWG=3, BM=192, NTHR=512, 213,120 B SMEM, 1979 TFLOP/s W1 & W2!)
+// Kernel 2: msaTrans3WgE8K (NCWG=3, BM=192, NTHR=512, 228,992 B SMEM, 1979 TFLOP/s W1 & W2!)
 // =================================================================================================
 struct LayE8 {
   static constexpr int C = 256, I = 1024, BM = 192, BH = 128, NHC = I / BH;
