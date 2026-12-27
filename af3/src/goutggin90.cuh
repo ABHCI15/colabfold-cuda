@@ -78,6 +78,46 @@ struct LayGGE8 {
   static_assert(SMEM <= 232448, "goutgGin90K QKV_E8 shared memory");
 };
 
+// 3-WG QKV_E8 + SEP_X layouts (LF_GG3_QKV8=1): resident 81 KB E4M3 weights + disjoint sP/sY/sX per warpgroup.
+#ifndef LF_GG3_QKV8
+#define LF_GG3_QKV8 1
+#endif
+struct LayGGE8R3 {
+  static constexpr int RW = 3, NTHR = RW * 128, HTILE = 16384;
+  static constexpr int WOUT_O   = 0;
+  static constexpr int WG_O     = 16384;
+  static constexpr int WQ_O     = 32768;
+  static constexpr int WV_O     = 49152;
+  static constexpr int WK_O     = 65536;                   // 17,408 B (K136: 16 KB Wk + 1 KB Wb)
+  static constexpr int P_O      = 82944;                   // 3 x 16 KB = 49,152 B (1024-B aligned)
+  static constexpr int Y_O      = 132096;                  // 3 x 16 KB = 49,152 B (dedicated Q/K/V staging)
+  static constexpr int X_O      = 181248;                  // 3 x 8 KB  = 24,576 B (dedicated X_E8 gathered buffer)
+  static constexpr int QKV_SB_O = 205824;                  // 3 * 64 * 16 = 3,072 B
+  static constexpr int BAR_O    = 208896;                  // wBar(1) + pFull(3) + xFull(3) = 56 B + bias meta at +96
+  static constexpr int BIAS_O   = 209024;                  // 512 B (sGateBias for BIASED)
+  static constexpr int SMEM     = 209024;
+  static constexpr int SMEM_B   = BIAS_O + 512;            // 209,536 B
+  static_assert((P_O & 1023) == 0 && (Y_O & 1023) == 0 && (X_O & 1023) == 0, "LayGGE8R3 1024-B align");
+  static_assert(SMEM_B + 1024 <= 232448, "goutgGin90K LayGGE8R3 shared memory");
+};
+struct LayGGE8R3F {
+  static constexpr int RW = 3, NTHR = RW * 128, HTILE = 16384;
+  static constexpr int WOUT_O   = 0;
+  static constexpr int WG_O     = 16384;
+  static constexpr int WQ_O     = 32768;
+  static constexpr int WV_O     = 49152;
+  static constexpr int WK_O     = 65536;                   // 17,408 B (K136)
+  static constexpr int P_O      = 82944;                   // 3 x 16 KB = 49,152 B
+  static constexpr int Y_O      = 132096;                  // 3 x 16 KB = 49,152 B
+  static constexpr int X_O      = 181248;                  // 3 x 16 KB = 49,152 B (dedicated FP16 gathered buffer)
+  static constexpr int BAR_O    = 230400;                  // wBar(1) + pFull(3) + xFull(3) = 56 B + bias meta at +96
+  static constexpr int BIAS_O   = 230528;                  // 512 B (sGateBias for BIASED)
+  static constexpr int SMEM     = 230528;
+  static constexpr int SMEM_B   = BIAS_O + 512;            // 231,040 B
+  static_assert((P_O & 1023) == 0 && (Y_O & 1023) == 0 && (X_O & 1023) == 0, "LayGGE8R3F 1024-B align");
+  static_assert(SMEM_B + 1024 <= 232448, "goutgGin90K LayGGE8R3F shared memory");
+};
+
 struct ParamsGG {
   CUtensorMap mx;       // gathered f16 [pairs][C]: dims {C, pairs, 1}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mp;       // pair bf16 [n][n][C]: dims {C, n, n}, box {64, 64, 1}, 128B swizzle
@@ -246,7 +286,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
   static_assert(!GO_E8 || FOLD, "goutgGin90K GO_E8 requires FOLD");
   static_assert(RW == 2 || (GO_E8 && FOLD), "3-WG goutgGin90K requires GO_E8 + FOLD");
-  static_assert(!QKV_E8 || (GO_E8 && FOLD && K8 && Q8 && RW == 2 && !HACC && !DYN), "goutgGin90K QKV_E8 constraints");
+  static_assert(!QKV_E8 || (GO_E8 && FOLD && K8 && Q8 && (RW == 2 || (RW == 3 && K136)) && !HACC && !DYN), "goutgGin90K QKV_E8 constraints");
   constexpr bool X_W = X_E8 && !QKV_E8;      // (q16bytes.h, LF_O16_BYTES: the bytes widened to f16 as they are read)
   static_assert(!X_W || (!GO_E8 && RW == 2), "goutgGin90K X_E8 without QKV_E8 is the 16-bit body");
   using namespace tr90;
@@ -254,20 +294,23 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
   constexpr bool BIASED = gridbias90::biased<PT>;
   static_assert(!QKV_E8 || !EDGE, "goutgGin90K QKV_E8 non-edge only");
-  constexpr int NST_BUF = QKV_E8 ? 2 : 1;
+  constexpr bool SEP_X = QKV_E8 && (RW == 3);
+  constexpr bool HAS_SB = QKV_E8 && (RW == 2 || X_E8);
+  constexpr int NST_BUF = (QKV_E8 && RW == 2) ? 2 : 1;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + (QKV_E8 ? LayGGE8::WOUT_O : L::WOUT_O);
   uint8_t* sWg   = smem + (QKV_E8 ? LayGGE8::WG_O   : L::WG_O);
   uint8_t* sWq   = smem + (QKV_E8 ? LayGGE8::WQ_O   : (K136 ? L::K136_WQ_O : L::WQKV_O));
   uint8_t* sWk   = smem + (QKV_E8 ? LayGGE8::WK_O   : (K136 ? L::K136_WK_O : (L::WQKV_O + 32768)));
   uint8_t* sWv   = smem + (QKV_E8 ? LayGGE8::WV_O   : (K136 ? L::K136_WV_O : (L::WQKV_O + 65536)));
-  uint8_t* sPAll = smem + (QKV_E8 ? LayGGE8::P_O    : (K136 ? L::K136_P_O  : L::P_O));
-  uint8_t* sXYAll = smem + (QKV_E8 ? LayGGE8::XY_O  : (K136 ? L::K136_XY_O : L::XY_O));
+  uint8_t* sPAll  = smem + (SEP_X ? LayGGE8R3::P_O : (QKV_E8 ? LayGGE8::P_O  : (K136 ? L::K136_P_O  : L::P_O)));
+  uint8_t* sXYAll = smem + (SEP_X ? LayGGE8R3::Y_O : (QKV_E8 ? LayGGE8::XY_O : (K136 ? L::K136_XY_O : L::XY_O)));
   half*    sWb   = reinterpret_cast<half*>(smem + (QKV_E8 ? LayGGE8::WB_O : L::WB_O));
   float*   sGmG  = reinterpret_cast<float*>(smem + L::AF_O);
   float*   sBtG  = sGmG + 128;
   float*   sGmQ  = sBtG + 128;
-  constexpr int BAR_OFF = QKV_E8 ? LayGGE8::BAR_O : (K136 ? L::K136_BAR_O : L::BAR_O);
+  constexpr int BAR_OFF = SEP_X ? (X_E8 ? LayGGE8R3::BAR_O : LayGGE8R3F::BAR_O)
+                        : (QKV_E8 ? LayGGE8::BAR_O : (K136 ? L::K136_BAR_O : L::BAR_O));
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + BAR_OFF);
   uint64_t* wBar = bars;
   uint64_t* pFull = bars + 1;
@@ -284,9 +327,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   // 3-WG non-K136 launches additionally reserve just the gate vector at AF_O.
   constexpr bool CACHE_BIAS = BIASED && ((QKV_E8 && K136) ||
       (GO_E8 && !QKV_E8 && (RW == 2 || !K136)) || (!GO_E8 && SM && FOLD && !K136 && !EDGE && RW == 2));
-  constexpr int BIAS_O = QKV_E8 ? LayGGE8::WB_O : (GO_E8 && RW == 2 ? 16384 : L::AF_O);
-  static_assert(!CACHE_BIAS || BIAS_O + (RW == 3 ? 512 : 1024) <=
-      (RW == 3 ? LayGGBias3::SMEM : (QKV_E8 ? LayGGE8::BAR_O : (GO_E8 ? L::WG_O : L::SMEM))), "grid bias cache bounds");
+  constexpr int BIAS_O = SEP_X ? (X_E8 ? LayGGE8R3::BIAS_O : LayGGE8R3F::BIAS_O)
+                       : (QKV_E8 ? LayGGE8::WB_O : (GO_E8 && RW == 2 ? 16384 : L::AF_O));
+  constexpr int BIAS_LIM = SEP_X ? (X_E8 ? LayGGE8R3::SMEM_B : LayGGE8R3F::SMEM_B)
+                         : (RW == 3 ? LayGGBias3::SMEM : (QKV_E8 ? LayGGE8::BAR_O : (GO_E8 ? L::WG_O : L::SMEM)));
+  static_assert(!CACHE_BIAS || BIAS_O + (RW == 3 ? 512 : 1024) <= BIAS_LIM, "grid bias cache bounds");
   float* sGateBias = reinterpret_cast<float*>(smem + BIAS_O);
   float* sOutBias = sGateBias + 128;
   uint8_t* sBiasMeta = smem + BAR_OFF + LayGGBias3::META_REL;
@@ -375,8 +420,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       sGmQ[tid] = p.gmQ[tid];
     }
   }
-  float4* sQkvSB = reinterpret_cast<float4*>(smem + LayGGE8::QKV_SB_O);
-  if constexpr (QKV_E8) {
+  float4* sQkvSB = reinterpret_cast<float4*>(smem + (SEP_X ? LayGGE8R3::QKV_SB_O : LayGGE8::QKV_SB_O));
+  if constexpr (HAS_SB) {
     if (tid < 64) {
       const float qm = p.q8s, km = 4.f, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
       const float2 qs = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + tid);
@@ -390,22 +435,25 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       sQkvSB[128 + tid] = make_float4(vs.x * vm, vs.y * vm, vb.x * vm, vb.y * vm);
     }
   }
-  const float wbSc = QKV_E8 ? (__ldg(p.wb8Sc + q) * LOG2E) : LOG2E;
-  const float wbBi = QKV_E8 ? (__ldg(p.wb8Bi + q) * LOG2E) : 0.f;
+  const float wbSc = (QKV_E8 && !SEP_X) ? (__ldg(p.wb8Sc + q) * LOG2E) : LOG2E;
+  const float wbBi = (QKV_E8 && !SEP_X) ? (__ldg(p.wb8Bi + q) * LOG2E) : 0.f;
   __syncthreads();
   if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
   uint8_t* sP0  = sPAll + cw * NST_BUF * L::HTILE;
   uint8_t* sXY0 = sXYAll + cw * NST_BUF * L::HTILE;
   const uint32_t sPu0 = su(sP0), sXYu0 = su(sXY0);
-  const int stride = (int)gridDim.x * L::RW, first = (int)blockIdx.x * L::RW + cw;
+  const uint32_t sXu0 = SEP_X ? (X_E8 ? (su(smem + LayGGE8R3::X_O) + (uint32_t)cw * 8192u) : (sXYu0 + 49152u)) : sXYu0;
+  const int stride = (int)gridDim.x * L::RW;
+  const bool useEven = SEP_X && (p.tiles <= 20 * stride);
+  const int first = useEven ? ((int)blockIdx.x + cw * (int)gridDim.x) : ((int)blockIdx.x * L::RW + cw);
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
 #ifndef LF_GOUT_RECIP
 #define LF_GOUT_RECIP 1
 #endif
   const uint32_t tcDiv = (p.tilesRow > 0) ? (uint32_t)p.tilesRow : 1u;
-  const uint32_t tcMul = (LF_GOUT_RECIP && !GO_E8) ? (0xffffffffu / tcDiv) : 0u;
+  const uint32_t tcMul = (LF_GOUT_RECIP && (!GO_E8 || SEP_X)) ? (0xffffffffu / tcDiv) : 0u;
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
     if constexpr (EDGE) {
       if (t < p.bodyTiles) { isEdge = true; ar = t * p.er; b0 = p.tilesRow * 64; return; }
@@ -427,7 +475,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     if constexpr (LF_GOUT_RECIP != 0) {
       const uint32_t ut = (uint32_t)t;
       uint32_t q, r;
-      if constexpr (!GO_E8) {
+      if constexpr (!GO_E8 || SEP_X) {
         q = __umulhi(ut, tcMul); r = ut - q * tcDiv;
         if (r >= tcDiv) { ++q; r -= tcDiv; }
       } else {
@@ -456,13 +504,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                    :: "r"(dst + sl * 8192u), "l"(mpMap), "r"(su(pFull + bs)), "r"(64 * sl), "r"(p.tt ? ar : b0), "r"(p.tt ? b0 : ar) : "memory");
   };
   auto issuePId = [&](int t) { issuePIdAt(t, 0); };
-  auto issueP = [&](int k) { issuePIdAt(first + k * stride, QKV_E8 ? (k & 1) : 0); };
+  auto issueP = [&](int k) { issuePIdAt(first + k * stride, NST_BUF == 2 ? (k & 1) : 0); };
   const uint64_t xPol = goutL2Pol(p.xProp), pOutPol = goutPairOutPol(p.pOutProp, p.pOutFrac), qkvPol = goutL2Pol(p.qkvProp);
   auto issueXIdAt = [&](int t, int slot) {
     int ar, b0; bool isEdge;
     tileCoordsById(t, ar, b0, isEdge);
     const int bs = cw * NST_BUF + slot;
-    const uint32_t dst = sXYu0 + (uint32_t)slot * (uint32_t)L::HTILE;
+    const uint32_t dst = sXu0 + (uint32_t)slot * (uint32_t)L::HTILE;
     barExpect(xFull + bs, X_E8 ? 8192u : (uint32_t)L::HTILE);
     if constexpr (EDGE) {
       if (isEdge) {
@@ -481,7 +529,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     }
   };
   auto issueXId = [&](int t) { issueXIdAt(t, 0); };
-  auto issueX = [&](int k) { issueXIdAt(first + k * stride, QKV_E8 ? (k & 1) : 0); };
+  auto issueX = [&](int k) { issueXIdAt(first + k * stride, NST_BUF == 2 ? (k & 1) : 0); };
   auto claimTile = [&](int slot) -> int {
     if (issuer) {
       const uint32_t raw = atomicInc(p.dynCtr, (uint32_t)(p.tiles + stride - 1));
@@ -498,7 +546,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   } else {
     if (issuer && nIter > 0) {
       issueP(0); if (!p.prePair) issueX(0);
-      if constexpr (QKV_E8) { if (nIter > 1) { issueP(1); if (!p.prePair) issueX(1); } }
+      if constexpr (NST_BUF == 2) { if (nIter > 1) { issueP(1); if (!p.prePair) issueX(1); } }
     }
     if (p.prePair && nIter == 0) { PDL_WAIT(); PDL_TRIGGER(); }
   }
@@ -549,14 +597,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     int ar, b0; bool isEdge;
     if constexpr (DYN) tileCoordsById(tCur, ar, b0, isEdge);
     else tileCoords(k, ar, b0, isEdge);
-    const int cur = QKV_E8 ? (k & 1) : 0;
-    const int ph  = QKV_E8 ? ((k >> 1) & 1) : (k & 1);
+    const int cur = NST_BUF == 2 ? (k & 1) : 0;
+    const int ph  = NST_BUF == 2 ? ((k >> 1) & 1) : (k & 1);
     const int bs  = cw * NST_BUF + cur;
     uint8_t* sP   = sP0  + cur * L::HTILE;
     uint8_t* sXY  = sXY0 + cur * L::HTILE;
     const uint32_t sPu = sPu0 + (uint32_t)cur * (uint32_t)L::HTILE;
-    const uint32_t sXYu = sXYu0 + (uint32_t)cur * (uint32_t)L::HTILE;
-    auto loadX = [&] { loadXFrom(sXYu, g0, g1); };
+    const uint32_t sXu = sXu0 + (uint32_t)cur * (uint32_t)L::HTILE;
+    auto loadX = [&] { loadXFrom(sXu, g0, g1); };
 
     // ---- Phase 1a: wait for sP, quad-lane LN1(pair) -> af[8][4] -> Wg WGMMA (sX still arriving!)
     barWait(pFull + bs, ph);
@@ -659,7 +707,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       PDL_WAIT(); PDL_TRIGGER();
       if (issuer) {
         if constexpr (DYN) issueXId(tCur);
-        else { issueX(0); if constexpr (QKV_E8) { if (nIter > 1) issueX(1); } }
+        else { issueX(0); if constexpr (NST_BUF == 2) { if (nIter > 1) issueX(1); } }
       }
     }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
@@ -735,17 +783,66 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
         for (int e = 0; e < 4; ++e) for (int j = 0; j < 4; ++j) go8[e][j] = 0u;
       }
+      if constexpr (RW == 3 && X_E8) {
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+          uint32_t r0, r1, r2, r3;
+          const uint32_t row = 16 * wiw + (lane & 15);
+          const uint32_t col = st * 32 + (lane >> 4) * 16;
+          const uint32_t ptr = sXu + swz(row, col);
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(ptr) : "memory");
+          const uint32_t eA[2] = { r0, r2 }, eB[2] = { r1, r3 };
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+              const int nb = 4 * st + 2 * hh + sub;
+              uint32_t xa, xb;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xa) : "h"((uint16_t)(eA[hh] >> (16 * sub))));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xb) : "h"((uint16_t)(eB[hh] >> (16 * sub))));
+              const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xa));
+              const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xb));
+              const float sc = 2.f * p.e8hg;
+              const float2 ga = make_float2(__fmul_rn(accA[4 * nb], sc), __fmul_rn(accA[4 * nb + 1], sc));
+              const float2 gb = make_float2(__fmul_rn(accA[4 * nb + 2], sc), __fmul_rn(accA[4 * nb + 3], sc));
+              const int c = 8 * nb + 2 * q;
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+              const auto bias = gridbias90::loadStoredPair<CACHE_BIAS, 1>(sGateBias, sBiasMeta, c);
+              const uint32_t oa = packH(2.f * (a.x * sg(gridbias90::addValue(ga.x, bias.lo, bias.present))),
+                                        2.f * (a.y * sg(gridbias90::addValue(ga.y, bias.hi, bias.present))));
+              const uint32_t ob = packH(2.f * (b.x * sg(gridbias90::addValue(gb.x, bias.lo, bias.present))),
+                                        2.f * (b.y * sg(gridbias90::addValue(gb.y, bias.hi, bias.present))));
+#else
+              const uint32_t oa = packH(2.f * (a.x * sg(gridbias90::add(ga.x, p.gateBias, c))),
+                                        2.f * (a.y * sg(gridbias90::add(ga.y, p.gateBias, c + 1))));
+              const uint32_t ob = packH(2.f * (b.x * sg(gridbias90::add(gb.x, p.gateBias, c))),
+                                        2.f * (b.y * sg(gridbias90::add(gb.y, p.gateBias, c + 1))));
+#endif
+              const int sh = 16 * sub;
+              go8[st][2 * hh]     |= e8x2h(oa) << sh;
+              go8[st][2 * hh + 1] |= e8x2h(ob) << sh;
+            }
+          }
+        }
+      } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         uint32_t xa, xb;
         if constexpr (RW == 3) {
-          const uint32_t* r = reinterpret_cast<const uint32_t*>(sXY0 + cur * L::HTILE + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+          if constexpr (SEP_X) {
+            const uint32_t a = sXu + (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
+            asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(xa) : "r"(a));
+            asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(xb) : "r"(a + 8u * 128u));
+          } else {
+            const uint32_t* r = reinterpret_cast<const uint32_t*>(sXY0 + cur * L::HTILE + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
 #if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
-          // Keep just this channel pair live, rather than hoisting the tile.
-          xa = lds32(r); xb = lds32(r + 8 * 128 / 4);
+            // Keep just this channel pair live, rather than hoisting the tile.
+            xa = lds32(r); xb = lds32(r + 8 * 128 / 4);
 #else
-          xa = r[0]; xb = r[8 * 128 / 4];
+            xa = r[0]; xb = r[8 * 128 / 4];
 #endif
+          }
         } else if constexpr (X_E8 && !X_W) {
           const uint16_t a = (uint16_t)(g0[nb >> 1] >> (16 * (nb & 1)));
           const uint16_t b = (uint16_t)(g1[nb >> 1] >> (16 * (nb & 1)));
@@ -789,10 +886,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           af[nb >> 1][(nb & 1) * 2 + 1] = ob;
         }
       }
+      }
+      if constexpr (SEP_X) {
+        if (k + 1 < nIter) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      }
       if constexpr (GO_E8) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
-        wgFence(); chainRS128e8(accA, go8, dwOut); wgCommit(); wgWait0(); fenceF(accA);
+        wgFence(); chainRS128e8(accA, go8, dwOut); wgCommit();
+        if constexpr (SEP_X) {
+          if (k + 1 < nIter) {
+            barSync(1 + cw);
+            if (issuer) issueX(k + 1);
+          }
+        }
+        wgWait0(); fenceF(accA);
 #pragma unroll
         for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       } else {
@@ -807,6 +915,51 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       }
     } else if constexpr (GO_E8) {
       if constexpr (RW == 3) {
+        if constexpr (X_E8) {
+          // Precompute 32 f16x2 tanh(gate) BEFORE barWait(xFull): overlaps k==0 sX arrival AND frees 32 regs (-64 -> +32)
+          // so burst 4x ldmatrix.x4 into e0[8]/e1[8] fits with 0 spills!
+          uint32_t th0[16], th1[16];
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t ga = packH(accA[4 * nb] * p.e8hg,     accA[4 * nb + 1] * p.e8hg);
+            const uint32_t gb = packH(accA[4 * nb + 2] * p.e8hg, accA[4 * nb + 3] * p.e8hg);
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(ga));
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(gb));
+          }
+          barWait(xFull + cw, ph);
+          uint32_t e0[8], e1[8];
+#pragma unroll
+          for (int st = 0; st < 4; ++st) {
+            const uint32_t row = 16 * wiw + (lane & 15);
+            const uint32_t col = st * 32 + (lane >> 4) * 16;
+            const uint32_t ptr = sXu + swz(row, col);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(e0[2 * st]), "=r"(e1[2 * st]), "=r"(e0[2 * st + 1]), "=r"(e1[2 * st + 1])
+                         : "r"(ptr) : "memory");
+          }
+          if constexpr (SEP_X) {
+            if (k + 1 < nIter) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          }
+#pragma unroll
+          for (int st = 0; st < 4; ++st) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+              const int nb0 = 4 * st + 2 * hh;
+              const uint32_t xA = e0[2 * st + hh], xB = e1[2 * st + hh];
+              uint32_t h0a, h0b, h1a, h1b, o0a, o0b, o1a, o1b;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0a) : "h"((uint16_t)xA));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0b) : "h"((uint16_t)xB));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1a) : "h"((uint16_t)(xA >> 16)));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1b) : "h"((uint16_t)(xB >> 16)));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0a) : "r"(h0a), "r"(th0[nb0]));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0b) : "r"(h0b), "r"(th1[nb0]));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o1a) : "r"(h1a), "r"(th0[nb0 + 1]));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o1b) : "r"(h1b), "r"(th1[nb0 + 1]));
+              go8[st][2 * hh]     = e8x2h(o0a) | (e8x2h(o1a) << 16);
+              go8[st][2 * hh + 1] = e8x2h(o0b) | (e8x2h(o1b) << 16);
+            }
+          }
+        } else {
         barWait(xFull + cw, ph);
 #pragma unroll
         for (int e = 0; e < 4; ++e) { go8[e][0] = 0u; go8[e][1] = 0u; go8[e][2] = 0u; go8[e][3] = 0u; }
@@ -816,7 +969,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           uint32_t r0, r1, r2, r3;
           const uint32_t row = 16 * wiw + (lane & 15);
           const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
-          const uint32_t ptr = sXYu + (u >> 2) * 8192 + swz(row, col);
+          const uint32_t ptr = sXu + (u >> 2) * 8192 + swz(row, col);
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(ptr) : "memory");
           const uint32_t gA[2] = { r0, r2 }, gB[2] = { r1, r3 };
@@ -834,6 +987,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             go8[st][2 * hh]     |= e8x2h(outA) << sh;
             go8[st][2 * hh + 1] |= e8x2h(outB) << sh;
           }
+        }
+        if constexpr (SEP_X) {
+          if (k + 1 < nIter) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        }
         }
       } else {
         if constexpr (X_E8) {
@@ -887,6 +1044,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       wgFence();
       chainRS128e8(accA, go8, dwOut);
       wgCommit();
+      if constexpr (SEP_X) {
+        if (k + 1 < nIter) {
+          barSync(1 + cw);
+          if (issuer) issueX(k + 1);
+        }
+      }
       wgWait0();
       fenceF(accA);
 #pragma unroll
@@ -950,8 +1113,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if constexpr (BIASED && RW == 3) {
         // sP is unchanged until the stmatrix loop below; the next TMA load is
         // issued later still. Kill all 32 LN1 pair registers across Wg/Wout.
-        const uint32_t* r = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
-        x0[nb] = lds32(r); x1[nb] = lds32(r + 8 * 128 / 4);
+        if constexpr (SEP_X) {
+          const uint32_t a = sPu + (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
+          asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(x0[nb]) : "r"(a));
+          asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(x1[nb]) : "r"(a + 8u * 128u));
+        } else {
+          const uint32_t* r = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+          x0[nb] = lds32(r); x1[nb] = lds32(r + 8 * 128 / 4);
+        }
       }
 #endif
       if constexpr (BIASED) {
@@ -1132,8 +1301,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       wgFence();
       chainRS128e8(accA, go8, dwQ); wgCommit();
-      if constexpr (K136) { chainRS136e8(accB, go8, dwK); } else { chainRS128e8(accB, go8, dwK); }
-      wgCommit();
+      if constexpr (RW == 2) {
+        if constexpr (K136) { chainRS136e8(accB, go8, dwK); } else { chainRS128e8(accB, go8, dwK); }
+        wgCommit();
+      }
     } else {
 #pragma unroll
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
@@ -1240,6 +1411,16 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     }
 #endif
 
+    auto loadQkvSB = [&](int blk, int nb, float m) -> float4 {
+      if constexpr (HAS_SB) {
+        return sQkvSB[blk * 64 + 4 * nb + q];
+      } else {
+        const int idx = blk * 64 + 4 * nb + q;
+        const float2 sc = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + idx);
+        const float2 bi = __ldg(reinterpret_cast<const float2*>(p.e8Bi) + idx);
+        return make_float4(sc.x * m, sc.y * m, bi.x * m, bi.y * m);
+      }
+    };
     auto epiStore = [&](int blk, auto& acc, bool needWait, bool startNextP) {
       if constexpr (HACC) { fenceU(acc); } else { fenceF(acc); }
       uint8_t* Ys = (K8 && Q8 && blk == 1) ? (sXY + 8192) : sXY;
@@ -1287,10 +1468,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           if (blk == 1) {
             const uint32_t sw = (uint32_t)((rl >> 2) & 1);
             if constexpr (QKV_E8) {
-              const float4* sbB = sQkvSB + 64;
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const float4 sb = sbB[4 * nb + q];
+                const float4 sb = loadQkvSB(1, nb, 4.f);
                 uint16_t e0, e1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e0) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e1) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
@@ -1343,10 +1523,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const bool pkQ = PACKED && (blk == 0) && p.qPk;
         const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
         if constexpr (QKV_E8) {
-          const float4* sbB = sQkvSB + blk * 64;
+          const float m8 = blk ? 4.f : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
-            const float4 sb = sbB[4 * nb + q];
+            const float4 sb = loadQkvSB(blk, nb, m8);
             uint16_t e0, e1;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e0) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e1) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
@@ -1426,7 +1606,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         for (int nb = 0; nb < 16; ++nb) {
           uint16_t eA, eB;
           if constexpr (QKV_E8) {
-            const float4 sb = sQkvSB[128 + 4 * nb + q];
+            const float4 sb = loadQkvSB(2, nb, 0.0625f);
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(eA) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(eB) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
           } else {
@@ -1524,8 +1704,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           uint32_t h0, h1, h2, h3;
           if constexpr (QKV_E8) {
             const int nb0 = 2 * u, nb1 = nb0 + 1;
-            const float4 sb0 = sQkvSB[blk * 64 + 4 * nb0 + q];
-            const float4 sb1 = sQkvSB[blk * 64 + 4 * nb1 + q];
+            const float4 sb0 = loadQkvSB(blk, nb0, vs);
+            const float4 sb1 = loadQkvSB(blk, nb1, vs);
             h0 = packH(fmaf(acc[4 * nb0], sb0.x, sb0.z), fmaf(acc[4 * nb0 + 1], sb0.y, sb0.w));
             h1 = packH(fmaf(acc[4 * nb0 + 2], sb0.x, sb0.z), fmaf(acc[4 * nb0 + 3], sb0.y, sb0.w));
             h2 = packH(fmaf(acc[4 * nb1], sb1.x, sb1.z), fmaf(acc[4 * nb1 + 1], sb1.y, sb1.w));
@@ -1717,9 +1897,53 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     else                { epiStore(2, accA,  true, false); }
     } else {
     // RW == 3: single-accumulator sequential Q -> K -> V (3 WGs saturate tensor cores; 0 register spills!)
+    if constexpr (SEP_X) {
+      // Overlap mp_k + V_{k-1} TMA drain and next tile's sP TMA load behind Q WGMMA!
+      if (issuer) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        if (k + 1 < nIter) issueP(k + 1);
+      }
+      barSync(1 + cw);
+    }
     wgWait0();
-    if constexpr (HACC) { epiStore(0, accAH, false, true); }
-    else                { epiStore(0, accA,  false, true); }
+    if constexpr (HACC) { epiStore(0, accAH, false, !SEP_X); }
+    else                { epiStore(0, accA,  false, !SEP_X); }
+    if constexpr (QKV_E8) {
+      float accK[68];
+      wgFence();
+      chainRS136e8(accK, go8, dwK);
+      wgCommit();
+      wgWait0();
+      fenceF(accK);
+      const float myA = accK[64], myB = accK[66];
+      epiStore(1, accK, false, false);
+      wgFence();
+      chainRS128e8(accA, go8, dwV);
+      wgCommit();
+      // Overlap pair-bias scatter + Q (or Q+K for FP16 V) sY TMA drain behind V WGMMA!
+      // When v8tOnly, V writes sY[0..8191] (disjoint from K's sY[8192..16383]) -> wait_group.read 1 drains Q without waiting for K.
+      {
+        const float wbScL = __ldg(p.wb8Sc + q) * LOG2E, wbBiL = __ldg(p.wb8Bi + q) * LOG2E;
+        const int rowA = ar, bbA = b0 + (int)rl, bbB = bbA + 8;
+        if (rowA < p.n) {
+          if (bbA < p.n) {
+            const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+            p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(fmaf(myA, wbScL, wbBiL));
+          }
+          if (bbB < p.n) {
+            const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+            p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(fmaf(myB, wbScL, wbBiL));
+          }
+        }
+      }
+      if (issuer) {
+        if (p.v8t && p.v8tOnly) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        else                    asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+      }
+      barSync(1 + cw);
+      wgWait0();
+      epiStore(2, accA, false, false);
+    } else {
     if constexpr (K136) {
       uint32_t accKH[34];
       wgFence();
@@ -1756,6 +1980,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     if constexpr (HACC) { epiStore(2, accAH, true, false); }
     else                { epiStore(2, accA,  true, false); }
     }
+    }
     if constexpr (QKV_E8) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
@@ -1764,7 +1989,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
 
-    if (!pf && issuer && (DYN ? (tNxt < p.tiles) : (k + NST_BUF < nIter))) {
+    if (!pf && !SEP_X && issuer && (DYN ? (tNxt < p.tiles) : (k + NST_BUF < nIter))) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       if constexpr (DYN) issueXId(tNxt); else issueX(k + NST_BUF);
     }
