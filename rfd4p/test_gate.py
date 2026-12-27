@@ -164,16 +164,16 @@ class Rfd4pGateTests(unittest.TestCase):
             self.assertEqual(e.exception.code, 1)
 
     def test_only_flag_rejects_empty_missing_and_duplicate_values(self):
-        from unittest import mock
-        for bad_argv in (
-            ["gate.py", "--only="],
-            ["gate.py", "--only=,"],
-            ["gate.py", "--only", "bogus"],
-            ["gate.py", "--only=fold", "--only=bogus"],
+        # parse_only() itself, and its own message: main() exits for many other reasons (no weights, no binary, a
+        # failed case), so a SystemExit from main() cannot tell a refused --only from one that was let through.
+        for bad_argv, why in (
+            (["gate.py", "--only="], "invalid --only"),
+            (["gate.py", "--only=,"], "invalid --only"),
+            (["gate.py", "--only", "bogus"], "--only requires a value"),
+            (["gate.py", "--only=fold", "--only=bogus"], "duplicate --only"),
         ):
-            with mock.patch.object(gate.sys, "argv", bad_argv):
-                with self.assertRaises(SystemExit, msg=f"expected exit for {bad_argv}"):
-                    gate.main()
+            with self.assertRaisesRegex(SystemExit, why, msg=f"expected exit for {bad_argv}"):
+                gate.parse_only(bad_argv)
 
 
     def test_glob_metacharacters_in_tmp_dir(self):
