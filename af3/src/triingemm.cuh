@@ -22,6 +22,16 @@
 #ifndef LF_TG_H16_SM12
 #define LF_TG_H16_SM12 1      // (FoldBench, with the two of widegemm80.cuh: Mol-1 and OpenDDE pass)
 #endif
+// Extend #340/#355 wide FP16-accum GEMMs (C >= 320, --approx) to Ada (sm_89).
+// Default-OFF pending sm_89 FoldBench (identical mma16816h kernels passed FoldBench on sm_120 in 5ca63bfc).
+// Enable with --define=LF_WIDE_H16_SM89=1.
+#ifndef LF_WIDE_H16_SM89
+#define LF_WIDE_H16_SM89 0
+#endif
+#if LF_PAIR_FP16
+#undef LF_WIDE_H16_SM89
+#define LF_WIDE_H16_SM89 0      // (transUpGemm80K does not check its FP16 output there - CODEX)
+#endif
 #if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
 namespace f8a { inline unsigned* pvHaccAcquire(); }
 #endif
@@ -386,7 +396,7 @@ inline bool tgH16KernReady() {
 }
 template <auto Fn>
 inline unsigned* tgH16Acquire() {
-  if ((ccOf() != 120 && ccOf() != 121) || !lfmath::allowApprox() || !haccAllowed() || !tgH16KernReady<Fn>()) return nullptr;
+  if ((ccOf() != 120 && ccOf() != 121 && !(LF_WIDE_H16_SM89 && ccOf() == 89)) || !lfmath::allowApprox() || !haccAllowed() || !tgH16KernReady<Fn>()) return nullptr;
   return f8a::pvHaccAcquire();
 }
 #endif

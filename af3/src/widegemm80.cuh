@@ -784,7 +784,7 @@ inline bool launchTransUpDownH16Chunk(const float* xRow, float* dstRow, const fl
 
 #if LF_GRIDIN_H16_SM12
 inline bool tryGridInH16(const half* X, half* Y, size_t rows, int K, int N, const half* W) {
-  if ((ccOf() != 120 && ccOf() != 121) || !lfmath::allowApprox() || !haccAllowed() ||
+  if ((ccOf() != 120 && ccOf() != 121 && !(LF_WIDE_H16_SM89 && ccOf() == 89)) || !lfmath::allowApprox() || !haccAllowed() ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (rows < 16384 || K < 320 || (K & 31) != 0 || N < 64 || (N & 7) != 0) return false;
   if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Y)) & 15) != 0) return false;
