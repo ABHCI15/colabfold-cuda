@@ -4041,7 +4041,11 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
   constexpr int bytes = 2 * faStage<48, 8, 48, false>();
   static_assert(2 * (bytes + 1024) <= 100 << 10, "two blocks an SM");
   const size_t sms = gemm16Sms();
-  if (ccOf() != 120 || sms >= 114 || n > 1100 || rows * heads > 65535) return false;
+  // On Ada, widen short FP8 output tiles only when both halves of each block have queries.
+  // With three 64-query tiles the last block can be half idle even if the grid takes fewer waves.
+  const int cc = ccOf();
+  const bool ada = cc == 89 && OUT8 && n < 256 && (n + 63) / 64 % 2 == 0;
+  if ((!ada && (cc != 120 || sms >= 114)) || n > 1100 || rows * heads > 65535) return false;
   auto waves = [&](int q) { return ((size_t)((n + q - 1) / q) * rows * heads + 2 * sms - 1) / (2 * sms); };
   if (waves(128) >= waves(64)) return false;
   static LF_TLS bool attr = false;
