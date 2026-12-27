@@ -567,10 +567,8 @@ static int foldMain(int argc, char** argv) {
                      (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||
                      (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
-    const auto* dr = family.empty() ? nullptr : lf::weights::dialectNamed(family).t;
-    const std::string mb = dr ? (dr->base.empty() ? dr->name : dr->base) : "";
     mx8df2::MODEL_ON = (m == "openbind0" || m == "rosettafold3" ||
-                        mb == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
+                        m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
                        m != "chai1" && m != "helixfold3" && m != "boltz2";
     mx8df2::FORKS = m == "rosettafold3";
 #endif
