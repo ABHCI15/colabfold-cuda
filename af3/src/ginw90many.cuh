@@ -59,7 +59,7 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int C, int NW, bool K8Q8, bool PACK = false>
+template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false>
 __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int CP = (C + 127) & ~127;
@@ -170,12 +170,42 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
           const uint4 x = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (slane << 3))) : make_uint4(0u, 0u, 0u, 0u);
           raw[sl] = x;
           auto add = [&](uint32_t u) { const float a = bflo(u), b = bfhi(u); s += a; ss = fmaf(a, a, ss); s += b; ss = fmaf(b, b, ss); };
-          add(x.x); add(x.y); add(x.z); add(x.w);
+          // STATSIN: the producing gout already summed and squared these channels. VERIFY keeps the
+          // reduction so the output stays bit-identical and the two can be compared.
+          if constexpr (!STATSIN) { add(x.x); add(x.y); add(x.z); add(x.w); }
+          else { (void)add; }
         }
+        if constexpr (STATSIN) {
+          // The eight lanes of a row group share src, so this is ONE broadcast load per row, not
+          // eight, and it replaces the whole eight-lane butterfly below. Loaded after the transpose
+          // that produced src, and guarded by ok, so it indexes the row being normalised (KITE,
+          // issue 5 #8107967882).
+          if (ok) { const float2 st = __ldg(p.statsIn + src); s = st.x; ss = st.y; }
+        } else {
 #pragma unroll
-        for (int o = 4; o; o >>= 1) {
-          s += __shfl_xor_sync(sgMask, s, o);
-          ss += __shfl_xor_sync(sgMask, ss, o);
+          for (int o = 4; o; o >>= 1) {
+            s += __shfl_xor_sync(sgMask, s, o);
+            ss += __shfl_xor_sync(sgMask, ss, o);
+          }
+        }
+        // VERIFY (LF_GIN_VERIFY): the reduction above ran and IS used, so output is bit-identical
+        // to stock; the moments are loaded only to be compared. A transposed read is in bounds and
+        // exact in either tree, so an A/B's md5 cannot tell a correct reader from a wrong one -
+        // this can. It also answers the stale-sink case without knowing where the schedule chunks
+        // (KITE, issue 5 #8110502435): rows compared is reported alongside mismatches, so a run
+        // that never armed is distinguishable from one that armed and agreed.
+        if constexpr (VERIFY) {
+          if (ok && p.statsIn && slane == 0) {
+            const float2 st = __ldg(p.statsIn + src);
+            const bool bad = fabsf(st.x - s) > 1e-2f * fmaxf(1.f, fabsf(s)) ||
+                             fabsf(st.y - ss) > 1e-2f * fmaxf(1.f, fabsf(ss));
+            atomicAdd(p.vcnt + 0, 1ull);
+            if (bad) {
+              const unsigned long long m = atomicAdd(p.vcnt + 1, 1ull);
+              if (m < 5) printf("GIN-VERIFY MISMATCH src=%llu reduced=(%.4f,%.4f) stats=(%.4f,%.4f)\n",
+                                (unsigned long long)src, s, ss, st.x, st.y);
+            }
+          }
         }
         const float mean = s * (1.f / C);
         const float r = rsqrtf(fmaxf(ss * (1.f / C) - mean * mean, 0.f) + 1e-5f);
@@ -405,6 +435,22 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
     constexpr int CC = decltype(c)::value;
     using L = LayMany<CC, 3>;
     if (pack) {
+      // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
+      // precedence and keeps STATSIN false, so its output is the stock output.
+      if constexpr (CC == 256 || CC == 320) {
+        if (p.statsIn && p.vcnt) {
+          static LF_TLS bool av = false;
+          lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true>), av, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
+          ginw90ManyK<CC, 3, true, true, false, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
+          return;
+        }
+        if (p.statsIn) {
+          static LF_TLS bool as = false;
+          lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true>), as, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
+          ginw90ManyK<CC, 3, true, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
+          return;
+        }
+      }
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
       ginw90ManyK<CC, 3, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);

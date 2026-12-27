@@ -147,3 +147,38 @@ inline void launchClusterPdl(K kernel, dim3 grid, dim3 block, size_t smem, int c
 }
 
 }  // namespace lf_tu
+
+// The producing goutw90K writes each pair row's LayerNorm moments here and the consuming
+// ginw90ManyK reads them instead of re-reducing (WARP, issue 5 #8106710556). Both units need the
+// pointer, so it lives here. Opt-in: LF_GIN_STATS=1. LF_GOUT_STATS=2 publishes both directions,
+// which exists only so the two can be compared.
+namespace lf_stats {
+inline float2* SINK = nullptr;
+inline unsigned long long* VCNT = nullptr;   // VERIFY arm: [0] rows compared, [1] mismatches
+// PLUMB's whole-plane rule (#8109424830) and KITE's width check (#8109215018). goutw90's gate is
+// asked PER ROW CHUNK (pairtrack tests `prs >= gwMinPrs` and `!trOutChunk` per chunk), so a leading
+// chunk can go through the producer while a trailing one drops to cuBLAS, leaving a plane that is
+// part fresh moments and part stale. A reader may only trust the sink if EVERY chunk of the pass
+// went through the producer. So the question is decided once, by the producer, and consumed once:
+//   ARMED is set true ONLY by a stats launch covering the whole plane in one call, is false
+//   otherwise, and is cleared by the column gin that reads it.
+inline bool ARMED = false;
+inline int ARMED_N = 0;
+// Counters, reported at exit whenever the experiment is on. PASSES counts producer dispatches with
+// stats requested; WHOLE counts those that covered the plane in ONE call; ARMS counts the stats
+// launches that actually happened. PASSES > WHOLE means the schedule chunked and the latch
+// correctly refused: that is the case a zero mismatch count alone cannot distinguish from a run
+// that armed and agreed (KITE, issue 5 #8110502435).
+inline unsigned long long PASSES = 0, WHOLE = 0, ARMS = 0;
+struct Dump {
+  ~Dump() {
+    fprintf(stderr, "[gout-stats] producer passes %llu, whole-plane %llu, stats launches %llu\n", PASSES, WHOLE, ARMS);
+    if (VCNT) {
+      unsigned long long h[2] = {0, 0};
+      cudaMemcpy(h, VCNT, sizeof(h), cudaMemcpyDeviceToHost);
+      fprintf(stderr, "[gin-verify] rows compared %llu, mismatches %llu\n", h[0], h[1]);
+    }
+  }
+};
+inline void armDump() { static Dump d; (void)d; }
+}  // namespace lf_stats

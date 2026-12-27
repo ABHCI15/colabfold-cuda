@@ -7,6 +7,20 @@
 #include "tu_common.cuh"
 
 namespace ginw90 {
+// The moment reader (WARP, issue 5 #8106710556). LF_GIN_STATS=1 lets the COLUMN-direction
+// ginw90ManyK take the LayerNorm moments the row-direction goutw90K already wrote, instead of
+// re-deriving them. LF_GIN_VERIFY=1 additionally keeps the reduction, uses it, and compares.
+inline bool ginReaderOn() { static const bool v = getenv("LF_GIN_STATS") && atoi(getenv("LF_GIN_STATS")) != 0; return v; }
+inline unsigned long long* ginVerifyBuf() {
+  static const bool on = getenv("LF_GIN_VERIFY") && atoi(getenv("LF_GIN_VERIFY")) != 0;
+  if (!on) return nullptr;
+  if (!lf_stats::VCNT) {
+    if (cudaMalloc(&lf_stats::VCNT, 2 * sizeof(unsigned long long)) != cudaSuccess) { cudaGetLastError(); lf_stats::VCNT = nullptr; return nullptr; }
+    cudaMemset(lf_stats::VCNT, 0, 2 * sizeof(unsigned long long));
+    lf_stats::armDump();   // rows compared is reported beside the producer counts
+  }
+  return lf_stats::VCNT;
+}
 #ifndef LF_GIN_KTAIL
 #define LF_GIN_KTAIL 1
 #endif
@@ -46,6 +60,9 @@ struct Params {
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
   float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
+  // The LayerNorm moments the producing gout wrote, in pair-element order. null = reduce here.
+  const float2* statsIn = nullptr;
+  unsigned long long* vcnt = nullptr;   // VERIFY arm only (LF_GIN_VERIFY)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -2134,6 +2151,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
                           {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
+      // Only the COLUMN direction has a producer ahead of it: pairtrack runs pairAttention1 (row,
+      // tr=false) and then pairAttention2 (column, tr=true), so the row gout's output is exactly
+      // what the column gin normalises. The row gin is fed by the triangle update and has no
+      // moments to read. ARMED is the producer's whole-plane verdict for THIS pass, so the width
+      // and n must match what it armed; it is cleared on consume, so a pass whose producer never
+      // ran cannot inherit a previous pass's true.
+      p.statsIn = (ginReaderOn() && tr && lf_stats::SINK && lf_stats::ARMED && lf_stats::ARMED_N == (int)n &&
+                   (C == 256 || C == 320)) ? lf_stats::SINK : nullptr;
+      if (tr) { lf_stats::ARMED = false; lf_stats::ARMED_N = 0; }
+      p.vcnt = p.statsIn ? ginVerifyBuf() : nullptr;
       launchE4_ManyTU(C, (unsigned)std::min((t64 + 2) / 3, tri90::smCount()), kvPack != nullptr, p, STREAM);
       return true;
     }

@@ -120,16 +120,62 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // tiling. Below the cutoff keep the GEMM. The cutoff lives here rather than in pairtrack.cuh so
   // that changing it is a 5-second rebuild of this unit instead of a 29-minute rebuild of all 23.
   if (p.n < 256) return false;
+  // The moment sink (WARP, issue 5 #8106710556): one n x n float2 plane that the producing
+  // goutw90K writes and the consuming ginw90ManyK reads. Grown on demand, kept between folds.
+  static const int statsOn = getenv("LF_GOUT_STATS") ? atoi(getenv("LF_GOUT_STATS")) : 0;
+  Params pw = p;
+  if (statsOn) {
+    static float2* sink = nullptr;
+    static size_t have = 0;
+    const size_t need = (size_t)p.n * (size_t)p.n;
+    if (need > have) {
+      if (sink) cudaFree(sink);
+      // A failed allocation (a capture in progress, or a full card) leaves stats off rather than
+      // killing the fold: nothing arms, and the run simply measures the shipped path.
+      if (cudaMalloc(&sink, need * sizeof(float2)) != cudaSuccess) { cudaGetLastError(); sink = nullptr; have = 0; }
+      else have = need;
+    }
+    pw.stats = sink;
+    lf_stats::SINK = sink;
+  }
+  // WHOLE PLANE ONLY, and decided ONCE per pass before any launch, not per chunk
+  // (PLUMB, issue 5 #8109424830). gp.tiles = (prs / n) * tilesRow, so the pass is one unchunked
+  // plane exactly when tiles == n * tilesRow. There is then no schedule under which half a plane
+  // carries moments. ARMED is cleared here and set only where a stats kernel actually launches.
+  const bool wholePlane = p.tiles == p.n * p.tilesRow;
+  const bool armStats = statsOn && pw.stats && wholePlane && (statsOn == 2 || !p.tr);
+  lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+  if (statsOn) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
+  // ONE table (KITE, issue 5 #8110975868). `go` forwards the SAME nine shape constants to either
+  // the stats twin or the shipped kernel, with if constexpr restricting the twin to the widths
+  // whose consumer can read moments. There is no second shape list, so the two cannot drift -- an
+  // earlier version kept a mirror table and LF_GOUTW_RING320 had already moved the live 320 arm
+  // out from under it. A width without a stats twin simply launches the shipped kernel with ARMED
+  // left clear, so a stale sink can never be read.
   auto go = [&](auto cc, auto ww, auto rr, auto ss, auto wr, auto wb, auto kp, auto bo, auto nd) {
     constexpr int CV = decltype(cc)::value, WV = decltype(ww)::value;
     constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, WBV = decltype(wb)::value;
     constexpr int KPV = decltype(kp)::value;
     constexpr bool WRV = decltype(wr)::value, BOV = decltype(bo)::value, NDV = decltype(nd)::value;
     using L = LayW<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV>;
+    const unsigned grid = (unsigned)std::min((p.tiles + RGV - 1) / RGV, sms);
+    // The moments are summed over the C channels the epilogue writes, so Wd does not enter; the
+    // restriction is on the consumer, which reads them only in ginw90ManyK at 256 and 320.
+    constexpr bool STATS_OK = (CV == 256 || CV == 320);
+    if constexpr (STATS_OK) {
+      if (armStats) {
+        static LF_TLS bool as = false;
+        lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV, true>), as, (size_t)L::SMEM, "goutw90::goutw90K<e4m3,stats>");
+        goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV, true>
+            <<<grid, L::NTHR, L::SMEM, stream>>>(pw);
+        lf_stats::ARMED = true; lf_stats::ARMED_N = p.n; ++lf_stats::ARMS;
+        return true;
+      }
+    }
     static LF_TLS bool a = false;
     lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV>), a, (size_t)L::SMEM, "goutw90::goutw90K<e4m3>");
     goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV>
-        <<<(unsigned)std::min((p.tiles + RGV - 1) / RGV, sms), L::NTHR, L::SMEM, stream>>>(p);
+        <<<grid, L::NTHR, L::SMEM, stream>>>(pw);
     return true;
   };
   // Wd = heads * D, so a pair width of 256 can arrive with Wd 128/256/384/512 depending on the head
