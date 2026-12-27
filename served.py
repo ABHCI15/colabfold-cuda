@@ -31,6 +31,9 @@ TOL_RMS, TOL_MAX = 0.05, 0.5
 INPUT_FLAGS = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template", "template-search-chains",
                "kinds", "ligands", "smiles", "modify", "max-msa", "max-extra", "msa-mask", "template-pad",
                "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps", "cyclic-chains"}
+# ...and the fold's flags a port's featuriser reads as well (cpp/featurise/standalone.h, featuriserFlags)
+FEATURISER_TOO = {"af3": {"seed", "affinity"}, "af2": {"seed", "recycles", "use-dropout", "defaults"}, "ef2": set(),
+                  "bioemu2": set()}
 # the dictionary the standalone hands its featuriser when it is on disk (standalone.cpp ccdFlag: fetch.h's
 # ccdPath(home()), $HOME/.cache/localfold/ccd/components.cif). It was this checkout's ccd/, which nothing writes, so the
 # served arm's featuriser read the RCSB's components one by one where the cold fold read the whole dictionary - two
@@ -47,11 +50,14 @@ def weights(model):
     return [line.split(": ", 1)[1] for line in out.stdout.splitlines() if line.startswith(model + ": /")]
 
 
-def split(flags):
-    """A standalone command's flags as its featuriser's and its fold's, as standalone.cpp splits them: the featuriser is
-    handed every flag (it ignores what it does not read) and the CCD, the fold all but the input flags and --model."""
+def split(flags, port):
+    """A standalone command's flags as its featuriser's and its fold's: the featuriser is handed the input flags, the
+    fold's own it reads too (FEATURISER_TOO) and the CCD - it refuses any other by name - and the fold all but the input
+    flags and --model."""
     name = lambda f: f[2:].split("=", 1)[0] if f.startswith("--") else ""
-    inputs = [f for f in flags if name(f) != "model"] + ([f"--ccd={CCD}"] if os.path.exists(CCD) else [])
+    inputs = [f for f in flags if name(f) in INPUT_FLAGS | FEATURISER_TOO[port]]
+    if port != "af2" and os.path.exists(CCD):      # (af2's reads no dictionary)
+        inputs.append(f"--ccd={CCD}")
     fold = [f for f in flags if name(f) not in INPUT_FLAGS and name(f) != "model"]
     return inputs, fold
 

@@ -74,7 +74,7 @@ def arrays(work, gpus):
 def resident(work, model="ef2-fast-600m", inputs=(INPUT,), controls=()):
     trunk, tower = weights(model)
     server = [BIN, "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--warm=96,800"]
-    features, _ = split(inputs)
+    features, _ = split(inputs, "ef2")
     feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--weights={trunk}", *features]
     with TemporaryDirectory(dir=work) as sub:
         run_dir = Path(sub)

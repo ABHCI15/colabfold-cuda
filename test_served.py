@@ -17,6 +17,15 @@ class ServedTests(unittest.TestCase):
             self.assertTrue(p_bat)
             self.assertGreater(served.batch_arm("af3", [], tmp), 0)
 
+    def test_split_hands_a_featuriser_only_what_it_reads(self):
+        flags = ["--model=m", "--sequence=ACD", "--seed=1", "--recycles=0", "--samples=5"]
+        with tempfile.NamedTemporaryFile() as ccd, mock.patch.object(served, "CCD", ccd.name):
+            got = {port: served.split(flags, port) for port in served.FEATURISER_TOO}
+        for port, own in (("af3", ["--seed=1"]), ("af2", ["--seed=1", "--recycles=0"]), ("ef2", []), ("bioemu2", [])):
+            dictionary = [] if port == "af2" else [f"--ccd={ccd.name}"]
+            self.assertEqual(got[port][0], ["--sequence=ACD", *own, *dictionary])
+            self.assertEqual(got[port][1], ["--seed=1", "--recycles=0", "--samples=5"])
+
     def test_compare_reports_non_finite_coordinates(self):
         with tempfile.TemporaryDirectory() as tmp:
             cold = os.path.join(tmp, "cold.pdb")
