@@ -965,6 +965,7 @@ def grid_headers(files, n, s, k):
 
 GT_PROBE_KERNELS = ("goutTrans3F16K", "goutTrans3K")
 GT_KERNELS = GT_PROBE_KERNELS + ("goutTrans3TinE8K",)
+TT8_LAUNCHER = "_ZN6tout9012runGatedTin8EPK13__nv_bfloat16PKfS4_S4_S4_PK6__halfS7_Pfii"
 GT_LAUNCHER = "_ZN6gout9012runGateTransEPK6__halfS2_PKfPfimmb"
 
 
@@ -1088,9 +1089,12 @@ def route_gt_calls(wd, main, externals, resident, output, flash=False):
     def name(index):
         j = table[index][0]
         return bytes(names[j:names.index(0,j)])
+    tt8 = not flash and all(k.startswith("_ZN6tout9013toutgTin90K8HI") for k in resident)
+    caller = TT8_LAUNCHER if tt8 else GT_LAUNCHER
+    prefix = b"_ZN4fl90" if flash else b"_ZN6tout90" if tt8 else b"_ZN6gout90"
     def launcher(i):
         if not flash:
-            return name(i) == b".text." + GT_LAUNCHER.encode()
+            return name(i) == b".text." + caller.encode()
         nm = name(i).decode("ascii", "replace")
         # C295 can query occupancy and set the per-kernel SMEM limit in a separate helper.
         return nm.startswith(".text.") and (
@@ -1116,7 +1120,7 @@ def route_gt_calls(wd, main, externals, resident, output, flash=False):
     entry = {}
     for i in range(symbols[5]//24):
         j, kind, _, section = struct.unpack_from("<IBBH", data, symbols[4] + i*24)
-        if not text.startswith(b"_ZN4fl90" if flash else b"_ZN6gout90", j):
+        if not text.startswith(prefix, j):
             continue
         sym = bytes(text[j:text.index(0,j)])
         if sym not in needed:
@@ -1163,17 +1167,35 @@ def gt_pinned_stubs(p0, specs):
             args = pt + rest
         else:
             f = re.fullmatch(
-                r"void gout90::(goutTrans3TinE8K)<((?:true|false), (?:true|false)), (gout90::ParamsTTin8E?)((?:, (?:true|false))?)>\(\3\)", row
+                r"void gout90::(goutTrans3TinE8K)<((?:true|false), (?:true|false)), (gout90::ParamsTTin8E?)((?:, (?:true|false)(?:, [0234])?)?)>\(\3\)", row
             )
             if not f:
                 continue
-            # #1137 adds one trailing bool. Older splits omit it entirely.
-            k, flags, pt, pn = f.groups()
-            args = flags + ", " + pt + pn
+            # Older splits omit PN (#1137) and I8T (#1174), or just I8T.
+            k, flags, pt, tail = f.groups()
+            args = flags + ", " + pt + tail
         line = f"template __global__ void gout90::{k}<{args}>(const __grid_constant__ {pt});"
         require(line not in specs.get(k, []) and signature(line) not in out, "Ambiguous split wrapper " + row)
         specs.setdefault(k, []).append(line)
         out[signature(line)] = symbol
+    return out
+
+
+def tt8_pinned_stubs(p0, specs):
+    """#1174 can leave the TOut to TIn HACC variants in the main module."""
+    raw = capture(["nm", "--defined-only", str(p0)])
+    if (" W " + TT8_LAUNCHER + "\n") not in raw:
+        return {}
+    out = {}
+    pat = r"(?m)^[0-9a-f]+ W (_ZN6tout9013toutgTin90K8HILi(\d+)E(?:Li(\d+)E)?EEvNS_9ParamsTT8E)$"
+    k = "toutgTin90K8H"
+    for symbol, mode, trim in re.findall(pat, raw):
+        args = mode + (", " + trim if trim else "")
+        line = f"template __global__ void tout90::{k}<{args}>(const __grid_constant__ tout90::ParamsTT8);"
+        label = signature(line)
+        require(line not in specs.get(k, []) and label not in out, "Ambiguous TT8 wrapper " + label)
+        specs.setdefault(k, []).append(line)
+        out[label] = symbol
     return out
 
 
@@ -1607,7 +1629,7 @@ def probe_specs(files, active, labels):
             line = k
         else:
             m = re.fullmatch(
-                r"(\w+)<((?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T)E?|tin90::(?:Edge)?Params)(?:,(?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T)E?|tin90::(?:Edge)?Params))*)>",
+                r"(\w+)<((?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T|TTin8)E?|tin90::(?:ParamsI8|(?:Edge)?Params))(?:,(?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T|TTin8)E?|tin90::(?:ParamsI8|(?:Edge)?Params)))*)>",
                 label,
             )
             require(
@@ -1630,14 +1652,24 @@ def probe_specs(files, active, labels):
                 p = re.search(
                     r"\b" + re.escape(k) + r"\s*\(\s*const\s+__grid_constant__\s+(\w+)\s+\w+\s*\)", code
                 )
-                require(p is not None, "Unsupported kernel arguments for " + k)
-                if n == "gout90":
+                qg8 = k == "tok90_5s2qK" and n == "tok90" and "std::conditional_t<QG8, ParamsQg8, Params>" in code
+                require(qg8 or p is not None, "Unsupported kernel arguments for " + k)
+                if qg8:
+                    sel = re.fullmatch(r"(?:true|false),\d+,(?:true|false),\d+,(?:true|false),(true|false)", m[2])
+                    require(sel is not None, "Specify all six tok90_5s2qK template arguments")
+                    params = f"const __grid_constant__ std::conditional<{sel[1]}, tk90::ParamsQg8, tk90::Params>::type"
+                elif n == "gout90" and k == "goutTrans3TinE8K":
+                    fields = m[2].split(",")
+                    require(len(fields) >= 3 and fields[2] in ("gout90::ParamsTTin8", "gout90::ParamsTTin8E"),
+                            "Use a fully qualified gate-to-tin parameter type")
+                    params = "const __grid_constant__ " + fields[2]
+                elif n == "gout90":
                     pt = m[2].split(",")[0]
                     require(pt in ("gout90::ParamsT", "gout90::ParamsTE"), "First argument must be a projection tuple")
                     params = "const __grid_constant__ " + pt
                 elif n == "tin90":
                     fields = m[2].split(",")
-                    require(len(fields)>=3 and fields[2] in ("tin90::Params","tin90::EdgeParams"), "Use a fully qualified tin90 parameter type")
+                    require(len(fields)>=3 and fields[2] in ("tin90::Params", "tin90::EdgeParams", "tin90::ParamsI8"), "Use a fully qualified tin90 parameter type")
                     params = "const __grid_constant__ " + fields[2]
                 elif n == "goutggin90":
                     fields = m[2].split(",")
@@ -1839,10 +1871,10 @@ def probe(args):
             "streamRows8_4x3bsK",
             "streamRows16_4x3K",
         ],
-        "tout90": ["toutGin90K"],
+        "tout90": ["toutGin90K", "toutgTin90K8H"],
         "tin90": ["tin90K"],
         "goutggin90": ["goutgGin90K"],
-        "gout90": list(GT_PROBE_KERNELS),
+        "gout90": list(GT_KERNELS),
         "upswiglu90": [UP_EXTRA, "upSwigluE8ZeroY128x256PersistK"],
         "denoisegemm90": [
             "fp8ZeroYTileK",
@@ -4016,6 +4048,11 @@ int h90TriMin();
     host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
     if "lfmath::allowApprox2" in s:
         host += level2_guard(c)
+    if "i8TrimMode(" in s:
+        # This selector may be inlined. Reuse the definition and static in common.cuh.
+        require(s.count("i8TrimMode(") == 1 and c.count("inline int i8TrimMode()") == 1,
+                "Missing or ambiguous tin s8 selector")
+        host += block(c, "inline int i8TrimMode()", "\n}")
     host+="namespace tin90 {\n"+part(s,"constexpr int C = 128, KS = C / 16,", "#if LF_GIN90")
     host+=block(s,"struct EdgeParams : Params {")
     # The 8-bit projection can hand planes to the integer contraction through driver-owned state.
@@ -5026,6 +5063,9 @@ def relink(args):
     else:
         specs = gather_specs(p0, SP_RECIPES)
         weak = flash_pinned_stubs(p0, specs) if args.flashk else gt_pinned_stubs(p0, specs)
+        tt8_focus = any(v.replace(" ", "").split("<")[0] == "toutgTin90K8H" for v in args.focus)
+        if not args.flashk and (tt8_focus or args.list):
+            weak.update(tt8_pinned_stubs(p0, specs))
         if args.flashk:
             specs = {k: [z for z in specs.get(k, []) if signature(z) in weak]
                      for k in ("flash90K", "flash90K_q6Fold")}
@@ -5085,6 +5125,9 @@ def relink(args):
 
     known = undef(p0)
     gates = {weak[label] for label in selected if label in weak} if not args.dispatcher else set()
+    tt8 = any(k.startswith("_ZN6tout9013toutgTin90K8HI") for k in gates)
+    if tt8:
+        require(all(k.startswith("toutgTin90K8H<") for k in selected), "Select TT8 HACC variants separately")
     known |= gates
 
     base_files = objs + [exe]
@@ -5136,12 +5179,13 @@ def relink(args):
             "flash8x3",
             *TOKEN_DISPATCHERS,
         )
-        proj = not args.dispatcher and any(k.split('<')[0] in GT_KERNELS for k in group)
+        allowed = ("toutgTin90K8H",) if tt8 else GT_KERNELS
+        proj = not args.dispatcher and any(k.split('<')[0] in allowed for k in group)
         if args.flashk:
             require(gates and len(gates) == len(group), "Select only resident flash90K kernels")
             shared_ovf = True
         if proj:
-            require(all(k.split('<')[0] in GT_KERNELS for k in group), 'Keep gate projections in a separate relink run')
+            require(all(k.split('<')[0] in allowed for k in group), 'Keep gate projections in a separate relink run')
             shared_ovf = True
         tags = [bind for code, bind in group.values() if bind and shared_ovf]
         if tags and args.dispatcher not in TOKEN_DISPATCHERS:
@@ -5313,7 +5357,7 @@ def relink(args):
             if tags:
                 log('Bound split overflow flag. This test binary needs exactly one visible GPU.')
             for v in report:
-                require(set(v['host_references']) == {GT_LAUNCHER}, 'Unexpected gate caller')
+                require(set(v['host_references']) == {TT8_LAUNCHER if tt8 else GT_LAUNCHER}, 'Unexpected gate caller')
                 v['in_main'] = v['old'] in gates
                 v['bound_pv_flag'] = bool(tags)
         if args.flashk:
