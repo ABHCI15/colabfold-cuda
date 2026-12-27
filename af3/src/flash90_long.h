@@ -14,6 +14,9 @@
 #ifndef LF_FLASH90_GATED_MED
 #define LF_FLASH90_GATED_MED 1
 #endif
+#ifndef LF_FLASH90_NOGATE_MED
+#define LF_FLASH90_NOGATE_MED 1
+#endif
 
 namespace fl90 {
 struct Params;
@@ -49,4 +52,8 @@ bool launchMedGated32TU(bool e8, int outKind, const half* qkvg, const half* bias
                         void* out, int n, int heads, size_t rows, float scale,
                         size_t ors, size_t ops, float outSc, int sms,
                         cudaStream_t stream, bool usePdl);
+bool launchMedNogate32TU(bool e8, bool useHacc, const half* qkvg, const half* bias, int stride,
+                         half* out, int n, int heads, size_t rows, float scale,
+                         size_t ors, size_t ops, unsigned* pvOvf, int sms,
+                         cudaStream_t stream, bool usePdl);
 }  // namespace fl90

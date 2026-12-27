@@ -1498,6 +1498,34 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const size_t rowS = irs ? irs : (size_t)n * 4 * W;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
+#if LF_FLASH90_NOGATE_MED && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
+    if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
+      if (GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8) && sms >= 114 && n >= 257 && n <= 320 && !irs &&
+          posS == 4 * W && rowS == (size_t)n * posS && !qBias && !GATE_OUT.kvPack &&
+          GATE_OUT.vScale == 1.f && !GATE_OUT.q16Pre && !qBytes) {
+        if (GATE_OUT.k8 && GATE_OUT.q8 && fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) {
+          fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1);
+        }
+#if defined(LF_FLASH90_TU)
+        const bool ngPdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+        const bool ngPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
+        const bool ngApprox = approxExpAllowed();
+        unsigned* ngOvf = nullptr;
+#ifdef LF_D32_PVOVF
+        ngOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+        if (ngApprox && !PV_HACC_OFF && !PV_HACC_HOLD) { ngOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
+        if (launchMedNogate32TU(GATE_OUT.k8, ngApprox && ngOvf != nullptr, qkvg + at * rowS, bias, stride,
+                                out + at * ors, n, heads, r, scale, ors, ops, ngOvf, sms, STREAM, ngPdl3)) {
+          GATE_OUT.att = true;
+          continue;
+        }
+      }
+    }
+#endif
     Params p;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)posS * 2, (uint64_t)rowS * 2 };
@@ -2929,7 +2957,7 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 #endif
   if constexpr (D == 32) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
-    if (ovf && n >= 193 && n <= 256) PV_HACC_USED = true;
+    if (ovf && ((n >= 193 && n <= 256) || (LF_FLASH90_NOGATE_MED && n >= 257 && n <= 320))) PV_HACC_USED = true;
     tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, 0, 0, ovf);
   }
   else if constexpr (D == 16) {
