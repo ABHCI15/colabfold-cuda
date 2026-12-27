@@ -518,6 +518,8 @@ static int foldMain(int argc, char** argv) {
     return stem + tag;
   };
   const bool detail = confidenceMode != lf::ConfidenceMode::Summary;
+  // (the frontend's own copy, made for --confidence=summary and thrown away, is read for its PAE alone: no contact map in it - CODEX)
+  const bool detailContacts = confidenceMode == lf::ConfidenceMode::Full;
   auto native = [&](const std::string& path) { return nativePath(confidenceMode, inputs[which], path); };
   if (confidenceMode != lf::ConfidenceMode::Full && seedList.empty()) {
     fprintf(stderr, "--confidence requires at least one seed\n"); return 1;
@@ -1110,11 +1112,11 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detail, n = t.n]() -> ContactReady {
+        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
-          if (detail && !cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
+          if (detailContacts && !cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
           return cr;
         });
       } else {
@@ -1134,7 +1136,7 @@ static int foldMain(int argc, char** argv) {
           contactText = cp.get_future().share();
         }
       }
-      if (detail && !contact.empty() && !contactText.valid())
+      if (detailContacts && !contact.empty() && !contactText.valid())
         contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
     if (!contactFuture.valid()) renderContacts();
@@ -1722,7 +1724,7 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -1768,7 +1770,7 @@ static int foldMain(int argc, char** argv) {
             writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                              dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
                              contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
-                             dp->ck.ptmRna, detail);
+                             dp->ck.ptmRna, detail, detailContacts);
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
@@ -1880,7 +1882,7 @@ static int foldMain(int argc, char** argv) {
     if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", native(stem + "_summary_confidences.json")) ||
                                (detail && !copyWhole(bestStem + "_confidences.json", native(stem + "_confidences.json")))))
       writeConfidences(native(out), order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail);
+                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail, detailContacts);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     }
     if (STAGES) {

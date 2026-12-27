@@ -1425,7 +1425,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              double ptm, double iptm, double ranking, double meanPlddt,
                              bool hasClash, double fractionDisordered,
                              const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {},
-                             double ptmRna = NAN, bool detail = true) {
+                             double ptmRna = NAN, bool detail = true, bool detailContacts = true) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -1454,7 +1454,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) {
+  if (detailContacts && !contact.empty()) {
     j += " \"contact_probs\": ";
     if (contactText) { cut(); for (auto& p : *contactText) { parts.emplace_back(); shared.push_back(&p); } }
     else matrix(matrixText2(contact.data(), n));
