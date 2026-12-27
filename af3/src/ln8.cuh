@@ -14,7 +14,10 @@
 #ifndef LF_LN8_SM89
 #define LF_LN8_SM89 1
 #endif
-#if LF_LN8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_LN8_SM89 && __CUDA_ARCH__ == 890))
+#ifndef LF_LN8_SM86
+#define LF_LN8_SM86 1
+#endif
+#if LF_LN8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_LN8_SM89 && __CUDA_ARCH__ == 890) || (LF_LN8_SM86 && __CUDA_ARCH__ == 860))
 #define LN8_DEVICE 1
 #else
 #define LN8_DEVICE 0
