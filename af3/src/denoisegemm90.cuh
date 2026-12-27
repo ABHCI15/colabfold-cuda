@@ -2747,6 +2747,7 @@ inline bool dgHaccOn(int M, int N = 0) {
 #endif
 }
 inline const half* kMajorPerm32(const half* w, int K, int N, int rnd = 0) {   // (rnd: wRound16's t, part of the key)
+  if (const int r2 = wRoundPrimeLate(rnd)) (void)kMajorPerm32(w, K, N, r2);
   static LF_TLS std::map<std::pair<const half*, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;
   static LF_TLS size_t slabUsed = 0, slabSize = 0;

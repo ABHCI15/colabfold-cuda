@@ -28,6 +28,7 @@ __global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K,
   t[e] = wRoundH(w[(size_t)k * N + n], rnd);
 }
 inline const half* kMajor(const half* w, int K, int N, int rnd = 0) {   // (rnd: wRound16's t, part of the key)
+  if (const int r2 = wRoundPrimeLate(rnd)) (void)kMajor(w, K, N, r2);
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
   static LF_TLS std::map<std::pair<const half*, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)

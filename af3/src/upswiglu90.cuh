@@ -4665,6 +4665,7 @@ inline bool useF16(int T, int K, int Hd) {
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool perm32 = false, int rnd = 0) {   // (rnd: wRound16's t, in the key)
+  if (const int r2 = wRoundPrimeLate(rnd)) (void)packUpW16(w, K, Hd, parts, perm32, r2);
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }

@@ -2881,6 +2881,13 @@ struct DTrim16 {
       : add(t ? 0x00010001u << (t - 1u) : 0u), mask(((0xffffu << t) & 0xffffu) * 0x00010001u) {}
   __device__ __forceinline__ uint32_t operator()(uint32_t w) const { return (w + add) & mask; }
 };
+inline int wRoundEarlyT(int t) { static const int v = getenv("AF3_WROUND16_EARLY") ? std::clamp(atoi(getenv("AF3_WROUND16_EARLY")), 0, 8) : 8; return v ? v : t; }
+// (the late packs made beside the early ones by the eager first step: a pack made inside the captured loop would be replayed with it)
+inline int wRoundPrimeLate(int rnd) {
+  static const int t = getenv("AF3_WROUND16") ? atoi(getenv("AF3_WROUND16")) : 5;
+  const int e = wRoundEarlyT(0);
+  return e && e != t && t > 0 && t <= 6 && (rnd & 15) == e && !lfmath::DTRIM_LATE && !capturingNow() ? (rnd & ~15) | t : 0;
+}
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
@@ -2897,7 +2904,8 @@ inline int wRound16(int site) {
   static const int amaxT = getenv("AF3_WROUND16_ADAPT_TRUNK") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT_TRUNK")), 0), 3) : 0;
   static const int eref = getenv("AF3_WROUND16_EREF") ? std::min(std::max(atoi(getenv("AF3_WROUND16_EREF")), -8), 7) : -1;
   // (a PV_HACC_OFF / HOLD replay packs unrounded weights, as C165's diffusion wRnd: extra pack memory only on such a retry)
-  const int ts = site == 16 ? tT : t;   // (AF3_WROUND16=0 is the global off switch, the trunk's t included)
+  // (#1138: the diffusion's weights by noise level, as dTrim16: AF3_WROUND16_EARLY = t while a step ends above AF3_DTRIM16_SIGMA; packs are keyed by t)
+  const int ts = site == 16 ? tT : lfmath::DTRIM_LATE ? t : wRoundEarlyT(t);   // (AF3_WROUND16=0 is the global off switch, the trunk's t included)
   if (!t || !ts || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0;
   const int amax = site == 16 ? amaxT : site == 1 ? amaxQ : (site & 14) ? amaxD : 0;   // (other sites: uniform t)
   return ts | amax << 4 | (eref + 8) << 6;
