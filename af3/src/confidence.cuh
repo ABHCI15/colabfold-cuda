@@ -19,6 +19,7 @@ void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, con
                          const float* centres, const float* perBin, const int* chainOf, const float* tables,
                          float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms, cudaStream_t stream);
 #if LF_PAE_INTER90
+bool tu_paeInter90Ready();
 void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
                               const float* mask, const float* centres, const float* perBin,
                               const int* asymOf, const int* chainOf, const float* tables,
@@ -1286,7 +1287,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
                              hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
                              !hasW(P + ".paeInterLogits");
 #if LF_PAE_INTER90 && !LF_PAIR_FP16
-    const bool usePaeInterFused = usePaeBase &&
+    const bool usePaeInterFused = usePaeBase && gout90::tu_paeInter90Ready() &&
                                   !hasW(P + ".paeLogitsLnScale") && !hasW(P + ".paeLogitsLnOffset") &&
                                   hasW(P + ".paeInterLogits") && !hasW(P + ".paeInterLogitsBias") &&
                                   lenW(P + ".paeInterLogits") == (size_t)C * NB;

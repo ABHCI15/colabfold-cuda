@@ -730,6 +730,24 @@ __global__ void __launch_bounds__(256, 2) paeInterFused90K(const __grid_constant
 #endif
 }
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+static __global__ void __launch_bounds__(32) paeInter90ProbeK() {}
+#else
+static __global__ void paeInter90ProbeK() {}
+#endif
+
+bool tu_paeInter90Ready() {
+  static const bool ok = [] {
+    cudaFuncAttributes a;
+    if (cudaFuncGetAttributes(&a, paeInter90ProbeK) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return a.maxThreadsPerBlock == 32;
+  }();
+  return ok;
+}
+
 void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
                               const float* mask, const float* centres, const float* perBin,
                               const int* asymOf, const int* chainOf, const float* tables,
