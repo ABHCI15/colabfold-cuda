@@ -441,6 +441,9 @@ static int foldMain(int argc, char** argv) {
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   Trunk t{};
   if (haveWeights) { M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+#if LF_GLU256_80
+  if (haveWeights && fast) glu256_80::prepare();
+#endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
@@ -1035,6 +1038,9 @@ static int foldMain(int argc, char** argv) {
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
       }
       if (!trunkGraph) {
+#if LF_GLU256_80
+        if (fast && t.C == 256) glu256_80::prepare();
+#endif
         cudaGraph_t g;
         pdlClearPack();
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
