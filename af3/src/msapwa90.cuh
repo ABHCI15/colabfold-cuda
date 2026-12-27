@@ -354,6 +354,19 @@ __global__ void msaWeights8K(const float* __restrict__ flat, const float* __rest
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
+#ifndef LF_MPWA_V_STM
+#define LF_MPWA_V_STM 1
+#endif
+
+#if LF_MPWA90 && LF_MPWA_V_STM
+// Four transposed 8x8 fragments. Lanes 8*i..8*i+7 supply the addresses
+// of the eight 16-byte output rows of fragment i.
+MP90_DEVI void storeV4(uint32_t addr, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+               :: "r"(addr), "r"(a), "r"(b), "r"(c), "r"(d) : "memory");
+}
+#endif
+
 // Kernel 1: msaVg8K<CM, FROM_LN, HAS_MASK>
 // Persistent 2-WG CTA; W_v and W_g stay resident in SMEM.
 // Writes v8 [8][S*32][n_pad] e4m3 (masked by msaMask when HAS_MASK) + sig8 [8][S][n][32] uint8.
@@ -371,7 +384,7 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
   uint8_t* sWv = sm;
   uint8_t* sWg = sWv + WBYTES;
   uint8_t* sX  = sWg + WBYTES;                // 2 * XBYTES
-  uint8_t* sV  = sX + 2 * XBYTES;             // 2 * 10240 B: [4 h][32 e][80 j] per WG
+  uint8_t* sV  = sX + 2 * XBYTES;             // 2 * 10240 B, four 2560-byte head slots per WG
   float* sG    = reinterpret_cast<float*>(sV + 20480);
   float* sB    = sG + CM;
 
@@ -562,6 +575,14 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           q2 = ok1 ? pack_e4m3x2(acc[b+10], acc[b+11]) : 0;
           q3 = ok1 ? pack_e4m3x2(acc[b+14], acc[b+15]) : 0;
         }
+#if LF_MPWA_V_STM
+        // A b16 element holds one channel at token g and g+8, in that order.
+        // Pad each pair of channels by one vector, so eight consecutive
+        // channels and the eight vectors in a pair both span all banks.
+        storeV4(smem_u32(dst + (4 * lane + (lane >> 1) + wiw) * 16),
+                __byte_perm(p0, q0, 0x5140), __byte_perm(p1, q1, 0x5140),
+                __byte_perm(p2, q2, 0x5140), __byte_perm(p3, q3, 0x5140));
+#else
         dst[(tig*2 +  0) * 80 + r0] = p0 & 0xffu; dst[(tig*2 +  1) * 80 + r0] = p0 >> 8;
         dst[(tig*2 +  8) * 80 + r0] = p1 & 0xffu; dst[(tig*2 +  9) * 80 + r0] = p1 >> 8;
         dst[(tig*2 + 16) * 80 + r0] = p2 & 0xffu; dst[(tig*2 + 17) * 80 + r0] = p2 >> 8;
@@ -570,12 +591,20 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
         dst[(tig*2 +  8) * 80 + r1] = q1 & 0xffu; dst[(tig*2 +  9) * 80 + r1] = q1 >> 8;
         dst[(tig*2 + 16) * 80 + r1] = q2 & 0xffu; dst[(tig*2 + 17) * 80 + r1] = q2 >> 8;
         dst[(tig*2 + 24) * 80 + r1] = q3 & 0xffu; dst[(tig*2 + 25) * 80 + r1] = q3 >> 8;
+#endif
       }
       named_bar_sync(1 + wg, 128);
       if (qValid) {
 #pragma unroll
         for (int lh = 0; lh < 4; ++lh) {
+#if LF_MPWA_V_STM
+          uint4 vOut = reinterpret_cast<const uint4*>(myV + lh * 2560)[ltid + (ltid >> 3)];
+          // Restore contiguous token order before the original coalesced store.
+          vOut = make_uint4(__byte_perm(vOut.x, vOut.y, 0x6420), __byte_perm(vOut.z, vOut.w, 0x6420),
+                            __byte_perm(vOut.x, vOut.y, 0x7531), __byte_perm(vOut.z, vOut.w, 0x7531));
+#else
           uint4 vOut = *reinterpret_cast<const uint4*>(myV + lh * 2560 + eOut * 80 + qOut * 16);
+#endif
           *reinterpret_cast<uint4*>(v8 + (((size_t)(half * 4 + lh) * S + s) * D + eOut) * n_pad + j0 + qOut * 16) = vOut;
         }
       }
@@ -1467,7 +1496,13 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
 
   const int lnRow = ltid >> 1, lnHalf = ltid & 1;
   const int r0 = wiw * 16 + g, r1 = r0 + 8;
+#if LF_MPWA_V_STM
+  // Each warp drains only the 16 tokens it wrote. The two half-warps
+  // cover adjacent 16-byte vectors of the same 16 channels.
+  const int eOut = ltid & 15, qOut = ltid >> 4;
+#else
   const int eOut = ltid >> 3, qOut = ltid & 7; // 16 channels x 8 uint4s (64 halfs)
+#endif
 
   for (int tile = wgId; tile < totalTiles; tile += nWGs) {
     const int s = tile / jt, j0 = (tile % jt) * 64;
@@ -1608,6 +1643,17 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           half* dst = myV + u * (D * VSTR);
           const float s0 = ok0 ? (HAS_MASK ? m0 : 1.f) : 0.f;
           const float s1 = ok1 ? (HAS_MASK ? m1 : 1.f) : 0.f;
+#if LF_MPWA_V_STM
+          // Fragments 0/1 span 16 channels at tokens 0..7 and 2/3 at
+          // tokens 8..15. Each lane supplies its own later load address.
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const float* a = acc + b + 8 * k;
+            storeV4(smem_u32(dst + (16 * k + eOut) * VSTR + qOut * 8),
+                    pack_h2(a[0] * s0, a[1] * s0), pack_h2(a[4] * s0, a[5] * s0),
+                    pack_h2(a[2] * s1, a[3] * s1), pack_h2(a[6] * s1, a[7] * s1));
+          }
+#else
           dst[(tig * 2 +  0) * VSTR + r0] = __float2half_rn(acc[b + 0]  * s0);
           dst[(tig * 2 +  1) * VSTR + r0] = __float2half_rn(acc[b + 1]  * s0);
           dst[(tig * 2 +  8) * VSTR + r0] = __float2half_rn(acc[b + 4]  * s0);
@@ -1624,8 +1670,13 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           dst[(tig * 2 + 17) * VSTR + r1] = __float2half_rn(acc[b + 11] * s1);
           dst[(tig * 2 + 24) * VSTR + r1] = __float2half_rn(acc[b + 14] * s1);
           dst[(tig * 2 + 25) * VSTR + r1] = __float2half_rn(acc[b + 15] * s1);
+#endif
         }
+#if LF_MPWA_V_STM
+        __syncwarp();
+#else
         named_bar_sync(1 + wg, 128);
+#endif
         if (qValid) {
 #pragma unroll
           for (int u = 0; u < 2; ++u) {
@@ -1638,7 +1689,11 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
             }
           }
         }
+#if LF_MPWA_V_STM
+        if (lh2 == 0 || hh == 0) __syncwarp();
+#else
         if (lh2 == 0 || hh == 0) named_bar_sync(1 + wg, 128);
+#endif
       }
     }
 
