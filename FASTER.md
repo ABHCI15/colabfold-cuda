@@ -732,6 +732,14 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #729 `LF_AF2_QKVG_E8_SWZ` | zhencao2006; review CODEX | Hopper, AlphaFold 2, `--fp8` | The older MSA projection stages its rows on different memory banks. |
 | colabfold-cpp #306 | aozalevsky; review CODEX | input reader | AlphaFold 2's inputs joined without copies (author: −31% for multimers). |
 | colabfold-cpp #307, #308 | g-rexceltech; review CODEX | input reader | Ligand conformers in groups of four (3,800 ligands, the same coordinates, half the time) and repeated chains of ESMFold2 read once (420 inputs, the same files). |
+| `LF_GATED_4X4_LONG` | PLUMB; review CODEX | Hopper, `--approx`, 32-wide attention with more than four heads, 2,049–4,096 rows | The four-tiles-by-four attention kernel at more rows, with its values a quarter as large so that the 16-bit sums hold. Trunk on an H100, `--fp8 --approx`, before → after: Mol-1 12.8 → 9.6 s at 2,049 tokens, 17.8 → 12.1 at 3,000; Protenix-2 10.4 → 6.4 s at 2,049. OpenDDE's refiner, which has two rows a residue, takes it from 1,025 residues: whole fold −4 to −9%. No overflow in any run. OpenDDE at 1,200 residues against 32-bit: lDDT 0.9997 (0.9994 before). |
+| #726 `LF_PAIRFUSE80_I8_SM89`, off | rdk; review CODEX | RTX 40, `--approx` | The A100's INT8 fused transition on Ada (author: about 5% on an RTX 4090). Off until scored. |
+| #730 `LF_MXFP8_TRIIN_1P256_SM12` | ramithuh; review KITE, CODEX | RTX 50, RTX PRO 6000, 256-wide pairs | The incoming triangle's projection in one pass with block-scaled products (trunk on an RTX PRO 6000: Chai-1 −0.6% at 400 tokens and −2.1% at 1,000, Protenix-2 −1.1% at 400). The same bytes. |
+| #731 `LF_SPARSE_GRID80_SM80`, off | CubeJerry; review CODEX | A100, `--approx` | #512's attention over the heaviest keys on an A100 too. Off until scored there. |
+| #732 `LF_FLASH80_64K`, off | CubeJerry; review KITE, CODEX | A100 | Four-headed row attention with two 64 KB blocks a unit (author: up to −0.9% at 1,000 tokens). Tiles are skipped only under `--approx`, and a masked key gets exactly zero. |
+| `LF_AF2_MSATR_AHEAD` | PLUMB; review CODEX | Hopper, AlphaFold 2, 8-bit | The MSA transition reads the old rows before its last product ends. The same bytes, 2.5 to 5.5% less time a call. |
+| fix | found by CODEX | Hopper, AlphaFold 2, `--approx` | A scaled value weight was kept under the weight alone; it is now kept under the weight and its scale, so a server that folds a longer input next takes the right one. |
+| colabfold-cpp #309 | aozalevsky; review CODEX | input reader | Templates read with fewer copies: 1,440 template runs over nine model families, the same files, 1 to 4% less time. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
