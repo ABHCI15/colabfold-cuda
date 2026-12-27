@@ -3636,7 +3636,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (mx8PairIn) {
 #if LF_MXFP8_GRID_BIAS_SM12
       // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
-      mx8FuseBias = !shortPair(pairs, C) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+      // (320 and 448 channels: only with the kernel the fallback below takes, LF_LNH_MOL1)
+      mx8FuseBias = !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
       if (mx8FuseBias) {
         biasFused = true;
       } else
