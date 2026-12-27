@@ -173,7 +173,7 @@ inline void prepareModel() {
         // Pass nullptr for ovf at load time: nonfinite weights still poison colInv=NaN & w8=0x7F
         // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
         packTriIn(Wp, Wgate, Wgl, p.w8, p.colInv, C, nullptr, STREAM);
-        if (cudaGetLastError() != cudaSuccess) { CK(lfFree(p.w8)); CK(lfFree(p.colInv)); decline(); return; }
+        CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
         s.inCache[key] = p;
         packedAny = true;
       }
@@ -191,7 +191,7 @@ inline void prepareModel() {
           cudaGetLastError(); CK(lfFree(p.w8)); decline(); return;
         }
         packTriOut(Wout, p.w8, p.colInv, C, nullptr, STREAM);
-        if (cudaGetLastError() != cudaSuccess) { CK(lfFree(p.w8)); CK(lfFree(p.colInv)); decline(); return; }
+        CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
         s.outCache[outKey] = p;
         packedAny = true;
       }

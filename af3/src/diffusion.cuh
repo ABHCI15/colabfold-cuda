@@ -4690,6 +4690,7 @@ inline float down8Scale() {
 // DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
 // stream beside its attention
 inline LF_TLS bool DT_FORK = false;
+inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fold fork: the first, eager ones choose kernels as they will - CODEX)
 // GeForce / Workstation Blackwell (12.0), --approx only: the token transformer's four projections (query/key/value/gate, attention output, up, down) with
 // their sums held in f16 (CUBLAS_COMPUTE_16F: twice the f32-sum tensor rate on sm_120; skipped on 273 GB/s sm_121 UMA where the scan costs +95 ms) in place of linear<>'s f32 ones. Their products are
 // scanned for an f16 Inf or NaN (exponent bits 0x7C00) as each GEMM ends - NOT left to the residual stream to carry: a sigmoid, a softmax weight
@@ -5089,7 +5090,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    dtf16_12::ForkGuard dtF16Fork(bfork);
+    dtf16_12::ForkGuard dtF16Fork(DT_FORK_PLAN && noResidual && !tok && krows && grows);
 #endif
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool qkvEarly = false;
@@ -7126,6 +7127,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
+  DT_FORK_PLAN = GRAPHS && !STAGES && (forkOn & 2) && DIFF_HALF && !tok && !needTap && sh::DLO < 0;
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
@@ -7147,7 +7149,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
   const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
                                           f.preAsked);
-  DT_PHASE = 0; DT_FORK = false;
+  DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;

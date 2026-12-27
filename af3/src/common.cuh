@@ -3493,6 +3493,7 @@ inline const half* segmentHalf(const std::string& k) {
       convertTableK<<<dim3(8, count), 256, 0, STREAM>>>(s.device, (half*)mirror, table + first,
                                                        table + n + first, table + 2 * n + first);
     }
+    CK(cudaGetLastError());
     CK(cudaFreeAsync(table, STREAM));
     for (size_t i = 0; i < names.size(); ++i) WH_AT[names[i]] = (half*)mirror + nameTo[i];
   }
@@ -3550,10 +3551,14 @@ inline const __nv_bfloat16* Wbf(const std::string& k) {
 }
 // What the first Wh() of these names will allocate: segmentHalf() converts a file's whole group, not the one tensor (KITE, CODEX, #752)
 inline size_t coldHalfBytes(const std::vector<std::string>& names) {
-  std::map<std::pair<int, std::string>, bool> groups; size_t bytes = 0;
+  std::map<std::pair<int, std::string>, bool> groups; std::map<int, bool> up; size_t bytes = 0;
   for (const auto& k : names) {
     if (WH.count(k) || WH_AT.count(k)) continue;
-    if (M.has(k)) groups[{(int)M.at(k).seg, halfGroup(k)}] = true; else bytes += lenW(k) * sizeof(half);
+    if (M.has(k)) {
+      const int seg = (int)M.at(k).seg;
+      if (!M.segs[seg].device && !up.count(seg)) { up[seg] = true; bytes += M.segs[seg].deviceBytes; }      // (its file is not on the card yet: aozalevsky)
+      groups[{seg, halfGroup(k)}] = true;
+    } else bytes += lenW(k) * sizeof(half);
   }
   for (const auto& [name, e] : M.index)
     if (e.kind == 't' && groups.count({(int)e.seg, halfGroup(name)})) bytes += (e.length + 7) / 8 * 8 * sizeof(half) + (e.length + 65535) / 65536 * 3 * sizeof(size_t);

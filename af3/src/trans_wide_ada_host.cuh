@@ -146,7 +146,7 @@ inline void prepareModel() {
     // Pass nullptr for ovf at load time: nonfinite weights still poison w1Inv/w2Inv=NaN & w1_8/w2_8=0x7F
     // so any fold actually reading that block trips ovf, without poisoning unrelated jobs at load.
     packWeights(W1, W2, e.w1_8, e.w1Inv, e.w2_8, e.w2Inv, t.C, t.I, nullptr, STREAM);
-    if (cudaGetLastError() != cudaSuccess) { for (void* q : {(void*)e.w1_8, (void*)e.w1Inv, (void*)e.w2_8, (void*)e.w2Inv}) CK(lfFree(q)); decline(); return; }
+    CK(cudaGetLastError());      // (a launch that failed is a fault, not a full card)
     s.cache[key] = e;
     packedAny = true;
   }

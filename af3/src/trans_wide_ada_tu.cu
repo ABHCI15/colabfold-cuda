@@ -552,6 +552,7 @@ void packWeights(const half* W1, const half* W2,
                  uint8_t* w1_8, float* w1Inv, uint8_t* w2_8, float* w2Inv,
                  int C, int I, unsigned* ovf, cudaStream_t stream) {
   packW1K<<<(unsigned)((2 * I + 255) / 256), 256, 0, stream>>>(W1, w1_8, w1Inv, C, I, 448.f, ovf);
+  if (cudaPeekAtLastError() != cudaSuccess) return;      // (the caller reads it)
   const size_t n2 = (size_t)(I >> 5) * (size_t)C;
   packW2K<<<(unsigned)((n2 + 255u) / 256u), 256, 0, stream>>>(W2, w2_8, w2Inv, C, I, 448.f, ovf);
 }
