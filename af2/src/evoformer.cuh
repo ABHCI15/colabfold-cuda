@@ -1134,6 +1134,7 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
 // a transition's rows at a time where its widened rows are written: ~128 MB of them
 inline size_t transitionChunk(int I) { return std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))); }
 #include "af2msatr12host.cuh" // (Blackwell: single-pass TMA C=256 ReLU+bias MSA transition, LF_AF2_MSATR12)
+#include "af2pairtr12host.cuh" // (Blackwell: register-direct TMA C=128 ReLU+bias pair transition, LF_AF2_PAIRTR12)
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   if (FAST && extra90::EXTRA16 && C == 64 && I == 256 && T.find("extra_msa_stack") != std::string::npos) {
@@ -1152,6 +1153,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                         P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                         PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                         P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
+#endif
+#if LF_AF2_PAIRTR12
+  if (FAST && C == 128 &&
+      af2pairtr12::run(T + "#" + std::to_string(blk), x, rows, C, I,
+                       P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                       PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                       P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
 #endif
   if (FAST && C == 128 && f8p::transition8(T + "#" + std::to_string(blk), x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
