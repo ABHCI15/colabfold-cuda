@@ -4753,7 +4753,7 @@ inline void diffusionSharedBuffers(int n) {
 inline LF_TLS int DT_PHASE = 0;
 // The e4m3 scales (x16 AdaLN, x0.25 Chai-1 / x4 other gated per H100A 9f03227 ATP audit).
 #ifndef LF_QKV_X16
-#define LF_QKV_X16 1
+#define LF_QKV_X16 0       // (off: with LF_ADALN_F16, OpenBind-0 --fp8 --approx lost 1.6 points of mean DockQ on FoldBench, six seeds)
 #endif
 inline float adaln8Scale() { static const float s = 16.f; return s; }
 inline float down8Scale() {
