@@ -6365,7 +6365,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     const uint32_t v128Lo = kd128_0 + vSD;
     [[maybe_unused]] __half2 a01{}, a23{}, b01{}, b23{};
     acc.fence();
-    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST) {
+    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST && BIAS_E8) {
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
@@ -6422,7 +6422,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
     doQ(0, t, kSD, vSD, kSlot, kPh, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, l0_0, l1_0, keysTag, firstTag, lastTag);
-    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST) {
+    if constexpr (LF_TOK_5S3Q_CLEAN && MAT_L && SHORT_LAST && BIAS_E8) {
       doQ(1, t, kSD, vSD, -1, 0u, hasQ2 ? -1 : kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
       if (hasQ2)
         doQ(2, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);

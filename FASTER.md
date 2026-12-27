@@ -677,7 +677,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #301 | kierandidi; review CODEX | input reader | Bonds of one-token residues, malformed numbers in templates refused, template chains checked before a search. |
 | colabfold-cpp #302 | aozalevsky; review CODEX | input reader, x86 | Protenix's and RosettaFold3's alignments read 32 letters at a time and packed in one pass. RosettaFold3 −21 to −25% and Protenix-2 −4 to −15% of the reader's time (author). With #301: 1,375 comparisons on five models, the same bytes. |
 | #626, a second card | MAIZE | RTX 40 | On an L40S the same bytes, times within 0.55% of its parent. |
-| #683 `LF_TOK_5S3Q_CLEAN` | ramithuh | Hopper, `--approx`, 5 samples, 1,217–1,263 and 1,281–1,327 tokens (and their like above) | The token attention's short last tile no longer makes the compiler serialise its products. The same bytes in 16 of 16 folds; diffusion −8.8 to −12.6 ms of about 1,000 in 8-bit, 16-bit unchanged (author, H100). @T683@ |
+| #683 `LF_TOK_5S3Q_CLEAN` | ramithuh | Hopper, `--approx`, 5 samples, 1,217–1,263 and 1,281–1,327 tokens (and their like above) | The token attention's short last tile no longer makes the compiler serialise its products. The same bytes in 16 of 16 folds; diffusion −8.8 to −12.6 ms of about 1,000 in 8-bit (author, H100). Held to the 8-bit pair bias, where the compiler serialised: in 16-bit our compiler spilled with it. @T683@ |
 | #682 `LF_DIFF_I8_OPENDDE_V2`, `_HYB` (off until scored) | CubeJerry | A100, `--fp8`, OpenDDE-v2 | #381's INT8 denoiser. A fold −8.8% at 400 tokens and −4.5% at 1,000 on an A100 (author). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
