@@ -3996,11 +3996,10 @@ struct AsyncTap {
   // for: a served fold's 64 small coordinate slots each took the next one's whole contact map, 2 GB at 4,096 tokens (CODEX)
   void reserve(int count, size_t bytes) {
     bytes = (bytes + 255) / 256 * 256;         // (an offer rounds each part so)
-    if (!copy) {
-      CK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
-      writer = std::thread([this] { loop(); });
-    }
+    if (!copy) CK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+    if (!writer.joinable()) writer = std::thread([this] { loop(); });      // (asked by itself: a thread refused once is asked for again)
     drain();
+    slots.reserve(std::max(slots.size(), (size_t)std::max(count, 0)));
     int fit = 0; for (auto& sl : slots) fit += sl.cap >= bytes;
     for (auto& sl : slots) if (sl.cap < bytes && fit < count) {
       CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host));

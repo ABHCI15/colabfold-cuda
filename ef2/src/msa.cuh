@@ -537,7 +537,8 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
   float* flat = scratch<float>("msa.flat", P * heads);
   size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (2 * (size_t)C));
   half* pln = scratch<half>("msah.pln", chunk * C);
-  float* w = scratch<float>("msa.w", (size_t)heads * P);
+  // (the f32 weights only where the two kernels run: 4 heads T^2 bytes)
+  float* w = LF_MSAP_PWA_SOFTMAX_H && T <= 4096 ? nullptr : scratch<float>("msa.w", (size_t)heads * P);
   const int Tp = (T + 7) / 8 * 8;
   half* wh = scratch<half>("msah.w", (size_t)heads * T * Tp);
   int Sc = (int)std::max<size_t>(1, std::min<size_t>(S, ((size_t)128 << 20) / ((size_t)T * Wd * 2)));
@@ -560,7 +561,8 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
       ltGemm(pln, Fh(Bn + "pairLogits"), flat + r0 * heads, false, r, C, heads, nullptr, false, 0.f);
     }
 #if LF_MSAP_PWA_SOFTMAX_H
-    if (!pwaSoftmaxH(flat, wh, T, Tp, heads)) {
+    if (w || !pwaSoftmaxH(flat, wh, T, Tp, heads)) {
+      if (!w) w = scratch<float>("msa.w", (size_t)heads * P);
 #endif
       pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
       pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
