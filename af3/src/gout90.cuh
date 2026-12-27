@@ -429,6 +429,8 @@ struct ParamsT {
   uint64_t xProp = 0, pOutProp = 0;
   float pOutFrac = 0.f;
   float e8hg = 0.f, e8io = 0.f;
+  int w1Rows = 0;
+  unsigned* w1Ovf = nullptr;
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -649,6 +651,33 @@ TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo
 }
 TR90_DEVI uint32_t e8x2(float lo, float hi) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r; }
 TR90_DEVI uint32_t e8x2h(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r; }
+// A nonfinite W1 gate or up sum stays nonfinite through the half SwiGLU.
+// Keep the peak before satfinite can turn an infinity into a finite byte.
+TR90_DEVI uint32_t w1Pack(uint32_t h2, uint32_t& peak) {
+  asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(h2));
+  return e8x2h(h2);
+}
+template <typename PT>
+TR90_DEVI void w1Report(const PT& p, int tile, uint32_t lo, uint32_t hi) {
+  constexpr uint32_t sign = 0x80008000u;
+  const uint32_t bad0 = (lo & 0x7c007c00u) + 0x04000400u;
+  const uint32_t bad1 = (hi & 0x7c007c00u) + 0x04000400u;
+  if (!((bad0 | bad1) & sign)) return;
+  // Only a live row should request a retry. The lane's two rows are eight
+  // apart within one 16-row group, including in 4x16 and 2x32 edge tiles.
+  const int r = 16 * ((threadIdx.x >> 5) & 3) + ((threadIdx.x & 31) >> 2);
+  int col;
+  if constexpr (std::is_base_of_v<ParamsTE, PT>) {
+    if (tile < p.bodyTiles) col = r;
+    else {
+      const int et = tile - p.bodyTiles, width = p.er == 2 ? 32 : 16;
+      const int group = p.ec == 3 ? et / 3 : et;
+      if (group * p.er + r / width >= p.w1Rows) return;
+      col = p.tilesRow * 64 + (et - group * p.ec) * 16 + r % width;
+    }
+  } else col = (tile % p.tilesRow) * 64 + r;
+  if (((bad0 & sign) && col < p.n) || ((bad1 & sign) && col + 8 < p.n)) atomicExch(p.w1Ovf, 1u);
+}
 TR90_DEVI void ldTile128(uint32_t (&a0)[16], uint32_t (&a1)[16], uint32_t base, int wiw, int lane) {
   const uint32_t row = (uint32_t)(16 * wiw + (lane & 15));
   const uint32_t rsw = row & 7u, hi16 = (uint32_t)(lane >> 4), rb = base + row * 128u;
@@ -1440,6 +1469,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
       constexpr bool SPLIT_W2 = GT_HALF && EDGE;
       uint32_t hf8[SPLIT_W2 ? 2 : 4][4];
+      uint32_t w1Peak[2] = {};
 #pragma unroll 1
       for (int j = 0; GT_HALF && j < NHC / 2; ++j, w += 3) {
         // (GT_HALF: each 128-wide hidden step as two 64-wide halves, m64n64k32 - a2/b2 at 32 registers each, so the step's
@@ -1493,7 +1523,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
                 uint32_t u4, pr;
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(b2[idx]), "r"(uInvU));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(a2[idx]), "r"(u4));
-                e8[k] = e8x2h(pr);
+                e8[k] = w1Pack(pr, w1Peak[k & 1]);
               }
               hf8[dstSl + sl][0] = e8[0] | (e8[2] << 16);
               hf8[dstSl + sl][1] = e8[1] | (e8[3] << 16);
@@ -1616,6 +1646,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       wgWait0();
       fenceF(acc);
       if constexpr (SPLIT_W2) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+      if constexpr (GT_HALF && HACC_W2) {
+        if (valid) w1Report(p, tIdx, w1Peak[0], w1Peak[1]);
+      }
 #pragma unroll
       for (int e = 0; e < 64; ++e) acc[e] *= p.inv2;
     } else if constexpr (RELU) {
@@ -2579,6 +2612,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};              // (outside the quarters: read by the W2 step in flight until the next wait)
       uint32_t hf8b[4] = {0u, 0u, 0u, 0u};
+      uint32_t w1Peak[2] = {};
       if constexpr (W2RES) { if (it == 0) barWait(readyW2, 0); }
 #pragma unroll 1
       for (int j = 0; j < NHW; ++j, w += (W2RES ? 0 : 3)) {
@@ -2622,13 +2656,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
               asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[8 + e]), "r"(uInvU));
               asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
-              e8a[e] = e8x2h(pr);
+              e8a[e] = w1Pack(pr, w1Peak[e & 1]);
               asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(ab[16 + e]), "r"(hInvU));
               asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
               asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[24 + e]), "r"(uInvU));
               asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
-              e8b[e] = e8x2h(pr);
+              e8b[e] = w1Pack(pr, w1Peak[e & 1]);
             }
             hf8[0]  = e8a[0] | (e8a[2] << 16); hf8[1]  = e8a[1] | (e8a[3] << 16);
             hf8[2]  = e8a[4] | (e8a[6] << 16); hf8[3]  = e8a[5] | (e8a[7] << 16);
@@ -2673,7 +2707,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
                 asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[8 + e]), "r"(uInvU));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
-                e8[e] = e8x2h(pr);
+                e8[e] = w1Pack(pr, w1Peak[e & 1]);
               }
               hf8[0] = e8[0] | (e8[2] << 16);
               hf8[1] = e8[1] | (e8[3] << 16);
@@ -2744,6 +2778,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       fenceF(acc);
       fenceR4(hf8);
       if constexpr (AB && W1H) fenceR4(hf8b);
+      if constexpr (W1H) {
+        if (valid) w1Report(p, tIdx, w1Peak[0], w1Peak[1]);
+      }
     }
     if constexpr (!W2RES) {
       __syncwarp();
@@ -4206,6 +4243,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 #endif
 #endif
   const bool gtOpt = gtOptEnv && !ft.relu && ((!go.qb && !ob) || biased) && pkOn;
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
+  // Both the two- and three-warpgroup E8 transitions can use half W1 sums.
+  // Select their float W1 kernels when a retry is disabled or already running.
+  auto enableW1h = [&](ParamsT& p) {
+    if (!e8 || !gtOpt || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+    p.w1Rows = rowCount;
+    p.w1Ovf = fl90::pvOvfDev();
+    fl90::PV_HACC_USED = true;
+    return true;
+  };
+#endif
   const bool gtWpack = gtOpt && !e8 && gtWpackEnv;
   // LN folding and packed SwiGLU (OPT || p.pk) follow the parent's default
   // F16 path (pkOn=true even without HACC). Biased attention gates stay FP32.
@@ -4383,9 +4431,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           tr ? std::array<uint32_t, 3>{ 64, 1, (uint32_t)ew } : std::array<uint32_t, 3>{ 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-    static const bool w1hOn = true;
     static const int gt3E8Env = 1;
-    const bool useW1h = lfmath::allowApprox() && w1hOn;
+    const bool useW1h = enableW1h(p);
     // (asked at the launch, after every weight this call packs: asked here it missed the marks packGoE8 makes below - CODEX)
     const auto usePdl = [&] { return n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse(); };
     if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
@@ -4483,9 +4530,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   fillE8(p);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   {
-    static const bool w1hOn = true;
     static const int gt3E8Env = 1;
-    const bool useW1h = lfmath::allowApprox() && w1hOn;
+    const bool useW1h = enableW1h(p);
     // (asked at the launch, after every weight this call packs: asked here it missed the marks packGoE8 makes below - CODEX)
     const auto usePdl = [&] { return n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse(); };
     if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
