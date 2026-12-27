@@ -395,6 +395,11 @@ FL90_DEVI uint32_t foldBHacc(uint32_t x) {
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x017f017fu));
   return b;
 }
+// The peak scores the 16-bit-sum softmax takes (log2 units); one outside sends the fold round again in f32 sums. foldBHacc's offset is within one
+// unit (a 32nd of a doubling) of exact at every half from -2036 up to 8192 - below that the constant falls between two halves - and the exponent
+// of a score near its peak comes out of one fused multiply-add, so a high peak costs nothing. It was -1024 .. 1000: Chai-1 peaks at 1057 and
+// IntelliFold-2 at 2978, and both folded twice. NONE stands for a row without a score yet
+constexpr float HACC_PEAK_LO = -2032.f, HACC_PEAK_HI = 4000.f, HACC_PEAK_NONE = -2033.f;
 // Exact nonfinite-preserving magnitude reduction for half2 overflow checks (single HMNMX2.NAN.XORSIGN on sm_86+).
 FL90_DEVI uint32_t h2MaxNanAbs(uint32_t a, uint32_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
@@ -1437,12 +1442,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const __half2 kOff = __float2half2_rn(4.0f), kLow = __float2half2_rn(-1025.f);
+          const __half2 kOff = __float2half2_rn(4.0f), kLow = __float2half2_rn(HACC_PEAK_NONE);
           __half2 cOld = kLow;
           if (t > 0) { cOld = peaks; both = __hmax2_nan(both, cOld); }
           const float2 nf = __half22float2(both);
-          if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
-          if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+          if ((nf.x != -INFINITY) && !(nf.x >= HACC_PEAK_LO && nf.x <= HACC_PEAK_HI)) ovfBad |= 0x00008000u;
+          if ((nf.y != -INFINITY) && !(nf.y >= HACC_PEAK_LO && nf.y <= HACC_PEAK_HI)) ovfBad |= 0x80000000u;
           const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
           if (t > 0) {
             uint32_t sc;

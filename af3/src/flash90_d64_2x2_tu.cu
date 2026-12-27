@@ -130,12 +130,12 @@ FL90_DEVI void softmaxPV_HACCQ(uint32_t (&S)[16], AccH& acc, __half2& peaks, __h
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    const __half2 kOff = __float2half2_rn(4.0f), kLow = __float2half2_rn(-1025.f);
+    const __half2 kOff = __float2half2_rn(4.0f), kLow = __float2half2_rn(HACC_PEAK_NONE);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) { cOld = peaks; both = __hmax2_nan(both, cOld); }
     const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfMask |= 1u;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfMask |= 2u;
+    if ((nf.x != -INFINITY) && !(nf.x >= HACC_PEAK_LO && nf.x <= HACC_PEAK_HI)) ovfMask |= 1u;
+    if ((nf.y != -INFINITY) && !(nf.y >= HACC_PEAK_LO && nf.y <= HACC_PEAK_HI)) ovfMask |= 2u;
     const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
       uint32_t sc;
