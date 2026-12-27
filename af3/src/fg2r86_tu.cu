@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(128, FG2R86_MINB)
 flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                  OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
                  size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                 int sw) {
+                 int sw, unsigned* __restrict__ ovf) {
 #if FG2R86_DEV
   constexpr int D = 32, LDK = 32;
   constexpr int KV_PER = 2, KV_ROW_STEP = 16;
@@ -378,17 +378,22 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
   if (!warpLive || !live) return;
   const half* G = (const half*)(smem + (size_t)(tiles & 1) * STAGE) + (size_t)rg * BQ * D;
   half* Ys = (half*)(smem + (size_t)((tiles - 1) & 1) * STAGE) + (size_t)(tid >> 5) * 32 * 40;
+  bool bad = false;      // (a 16-bit sum past its range stays Inf or NaN to here: the fold then runs again with 32-bit sums - CODEX)
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     float s0 = lsum0[mt], s1 = lsum2[mt];
     s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
     s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
     const float inv0 = 1.f / s0, inv1 = 1.f / s1;
+    if (q0 + warp * 32 + mt * 16 + g < n) bad |= !isfinite(s0) || !(s0 > 0.f);
+    if (q0 + warp * 32 + mt * 16 + g + 8 < n) bad |= !isfinite(s1) || !(s1 > 0.f);
     const int r0 = warp * 32 + mt * 16 + g, r1 = r0 + 8;
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       const int e = et * 8 + tig * 2;
       const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
+      if (q0 + r0 < n) bad |= !isfinite(f0.x) || !isfinite(f0.y);
+      if (q0 + r1 < n) bad |= !isfinite(f1.x) || !isfinite(f1.y);
       const float2 a = __half22float2(*reinterpret_cast<const half2*>(G + r0 * D + e));
       const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + r1 * D + e));
       const float y00 = f0.x * inv0 * sigmH(a.x), y01 = f0.y * inv0 * sigmH(a.y);
@@ -402,6 +407,7 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       }
     }
   }
+  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncwarp();
 #pragma unroll
   for (int r0 = 0; r0 < 32; r0 += 8) {
@@ -412,7 +418,7 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
   }
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)out; (void)n; (void)heads; (void)scale; (void)qBias;
-  (void)rowsTotal; (void)rowStride; (void)posStride; (void)outRowStride; (void)outPosStride; (void)sw;
+  (void)rowsTotal; (void)rowStride; (void)posStride; (void)outRowStride; (void)outPosStride; (void)sw; (void)ovf;
 #endif
 }
 
@@ -475,7 +481,7 @@ template <class OT>
 static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* out,
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                       int sw, cudaStream_t stream) {
+                       int sw, unsigned* ovf, cudaStream_t stream) {
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
@@ -483,11 +489,11 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
     if (qBias) {
       flashGrid2RSm86K<OT, true><<<grid, 128, SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
-          rowStride, posStride, outRowStride, outPosStride, sw);
+          rowStride, posStride, outRowStride, outPosStride, sw, ovf);
     } else {
       flashGrid2RSm86K<OT, false><<<grid, 128, SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, nullptr, r,
-          rowStride, posStride, outRowStride, outPosStride, sw);
+          rowStride, posStride, outRowStride, outPosStride, sw, ovf);
     }
   }
 }
@@ -495,17 +501,17 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
 void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream) {
+                int sw, unsigned* ovf, cudaStream_t stream) {
   launchImpl<half>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
-                   rowStride, posStride, outRowStride, outPosStride, sw, stream);
+                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
 }
 
 void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream) {
+                int sw, unsigned* ovf, cudaStream_t stream) {
   launchImpl<__nv_bfloat16>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
-                            rowStride, posStride, outRowStride, outPosStride, sw, stream);
+                            rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
 }
 }  // namespace fg2r86
 #endif

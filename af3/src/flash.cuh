@@ -12,28 +12,6 @@
 #include <cstdint>
 #include "fg2rl2.h"
 #include "fg2r86.h"
-#if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
-template <class OT>
-inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, OT* out,
-                               int n, int heads, size_t rows, float scale, const float* qBias,
-                               size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
-  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
-  else {
-    if (ccOf() != 86 || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
-      return false;
-    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
-    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
-    if (qBias && ((uintptr_t)qBias & 3u)) return false;
-    if (!fitsSmem(fg2r86::SMEM)) return false;
-    if (!fg2r86::ready(capturingNow())) return false;
-    if constexpr (std::is_same_v<OT, half>)
-      fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    else
-      fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    return true;
-  }
-}
-#endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4035,6 +4013,31 @@ inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
 // FLASH_QHI), its bias planes FLASH_BIAS_ROWS rows from query FLASH_QLO; 0 - every query, the whole bias
 inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
+#if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
+template <class OT>
+inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, OT* out,
+                               int n, int heads, size_t rows, float scale, const float* qBias,
+                               size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
+  else {
+    if (ccOf() != 86 || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
+      return false;
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
+    if (qBias && ((uintptr_t)qBias & 3u)) return false;
+    if (!fitsSmem(fg2r86::SMEM)) return false;
+    if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fg2r86::ready(capturingNow())) return false;
+    unsigned* const ovf = fl90::pvOvfDev();      // (allocated at the model's load: af3.cu)
+    if (!ovf) return false;
+    fl90::PV_HACC_USED = true;
+    if constexpr (std::is_same_v<OT, half>)
+      fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    else
+      fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    return true;
+  }
+}
+#endif
 template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
