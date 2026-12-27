@@ -1981,7 +1981,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inMx12 = false;
 #endif
-          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+          const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
+            triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                         Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                         a8, b8, t2, n, np8, cs8, C, K, !outgoing);
+#else
+          constexpr bool inAda = false;
+#endif
+          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
@@ -2008,8 +2016,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (outG8) {
             if (!in8) { fprintf(stderr, "triOutG8K wants triIn8K\n"); lfExit(1); }
             f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
-          } else if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+          } else if (in8 || inAda) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                        Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
         });

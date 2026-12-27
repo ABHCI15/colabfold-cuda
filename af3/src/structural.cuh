@@ -418,6 +418,9 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
     mx8to12::Conf16Scope mx8to12Conf16Scope;
 #endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    triwa::Conf16Scope triwaConf16Scope;
+#endif
     int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
     ForkScope forkScope(p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !bias && !shortPair(pairs, C));
     for (int k = 0; k < nb; ++k) {
