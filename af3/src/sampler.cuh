@@ -10,6 +10,10 @@
 #include "rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi (Hopper)
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
+#include "../../cpp/featurise/constraints.h"   // (LF_BOLTZ2_FORCE)
+#if LF_BOLTZ2_FORCE
+#include "forceguide.cuh"   // boltz2's `force`: the forced contacts steered on the denoised estimate
+#endif
 #include <random>
 #include <condition_variable>
 #include <deque>
@@ -1047,6 +1051,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
   const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+#if LF_BOLTZ2_FORCE
+                        // (the forced contacts step on the host between the denoiser and the update, which a
+                        //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
+                        !lf::force::active() &&
+#endif
                         !realign && !opt.multistep && steps >= 2;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
@@ -1228,6 +1237,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
+#if LF_BOLTZ2_FORCE
+    // (boltz2's forced contacts, where the job has any: on the estimate, before the step, as Boltz steers them)
+    d = lf::force::guideContacts(d, atoms, step, steps, ns);
+#endif
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
     if (realign && hopperKernels()) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);

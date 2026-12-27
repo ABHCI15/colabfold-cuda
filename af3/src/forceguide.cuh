@@ -1,0 +1,200 @@
+// boltz2's `force`: the sampler steered toward a forced contact, transcribed from genuine Boltz-2 2.2.1
+// (boltz/model/modules/diffusionv2.py AtomDiffusion.sample and boltz/model/potentials/potentials.py
+// Potential.compute_gradient / FlatBottomPotential / ContactPotentital / schedules.py). Included from sampler.cuh
+// inside the LF_SAMPLER_OPTIONS_ONLY guard: it uses M, scratch, STREAM and CK.
+//
+// Each step, after the denoiser and before the Euler update, Boltz runs num_gd_steps (20) plain gradient-descent
+// iterations on the DENOISED estimate, taking a potential's term only on every guidance_interval-th iteration (the
+// contact term's interval is 4, so 5 of the 20), then adds the accumulated update to the estimate:
+//
+//   update = 0
+//   repeat 20:  if (it % 4 == 0) g = weight * dEnergy/dx, measured at (estimate + update);  update -= g
+//   estimate += update
+//
+// Boltz skips the whole update on the final step (step_idx < num_sampling_steps - 1).
+//
+// One constraint row is the cartesian product of the two tokens' atoms in ONE union group (constraints.h
+// boltz2ForcePairs), and the group is weighed by a softmax, so the force is shared across the product rather than
+// applied to any one atom pair. For a 9-atom and a 6-atom residue that is 54 pairs, and with union_lambda 0 at the
+// first step each carries a fifty-fourth - which is why Boltz's forced contact is a nudge of about 0.12 Angstrom an
+// iteration, not a Angstrom. Reproducing that is the point of this file.
+//
+// Per group g, exactly as Potential.compute_gradient has it:
+//   negExp_p   = exp(-union_lambda * E_p)
+//   Z_g        = sum of negExp over the group
+//   softmax_p  = negExp_p / Z_g          (0 where Z_g is 0, as Boltz guards it)
+//   f_g        = sum of E_p * softmax_p over the group
+//   dSoftmax_p = dEnergy_p * softmax_p * (1 + union_lambda * (E_p - f_g))
+// and dSoftmax_p is scattered onto the pair's two atoms along +/- the unit vector between them.
+//
+// E and dEnergy are FlatBottomPotential's, including its negation branch: a NEGATED pair keeps (-inf, threshold], so
+// it is penalised above the threshold and pulled together; a non-negated one has its bound swapped into [threshold,
+// +inf), so it is penalised below and pushed apart. Boltz sets contact_negation_mask true on every forced pair, so a
+// job's maxDistance is the negated case, however the name reads. Both branches are here because Boltz has both.
+//
+// Schedules over steering_t = 1 - step_idx / num_sampling_steps (linear in step index, NOT in sigma):
+//   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
+//   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
+#pragma once
+
+namespace lf::force {
+
+constexpr int GD_STEPS = 20;          // steering_args["num_gd_steps"]
+constexpr int GUIDANCE_INTERVAL = 4;  // ContactPotentital's guidance_interval
+
+struct Pairs {
+  std::vector<int> a, b;              // atom slots
+  std::vector<float> bound;
+  std::vector<int> group;             // contiguous from 0
+  std::vector<char> negated;
+  int groups = 0;
+  bool any = false;
+};
+
+// Is a forced constraint present? Read before the sampler builds anything, to keep the captured-graph loop off
+// (sampler.cuh's loopPath), since the update runs on the host.
+inline bool active() { return M.has("batch.forcePairs") && M.len("batch.forcePairs") >= 2; }
+
+// The forced pairs, built once a job (the next job's file is mapped at the same address, so the segment identifies
+// it, as constraints.cuh does).
+inline const Pairs& pairs() {
+  static const Pairs NONE;
+  if (!active()) return NONE;
+  static LF_TLS int seen = -1;
+  static LF_TLS Pairs held;
+  const int seg = M.at("batch.forcePairs").seg;
+  if (seen == seg) return held;
+  held = Pairs{};
+
+  const float* pr = M.f("batch.forcePairs");
+  const float* th = M.f("batch.forcePairThreshold");
+  const float* gr = M.f("batch.forcePairGroup");
+  const float* ng = M.f("batch.forcePairNegation");
+  const size_t n = M.len("batch.forcePairThreshold");
+  if (M.len("batch.forcePairs") != 2 * n || M.len("batch.forcePairGroup") != n ||
+      M.len("batch.forcePairNegation") != n) {
+    fprintf(stderr, "boltz2 force: the forced-constraint tables disagree on their length\n");
+    lfExit(1);
+  }
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    const long long ia = (long long)pr[2 * k], ib = (long long)pr[2 * k + 1], g = (long long)gr[k];
+    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots || g < 0) {
+      fprintf(stderr, "boltz2 force: pair %zu names atom slots %lld and %lld of %zu, group %lld\n", k, ia, ib, slots, g);
+      lfExit(1);
+    }
+    held.a.push_back((int)ia);
+    held.b.push_back((int)ib);
+    held.bound.push_back(th[k]);
+    held.group.push_back((int)g);
+    held.negated.push_back(ng[k] != 0.f ? 1 : 0);
+    held.groups = std::max(held.groups, (int)g + 1);
+  }
+  held.any = !held.a.empty();
+  seen = seg;
+  printf("boltz2 force: %zu forced atom pair(s) in %d group(s) steered on the denoised estimate (num_gd_steps %d,"
+         " interval %d, weight 1.0/0.5/0 and union_lambda 0->8 across the schedule)\n",
+         held.a.size(), held.groups, GD_STEPS, GUIDANCE_INTERVAL);
+  return held;
+}
+
+// PiecewiseStepFunction(thresholds=[0.25, 0.75], values=[0.0, 0.5, 1.0]) - the first threshold t does not exceed
+inline double guidanceWeight(double t) { return t > 0.75 ? 1.0 : t > 0.25 ? 0.5 : 0.0; }
+// ExponentialInterpolation(start=8, end=0, alpha=-2): start + (end - start) * (exp(alpha t) - 1) / (exp(alpha) - 1)
+inline double unionLambda(double t) {
+  const double a = -2.0;
+  return 8.0 + (0.0 - 8.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
+}
+inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) / (double)steps; }
+
+// The denoised estimate with the forced contacts stepped toward their bound. A copy in scratch - `d` is the
+// denoiser's - or `d` itself where there is nothing to do.
+inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns) {
+  const Pairs& p = pairs();
+  if (!p.any || step >= steps) return d;          // (Boltz: step_idx < num_sampling_steps - 1)
+  const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
+  if (!(w > 0)) return d;
+
+  const size_t n3 = atoms * 3, all3 = n3 * (size_t)ns, np = p.a.size();
+  float* g = scratch<float>("sample.guided", all3);
+  CK(cudaMemcpyAsync(g, d, all3 * 4, cudaMemcpyDeviceToDevice, STREAM));
+  std::vector<float> host(all3);
+  CK(cudaMemcpyAsync(host.data(), g, all3 * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+
+  std::vector<double> upd(n3), grad(n3), E(np), dE(np), negExp(np), soft(np), unit(np * 3), Z, F;
+  for (int s = 0; s < ns; ++s) {
+    float* x = host.data() + (size_t)s * n3;
+    std::fill(upd.begin(), upd.end(), 0.0);
+    for (int it = 0; it < GD_STEPS; ++it) {
+      if (it % GUIDANCE_INTERVAL) continue;       // (no term of ours on the other iterations)
+      // FlatBottomPotential on each pair's distance, measured at the estimate plus the update so far
+      for (size_t k = 0; k < np; ++k) {
+        const size_t ia = (size_t)p.a[k] * 3, ib = (size_t)p.b[k] * 3;
+        double r[3], len = 0;
+        for (int c = 0; c < 3; ++c) {
+          r[c] = ((double)x[ia + c] + upd[ia + c]) - ((double)x[ib + c] + upd[ib + c]);
+          len += r[c] * r[c];
+        }
+        len = std::sqrt(len);
+        for (int c = 0; c < 3; ++c) unit[k * 3 + c] = len > 0 ? r[c] / len : 0.0;
+        const double bound = (double)p.bound[k];
+        if (p.negated[k]) {           // (-inf, bound]: penalised above it, k = 1
+          E[k] = len > bound ? len - bound : 0.0;
+          dE[k] = len > bound ? 1.0 : 0.0;
+        } else {                      // the bound swapped to [bound, +inf): penalised below it
+          E[k] = len < bound ? bound - len : 0.0;
+          dE[k] = len < bound ? -1.0 : 0.0;
+        }
+      }
+      // the union softmax over each group, as Potential.compute_gradient has it
+      Z.assign((size_t)p.groups, 0.0);
+      F.assign((size_t)p.groups, 0.0);
+      for (size_t k = 0; k < np; ++k) { negExp[k] = std::exp(-lambda * E[k]); Z[(size_t)p.group[k]] += negExp[k]; }
+      for (size_t k = 0; k < np; ++k) {
+        const double z = Z[(size_t)p.group[k]];
+        soft[k] = z == 0.0 ? 0.0 : negExp[k] / z;     // (Boltz zeroes the group where Z underflows to 0)
+        F[(size_t)p.group[k]] += E[k] * soft[k];
+      }
+      std::fill(grad.begin(), grad.end(), 0.0);
+      for (size_t k = 0; k < np; ++k) {
+        const double dSoftmax = dE[k] * soft[k] * (1.0 + lambda * (E[k] - F[(size_t)p.group[k]]));
+        if (dSoftmax == 0.0) continue;
+        const size_t ia = (size_t)p.a[k] * 3, ib = (size_t)p.b[k] * 3;
+        for (int c = 0; c < 3; ++c) {
+          grad[ia + c] += dSoftmax * unit[k * 3 + c];
+          grad[ib + c] -= dSoftmax * unit[k * 3 + c];
+        }
+      }
+      for (size_t i = 0; i < n3; ++i) upd[i] -= w * grad[i];   // (energy_gradient weighted, then update -= it)
+    }
+#if LF_FORCE_TRACE
+    // (--define=LF_FORCE_TRACE=1: the closest pair of each group before and after this step's update, first sample)
+    if (s == 0) {
+      auto closest = [&](bool withUpdate) {
+        double best = 1e30;
+        for (size_t k = 0; k < np; ++k) {
+          const size_t ia = (size_t)p.a[k] * 3, ib = (size_t)p.b[k] * 3;
+          double len = 0;
+          for (int c = 0; c < 3; ++c) {
+            const double u = withUpdate ? upd[ia + c] - upd[ib + c] : 0.0;
+            const double v = (double)x[ia + c] - (double)x[ib + c] + u;
+            len += v * v;
+          }
+          best = std::min(best, std::sqrt(len));
+        }
+        return best;
+      };
+      printf("force trace: step %3d/%d t %.3f w %.2f lambda %.3f closest %.3f -> %.3f A\n",
+             step, steps, t, w, lambda, closest(false), closest(true));
+    }
+#endif
+    for (size_t i = 0; i < n3; ++i) x[i] = (float)((double)x[i] + upd[i]);
+  }
+
+  CK(cudaMemcpyAsync(g, host.data(), all3 * 4, cudaMemcpyHostToDevice, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  return g;
+}
+
+}  // namespace lf::force
