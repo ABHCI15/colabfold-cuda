@@ -1737,6 +1737,9 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
 #ifndef LF_TRI64_WIDE_SM89
 #define LF_TRI64_WIDE_SM89 1
 #endif
+#ifndef LF_TRI64_WIDE_SM80
+#define LF_TRI64_WIDE_SM80 1
+#endif
 namespace tri64e {      // (tri64e.cuh, which wants flash.cuh's tensor core helpers)
 inline bool on(int Cz, int HW, bool biased, int n, size_t cs);
 inline void runIn(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt, half* a, half* b, size_t cs, int n, int np);
@@ -1827,7 +1830,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // Template-stack C=64 triangles on Hopper via fused wide BF16 path (AF3_TRI64_WIDE=0 restores unfused).
     static const bool tri64Wide = true;
     bool wide = !biased && HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
-                            (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89)))) && fitsSmem(wideTriFitsSmem(C));
+                            (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89) ||
+                             (LF_TRI64_WIDE_SM80 && (ccOf() == 80 || ccOf() == 86) && !(into(pair) == pair && tri64e::on(C, HW, biased, n, cs)))))) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
