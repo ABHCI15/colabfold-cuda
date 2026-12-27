@@ -117,7 +117,7 @@ inline bool planQkvHybrid(QkvPlan& p, const half* X, const half* qkvg, size_t ro
 inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName, bool quantized = false) {
   QkvPlan p;
   if (!planQkvHybrid(p, X, qkvg, rows, C, Wd, wqName)) {
-    if (quantized) { fprintf(stderr, "diffusion: mx8df2 hybrid QKV did not take pre-quantized input\n"); lfExit(1); }
+    if (quantized) lfFailJob("the denoiser's projections did not take their 8-bit input (mx8df2)");
     return false;
   }
   const int nHalf = 2 * Wd, ldy = 4 * Wd;
@@ -192,7 +192,7 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
                         const std::string& w1Name, const std::string& w2Name, bool quantized = false) {
   FfwPlan p;
   if (!planFfw(p, tn, proj, rows, C, I, w1Name, w2Name)) {
-    if (quantized) { fprintf(stderr, "diffusion: mx8df2 FFW did not take pre-quantized input\n"); lfExit(1); }
+    if (quantized) lfFailJob("the denoiser's transition did not take its 8-bit input (mx8df2)");
     return false;
   }
   const int M = (int)rows;
@@ -211,7 +211,7 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
   const bool ok =
       launchUpSwiglu2(p.x8, p.sfX, p.we1->w8, p.we1->sf, g8, sfG, M, I, C, Mp, p.we1->Np, p.ovf, STREAM) &&
       launchGemm(g8, sfG, p.we2->w8, p.we2->sf, proj, M, C, I, Mp, p.we2->Np, C, 1.f, p.ovf, STREAM);
-  if (!ok && quantized) { fprintf(stderr, "diffusion: mx8df2 FFW launch failed on pre-quantized input\n"); lfExit(1); }
+  if (!ok && quantized) lfFailJob("the denoiser's transition could not start on its 8-bit input (mx8df2)");
   return ok;
 }
 #endif

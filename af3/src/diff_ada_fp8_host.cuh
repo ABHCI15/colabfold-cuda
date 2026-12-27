@@ -214,6 +214,10 @@ inline void prepareModel() {
       }
     }
   }
+  // (joined weights not built yet are made on the way, in f16: counted too, for that allocation has no way back)
+  std::set<std::string> joined;
+  for (const auto& ns : named)
+    if (CONCAT.count(ns.name) && !WH.count(ns.name) && joined.insert(ns.name).second) estBytes += lenW(ns.name) * sizeof(half);
   if (named.empty() || !roomFor(estBytes)) {
     cache.state = PrepState::Failed;
     return;
@@ -229,6 +233,7 @@ inline void prepareModel() {
     if (e.wSc) CK(lfFree(e.wSc));
     e.w8 = nullptr; e.wSc = nullptr;
   };
+  // (no overflow flag: a weight that is not finite is stored as NaN and raises it where a fold uses it)
   const bool ok = cache.prepare(
       specs,
       [](size_t totalBytes) { return roomFor(totalBytes); },
@@ -246,10 +251,10 @@ inline void prepareModel() {
           e.w8 = nullptr;
           return false;
         }
-        if      (sp.mode == 1) packLinearSlice(sp.wPtr, e.w8, e.wSc, sp.K, sp.ldW, sp.arg, sp.N, ovf, STREAM);
-        else if (sp.mode == 2) packUp2(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, ovf, STREAM);
-        else if (sp.mode == 3) packUp3(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, ovf, STREAM);
-        else                   packLinear(sp.wPtr, e.w8, e.wSc, sp.K, sp.N, ovf, STREAM);
+        if      (sp.mode == 1) packLinearSlice(sp.wPtr, e.w8, e.wSc, sp.K, sp.ldW, sp.arg, sp.N, nullptr, STREAM);
+        else if (sp.mode == 2) packUp2(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+        else if (sp.mode == 3) packUp3(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+        else                   packLinear(sp.wPtr, e.w8, e.wSc, sp.K, sp.N, nullptr, STREAM);
         return true;
       },
       freeEntry);

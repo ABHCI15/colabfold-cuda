@@ -1037,8 +1037,8 @@ __global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ o
   out[(size_t)n * K + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
 inline size_t& diffE8ResidentBytes() {
-  static size_t bytes = 0;
-  static const bool hook = (FORGET_HOOKS.push_back([] { bytes = 0; }), true);
+  static LF_TLS size_t bytes = 0;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { bytes = 0; }), true);
   (void)hook;
   return bytes;
 }
@@ -5604,7 +5604,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = sp24Done = true;
         }
 #if LF_ADA_MX2_SM12
-        if (tnMx2 && !upSwF16Done) { fprintf(stderr, "diffusion: mx8df2 FFW did not consume pre-quantized input\n"); lfExit(1); }
+        if (tnMx2 && !upSwF16Done) lfFailJob("the denoiser's transition did not take its 8-bit input (mx8df2)");
 #endif
       }
 #endif

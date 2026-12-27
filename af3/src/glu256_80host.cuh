@@ -44,7 +44,8 @@ inline const uint16_t* packedWeights(const std::string& key, const half* W1, con
   }
   PackedEntry e;
   e.w1 = W1; e.w2 = W2; e.I = I;
-  CK(keptMalloc(&e.pk, packedBytes(I)));
+  // (no room: kept as a no, so every pass takes the older kernels)
+  if (keptMalloc(&e.pk, packedBytes(I)) != cudaSuccess) { (void)cudaGetLastError(); e.pk = nullptr; return (cache[key] = e).pk; }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
@@ -89,6 +90,7 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   if (!PAIR16 || C != 256 || I < 16 || (I & 15) != 0 || rows < 1024) return false;
   if (hopperKernels() || !bf16Kernels() || !ensureReady()) return false;
   const uint16_t* pk = packedWeights(pre, Wh(pre + ".transition1"), Wh(pre + ".transition2"), I);
+  if (!pk) return false;
   return launch(x, dst, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), pk, rows, I, STREAM);
 }
 
