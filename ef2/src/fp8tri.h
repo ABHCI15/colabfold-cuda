@@ -7,7 +7,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #ifndef LF_EF2_TRIIN8_H16
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define LF_EF2_TRIIN8_H16 1
+#else
+#define LF_EF2_TRIIN8_H16 0
+#endif
 #endif
 namespace f8t {
 constexpr float XN_SCALE = 16.f, XN_SCALE_H = 0.5f;   // LayerNorm'd rows' e4m3 scale (0.5f under f16-accum avoids overflow at C=256)

@@ -19,6 +19,11 @@ static_assert((size_t)E8_WARPS * RR * 16 * 128 <= E8_SMEM, "E8h swizzled epilogu
 #else
 #define FG2R64L2_DEV 0
 #endif
+#if FG2R64L2_DEV && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define FG2R64L2_E8_DEV 1
+#else
+#define FG2R64L2_E8_DEV 0
+#endif
 
 #if FG2R64L2_DEV
 constexpr float LOG2E = 1.4426950408889634f;
@@ -55,6 +60,7 @@ __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
   asm volatile("" :: "f"(d[0]), "f"(d[1]));
 }
+#if FG2R64L2_E8_DEV
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h2) {
   uint16_t r;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h2));
@@ -72,6 +78,7 @@ __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t*
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
   asm volatile("" :: "f"(d[0]), "f"(d[1]));
 }
+#endif
 __device__ __forceinline__ uint32_t ex2h2(uint32_t u) {
   uint32_t r;
   asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(u));
@@ -366,7 +373,7 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
            OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
            size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
            int sw, unsigned* __restrict__ pvOvf) {
-#if FG2R64L2_DEV
+#if FG2R64L2_E8_DEV
   constexpr int WARPS = E8_WARPS, BQ = E8_BQ;
   constexpr size_t STAGE = E8_STAGE;
   constexpr int NT = WARPS * RR * 32, NTR = WARPS * 32;
