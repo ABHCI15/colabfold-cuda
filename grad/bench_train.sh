@@ -50,11 +50,28 @@ for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
     (while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; sleep 0.2; done) > "$work/mem.txt" & W=$!
+    log="$work/t$n.txt"
     timeout 3600 "$work/train-of3" --bundle="$bundle" --family=openbind0 --examples="$work/big1.txt" --steps=1 --batch=4 --samples=48 \
-      --sample-batch=auto --max-recycles=0 --crop=$n --warmup=1 --tf32 --bf16 --bf16-confidence $off > "$work/t$n.txt" 2>&1
+      --sample-batch=auto --max-recycles=0 --crop="$n" --warmup=1 --tf32 --bf16 --bf16-confidence $off > "$log" 2>&1
+    rc=$?
     kill $W; wait $W 2>/dev/null
-    ms=$(grep -E "^step +2 " "$work/t$n.txt" | grep -oE "[0-9]+ ms$" | grep -oE "^[0-9]+")
-    [ -n "$ms" ] && break
+    # Step 2 is timed before the final update. Only a completed run supplies a measurement.
+    if [ "$rc" -ne 0 ]; then
+      # Only the allocation errors from grad/core.cuh and af3/src/common.cuh warrant offloading.
+      if [ "$rc" -eq 1 ] &&
+         grep -Eq ':[0-9]+ out of memory( |$)|^CUDA out of memory |^out of device memory:|on the device: out of memory ' "$log"; then
+        continue
+      fi
+      echo "train-of3 failed for crop $n (exit $rc, see $log)" >&2
+      tail -20 "$log" >&2
+      exit "$rc"
+    fi
+    if ! ms=$(awk '/^step +2 / && $NF == "ms" && $(NF-1) ~ /^[0-9]+$/ { print $(NF-1); count++ }
+                   END { if (count != 1) exit 1 }' "$log"); then
+      echo "train-of3 expected one step 2 timing for crop $n (see $log)" >&2
+      exit 1
+    fi
+    break
   done
   if [ -z "$ms" ]; then echo "| $n | out of memory | | |"; break; fi
   peak=$(sort -n "$work/mem.txt" | tail -1)
