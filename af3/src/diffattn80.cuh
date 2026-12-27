@@ -30,6 +30,9 @@
 #ifndef LF_DIFF_BSTORE80
 #define LF_DIFF_BSTORE80 1
 #endif
+#ifndef LF_DIFF_BSTORE80_MIN_N
+#define LF_DIFF_BSTORE80_MIN_N 512
+#endif
 
 #if LF_DIFF_ATTN80
 namespace diffattn80 {
@@ -876,76 +879,52 @@ diffAttn48Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI
 #endif
 }
 
-inline LF_TLS uint64_t BIAS8_EPOCH = 0;
-inline LF_TLS bool     BIAS8_LAZY  = false;
-
-inline void resetBias8() {
-  ++BIAS8_EPOCH;
-  BIAS8_LAZY = false;
+__host__ __device__ constexpr size_t bias8Align(size_t v) { return (v + 255u) & ~size_t(255u); }
+inline int bias8Stride(int n) { return ((n + 15) / 16) * 16; }
+inline size_t bias8DataBytes(int heads, int n) {
+  return bias8Align((size_t)heads * (size_t)n * (size_t)bias8Stride(n));
+}
+inline size_t bias8ScaleBytes(int heads, int n) {
+  return bias8Align((size_t)heads * (size_t)n * sizeof(half));
+}
+inline size_t bias8BlockBytes(int heads, int n) {
+  return bias8DataBytes(heads, n) + bias8ScaleBytes(heads, n);
 }
 
-struct Bias8Entry {
-  uint64_t epoch = 0;
-  int n = 0, heads = 0, stride16 = 0, stride8 = 0;
-  int8_t* b8 = nullptr;
-  half* sc = nullptr;
-  size_t b8Cap = 0, scCap = 0;
-};
-
-inline bool bias8EnvOn() {
-  static const bool on = [] {
-    const char* e = std::getenv("LF_DIFF_BSTORE80");
-    return !e || std::atoi(e) != 0;
-  }();
-  return on;
+inline bool bias8Eligible(int n, int heads, int D, int stride16) {
+  const int cc = ccOf();
+  return bf16Kernels() && cc >= 80 && cc < 89 && lfmath::allowApprox() &&
+         D == 48 && n >= LF_DIFF_BSTORE80_MIN_N && heads > 0 &&
+         stride16 >= n && (stride16 & 7) == 0 &&
+         (size_t)((n + 63) / 64) * (size_t)heads <= 65535u &&
+         fitsSmem((int)smem48Bias8(2));
 }
 
-inline const Bias8Entry* getOrBuildBias8(const half* bias, int stride16, int n, int heads) {
-  static LF_TLS std::map<const half*, Bias8Entry> cache;
-  static LF_TLS bool hooked = false;
-  if (!hooked) {
-    FORGET_HOOKS.push_back([] {
-      for (auto& kv : cache) {
-        if (kv.second.b8) CK(lfFree(kv.second.b8));
-        if (kv.second.sc) CK(lfFree(kv.second.sc));
-      }
-      cache.clear();
-    });
-    hooked = true;
+inline bool& bias8AttrReady() {
+  static LF_TLS bool ready = false;
+  return ready;
+}
+
+inline void initBias8Attr() {
+  if (!bias8AttrReady() && !capturingNow()) {
+    smemAttr((diffAttn48Bias8K<1>), (int)smem48Bias8(1));
+    smemAttr((diffAttn48Bias8K<2>), (int)smem48Bias8(2));
+    bias8AttrReady() = true;
   }
-  auto it = cache.find(bias);
-  if (it != cache.end() && it->second.epoch == BIAS8_EPOCH &&
-      it->second.n == n && it->second.heads == heads && it->second.stride16 == stride16 &&
-      it->second.b8 && it->second.sc) {
-    return &it->second;
-  }
-  if (capturingNow()) return nullptr;
-  const int stride8 = ((n + 15) / 16) * 16;
-  const size_t needB8 = (size_t)heads * (size_t)n * (size_t)stride8;
-  const size_t needSc = (size_t)heads * (size_t)n * sizeof(half);
-  Bias8Entry& e = cache[bias];
-  if (e.b8Cap < needB8 || e.scCap < needSc) {
-    const size_t extra = (e.b8Cap < needB8 ? needB8 : 0) + (e.scCap < needSc ? needSc : 0);
-    if (!roomFor(extra + ((size_t)256 << 20))) return nullptr;
-    if (e.b8Cap < needB8) {
-      int8_t* nb = nullptr;
-      if (keptMalloc(&nb, needB8) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-      if (e.b8) CK(lfFree(e.b8));
-      e.b8 = nb; e.b8Cap = needB8;
-    }
-    if (e.scCap < needSc) {
-      half* ns = nullptr;
-      if (keptMalloc(&ns, needSc) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-      if (e.sc) CK(lfFree(e.sc));
-      e.sc = ns; e.scCap = needSc;
-    }
-  }
+}
+
+inline void quantizeBias8(const half* biasHalf, int stride16, int8_t* blockBuf, int n, int heads) {
+  const int stride8 = bias8Stride(n);
+  half* sc = reinterpret_cast<half*>(blockBuf + bias8DataBytes(heads, n));
   const unsigned qGrid = (unsigned)(((size_t)heads * (size_t)n + 3u) / 4u);
-  quantBiasHalfToI8Perm16K<<<qGrid, 128, 0, STREAM>>>(bias, stride16, e.b8, e.sc, stride8, n, heads);
-  e.epoch = BIAS8_EPOCH;
-  e.n = n; e.heads = heads; e.stride16 = stride16; e.stride8 = stride8;
-  return &e;
+  quantBiasHalfToI8Perm16K<<<qGrid, 128, 0, STREAM>>>(biasHalf, stride16, blockBuf, sc, stride8, n, heads);
 }
+
+// Active pre-quantized per-block bias passed from diffusionTransformer for the current block.
+// Populated only when prepareTransformer latched TCACHE.biasHasI8 == true uniformly for all blocks.
+inline LF_TLS const int8_t* CUR_BIAS8        = nullptr;
+inline LF_TLS const half*   CUR_BIAS8_SC     = nullptr;
+inline LF_TLS int           CUR_BIAS8_STRIDE = 0;
 #endif
 
 inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
@@ -972,37 +951,20 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   const bool useMt1 = (n <= 384) || (blks128 < 2 * sms);
 
 #if LF_DIFF_BSTORE80
-  if (cc >= 80 && cc < 89 && lfmath::allowApprox() && bias8EnvOn() && BIAS8_EPOCH > 0 && !BIAS8_LAZY && n >= 512) {
-    if (useMt1) {
-      if ((size_t)nq64 * (size_t)heads <= 65535u) {
-        constexpr int BYTES_B8_1 = (int)smem48Bias8(1);
-        static LF_TLS bool attrB8_1 = false;
-        if (fitsSmem(BYTES_B8_1) && (attrB8_1 || !capturingNow())) {
-          if (const Bias8Entry* b8 = getOrBuildBias8(bias, stride, n, heads)) {
-            if (!attrB8_1) {
-              smemAttr((diffAttn48Bias8K<1>), BYTES_B8_1);
-              attrB8_1 = true;
-            }
-            diffAttn48Bias8K<1><<<dim3((unsigned)rows, (unsigned)(nq64 * heads)), 128, BYTES_B8_1, STREAM>>>(
-                qkvg, b8->b8, b8->sc, b8->stride8, out, n, heads, nq64, scale, qBias);
-            return true;
-          }
-        }
+  if (CUR_BIAS8 && CUR_BIAS8_SC && cc >= 80 && cc < 89 && lfmath::allowApprox() && n >= LF_DIFF_BSTORE80_MIN_N &&
+      (((uintptr_t)CUR_BIAS8 | (uintptr_t)CUR_BIAS8_SC) & 15) == 0 && CUR_BIAS8_STRIDE >= n && (CUR_BIAS8_STRIDE & 15) == 0) {
+    const int bytesB8 = useMt1 ? (int)smem48Bias8(1) : (int)smem48Bias8(2);
+    const int nqB8    = useMt1 ? nq64 : nq128;
+    if ((size_t)nqB8 * (size_t)heads <= 65535u && fitsSmem(bytesB8) && (bias8AttrReady() || !capturingNow())) {
+      if (!bias8AttrReady()) initBias8Attr();
+      if (useMt1) {
+        diffAttn48Bias8K<1><<<dim3((unsigned)rows, (unsigned)(nq64 * heads)), 128, (int)smem48Bias8(1), STREAM>>>(
+            qkvg, CUR_BIAS8, CUR_BIAS8_SC, CUR_BIAS8_STRIDE, out, n, heads, nq64, scale, qBias);
+      } else {
+        diffAttn48Bias8K<2><<<dim3((unsigned)rows, (unsigned)(nq128 * heads)), 128, (int)smem48Bias8(2), STREAM>>>(
+            qkvg, CUR_BIAS8, CUR_BIAS8_SC, CUR_BIAS8_STRIDE, out, n, heads, nq128, scale, qBias);
       }
-    } else if ((size_t)nq128 * (size_t)heads <= 65535u) {
-      constexpr int BYTES_B8_2 = (int)smem48Bias8(2);
-      static LF_TLS bool attrB8_2 = false;
-      if (fitsSmem(BYTES_B8_2) && (attrB8_2 || !capturingNow())) {
-        if (const Bias8Entry* b8 = getOrBuildBias8(bias, stride, n, heads)) {
-          if (!attrB8_2) {
-            smemAttr((diffAttn48Bias8K<2>), BYTES_B8_2);
-            attrB8_2 = true;
-          }
-          diffAttn48Bias8K<2><<<dim3((unsigned)rows, (unsigned)(nq128 * heads)), 128, BYTES_B8_2, STREAM>>>(
-              qkvg, b8->b8, b8->sc, b8->stride8, out, n, heads, nq128, scale, qBias);
-          return true;
-        }
-      }
+      return true;
     }
   }
 #endif

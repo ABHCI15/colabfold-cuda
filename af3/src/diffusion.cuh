@@ -3763,6 +3763,9 @@ struct TransformerCache {
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
   std::vector<uint8_t*> biasE8;        // single-copy e4m3 (perm16) pair bias under --fp8 --approx
   bool biasIsE8 = false;
+  std::vector<int8_t*> biasI8;         // per-block static int8 perm16 pair bias (+ half scales) in dt.bh8.<b> scratch
+  bool biasHasI8 = false;
+  int strideI8 = 0;
   int stride = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
@@ -3804,9 +3807,6 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   // inside the per-block projections, the shared scale all ones - so it needs nothing here
 
   TransformerCache& tc = TCACHE;
-#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-  diffattn80::resetBias8();
-#endif
   size_t pairs = (size_t)n * n;
   std::vector<std::string> names;
   for (int sb = 0; hasW(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb)
@@ -3860,8 +3860,47 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   // the pair logits of every block, from the (fold-constant) pair conditioning
   const bool useBiasE8 = diffBiasE8On(n, heads, perSuper, tc.nblocks, Cz);
   tc.biasIsE8 = false; tc.biasE8.clear();
+  tc.biasHasI8 = false; tc.biasI8.clear(); tc.strideI8 = 0;
   tc.stride = useBiasE8 ? diffusionBiasStrideE8(n) : diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
+  // Ask once per fold for all blocks' static int8 perm16 copies in named scratch ("dt.bh8.<b>")
+  // beside "dt.bh<b>", keeping one uniform all-or-nothing decision across every block and step.
+  auto maybeBuildBiasI8 = [&] {
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+    size_t held8 = 0;
+    for (auto& [k, v] : SCRATCH) if (!k.compare(0, 7, "dt.bh8.")) held8 += v.second;
+    const int D = (int)M.meta(T + ".dimension");
+    const bool ok = DIFF_HALF && !tc.biasIsE8 && !tc.pn16 && tc.nblocks > 0 &&
+                    tc.biasHalf.size() == (size_t)tc.nblocks &&
+                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES &&
+                    diffattn80::bias8Eligible(n, heads, D, tc.stride);
+    if (!ok) {
+      if (held8) releaseScratch({ "dt.bh8." });
+      return;
+    }
+    const size_t blkB = diffattn80::bias8BlockBytes(heads, n);
+    const size_t totalB = (size_t)tc.nblocks * blkB;
+    const size_t extra = totalB > held8 ? totalB - held8 : 0;
+    if (!lever("diff.biasI8", extra ? extra + ((size_t)256 << 20) : 0)) {
+      if (held8) releaseScratch({ "dt.bh8." });
+      return;
+    }
+    tc.biasI8.assign(tc.nblocks, nullptr);
+    for (int b = 0; b < tc.nblocks; ++b) {
+      tc.biasI8[b] = scratch<int8_t>("dt.bh8." + std::to_string(b), blkB, false);
+      if (!tc.biasI8[b]) {
+        releaseScratch({ "dt.bh8." });
+        tc.biasI8.clear();
+        return;
+      }
+    }
+    for (int b = 0; b < tc.nblocks; ++b)
+      diffattn80::quantizeBias8(tc.biasHalf[b], tc.stride, tc.biasI8[b], n, heads);
+    diffattn80::initBias8Attr();
+    tc.biasHasI8 = true;
+    tc.strideI8 = diffattn80::bias8Stride(n);
+#endif
+  };
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
@@ -3873,7 +3912,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     if (DIFF_HALF && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
         tc.stride % 8 == 0 && sh::DLO < 0 && nSB == 6) {
       size_t held = 0;
-      for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh")) held += v.second;
+      for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh") && k.compare(0, 7, "dt.bh8.")) held += v.second;
       const size_t elemB = useBiasE8 ? 1 : 2;
       const size_t need = (size_t)tc.nblocks * heads * n * tc.stride * elemB;
       // (asked before the encoder's pair projection, 16 channels in f32, and the encoder's and decoder's own buffers exist, which the
@@ -3912,7 +3951,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     size_t held = 0;
     // (what is held counts toward what is needed only for what the need includes: a streamed preparation's pn16 is
     // handed in, not part of the need, and counting it admitted 12.2 GB of biases that did not fit at 6,916 tokens)
-    for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh") || (!given && k == "dt.pn16")) held += v.second;
+    for (auto& [k, v] : SCRATCH) if ((!k.compare(0, 5, "dt.bh") && k.compare(0, 7, "dt.bh8.")) || (!given && k == "dt.pn16")) held += v.second;
     // (each count its own lever: a lever declined stays declined for the fold, and under one name the first "no", to all of them, answered
     // for every smaller count: none was kept where most fitted - CZ)
     auto fits = [&](size_t need, const char* tier) {
@@ -3981,6 +4020,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         else releaseScratch({ "dt.pn16" });
         tc.pn16 = nullptr;
       }  // every one kept: the f16 pair given back
+      maybeBuildBiasI8();
       return;
     }
   }
@@ -4023,6 +4063,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
   }
   tc.n = n; tc.ready = true;
+  maybeBuildBiasI8();
 }
 
 // One-time weight scaling helpers for tok90 --approx 2-op ex2h2Tok05f5 (V/512 paired with *512 epilogue inverse).
@@ -4583,9 +4624,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
-#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
-  if constexpr (std::is_same_v<T, half>) diffattn80::BIAS8_LAZY = (tc.pn16 != nullptr);
-#endif
   int8_t* i8Q   = useDiffI8 ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8 ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
   int8_t* i8O   = useDiffI8 ? scratch<int8_t>("dt.i8o", prows * Wd) : nullptr;
@@ -5036,8 +5074,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::TOK90_V512 = useTokV512;
         tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+        if (tc.biasHasI8 && !tok && !shardedQ && MASK_ALL_ONES && b < (int)tc.biasI8.size() && tc.biasI8[b]) {
+          diffattn80::CUR_BIAS8 = tc.biasI8[b];
+          diffattn80::CUR_BIAS8_SC = reinterpret_cast<const half*>(tc.biasI8[b] + diffattn80::bias8DataBytes(heads, n));
+          diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
+        }
+#endif
         flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+        diffattn80::CUR_BIAS8 = nullptr;
+        diffattn80::CUR_BIAS8_SC = nullptr;
+        diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
         tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
         if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
