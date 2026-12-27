@@ -229,6 +229,9 @@ static int run(int argc, char** argv) {
     encoder = std::make_unique<sae::Encoder>(saeDir, width, layers, layerArg.empty() ? -1 : wanted.front());
     wanted.front() = encoder->layer;
   }
+  const std::string metadataPath = out + "_sae.json";
+  if (batch && !encoder && std::filesystem::exists(metadataPath))
+    throw std::runtime_error("replacing FASTA IDs and offsets would leave stale " + metadataPath + ". Use a different --out prefix");
   const int layer = wanted.back();
   if (bundle.empty()) {
     if (home.empty()) home = lf::fetch::home();
@@ -261,7 +264,6 @@ static int run(int argc, char** argv) {
   };
   std::vector<FILE*> files(layers + 1);
   // Invalidate any previous codebook identity before overwriting this prefix's SAE outputs.
-  const std::string metadataPath = out + "_sae.json";
   FILE* metadata = encoder ? openOut(metadataPath, "wb") : nullptr;
   for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
   const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
