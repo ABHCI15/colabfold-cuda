@@ -40,6 +40,12 @@ def main():
             "only_pair_embeddings.npy", "only_single_embeddings.npy"
         ]:
             raise AssertionError("unexpected side effects")
+        # The distogram head reads only the trunk's pair, so stopping at the trunk writes the file a fold writes.
+        for kind in ("pair_embeddings", "single_embeddings", "distogram"):
+            if not filecmp.cmp(work / f"full_{kind}.npy", work / f"early_{kind}.npy", shallow=False):
+                raise AssertionError(f"{kind} changed with --embeddings-only --save-distogram")
+        if len(list(work.glob("early*"))) != 3:
+            raise AssertionError("unexpected side effects with --save-distogram")
         pair = subprocess.run([*base, "--embeddings-only", "--pair-precision=fp32", "--out=fp32"],
                               cwd=work, capture_output=True, check=True)
         assert b"the pair in fp32" in pair.stdout and b"the pair in bf16" not in pair.stdout
