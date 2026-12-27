@@ -20,11 +20,19 @@ struct P {
   const float *xSc, *wSc;   // SC: a scale a row of X (the kernel ahead writes it) and one a column of W, in place of alpha
 };
 
+// How many pieces of the weight are on their way before the kernel ahead has finished (they do not depend on it)
+#ifndef LF_ZY_PRE_W
+#define LF_ZY_PRE_W 1      // 0: two for the 64-row tile and one for the others, as before
+#endif
+template <int NW, int ST, bool QKV>
+struct ZyPre {
+  static constexpr int V = !LF_ZY_PRE_W ? (NW == 1 ? 2 : 1) : NW == 1 ? (ST < 4 ? ST : 4) : NW == 2 && QKV ? 2 : 1;
+};
 template <int NW, int BN, int ST, int K, bool SC>
 __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(BN == 64 || BN == 96 || BN == 192 || BN == 256, "zy8 BN");
-  constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB, CH = K / BK, PRE = NW == 1 ? 2 : 1;
+  constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB, CH = K / BK, PRE = ZyPre<NW, ST, false>::V;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
@@ -187,7 +195,7 @@ inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const
 template <int NW, int BN, int ST, bool HACC>
 __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = 768 / BK, PRE = NW == 1 ? 2 : 1;
+  constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = 768 / BK, PRE = ZyPre<NW, ST, true>::V;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
