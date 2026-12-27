@@ -1545,6 +1545,9 @@ __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, cons
 #ifndef LF_OPM_LNGEMM90
 #define LF_OPM_LNGEMM90 1
 #endif
+#ifndef LF_AF2_OPM_EMIT_MONO
+#define LF_AF2_OPM_EMIT_MONO 1
+#endif
 #if LF_OPM_LNGEMM90
 namespace opm90 {
 constexpr int C = 256, N = 64, NSL = 4, RW = 2, NST = 2, NTHR = RW * 128;
@@ -1964,7 +1967,7 @@ constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 colu
 #include "af2opm12host.cuh"  // (Blackwell: single-kernel fused MXFP8 deep OPM, 128 < S <= 1024, LF_AF2_OPM12)
 
 inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
-                             const float* msaMask) {
+                             const float* msaMask, bool last = true) {
   int L = t.L; size_t rows = (size_t)rowsN * L; const int O = 32;
   std::string Op = S + "outer_product_mean";
   const bool isMsa = (msa == t.msa || msa == t.msa16);
@@ -2075,7 +2078,11 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
 #if LF_OPM_LNGEMM90
       if (!MSA16_HALF && C == 256 && O == 32 && opm90::canRun(msa, rows)) {
         const std::string rowLn = S + "msa_row_attention_with_pair_bias/query_norm";
-        const bool canEmit = t.opmFirst && S.find("extra_msa_stack") == std::string::npos;
+        const int emitBlk = t.opmFirst ? blk : (blk + 1);
+        const bool monoNext = LF_AF2_OPM_EMIT_MONO && !last && !AF2_TIGHT &&
+                              S.find("extra_msa_stack") == std::string::npos &&
+                              blk + 1 < (int)dimW(rowLn + "/scale", 0);
+        const bool canEmit = (t.opmFirst && S.find("extra_msa_stack") == std::string::npos) || monoNext;
         if (f8m::on()) {
           using f8m::F8;
           const bool rowE8 = msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && rowsN >= msa90::MIN_ROWS && rows > 2048;   // (it norms them itself)
@@ -2083,17 +2090,17 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
           F8* xn8 = doEmit ? scratch<F8>(F8_ROW_LN, rows * 256) : nullptr;
           opm90Done = opm90::run<F8>(msa, rows, s0, o0,
                                      PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,
-                                     lt, rt, msk, doEmit ? P(rowLn + "/scale", blk) : nullptr, doEmit ? P(rowLn + "/offset", blk) : nullptr,
+                                     lt, rt, msk, doEmit ? P(rowLn + "/scale", emitBlk) : nullptr, doEmit ? P(rowLn + "/offset", emitBlk) : nullptr,
                                      xn8, f8m::XN_SCALE);
-          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, blk, msa, xn8, rows };
+          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, emitBlk, msa, xn8, rows };
         } else {
           const bool doEmit = canEmit && (!AF2_TIGHT || roomFor(rows * 256 * 2, { ROW_LN }));
           half* xn = doEmit ? scratch<half>(ROW_LN, rows * 256) : nullptr;
           opm90Done = opm90::run<half>(msa, rows, s0, o0,
                                        PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,
-                                       lt, rt, msk, doEmit ? P(rowLn + "/scale", blk) : nullptr, doEmit ? P(rowLn + "/offset", blk) : nullptr,
+                                       lt, rt, msk, doEmit ? P(rowLn + "/scale", emitBlk) : nullptr, doEmit ? P(rowLn + "/offset", emitBlk) : nullptr,
                                        xn, 1.f);
-          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, blk, msa, xn, rows };
+          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, emitBlk, msa, xn, rows };
         }
       }
 #endif
@@ -3332,7 +3339,7 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
   }
   t.msaLive = 0;
   PAIR16 = AF2_P16;
-  if (!t.opmFirst) outerProductMean(t, S, blk, msa, rowsN, C, mask);
+  if (!t.opmFirst) outerProductMean(t, S, blk, msa, rowsN, C, mask, last);
   // (a Hopper card: the column attention's output kernel runs the pair transition too where the tile counts allow it, gout90.cuh's
   // goutTrans90K in its ReLU form - as af3's pairUpdates arms it. Not in a dropout pass, whose attention writes a buffer of its own)
   const std::string trT = S + "pair_transition";
