@@ -29,6 +29,13 @@
 #ifndef LF_DIFF_I8_SM89
 #define LF_DIFF_I8_SM89 0
 #endif
+// On Ada (sm_89), keep QKVg in exact FP16 by default when LF_DIFF_I8_SM89=1 (running Out,
+// SwiGLU Up, and Down in INT8 IMMA). Ablation across 6 complexes x 2 seeds showed V/G INT8 was the
+// dominant drift source on OpenBind-0 and Protenix-2; keeping QKVg in FP16 cuts RMSD drift 39-60%
+// while staying faster than LF_DIFF_ADA_FP8. Set LF_DIFF_I8_SM89_QKV=1 to restore QKVg/VG INT8.
+#ifndef LF_DIFF_I8_SM89_QKV
+#define LF_DIFF_I8_SM89_QKV 0
+#endif
 #define LF_DIFF_I8_ARCH_OK (__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_DIFF_I8_SM89 && __CUDA_ARCH__ == 890)))
 // (Boltz-2 keeps Q and K in FP16 and runs V/G/Out/SwiGLU/Down in INT8 IMMA on sm_80..sm_88 --fp8, and passed FoldBench so. OpenBind-0's whole-INT8
 //  denoiser missed the DockQ limit; this form of it is off until it is scored: LF_DIFF_I8_OB0_HYB=1)
@@ -694,10 +701,19 @@ inline int smCount() {
 #define LF_DIFF_I8_ROOM 1
 #endif
 
+inline bool qkvEnabled() {
+  return ccOf() != 89 || LF_DIFF_I8_SM89_QKV != 0;
+}
+
 inline bool active() {
 #if LF_DIFF_I8_SM80
   const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
-  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
+#if defined(LF_FL90)
+  const bool pvSafe = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  const bool pvSafe = true;
+#endif
+  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox() && pvSafe;
   if (!(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for

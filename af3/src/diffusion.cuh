@@ -5021,8 +5021,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
   const bool actF16 = actF16Ovf != nullptr;
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
-  int8_t* i8Q   = useDiffI8 ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
-  float*  i8QSc = useDiffI8 ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
+  const bool useDiffI8Qkv = useDiffI8 && diffi8::qkvEnabled();
+  int8_t* i8Q   = useDiffI8Qkv ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
+  float*  i8QSc = useDiffI8Qkv ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
   int8_t* i8O   = useDiffI8 ? scratch<int8_t>("dt.i8o", prows * Wd) : nullptr;
   float*  i8OSc = useDiffI8 ? scratch<float>("dt.i8osc", prows + 16) : nullptr;
   int8_t* i8T   = useDiffI8 ? scratch<int8_t>("dt.i8t", prows * C) : nullptr;
@@ -5095,11 +5096,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
     const bool diffI8Hyb = anyUp || DIFF_I8_HYB_QK;
     if constexpr (std::is_same_v<T, half>) {
-      if (useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
+      if (useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvI8 = diffi8::prepareLinear(Wh(wqI8), krows, C, 4 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd));
       }
-      if (LF_DIFF_I8_V2 && useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && diffI8Hyb &&
+      if (LF_DIFF_I8_V2 && useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && diffI8Hyb &&
           grows && krows >= 512 && (Wd & 63) == 0) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvVgI8 = diffi8::prepareLinearSlice(Wh(wqI8), krows, C, 4 * Wd, 2 * Wd, 2 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd) + 2 * Wd);
