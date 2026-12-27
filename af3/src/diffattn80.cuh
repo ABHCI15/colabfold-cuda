@@ -27,6 +27,9 @@
 #ifndef LF_DIFF_ATTN80_SM12
 #define LF_DIFF_ATTN80_SM12 1
 #endif
+#ifndef LF_DIFF_BSTORE80
+#define LF_DIFF_BSTORE80 1
+#endif
 
 #if LF_DIFF_ATTN80
 namespace diffattn80 {
@@ -40,12 +43,17 @@ __device__ __forceinline__ void ldsm4u(uint32_t* r, uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
+__device__ __forceinline__ void ldsm2u(uint32_t* r, uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1]) : "r"(a) : "memory");
+}
 __device__ __forceinline__ void ldsm4tu(uint32_t* r, uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 __device__ __forceinline__ int offA32(int r, int c8) { return r * 32 + ((c8 ^ ((r >> 1) & 3)) << 3); }
 __device__ __forceinline__ int offB16(int r, int c8) { return r * 16 + ((c8 ^ ((r >> 2) & 1)) << 3); }
+__device__ __forceinline__ int offA32_8(int r, int c16) { return r * 32 + ((c16 ^ ((r >> 2) & 1)) << 4); }
 
 template <int MT, int BK>
 __device__ __forceinline__ void computeCore(
@@ -509,6 +517,437 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 #endif
 }
 
+#if LF_DIFF_BSTORE80
+// ============================================================================
+// LF_DIFF_BSTORE80: Static int8 perm16 pairBias compressed storage (--approx, n >= 512)
+//   Cuts static pairBias HBM reads, VRAM, cp.async count, and SMEM in HALF while keeping
+//   100% 16-bit/FP32 attention math (Full2S 30.0 KB -> 1 BAR/tile & 3 CTAs/SM on sm_80 & sm_86).
+// ============================================================================
+__host__ __device__ constexpr size_t smem48Bias8(int MT) {
+  // 2 * (9216 KV + 64 * MT * 48 B8) = 30,720 B (MT=2) or 24,576 B (MT=1)
+  return 2u * (9216u + (size_t)(64 * MT) * 48u);
+}
+
+// One-time static quantizer: FP16 biasHalf [heads, n, stride16] -> perm16 int8 [heads, n, stride8] + half scale [heads, n].
+// 1 warp per row (4 rows per CTA). Runs once per fold (<0.5 ms across 24 blocks at N=1000).
+__global__ void __launch_bounds__(128)
+quantBiasHalfToI8Perm16K(const half* __restrict__ biasHalf, int stride16,
+                         int8_t* __restrict__ biasI8, half* __restrict__ biasSc, int stride8,
+                         int n, int heads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+  const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+  const int row = (int)blockIdx.x * 4 + warp;
+  if (row >= heads * n) return;
+  const half* src = biasHalf + (size_t)row * stride16;
+  const int n16 = stride8 >> 4;
+  float mx = 0.f;
+  uint32_t bad = 0u;
+  for (int c16 = lane; c16 < n16; c16 += 32) {
+    const int k0 = c16 * 16;
+    if (k0 < n) {
+      const uint4 v0 = *reinterpret_cast<const uint4*>(src + k0);
+      const uint4 v1 = (k0 + 8 < n) ? *reinterpret_cast<const uint4*>(src + k0 + 8) : make_uint4(0, 0, 0, 0);
+      auto chk = [&](uint32_t u, int idx) {
+        const float2 f = __half22float2(*reinterpret_cast<const half2*>(&u));
+        if (idx < n) {
+          if (!isfinite(f.x)) bad = 1u;
+          else mx = fmaxf(mx, fabsf(f.x));
+        }
+        if (idx + 1 < n) {
+          if (!isfinite(f.y)) bad = 1u;
+          else mx = fmaxf(mx, fabsf(f.y));
+        }
+      };
+      chk(v0.x, k0 + 0); chk(v0.y, k0 + 2); chk(v0.z, k0 + 4); chk(v0.w, k0 + 6);
+      chk(v1.x, k0 + 8); chk(v1.y, k0 + 10); chk(v1.z, k0 + 12); chk(v1.w, k0 + 14);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    bad |= __shfl_xor_sync(~0u, bad, o);
+  }
+  const bool rowBad = (bad != 0u);
+  const bool ok = !rowBad && (mx > 1e-6f && isfinite(mx));
+  const half invH = rowBad ? __ushort_as_half(0x7E00u) : (ok ? __float2half(mx * (1.f / 127.f)) : __float2half(0.f));
+  if (lane == 0) biasSc[row] = invH;
+  const float invF = __half2float(invH);
+  const bool useSc = ok && (invF > 0.f) && isfinite(invF);
+  const float qScExact = useSc ? (1.f / invF) : 0.f;  // match rounded half scale exactly, zero 0*Inf risk
+
+  auto q1 = [&](float v, bool inb) -> uint32_t {
+    if (!inb || !useSc) return 0u;
+    int q = max(-127, min(127, __float2int_rn(v * qScExact)));
+    return (uint32_t)(q & 0xff);
+  };
+  int8_t* dst = biasI8 + (size_t)row * stride8;
+  for (int c16 = lane; c16 < n16; c16 += 32) {
+    const int k0 = c16 * 16;
+    uint4 out4 = make_uint4(0, 0, 0, 0);
+    if (k0 < n) {
+      const uint4 v0 = *reinterpret_cast<const uint4*>(src + k0);
+      const uint4 v1 = (k0 + 8 < n) ? *reinterpret_cast<const uint4*>(src + k0 + 8) : make_uint4(0, 0, 0, 0);
+      auto packP = [&](uint32_t uLo, uint32_t uHi, int iLo, int iHi) -> uint32_t {
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&uLo));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&uHi));
+        return q1(a.x, iLo < n) | (q1(a.y, iLo + 1 < n) << 8) |
+               (q1(b.x, iHi < n) << 16) | (q1(b.y, iHi + 1 < n) << 24);
+      };
+      out4.x = packP(v0.x, v1.x, k0 + 0, k0 + 8);
+      out4.y = packP(v0.y, v1.y, k0 + 2, k0 + 10);
+      out4.z = packP(v0.z, v1.z, k0 + 4, k0 + 12);
+      out4.w = packP(v0.w, v1.w, k0 + 6, k0 + 14);
+    }
+    *reinterpret_cast<uint4*>(dst + k0) = out4;
+  }
+#else
+  (void)biasHalf; (void)stride16; (void)biasI8; (void)biasSc; (void)stride8; (void)n; (void)heads;
+  __trap();
+#endif
+}
+
+template <int MT>
+__global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48Bias8(MT)))
+diffAttn48Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
+                 int stride8, half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+  constexpr int D = 48, BK = 48, BQ = 64 * MT;
+  constexpr uint32_t KV_BYTES  = 9216u;
+  constexpr uint32_t BA8_BYTES = (uint32_t)(BQ * 32);  // 4096 (MT=2) / 2048 (MT=1)
+  constexpr uint32_t BB8_BYTES = (uint32_t)(BQ * 16);  // 2048 (MT=2) / 1024 (MT=1)
+  constexpr uint32_t B8_BYTES  = BA8_BYTES + BB8_BYTES;
+  constexpr uint32_t ST        = KV_BYTES + B8_BYTES;  // 15360 (MT=2) / 12288 (MT=1)
+  extern __shared__ __align__(16) unsigned char smem[];
+  const uint32_t sb = sptr(smem);
+
+  const int rl = (int)blockIdx.x;
+  const int hqt = (int)blockIdx.y;
+  const int h = hqt / nq, qt = hqt - h * nq, q0 = qt * BQ;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int Wd = heads * D, W4 = 4 * Wd;
+  const half* base = qkvg + (size_t)rl * (size_t)n * W4 + h * D;
+  const int8_t* biasHead = biasI8 + (size_t)h * (size_t)n * stride8;
+  const half* scHead = biasSc + (size_t)h * (size_t)n;
+
+  const int rA0 = tid >> 2, cA = tid & 3, rB = tid >> 1, cB = tid & 1;
+  const uint32_t offKA = (uint32_t)(offA32(rA0, cA) * 2);
+  const int p2_isV = tid >> 6, p2_r = 32 + ((tid & 63) >> 2);
+  const uint32_t offP2 = (uint32_t)(p2_isV * 4608) + (uint32_t)(offA32(p2_r, cA) * 2);
+  const int p3_isV = (tid >= 96) ? 1 : 0, p3_r = p3_isV ? ((tid - 96) >> 1) : rB;
+  const uint32_t offP3 = (uint32_t)(p3_isV * 4608) + 3072u + (uint32_t)(offB16(p3_r, cB) * 2);
+  const int p4_r = 16 + rB;
+  const uint32_t offP4 = 4608u + 3072u + (uint32_t)(offB16(p4_r, cB) * 2);
+
+  const half* kPtrA0 = base + (size_t)rA0  * (uint32_t)W4 + Wd + cA * 8;
+  const half* kPtrP2 = base + (size_t)p2_r * (uint32_t)W4 + (1 + p2_isV) * Wd + cA * 8;
+  const half* kPtrP3 = base + (size_t)p3_r * (uint32_t)W4 + (1 + p3_isV) * Wd + 32 + cB * 8;
+  const half* kPtrP4 = base + (size_t)p4_r * (uint32_t)W4 + 2 * Wd + 32 + cB * 8;
+  const uint32_t kvStep48 = 48u * (uint32_t)W4;
+
+  // B8 cp.async: 3*MT/2 = 3 (MT=2) or 1.5 (MT=1) cp.async per thread (half of FP16)
+  // BA8: BQ rows x 2 chunks of 16B -> 128*MT chunks (rB = tid>>1: 0..63, cB = tid&1: 0..1)
+  // BB8: BQ rows x 1 chunk  of 16B -> 64*MT chunks (r8 = tid: 0..127)
+  const uint32_t offBA8 = (uint32_t)offA32_8(rB, cB);
+  const int8_t* b8PtrA0 = biasHead + (size_t)(q0 + rB < n ? q0 + rB : 0) * (uint32_t)stride8 + cB * 16;
+  const int8_t* b8PtrB0 = biasHead + (size_t)(q0 + tid < n ? q0 + tid : 0) * (uint32_t)stride8 + 32;
+  const uint32_t b8Step64 = 64u * (uint32_t)stride8;
+  uint32_t bOkMask = 0u;
+#pragma unroll
+  for (int k = 0; k < MT; ++k) if (q0 + rB + k * 64 < n) bOkMask |= (1u << k);
+  const bool bBOk = (MT == 2) ? (q0 + tid < n) : (tid < 64 && q0 + tid < n);
+
+  auto issueKVFast = [&](int st) {
+    const uint32_t s = sb + (st ? ST : 0u);
+    cp16u(s + offKA, kPtrA0, true);
+    cp16u(s + 4608u + offKA, kPtrA0 + (uint32_t)Wd, true);
+    cp16u(s + offP2, kPtrP2, true);
+    cp16u(s + offP3, kPtrP3, true);
+    if (tid < 64) cp16u(s + offP4, kPtrP4, true);
+    kPtrA0 += kvStep48; kPtrP2 += kvStep48; kPtrP3 += kvStep48; kPtrP4 += kvStep48;
+  };
+  auto issueKVLast = [&](int st, int j0) {
+    const uint32_t s = sb + (st ? ST : 0u);
+    const bool ok0 = j0 + rA0 < n, ok2 = j0 + p2_r < n, ok3 = j0 + p3_r < n;
+    cp16u(s + offKA, ok0 ? kPtrA0 : base, ok0);
+    cp16u(s + 4608u + offKA, ok0 ? (kPtrA0 + (uint32_t)Wd) : base, ok0);
+    cp16u(s + offP2, ok2 ? kPtrP2 : base, ok2);
+    cp16u(s + offP3, ok3 ? kPtrP3 : base, ok3);
+    if (tid < 64) { const bool ok4 = j0 + p4_r < n; cp16u(s + offP4, ok4 ? kPtrP4 : base, ok4); }
+  };
+  auto issueB8Fast = [&](int st) {
+    const uint32_t dB = sb + (st ? ST : 0u) + KV_BYTES;
+    const int8_t* pA = b8PtrA0;
+#pragma unroll
+    for (int k = 0; k < MT; ++k) {
+      const bool ok = ((bOkMask >> k) & 1u) != 0u;
+      cp16u(dB + offBA8 + (uint32_t)(k * 2048), ok ? pA : biasHead, ok);
+      pA += b8Step64;
+    }
+    if (MT == 2 || tid < 64) {
+      cp16u(dB + BA8_BYTES + (uint32_t)(tid * 16), bBOk ? b8PtrB0 : biasHead, bBOk);
+    }
+    b8PtrA0 += BK; b8PtrB0 += BK;
+  };
+  auto issueB8Last = [&](int st, int j0) {
+    const uint32_t dB = sb + (st ? ST : 0u) + KV_BYTES;
+    const bool cAOk = j0 + cB * 16 < n, cBOk = j0 + 32 < n;
+    const int8_t* pA = b8PtrA0;
+#pragma unroll
+    for (int k = 0; k < MT; ++k) {
+      const bool ok = cAOk && (((bOkMask >> k) & 1u) != 0u);
+      cp16u(dB + offBA8 + (uint32_t)(k * 2048), ok ? pA : biasHead, ok);
+      pA += b8Step64;
+    }
+    if (MT == 2 || tid < 64) {
+      const bool ok = cBOk && bBOk;
+      cp16u(dB + BA8_BYTES + (uint32_t)(tid * 16), ok ? b8PtrB0 : biasHead, ok);
+    }
+  };
+  auto issueGate = [&](int st) {
+    const uint32_t gBase = sb + (st ? ST : 0u);
+#pragma unroll
+    for (int k = 0; k < 2 * MT; ++k) {
+      const int qr = rA0 + k * 32, i = q0 + qr;
+      cp16u(gBase + (uint32_t)((qr * 48 + cA * 8) * 2), i < n ? (base + (size_t)i * W4 + 3 * Wd + cA * 8) : base, i < n);
+    }
+#pragma unroll
+    for (int k = 0; k < MT; ++k) {
+      const int qr = rB + k * 64, i = q0 + qr;
+      cp16u(gBase + (uint32_t)((qr * 48 + 32 + cB * 8) * 2), i < n ? (base + (size_t)i * W4 + 3 * Wd + 32 + cB * 8) : base, i < n);
+    }
+    cpCommit();
+  };
+
+  // Start Tile 0 prefetch (stage 0) overlapped with coalesced Q prologue in stage 1 (ST >= 12288 == Q_BYTES for MT=2)
+  const int tiles = (n + BK - 1) / BK;
+  if (n >= BK) { issueKVFast(0); issueB8Fast(0); } else { issueKVLast(0, 0); issueB8Last(0, 0); }
+  cpCommit();
+
+  constexpr uint32_t Q_OFF = ST;
+  constexpr uint32_t QA_BYTES = (uint32_t)(BQ * 64);
+#pragma unroll
+  for (int k = 0; k < 2 * MT; ++k) {
+    const int qr = rA0 + k * 32, i = q0 + qr;
+    *reinterpret_cast<uint4*>(smem + Q_OFF + (size_t)offA32(qr, cA) * 2) =
+        (i < n) ? *reinterpret_cast<const uint4*>(base + (size_t)i * W4 + cA * 8) : make_uint4(0, 0, 0, 0);
+  }
+#pragma unroll
+  for (int k = 0; k < MT; ++k) {
+    const int qr = rB + k * 64, i = q0 + qr;
+    *reinterpret_cast<uint4*>(smem + Q_OFF + QA_BYTES + (size_t)offB16(qr, cB) * 2) =
+        (i < n) ? *reinterpret_cast<const uint4*>(base + (size_t)i * W4 + 32 + cB * 8) : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+
+  uint32_t qa[MT][3][4];
+  __half2 bSc0[MT], bSc1[MT];
+  const float qsc = scale * LOG2E;
+  const int qRowL = (lane & 7) + ((lane >> 3) & 1) * 8, qColL = lane >> 4;
+  {
+    float2 qb[3][2];
+    if (qBias) {
+#pragma unroll
+      for (int ks = 0; ks < 3; ++ks) {
+        const int e = h * D + ks * 16 + tig * 2;
+        qb[ks][0] = make_float2(qBias[e], qBias[e + 1]);
+        qb[ks][1] = make_float2(qBias[e + 8], qBias[e + 9]);
+      }
+    }
+    const __half2 hsc = __float2half2_rn(qsc);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int qr = warp * 16 * MT + mt * 16 + qRowL;
+      const int qi0 = q0 + warp * 16 * MT + mt * 16 + g, qi1 = qi0 + 8;
+      bSc0[mt] = __half2half2(qi0 < n ? __ldg(scHead + qi0) : __float2half(0.f));
+      bSc1[mt] = __half2half2(qi1 < n ? __ldg(scHead + qi1) : __float2half(0.f));
+      ldsm4u(qa[mt][0], sb + Q_OFF + (uint32_t)(offA32(qr, qColL) * 2));
+      ldsm4u(qa[mt][1], sb + Q_OFF + (uint32_t)(offA32(qr, 2 + qColL) * 2));
+      ldsm4u(qa[mt][2], sb + Q_OFF + QA_BYTES + (uint32_t)(offB16(qr, qColL) * 2));
+      if (qBias) {
+#pragma unroll
+        for (int ks = 0; ks < 3; ++ks)
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            float2 f0 = __half22float2(asH2(qa[mt][ks][r])), f1 = __half22float2(asH2(qa[mt][ks][r + 2]));
+            qa[mt][ks][r]     = pack2((f0.x + qb[ks][0].x) * qsc, (f0.y + qb[ks][0].y) * qsc);
+            qa[mt][ks][r + 2] = pack2((f1.x + qb[ks][1].x) * qsc, (f1.y + qb[ks][1].y) * qsc);
+          }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < 3; ++ks)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) qa[mt][ks][e] = asU32(__hmul2(asH2(qa[mt][ks][e]), hsc));
+      }
+    }
+  }
+
+  const bool warpLive = q0 + warp * 16 * MT < n;
+  float o[MT][6][4] = {};
+  float lsum0[MT] = {}, lsum2[MT] = {};
+  __half2 mxh[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) mxh[mt] = asH2(0xFBFFFBFFu);
+
+  const __half2 h1152 = __float2half2_rn(1152.f);
+  auto dec2 = [&](uint32_t r, __half2 sc, uint32_t& outLo, uint32_t& outHi) {
+    const uint32_t u = r ^ 0x80808080u;
+    outLo = asU32(__hmul2(__hsub2(asH2(__byte_perm(u, 0x64006400u, 0x7150u)), h1152), sc));
+    outHi = asU32(__hmul2(__hsub2(asH2(__byte_perm(u, 0x64006400u, 0x7352u)), h1152), sc));
+  };
+  auto loadBias8 = [&](uint32_t bBase, uint32_t (&sh)[MT][6][2]) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int qr = warp * 16 * MT + mt * 16 + qRowL;
+      uint32_t rA[4], rB2[2];
+      ldsm4u(rA,  bBase + (uint32_t)offA32_8(qr, qColL));
+      ldsm2u(rB2, bBase + BA8_BYTES + (uint32_t)((warp * 16 * MT + mt * 16 + (lane & 15)) * 16));
+      dec2(rA[0],  bSc0[mt], sh[mt][0][0], sh[mt][1][0]);
+      dec2(rA[1],  bSc1[mt], sh[mt][0][1], sh[mt][1][1]);
+      dec2(rA[2],  bSc0[mt], sh[mt][2][0], sh[mt][3][0]);
+      dec2(rA[3],  bSc1[mt], sh[mt][2][1], sh[mt][3][1]);
+      dec2(rB2[0], bSc0[mt], sh[mt][4][0], sh[mt][5][0]);
+      dec2(rB2[1], bSc1[mt], sh[mt][4][1], sh[mt][5][1]);
+    }
+  };
+
+  for (int tile = 0; tile < tiles - 1; ++tile) {
+    const int st = tile & 1, jNext = (tile + 1) * BK;
+    cpWait<0>(); __syncthreads();
+    const uint32_t stBase = sb + (st ? ST : 0u);
+    if (jNext + BK <= n) { issueKVFast(st ^ 1); issueB8Fast(st ^ 1); }
+    else                 { issueKVLast(st ^ 1, jNext); issueB8Last(st ^ 1, jNext); }
+    cpCommit();
+    if (!warpLive) continue;
+    uint32_t sh[MT][6][2];
+    loadBias8(stBase + KV_BYTES, sh);
+    computeCore<MT, 48>(sh, qa, stBase, o, lsum0, lsum2, mxh, tile == 0);
+  }
+
+  {
+    const int last = tiles - 1, st = last & 1, j0 = last * BK;
+    cpWait<0>(); __syncthreads();
+    const uint32_t stBase = sb + (st ? ST : 0u);
+    issueGate(st ^ 1);
+    if (warpLive) {
+      uint32_t sh[MT][6][2];
+      loadBias8(stBase + KV_BYTES, sh);
+      if (tiles * BK > n) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+          for (int nt = 0; nt < 6; ++nt) {
+            const int jg = j0 + nt * 8 + tig * 2;
+            if (jg >= n) { sh[mt][nt][0] = 0xFC00FC00u; sh[mt][nt][1] = 0xFC00FC00u; }
+            else if (jg + 1 >= n) { sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFFu) | 0xFC000000u; sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFFu) | 0xFC000000u; }
+          }
+      }
+      computeCore<MT, 48>(sh, qa, stBase, o, lsum0, lsum2, mxh, last == 0);
+    }
+  }
+
+  cpWait<0>(); __syncthreads();
+  if (!warpLive) return;
+  half* G = (half*)(smem + ((tiles & 1) ? ST : 0u)) + (size_t)warp * 16 * MT * 48;
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    lsum0[mt] += __shfl_xor_sync(~0u, lsum0[mt], 1); lsum0[mt] += __shfl_xor_sync(~0u, lsum0[mt], 2);
+    lsum2[mt] += __shfl_xor_sync(~0u, lsum2[mt], 1); lsum2[mt] += __shfl_xor_sync(~0u, lsum2[mt], 2);
+    const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+#pragma unroll
+    for (int et = 0; et < 6; ++et) {
+      const int e = et * 8 + tig * 2;
+      const float2 a  = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g) * 48 + e));
+      const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o[mt][et][0] * inv0 * sigm(a.x),  o[mt][et][1] * inv0 * sigm(a.y));
+      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o[mt][et][2] * inv1 * sigm(b2.x), o[mt][et][3] * inv1 * sigm(b2.y));
+    }
+  }
+  __syncwarp();
+#pragma unroll
+  for (int k = 0; k < 3 * MT; ++k) {
+    const int u = k * 32 + lane, rq = u / 6, c = (u % 6) * 8, i = q0 + warp * 16 * MT + rq;
+    if (i < n) {
+      *reinterpret_cast<uint4*>(out + ((size_t)rl * n + i) * Wd + h * D + c) = *reinterpret_cast<const uint4*>(G + rq * 48 + c);
+    }
+  }
+#else
+  (void)qkvg; (void)biasI8; (void)biasSc; (void)stride8; (void)out; (void)n; (void)heads; (void)nq; (void)scale; (void)qBias;
+  __trap();
+#endif
+}
+
+inline LF_TLS uint64_t BIAS8_EPOCH = 0;
+inline LF_TLS bool     BIAS8_LAZY  = false;
+
+inline void resetBias8() {
+  ++BIAS8_EPOCH;
+  BIAS8_LAZY = false;
+}
+
+struct Bias8Entry {
+  uint64_t epoch = 0;
+  int n = 0, heads = 0, stride16 = 0, stride8 = 0;
+  int8_t* b8 = nullptr;
+  half* sc = nullptr;
+  size_t b8Cap = 0, scCap = 0;
+};
+
+inline bool bias8EnvOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("LF_DIFF_BSTORE80");
+    return !e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+inline const Bias8Entry* getOrBuildBias8(const half* bias, int stride16, int n, int heads) {
+  static LF_TLS std::map<const half*, Bias8Entry> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) {
+        if (kv.second.b8) CK(lfFree(kv.second.b8));
+        if (kv.second.sc) CK(lfFree(kv.second.sc));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  auto it = cache.find(bias);
+  if (it != cache.end() && it->second.epoch == BIAS8_EPOCH &&
+      it->second.n == n && it->second.heads == heads && it->second.stride16 == stride16 &&
+      it->second.b8 && it->second.sc) {
+    return &it->second;
+  }
+  if (capturingNow()) return nullptr;
+  const int stride8 = ((n + 15) / 16) * 16;
+  const size_t needB8 = (size_t)heads * (size_t)n * (size_t)stride8;
+  const size_t needSc = (size_t)heads * (size_t)n * sizeof(half);
+  Bias8Entry& e = cache[bias];
+  if (e.b8Cap < needB8 || e.scCap < needSc) {
+    const size_t extra = (e.b8Cap < needB8 ? needB8 : 0) + (e.scCap < needSc ? needSc : 0);
+    if (!roomFor(extra + ((size_t)256 << 20))) return nullptr;
+    if (e.b8Cap < needB8) {
+      int8_t* nb = nullptr;
+      if (keptMalloc(&nb, needB8) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+      if (e.b8) CK(lfFree(e.b8));
+      e.b8 = nb; e.b8Cap = needB8;
+    }
+    if (e.scCap < needSc) {
+      half* ns = nullptr;
+      if (keptMalloc(&ns, needSc) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+      if (e.sc) CK(lfFree(e.sc));
+      e.sc = ns; e.scCap = needSc;
+    }
+  }
+  const unsigned qGrid = (unsigned)(((size_t)heads * (size_t)n + 3u) / 4u);
+  quantBiasHalfToI8Perm16K<<<qGrid, 128, 0, STREAM>>>(bias, stride16, e.b8, e.sc, stride8, n, heads);
+  e.epoch = BIAS8_EPOCH;
+  e.n = n; e.heads = heads; e.stride16 = stride16; e.stride8 = stride8;
+  return &e;
+}
+#endif
+
 inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, const float* qBias) {
   const int cc = ccOf();
@@ -531,6 +970,42 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   const int nq128 = (n + 127) / 128;
   const size_t blks128 = (size_t)nq128 * (size_t)heads * rows;
   const bool useMt1 = (n <= 384) || (blks128 < 2 * sms);
+
+#if LF_DIFF_BSTORE80
+  if (cc >= 80 && cc < 89 && lfmath::allowApprox() && bias8EnvOn() && BIAS8_EPOCH > 0 && !BIAS8_LAZY && n >= 512) {
+    if (useMt1) {
+      if ((size_t)nq64 * (size_t)heads <= 65535u) {
+        constexpr int BYTES_B8_1 = (int)smem48Bias8(1);
+        static LF_TLS bool attrB8_1 = false;
+        if (fitsSmem(BYTES_B8_1) && (attrB8_1 || !capturingNow())) {
+          if (const Bias8Entry* b8 = getOrBuildBias8(bias, stride, n, heads)) {
+            if (!attrB8_1) {
+              smemAttr((diffAttn48Bias8K<1>), BYTES_B8_1);
+              attrB8_1 = true;
+            }
+            diffAttn48Bias8K<1><<<dim3((unsigned)rows, (unsigned)(nq64 * heads)), 128, BYTES_B8_1, STREAM>>>(
+                qkvg, b8->b8, b8->sc, b8->stride8, out, n, heads, nq64, scale, qBias);
+            return true;
+          }
+        }
+      }
+    } else if ((size_t)nq128 * (size_t)heads <= 65535u) {
+      constexpr int BYTES_B8_2 = (int)smem48Bias8(2);
+      static LF_TLS bool attrB8_2 = false;
+      if (fitsSmem(BYTES_B8_2) && (attrB8_2 || !capturingNow())) {
+        if (const Bias8Entry* b8 = getOrBuildBias8(bias, stride, n, heads)) {
+          if (!attrB8_2) {
+            smemAttr((diffAttn48Bias8K<2>), BYTES_B8_2);
+            attrB8_2 = true;
+          }
+          diffAttn48Bias8K<2><<<dim3((unsigned)rows, (unsigned)(nq128 * heads)), 128, BYTES_B8_2, STREAM>>>(
+              qkvg, b8->b8, b8->sc, b8->stride8, out, n, heads, nq128, scale, qBias);
+          return true;
+        }
+      }
+    }
+  }
+#endif
 
   if (useMt1) {
     if ((size_t)nq64 * (size_t)heads > 65535u) return false;

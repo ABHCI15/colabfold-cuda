@@ -3804,6 +3804,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   // inside the per-block projections, the shared scale all ones - so it needs nothing here
 
   TransformerCache& tc = TCACHE;
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+  diffattn80::resetBias8();
+#endif
   size_t pairs = (size_t)n * n;
   std::vector<std::string> names;
   for (int sb = 0; hasW(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb)
@@ -4580,6 +4583,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+  if constexpr (std::is_same_v<T, half>) diffattn80::BIAS8_LAZY = (tc.pn16 != nullptr);
+#endif
   int8_t* i8Q   = useDiffI8 ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8 ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
   int8_t* i8O   = useDiffI8 ? scratch<int8_t>("dt.i8o", prows * Wd) : nullptr;
