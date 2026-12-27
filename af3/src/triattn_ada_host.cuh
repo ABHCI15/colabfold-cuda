@@ -140,13 +140,21 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
 #endif
 
 #if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
-inline bool FP16IN_MODEL = false;      // (af3.cu, at the model's load: the models it was scored on)
+inline bool FP16IN_MODEL = false;      // (af3.cu, at the model's load: OpenDDE, scored on #648 flash8hAdaV2)
+#if LF_TRIATTN_ADA_F32
+inline bool F32_MODEL = false;         // (af3.cu, at the model's load: Protenix-2 for exact-FP32-PV flash8AdaF32)
+#endif
 // Strictly gated on 142-SM Ada (L40/L40S) before any buffer allocation (negative control: 128-SM sm_89 takes baseline).
 inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
                                bool rawBias, bool maskAllOnes, bool hasOutBias,
                                bool residualUntransposed, bool splitting, bool gridJoin,
                                int sms = gemm16Sms()) {
-  if (!FP16IN_MODEL || ccOf() != 89 || sms != 142 || !pair16) return false;
+#if LF_TRIATTN_ADA_F32
+  const bool modelOk = FP16IN_MODEL || (F32_MODEL && C == 256);
+#else
+  const bool modelOk = FP16IN_MODEL;
+#endif
+  if (!modelOk || ccOf() != 89 || sms != 142 || !pair16) return false;
   if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208) return false;      // (the attention's kernel is empty there: triattn_ada_tu.cu)
   if (!lfmath::allowApprox() || !fp8Attn() || !haccAllowed()) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
@@ -157,7 +165,11 @@ inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int
   const size_t nk = ((size_t)n + 63) / 64 * 64;
   const size_t need = pairs * (2 * (size_t)C * 2 + (size_t)C) + (size_t)n * (size_t)C * nk + pairs * (size_t)C * 2;
   if (need > cardBytes() / 3) return false;
-  return fitsSmem(C == 256 ? 49152 : 98304);
+  size_t needSmem = (C == 256) ? 49152 : 98304;
+#if LF_TRIATTN_ADA_F32
+  if (n >= ada_f32::BQ_LONG_MIN_N && needSmem < ada_f32::SMEM_LONG) needSmem = ada_f32::SMEM_LONG;
+#endif
+  return fitsSmem(needSmem);
 }
 #endif
 

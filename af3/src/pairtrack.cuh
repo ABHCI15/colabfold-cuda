@@ -3178,6 +3178,7 @@ inline bool gridChainF8(int n) {
   return n >= from;
 }
 #include "triattn_ada.h"
+#include "triattn_ada_f32.h"
 #if (LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16) && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "triattn_ada_host.cuh"
 #endif
@@ -3612,7 +3613,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                 RESIDUAL_UNTRANSPOSED, mg::splitting(pair), GRID_JOIN.want)) {
       static LF_TLS unsigned* ovfA16 = nullptr;
       if (!ovfA16 && !capturingNow()) ovfA16 = fl90::pvOvfDev();
-      if (ovfA16) {
+#if LF_TRIATTN_ADA_F32
+      static LF_TLS int f32Ready = -1;
+      if (f32Ready < 0) f32Ready = ada_f32::ready() ? 1 : 0;
+      const bool useF32Attn = (f32Ready > 0) && ada::F32_MODEL && !ada::FP16IN_MODEL;
+      const bool canRunA16 = (ovfA16 != nullptr) && (ada::FP16IN_MODEL || useF32Attn);
+#else
+      const bool canRunA16 = (ovfA16 != nullptr);
+#endif
+      if (canRunA16) {
         const std::string qkvgName = qkvgWeight(pre, C, Wd, true);
         const std::string wbName = pre + ".pairBiasProjection";
         const half* WqA = Wh(qkvgName);
@@ -3631,11 +3640,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         ada::launchGridInWide16Ada(qkvF32A, C, pair, lnSA, lnOA,
                                    WqA, Wh(wbName), gateBiasA, qgA, k8A, vt8A, biasA, n, heads, strideA,
                                    0u, (unsigned)pairs, tr, tr && swapBias, 0u, (unsigned)pairs, ovfA16, STREAM);
-        const int rrA = ada::pickFlash8hRR(n, heads, (size_t)n);
-        const bool fmaA = (rrA == 4);
         const int swA = n >= 3500 ? 4 : 0;
-        ada::launchFlash8hAdaV2(tr, rrA, fmaA, qgA, k8A, vt8A, biasA, strideA, g16A,
-                                n, nkA, heads, (size_t)n, 1.f / sqrtf((float)D), swA, ovfA16, STREAM);
+#if LF_TRIATTN_ADA_F32
+        if (useF32Attn) {
+          const int swF32 = n >= 3500 ? 4 : -1;
+          ada_f32::launchFlash8AdaF32(tr, qgA, k8A, vt8A, biasA, strideA, g16A,
+                                      n, nkA, heads, (size_t)n, 1.f / sqrtf((float)D), swF32, ovfA16, STREAM);
+        } else
+#endif
+        {
+          const int rrA = ada::pickFlash8hRR(n, heads, (size_t)n);
+          const bool fmaA = (rrA == 4);
+          ada::launchFlash8hAdaV2(tr, rrA, fmaA, qgA, k8A, vt8A, biasA, strideA, g16A,
+                                  n, nkA, heads, (size_t)n, 1.f / sqrtf((float)D), swA, ovfA16, STREAM);
+        }
         linear<P16, P16>(g16A, reinterpret_cast<P16*>(into(pair)), pairs, Wd, C, pre + ".outputProjection", false, 1.f);
         return;
       }
