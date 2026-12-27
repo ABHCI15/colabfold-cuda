@@ -492,6 +492,10 @@ int main(int argc, char** argv) {
       total += s1; ++n;
       printf("  %-24s %4d residues  %.3f s\n", rec.first.c_str(), bl, s1);
     }
+    if (n == 0) {
+      fprintf(stderr, "Error: --batch skipped all %zu records in %s\n", records.size(), batch.c_str());
+      return 1;
+    }
     printf("mfold: %d proteins in %.2f s of compute -> %s\n", n, total, out.c_str());
     return 0;
   }

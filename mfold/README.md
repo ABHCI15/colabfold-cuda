@@ -52,6 +52,9 @@ A sequence, `--seq=<AA>` or `--fasta=<file>` (its first record). One letter a re
 become UNK, which the model understands. A sequence shorter than 7 residues, or longer than the format's 2000-index
 ring, is refused.
 
+With `--batch=<file>`, cf-mfold skips records outside the supported length range and writes results for
+the remaining records. It exits with status 1 when it skips every record.
+
 ## Options
 
 | flag | default | |
@@ -172,7 +175,7 @@ the port cannot guess them:
 ## Checking it
 
 ```
-python3 mfold/gate.py                  # the four cases, determinism, the refusals
+python3 mfold/gate.py                  # the four cases, determinism, batch handling, the refusals
 python3 mfold/gate.py --write          # re-record this machine's baseline after a deliberate change
 python3 mfold/gate.py --only=7bqd_A    # one case
 ```
