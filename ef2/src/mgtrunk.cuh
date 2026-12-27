@@ -514,7 +514,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     bool ovf = ef2tr12::overflowed();
     if (mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
     if (ovf) {
-      if (mg::RANK == 0) fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
       ef2tr12::OVF_OFF = true;
       if (held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));
       if (keepPair) {

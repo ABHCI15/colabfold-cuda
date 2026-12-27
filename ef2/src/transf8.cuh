@@ -7,6 +7,7 @@
 // double-buffered beside them, 34 KB a block: two an SM on a GB10.
 #pragma once
 #include <cuda_fp8.h>
+#include "fp8peak.cuh"
 
 namespace tf8 {
 constexpr int C = 256, WARPS = 8, R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = C + 8, NC = 32, LDW = C + 16;
@@ -57,10 +58,10 @@ __device__ __forceinline__ uint32_t f8x4(const half* p) {
 }
 
 // W1f8: [I / NC chunks][a, b][NC][C] e4m3 (scaled); invS = 1 / that scale. PT: the pair's type (bf16 under PAIR16)
-template <class PT, bool HACC = false>
-__global__ void __launch_bounds__(WARPS * 32, 2)
-transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-                const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I) {
+template <class PT, bool HACC>
+__device__ __forceinline__ void transitionUpF8Body(const float* __restrict__ x, const float* __restrict__ lnScale,
+    const float* __restrict__ lnOffset, const __nv_fp8_e4m3* __restrict__ W1f8, float invS,
+    __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I, unsigned* ovf) {
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* stages = smem;
   half* Xs = (half*)(smem + STAGE);
@@ -96,6 +97,7 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
     }
     __syncthreads();
   }
+  float peak0 = 0.f, peak1 = 0.f;
   for (int j = 0; j < chunks; ++j) {
     const int st = j & 1;
     cpWait<0>();
@@ -126,8 +128,12 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
         float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&hb[nt][1]));
         auto gf = [&](float a, float b) { float va = a * invS, vb = b * invS; return va * sigmH(va) * vb; };
         int c = nt * 8 + tig * 2;
-        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(make_float2(gf(a0.x, b0.x), gf(a0.y, b0.y)));
-        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(make_float2(gf(a1.x, b1.x), gf(a1.y, b1.y)));
+        const float2 v0 = make_float2(gf(a0.x, b0.x), gf(a0.y, b0.y));
+        const float2 v1 = make_float2(gf(a1.x, b1.x), gf(a1.y, b1.y));
+        ef2peak::add(peak0, v0.x, v0.y);
+        ef2peak::add(peak1, v1.x, v1.y);
+        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(v0);
+        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(v1);
       }
     } else {
       float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
@@ -163,5 +169,26 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
     }
     __syncwarp();
   }
+  if constexpr (HACC) {
+    // The MMA lane owns g and g+8. The coalesced store has a different lane mapping.
+    const size_t r = row0 + warp * 16 + g;
+    if ((ef2peak::bad(peak0) && r < rows) || (ef2peak::bad(peak1) && r + 8 < rows)) atomicExch(ovf, 1u);
+  }
+}
+
+// Keep the original float-accumulator entry and parameter list.
+template <class PT, bool HACC = false>
+__global__ void __launch_bounds__(WARPS * 32, 2)
+transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I) {
+  static_assert(!HACC, "half sums need an overflow flag");
+  transitionUpF8Body<PT, false>(x, lnScale, lnOffset, W1f8, invS, gated, rows, I, nullptr);
+}
+
+template <class PT>
+__global__ void __launch_bounds__(WARPS * 32, 2)
+transitionUpF8HalfK(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+    const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I, unsigned* ovf) {
+  transitionUpF8Body<PT, true>(x, lnScale, lnOffset, W1f8, invS, gated, rows, I, ovf);
 }
 }  // namespace tf8

@@ -59,6 +59,15 @@ inline unsigned* ovfDev() {
   return d;
 }
 
+// OVF_HOLD excludes the fused transition on the full model. The older E4M3
+// kernels can still report to the same rerun. OVF_OFF disables all three.
+inline unsigned* halfSumsOvf() {
+  if (OVF_OFF || ccOf() != 120 || !lfmath::allowApprox()) return nullptr;
+  unsigned* d = ovfDev();
+  if (d) OVF_USED = true;
+  return d;
+}
+
 inline void resetJobOvf() {
   OVF_OFF = false;
   OVF_HOLD = false;

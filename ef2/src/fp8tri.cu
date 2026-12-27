@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <type_traits>
 #include "fp8tri.h"
+#include "fp8peak.cuh"
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
 constexpr int C = 256, NC = 16, CH = NC / 2, KS = C / 32;
@@ -132,10 +133,10 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 // WARPS warps of MT 16-row tiles each; XROUNDS > 1: the rows normed R / XROUNDS at a time beside the stages (each
 // round's warps taking their fragments before the next), as triIn256K's rounds; XROUNDS 1: all the rows at once, the
 // stages and the a/b staging taking their memory afterwards
-template <int WARPS, int MT, int XROUNDS, int MINB, class PT, bool HACC = false>
-__global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
+template <int WARPS, int MT, int XROUNDS, class PT, bool HACC>
+__device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
-    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf) {
 #if LF_T8_DEVICE
   static_assert(MT == 1 || XROUNDS == 1, "row tiles a warp, or rounds");
   constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = R / XROUNDS;
@@ -209,6 +210,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     const size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
     m0[mt] = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f; m1[mt] = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
   }
+  float peak[MT][2] = {};
   for (int it = 0; it < steps; ++it) {
     const int j = stepOf(it), st = it & 1;
     const bool gating = j >= abSteps;
@@ -290,6 +292,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
             const unsigned qa = row0 + (warp * MT + mt) * 16 + r;
             if (qa < pp) {
               const uint4 h = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+              if constexpr (HACC) ef2peak::addHalf8(peak[mt][i], h);
               *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
             }
           }
@@ -304,6 +307,13 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
             const int c = c0 + nt * 8 + tig * 2;
             const unsigned qa = row0 + lr0, qb = row0 + lr1;
             const size_t ra = t2Row(qa), rb = t2Row(qb);
+            if constexpr (HACC) {
+#pragma unroll
+              for (int side = 0; side < 2; ++side) {
+                ef2peak::add(peak[mt][side], p[mt][nt][2 * side], p[mt][nt][2 * side + 1]);
+                ef2peak::add(peak[mt][side], q[mt][nt][2 * side], q[mt][nt][2 * side + 1]);
+              }
+            }
             if (qa < pp) t2St(t2 + ra * C + c, p[mt][nt][0], p[mt][nt][1]);
             if (qb < pp) t2St(t2 + rb * C + c, p[mt][nt][2], p[mt][nt][3]);
             if (qa < pp) t2St(t2 + ra * C + c + NC, q[mt][nt][0], q[mt][nt][1]);
@@ -319,10 +329,22 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
 #pragma unroll
         for (int nt = 0; nt < NC / 8; ++nt) {
           const int ch = nt * 4 + tig;
-          Ta[ch * LDT + lr0] = F8(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
-          Tb[ch * LDT + lr0] = F8(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
-          Ta[ch * LDT + lr1] = F8(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
-          Tb[ch * LDT + lr1] = F8(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]);
+          const float a0 = p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt];
+          const float b0 = p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt];
+          const float a1 = p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt];
+          const float b1 = p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt];
+          if constexpr (HACC) {
+            // Check the actual pre-store values and the gate sums. The sigmoid
+            // alone maps +/-infinity back to a finite 1 or 0.
+            ef2peak::add(peak[mt][0], q[mt][nt][0], q[mt][nt][1]);
+            ef2peak::add(peak[mt][1], q[mt][nt][2], q[mt][nt][3]);
+            ef2peak::add(peak[mt][0], a0, b0);
+            ef2peak::add(peak[mt][1], a1, b1);
+          }
+          Ta[ch * LDT + lr0] = F8(a0);
+          Tb[ch * LDT + lr0] = F8(b0);
+          Ta[ch * LDT + lr1] = F8(a1);
+          Tb[ch * LDT + lr1] = F8(b1);
         }
       }
       __syncthreads();
@@ -337,8 +359,36 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
       }
     }
   }
+  if constexpr (HACC) {
+    bool failed = false;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        if (ef2peak::bad(peak[mt][side]) && pairOf(row0 + lrBase + 16 * mt + 8 * side) != SIZE_MAX) failed = true;
+      }
+    }
+    if (failed) atomicExch(ovf, 1u);
+  }
 #endif
 }
+
+// The extra argument belongs only to the half-sum entry.
+template <int WARPS, int MT, int XROUNDS, int MINB, class PT, bool HACC = false>
+__global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
+  static_assert(!HACC, "half sums need an overflow flag");
+  triIn8Body<WARPS, MT, XROUNDS, PT, false>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, nullptr);
+}
+
+template <int WARPS, int MT, int XROUNDS, int MINB, class PT>
+__global__ void __launch_bounds__(WARPS * 32, MINB) triIn8HalfK256(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf) {
+  triIn8Body<WARPS, MT, XROUNDS, PT, true>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
+}
+
 __global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, int Cc, float s) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)5 * Cc * Cc) return;
@@ -362,7 +412,7 @@ size_t triIn8Smem256(int form) {
 template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
   if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
 }
-void launchTriIn8_256(int form, bool pairBf16, bool hacc, const float* pair, const float* mask, const float* lnScale,
+void launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair, const float* mask, const float* lnScale,
                       const float* lnOffset, const F8* Wt8, float inv, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
                       cudaStream_t stream) {
   auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag, auto htag) {
@@ -373,9 +423,15 @@ void launchTriIn8_256(int form, bool pairBf16, bool hacc, const float* pair, con
     const size_t smem = smemOf<WARPS, MT, XROUNDS>();
     const float alpha = inv / (HACC ? XN_SCALE_H : XN_SCALE);
     static thread_local bool done = false;
-    smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, done, smem);
-    triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
-      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
+    if constexpr (HACC) {
+      smemOnce(triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>, done, smem);
+      triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+        pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
+    } else {
+      smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, done, smem);
+      triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+        pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
+    }
   };
   struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
   auto types = [&](auto f) {
@@ -386,12 +442,12 @@ void launchTriIn8_256(int form, bool pairBf16, bool hacc, const float* pair, con
   using I8 = std::integral_constant<int, 8>; using I16 = std::integral_constant<int, 16>; using I3 = std::integral_constant<int, 3>;
   using F = std::false_type;
 #if !(LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208))
-  (void)hacc;
+  (void)ovf;
 #endif
   if (form == ROUNDS16) types([&](auto pt) { go(I16{}, I{}, I8{}, I{}, pt, F{}); });
   else if (form == WHOLE8) types([&](auto pt) { go(I8{}, I{}, I{}, I2{}, pt, F{}); });
 #if LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
-  else if (hacc) types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, std::true_type{}); });
+  else if (ovf) types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, std::true_type{}); });
 #endif
   else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, F{}); });
 }

@@ -251,6 +251,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
+#include "ef2trans12host.cuh"
 #include "fp8tri.cuh"
 #include "triout8.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
@@ -640,7 +641,6 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 }
 #endif
 #include "transi8.cuh"
-#include "ef2trans12host.cuh"
 #if defined(LF_EF2_MAIN_TU) && (!defined(LF_TC5_EF2_TRANS) || LF_TC5_EF2_TRANS)
 #include "tc5ef2trhost.cuh"
 #endif
@@ -784,10 +784,10 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
         if (w1q.w) {
-#if LF_EF2_TF8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
-          if (ccOf() == 120 && lfmath::allowApprox())
-            tf8::transitionUpF8K<B16, true><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
-              reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS / tf8::XN_SCALE_H, gm, r, I);
+#if LF_EF2_TF8_H16 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+          if (unsigned* ovf = ef2tr12::halfSumsOvf())
+            tf8::transitionUpF8HalfK<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
+              reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS / tf8::XN_SCALE_H, gm, r, I, ovf);
           else
 #endif
             tf8::transitionUpF8K<B16, false><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(

@@ -501,7 +501,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       pass16(nullptr, 0);
 #if LF_EF2_TRANS12
       if (ef2tr12::overflowed()) {
-        fprintf(stderr, "warning: ef2trans12 overflowed in msa encoder; retrying with stock transition\n");
+        fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
         ef2tr12::OVF_OFF = true;
         pass16(nullptr, 0);
       }
@@ -521,7 +521,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
 #if LF_EF2_TRANS12
       if (ef2tr12::overflowed()) {
-        fprintf(stderr, "warning: ef2trans12 overflowed in msa encoder; retrying with stock transition\n");
+        fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
         ef2tr12::OVF_OFF = true;
         zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
         msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);
@@ -580,7 +580,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     bool ovf = ef2tr12::overflowed();
     if (split && mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
     if (ovf) {
-      if (mg::RANK == 0) fprintf(stderr, "warning: ef2trans12 overflowed; folding trunk again with stock transition\n");
+      if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
       ef2tr12::OVF_OFF = true;
       if (split) z = shardedTrunkEf2(T, C, passes, seed, opts);
       else {

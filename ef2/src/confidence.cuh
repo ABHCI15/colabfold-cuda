@@ -560,7 +560,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     PAIR16 = false;
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
     if (ef2tr12::overflowed()) {
-      fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
       ef2tr12::OVF_OFF = true;
       if (resid) {
         CK(cudaMemcpyAsync(stack, resid, P * C * 2, cudaMemcpyDefault, STREAM));
@@ -672,7 +672,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     PAIR16 = false;
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
     if (ef2tr12::overflowed()) {
-      fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
       ef2tr12::OVF_OFF = true;
       size_t n = P * C;
       ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(z, p16, n);
@@ -700,6 +700,19 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     else CK(cudaMemcpyAsync(stack, z, P * C * 4, cudaMemcpyDeviceToDevice, STREAM));
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
       trunkBlock(stack, mask, T, C, "confidence/blocks", b);
+#if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+    // The FP32 pair can also take the triangle's half-sum kernel. The
+    // original residual is either parked on the host or still in z.
+    if (ef2tr12::overflowed()) {
+      fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
+      ef2tr12::OVF_OFF = true;
+      CK(cudaMemcpyAsync(stack, tight ? held : z, P * C * sizeof(float),
+                         tight ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, STREAM));
+      tri90::ONES_MASK = mask; tri90::invalidateZeroPlane();
+      for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
+        trunkBlock(stack, mask, T, C, "confidence/blocks", b);
+    }
+#endif
     if (tight) {
       releaseScratch({ "ftri.", "ftr.", "trib." });
       float* back = scratch<float>("cf.back", chunk * C);
