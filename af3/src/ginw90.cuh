@@ -11,11 +11,17 @@ namespace ginw90 {
 // ginw90ManyK take the LayerNorm moments the row-direction goutw90K already wrote, instead of
 // re-deriving them. LF_GIN_VERIFY=1 additionally keeps the reduction, uses it, and compares.
 inline bool ginReaderOn() { static const bool v = getenv("LF_GIN_STATS") && atoi(getenv("LF_GIN_STATS")) != 0; return v; }
+inline bool ginVerifyRequested() { static const bool v = getenv("LF_GIN_VERIFY") && atoi(getenv("LF_GIN_VERIFY")) != 0; return v; }
+// "Not asked for" and "asked for and unavailable" must not be the same answer (KITE, issue 5
+// #8111857578). Returning null for both let a VERIFY run whose counter failed to allocate fall
+// through to the plain reader arm in launchE4_ManyTU: an unverified run that still prints zero
+// mismatches, because nothing ever compared. Asking and failing is fatal instead.
 inline unsigned long long* ginVerifyBuf() {
-  static const bool on = getenv("LF_GIN_VERIFY") && atoi(getenv("LF_GIN_VERIFY")) != 0;
-  if (!on) return nullptr;
+  if (!ginVerifyRequested()) return nullptr;
   if (!lf_stats::VCNT) {
-    if (cudaMalloc(&lf_stats::VCNT, 2 * sizeof(unsigned long long)) != cudaSuccess) { cudaGetLastError(); lf_stats::VCNT = nullptr; return nullptr; }
+    if (cudaMalloc(&lf_stats::VCNT, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+      cudaGetLastError(); lf_stats::VCNT = nullptr; return nullptr;   // asked for and unavailable; the caller must stop
+    }
     cudaMemset(lf_stats::VCNT, 0, 2 * sizeof(unsigned long long));
     lf_stats::armDump();   // rows compared is reported beside the producer counts
   }
@@ -2155,12 +2161,24 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       // tr=false) and then pairAttention2 (column, tr=true), so the row gout's output is exactly
       // what the column gin normalises. The row gin is fed by the triangle update and has no
       // moments to read. ARMED is the producer's whole-plane verdict for THIS pass, so the width
-      // and n must match what it armed; it is cleared on consume, so a pass whose producer never
+      // and n must match what it armed; it is cleared on every pass, so one whose producer never
       // ran cannot inherit a previous pass's true.
       p.statsIn = (ginReaderOn() && tr && lf_stats::SINK && lf_stats::ARMED && lf_stats::ARMED_N == (int)n &&
                    (C == 256 || C == 320)) ? lf_stats::SINK : nullptr;
-      if (tr) { lf_stats::ARMED = false; lf_stats::ARMED_N = 0; }
+      // Cleared on BOTH directions, not only after a read. The row-direction consumer runs
+      // before the row-direction producer, so clearing here makes the latch exactly one
+      // producer/consumer pair long: a column pass reads only what the row producer of its own
+      // block armed, even when that producer is bypassed and never reaches its own clear
+      // (PLUMB, issue 5 #8111879949).
+      lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
       p.vcnt = p.statsIn ? ginVerifyBuf() : nullptr;
+      // Asked for and unavailable is NOT the same as not asked for. Without this the launcher
+      // below would pick the plain reader arm on a null counter and the run would still report
+      // "mismatches 0", having compared nothing (KITE, issue 5 #8111857578). Stop instead.
+      if (p.statsIn && !p.vcnt && ginVerifyRequested()) {
+        fprintf(stderr, "ginw90: LF_GIN_VERIFY=1 but the compare counter could not be allocated; refusing to run the unverified arm\n");
+        lfExit(1);
+      }
       launchE4_ManyTU(C, (unsigned)std::min((t64 + 2) / 3, tri90::smCount()), kvPack != nullptr, p, STREAM);
       return true;
     }

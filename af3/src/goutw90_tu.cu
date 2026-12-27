@@ -120,6 +120,12 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // tiling. Below the cutoff keep the GEMM. The cutoff lives here rather than in pairtrack.cuh so
   // that changing it is a 5-second rebuild of this unit instead of a 29-minute rebuild of all 23.
   if (p.n < 256) return false;
+  // Latch regression hook (KITE, issue 5 #8111893007), debug only: LF_GOUT_SKIP_ROW=k bypasses the
+  // k-th row pass entirely, before either counter, while leaving both neighbouring column passes
+  // eligible. A correct latch then loses exactly the one column plane that followed it: at 600
+  // tokens, 799 arms and 287,640,000 rows compared instead of 800 and 288,000,000.
+  static const int skipRow = getenv("LF_GOUT_SKIP_ROW") ? atoi(getenv("LF_GOUT_SKIP_ROW")) : 0;
+  if (skipRow && p.rowPass) { static int rowSeen = 0; if (++rowSeen == skipRow) return false; }
   // The moment sink (WARP, issue 5 #8106710556): one n x n float2 plane that the producing
   // goutw90K writes and the consuming ginw90ManyK reads. Grown on demand, kept between folds.
   static const int statsOn = getenv("LF_GOUT_STATS") ? atoi(getenv("LF_GOUT_STATS")) : 0;
@@ -142,8 +148,10 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // (PLUMB, issue 5 #8109424830). gp.tiles = (prs / n) * tilesRow, so the pass is one unchunked
   // plane exactly when tiles == n * tilesRow. There is then no schedule under which half a plane
   // carries moments. ARMED is cleared here and set only where a stats kernel actually launches.
+  // Mode 1 arms the ROW pass only -- p.rowPass, not !p.tr. Mode 2 keeps both directions as a
+  // diagnostic; it writes 800 column planes at 600 tokens that no consumer ever reads.
   const bool wholePlane = p.tiles == p.n * p.tilesRow;
-  const bool armStats = statsOn && pw.stats && wholePlane && (statsOn == 2 || !p.tr);
+  const bool armStats = statsOn && pw.stats && wholePlane && (statsOn == 2 || p.rowPass);
   lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
   if (statsOn) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
   // ONE table (KITE, issue 5 #8110975868). `go` forwards the SAME nine shape constants to either

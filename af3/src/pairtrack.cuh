@@ -3951,6 +3951,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gp.ob = nullptr;
             gp.n = n; gp.a0 = (int)r0; gp.tilesRow = (n + 63) / 64;
             gp.tiles = (int)(prs / n) * gp.tilesRow; gp.tr = false;
+            gp.rowPass = !tr;   // the direction, as against gp.tr, which is the layout
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
           }

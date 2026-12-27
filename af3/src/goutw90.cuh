@@ -178,6 +178,12 @@ struct Params {
   float alpha = 1.f;
   // {sum, sum of squares} over C channels, per pair element, in pair-element order. null = none.
   float2* stats = nullptr;
+  // Which of the two grid-attention directions this pass is -- NOT `tr`. `tr` is the output
+  // LAYOUT, and pairtrack sets it false in both passes because trOutWhole has already transposed
+  // g8, so `!tr` is true in the column pass too (PLUMB, issue 5 #8111879949). Only the row pass
+  // may arm the column consumer; `tr` armed both, which paid for 800 plane writes nobody read and
+  // left the latch set after the consumer had cleared it.
+  bool rowPass = false;
 };
 
 // Defined in goutw90_tu.cu, as gout90's tu_launchGout is: the kernel lives in its own translation
