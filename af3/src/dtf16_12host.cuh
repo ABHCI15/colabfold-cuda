@@ -3,6 +3,9 @@
 // Included inside diffusion.cuh when LF_DT_F16_SM12 != 0 && LF_AF3_MAIN_TU && LF_FL90 && !LF_EF2_BUILD.
 #pragma once
 #include "dtf16_12.h"
+#ifndef LF_DT_F16_SM12_MIN_SMS
+#define LF_DT_F16_SM12_MIN_SMS 150   // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
+#endif
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include <climits>
 #include <map>
@@ -31,6 +34,8 @@ inline bool ensureReady() {
 inline bool active() {
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
+  // (a smaller card keeps the cuBLASLt tiles timed for it, and the shapes where cuBLAS splits k: gemm16LtLinear)
+  if (gemm16Sms() < LF_DT_F16_SM12_MIN_SMS) return false;
   if (ptc::f16WeightDropBits(3) != 0) return false;
   if (!fitsSmem(49712u)) return false;
   return true;
