@@ -34,14 +34,16 @@ struct WinS5Params {
 constexpr int WIN6_S1_SMEM    = 32768 + 64;             // sK(16K) + sV(16K) + 2 bars.
 constexpr int WIN6_MULTI_SMEM = 16384 * 2 + 4096 + 64;  // sKV(16K) + sB(16K) + sOut(4K) + 2 bars = 36.1 KiB.
 
-// Wave-quantization-aware balanced-group dispatch for Hopper (smCount = 132 -> 792 slots at 6 CTAs/SM):
+// Wave-quantization-aware balanced-group dispatch for Hopper (smCount = 132 -> M = 792 slots at 6 CTAs/SM):
 //   - sChunk = 1 (atomAttWin6S1NoSpillK) when S=1 fits in <= 1 wave at 5 CTAs/SM (L <= 260 at ns=5).
-//   - Balanced sChunk for G in {1, 2, 3} groups: [1,2,2,3,5,5,5] on Bench7 ns=5 and balanced on ns=2..16.
+//   - For G=2 (3+2) vs G=1 (5) at B = 2*subsets blocks, queued 2-sample tail blocks fit behind a 2-sample
+//     wave iff 2B - M <= M - B <=> B <= (2/3)M = 4*smCount (528 on H100), so G=1 activates strictly above
+//     4*smCount: [1,2,2,3,3,5,5] on Bench7 ns=5 and balanced on ns=2..16.
 inline int chooseAtomWin6SChunk(int subsets, int ns, int smCount) {
   if (ns <= 1) return 1;
   const int pairs = 2 * subsets, slots5 = 5 * smCount, slots6 = 6 * smCount;
   if (pairs * ns <= slots5) return 1;
-  if ((pairs >= (slots6 * 5) / 9 && pairs <= slots6) || pairs >= (slots6 * 5) / 3)
+  if ((pairs > 4 * smCount && pairs <= slots6) || pairs >= (slots6 * 5) / 3)
     return ns <= 8 ? ns : (ns + 1) / 2;
   if (pairs >= (slots6 * 4) / 9) { int c = (ns + 1) / 2; return c > 2 ? c : 2; }
   { int c = (ns + 2) / 3; return c > 2 ? c : 2; }
