@@ -2935,8 +2935,9 @@ inline std::map<std::string, CovSite>& covSites() {
   return m;
 }
 inline bool covOn() { return !covSites().empty(); }
+inline bool covActive() { return lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && covOn(); }
 inline bool covHas(const char* site, int b, int K) {
-  if (b < 0 || !covOn()) return false;
+  if (b < 0 || !covActive()) return false;
   auto it = covSites().find(site + std::to_string(b)); return it != covSites().end() && it->second.K == K;
 }
 inline int covTrim(const char* site, int b, int K, int tr) { return !covOn() || covHas(site, b, K) ? tr : 0; }      // (the trim a pack may use)
