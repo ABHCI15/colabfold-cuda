@@ -862,6 +862,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
   if (getenv("AF2_TEST_NO_GRAPH")) graphs = false;
 #endif
+  // the kinds of mask a pass was recorded with: rest() leaves out what they make idle, so a pass of another kind runs eagerly (CODEX)
+  auto maskKinds = [&] { return (t.msaOnes ? 1 : 0) | (t.extraOnes ? 2 : 0) | (t.extraZeros ? 4 : 0); };
+  int graphKinds = -1;
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -874,6 +877,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
       CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      graphKinds = maskKinds();
       rest(false, 1);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
       replayEndsIn = SCRIBBLE_LAST;
@@ -1032,7 +1036,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     embed(t, pass, prevRow, prevPair, prevPos);
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
-    if (!graphs || tight || pass <= capturePass) {
+    if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)

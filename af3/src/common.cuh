@@ -2456,13 +2456,10 @@ inline int ccOf() {
 // into, whatever the card reports.
 static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 inline bool m8Runnable() {
-  static const bool on = [] {
-    // (this build's code is for a card newer than the one it is running on - a compute_70 image on an Ampere SM,
-    // where m8n8k4 does not exist - so the m8 arm is not dispatchable whatever the card reports)
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
-    if (a.ptxVersion >= 75) return false;
-    return ccOf() < 80;     // (a Turing card runs a Volta image as it is, m8n8k4 and that image's shared memory with it - CODEX)
-  }();
+  // (the loaded code alone decides, whatever the card: a Volta image runs as it is on a Turing card, and its PTX is
+  // compiled for a newer one with that branch already taken - m8n8k4 is legal from sm_70 on, slow past it. A card test
+  // here gave those kernels the other branch's shared memory and weight layout - CODEX)
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK)); return a.ptxVersion < 75; }();
   return on;
 }
 
@@ -3572,6 +3569,9 @@ inline void forgetEntries(const std::vector<std::string>& names) {
     }
     WF.erase(k); WLEN.erase(k); IDEV.erase(k); WH_AT.erase(k);
   }
+  // an input that brought its own weights was the only file open: the packs made from them are kept by address, and the
+  // next input's weights may be given the same one (CODEX). With --weights those stay, and so do their packs
+  if (M.segs.empty()) forgetDerivedWeights();
 }
 inline const float* Fdev(const std::string& k) {     // non-weight float inputs (batch fields)
   return W(k);
@@ -3613,8 +3613,8 @@ inline void scanZeroWeights(int seg) {
 #if LF_DEAD_SKIP
   for (auto it = ZERO_WEIGHTS.begin(); it != ZERO_WEIGHTS.end();) {     // (an unloaded segment's answers)
     auto e = M.index.find(it->first);
-    if (e == M.index.end() || e->second.seg != it->second) it = ZERO_WEIGHTS.erase(it); else ++it;
-  }
+    if (e == M.index.end() || e->second.seg != it->second || it->second == seg) it = ZERO_WEIGHTS.erase(it); else ++it;
+  }     // (and this segment's own: its number is given again to the next input's weights - CODEX)
   auto endsWith = [](const std::string& s, const char* suf) {
     size_t n = strlen(suf);
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
