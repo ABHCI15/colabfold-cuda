@@ -2868,6 +2868,18 @@ inline uint8_t pTrim16Bits(int n) {
   static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 6;
   return pTrim16On(n) ? (uint8_t)t : 0u;
 }
+// (#1174v2, ChatGPT 1-FMA exact-zero/symmetric-endpoint s8 bit-trimming for 8a2 tci8 contraction):
+// T=2^t (t=2/3/4 -> 6/5/4-bit s8), A=256-2T, B=1536-A/2, OR disjoint (dS>>(4*m))&[0..T-1] into B,
+// single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609); AF3_I8_TRIM=0 off.
+inline int i8TrimMode() {
+  if (!lfmath::allowApprox2()) return 0;
+  static const int m = [] {
+    const char* e = getenv("AF3_I8_TRIM");
+    int v = e ? atoi(e) : 3;
+    return (v == 2 || v == 3 || v == 4) ? v : 0;
+  }();
+  return m;
+}
 // LNTRIM16 (#1150: claude's pricing form, Fable's retest and switch; level 2, 16-bit pair stack only): the layer-norm rows and SwiGLU rows
 // that the pair kernels hand to their f16 products as the A operand keep 10 - T mantissa bits. Products and sums are unchanged f16 x f16;
 // fewer one-bits in the operand at the power cap. Form: TRUNCATION in magnitude (one AND a word: NaN stays NaN, Inf stays Inf, nothing

@@ -5816,7 +5816,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8(const __grid_con
 // ---- (#544, Gemini/ChatGPT) HACC + zero-reload fy + 4x m64n128k32 Win form of toutgTin90K8 ----
 // Strictly gated on allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && L >= AF3_TT8_MIN (default 192; AF3_TT8_HACC=0 off).
 // Cuts QGMMA count in half (48 -> 24, all full N=128 f16-accum) and eliminates all 8 ldmatrix.x4 reloads of sP.
-template <int PROD_MODE = 0>
+template <int PROD_MODE = 0, int I8T = 0>
 __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -6115,8 +6115,14 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_co
       dS ^= dS >> 15; dS *= 0x2C1B3C6Du; dS ^= dS >> 12; dS *= 0x297A2D39u; dS ^= dS >> 15;
 #pragma unroll
       for (int m = 0; m < 4; ++m) {
-        const uint32_t u = ((dS * (0x9E3779B1u + 0x3C6EF372u * (uint32_t)m)) & 0x03ff03ffu) | 0x64006400u;
-        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(dK[m]) : "r"(u), "r"(0x142b142bu), "r"(0xd800d800u));
+        if constexpr (I8T > 0) {
+          constexpr uint32_t kNM = I8T == 2 ? 0x00030003u : (I8T == 3 ? 0x00070007u : 0x000f000fu);
+          constexpr uint32_t kBS = I8T == 2 ? 0x65846584u : (I8T == 3 ? 0x65886588u : 0x65906590u);
+          dK[m] = ((dS >> (4 * m)) & kNM) | kBS;
+        } else {
+          const uint32_t u = ((dS * (0x9E3779B1u + 0x3C6EF372u * (uint32_t)m)) & 0x03ff03ffu) | 0x64006400u;
+          asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(dK[m]) : "r"(u), "r"(0x142b142bu), "r"(0xd800d800u));
+        }
       }
     }
 
@@ -6152,8 +6158,13 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_co
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
         asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hs));
         asm("fma.rn.sat.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(tv), "r"(0x38003800u));      // .5 + code / 252.875, clamped
-        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(0x5be75be7u), "r"(dc));              // code + d, fine near zero
-        asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(0x66006600u));                          // 1536 + rounded: the low byte
+        if constexpr (I8T > 0) {
+          constexpr uint32_t kSL = I8T == 2 ? 0x5bc05bc0u : (I8T == 3 ? 0x5b805b80u : 0x5b005b00u);
+          asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(kSL), "r"(dc));
+        } else {
+          asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(0x5be75be7u), "r"(dc));              // code + d, fine near zero
+          asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(0x66006600u));                          // 1536 + rounded: the low byte
+        }
         return r;
       };
       if constexpr (I8) {
@@ -6162,7 +6173,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_co
           const uint32_t hs = sHs[16 * pc + 4 * m + q];
           const uint32_t rA = gateI8H(hacc[2 * m], hacc[2 * (m + 4)], hs, dK[m]);
           const uint32_t rB = gateI8H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hs, dK[m ^ 1]);
-          wAB[m] = __byte_perm(rA, rB, 0x6420u);
+          wAB[m] = (I8T > 0) ? (__byte_perm(rA, rB, 0x6420u) & (I8T == 2 ? 0xfcfcfcfcu : (I8T == 3 ? 0xf8f8f8f8u : 0xf0f0f0f0u))) : __byte_perm(rA, rB, 0x6420u);
         }
       } else {
 #pragma unroll
@@ -6288,8 +6299,18 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
     PROD_P8.i8Able = true;
     if (PROD_P8.mode == 3) {
       static LF_TLS bool attrHP3 = false;
-      if (!attrHP3) { smemAttrNamed(toutgTin90K8H<3>, (size_t)LayTT8::SMEM_I8, "tout90::toutgTin90K8H<3>"); attrHP3 = true; }
-      trunkPdlLaunch<1>(toutgTin90K8H<3>, gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
+      if (!attrHP3) {
+        smemAttrNamed((toutgTin90K8H<3>),    (size_t)LayTT8::SMEM_I8, "tout90::toutgTin90K8H<3>");
+        smemAttrNamed((toutgTin90K8H<3, 2>), (size_t)LayTT8::SMEM_I8, "tout90::toutgTin90K8H<3,T2>");
+        smemAttrNamed((toutgTin90K8H<3, 3>), (size_t)LayTT8::SMEM_I8, "tout90::toutgTin90K8H<3,T3>");
+        smemAttrNamed((toutgTin90K8H<3, 4>), (size_t)LayTT8::SMEM_I8, "tout90::toutgTin90K8H<3,T4>");
+        attrHP3 = true;
+      }
+      const int i8t = i8TrimMode();
+      if      (i8t == 4) trunkPdlLaunch<1>((toutgTin90K8H<3, 4>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
+      else if (i8t == 3) trunkPdlLaunch<1>((toutgTin90K8H<3, 3>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
+      else if (i8t == 2) trunkPdlLaunch<1>((toutgTin90K8H<3, 2>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
+      else               trunkPdlLaunch<1>((toutgTin90K8H<3>),    gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
       PROD_P8.ran = true;
     } else if (PROD_P8.mode == 2) {
       static LF_TLS bool attrHP2 = false;

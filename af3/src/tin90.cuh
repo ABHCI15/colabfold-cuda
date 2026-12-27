@@ -187,7 +187,7 @@ struct ParamsI8 : Params {};   // (a tag; the two pointers travel in gamma and b
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false, bool HALF_G = false, bool E8 = false, bool PTRIM = false, bool LNTR = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false, bool HALF_G = false, bool E8 = false, bool PTRIM = false, bool LNTR = false, int I8T = 0>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -823,8 +823,13 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
               asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hs));
               asm("fma.rn.sat.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(t), "r"(0x38003800u));      // .5 + code / 252.875, clamped
-              asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(0x5be75be7u), "r"(dc));              // code + d, fine near zero
-              asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(0x66006600u));                          // 1536 + rounded: the low byte
+              if constexpr (I8T > 0) {
+                constexpr uint32_t kSL = I8T == 2 ? 0x5bc05bc0u : (I8T == 3 ? 0x5b805b80u : 0x5b005b00u);
+                asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(kSL), "r"(dc));
+              } else {
+                asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(0x5be75be7u), "r"(dc));              // code + d, fine near zero
+                asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(0x66006600u));                          // 1536 + rounded: the low byte
+              }
               return r;
             };
             if constexpr (I8) {
@@ -833,7 +838,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
                 const uint32_t hs = sHs[16 * pc + 4 * m + q];
                 const uint32_t rA = gateI8H(acc[2 * m],     acc[2 * (m + 4)], hs, dK[m]);
                 const uint32_t rB = gateI8H(acc[2 * m + 1], acc[2 * (m + 4) + 1], hs, dK[m ^ 1]);
-                wAB[m] = __byte_perm(rA, rB, 0x6420u);
+                wAB[m] = (I8T > 0) ? (__byte_perm(rA, rB, 0x6420u) & (I8T == 2 ? 0xfcfcfcfcu : (I8T == 3 ? 0xf8f8f8f8u : 0xf0f0f0f0u))) : __byte_perm(rA, rB, 0x6420u);
               }
             } else {
 #pragma unroll
@@ -893,8 +898,14 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       dS ^= dS >> 15; dS *= 0x2C1B3C6Du; dS ^= dS >> 12; dS *= 0x297A2D39u; dS ^= dS >> 15;
 #pragma unroll
       for (int m = 0; m < 4; ++m) {
-        const uint32_t u = ((dS * (0x9E3779B1u + 0x3C6EF372u * (uint32_t)m)) & 0x03ff03ffu) | 0x64006400u;
-        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(dK[m]) : "r"(u), "r"(0x142b142bu), "r"(0xd800d800u));
+        if constexpr (I8T > 0) {
+          constexpr uint32_t kNM = I8T == 2 ? 0x00030003u : (I8T == 3 ? 0x00070007u : 0x000f000fu);
+          constexpr uint32_t kBS = I8T == 2 ? 0x65846584u : (I8T == 3 ? 0x65886588u : 0x65906590u);
+          dK[m] = ((dS >> (4 * m)) & kNM) | kBS;
+        } else {
+          const uint32_t u = ((dS * (0x9E3779B1u + 0x3C6EF372u * (uint32_t)m)) & 0x03ff03ffu) | 0x64006400u;
+          asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(dK[m]) : "r"(u), "r"(0x142b142bu), "r"(0xd800d800u));
+        }
       }
           }
 #pragma unroll
@@ -1888,10 +1899,23 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
           static_assert(SMI <= 232448, "tin90 int8 planes shared memory");
           ParamsI8 pi{};
           static_cast<Params&>(pi) = p; pi.gamma = I8OUT.a; pi.beta = I8OUT.b;
-          auto k = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true>;
+          auto k0 = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true, false, false, 0>;
+          auto k2 = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true, false, false, 2>;
+          auto k3 = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true, false, false, 3>;
+          auto k4 = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true, false, false, 4>;
           static LF_TLS bool readyI8 = false;
-          if (!readyI8) { smemAttrNamed(k, (size_t)SMI, "tin90K<3wg,e8,hacc,i8>"); readyI8 = true; }
-          trunkPdlLaunch<0>(k, dim3(grid), dim3(384), (size_t)SMI, pi);
+          if (!readyI8) {
+            smemAttrNamed(k0, (size_t)SMI, "tin90K<3wg,e8,hacc,i8>");
+            smemAttrNamed(k2, (size_t)SMI, "tin90K<3wg,e8,hacc,i8,T2>");
+            smemAttrNamed(k3, (size_t)SMI, "tin90K<3wg,e8,hacc,i8,T3>");
+            smemAttrNamed(k4, (size_t)SMI, "tin90K<3wg,e8,hacc,i8,T4>");
+            readyI8 = true;
+          }
+          const int i8t = i8TrimMode();
+          if      (i8t == 4) trunkPdlLaunch<0>(k4, dim3(grid), dim3(384), (size_t)SMI, pi);
+          else if (i8t == 3) trunkPdlLaunch<0>(k3, dim3(grid), dim3(384), (size_t)SMI, pi);
+          else if (i8t == 2) trunkPdlLaunch<0>(k2, dim3(grid), dim3(384), (size_t)SMI, pi);
+          else               trunkPdlLaunch<0>(k0, dim3(grid), dim3(384), (size_t)SMI, pi);
           I8OUT.ran = true;
           return true;
         }

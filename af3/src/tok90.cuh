@@ -9553,12 +9553,14 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       __syncwarp();
       if (lane == 0) barArrive(bEmpty + bBar);
     }
-    if constexpr (LAST_M == 1) {
+    if constexpr (LAST_M == 1 || LAST_M == 2) {
+      if (LAST_M == 1 || t == tiles - 1) {
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
-        const int jg = t * BK + nb * 8 + tig * 2;
-        if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-        if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+        for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+          const int jg = t * BK + nb * 8 + tig * 2;
+          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+        }
       }
     }
   };
@@ -9826,7 +9828,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       }
       return;
     }
-    if constexpr (decltype(lastTag)::value == 0) {
+    if constexpr (decltype(lastTag)::value != 1) {
       uint32_t S0[keys / 4], S1[keys / 4];
       barWait(kvFull + kSlot, kPh);
       if constexpr (BS) {
@@ -9877,10 +9879,16 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     }
   };
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+  if constexpr (LAST_W == 64 && !C468) {
 #pragma unroll 1
-  for (int t = 1; t < tiles - 1; ++t)
-    doStep(t, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-  doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+    for (int t = 1; t < tiles; ++t)
+      doStep(t, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
+  } else {
+#pragma unroll 1
+    for (int t = 1; t < tiles - 1; ++t)
+      doStep(t, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+  }
 
   if constexpr (BS) asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
   else asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
