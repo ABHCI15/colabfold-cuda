@@ -271,6 +271,7 @@ static int run(int argc, char** argv) {
   esm2::PersistW16Scope weightCache(esm2Model);
   for (size_t first = 0; first < records.size(); ) {
     auto& r = records[first];
+    if (esm2Model) esm2::admitW16(true);          // (a group that gave the expanded weights up for its buffers does not make them again)
     const int chains = esm2Model && layer > 0 ? esm2Group(records, first, width) : 1;
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
     const int n = (int)r.sequence.size();
@@ -282,6 +283,7 @@ static int run(int argc, char** argv) {
       tokens.push_back(2);
     }
     first += chains;
+    if (esm2Model && first >= records.size()) esm2::admitW16(false);      // (the last group: nothing after it would read them)
     int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;

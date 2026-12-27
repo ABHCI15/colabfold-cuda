@@ -1671,7 +1671,7 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
     GK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     cudaFuncAttributes fa;
     GK(cudaFuncGetAttributes(&fa, bwdBf<D, DKV, QT, false, CR>));
-    clusters = (major == 9 || major == 10) && fa.binaryVersion >= 90 && !narrow;
+    clusters = (major == 9 || major == 10) && fa.ptxVersion >= 90 && !narrow;
     if (clusters)
       for (auto f : {bwdBf<D, DKV, QT, true, CR>, bwdBf<D, DKV, QT, false, CR>}) {
         GK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemC));

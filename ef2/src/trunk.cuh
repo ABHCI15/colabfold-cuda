@@ -857,7 +857,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         transitionUpSK<256, 4, 2, B16, B16><<<(unsigned)((r + 63) / 64), 256, smemU, STREAM>>>(
           reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
 #if LF_EF2_UP2
-      } else if (ccOf() == 80 && I % 32 == 0) {
+      } else if (ccOf() == 80 && bf16Kernels() && I % 32 == 0) {
         static bool attr2 = false;
         if (!attr2) { smemAttr((ef2TransitionUp2K), (int)smem); attr2 = true; }
         ef2TransitionUp2K<<<(unsigned)((r + R - 1) / R), 32 * 4, smem, STREAM>>>(

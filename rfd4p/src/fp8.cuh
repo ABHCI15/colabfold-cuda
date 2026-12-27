@@ -27,7 +27,7 @@ inline bool transitionFp8() {
   if (fp8Tensor()) return true;
   static const bool forced = [] {
     const char* e = getenv("LF_FORCE_RFD4P_FP8");
-    return e && e[0] && strcmp(e, "0") != 0 && ccOf() >= 89;
+    return e && e[0] && strcmp(e, "0") != 0 && ccOf() >= 89 && loadedArch() >= 89;
   }();
   return forced && !proc().noFp8 && !proc().f32;
 }     // (--no-fp8: off with every other FP8 form; LF_FORCE_RFD4P_FP8=1 enables testing on Hopper)

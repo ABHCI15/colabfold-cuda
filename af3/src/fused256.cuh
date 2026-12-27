@@ -1813,7 +1813,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 #if LF_AF3_OUT32 && !LF_REG_STAGES
   if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && NCO == 16 &&
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
-    if (PAIR16 && !ob && !wtIn && Wout && ccOf() == 80) {
+    if (PAIR16 && !ob && !wtIn && Wout && ccOf() == 80 && bf16Kernels()) {
       constexpr int MB_VST = (C <= 128) ? 4 : (C == 256) ? 3 : 2;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
       const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;

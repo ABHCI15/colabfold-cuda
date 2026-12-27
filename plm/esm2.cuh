@@ -304,6 +304,12 @@ struct PersistW16Scope {
 #else
 struct PersistW16Scope { explicit PersistW16Scope(bool = true) {} };
 #endif
+// whether a matrix expanded from here on may be kept (those kept already are used either way)
+inline void admitW16(bool on) {
+#if LF_PLM_PERSIST_W16_CACHE
+  if (w16Cache().enabled) w16Cache().admit = on;
+#endif
+}
 
 // A later, longer group must be able to reclaim the optional cache before a mandatory buffer fails.
 // Only use the nonfatal/retry path when there is cache storage to reclaim, and never during capture.
@@ -457,9 +463,6 @@ inline const float* qkvBias(int layer, int C) {
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
                        const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
   const int N = n + 2, R = N * chains, C = t.C;
-#if LF_PLM_PERSIST_W16_CACHE
-  if (w16Cache().enabled) w16Cache().admit = true;
-#endif
   float* x = cacheScratch<float>("esm2.x", (size_t)R * C);
   float* xn = cacheScratch<float>("esm2.xn", (size_t)R * C);
   float* qkv = cacheScratch<float>("esm2.qkv", (size_t)R * 3 * C);

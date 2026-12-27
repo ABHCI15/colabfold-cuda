@@ -13,7 +13,7 @@
 // The small-pair kernels in warp sets (triInSK, gridInSK, triOutSK, gridOutSK, fusedTransitionSK, triOutWK,
 // transitionUpSK) and gridOutPK were measured on an A100 only, and on another card they would have replaced kernels
 // that were tuned there (an RTX PRO 6000's 16-warp forms, an L4's, a B200's): taken only on compute capability 8.0.
-inline bool smallSetsCard() { return ccOf() == 80; }
+inline bool smallSetsCard() { return ccOf() == 80 && bf16Kernels(); }     // (not a T4's build run on an A100)
 #include "flash.cuh"
 #include <cuda_bf16.h>
 

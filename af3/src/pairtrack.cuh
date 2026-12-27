@@ -1831,7 +1831,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     static const bool tri64Wide = true;
     bool wide = !biased && HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
                             (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89) ||
-                             (LF_TRI64_WIDE_SM80 && (ccOf() == 80 || ccOf() == 86) && !(into(pair) == pair && tri64e::on(C, HW, biased, n, cs)))))) && fitsSmem(wideTriFitsSmem(C));
+                             (LF_TRI64_WIDE_SM80 && bf16Kernels() && (ccOf() == 80 || ccOf() == 86) && !(into(pair) == pair && tri64e::on(C, HW, biased, n, cs)))))) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
@@ -2503,7 +2503,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
             B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
 #if LF_AF3_UP2
             if constexpr (CC == 256 && WU == 8 && NC == 32 && XR == 1) {
-              if (ccOf() == 80 && (I & 31) == 0) {
+              if (ccOf() == 80 && bf16Kernels() && (I & 31) == 0) {
                 constexpr size_t smem2 = transitionUpSmem<256, 4, 32, 1, 2>();
                 static_assert(smem2 == smem, "MT=2 row footprint matches 8-warp smem");
                 static LF_TLS bool attr2 = false;

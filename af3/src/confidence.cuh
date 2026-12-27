@@ -1265,7 +1265,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
       CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-      return (maj == 9) ? sms : 0;
+      return maj == 9 && hopperKernels() ? sms : 0;      // (the kernel is in a Hopper card's own build alone)
     }();
     const bool usePaeFused = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
                              lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers && !tmRna &&
