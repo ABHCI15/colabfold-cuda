@@ -2561,6 +2561,161 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+
+// Weight-resident 192-column FP8 ZeroY SwiGLU (K=768, Hd=1536, 16 strips x (sms/16) CTAs = 128 CTAs on 132-SM H100).
+// Holds all 6 W panels (144 KiB) resident in SMEM + 3 private 2-slot X rings (48 KiB) + 18 mbarriers = 196,864 B (192.25 KiB).
+// Exact FP32 WGMMA accumulation, K-chunk order, and SwiGLU epilogue matching upSwigluE8ZeroYPersistK: 0-ULP bit-identical.
+__global__ void __launch_bounds__(512, 1)
+upSwigluE8WResK(const __grid_constant__ CtParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BN = 192, BK = 128, NCH = 6, NS = 2, UPV = NCH / NS;
+  constexpr int BB = BN * BK, XB = 64 * BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + NCH * BB;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(sX + 3 * NS * XB);
+  uint64_t* xfull = wfull + NCH;
+  uint64_t* xempty = xfull + 3 * NS;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int sn = (int)blockIdx.x & 15, sj = (int)blockIdx.x >> 4, per = (int)gridDim.x >> 4;
+  const int U = (p.T + 63) >> 6, ring = 3 * per;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) { mbar_init(wfull + s, 1); }
+#pragma unroll
+    for (int s = 0; s < 3 * NS; ++s) { mbar_init(xfull + s, 1); mbar_init(xempty + s, 1); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 3) {
+    setmaxnreg_dec<32>();
+    if (lane != 0 || wiw == 3) return;
+    const int w = wiw;
+    const bool any = sj < U;
+    const int u0 = sj + w * per;
+    if (any) {
+      mbar_expect(wfull + w, BB);
+      tma_load_2d(sW + w * BB, &p.tmW, wfull + w, w * BK, BN * sn);
+    }
+    PDL_WAIT();
+    if (w == 0) { PDL_TRIGGER(); }
+    if (any && u0 >= U) {
+      mbar_expect(wfull + w + 3, BB);
+      tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, BN * sn);
+    }
+    uint64_t* xf = xfull + NS * w;
+    uint64_t* xe = xempty + NS * w;
+    uint8_t* xs = sX + NS * w * XB;
+    uint32_t use0 = 0;
+    for (int u = u0; u < U; u += ring, use0 += UPV) {
+      const int r0 = 64 * u;
+#pragma unroll
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int sl = ch & 1;
+        const uint32_t n = use0 + (uint32_t)(ch >> 1);
+        if (ch == 2 && u == u0) {
+          mbar_expect(wfull + w + 3, BB);
+          tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, BN * sn);
+        }
+        if (n > 0u) { mbar_wait(xe + sl, (n - 1u) & 1u); }
+        mbar_expect(xf + sl, XB);
+        tma_load_2d(xs + sl * XB, &p.tmX, xf + sl, ch * BK, r0);
+      }
+    }
+    return;
+  }
+
+  setmaxnreg_inc<160>();
+  if (sj + wg * per >= U) return;
+  const uint32_t sX_u = smem_u32(sX) + (uint32_t)(wg * NS * XB), sW_u = smem_u32(sW);
+  uint64_t* xf = xfull + NS * wg;
+  uint64_t* xe = xempty + NS * wg;
+  uint32_t use0 = 0;
+  const float hSc = 0.5f * p.scIn, sc2 = p.scIn * p.scIn * p.scOut * 0.5f;
+  auto sv = [&](float x, float v) -> float { return fmaf(x, tanhf_(x * hSc), x) * v * sc2; };
+  uint8_t* out8 = reinterpret_cast<uint8_t*>(p.out);
+  const int outN0 = (BN * sn) >> 1;
+  const int myBar = 1 + wg;
+  const bool rel = (wiw == 0 && lane == 0);
+  if (wg != 0) pp_bar_sync(myBar, 256);
+  for (int ub = sj; ub + wg * per < U; ub += ring, use0 += UPV) {
+    const int na = 1 + (ub + per < U ? 1 : 0) + (ub + 2 * per < U ? 1 : 0);
+    const bool pp = na > 1, lastWg = (wg + 1 == na);
+    const bool hasNext = (ub + wg * per + ring) < U;
+    const bool next0 = (ub + ring) < U;
+    const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
+    const int un = ub + wg * per;
+    float acc[96];
+    auto runChunk = [&](auto tag) {
+      constexpr int CH = decltype(tag)::value, SL = CH & 1;
+      if (ub == sj) mbar_wait(wfull + CH, 0u);
+      mbar_wait(xf + SL, (use0 + (uint32_t)(CH >> 1)) & 1u);
+      const uint64_t da = desc_sw128(sX_u + (uint32_t)(SL * XB)), db = desc_sw128(sW_u + (uint32_t)(CH * BB));
+      wgmma_fence();
+      if constexpr (CH == 0) { wgmma_ss_n192k32_e4m3<0>(acc, da, db); }
+      else                   { wgmma_ss_n192k32_e4m3<1>(acc, da, db); }
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 2ull, db + 2ull);
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 4ull, db + 4ull);
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    // Pair 0 (ch 0, 1)
+    runChunk(std::integral_constant<int, 0>{});
+    runChunk(std::integral_constant<int, 1>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    if (pp) pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    if (pp) pp_bar_sync(myBar, 256);
+    // Pair 1 (ch 2, 3)
+    runChunk(std::integral_constant<int, 2>{});
+    runChunk(std::integral_constant<int, 3>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    if (pp) pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    if (pp) pp_bar_sync(myBar, 256);
+    // Pair 2 (ch 4, 5) + ZeroY epilogue overlapped with other WGs' WGMMA
+    runChunk(std::integral_constant<int, 4>{});
+    runChunk(std::integral_constant<int, 5>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    if (!lastWg || next0) pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
+    auto storeRow = [&](int row, int o) {
+      if (row >= p.T) return;
+      uint8_t* dst = out8 + (size_t)row * p.Hd + outN0;
+      uint16_t p0 = pack_e4m3x2(sv(acc[0+o],  acc[4+o]),  sv(acc[0+o+1],  acc[4+o+1]));
+      uint16_t p1 = pack_e4m3x2(sv(acc[8+o],  acc[12+o]), sv(acc[8+o+1],  acc[12+o+1]));
+      uint16_t p2 = pack_e4m3x2(sv(acc[16+o], acc[20+o]), sv(acc[16+o+1], acc[20+o+1]));
+      uint16_t p3 = pack_e4m3x2(sv(acc[24+o], acc[28+o]), sv(acc[24+o+1], acc[28+o+1]));
+      uint16_t q0 = pack_e4m3x2(sv(acc[32+o], acc[36+o]), sv(acc[32+o+1], acc[36+o+1]));
+      uint16_t q1 = pack_e4m3x2(sv(acc[40+o], acc[44+o]), sv(acc[40+o+1], acc[44+o+1]));
+      uint16_t q2 = pack_e4m3x2(sv(acc[48+o], acc[52+o]), sv(acc[48+o+1], acc[52+o+1]));
+      uint16_t q3 = pack_e4m3x2(sv(acc[56+o], acc[60+o]), sv(acc[56+o+1], acc[60+o+1]));
+      *reinterpret_cast<uint4*>(dst + tig * 16) = make_uint4(
+          (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+          (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+      uint16_t t0 = pack_e4m3x2(sv(acc[64+o], acc[68+o]), sv(acc[64+o+1], acc[68+o+1]));
+      uint16_t t1 = pack_e4m3x2(sv(acc[72+o], acc[76+o]), sv(acc[72+o+1], acc[76+o+1]));
+      uint16_t t2 = pack_e4m3x2(sv(acc[80+o], acc[84+o]), sv(acc[80+o+1], acc[84+o+1]));
+      uint16_t t3 = pack_e4m3x2(sv(acc[88+o], acc[92+o]), sv(acc[88+o+1], acc[92+o+1]));
+      *reinterpret_cast<uint2*>(dst + 64 + tig * 8) = make_uint2(
+          (uint32_t)t0 | ((uint32_t)t1 << 16), (uint32_t)t2 | ((uint32_t)t3 << 16));
+    };
+    storeRow(r0, 0);
+    storeRow(r1, 2);
+    if (hasNext) pp_bar_sync(myBar, 256);
+  }
+#endif
+}
 // Persistent 4-stage 3-WG 192x256 FP8 ZeroY SwiGLU (384 thr, __launch_bounds__(384,1), m64n256k32.f32.e4m3.e4m3, PERM64 2x STG.128, PDL weight preload).
 // Cuts nTiles 16 -> 12 (-25% X bandwidth, 108/114 CTAs, exact 100% SHA-256 bit-identical to upSwigluE8ZeroYPersistK).
 template <int KFIX = 768, bool PP = true>
@@ -4136,6 +4291,14 @@ inline int oneWaveE8(int T, int K, int Hd) {
   if (T > 1536 && (T + 255) / 256 * 16 <= sms) return 256;
   return 0;
 }
+#ifndef LF_UP_E8_WRES
+#define LF_UP_E8_WRES 1
+#endif
+inline bool wResE8Takes(int T, int K, int Hd) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_UP_E8_WRES && K == 768 && Hd == 1536 && sms >= 112 && !oneWaveE8(T, K, Hd) &&
+         ((T + 191) / 192) * 16 > sms && T > (sms / 16) * 256;
+}
 #if !defined(LF_UPSWIGLU90_TU)
 inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -4159,7 +4322,7 @@ inline bool useCtF16(int T, int K, int Hd) {
 inline bool useCtE8(int T, int K, int Hd) {
   const bool on = fp8Denoiser();
   static const int minPct = 75;
-  return on && (oneWaveE8(T, K, Hd) || (T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct)));
+  return on && (oneWaveE8(T, K, Hd) || wResE8Takes(T, K, Hd) || (T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct)));
 }
 #endif
 inline bool ctF16ZyOn() {
@@ -4201,7 +4364,7 @@ inline const half* packUpW16Ct(const half* w, int K, int Hd) {
 }
 inline bool useE8_128x256(int T, int K, int Hd) {
   static const int on = 1;
-  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
+  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd) || wResE8Takes(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int m128 = (T + 127) / 128, m192 = (T + 191) / 192;
@@ -4213,7 +4376,7 @@ inline bool useE8_128x256(int T, int K, int Hd) {
 inline bool useE8_192x256(int T, int K, int Hd) {
   static const int on = 1;
   static const int tie = 0;
-  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
+  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd) || wResE8Takes(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int mTiles = (T + 191) / 192;
@@ -4544,9 +4707,20 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
     static LF_TLS bool attrZy0 = false, attrZy768 = false, attrP0 = false, attrP768 = false;
     CtParams p{};
     makeMap2D128(&p.tmW, w8, 2 * Hd, K, 192, 128);
+    p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = scIn; p.scOut = scOut;
+    if (wResE8Takes(T, K, Hd)) {
+      constexpr int smemW = 6 * 192 * 128 + 6 * 64 * 128 + 256;
+      static_assert(smemW == 196864 && smemW <= 232448, "upSwigluE8WResK smem");
+      makeMap2D128(&p.tmX, x8, T, K, 64, 128);
+      const int per = sms / 16;
+      static LF_TLS bool attrWres = false;
+      if (!attrWres) { CK(cudaFuncSetAttribute(upSwigluE8WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW)); attrWres = true; }
+      if (usePdl) pdlLaunch(upSwigluE8WResK, dim3((unsigned)(per * 16)), dim3(512), smemW, p);
+      else        upSwigluE8WResK<<<(unsigned)(per * 16), 512, smemW, STREAM>>>(p);
+      return;
+    }
     makeMap2D128(&p.tmX, x8, T, K, 192, 128);
     static const int upPreW = 1;
-    p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = scIn; p.scOut = scOut;
     if (const int bm = oneWaveE8(T, K, Hd)) {
       p.preW = upPreW; p.mTiles = (T + bm - 1) / bm;
       makeMap2D128(&p.tmX, x8, T, K, bm, 128);

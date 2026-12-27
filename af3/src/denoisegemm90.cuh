@@ -6662,10 +6662,16 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
 #ifndef LF_ZY16_QKV90
 #define LF_ZY16_QKV90 1
 #endif
+// (the QKV product from 2,049 rows: every weight stays in shared memory, 128 blocks on an H100 - zy8::qkvAllE8WResZyK, #790)
+#ifndef LF_QKV_E8_WRES
+#define LF_QKV_E8_WRES 1
+#endif
 inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_ZY8_90 && LF_ZY8_QKV90 && sms >= 128 && fp8Denoiser() && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) &&
-         M >= 64 && ((M + 255) / 256) * 16 <= sms;
+  if (!LF_ZY8_90 || !LF_ZY8_QKV90 || !fp8Denoiser() || !hopperKernels() || N != 3072 || K != 768 || ((uintptr_t)out & 15) || M < 64) return false;
+  const bool oneWave = sms >= 128 && ((M + 255) / 256) * 16 <= sms;
+  const bool wRes = LF_QKV_E8_WRES && sms >= 112 && ((M + 255) / 256) * 16 > sms;
+  return oneWave || wRes;
 }
 inline void runZy8Qkv(const uint8_t* x8, const uint8_t* w8Perm, const float* xSc, const float* wSc, half* out, int M) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

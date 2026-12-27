@@ -178,10 +178,179 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
   else clusterLaunch2D(outK<NW, BN, ST, K, SC>, dim3(mt, nt), dim3(128 * NW), smem, 1, (nt & 1u) ? 1 : 2, true, p);
 }
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void xa_bar_sync(int id, int n) { __syncwarp(); asm volatile("barrier.cta.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void xa_bar_arrive(int id, int n) { __syncwarp(); asm volatile("barrier.cta.arrive %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+#endif
+
+// Weight-resident 192-column FP8 ZeroY QKV+G projection (K=768, N=3072, exact per-row xSc * per-col wSc -> FP16).
+// 16 strips x (sms/16) CTAs (128 CTAs on 132-SM H100), 144 KiB resident sW + 48 KiB shared 6-slot sX ring + 768 B sSc + 240 B mbarriers
+// = 197,632 B (193.0 KiB, preserving PDL co-residency). Whole-unit turns across 3 consumer WGs hide the ZeroY STG.128 epilogue.
+// Same FP8 WGMMA products, K-chunk order, and FP32 scale rounding as zy8::outK / qkvAllE8_144WsPersistK: 0-ULP bit-identical.
+__global__ void __launch_bounds__(512, 1) qkvAllE8WResZyK(const __grid_constant__ P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BN = 192, BK = 128, NCH = 6;
+  constexpr int BB = BN * BK, XB = 64 * BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + NCH * BB;
+  float* sSc = reinterpret_cast<float*>(sX + NCH * XB);
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(sSc + BN);
+  uint64_t* xfull = wfull + NCH;
+  uint64_t* xempty = xfull + NCH;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int col = (int)blockIdx.x & 15, sj = (int)blockIdx.x >> 4, per = (int)gridDim.x >> 4;
+  const int n0 = col * BN, U = (p.M + 63) >> 6, ring = 3 * per;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) { mbar_init(wfull + s, 1); }
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) {
+      mbar_init(xfull + s, 1);
+      mbar_init(xempty + s, 1);
+      mbar_init(xempty + NCH + s, 1);
+      mbar_init(xempty + 2 * NCH + s, 1);
+    }
+    fence_barrier_init();
+  }
+  if (tid < BN) sSc[tid] = __ldg(p.wSc + n0 + tid);
+  __syncthreads();
+
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (lane != 0 || wiw == 3) return;
+    const int w = wiw;
+    const bool any = sj < U;
+    const int u0 = sj + w * per;
+    if (any) {
+      mbar_expect(wfull + w, BB);
+      tma_load_2d(sW + w * BB, &p.tmW, wfull + w, w * BK, n0);
+    }
+    PDL_WAIT();
+    if (w == 0) { PDL_TRIGGER(); }
+    if (any && w != 0) {
+      mbar_expect(wfull + w + 3, BB);
+      tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, n0);
+    }
+    uint64_t* xeP = xempty + NCH * (w == 0 ? 2 : w - 1);
+    int rk = 0;
+    for (int u = u0; u < U; u += ring, ++rk) {
+      const int r0 = 64 * u;
+#pragma unroll
+      for (int ch = 0; ch < NCH; ++ch) {
+        if (w == 0 && ch == 2 && rk == 0) {
+          mbar_expect(wfull + 3, BB);
+          tma_load_2d(sW + 3 * BB, &p.tmW, wfull + 3, 3 * BK, n0);
+        }
+        if (w != 0)      { mbar_wait(xeP + ch, (uint32_t)rk & 1u); }
+        else if (rk > 0) { mbar_wait(xeP + ch, (uint32_t)(rk - 1) & 1u); }
+        mbar_expect(xfull + ch, XB);
+        tma_load_2d(sX + ch * XB, &p.tmX, xfull + ch, ch * BK, r0);
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  if (sj + wg * per >= U) return;
+  const uint32_t sX_u = smem_u32(sX), sW_u = smem_u32(sW);
+  uint64_t* xeM = xempty + NCH * wg;
+  int turn = wg;
+  const int myBar = 1 + wg;
+  const bool rel = (wiw == 0 && lane == 0);
+  if (wg != 0) xa_bar_sync(myBar, 256);
+  for (int ub = sj; ub + wg * per < U; ub += ring, turn += 3) {
+    const int na = 1 + (ub + per < U ? 1 : 0) + (ub + 2 * per < U ? 1 : 0);
+    const bool lastWg = (wg + 1 == na);
+    const bool hasNext = (ub + wg * per + ring) < U;
+    const bool next0 = (ub + ring) < U;
+    const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
+    const int un = ub + wg * per;
+    float acc[96];
+    auto runChunk = [&](auto tag) {
+      constexpr int CH = decltype(tag)::value;
+      if (ub == sj) mbar_wait(wfull + CH, 0u);
+      mbar_wait(xfull + CH, (uint32_t)turn & 1u);
+      const uint64_t da = desc_sw128(sX_u + (uint32_t)(CH * XB)), db = desc_sw128(sW_u + (uint32_t)(CH * BB));
+      wgmma_fence();
+      if constexpr (CH == 0) { wgmma_fp8_n192<0>(acc, da, db); }
+      else                   { wgmma_fp8_n192<1>(acc, da, db); }
+      wgmma_fp8_n192<1>(acc, da + 2ull, db + 2ull);
+      wgmma_fp8_n192<1>(acc, da + 4ull, db + 4ull);
+      wgmma_fp8_n192<1>(acc, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    runChunk(std::integral_constant<int, 0>{});
+    if (ub == sj) PDL_WAIT();
+    const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
+    const float sx0 = (r0 < p.M) ? p.xSc[r0] : 0.f;
+    const float sx1 = (r1 < p.M) ? p.xSc[r1] : 0.f;
+    runChunk(std::integral_constant<int, 1>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive_cta(xeM + 0);
+    runChunk(std::integral_constant<int, 2>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive_cta(xeM + 1);
+    runChunk(std::integral_constant<int, 3>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive_cta(xeM + 2);
+    runChunk(std::integral_constant<int, 4>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive_cta(xeM + 3);
+    runChunk(std::integral_constant<int, 5>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive_cta(xeM + 4);
+    if (!lastWg || next0) xa_bar_arrive(nxtBar, 256);
+    wgmma_wait<0>();
+    if (rel) mbar_arrive_cta(xeM + 5);
+
+    const float* sc = sSc + tig * 8;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0;
+      if (row < p.M) {
+        const float sx = side ? sx1 : sx0;
+        half* dst = p.out + (size_t)row * 3072 + n0 + tig * 8;
+#pragma unroll
+        for (int gg = 0; gg < 6; ++gg) {
+          const int b = gg * 16 + 2 * side;
+          const float4 w0 = *reinterpret_cast<const float4*>(sc + gg * 32);
+          const float4 w1 = *reinterpret_cast<const float4*>(sc + gg * 32 + 4);
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+              pack_h2(acc[b] * (w0.x * sx),      acc[b + 1] * (w0.y * sx)),
+              pack_h2(acc[b + 4] * (w0.z * sx),  acc[b + 5] * (w0.w * sx)),
+              pack_h2(acc[b + 8] * (w1.x * sx),  acc[b + 9] * (w1.y * sx)),
+              pack_h2(acc[b + 12] * (w1.z * sx), acc[b + 13] * (w1.w * sx)));
+        }
+      }
+    }
+    if (hasNext) xa_bar_sync(myBar, 256);
+  }
+#endif
+}
+
+inline void launchQkvWRes(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms) {
+  constexpr int smem = 6 * 192 * 128 + 6 * 64 * 128 + 192 * 4 + 256;
+  static_assert(smem == 197632 && smem <= 232448, "qkvAllE8WResZyK smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(qkvAllE8WResZyK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, 768, M, 768, 128, 64,
+            CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 768, 3072, 768, 128, 192,
+            CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  p.out = out; p.M = M; p.N = 3072; p.xSc = xSc; p.wSc = wSc;
+  const int per = sms / 16;
+  pdlLaunch(qkvAllE8WResZyK, dim3((unsigned)(16 * per)), dim3(512), smem, p);
+}
+
 // The Q, K, V and G projection, [M][3072] in one launch, with a scale a row of X and one a column of W: the smallest tile that gives
-// every tile its own SM (the caller has asked zy8QkvTakes: the largest one does). The same bytes as qkvAllE8_144WsPersistK.
+// every tile its own SM (or weight-resident qkvAllE8WResZyK past one wave). The same bytes as qkvAllE8_144WsPersistK.
 inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms) {
-  const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
+  const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192, m256 = (M + 255) / 256;
+  if (m256 * 16 > sms)       { launchQkvWRes(x8, w8, xSc, wSc, out, M, sms); return; }
   if (m64 * 32 <= sms)       launch<1, 96, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
   else if (m64 * 16 <= sms)  launch<1, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
   else if (m128 * 16 <= sms) launch<2, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
