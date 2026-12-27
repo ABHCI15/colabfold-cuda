@@ -309,6 +309,14 @@ def gather_specs(obj, active):
         if k == "atomAttentionTmaK":
             require(params == "AtomAttTmaP", "Unexpected atom TMA parameters " + line)
             params = "const __grid_constant__ " + params
+        elif k == "tok90_5s2qK" and names[k] == "tok90" and params.startswith("std::conditional<"):
+            # QG8 selects the reader's grid parameter. Keep the dependent type in the instantiation.
+            sel = re.fullmatch(r"tk90::tok90_5s2qK<(?:true|false), \d+, (?:true|false), \d+, (?:true|false), (true|false)>", fun)
+            require(
+                sel and params == f"std::conditional<{sel[1]}, tk90::ParamsQg8, tk90::Params>::type",
+                "Unexpected token QG8 parameter " + line,
+            )
+            params = "const __grid_constant__ " + params
         elif names[k] not in ("atom", "diffusion"):
             require(re.fullmatch(r"\w+::\w+", params) is not None, "Unexpected parameter type " + line)
             params = "const __grid_constant__ " + params
