@@ -9,8 +9,9 @@
 //   Discovered by open-ended CuBeans evolution (CuBeans/pfkernels/cbean_tri_sparse_evo.py, 306 evals, Pareto #16):
 //   1. Vectorized fused per-(channel, row) INT8 quantization + 64x64 tile L2 norm (zero atomics, bit-exact).
 //      (For outgoing=false, transposes b and a via a 32x32 SMEM tile so both directions share the NT Tensor Core kernel.)
-//   2. LayerNorm-aware per-(ib, jb) 14-step binary-search Cauchy-Schwarz energy mask across all (C, KB) blocks
-//      retaining >= LF_TRI_BEAN80_ETHR (default 0.98) of each output tile's energy (zero sorting, zero atomics, bit-exact).
+//   2. LayerNorm-aware per-(ib, jb) 14-step binary-search Cauchy-Schwarz score mask across all (C, KB) blocks
+//      targeting LF_TRI_BEAN80_ETHR (default 0.98) score coverage of the sum of input Frobenius norm products
+//      ||A[c,ib,kb]||_2 * ||B[c,jb,kb]||_2 per output tile (zero sorting, zero atomics, bit-exact).
 //   3. Verbatim bean-lang 0.5.3 emitted 3D Block-Sparse-K INT8 Tensor Core contraction `tri_p0_i8_64_kernel`
 //      (tile=64x64x64, warps=2, pipe_stages=1, swz_B=4, unroll=2, 124 regs, 0 B spills, 8 KB SMEM; spec in tribean80.bean).
 #pragma once
