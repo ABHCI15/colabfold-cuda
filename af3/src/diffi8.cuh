@@ -26,6 +26,10 @@
 #ifndef LF_DIFF_I8_SM80
 #define LF_DIFF_I8_SM80 1
 #endif
+#ifndef LF_DIFF_I8_SM89
+#define LF_DIFF_I8_SM89 0
+#endif
+#define LF_DIFF_I8_ARCH_OK (__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_DIFF_I8_SM89 && __CUDA_ARCH__ == 890)))
 // (Boltz-2 keeps Q and K in FP16 and runs V/G/Out/SwiGLU/Down in INT8 IMMA on sm_80..sm_88 --fp8, and passed FoldBench so. OpenBind-0's whole-INT8
 //  denoiser missed the DockQ limit; this form of it is off until it is scored: LF_DIFF_I8_OB0_HYB=1)
 #ifndef LF_DIFF_I8_BOLTZ2
@@ -83,7 +87,7 @@ DI8_DEV uint32_t q4f(float a, float b, float c, float d, float s) {
   return rb(a * s) | (rb(b * s) << 8) | (rb(c * s) << 16) | (rb(d * s) << 24);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
 DI8_DEV void cp16(uint32_t dst, const void* src, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
 }
@@ -110,7 +114,7 @@ DI8_DEV void mmaS8(int (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __tr
 template <int K>
 __global__ void __launch_bounds__(128)
 quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   static_assert(K % 256 == 0, "K multiple of 256");
   constexpr int VECS = K / 256;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -155,7 +159,7 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
 template <int = 0>
 __global__ void __launch_bounds__(128)
 quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + warp;
   if (row >= rows) return;
@@ -198,7 +202,7 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
 template <bool SWIGLU>
 __global__ void __launch_bounds__(256)
 packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
   int col = n;
@@ -240,7 +244,7 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
 // per 96-column warp slice so each warp computes silu(a)*b*u purely in registers without writing wide[M, 3*I].
 __global__ void __launch_bounds__(256)
 packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
   const int tile = n / 96, r = n % 96;
@@ -279,7 +283,7 @@ packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __re
 __global__ void __launch_bounds__(256)
 packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc,
                    int K, int ldW, int colOff, int N) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
   const int col = colOff + n;
@@ -319,7 +323,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int8_t* __restrict__ wt, const float* __restrict__ wSc,
         half* __restrict__ out, int rows, int K, int N, int ldy, float alpha) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
   constexpr uint32_t RING_BYTES = (uint32_t)ST * STAGE_BYTES;
@@ -518,7 +522,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
                const int8_t* __restrict__ wt, const float* __restrict__ wSc,
                half* __restrict__ out, int rows, int K, int N, int I) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
   constexpr uint32_t RING_BYTES = (uint32_t)ST * STAGE_BYTES;
@@ -692,7 +696,9 @@ inline int smCount() {
 
 inline bool active() {
 #if LF_DIFF_I8_SM80
-  if (!(DIFF_I8_MODEL && bf16Kernels() && int8Asked() && !DENOISER16 && ccOf() >= 80 && ccOf() < 89)) return false;
+  const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
+  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
+  if (!(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for
   // diffusion INT8 activation buffers + packed weights (~180-220 MB across 24 blocks), keeping a
