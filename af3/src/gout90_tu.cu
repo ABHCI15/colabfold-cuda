@@ -273,6 +273,24 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   if (k8 && q8) {
     if (goE8 && ggFold && ggHacc) {
       if (qkvE8) {
+#if LF_GG3_QKV8
+        const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);
+        auto go3q = [&](auto kern, bool& a, size_t sm, const PG& prm) {
+          lf_tu::setSmemOnce(kern, a, sm, "gout90::goutgGin90K");
+          lf_tu::launchPdl(kern, dim3(grid3), dim3(LayGG_<3>::NTHR), sm, stream, usePdl, prm);
+        };
+        constexpr size_t smE8X = gridbias90::biased<PG> ? LayGGE8R3::SMEM_B  : LayGGE8R3::SMEM;
+        constexpr size_t smE8F = gridbias90::biased<PG> ? LayGGE8R3F::SMEM_B : LayGGE8R3F::SMEM;
+        if (gatherE8) {
+          if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
+          static LF_TLS bool ax = false;
+          go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true, false, true>, ax, smE8X, p);
+          return;
+        }
+        if (pk) { static LF_TLS bool a = false; go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true>, a, smE8F, p); }
+        else    { static LF_TLS bool a = false; go3q(goutgGin90K<true, true, PG, true, true, false, false, true, false, true, 3, true>, a, smE8F, p); }
+        return;
+#else
         // Always use K136 mma136e8 for QKV_E8 (REG:197 vs REG:255, eliminates sWb bias dot on both 8d and 8a)
         if (gatherE8) {
           if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
@@ -282,6 +300,7 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 2, true>, a, LayGGE8::SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, false, true, 2, true>, a, LayGGE8::SMEM, p); }
         return;
+#endif
       }
       if (gatherE8) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires qkvE8\n"); exit(1); }
       if (gg3wg) {
