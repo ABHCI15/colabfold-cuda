@@ -3671,9 +3671,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_I8 1
 #endif
   bool g80I8 = false, i8In = false;
+  unsigned* ovf80 = nullptr;
   if constexpr (std::is_same_v<T, half>) {
-    g80I8 = !rawBias && !gFused && !mg::splitting(pair) && !GRID_JOIN.want &&
-            grid80::prepareI8(pre, C, Wd, heads, pairs, tr);
+    if (!rawBias && !gFused && !mg::splitting(pair) && !GRID_JOIN.want &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && grid80::canRunI8(C, Wd, heads, pairs)) {
+      static LF_TLS unsigned* ovf80Dev = nullptr;
+      if (!ovf80Dev && !capturingNow()) ovf80Dev = fl90::pvOvfDev();
+      ovf80 = ovf80Dev;
+      if (ovf80 && grid80::prepareI8(pre, C, Wd, heads, pairs, tr)) {
+        g80I8 = true;
+        fl90::PV_HACC_USED = true;
+      }
+    }
     i8In = !g80I8 && LF_GRID_I8 && !rawBias && !gFused && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
            !GRID_JOIN.want && int8Asked() &&
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
@@ -4011,7 +4020,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if constexpr (std::is_same_v<T, half>) {
           const bool first = r0 == 0;
           grid80::runI8(pair, pre, gateBias, qkvgOut, first ? bias : nullptr, n, C, stride, heads, Wd,
-                        tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs);
+                        tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs, ovf80);
         }
       } else if (i8In) {
         if constexpr (std::is_same_v<T, half>)

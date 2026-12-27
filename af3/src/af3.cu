@@ -632,6 +632,7 @@ static int foldMain(int argc, char** argv) {
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
+    grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "protenix2" || m == "mol1" || m == "opendde_v2";
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
 #endif
