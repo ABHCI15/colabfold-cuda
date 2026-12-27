@@ -3564,6 +3564,7 @@ inline const int* Idev(const std::string& k) {
   if (it != IDEV.end()) return it->second;
   return IDEV[k] = (int*)M.dev(k);
 }
+inline LF_TLS bool INPUT_BRINGS_WEIGHTS = false;     // (cf-af3 without --weights, whatever else is open: --esm-weights)
 // an unloaded input's device views and f16 copies, so the next input's fields are read afresh
 inline void forgetEntries(const std::vector<std::string>& names) {
   for (auto& k : names) {
@@ -3576,7 +3577,7 @@ inline void forgetEntries(const std::vector<std::string>& names) {
   }
   // an input that brought its own weights was the only file open: the packs made from them are kept by address, and the
   // next input's weights may be given the same one (CODEX). With --weights those stay, and so do their packs
-  if (M.segs.empty()) { forgetDerivedWeights(); CONCAT.clear(); WLEN.clear(); }     // (and how they were concatenated: the next model's widths differ)
+  if (M.segs.empty() || INPUT_BRINGS_WEIGHTS) { forgetDerivedWeights(); CONCAT.clear(); WLEN.clear(); }     // (and how they were concatenated: the next model's widths differ)
 }
 inline const float* Fdev(const std::string& k) {     // non-weight float inputs (batch fields)
   return W(k);
