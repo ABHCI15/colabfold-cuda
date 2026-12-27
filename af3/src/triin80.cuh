@@ -8,12 +8,15 @@
 // Replaces ef2/src/trii8.cuh's NC=16 (32-col/step, 2 CTA barriers/step) triInI8K for wide widths
 // C in {320, 384, 448, 512} (C >= LF_TRIIN80_MIN_C, default 320: mol1 & opendde_v2; C=256 excluded)
 // under --fp8 with a BN=64 register-fused IMMA.16832.S8 engine:
-//   - Zero-copy packTriIn80I8K<C>: quantizes Wp, Wgate, Wgl directly from warm segmentHalf into ONE
+//   - Zero-copy packTriIn80I8K<C>: quantizes Wp, Wgate, Wgl directly from Wh(...) into ONE
 //     contiguous heldPool() slab (skips triInTiles -> saves up to 270 MB VRAM on OpenDDE-v2).
-//   - Upfront per-trunk admission via lever("triin80.i8W", extra), all-or-none cold-mirror guard
-//     (isWarmHalf incl. file-backed WF pointer verification), clean slab eviction + ++MEM_GEN on decline.
-//   - Direct 16B-vectorized 2-pass FP32 LN -> uint32_t bit-max NaN/Inf-safe __fdiv_rn/__fmaf_rn
-//     quantization -> warp-private int8 Xs -> register-resident xa[2][KS][4] (0 LDSM(A), 4.00 IMMA/LDSM).
+//   - Free-memory-independent dispatch: decided purely by (model, shape, card) so a fold's bytes
+//     never vary with card occupancy or resident-server history; OOM is reported fatally via
+//     scratchReportOOM() + lfExit(1) (matching tri8::i8Packed, at ~1/3 the VRAM), and changing
+//     block lists evicts any prior slab before allocating the replacement.
+//   - Direct 16B-vectorized 2-pass FP32 LN -> uint32_t bit-max NaN/Inf-propagating (NaN scale on
+//     non-finite weight columns or live rows; 0.0 on zero/tiny values and padding rows) + IEEE
+//     __fdiv_rn/__fmaf_rn quantization -> warp-private int8 Xs -> register-resident xa[2][KS][4].
 //   - BN=64 output tile = 32 proj + 32 gate (16 a-ch + 16 b-ch) per step (2x wider than triInI8K,
 //     half the steps) + 6 KB warp-private Ta/Tb/Os epilogue using __syncwarp() (0 epilogue CTA barriers).
 //   - WHOLE_K=true (double-buffered 128*C + 7 KB SMEM -> 3/2/2/2 CTAs/SM on 164 KB sm_80 A100/A30,
@@ -27,6 +30,7 @@
 #ifndef __CUDACC_RTC__
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 #endif
 #ifndef LF_TRIIN80_STANDALONE
@@ -84,6 +88,10 @@ __device__ __forceinline__ uint32_t ti80_sm(const void* p) {
 
 __device__ __forceinline__ uint32_t ti80_absBits(float x) {
   return __float_as_uint(x) & 0x7fffffffu;
+}
+
+__device__ __forceinline__ float ti80_qnan() {
+  return __int_as_float(0x7fc00000);
 }
 
 __device__ __forceinline__ void ti80_cp16(uint32_t dst, const void* src, bool ok) {
@@ -171,7 +179,9 @@ __device__ __forceinline__ float2 ti80_ld2f(const PT* p) {
 //       t in [0, C/16): cl 0..31 = Wp[k, t*32 + cl], cl 32..63 = Wgate[k, t*32 + (cl - 32)]
 //       t in [C/16, 5*C/64): cl 0..63 = Wgl[k, (t - C/16)*64 + cl]
 //   - float wScale[5*C] immediately following the int8 slab.
-// Uses uint32_t bit-max so NaN/Inf (>= 0x7f800000u) strictly propagates and zeroes out bad columns.
+// Keeps "zero/tiny" (uMax <= 0x0d800000u -> wScale = 0.f) strictly separate from "not finite"
+// (uMax >= 0x7f800000u -> wScale = NaN) so broken weights propagate NaN to outputs instead of
+// silently turning a broken gate column into sigmoid(0) = 0.5 across served jobs.
 template <int C>
 __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                const half* __restrict__ Wgl, uint8_t* __restrict__ out) {
@@ -198,8 +208,9 @@ __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restri
     s = h;
   }
   const uint32_t uMax = mxu[0];
+  const bool nonFinite = (uMax >= 0x7f800000u);
+  const bool valid = (uMax > 0x0d800000u && !nonFinite);
   const float mx = __uint_as_float(uMax);
-  const bool valid = (uMax > 0x0d800000u && uMax < 0x7f800000u);
   const float sc = valid ? __fdiv_rn(127.f, mx) : 0.f;
   const int8_t qv = valid ? (int8_t)max(-127, min(127, __float2int_rn(wv * sc))) : (int8_t)0;
   const int kc = k >> 6, kl = k & 63;
@@ -207,7 +218,7 @@ __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restri
   reinterpret_cast<int8_t*>(out)[dst] = qv;
   if (k == 0) {
     float* wScale = reinterpret_cast<float*>(out + (size_t)5 * (size_t)C * (size_t)C);
-    wScale[bidx] = valid ? (mx * (1.f / 127.f)) : 0.f;
+    wScale[bidx] = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
   }
 }
 
@@ -251,7 +262,8 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
     oi = i; oj = j;
   };
 
-  // Phase 1: 16B-vectorized 2-pass FP32 LN -> bit-max NaN/Inf-safe quant -> warp-private Xs -> xa[2][KS][4].
+  // Phase 1: 16B-vectorized 2-pass FP32 LN -> bit-max quant (NaN scale on non-finite live rows,
+  // 0.0 on zero/tiny live rows and padding rows) -> warp-private Xs -> xa[2][KS][4].
   uint32_t xa[2][KS][4];
   unsigned char* myX = smem + (size_t)warp * WARP_X;
   const uint32_t myXBase = smBase + (uint32_t)(warp * WARP_X);
@@ -330,10 +342,11 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
             uMax = max(uMax, ti80_absBits(v[k]));
           }
           for (int o = 16; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(~0u, uMax, o));
-          const float mx = __uint_as_float(uMax);
+          const bool nonFinite = real[bi] && (uMax >= 0x7f800000u);
           const bool valid = real[bi] && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+          const float mx = __uint_as_float(uMax);
           const float qs = valid ? __fdiv_rn(127.f, mx) : 0.f;
-          const float rs = valid ? (mx * (1.f / 127.f)) : 0.f;
+          const float rs = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
           if (lane == 0) sRowScale[lr] = rs;
 #pragma unroll
           for (int it = 0; it < V8; ++it) {
@@ -408,10 +421,11 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
             for (int e = 0; e < 4; ++e) uMax = max(uMax, ti80_absBits(v[b0+e]));
           }
           for (int o = 8; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(~0u, uMax, o, 16));
-          const float mx = __uint_as_float(uMax);
+          const bool nonFinite = real[bi] && (uMax >= 0x7f800000u);
           const bool valid = real[bi] && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+          const float mx = __uint_as_float(uMax);
           const float qs = valid ? __fdiv_rn(127.f, mx) : 0.f;
-          const float rs = valid ? (mx * (1.f / 127.f)) : 0.f;
+          const float rs = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
           if (l16 == 0) sRowScale[lr] = rs;
 #pragma unroll
           for (int it = 0; it < V4; ++it) {
@@ -674,6 +688,8 @@ inline int deviceSms() {
   return sms;
 }
 
+// Explicit 63% two-block wave threshold matching ef2/src/trii8.cuh:244-248
+// (verified by @s2-m for the np=176/208 precision boundary).
 template <int C>
 inline bool wavesFilled(size_t pp) {
   const size_t blks = (pp + 127) / 128;
@@ -712,6 +728,7 @@ struct PackCache {
   uint8_t* slab = nullptr;
   size_t   slabBytes = 0;
   bool     fromPool = false;
+  bool     prepared = false;
   std::map<std::tuple<const half*, const half*, const half*, int>, const uint8_t*> entries;
   bool     hooked = false;
 
@@ -729,6 +746,7 @@ struct PackCache {
     }
     slabBytes = 0;
     fromPool = false;
+    prepared = false;
     entries.clear();
   }
 
@@ -777,45 +795,22 @@ inline bool ensureAttrForC(int C) {
   }
 }
 
-// Upfront all-or-none admission for wide triangleMultiplication input INT8 packs across all
-// eligible C >= LF_TRIIN80_MIN_C blocks in M.index. Re-asks lever("triin80.i8W", extra) once
-// per trunk (counting any resident slab as held so a warm server matches a cold process identically),
-// evicts the slab with ++MEM_GEN on decline (preserving other levers' ROOM_ANSWERED entries per
-// 29023e72), allocates ONE contiguous heldPool() slab (exact #586 RESIDENT_CACHE_BYTES accounting,
-// with non-fatal keptMalloc fallback), and declines uniformly if any eligible block's half mirror
-// is cold or overridden in WF.
-inline bool admitTriIn() {
+// Free-memory-independent slab preparation for all eligible wide C >= LF_TRIIN80_MIN_C
+// triangleMultiplication blocks in M.index. Decided solely by (model, shape, card) so output
+// bytes never depend on card occupancy or prior served jobs:
+//   - Reuses the resident slab in O(1) when the block set is unchanged (0 repacks, 0 allocs).
+//   - Evicts any stale slab BEFORE allocating a new contiguous heldPool() slab so peak VRAM
+//     never holds old and new slabs simultaneously.
+//   - Treats a refused allocation as a fatal OOM error (scratchReportOOM + lfExit(1)) instead
+//     of silently falling back to differently rounded arithmetic.
+inline bool prepareTriIn(bool forceRescan = false) {
   CACHE.ensureHook();
-  auto lit = LEVERS.find("triin80.i8W");
-  if (lit != LEVERS.end() && lit->second.decided)
-    return lit->second.taken && CACHE.slab != nullptr;
-  if (capturingNow()) return false;
-
-  auto isWarmHalf = [](const std::string& k) -> bool {
-    if (WH.count(k)) return true;
-    auto it = M.index.find(k);
-    if (it == M.index.end()) return false;
-    const Entry& e = it->second;
-    if (e.seg < 0 || e.seg >= (int)M.segs.size()) return false;
-    const Segment& s = M.segs[e.seg];
-    const auto& hm = s.halfMirrors;
-    auto mit = hm.find(halfGroup(k));
-    if (mit == hm.end() || mit->second == nullptr) return false;
-    auto wfit = WF.find(k);
-    if (wfit != WF.end()) {
-      if (!s.device || e.devOffset == Model::DROPPED || wfit->second != s.device + e.devOffset)
-        return false;
-    }
-    return true;
-  };
-
-  auto declineAll = []() -> bool {
-    CACHE.evict();
-    LEVERS["triin80.i8W"].decided = true;
-    LEVERS["triin80.i8W"].taken = false;
-    if (LEVERS["triin80.i8W"].phase.empty()) LEVERS["triin80.i8W"].phase = MEM_PHASE;
-    return false;
-  };
+  if (CACHE.prepared && !forceRescan) return CACHE.slab != nullptr;
+  if (capturingNow()) {
+    if (CACHE.slab != nullptr) return true;
+    fprintf(stderr, "triin80: weight slab not prepared before stream capture\n");
+    lfExit(1);
+  }
 
   struct BlockSpec {
     const half* Wp  = nullptr;
@@ -853,33 +848,35 @@ inline bool admitTriIn() {
     if (C == 0) continue;
     if (lenW(projName) != (size_t)2 * (size_t)C * (size_t)C ||
         lenW(gateName) != (size_t)2 * (size_t)C * (size_t)C) continue;
-    // All-or-none: if any eligible wide block has a cold half mirror, decline uniformly
-    // instead of triggering a cold segmentHalf() allocation or running a mixed trunk.
-    if (!isWarmHalf(projName) || !isWarmHalf(gateName) || !isWarmHalf(glName)) return declineAll();
     const half* Wp  = Wh(projName);
     const half* Wg  = Wh(gateName);
     const half* Wgl = Wh(glName);
-    if (!Wp || !Wg || !Wgl) return declineAll();
+    if (!Wp || !Wg || !Wgl) {
+      fprintf(stderr, "triin80: failed to resolve half weights for %s\n", pre.c_str());
+      lfExit(1);
+    }
     auto key = std::make_tuple(Wp, Wg, Wgl, C);
     if (seen.insert(key).second) specs.push_back({ Wp, Wg, Wgl, C });
   }
 
-  if (specs.empty()) return declineAll();
+  if (specs.empty()) {
+    CACHE.evict();
+    CACHE.prepared = true;
+    return false;
+  }
 
-  // Pre-warm smemAttr/ptxVersion check for every admitted width outside graph capture
+  // Pre-warm smemAttr/ptxVersion check for every width in this model outside graph capture
   // (e.g. models with multiple wide widths like mol1 C=320 trunk + C=448 confidence head).
   for (const auto& s : specs) {
-    if (!ensureAttrForC(s.C)) return declineAll();
+    if (!ensureAttrForC(s.C)) {
+      CACHE.evict();
+      CACHE.prepared = true;
+      return false;
+    }
   }
 
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += packedBytes(s.C);
-  const size_t heldBytes = CACHE.slab ? CACHE.slabBytes : 0;
-  const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
-  if (!lever("triin80.i8W", extra)) {
-    CACHE.evict();
-    return false;
-  }
 
   bool reuse = (CACHE.slab != nullptr && CACHE.slabBytes == totalBytes && CACHE.entries.size() == specs.size());
   if (reuse) {
@@ -887,12 +884,19 @@ inline bool admitTriIn() {
       if (!CACHE.entries.count(std::make_tuple(s.Wp, s.Wg, s.Wgl, s.C))) { reuse = false; break; }
     }
   }
-  if (reuse) return true;
+  if (reuse) {
+    CACHE.prepared = true;
+    return true;
+  }
 
+  // Evict any prior slab BEFORE allocating the replacement so old and new slabs never coexist.
   CACHE.evict();
   uint8_t* slab = nullptr;
   bool fromPool = false;
-  if (!allocHeldPack(slab, totalBytes, fromPool)) return declineAll();
+  if (!allocHeldPack(slab, totalBytes, fromPool)) {
+    scratchReportOOM("triin80.i8W", totalBytes);
+    lfExit(1);
+  }
 
   size_t off = 0;
   for (const auto& s : specs) {
@@ -911,6 +915,7 @@ inline bool admitTriIn() {
   CACHE.slab = slab;
   CACHE.slabBytes = totalBytes;
   CACHE.fromPool = fromPool;
+  CACHE.prepared = true;
   return true;
 }
 
@@ -930,23 +935,25 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
   if ((((uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0)
     return false;
   if (!smHolds(minBlocks<C>(), smemBytes<C, false>())) return false;
-  if (!wavesFilled<C>(pp)) {
-    // Re-ask lever on a warm server even if this pass is small so a tight job evicts any stale slab.
-    if (CACHE.slab != nullptr && !LEVERS.count("triin80.i8W") && !capturingNow()) admitTriIn();
-    return false;
-  }
+  if (!wavesFilled<C>(pp)) return false;
   const bool whole = useWholeK<C>();
   const bool attrOk = whole ? ensureAttr<C, true>() : ensureAttr<C, false>();
   if (!attrOk) return false;
-  if (!admitTriIn()) return false;
-  auto itP = WH.find(pre + ".projection");
-  auto itG = WH.find(pre + ".gate");
-  auto itL = WH.find(pre + ".gatingLinear");
-  if (itP == WH.end() || itG == WH.end() || itL == WH.end() ||
-      !itP->second || !itG->second || !itL->second) return false;
-  auto cit = CACHE.entries.find(std::make_tuple(itP->second, itG->second, itL->second, C));
-  if (cit == CACHE.entries.end() || !cit->second) return false;
-  const uint8_t* pw = cit->second;
+  if (!prepareTriIn()) return false;
+  auto lookupPacked = [&]() -> const uint8_t* {
+    auto itP = WH.find(pre + ".projection");
+    auto itG = WH.find(pre + ".gate");
+    auto itL = WH.find(pre + ".gatingLinear");
+    if (itP == WH.end() || itG == WH.end() || itL == WH.end() ||
+        !itP->second || !itG->second || !itL->second) return nullptr;
+    auto cit = CACHE.entries.find(std::make_tuple(itP->second, itG->second, itL->second, C));
+    return (cit != CACHE.entries.end()) ? cit->second : nullptr;
+  };
+  const uint8_t* pw = lookupPacked();
+  if (!pw && !capturingNow()) {
+    if (prepareTriIn(/*forceRescan=*/true)) pw = lookupPacked();
+  }
+  if (!pw) return false;
   const int kLive = (K > 0 && K < C) ? ((K + 15) & ~15) : C;
   const int liveAb64 = kLive >> 4;
   const unsigned grid = (unsigned)((pp + 127) / 128);
