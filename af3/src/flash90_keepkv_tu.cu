@@ -2449,7 +2449,7 @@ void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CU
 
 void launchKeepKVHaccTail8TU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
                              int sms, cudaStream_t stream, bool usePdl) {
-#if LF_FL400_Q6FOLD_E8
+#if LF_FL400_Q6FOLD_E8_OK
   KeepKvTailP pt{};
   static_cast<Params&>(pt) = p;
   pt.mTBias = mTBias;

@@ -8,6 +8,12 @@
 #ifndef LF_FL400_Q6FOLD_E8
 #define LF_FL400_Q6FOLD_E8 0
 #endif
+// This variant uses mma.sync.m16n8k32 with E4M3 inputs and FP16 accumulation (PTX 8.7).
+#if LF_FL400_Q6FOLD_E8 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define LF_FL400_Q6FOLD_E8_OK 1
+#else
+#define LF_FL400_Q6FOLD_E8_OK 0
+#endif
 #ifndef LF_FLASH90_GATED_SHORT
 #define LF_FLASH90_GATED_SHORT 1
 #endif
