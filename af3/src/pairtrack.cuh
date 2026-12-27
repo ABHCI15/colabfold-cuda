@@ -3635,7 +3635,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if constexpr (std::is_same_v<T, half>) {
     if (mx8PairIn) {
 #if LF_MXFP8_GRID_BIAS_SM12
-      mx8FuseBias = mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+      // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
+      mx8FuseBias = !shortPair(pairs, C) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
       if (mx8FuseBias) {
         biasFused = true;
       } else
@@ -3739,11 +3740,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
 #if !defined(LF_GRID_WHOLE) || LF_GRID_WHOLE
-#if LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
-  if (LF_GRID_DIRECT && directOut && PAIR16 && !outBias && MASK_ALL_ONES && (!shortPair(pairs, C) || mx8FuseBias) && perRow * n <= cardBytes() / 5) maxR = n;
-#else
   if (LF_GRID_DIRECT && directOut && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
-#endif
 #endif
   // (a Hopper card's fused form: a column direction with every row in one chunk writes its output where the pair wants it,
   // for the one GEMM into the pair, where a part of the rows took an f16 output, its own GEMM and a scatter - OpenDDE and Mol-1
