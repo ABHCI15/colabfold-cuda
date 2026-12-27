@@ -63,6 +63,7 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false>
 __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
   constexpr int KC = CP / 128;
   constexpr int NSL64 = C / 64;         // 5, 6, 7, or 8
@@ -158,8 +159,10 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
         const size_t qq = base + u4 + sg;
         size_t src = p.q0 + qq;
         bool ok = qq < p.rows;
+        // Rows four apart use opposite bank halves in each 16-lane STS.64.
+        const int key = 4 * sg + u4 / 4;
         if constexpr (PACK) {
-          const unsigned tok = kt * 64u + 16u * wiw + u4 + sg;
+          const unsigned tok = V_STM ? kt * 64u + 16u * wiw + key : kt * 64u + 16u * wiw + u4 + sg;
           ok = tok < n && prow < n;
           src = p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok;
         } else if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
@@ -251,7 +254,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
         const float mean = s * (1.f / C);
         const float r = rsqrtf(fmaxf(ss * (1.f / C) - mean * mean, 0.f) + 1e-5f);
         const float nmr = -mean * r;
-        const uint32_t trow = (uint32_t)(64 * cw + 16 * wiw + u4 + sg);
+        const uint32_t trow = V_STM ? 64 * cw + 16 * wiw + packSlot(key) : 64 * cw + 16 * wiw + u4 + sg;
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl) {
           const int ch = sl * 64 + (slane << 3);
@@ -308,7 +311,8 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 
     auto epilogue128 = [&](float (&acc)[64], int b) {
       fence_regs(acc);
-      const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
+      const int mtx = lane >> 3;
+      const int srow = V_STM ? 16 * wiw + packRow(lane & 15) : 16 * wiw + (lane & 7) + 8 * (mtx & 1);
       const uint32_t sw128 = (uint32_t)(srow & 7), sw64 = (uint32_t)((srow >> 1) & 3), sb_u = smem_u32(sStage) + (uint32_t)(cw * 2 * STG_BUF);
       const bool wide = prow < n;
       auto secOf = [&](int h) { return (128 * b + 64 * h) / C; };
@@ -342,9 +346,13 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
+#if LF_GINW90_V_STMATRIX
+            o[h][c] = packV(acc + 4 * cc, invV, g);
+#else
             const uint32_t v = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
             const uint32_t x = __shfl_xor_sync(0xffffffffu, v, 4);
             o[h][c] = (g & 1) ? __byte_perm(x, v, 0x7351u) : __byte_perm(v, x, 0x6240u);
+#endif
           }
         } else {
           const bool gate = !K8Q8 && (sec == 3) && (p.qb != nullptr);
@@ -380,12 +388,16 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             stsm_x4(sb + at, o[h][4 * c2], o[h][4 * c2 + 1], o[h][4 * c2 + 2], o[h][4 * c2 + 3]);
           }
         } else if (PACK) {
+#if LF_GINW90_V_STMATRIX
+          storeV(sb, wiw, lane, o[h]);
+#else
           const uint32_t kOff = (uint32_t)(16 * wiw + 4 * (g >> 1));
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const uint32_t chan = (uint32_t)(8 * (c & 3) + 2 * q + (g & 1));
             asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(sb + (uint32_t)(c >> 2) * 2048u + chan * 64u + (kOff ^ (((chan >> 1) & 3u) << 4))), "r"(o[h][c]) : "memory");
           }
+#endif
         } else {
 #pragma unroll
           for (int c2 = 0; c2 < 4; ++c2) {
@@ -428,7 +440,8 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
         unsigned qa, qb_;
         if constexpr (PACK) {
-          qa = prow; qb_ = kt * 64u + 16u * wiw + g + 8u * rr;
+          qa = prow;
+          qb_ = V_STM ? kt * 64u + 16u * wiw + packRow(g + 8 * rr) : kt * 64u + 16u * wiw + g + 8u * rr;
           if (qb_ >= n || qa >= n) { continue; }
         } else {
           if (row >= p.rows) { continue; }
