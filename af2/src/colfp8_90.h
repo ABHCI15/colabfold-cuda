@@ -19,7 +19,7 @@
 #include <algorithm>
 
 #ifndef LF_AF2_COL_FP8
-#define LF_AF2_COL_FP8 0
+#define LF_AF2_COL_FP8 1
 #endif
 
 namespace colfp8_90 {
