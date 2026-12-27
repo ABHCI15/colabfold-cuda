@@ -2121,6 +2121,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
         GATE_OUT.att = true;
+#if LF_FLASH90_GATED_SHORT && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
+        if (rb && sms >= 114 && n >= 129 && n <= 256 && !irs && posS == 4 * W && rowS == (size_t)n * posS && !GATE_OUT.kvPack) {
+#if defined(LF_FLASH90_TU)
+          const bool sgPdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+          const bool sgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
+          const int okind = std::is_same_v<OT, half> ? 1 : (std::is_same_v<OT, __nv_bfloat16> ? 2 : 0);
+          if (launchShortGated32TU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                   n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
+        }
+#endif
         const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
         const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -2190,6 +2202,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       // Gated f16 D=32 models (OpenDDE / Mol-1 / Protenix-2 / IntelliFold-2, both half and bf16 out):
       // general-heads MIXED RB at odd query-tile counts (qt1 = 5, 7, 9) with 16-key tail, else resident bias to 512 at even qt1.
       if constexpr (!std::is_same_v<OT, uint8_t>) {
+#if LF_FLASH90_GATED_SHORT && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
+        if (rb && sms >= 114 && !p.noGate && !GATE_OUT.k8 && !qBias && !qPreIn && !qBytes &&
+            n >= 129 && n <= 256 && !irs && posS == 4 * W && rowS == (size_t)n * posS && !GATE_OUT.kvPack) {
+#if defined(LF_FLASH90_TU)
+          const bool sgPdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+          const bool sgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
+          const int okind = std::is_same_v<OT, half> ? 1 : 2;
+          if (launchShortGated32TU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                   n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
+        }
+#endif
         static const bool mixedGOn16 = true;
         if (mixedGOn16 && rb && sms >= 114 && !p.noGate && !GATE_OUT.k8 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
           if (qt1 >= 7) {
@@ -2643,6 +2668,13 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }
+#if LF_FLASH90_GATED_SHORT
+      if (rb && sms >= 114 && n >= 129 && n <= 256 && !GATE_OUT.kvPack) {
+        if (launchShortGated32TU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
+                                 n, heads, r, scale, ors, ops, outSc, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0))
+          continue;
+      }
+#endif
 #endif
       static const bool mixedGOn8 = true;
       if (mixedGOn8 && rb && sms >= 114 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
