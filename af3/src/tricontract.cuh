@@ -124,7 +124,8 @@ struct Bf16Sm89Pick { int tile, fallback; bool oneFirst; };
 inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k) {
   if (!LF_BF16_TRI_SM89_SMALL || m != n || n != k || ccOf() != 89 || gemm16Sms() > 72) return {0, 0, false};
   if (m > 1088 && m < 1408) return {24, 20, true};
-  if (m >= 608 && m <= 1088) return {20, 0, true};
+  // On 60 SMs tile 20 also wins on the three 8-aligned planes immediately below 608.
+  if (m >= (gemm16Sms() == 60 ? 584 : 608) && m <= 1088) return {20, 0, true};
   if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 304 && m <= 576) return {18, 0, false};
   return {0, 0, false};
 }
