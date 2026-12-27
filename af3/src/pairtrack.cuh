@@ -3892,8 +3892,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
   }
 #endif
-  for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
-    size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
+  // (a Hopper card's chunks: a multiple of 16 rows each and a last one of 64 + total % 16, whatever R is. R follows the free memory
+  // to the row, and a last chunk under fl90::use's 64 rows, or a chunk off the 16, takes another kernel: OpenDDE at 400 tokens held
+  // to 10 GB gave other bytes after another job than alone. CODEX found the cause)
+#ifndef LF_GRID_EVEN_CHUNKS
+#define LF_GRID_EVEN_CHUNKS 1
+#endif
+  const size_t gridTotal = (size_t)(ghi - glo), lastRows = 64 + gridTotal % 16, evenR = R / 16 * 16;
+  const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 128 && gridTotal > std::max<size_t>(R, 143);
+  auto chunkRows = [&](size_t left) -> size_t {
+    if (!evenChunks || left <= lastRows) return std::min(R, left);
+    const size_t body = left - lastRows;                      // (a multiple of 16, never under 64)
+    return body <= evenR ? body : std::min(evenR, body - 64);
+  };
+  for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
+    rows = chunkRows((size_t)ghi - r0);
+    const size_t prs = rows * n;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
     const T* act = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : norm + r0 * n * C;
     if (streamNorm && !gFused && !anyI8 && !mx8PairIn) {
