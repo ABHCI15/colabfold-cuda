@@ -3957,7 +3957,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // private cudaMalloc and left the reader off when it failed, which changed the order
             // the sums come in - so the last digits of a fold depended on how much memory was
             // free. It is also released and counted like every other scratch buffer now.
-            if (ginmoments::at(C))
+            //
+            // Asked for ONLY on a pass that can actually publish (KITE, issue 5 #8113966027).
+            // The launcher's own wholePlane test is reproduced here because the request happens
+            // first: gp.tiles == gp.n * gp.tilesRow is the unchunked plane, and the row direction
+            // is the one a consumer reads. Gating on at(C) alone reserved the whole n x n plane
+            // for chunked passes that write nothing -- a synthetic eligible row pass at n=4096
+            // with 256 rows a chunk clears the prs floor on every chunk and publishes on none,
+            // so 128 MiB of named capacity was held with zero writers. No OOM was observed; it
+            // is capacity that was never going to be filled.
+            const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
+            if (ginmoments::at(C) && gpWhole && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
               gp.stats = scratch<float2>("gout.moments", (size_t)n * (size_t)n);
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;

@@ -143,7 +143,14 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   const bool wholePlane = p.tiles == p.n * p.tilesRow;
   const bool armStats = pw.stats && wholePlane && (LF_GIN_MOMENTS_BOTH || p.rowPass);
   lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
-  if (pw.stats) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
+  // Counted on WIDTH, not on pointer presence (KITE, issue 5 #8113966027). Now that the caller
+  // only requests a sink on a pass that can publish, `pw.stats` is null on the chunked and
+  // column passes -- so counting on it would stop counting exactly the passes the coverage
+  // diagnostic exists to see, and a run that never armed would look like a run that never ran.
+  // ginmoments::at(C) is the same predicate the caller gates the request on, minus the two
+  // per-pass conditions, so PASSES/WHOLE keep their old meaning: at 600 tokens, 1600/1600 with
+  // 800 arms, and 1599/1599 with 799 under LF_GOUT_SKIP_ROW.
+  if (ginmoments::at(C)) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
   // ONE table (KITE, issue 5 #8110975868). `go` forwards the SAME nine shape constants to either
   // the stats twin or the shipped kernel, with if constexpr restricting the twin to the widths
   // whose consumer can read moments. There is no second shape list, so the two cannot drift -- an
