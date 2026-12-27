@@ -3135,6 +3135,29 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     bool on;
     ~ArmGuard() { if (on) { lf_stats::ARMED = false; lf_stats::ARMED_N = 0; } }
   } armGuard{tr};
+#if LF_GIN_MOMENTS_DEBUG
+  // The dead-pass road, on demand (KITE, issue 5 #8114649367). LF_GOUT_SKIP_ROW cannot reach
+  // this shape: it injects inside tu_launchGoutwE8, AFTER this function has been entered, so its
+  // skipped row still runs the row gin that clears the latch. This returns by the same road
+  // isDeadGridAttention takes and from below ArmGuard, so the two guards are what is under test.
+  //
+  // LF_GRID_SKIP_PASS=k kills eligible-width calls k and k+1, once each. With the row pass at an
+  // odd index the two cases are adjacent values of k:
+  //   k odd  -> skip A row + A column: A never arms and nothing reads it.
+  //             799 arms, 1598/1598 passes/whole, 287,640,000 VERIFY rows at n=600.
+  //   k even -> skip A column + B row: A writes with no reader, B reads with no producer and
+  //             must REFUSE. 799 arms, 1598/1598, 287,280,000 rows.
+  // The second is the discriminating one: without either clear the stale plane is compared and
+  // the count returns to 287,640,000.
+  {
+    static const int skipPass = getenv("LF_GRID_SKIP_PASS") ? atoi(getenv("LF_GRID_SKIP_PASS")) : 0;
+    static int seen = 0;
+    if (skipPass && ginmoments::at(C)) {
+      ++seen;
+      if (seen == skipPass || seen == skipPass + 1) return;
+    }
+  }
+#endif
   if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
