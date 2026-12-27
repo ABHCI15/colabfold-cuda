@@ -44,7 +44,7 @@ search). See the [top README](../README.md#what-you-need).
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 | `helixfold3` | HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights; **non-commercial** (NC-SA): its code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows)) | 357 MB | its own template embedder (108 channels), RoPE in the diffusion transformer and its atom attention, an atom-level confidence head that re-encodes the sampled atoms, 4,096 MSA rows, 10 passes with `--defaults`; writes an OXT only at a chain's last residue and an OP3 only at its first, and ranks by 0.8 ipTM + 0.2 pTM - has_clash. Proteins, DNA, RNA, CCD ligands, alignments and templates; a modified residue, an `X`, a SMILES ligand, a free standard residue as a ligand and chains out of its order (protein, RNA, DNA) are refused by name |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
-| `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.0 GB in float32) | Protenix v1 retrained for RNA, without its template and contact-map conditioning: reads an RNA chain's alignment (`unpairedMsa`) as well as a protein's, takes no template (refused), counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary |
+| `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.0 GB in float32) | Protenix v1 retrained for RNA. Reads RNA and protein alignments (`unpairedMsa`), accepts [explicit RNA templates](#rna-templates-nucleo) with the corresponding weights, counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -139,6 +139,35 @@ Up to four slots.
 | `--no-span-chains` | mask a `+`-joined slot's chains from each other, as `&` packs them |
 | `--search-templates` | each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every chain's k-th hit in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does |
 | `--template-search-chains=0,1` | with `--search`: each listed chain's best hit, every chain's in one slot |
+
+### RNA templates (Nucleo)
+
+For `--model=nucleo1` give up to four RNA structures in PDB or mmCIF
+format. Each slot uses C1′ distances within one frame. Supply an explicit
+residue mapping for insertions or deletions. The native path does no
+template search or sequence alignment for these slots.
+
+```sh
+./cf-af3 --model=nucleo1 --weights="$RNA_WEIGHTS" --job=job.json \
+  --template='frame.cif:R@0#1-20+28-35,second.pdb:X@0' --out=fold.cif
+```
+
+In this example the first slot uses chain R for residues 1–20 and 28–35 of
+query chain 0. The second uses chain X in a separate frame. To place
+multiple RNA chains together use one file and one `chainMap` in the job,
+for example `"nucleo": {"templates": [{"path": "complex.cif", "chainMap": {"A": "R", "B": "S"}}]}`.
+See [the shared reader](https://github.com/sokrypton/colabfold-cpp/blob/faster/README.md#rna-templates-for-nucleo) for
+numbering, partial coverage and inline coordinates.
+
+Use a converted bundle containing `rna_template_embedding` (the
+[post-CASP converter](https://github.com/jonathan6620/nucleo/tree/8ab3201063c3fd450f059abfefb208dcc4fd967d/optimization/upstream/nucleo-parity/native/af3)
+accepts `--conditioning`). The original bundle still works for jobs
+without templates. A request with slots needs the expanded bundle and
+a single GPU. Contact maps are outside this feature.
+
+For a local regression check, run `python3 af3/test_nucleo_templates.py
+"$RNA_WEIGHTS" --plain "$ORIGINAL_WEIGHTS"`. It alternates inputs of the
+same length in a resident batch and verifies the no-template control.
 
 ### Contacts (Helico)
 
