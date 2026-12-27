@@ -112,7 +112,7 @@ if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
     [ -n "$root" ] || continue
     for sub in "lib64" "targets/$arch_dir/lib" "targets/sbsa-linux/lib" "lib"; do
       if [ -f "$root/$sub/libcudart_static.a" ]; then
-        cuda_link_libs=(-L"$root/$sub")
+        cuda_link_libs=(-L"$(cd "$root/$sub" && pwd -P)")
         break 2
       fi
     done

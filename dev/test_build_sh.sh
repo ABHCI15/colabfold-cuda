@@ -427,11 +427,13 @@ for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
   if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
 
-# 14. Direct g++ link (including spaces in --cuda-home) and NVCC fallback on overrides.
+# 14. Direct g++ link (including spaces and relative --cuda-home) and NVCC fallback on overrides.
+unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 SB5="$TMP/sb5"
 CUDA_SPACE="$TMP/CUDA Toolkit"
 mkdir -p "$CUDA_SPACE/lib64"
 : > "$CUDA_SPACE/lib64/libcudart_static.a"
+CUDA_ABS="$(cd "$CUDA_SPACE/lib64" && pwd -P)"
 make_sandbox "$SB5"
 mkdir -p "$SB5/af3/src" "$SB5/ef2/src" "$SB5/cpp/af3/src" "$SB5/cpp/bioemu2/src" "$SB5/plm"
 touch "$SB5/af3/src/af3.cu" "$SB5/af3/src/a.h" "$SB5/af3/src/a.cuh" \
@@ -452,10 +454,10 @@ chmod +x "$SB5/bin/g++"
 cp "$SB3/bin/nvcc" "$SB5/bin/nvcc"
 : > "$SB5/bin/gxx.log"
 : > "$SB5/bin/nvcc.log"
-PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=$CUDA_SPACE" af3 >/dev/null 2>&1 ||
-  { echo "FAIL: direct g++ link with space in --cuda-home failed" >&2; exit 1; }
-grep -Fq "[-L$CUDA_SPACE/lib64]" "$SB5/bin/gxx.log" ||
-  { echo "FAIL: direct g++ link did not preserve spaced -L path" >&2; exit 1; }
+( cd "$TMP" && PATH="$SB5/bin:/usr/bin:/bin" bash "$SB5/build.sh" --archs=90a "--cuda-home=./CUDA Toolkit" af3 >/dev/null 2>&1 ) ||
+  { echo "FAIL: direct g++ link with relative spaced --cuda-home failed" >&2; exit 1; }
+grep -Fq "[-L$CUDA_ABS]" "$SB5/bin/gxx.log" ||
+  { echo "FAIL: direct g++ link did not resolve relative spaced -L path" >&2; exit 1; }
 if grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
   echo "FAIL: expected direct g++ link, but nvcc linked cf-af3" >&2; exit 1
 fi
