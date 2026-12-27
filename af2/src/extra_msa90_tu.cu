@@ -59,7 +59,7 @@ E90_DEVI uint32_t packH(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 
 // 1. f32ToBf16K & lnBf16_64K
 // =================================================================================================
 __global__ void f32ToBf16K(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (t + 3 < n) {
     const float4 v = *reinterpret_cast<const float4*>(src + t);
@@ -80,7 +80,7 @@ __global__ void f32ToBf16K(const float* __restrict__ src, __nv_bfloat16* __restr
 __global__ void __launch_bounds__(256)
 lnBf16_64K(const __nv_bfloat16* __restrict__ src, half* __restrict__ dst, size_t rows,
            const float* __restrict__ lnS, const float* __restrict__ lnO) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   __shared__ float sS[64], sO[64];
   if (threadIdx.x < 64) { sS[threadIdx.x] = lnS[threadIdx.x]; sO[threadIdx.x] = lnO[threadIdx.x]; }
   __syncthreads();
@@ -135,7 +135,7 @@ extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __rest
                 const float* __restrict__ lnS, const float* __restrict__ lnO,
                 const half* __restrict__ w1, const float* __restrict__ b1,
                 const half* __restrict__ w2, const float* __restrict__ b2) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   extern __shared__ __align__(16) uint8_t sm[];
   half* sW1 = reinterpret_cast<half*>(sm);
   half* sW2 = sW1 + (size_t)ET_C * ET_LDW1;
@@ -272,7 +272,7 @@ extraTransBf16K(const __nv_bfloat16* __restrict__ extraIn, __nv_bfloat16* __rest
 __global__ void __launch_bounds__(128, 4)
 projAdd128To64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
                     const float* __restrict__ bo, __nv_bfloat16* __restrict__ y, size_t rows) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   constexpr int K = 128, C = 64, WARPS = 4, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -339,7 +339,7 @@ gaInBf16K(const __nv_bfloat16* __restrict__ msa, const float* __restrict__ mask,
           const half* __restrict__ wk, const half* __restrict__ wv, const half* __restrict__ wg,
           const float* __restrict__ gb, float* __restrict__ kv, half* __restrict__ gate,
           float* __restrict__ qsum, float* __restrict__ msum, int L, int N, int rowsPerBlock) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   constexpr int C = 64, H = 8, D = 8, NIN = 80;
   constexpr int LDW = NIN + 8, LDX = C + 8;
   __shared__ __align__(16) union {
@@ -470,7 +470,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4)
 gaOutBf16K(const half* __restrict__ gate, const float* __restrict__ avg,
            const half* __restrict__ wo, const float* __restrict__ bo,
            __nv_bfloat16* __restrict__ msa, int L, int N, int rowsPerBlock) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   constexpr int C = 64, K = 64, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -570,7 +570,7 @@ __global__ void __launch_bounds__(LQ_WARPS * 32, 2)
 lnQkvg64Bf16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ lnS,
               const float* __restrict__ lnO, const half* __restrict__ W,
               const float* __restrict__ qb, half* __restrict__ out, size_t rows) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   extern __shared__ __align__(16) uint8_t sm[];
   half* sW = reinterpret_cast<half*>(sm);
   half* sX = sW + (size_t)64 * LQ_LDW;
@@ -691,7 +691,7 @@ lnQkvg64Bf16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ lnS
 __global__ void __launch_bounds__(128, 4)
 projAdd64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
                const float* __restrict__ bo, __nv_bfloat16* __restrict__ y, size_t rows) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   constexpr int K = 64, C = 64, WARPS = 4, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -767,7 +767,7 @@ projAdd64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
 __global__ void __launch_bounds__(256, 2)
 extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
               half* __restrict__ out, int n, size_t rows, float scale, unsigned* pvOvf) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_EXTRAMSA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
   constexpr int BK = 64, BQ = 32, RR = 4;
   constexpr size_t KV_BYTES = (size_t)BK * 32 * 2;  // 4096 B (4 heads x 8 halves x 64 keys)
   constexpr size_t STAGE = 2 * KV_BYTES;            // 8192 B; 2 stages = 16384 B (16 KB)
@@ -975,6 +975,16 @@ extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int 
 static void setSmem(const void* fn, int bytes, const char* name) {
   cudaError_t err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   if (err != cudaSuccess) { fprintf(stderr, "extra90 cudaFuncSetAttribute(%s, %d) failed: %s\n", name, bytes, cudaGetErrorString(err)); exit(1); }
+}
+
+bool tu_nonHopperOk() {
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, extraTransBf16K) != cudaSuccess || attr.ptxVersion < 80) return false;
+  int dev = 0, optin = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+    return false;
+  return optin >= (int)ET_SMEM && optin >= (int)LQ_SMEM;
 }
 
 void tu_f32ToBf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream) {
