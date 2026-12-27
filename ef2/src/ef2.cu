@@ -133,7 +133,7 @@ using ef2_policy::RUN_DEFAULT_PASSES;
 using ef2_policy::resolveTrunkPasses;
 static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const std::string& oracle = o.oracle; const std::string& out = o.out;   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
-  uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : (uint64_t)M.meta("job.seed");
+  uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : M.unsignedMeta("job.seed");
   // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
   // levels and churn - but not its meta/samplerSteps, the checkpoint's inference_num_steps (14), which is only
   // model.forward's default: biohub's fold() runs 200 (sampler.cuh), and so does this port unless --steps says

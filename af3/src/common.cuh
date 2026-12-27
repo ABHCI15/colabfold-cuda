@@ -2110,6 +2110,16 @@ struct Model {
   }
   double meta(const std::string& k) const { return at(k).value; }
   double meta(const std::string& k, double fallback) const { return has(k) ? at(k).value : fallback; }
+  // Job seeds and their count arrive as doubles. The exact upper bound is
+  // exclusive: UINT64_MAX itself rounds up to 2^64 in double precision.
+  uint64_t unsignedMeta(const std::string& k) const {
+    auto it = index.find(k);
+    if (it == index.end() || it->second.kind != 'm') lfFailJob("model.idx needs a scalar " + k);
+    const double v = it->second.value;
+    if (!(v >= 0 && v < 0x1p64) || std::floor(v) != v)
+      lfFailJob("model.idx needs an unsigned 64-bit integer for " + k);
+    return (uint64_t)v;
+  }
   bool flag(const std::string& k) const { return has(k) && at(k).value != 0; }
   // (host reads may come from the fold's output thread too - af3.cu writes each sample's files beside the next
   // sample's confidence - so what they mutate, the host copies and a file's mapping, is guarded)

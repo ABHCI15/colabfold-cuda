@@ -580,7 +580,6 @@ static int foldMain(int argc, char** argv) {
   if (inputs.size() > 1) out = outs[which];
   { const float* sm = M.f("batch.seqMask"); size_t k = M.len("batch.seqMask"); MASK_ALL_ONES = true;
     for (size_t i = 0; i < k; ++i) if (!(sm[i] > 0)) MASK_ALL_ONES = false; }
-  seed = !seedGiven && M.has("job.seed") ? (uint64_t)M.meta("job.seed") : seedNow;   // the job's own modelSeeds[0]
   // --seeds=a,b,c, else the job's modelSeeds, else the one seed: AlphaFold 3 runs every seed, each
   // with its samples, and ranks them all (each seed its own trunk where its MSA rows are drawn - an alignment deeper
   // than a pass reads: seedGroups below - else one trunk serves every seed and a seed costs a diffusion and a confidence)
@@ -588,9 +587,11 @@ static int foldMain(int argc, char** argv) {
   if (!seedsArg.empty()) {
     seedList = seedsArg;
   } else if (!seedGiven && M.has("job.seeds.count")) {
-    for (int k = 0; k < (int)M.meta("job.seeds.count"); ++k) seedList.push_back((uint64_t)M.meta("job.seeds." + std::to_string(k)));
+    const uint64_t count = M.unsignedMeta("job.seeds.count");
+    if (!count || count > INT32_MAX) lfFailJob("model.idx needs a positive 32-bit job.seeds.count");
+    for (int k = 0; k < (int)count; ++k) seedList.push_back(M.unsignedMeta("job.seeds." + std::to_string(k)));
   } else {
-    seedList.push_back(seed);
+    seedList.push_back(!seedGiven && M.has("job.seed") ? M.unsignedMeta("job.seed") : seedNow);
   }
   if (uint64_t dup = 0; findDuplicateSeed(seedList, dup)) {
     fprintf(stderr, "modelSeeds requires distinct values (duplicate seed %llu)\n", (unsigned long long)dup); return 1;
@@ -608,9 +609,6 @@ static int foldMain(int argc, char** argv) {
   // (the frontend's own copy, made for --confidence=summary and thrown away, is read for its PAE alone: no contact map in it - CODEX)
   const bool detailContacts = confidenceMode == lf::ConfidenceMode::Full;
   auto native = [&](const std::string& path) { return nativePath(confidenceMode, inputs[which], path); };
-  if (confidenceMode != lf::ConfidenceMode::Full && seedList.empty()) {
-    fprintf(stderr, "--confidence requires at least one seed\n"); return 1;
-  }
   if (confidenceMode != lf::ConfidenceMode::Full && out != "/dev/null") {
     auto fresh = [&](const std::string& name, bool primary) {
       return freshConfidence(name, !noConfidence, primary && many && !noConfidence) &&

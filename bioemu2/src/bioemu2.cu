@@ -380,7 +380,7 @@ static double checkRealAtoms(const char* label, const float* d, const std::strin
 static int foldInput(const Opts& given) {
   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
   Opts o = given;
-  if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
+  if (!o.seedGiven && M.has("job.seed")) o.seed = M.unsignedMeta("job.seed");
   SAMPLER_COND.forget();       // (a fold's conditioning is its own: sampler.cuh)
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
