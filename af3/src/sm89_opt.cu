@@ -9,6 +9,14 @@ namespace sm89 {
 constexpr float LOG2E = 1.4426950408889634f;
 
 __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
+__device__ __forceinline__ uint32_t asU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
+__device__ __forceinline__ void stcs16(void* dst, const uint4& v) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+  *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
 __device__ __forceinline__ uint32_t packH2(float a, float b) {
   __half2 h = __floats2half2_rn(a, b);
   return *reinterpret_cast<uint32_t*>(&h);
@@ -28,6 +36,17 @@ __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
+#else
+  *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void cpAsync16KeepLast(void* dst, const void* src, bool valid) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
+  asm volatile("{\n\t.reg .b64 pol;\n\t"
+               "createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\t"
+               "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, pol;\n\t}"
+               :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
 #else
   *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
 #endif
@@ -101,6 +120,7 @@ template <class PT> __device__ __forceinline__ float2 ld2f(const PT* p) {
 }
 
 // 0-conflict SMEM swizzles
+__device__ __forceinline__ int sw32b(int r, int cBytes)  { return (r << 5) + ((((cBytes >> 4) ^ ((r >> 2) & 1)) << 4)); }
 __device__ __forceinline__ int sw64b(int r, int cBytes)  { return (r << 6) + ((((cBytes >> 4) ^ ((r >> 1) & 3)) << 4)); }
 __device__ __forceinline__ int sw128b(int r, int cBytes) { return (r << 7) + ((((cBytes >> 4) ^ (r & 7)) << 4)); }
 __device__ __forceinline__ int sw128h(int r, int c)      { return (r << 7) + (((c >> 3) ^ (r & 7)) << 3); }
@@ -135,6 +155,15 @@ __global__ void packWeight8_128x64K(const half* __restrict__ W, F8* __restrict__
   int rem2 = (int)(rem & 8191);
   int ln = rem2 >> 6, lk = rem2 & 63;
   int k = kc * 64 + lk, n = nt * 128 + ln;
+  out[idx] = F8(__half2float(W[(size_t)k * N + n]) * s);
+}
+
+__global__ void packWeight8_TNK(const half* __restrict__ W, F8* __restrict__ out, int K, int N, float s) {
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t total = (size_t)K * N;
+  if (idx >= total) return;
+  int n = (int)(idx / (size_t)K);
+  int k = (int)(idx - (size_t)n * K);
   out[idx] = F8(__half2float(W[(size_t)k * N + n]) * s);
 }
 
@@ -1171,6 +1200,10 @@ void packWeight8_128x64(const half* W, F8* out, int K, int N, float wScale, cuda
   size_t total = (size_t)K * N;
   packWeight8_128x64K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W, out, K, N, wScale);
 }
+void packWeight8_TN(const half* W, F8* out, int K, int N, float wScale, cudaStream_t stream) {
+  size_t total = (size_t)K * N;
+  packWeight8_TNK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W, out, K, N, wScale);
+}
 void packTransUp8(const half* W1, F8* out, int C, int I, float wScale, cudaStream_t stream) {
   size_t total = (size_t)C * 2 * I;
   packTransUp8K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W1, out, C, I, wScale);
@@ -1315,6 +1348,173 @@ void launchGridQkvg8_384(const F8* norm8, const F8* Wqkvg8, F8* Q8, F8* K8, F8* 
   smemOnce(gridQkvg8_384K, done, GEMM8_SMEM);
   dim3 grid(12, (unsigned)((n + 63) / 64), (unsigned)((rows + 1) / 2));
   gridQkvg8_384K<<<grid, 128, GEMM8_SMEM, stream>>>(norm8, Wqkvg8, Q8, K8, Vt8, G8, n, NK, rows, alpha, qScaleLog2e);
+}
+
+// ============================================================================
+// Wave 47/50: Custom sm_89 Strided-Batched E4M3 FP8 GEMM (TN, E4M3 output)
+// C_rm[b][r, c] = E4M3(alpha * sum_{lk=0..k-1} B[b*sB + r*ldb + lk] * A[b*sA + c*lda + lk])
+//   for r in [0..n-1], c in [0..m-1], stored at Cm[b*sC + r*ldc + c].
+// ============================================================================
+
+constexpr size_t FP8_TN_2S_SMEM = 2 * 16384;  // 32,768 B -> 3 CTAs/SM = 12 warps/SM (128 thr, 128x128x64)
+
+template <bool FULL_TILE>
+__global__ void __launch_bounds__(128, 3)
+fp8GemmTN_128_2S_H16K(int m, int n, int k, float alpha,
+                      const unsigned char* __restrict__ A, int lda, long long sA,
+                      const unsigned char* __restrict__ B, int ldb, long long sB,
+                      unsigned char* __restrict__ Cm, int ldc, long long sC) {
+#if SM89_DEV
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int tilesR = (n + 127) >> 7;
+  const int tilesC = (m + 127) >> 7;
+  const int bIdx   = (int)blockIdx.y;
+  const int lin    = (int)blockIdx.x;
+  constexpr int GROUP_R = 4;
+  const int groupSize = GROUP_R * tilesC;
+  const int groupId   = lin / groupSize;
+  const int firstR    = groupId * GROUP_R;
+  const int remR      = tilesR - firstR;
+  const int curGroupR = remR < GROUP_R ? remR : GROUP_R;
+  const int inGroup   = lin - groupId * groupSize;
+  const int tr        = firstR + (inGroup % curGroupR);
+  const int tc        = inGroup / curGroupR;
+  const int r0        = tr * 128;
+  const int c0        = tc * 128;
+
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int wm = warp & 1, wn = warp >> 1;  // WM=2 (64 rows/warp), WN=2 (64 cols/warp)
+  const int r_t = tid >> 2, c_t = (tid & 3) << 4;
+  const int dAB = sw64b(r_t, c_t);
+  const int aBase = sw64b(wm * 64 + (lane & 15), (lane >> 4) << 4);
+  const int bBase = sw64b(wn * 64 + (lane & 7) + ((lane >> 4) << 3), ((lane >> 3) & 1) << 4);
+
+  auto As = [&](int st) { return smem + st * 16384; };
+  auto Bs = [&](int st) { return smem + st * 16384 + 8192; };
+
+  const unsigned char* bBatch = B + (size_t)bIdx * (size_t)sB;
+  const unsigned char* aBatch = A + (size_t)bIdx * (size_t)sA;
+  const unsigned char *srcB[4], *srcA[4];
+  bool okB[4], okA[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int rr = r0 + r_t + 32 * i;
+    const int cc = c0 + r_t + 32 * i;
+    okB[i] = FULL_TILE || (rr < n);
+    okA[i] = FULL_TILE || (cc < m);
+    srcB[i] = bBatch + (size_t)(okB[i] ? rr : 0) * (size_t)ldb + c_t;
+    srcA[i] = aBatch + (size_t)(okA[i] ? cc : 0) * (size_t)lda + c_t;
+  }
+
+  const int KC = (k + 63) >> 6;
+  auto issue = [&](int kc) {
+    if (kc < KC) {
+      unsigned char *dstA = As(kc & 1) + dAB, *dstB = Bs(kc & 1) + dAB;
+      const int lk = kc << 6;
+      if constexpr (FULL_TILE) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) cpAsync16(dstA + i * 2048, srcB[i] + lk, true);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) cpAsync16(dstB + i * 2048, srcA[i] + lk, true);
+      } else {
+        const bool okK = (lk + c_t < k);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) cpAsync16(dstA + i * 2048, srcB[i] + lk, okB[i] && okK);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) cpAsync16(dstB + i * 2048, srcA[i] + lk, okA[i] && okK);
+      }
+    }
+    cpCommit();
+  };
+
+  issue(0);
+  uint32_t acc[4][8][2] = {};
+  uint32_t af[2][4][4], bf[2][4][4];
+  auto load = [&](int buf, int st, int ks_) {
+    const unsigned char *a0 = As(st) + (aBase ^ (ks_ * 32));
+    const unsigned char *b0 = Bs(st) + (bBase ^ (ks_ * 32));
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) ldsm4(af[buf][mi], a0 + mi * 1024);
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) ldsm4(bf[buf][nj], b0 + nj * 1024);
+  };
+  auto mmas = [&](int buf) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        mma8h(acc[mi][2 * nj],     af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        mma8h(acc[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+      }
+  };
+  cpWait<0>(); __syncthreads();
+  issue(1); load(0, 0, 0);
+#pragma unroll 2
+  for (int kc = 0; kc < KC; ++kc) {
+    load(1, kc & 1, 1); mmas(0);
+    if (kc + 1 < KC) { cpWait<0>(); __syncthreads(); issue(kc + 2); load(0, (kc + 1) & 1, 0); }
+    mmas(1);
+  }
+  cpWait<0>();
+  __syncthreads();
+
+  unsigned char* Os = smem + warp * 4096;
+  const __half2 ah = __float2half2_rn(alpha);
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int rA = mi * 16 + g, rB = rA + 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = j * 8 + tig * 2;
+      const uint32_t h0 = asU32(__hmul2(asH2(acc[mi][j][0]), ah));
+      const uint32_t h1 = asU32(__hmul2(asH2(acc[mi][j][1]), ah));
+      *reinterpret_cast<unsigned short*>(Os + sw64b(rA, col) + (col & 15)) = (unsigned short)e4m3x2h(h0);
+      *reinterpret_cast<unsigned short*>(Os + sw64b(rB, col) + (col & 15)) = (unsigned short)e4m3x2h(h1);
+    }
+  }
+  __syncwarp();
+  unsigned char* cOut = Cm + (size_t)bIdx * (size_t)sC;
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int idx = it * 32 + lane;
+    const int r = idx >> 2, c16 = (idx & 3) << 4;
+    const int gr = r0 + wm * 64 + r, gc = c0 + wn * 64 + c16;
+    if (FULL_TILE || (gr < n && gc < m)) {
+      stcs16(cOut + (size_t)gr * (size_t)ldc + gc, *reinterpret_cast<const uint4*>(Os + sw64b(r, c16)));
+    }
+  }
+#endif
+}
+
+bool launchFp8GemmTN_E4M3(int m, int n, int k, float alpha,
+                          const void* A, int lda, long long sA,
+                          const void* B, int ldb, long long sB,
+                          void* Cm, int ldc, long long sC,
+                          int batch, cudaStream_t stream) {
+  if (batch < 64 || batch > 65535 || m < 256 || n < 256 || k < 256 || k > 2048) return false;
+  if ((m & 15) != 0 || (k & 15) != 0 || (lda & 15) != 0 || (ldb & 15) != 0 || (ldc & 15) != 0) return false;
+  if (sA < 0 || sB < 0 || sC < 0 || ((sA | sB | sC) & 15) != 0) return false;
+  if ((((uintptr_t)A | (uintptr_t)B | (uintptr_t)Cm) & 15) != 0) return false;
+  const int tilesR = (n + 127) >> 7;
+  const int tilesC = (m + 127) >> 7;
+  const long long gridX = (long long)tilesR * (long long)tilesC;
+  if (gridX <= 0 || gridX > 65535) return false;
+  const dim3 grid((unsigned)gridX, (unsigned)batch);
+  const unsigned char* Ap = reinterpret_cast<const unsigned char*>(A);
+  const unsigned char* Bp = reinterpret_cast<const unsigned char*>(B);
+  unsigned char* Cp = reinterpret_cast<unsigned char*>(Cm);
+
+  const bool fullTile = ((n & 127) == 0) && ((m & 127) == 0) && ((k & 63) == 0);
+  if (fullTile) {
+    static thread_local bool done = false;
+    smemOnce(fp8GemmTN_128_2S_H16K<true>, done, FP8_TN_2S_SMEM);
+    fp8GemmTN_128_2S_H16K<true><<<grid, 128, FP8_TN_2S_SMEM, stream>>>(m, n, k, alpha, Ap, lda, sA, Bp, ldb, sB, Cp, ldc, sC);
+  } else {
+    static thread_local bool done = false;
+    smemOnce(fp8GemmTN_128_2S_H16K<false>, done, FP8_TN_2S_SMEM);
+    fp8GemmTN_128_2S_H16K<false><<<grid, 128, FP8_TN_2S_SMEM, stream>>>(m, n, k, alpha, Ap, lda, sA, Bp, ldb, sB, Cp, ldc, sC);
+  }
+  return true;
 }
 
 }  // namespace sm89

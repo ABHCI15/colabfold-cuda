@@ -9,37 +9,48 @@
 #pragma once
 namespace opmin {
 
-constexpr int CM = 64, O = 32, NC = 2 * O, R = 64, LDA = CM * 2 + 16, LDB = NC * 2 + 16;
-constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * LDB;      // 9,216 + 9,216 B
+constexpr int O = 32, NC = 2 * O, R = 64, LDB = NC * 2 + 16;
+template <int CM> constexpr size_t SMEM_BYTES = (size_t)R * (CM * 2 + 16) + (size_t)CM * LDB;
 
-__global__ void __launch_bounds__(128, 6)
+template <int CM = 64>
+__global__ void __launch_bounds__(128, CM == 64 ? 6 : 2)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
     const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
+  constexpr int LDA = CM * 2 + 16;
+  constexpr int K = CM / 32;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const size_t row0 = (size_t)blockIdx.x * R;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  // both weights [64][32] side by side as one [64][64] B tile: columns 0..31 left, 32..63 right
+  // both weights [CM][32] side by side as one [CM][64] B tile: columns 0..31 left, 32..63 right
   for (int p = threadIdx.x; p < CM * NC / 8; p += 128) {
     const int k = p / (NC / 8), q = p % (NC / 8);
     cpAsync16(Bs + k * LDB + q * 16, (q < O / 8 ? wl : wr) + (size_t)k * O + (q % (O / 8)) * 8, true);
   }
   cpCommit();
   // the LayerNorm as layerNormK's: a warp a row, 16 rows a warp
-  const float s0 = __ldg(lnS + lane), s1 = __ldg(lnS + lane + 32), o0 = __ldg(lnO + lane), o1 = __ldg(lnO + lane + 32);
+  float sc[K], of[K];
+#pragma unroll
+  for (int k = 0; k < K; ++k) { sc[k] = __ldg(lnS + lane + k * 32); of[k] = __ldg(lnO + lane + k * 32); }
   for (int lr = warp * 16; lr < warp * 16 + 16; ++lr) {
     const size_t r = row0 + lr;
     half* y = reinterpret_cast<half*>(As + lr * LDA);
-    if (r >= rows) { y[lane] = __float2half_rn(0.f); y[lane + 32] = __float2half_rn(0.f); continue; }
-    const float* x = msa + r * CM;
-    float xv[2] = { x[lane], x[lane + 32] }, s = 0, ss = 0;
+    if (r >= rows) {
 #pragma unroll
-    for (int k = 0; k < 2; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
+      for (int k = 0; k < K; ++k) y[lane + k * 32] = __float2half_rn(0.f);
+      continue;
+    }
+    const float* x = msa + r * CM;
+    float xv[K], s = 0, ss = 0;
+#pragma unroll
+    for (int k = 0; k < K; ++k) xv[k] = x[lane + k * 32];
+#pragma unroll
+    for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
     const float mean = s / CM, inv = rsqrtf(ss / CM - mean * mean + 1e-5f);
-    y[lane] = __float2half_rn((xv[0] - mean) * inv * s0 + o0);
-    y[lane + 32] = __float2half_rn((xv[1] - mean) * inv * s1 + o1);
+#pragma unroll
+    for (int k = 0; k < K; ++k) y[lane + k * 32] = __float2half_rn((xv[k] - mean) * inv * sc[k] + of[k]);
   }
   cpWait<0>();
   __syncthreads();
@@ -76,10 +87,18 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
   }
 }
 
-inline bool applies(int Cm, int o) { return ccMajor() >= 8 && Cm == CM && o == O; }
+inline bool applies(int Cm, int o) {
+  return ccMajor() >= 8 && o == O && (Cm == 64 || (ccOf() == 89 && approxAllowed(2) && Cm == 128));
+}
 inline void run(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
-                half* L, half* Rr, size_t rows) {
-  inK<<<(unsigned)((rows + R - 1) / R), 128, SMEM, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+                half* L, half* Rr, size_t rows, int Cm = 64) {
+  if (Cm == 128) {
+    static thread_local bool attr128 = false;
+    if (!attr128) { smemAttr(inK<128>, (int)SMEM_BYTES<128>); attr128 = true; }
+    inK<128><<<(unsigned)((rows + R - 1) / R), 128, SMEM_BYTES<128>, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+  } else {
+    inK<64><<<(unsigned)((rows + R - 1) / R), 128, SMEM_BYTES<64>, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
+  }
   CK(cudaGetLastError());
 }
 

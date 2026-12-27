@@ -319,6 +319,23 @@ __global__ void outerProductRowsK(const float* a, const float* b, float* out, in
   int e = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / n), j = (int)(ij % n);
   out[t] = a[(size_t)i * C + e] * b[(size_t)j * C + e];
 }
+__global__ void outerProductRowsBf16K(const float* __restrict__ a, const float* __restrict__ b, __nv_bfloat16* __restrict__ out, int i0, int rowsI, int n, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((C & 3) == 0) {
+    size_t c4 = (size_t)(C >> 2);
+    if (t >= (size_t)rowsI * n * c4) return;
+    int e = (int)(t % c4) << 2; size_t ij = t / c4; int i = i0 + (int)(ij / n), j = (int)(ij % n);
+    float4 a4 = *(const float4*)(a + (size_t)i * C + e), b4 = *(const float4*)(b + (size_t)j * C + e);
+    uint2 w;
+    reinterpret_cast<__nv_bfloat162*>(&w)[0] = __floats2bfloat162_rn(a4.x * b4.x, a4.y * b4.y);
+    reinterpret_cast<__nv_bfloat162*>(&w)[1] = __floats2bfloat162_rn(a4.z * b4.z, a4.w * b4.w);
+    reinterpret_cast<uint2*>(out)[t] = w;
+    return;
+  }
+  if (t >= (size_t)rowsI * n * C) return;
+  int e = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / n), j = (int)(ij % n);
+  out[t] = __float2bfloat16(a[(size_t)i * C + e] * b[(size_t)j * C + e]);
+}
 // boltz2's split pair heads: the inter-chain logits where the two tokens' chains differ
 // rows [r0, r0 + cnt) of z + z^T, row-major
 template <class PT = float>
@@ -410,14 +427,23 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
   // the outer product of the two s_inputs projections through sToZProdOut, in row chunks
   int rowsPer = std::max<int>(1, (int)(CHUNK / ((size_t)n * C)));
   float* prod = scratch<float>("conf.prod", (size_t)std::min(rowsPer, n) * n * C);
-  for (int i0 = 0; i0 < n; i0 += rowsPer) {
-    int r = std::min(rowsPer, n - i0); size_t elems = (size_t)r * n * C;
-    outerProductRowsK<<<blocks((C & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(p1, p2, prod, i0, r, n, C);
-    if (!p16) { linear<float, float>(prod, pair + (size_t)i0 * n * C, (size_t)r * n, C, C, R + "sToZProdOut", false, 1.f); continue; }
-    float* out = scratch<float>("conf.prodOut", (size_t)std::min(rowsPer, n) * n * C);   // (a bf16 pair: added through f32)
-    linear<float, float>(prod, out, (size_t)r * n, C, C, R + "sToZProdOut");
-    pairAddK<__nv_bfloat16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
-      reinterpret_cast<float*>(reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)i0 * n * C), out, elems);
+  if (sm89::enabled() && p16) {
+    __nv_bfloat16* prodBf = reinterpret_cast<__nv_bfloat16*>(prod);
+    for (int i0 = 0; i0 < n; i0 += rowsPer) {
+      int r = std::min(rowsPer, n - i0); size_t elems = (size_t)r * n * C;
+      outerProductRowsBf16K<<<blocks((C & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(p1, p2, prodBf, i0, r, n, C);
+      linear<__nv_bfloat16, __nv_bfloat16>(prodBf, reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)i0 * n * C, (size_t)r * n, C, C, R + "sToZProdOut", false, 1.f);
+    }
+  } else {
+    for (int i0 = 0; i0 < n; i0 += rowsPer) {
+      int r = std::min(rowsPer, n - i0); size_t elems = (size_t)r * n * C;
+      outerProductRowsK<<<blocks((C & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(p1, p2, prod, i0, r, n, C);
+      if (!p16) { linear<float, float>(prod, pair + (size_t)i0 * n * C, (size_t)r * n, C, C, R + "sToZProdOut", false, 1.f); continue; }
+      float* out = scratch<float>("conf.prodOut", (size_t)std::min(rowsPer, n) * n * C);   // (a bf16 pair: added through f32)
+      linear<float, float>(prod, out, (size_t)r * n, C, C, R + "sToZProdOut");
+      pairAddK<__nv_bfloat16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
+        reinterpret_cast<float*>(reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)i0 * n * C), out, elems);
+    }
   }
 }
 // ...on several GPUs: this rank's rows [lo, lo + rows) of the pair (base: the bf16 slab indexed by global pair), from
@@ -472,7 +498,15 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
 }
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
 // ptm and iptm are reduced, in the head, from the global one
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm; };
+struct ConfidenceOut {
+  std::vector<float> plddt, pae, pde, tmTerm;
+  double meanPlddt, ptm, iptm;
+  std::vector<double> chainRowSum, chainPaeMin;
+  const char* paeJsonPtr = nullptr;
+  size_t paeJsonLen = 0;
+  std::string paeJsonOwned;
+  bool hasChainSummaries = false;
+};
 
 // tmChainK's inputs for tokens of chain `chainOfToken` (any id; < 0 or masked: none): the dense chain index of every
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two

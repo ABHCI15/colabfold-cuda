@@ -866,7 +866,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   // form through its three-tile variant)
   bool fused = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(AFFN_BYTES<true>)) {
+    if (!up && C == 128 && I == 256 && sm89::atomFfn8_128(tn, projected, R, C, I, w1, B + ".ffwTransition2")) {
+      fused = true;
+    } else if (C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(AFFN_BYTES<true>)) {
       const unsigned nb = (unsigned)((R + 63) / 64);
       if (up) {
         const half* w1t = upW1Tiles(Wh(w1), C, I, AFFN_NC);

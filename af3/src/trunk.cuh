@@ -406,6 +406,7 @@ struct Trunk {
   // mask are drawn before its stack), so made by the first block's and kept - where opm.norm is private (no shared slot);
   // cleared at each stack's start (merge review R66)
   bool opmNormHeld = false;
+  bool msaPlReady = false;
   bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
@@ -1079,6 +1080,12 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
   T* ln = scratch<T>("emb.prevln", per * C);
   if (t.p16 && !tight) scratch<float>("p16.tmp", std::max<size_t>(1, std::min(per, CHUNK / C)) * C);
+  if constexpr (std::is_same_v<T, half>) {
+    if (sm89::enabled() && t.p16 && !tight && t.pass == 0) {
+      (void)Wbf(E + "prevEmbedding");
+      sm89::prewarmRecyclePrevPair8_384(C, E);
+    }
+  }
   if (t.mcOn) {
     // protenix's MC dropout masks the projected term element by element, so it is projected into its own rows,
     // dropped, then added - not the first pass's broadcast row, nor projected straight into the pair
@@ -1097,10 +1104,27 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     }
   } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
     // (the last pass's pair is t.pair until the outer sum below: its LN first, then the sum, then the projection added)
-    layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
-    WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
-    onSeam("z_before_prev", t.pair, pairs * C);
-    linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
+    if constexpr (std::is_same_v<T, half>) {
+      if (sm89::enabled() && t.p16 && !M.has("oracle.trunk.stages.z_before_prev")) {
+        const bool fusedRec = sm89::recyclePrevPair8_384(t.pair, left, right, n, C, E);
+        if (!fusedRec) {
+          __nv_bfloat16* lnBf = reinterpret_cast<__nv_bfloat16*>(ln);
+          layerNormPairRows<__nv_bfloat16>(t.pair, true, 0, lnBf, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+          outerSumK<__nv_bfloat16><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C);
+          linear<__nv_bfloat16, __nv_bfloat16>(lnBf, reinterpret_cast<__nv_bfloat16*>(t.pair), pairs, C, C, E + "prevEmbedding", false, 1.f);
+        }
+      } else {
+        layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+        WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+        onSeam("z_before_prev", t.pair, pairs * C);
+        linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
+      }
+    } else {
+      layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+      WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+      onSeam("z_before_prev", t.pair, pairs * C);
+      linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
+    }
   } else if (t.pass == 0 && !M.has("oracle.trunk.stages.z_before_prev")) {
     float* prev0 = scratch<float>("emb.prev0", C);
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
@@ -1293,6 +1317,63 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
   }
   if (i < n) y[i] += s * x[i];
 }
+__global__ void reluScaleToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, float s, size_t n) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((n & 3) == 0) {
+    if (i < (n >> 2)) {
+      float4 v = reinterpret_cast<const float4*>(in)[i];
+      uint2 w;
+      reinterpret_cast<__nv_bfloat162*>(&w)[0] = __floats2bfloat162_rn(fmaxf(v.x, 0.f) * s, fmaxf(v.y, 0.f) * s);
+      reinterpret_cast<__nv_bfloat162*>(&w)[1] = __floats2bfloat162_rn(fmaxf(v.z, 0.f) * s, fmaxf(v.w, 0.f) * s);
+      reinterpret_cast<uint2*>(out)[i] = w;
+    }
+    return;
+  }
+  if (i < n) out[i] = __float2bfloat16(fmaxf(in[i], 0.f) * s);
+}
+__global__ void templateInitGeomBf16_64K(const __nv_bfloat16* __restrict__ query16,
+                                         __nv_bfloat16* __restrict__ act16,
+                                         __nv_bfloat16* __restrict__ before16,
+                                         const float* __restrict__ row, const float* __restrict__ col,
+                                         const int* __restrict__ bin, const float* __restrict__ pb,
+                                         const float* __restrict__ uv, const float* __restrict__ bb,
+                                         const float* __restrict__ W0, const float* __restrict__ W1,
+                                         const float* __restrict__ W4, const float* __restrict__ W5,
+                                         const float* __restrict__ W6, const float* __restrict__ W7,
+                                         int n, size_t pairs) {
+  size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t4 >= pairs * 16) return;
+  int c = (int)(t4 & 15) << 2;
+  size_t p = t4 >> 4;
+  int i = (int)(p / (size_t)n), j = (int)(p - (size_t)i * (size_t)n);
+  const __nv_bfloat16* qSrc = query16 ? query16 : act16;
+  uint2 qw = *reinterpret_cast<const uint2*>(qSrc + (t4 << 2));
+  float2 q0 = make_float2(__uint_as_float(qw.x << 16), __uint_as_float(qw.x & 0xFFFF0000u));
+  float2 q1 = make_float2(__uint_as_float(qw.y << 16), __uint_as_float(qw.y & 0xFFFF0000u));
+  float4 r4  = *reinterpret_cast<const float4*>(row + (size_t)j * 64 + c);
+  float4 cl4 = *reinterpret_cast<const float4*>(col + (size_t)i * 64 + c);
+  float v0 = q0.x + (r4.x + cl4.x);
+  float v1 = q0.y + (r4.y + cl4.y);
+  float v2 = q1.x + (r4.z + cl4.z);
+  float v3 = q1.y + (r4.w + cl4.w);
+  if (bin != nullptr) {
+    int b = bin[p];
+    float4 gv = (b >= 0) ? *reinterpret_cast<const float4*>(W0 + (size_t)b * 64 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float pbp = pb[p], u0 = uv[p * 3], u1 = uv[p * 3 + 1], u2 = uv[p * 3 + 2], bbp = bb[p];
+    float4 w1 = *reinterpret_cast<const float4*>(W1 + c), w4 = *reinterpret_cast<const float4*>(W4 + c);
+    float4 w5 = *reinterpret_cast<const float4*>(W5 + c), w6 = *reinterpret_cast<const float4*>(W6 + c), w7 = *reinterpret_cast<const float4*>(W7 + c);
+    v0 += gv.x + pbp * w1.x + u0 * w4.x + u1 * w5.x + u2 * w6.x + bbp * w7.x;
+    v1 += gv.y + pbp * w1.y + u0 * w4.y + u1 * w5.y + u2 * w6.y + bbp * w7.y;
+    v2 += gv.z + pbp * w1.z + u0 * w4.z + u1 * w5.z + u2 * w6.z + bbp * w7.z;
+    v3 += gv.w + pbp * w1.w + u0 * w4.w + u1 * w5.w + u2 * w6.w + bbp * w7.w;
+  }
+  uint2 nw;
+  __nv_bfloat162 h0 = __floats2bfloat162_rn(v0, v1), h1 = __floats2bfloat162_rn(v2, v3);
+  nw.x = *reinterpret_cast<const uint32_t*>(&h0);
+  nw.y = *reinterpret_cast<const uint32_t*>(&h1);
+  *reinterpret_cast<uint2*>(act16 + (t4 << 2)) = nw;
+  if (before16 != nullptr) *reinterpret_cast<uint2*>(before16 + (t4 << 2)) = nw;
+}
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
   int n = t.n, Cq = t.C;
@@ -1346,6 +1427,93 @@ void templateEmbedding(Trunk& t, float* out) {
   const bool parked = live == 1 && tight && out == t.pair && !sharded(t) && parkWorthIt("tmpl.pairOnCard", pairs * (size_t)(Cq + Ct) * 4);
   if (parked) { parkToHost(t.pair, pairs * Cq * (t.p16 ? 2 : 4)); out = nullptr; }
   const float* pairSrc = parked ? PARK_HOST : t.pair;
+  int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
+  if constexpr (std::is_same_v<T, half>) {
+    bool fastTmpl64 = sm89::enabled() && fp8Tensor() && fp8Attn() && Ct == 64 && !sharded(t) &&
+                      !tight && !parked && !fused && t.swap && n >= 80 && nb > 0 &&
+                      !M.flag("trunk.dialect.parallelPairformer") &&
+                      !M.flag("trunk.dialect.chaiTemplates") &&
+                      !hasW(P + "templateFeatureBias");
+    if (fastTmpl64) {
+      for (int b = 0; b < nb; ++b) {
+        std::string B = P + "blocks." + std::to_string(b);
+        std::string op = B + ".triangleMultiplicationOutgoing";
+        std::string ip = B + ".triangleMultiplicationIncoming";
+        std::string a1 = B + ".pairAttention1";
+        std::string a2 = B + ".pairAttention2";
+        std::string tr = B + ".pairTransition";
+        if (isDeadTriangle(op) || isDeadTriangle(ip) || isDeadTransition(tr) ||
+            lenW(op + ".projection") != (size_t)2 * 64 * 64 ||
+            lenW(ip + ".projection") != (size_t)2 * 64 * 64 ||
+            !M.has(a1 + ".heads") || !M.has(a2 + ".heads") ||
+            (int)M.meta(a1 + ".dimension") != 32 || (int)M.meta(a2 + ".dimension") != 32 ||
+            (int)M.meta(a1 + ".heads") != (int)M.meta(a2 + ".heads") ||
+            ((int)M.meta(a1 + ".heads") != 2 && (int)M.meta(a1 + ".heads") != 4) ||
+            (!MASK_ALL_ONES && t.pairMask) ||
+            hasW(a1 + ".gatingQueryBias") || hasW(a1 + ".outputProjectionBias") ||
+            hasW(a2 + ".gatingQueryBias") || hasW(a2 + ".outputProjectionBias") ||
+            (lenW(tr + ".transition1") % ((size_t)2 * 64 * 64)) != 0) {
+          fastTmpl64 = false;
+          break;
+        }
+      }
+    }
+    if (fastTmpl64) {
+      __nv_bfloat16* lnBf = reinterpret_cast<__nv_bfloat16*>(ln);
+      auto queryIntoBf16 = [&](__nv_bfloat16* dst) {
+        layerNormPairRows<__nv_bfloat16>(pairSrc, t.p16, 0, lnBf, pairs, Cq, P + "queryEmbeddingNormScale", P + "queryEmbeddingNormOffset");
+        linear<__nv_bfloat16, __nv_bfloat16>(lnBf, dst, pairs, Cq, Ct, P + "templatePairEmbedding8");
+      };
+      __nv_bfloat16* query16 = (live == 1) ? nullptr : scratch<__nv_bfloat16>("tmpl.query", pairs * Ct);
+      if (live != 1) queryIntoBf16(query16);
+      __nv_bfloat16* act16    = scratch<__nv_bfloat16>("tmpl.act", pairs * Ct);
+      __nv_bfloat16* before16 = outer ? scratch<__nv_bfloat16>("tmpl.before", pairs * Ct) : nullptr;
+      float* summed = scratch<float>("tmpl.summed", pairs * Ct);
+      CK(cudaMemsetAsync(summed, 0, pairs * Ct * 4, STREAM));
+      float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
+      float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
+      for (int k = 0; k < passes; ++k) {
+        std::string S = "template." + std::to_string(k) + ".";
+        float repeat = (float)M.meta(S + "repeat");
+        if (repeat == 0.f) continue;
+        if (live == 1) queryIntoBf16(act16);
+        onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);
+        linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
+        linear<float, float>(oh, col, n, 31, Ct, P + "templatePairEmbedding3");
+        const int* binPtr = nullptr;
+        const float *pbPtr = nullptr, *uvPtr = nullptr, *bbPtr = nullptr;
+        const float *w0Ptr = nullptr, *w1Ptr = nullptr, *w4Ptr = nullptr, *w5Ptr = nullptr, *w6Ptr = nullptr, *w7Ptr = nullptr;
+        if (M.has(S + "distogramBin")) {
+          int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
+          if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
+            fprintf(stderr, "%sdistogram: %zu pairs of %d bins, not %zu of %d\n", S.c_str(), M.len(S + "distogramBin"),
+                    (int)M.meta(S + "distogramBins"), allPairs, bins); lfExit(1);
+          }
+          binPtr = Idev(S + "distogramBin"); pbPtr = Fdev(S + "pseudoBetaMask2d");
+          uvPtr = Fdev(S + "unitVector"); bbPtr = Fdev(S + "backboneMask2d");
+          w0Ptr = W(P + "templatePairEmbedding0"); w1Ptr = W(P + "templatePairEmbedding1");
+          w4Ptr = W(P + "templatePairEmbedding4"); w5Ptr = W(P + "templatePairEmbedding5");
+          w6Ptr = W(P + "templatePairEmbedding6"); w7Ptr = W(P + "templatePairEmbedding7");
+        }
+        templateInitGeomBf16_64K<<<blocks(pairs * 16), 256, 0, STREAM>>>(
+          query16, act16, before16, row, col, binPtr, pbPtr, uvPtr, bbPtr,
+          w0Ptr, w1Ptr, w4Ptr, w5Ptr, w6Ptr, w7Ptr, n, pairs);
+        sm89::runFusedTemplateStack64_8(reinterpret_cast<float*>(act16), true, t.pairMask,
+                                        n, nb, P, t.divide, before16, summed, repeat);
+      }
+      if (t.p16 && out == t.pair) {
+        __nv_bfloat16* sumBf = scratch<__nv_bfloat16>("p16.tmp", pairs * Ct);
+        reluScaleToBf16K<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(
+          summed, sumBf, 1.f / (1e-7f + templates), pairs * Ct);
+        linear<__nv_bfloat16, __nv_bfloat16>(sumBf, reinterpret_cast<__nv_bfloat16*>(out), pairs, Ct, Cq, P + "outputLinear", false, 1.f);
+      } else {
+        reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
+        linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
+      }
+      if (giveBack) { mg::release({ "sh.tz", "sh.bg", "sh.biasg" }); if (zTBytes) t.zTS = &mg::shared("sh.zT", zTBytes); }
+      return;
+    }
+  }
   auto queryInto = [&](float* dst) {
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
       size_t r = std::min(per, pairs - r0);
@@ -1375,7 +1543,6 @@ void templateEmbedding(Trunk& t, float* out) {
   if (live != 1) CK(cudaMemsetAsync(summed, 0, pairs * Ct * 4, STREAM));
   float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
-  int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
@@ -1457,7 +1624,12 @@ void templateEmbedding(Trunk& t, float* out) {
   }
   // divided by every slot (not the real ones), relu, projected (parked: already, and from f16)
   if (summed16) linearIntoPair<half>(summed16, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
-  else {
+  else if (sm89::enabled() && t.p16 && out == t.pair && std::is_same_v<T, half>) {
+    __nv_bfloat16* sumBf = scratch<__nv_bfloat16>("p16.tmp", pairs * Ct);
+    reluScaleToBf16K<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(
+      summed, sumBf, 1.f / (1e-7f + templates), pairs * Ct);
+    linear<__nv_bfloat16, __nv_bfloat16>(sumBf, reinterpret_cast<__nv_bfloat16*>(out), pairs, Ct, Cq, P + "outputLinear", false, 1.f);
+  } else {
     reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
     linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   }
@@ -1513,7 +1685,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
                                                            {pre + ".rightProjection", Cm * O, false}});
       const half* wp = Wh(w);
       opmin::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), wp, wp + (size_t)Cm * O,
-                 t.msaMask, L, R, rows);
+                 t.msaMask, L, R, rows, Cm);
     }
   }
   if (!fusedIn) {
@@ -1572,11 +1744,90 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     }
   }
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
+  if constexpr (std::is_same_v<T, half>) {
+    if (sm89::enabled() && fp8Tensor() && O == 32 && C == 384 && S > OPM_SHALLOW) {
+      const int Sp = (S + 31) / 32 * 32;
+      const size_t per = (size_t)n * O * O;
+      const int defaultBi = (int)std::max<size_t>(1, std::min<size_t>(n, (2 * CHUNK) / per));
+      sm89::F8 *L8 = nullptr, *R8 = nullptr, *P8 = nullptr;
+      const void* cDummy = nullptr;
+      int Bi = defaultBi;
+      bool doFuseTri = false;
+      const int NK = (n + 63) / 64 * 64;
+      const size_t gridPlane = (size_t)n * (size_t)NK * 384;
+      const size_t lrHalf = ((((size_t)n * O * Sp) + 255) / 256) * 256;
+      const bool canReuseGrid = !sharded(t) && !shortPair((size_t)n * n, C) &&
+                                (2 * lrHalf <= gridPlane) && !sharedFamily("opm.norm", (size_t)n * n * 4);
+      const size_t maxWideBi = canReuseGrid ? std::min<size_t>((size_t)n, gridPlane / (2 * per)) : 0;
+      doFuseTri = canReuseGrid && t.p16 && sm89::OPM_NEXT_TRI_ARM.armed &&
+                  sm89::OPM_NEXT_TRI_ARM.n == n && qlo == 0 && qhi == n && maxWideBi >= 1;
+      const bool useGridScratch = doFuseTri || (canReuseGrid && maxWideBi > (size_t)defaultBi);
+      if (useGridScratch) {
+        int chunks = (n + (int)maxWideBi - 1) / (int)maxWideBi;
+        Bi = (maxWideBi >= 8)
+          ? std::min<int>((int)maxWideBi, ((n + chunks - 1) / chunks + 7) & ~7)
+          : std::max<int>(1, (int)maxWideBi);
+        L8 = scratch<sm89::F8>("s89_gridin.vt8", gridPlane);
+        R8 = L8 + lrHalf;
+        P8 = scratch<sm89::F8>("s89_gridin.q8", gridPlane);
+        cDummy = scratch<sm89::F8>("s89_gridin.k8", gridPlane);
+      } else
+      {
+        L8 = scratch<sm89::F8>("opm.L8", (size_t)n * O * Sp);
+        R8 = scratch<sm89::F8>("opm.R8", (size_t)n * O * Sp);
+        const size_t p8Bytes = (((size_t)Bi * per + 255) / 256) * 256;
+        P8 = scratch<sm89::F8>("opm.Pt8", p8Bytes + (size_t)Bi * per * 2);  // disjoint 256B-aligned bf16 cDummy
+        cDummy = P8 + p8Bytes;
+      }
+      sm89::launchOpmTransposeQuantLR8(L, R, L8, R8, S, Sp, n * O, 2.f, STREAM);
+      const sm89::W8& wo8 = sm89::getOpmWo8(pre + ".outputW");
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+      if (doFuseTri) {
+        const int np8 = sm89::OPM_NEXT_TRI_ARM.np;
+        const size_t cs8 = sm89::OPM_NEXT_TRI_ARM.cs;
+        const std::string nextOutPre = sm89::OPM_NEXT_TRI_ARM.nextOutPre;
+        half* t2 = scratch<half>("tri.t2whole", cs8 * 384);
+        sm89::F8* a8 = scratch<sm89::F8>("tri.a8", cs8 * 384);
+        sm89::F8* b8 = scratch<sm89::F8>("tri.b8", cs8 * 384);
+        sm89::F8* t2Out = reinterpret_cast<sm89::F8*>(t2);
+        const sm89::W8& wTri = sm89::getTriIn8(nextOutPre, 384);
+        const float* nextSc = W(nextOutPre + ".leftNormInputScale");
+        const float* nextOf = W(nextOutPre + ".leftNormInputOffset");
+        for (int i0 = qlo; i0 < qhi; i0 += Bi) {
+          int bi = std::min(Bi, qhi - i0);
+          fp8GemmTN(n * O, bi * O, Sp, down * 0.125f, R8, Sp, 0, L8 + (size_t)i0 * O * Sp, Sp, 0,
+                    P8, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, cDummy);
+          sm89::launchOpmOutTriIn8_384(P8, wo8.wt, W(pre + ".outputB"), norm, pairBase(t),
+                                       i0, bi, n, np8, cs8, after, (shift ? up : 1.f) * 2.f * wo8.inv,
+                                       sm89::OPM_NEXT_TRI_ARM.mask, nextSc, nextOf,
+                                       wTri.wt, wTri.inv / sm89::XN_SCALE, a8, b8, t2Out, STREAM);
+        }
+        if (np8 > n) {
+          const size_t tailW = (size_t)(np8 - n) * (size_t)np8;
+          CK(cudaMemset2DAsync(a8 + (size_t)n * np8, cs8, 0, tailW, 384, STREAM));
+          CK(cudaMemset2DAsync(b8 + (size_t)n * np8, cs8, 0, tailW, 384, STREAM));
+        }
+        sm89::NEXT_BLOCK_TRI_READY = { nextOutPre, a8, b8, t2Out, n, np8, true, false };
+        sm89::OPM_NEXT_TRI_ARM = {};
+      } else {
+        for (int i0 = qlo; i0 < qhi; i0 += Bi) {
+          int bi = std::min(Bi, qhi - i0);
+          fp8GemmTN(n * O, bi * O, Sp, down * 0.125f, R8, Sp, 0, L8 + (size_t)i0 * O * Sp, Sp, 0,
+                    P8, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, cDummy);
+          sm89::launchOpmOut8_384(t.p16, P8, wo8.wt, W(pre + ".outputB"), norm, pairBase(t),
+                                  i0, bi, n, after, (shift ? up : 1.f) * 2.f * wo8.inv, STREAM);
+        }
+      }
+      return;
+    }
+  }
+  const bool fusedOpmOut = std::is_same_v<T, half> && sm89::enabled() && O == 32 && C == 384;
   size_t per = (size_t)n * O * O;
-  int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / per));
+  int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, (fusedOpmOut ? 2 * CHUNK : CHUNK) / per));
   T* P = scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
-  T* Pp = scratch<T>("opm.Pp", (size_t)Bi * per);
-  float* X = scratch<float>("opm.X", (size_t)Bi * n * C);
+  T* Pp = fusedOpmOut ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
+  float* X = fusedOpmOut ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
@@ -1590,6 +1841,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                     L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+    if constexpr (std::is_same_v<T, half>) {
+      if (fusedOpmOut) {
+        sm89::launchOpmOutH16_384(t.p16, P, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t),
+                                  i0, bi, n, after, shift ? up : 1.f, STREAM);
+        continue;
+      }
+    }
     // (16 bytes a thread where the type and width allow: af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
       if (O % 8 == 0) opmPermuteHK<<<blocks((size_t)bi * per / 8), 256, 0, STREAM>>>(P, Pp, bi, n, O);
@@ -2148,7 +2406,8 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
 // a cuBLAS that offers no such candidate, the call it was. Off: --define=LF_PWA_LT=0
 inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int n, int ldw, int heads, int d) {
   const int cc = ccOf();
-  if (!LF_PWA_LT || d != 32 || !((cc == 80 && n <= 640) || (cc == 86 && n <= 1100))) return false;
+  const bool sm89Msa = (cc == 89 && approxAllowed(2) && (d == 8 || d == 32));
+  if (!LF_PWA_LT || (!sm89Msa && (d != 32 || !((cc == 80 && n <= 640) || (cc == 86 && n <= 1100))))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<int, int, int, int>, Plan> plans;
@@ -2171,11 +2430,25 @@ inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int
     cublasLtMatmulHeuristicResult_t res[32]; int got = 0;
     if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    for (int i = 0; i < got && !pl.ok; ++i) {
-      int tile = 0, splitk = 1; size_t sz;
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
-      if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
+    if (sm89Msa) {
+      const int want[] = { CUBLASLT_MATMUL_TILE_256x128, CUBLASLT_MATMUL_TILE_128x256,
+                           CUBLASLT_MATMUL_TILE_256x64,  CUBLASLT_MATMUL_TILE_128x128 };
+      for (int wt : want) {
+        for (int i = 0; i < got && !pl.ok; ++i) {
+          int tile = 0, splitk = 1; size_t sz;
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+          if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk <= 1 && tile == wt) { pl.algo = res[i].algo; pl.ok = true; }
+        }
+        if (pl.ok) break;
+      }
+    } else {
+      for (int i = 0; i < got && !pl.ok; ++i) {
+        int tile = 0, splitk = 1; size_t sz;
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
+      }
     }
     it = plans.emplace(std::make_tuple(sd, n, ldw, heads), pl).first;
   }
@@ -2198,7 +2471,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // whole; chai-1's 11,431 rows at 839 tokens wanted 9.8 GB for msaatt.vg alone) - decided against the most rows a pass
   // reads (t.Smax), and then the LayerNorm too is taken a block at a time (Mol-1's 16,383 x 1,456 x 192 is 9 GB), except
   // under chai-1's parallel transition, which reads the normalised MSA whole
-  const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
+  const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n
+    : (size_t)(sm89::enabled() ? ((n + 15) / 16 * 16) : ((n + 7) / 8 * 8));
   // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3 - and the coverage mask): the
   // values and the gate made straight into the head layout, and the gate, the output projection and the residual on the way
   // out (msaatt8.cuh) - the v and gated tensors of Sc x n x Wd never written and read back (on Boltz-2's 8,213 x 536 MSA the
@@ -2209,7 +2483,9 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   bool fused = false;
   if constexpr (std::is_same_v<T, half>)
-    fused = !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
+    fused = !chaiMask && heads == 8 && !hasW(pre + ".outputProjectionBias") &&
+            ((Cm == 64 && (d == 8 || d == 32) && msa8::fits(d)) ||
+             (sm89::enabled() && n >= 128 && Cm == 128 && d == 8 && msa8::fits128()));
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)(fused ? 2 : 4) * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it) - and with them the
   // LayerNorm of the whole alignment, which an unblocked attention takes whole too: priced without it, Boltz-2's
@@ -2230,10 +2506,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // chunks: at 64M-element chunks each GEMM is still ~43,000 rows, so the whole-rows form buys it nothing, and taken on
   // whatever was free it held 62 GB that Mol-1's outer product then lacked - 12er, 947 tokens x 15,989 rows, GH200)
   if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
-  float* flat = scratch<float>("msaatt.flat", pairs * heads);
-  bool headMajor = false;
+  const bool preFused = std::is_same_v<T, half> && t.msaPlReady;
+  t.msaPlReady = false;
+  float* flat = preFused ? scratch<float>("msa_pl.buf", pairs * heads) : scratch<float>("msaatt.flat", pairs * heads);
+  bool headMajor = preFused;
   if constexpr (std::is_same_v<T, half>) {
-    if (!shortPair(pairs, C)) {
+    if (!headMajor && !shortPair(pairs, C)) {
       PAIR16 = t.p16;
       headMajor = lnNormHeads(t.pair, nullptr, flat, pairs, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
@@ -2261,12 +2539,13 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   } else {
     // rows padded to a multiple of 8 halves, and the GEMM's K with them: at a token count that is not one, cuBLAS
     // could only take the GEMM below on its align-1 kernels (261 tokens: 0.27 ms a call, sm75's own kernel)
-    ldw = (n + 7) / 8 * 8;
+    ldw = sm89::enabled() ? ((n + 15) / 16 * 16) : ((n + 7) / 8 * 8);
     T* wh = scratch<T>("msaatt.wh", (size_t)heads * n * ldw);
     msaWeightsK<T><<<(unsigned)(heads * n), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
     wT = wh;
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
+  if (std::is_same_v<T, half> && sm89::enabled() && blocked && Sc > 1) Sc &= ~1;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
   // (the whole step in one kernel - the sum taken on the normed rows, no projected values, gate or gated sums ever written -
   // where the card and the head shape have it: msapwal.cuh, fable-a100 62f3d2f1 / d15b1293)
@@ -2300,7 +2579,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     if (fused) {
       if constexpr (std::is_same_v<T, half>) {
         const half* wv = static_cast<const half*>(Wvg);
-        if (d == 8) msa8::runVgToHeads<8>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        if (Cm == 128) msa8::runVgToHeads<8, 128>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        else if (d == 8) msa8::runVgToHeads<8>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
         else msa8::runVgToHeads<32>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
       }
     } else {
@@ -2325,7 +2605,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
          CUBLAS_COMPUTE_32F, algo));
     if (fused) {
       if constexpr (std::is_same_v<T, half>) {
-        if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        if (Cm == 128) msa8::runFromHeadsOut<8, 128>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        else if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
         else msa8::runFromHeadsOut<32>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
       }
       continue;
@@ -2384,14 +2665,56 @@ void msaBlock(Trunk& t, int k, bool last) {
     transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
                   t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
   }
-  if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
+  if (updateFirst) {
+    if constexpr (std::is_same_v<T, half>) {
+      const std::string outPre = B + ".triangleMultiplicationOutgoing";
+      if (sm89::enabled() && fp8Tensor() && t.p16 && t.C == 384 && t.S > OPM_SHALLOW &&
+          !sharded(t) && !shortPair((size_t)t.n * t.n, t.C) && !TIGHT_STACK &&
+          t.n >= FUSED_WIDE_MIN_TOKENS &&
+          (int)M.meta(B + ".outerProductMean.outerChannels") == 32 &&
+          !isDeadTriangle(outPre) && hasW(outPre + ".projection") &&
+          lenW(outPre + ".projection") == (size_t)2 * 384 * 384) {
+        const int np8 = (t.n + 15) / 16 * 16;
+        sm89::OPM_NEXT_TRI_ARM = { outPre, MASK_ALL_ONES ? nullptr : t.pairMask, t.n, np8, (size_t)np8 * np8, true };
+      }
+    }
+    outerProductMean<T>(t, B + ".outerProductMean");
+    sm89::OPM_NEXT_TRI_ARM = {};
+    stage("msa.opm");
+  }
   LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
   // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
   if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
+  if constexpr (std::is_same_v<T, half>) {
+    if (updateFirst && !last && sm89::enabled() && fp8Tensor() && t.C == 384 && !sharded(t) &&
+        !shortPair((size_t)t.n * t.n, t.C) && !isDeadTransition(B + ".pairTransition")) {
+      const std::string nextAtt = "trunk.msaBlocks." + std::to_string(k + 1) + ".msaAttention1";
+      const int nextH = M.has(nextAtt + ".heads") ? (int)M.meta(nextAtt + ".heads") : 0;
+      if (nextH >= 1 && nextH <= 16 && hasW(nextAtt + ".pairLogits")) {
+        const size_t pairsM = (size_t)t.n * t.n;
+        float* preMsaPl = scratch<float>("msa_pl.buf", pairsM * (size_t)nextH);
+        const std::string wPlName = (nextH == 16)
+          ? (nextAtt + ".pairLogits")
+          : concatColumns(nextAtt + ".pairLogits~pad16", t.C, {{nextAtt + ".pairLogits", nextH, false}, {"", 16 - nextH, false}});
+        const sm89::WB8& wbPl = sm89::getBiasW8PerHead(wPlName, t.C);
+        sm89::PENDING_HEADS = { preMsaPl, W(nextAtt + ".pairNormScale"),
+                                W(nextAtt + ".pairNormOffset"),
+                                Wh(wPlName), wbPl.wt, wbPl.inv, false, pairsM, nextH };
+      }
+    }
+  }
+  if constexpr (std::is_same_v<T, half>) {
+    if (last && !sharded(t) && !TIGHT_STACK && !M.flag("trunk.dialect.msaDoubleAddPair") &&
+        !M.has("trunk.pairMixerBlocks.0.singleChannels") && M.has("trunk.pairformerBlocks.0.singleChannels")) {
+      sm89::armNextBlockTriOut(t.n, t.C, t.pairMask, B, "trunk.pairformerBlocks.0");
+    }
+  }
   if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
   else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
+  t.msaPlReady = sm89::PENDING_HEADS.done;
+  sm89::PENDING_HEADS = {};
   PAIR16 = false;
 }
 
@@ -2655,7 +2978,8 @@ struct Private { Private() { SCRATCH_NS = "side."; } ~Private() { SCRATCH_NS = n
 }  // namespace sidetrack
 template <class T>
 void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, bool plReady = false) {
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1,
+                 bool plReady = false, bool extraFusedIn = false, const half* pl16Ready = nullptr) {
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2690,7 +3014,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     sidetrack::join();      // (the block before's track, if one was forked: it writes the single this reads)
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
-    float* pl = scratch<float>("st.pl", (size_t)heads * R * n);
+    float* pl = scratch<float>("st_pl.chunk", (size_t)heads * R * n);
     float* logits = scratch<float>("st.logits", (size_t)heads * R * n);
     T* P = scratch<T>("st.P", (size_t)heads * R * n);
     T* nrm = scratch<T>("st.nrm", (size_t)n * Cs);
@@ -2759,9 +3083,9 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   // one - and this block waits for that track only after its logits, which read the pair, are taken: before the single
   // is read. Unforked, it waits first, as the slot is the one every block shares)
   else sidetrack::join();
-  float* pl = scratch<float>(side ? (sidetrack::slot ? "st.pl1" : "st.pl0") : "st.pl", pairs * heads);
+  float* pl = pl16Ready ? nullptr : scratch<float>(side ? (sidetrack::slot ? "st_pl.1" : "st_pl.0") : "st_pl.buf", pairs * heads);
   if (side) sidetrack::slot ^= 1;
-  bool fused = plReady, extraFused = false;
+  bool fused = (pl16Ready != nullptr) || plReady, extraFused = (pl16Ready != nullptr) || (plReady && extraFusedIn);
   if constexpr (std::is_same_v<T, half>) {
     if (!fused) {
       if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
@@ -2799,7 +3123,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   if (side && capturingNow()) { sidetrack::join(); fork.emplace(); }
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
-  const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
+  const int ldn = std::is_same_v<T, half> ? ((n + 7) / 8 * 8) : n;
   T* nrm = scratch<T>("st.nrm", (size_t)n * Cs);
   T* qkvg = scratch<T>("st.qkvg", (size_t)ldn * 4 * Wd);
   const bool vecQ = std::is_same_v<T, half> && (Wd & 7) == 0;
@@ -2809,14 +3133,60 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
                              B + ".singleTransition.inputLayerNormScale", B + ".singleTransition.inputLayerNormOffset");
   else
     layerNorm2<float, T>(single, nrm, n, Cs, A + ".layerNormScale", A + ".layerNormOffset");
-  linear<T, T>(nrm, qkvg, n, Cs, 4 * Wd, qkvgWeight(A, Cs, Wd, false));
+  if constexpr (std::is_same_v<T, half>) {
+    if (sm89::enabled() && n > 256 && Cs == 384 && (4 * Wd) % 128 == 0) {
+      const std::string qkvgName = qkvgWeight(A, Cs, Wd, false);
+      const half* wq = sm89::getWeightH16_128x32(qkvgName + ".sm89.sh16", Wh(qkvgName), Cs, 4 * Wd);
+      sm89::launchSingleGemmH16_64x64(nrm, wq, qkvg, (size_t)n, Cs, 4 * Wd, false, STREAM);
+    } else {
+      linear<T, T>(nrm, qkvg, n, Cs, 4 * Wd, qkvgWeight(A, Cs, Wd, false));
+    }
+  } else {
+    linear<T, T>(nrm, qkvg, n, Cs, 4 * Wd, qkvgWeight(A, Cs, Wd, false));
+  }
+  auto singleOutProj = [&](T* oPtr) {
+    if constexpr (std::is_same_v<T, half>) {
+      if (sm89::enabled() && n > 256 && Cs == 384 &&
+          (Wd == 256 || Wd == 384 || Wd == 768 || Wd == 1024)) {
+        const half* wo = sm89::getWeightH16_128x32(A + ".outputProjection.sm89.sh16", Wh(A + ".outputProjection"), Wd, Cs);
+        sm89::launchSingleGemmH16_64x64(oPtr, wo, single, (size_t)n, Wd, Cs, true, STREAM);
+        return;
+      }
+    }
+    linear<T, float>(oPtr, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
+  };
   if constexpr (std::is_same_v<T, half>) {
     // (f16, 24-wide heads, K and V whole in shared memory: the bias, scores, softmax, P V and gate in one kernel - stattn.cuh,
     // merge review R50 - and no [heads][n][n] scores or probabilities)
     if (stattn::applies(n, d)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      stattn::run(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, d, gateBias);
-      linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
+      if (pl16Ready) stattn::run<half>(qkvg, W(A + ".qBias"), pl16Ready, seqMask, o, n, heads, d, gateBias);
+      else           stattn::run<float>(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, d, gateBias);
+      singleOutProj(o);
+      singleTransition();
+      return;
+    }
+    if (sm89::enabled() && n > 256 && stattn::canRunTiled(d)) {
+      T* o = scratch<T>("st.o", (size_t)n * Wd);
+      if (pl16Ready) stattn::runTiled<half>(qkvg, W(A + ".qBias"), pl16Ready, seqMask, o, n, heads, d, gateBias);
+      else           stattn::runTiled<float>(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, d, gateBias);
+      singleOutProj(o);
+      singleTransition();
+      return;
+    }
+    if (sm89::enabled() && d == 24) {
+      T* o = scratch<T>("st.o", (size_t)n * Wd);
+      if (pl16Ready) stattn::runTiled24<half>(qkvg, W(A + ".qBias"), pl16Ready, seqMask, o, n, heads, gateBias);
+      else           stattn::runTiled24<float>(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, gateBias);
+      singleOutProj(o);
+      singleTransition();
+      return;
+    }
+    if (sm89::enabled() && d == 32) {
+      T* o = scratch<T>("st.o", (size_t)n * Wd);
+      if (pl16Ready) stattn::runTiled32<half>(qkvg, W(A + ".qBias"), pl16Ready, seqMask, o, n, heads, gateBias);
+      else           stattn::runTiled32<float>(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, gateBias);
+      singleOutProj(o);
       singleTransition();
       return;
     }
@@ -2856,25 +3226,48 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   const size_t pairs = (size_t)n * n;
   const bool shortP = shortPair(pairs, C);
   bool fusePl = false;
+  half* prePl16 = nullptr;
   if constexpr (std::is_same_v<T, half>) {
-    if (sm89::enabled() && C == 384 && !shortP && !mg::splitting(pair) && pairs >= 4096 &&
+    const int sHeads = (int)M.meta(B + ".singleAttention.heads");
+    const int sDim   = (int)M.meta(B + ".singleAttention.dimension");
+    const bool allowShort = !shortP || (extraBias != nullptr);
+    const bool allowHeads = (sHeads >= 1 && sHeads <= 16 && (sHeads == 16 || (fp8Tensor() && pairs >= 32768)));
+    if (sm89::enabled() && C == 384 && allowShort && !mg::splitting(pair) && pairs >= 4096 &&
         !isDeadSingleAttention(B) && !isDeadTransition(B + ".pairTransition") &&
-        hasW(B + ".singlePairLogitsProjection") && (int)M.meta(B + ".singleAttention.heads") == 16) {
-      const bool side = sidetrack::ON && !STAGES && pairs * 16 * sizeof(float) < SHARED_MIN;
+        hasW(B + ".singlePairLogitsProjection") && allowHeads) {
+      const bool side = sidetrack::ON && !STAGES && pairs * (size_t)sHeads * sizeof(float) < SHARED_MIN;
       std::optional<sidetrack::Private> priv;
       if (side) { sidetrack::ensure(); priv.emplace(); }
       else sidetrack::join();
-      float* prePl = scratch<float>(side ? (sidetrack::slot ? "st.pl1" : "st.pl0") : "st.pl", pairs * 16);
+      const bool usePl16 = fp8Tensor() && n > 256 &&
+                           (stattn::applies(n, sDim) || stattn::canRunTiled(sDim));
+      float* prePl = nullptr;
+      if (usePl16) {
+        prePl16 = scratch<half>(side ? (sidetrack::slot ? "st_pl16.1" : "st_pl16.0") : "st_pl16.buf", pairs * (size_t)sHeads);
+      } else {
+        prePl = scratch<float>(side ? (sidetrack::slot ? "st_pl.1" : "st_pl.0") : "st_pl.buf", pairs * (size_t)sHeads);
+      }
+      const std::string wPlName = (sHeads == 16)
+        ? (B + ".singlePairLogitsProjection")
+        : concatColumns(B + ".singlePairLogitsProjection~pad16", C, {{B + ".singlePairLogitsProjection", sHeads, false}, {"", 16 - sHeads, false}});
+      const sm89::F8* w8Pl = nullptr; const float* inv8Pl = nullptr;
+      if (fp8Tensor()) {
+        const sm89::WB8& wbPl = sm89::getBiasW8PerHead(wPlName, C);
+        w8Pl = wbPl.wt; inv8Pl = wbPl.inv;
+      }
       sm89::PENDING_HEADS = { prePl, W(B + ".singlePairLogitsNormScale"),
                               W(B + ".singlePairLogitsNormOffset"),
-                              Wh(B + ".singlePairLogitsProjection"), false };
+                              Wh(wPlName), w8Pl, inv8Pl, false, pairs, sHeads,
+                              extraBias, false, prePl16, false };
       fusePl = true;
     }
   }
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortP);
   const bool plDone = fusePl && sm89::PENDING_HEADS.done;
+  const bool pl16Done = fusePl && sm89::PENDING_HEADS.done16 && (!extraBias || sm89::PENDING_HEADS.extraFused);
+  const bool extraFusedPt = plDone && sm89::PENDING_HEADS.extraFused;
   sm89::PENDING_HEADS = {};
-  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, plDone); stage("single");
+  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, plDone && !prePl16, extraFusedPt, pl16Done ? prePl16 : nullptr); stage("single");
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k) {
@@ -2943,6 +3336,18 @@ inline void distogramHalf(const float* pair, float* half_, size_t rows, int C, i
 // ...from a bf16 pair (t.p16): its rows converted a chunk at a time
 inline void distogramHalfP(const float* pair, bool p16, float* half_, size_t rows, int C, int bins) {
   if (!p16) { distogramHalf(pair, half_, rows, C, bins); return; }
+  const std::string D = "trunk.distogram.";
+  if (ccOf() == 89 && approxAllowed(2) && !hasW(D + "hidden")) {
+    size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
+    half* h = scratch<half>("disto.f16", per * C);
+    for (size_t r0 = 0; r0 < rows; r0 += per) {
+      size_t r = std::min(per, rows - r0), elems = r * C;
+      pairRowsToK<__nv_bfloat16, half><<<blocks(elems), 256, 0, STREAM>>>(pair, r0 * C, h, elems);
+      linear<half, float>(h, half_ + r0 * bins, r, C, bins, D + "halfLogits");
+    }
+    if (hasW(D + "halfLogitsBias")) addBiasK<<<blocks(rows * bins), 256, 0, STREAM>>>(half_, W(D + "halfLogitsBias"), rows, bins);
+    return;
+  }
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
   float* f = scratch<float>("disto.f32", per * C);
   for (size_t r0 = 0; r0 < rows; r0 += per) {
@@ -3055,6 +3460,7 @@ inline const int* contactBinsDevice(int n, int bins) {
   contactBinsK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(Idev("batch.contactClasses"), tableDev, out, n);
   return out;
 }
+
 inline std::vector<float> contactProbabilities(Trunk& t) {
   if (!M.has("batch.contactClasses")) return {};
   int bins = (int)M.meta("trunk.distogram.bins");
@@ -3179,8 +3585,13 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     CK(cudaMemcpyAsync(zIn, t.pair, zBytes, cudaMemcpyDefault, STREAM));
   }
   t.opmNormHeld = false;
+  t.msaPlReady = false;
+  sm89::NEXT_BLOCK_TRI_ARM = {};
+  sm89::NEXT_BLOCK_TRI_READY = {};
   for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k, k + 1 == msaBlocks);
   t.opmNormHeld = false;
+  t.msaPlReady = false;
+  releaseScratch({ "msa_pl.buf" });
   if (zIn && !zHost) WITH_PT(t.p16, pairAddK<PT, PT><<<blocks((zElems & 3) == 0 ? (zElems >> 2) : zElems), 256, 0, STREAM>>>(t.pair, reinterpret_cast<const PT*>(zIn), zElems));
   else if (zIn) WITH_PT(t.p16, {
     const size_t per = std::min(zElems, CHUNK);
@@ -3200,6 +3611,8 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (!mixer) onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);    // (Mol-1's is after its PairMixer, as the reference taps it)
   PAIR16 = t.p16;                // (the pair's storage is bf16 for the whole fold: t.p16)
   if (mixer) {
+    sm89::NEXT_BLOCK_TRI_ARM = {};
+    sm89::NEXT_BLOCK_TRI_READY = {};
     // Mol-1: eight PairMixer blocks at the pair's width, then the pairformer at its own narrower one between two
     // bias-free adapters - the narrow pair a buffer of its own, the full pair rewritten from it after
     if (sharded(t)) { fprintf(stderr, "Mol-1's split trunk has no several-GPU form yet\n"); lfExit(1); }
@@ -3226,13 +3639,27 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     return;
   }
   sidetrack::ON = !sharded(t) && !tight;
-  for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  sm89::NEXT_BLOCK_TRI_ARM = {};
+  if (zIn || tight || sharded(t)) sm89::NEXT_BLOCK_TRI_READY = {};
+  for (int k = 0; k < blocks_; ++k) {
+    if constexpr (std::is_same_v<T, half>) {
+      if (k + 1 < blocks_ && !sharded(t) && !tight) {
+        const std::string curB = "trunk.pairformerBlocks." + std::to_string(k);
+        const std::string nextB = "trunk.pairformerBlocks." + std::to_string(k + 1);
+        sm89::armNextBlockTriOut(t.n, t.C, t.pairMask, curB, nextB);
+      }
+    }
+    pairformerBlock<T>(t, k);
+  }
+  sm89::NEXT_BLOCK_TRI_XN8 = {};
+  sm89::NEXT_BLOCK_TRI_ARM = {};
+  sm89::NEXT_BLOCK_TRI_READY = {};
   sidetrack::ON = false; sidetrack::join();
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
-  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "sm89." });
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "sm89.", "s89_gridin." });
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }

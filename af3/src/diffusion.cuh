@@ -48,10 +48,146 @@ __global__ void addVectorK(float* x, const float* v, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < rows * C) x[t] += v[t % C];
 }
 
+// Wave 32 Pillar 32.3: Fast OpenDDE prepareDiffusion helpers (exact 2-pass LN, 4-hot relpe lookup, dual-LN).
+inline const float* dcZeros128() {
+  static LF_TLS float* z = nullptr;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { z = nullptr; }); hooked = true; }
+  if (!z) { z = poolAlloc(128); CK(cudaMemsetAsync(z, 0, 128 * sizeof(float), STREAM)); }
+  return z;
+}
+__global__ void __launch_bounds__(256, 8)
+layerNormSlowBf16ToHalf384K(const __nv_bfloat16* __restrict__ in, half* __restrict__ out, size_t rows,
+                            const float* __restrict__ scale, const float* __restrict__ offset) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const __nv_bfloat16* x = in + row * 384;
+  float xv[12], s = 0.f, v = 0.f;
+#pragma unroll
+  for (int kk = 0; kk < 3; ++kk) {
+    int c = (lane + 32 * kk) * 4;
+    uint2 w = __ldg(reinterpret_cast<const uint2*>(x + c));
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&w);
+    float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+    xv[kk * 4 + 0] = f0.x; xv[kk * 4 + 1] = f0.y; xv[kk * 4 + 2] = f1.x; xv[kk * 4 + 3] = f1.y;
+    s += f0.x + f0.y + f1.x + f1.y;
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 384.f);
+#pragma unroll
+  for (int k = 0; k < 12; ++k) { float d = xv[k] - mean; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v * (1.f / 384.f) + 1e-5f);
+  half* dst = out + row * 384;
+#pragma unroll
+  for (int kk = 0; kk < 3; ++kk) {
+    int c = (lane + 32 * kk) * 4;
+    float4 s4 = __ldg(reinterpret_cast<const float4*>(scale + c));
+    float4 o4 = offset ? __ldg(reinterpret_cast<const float4*>(offset + c)) : make_float4(0.f, 0.f, 0.f, 0.f);
+    half2 h0 = __floats2half2_rn((xv[kk * 4 + 0] - mean) * inv * s4.x + o4.x,
+                                 (xv[kk * 4 + 1] - mean) * inv * s4.y + o4.y);
+    half2 h1 = __floats2half2_rn((xv[kk * 4 + 2] - mean) * inv * s4.z + o4.z,
+                                 (xv[kk * 4 + 3] - mean) * inv * s4.w + o4.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(dst + c) = u;
+  }
+}
+__global__ void __launch_bounds__(256, 8)
+relpeConcatNorm256ToHalfK(const half* __restrict__ tproj16, const float* __restrict__ Wrel,
+                          const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex,
+                          const int* __restrict__ asymId, const int* __restrict__ entityId,
+                          const int* __restrict__ symId, const float* __restrict__ scale,
+                          const float* __restrict__ offset, half* __restrict__ out16,
+                          int n, size_t p0, size_t rows) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const size_t ij = p0 + row;
+  const int i = (int)(ij / (size_t)n), j = (int)(ij - (size_t)i * (size_t)n);
+  auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
+  const bool sameChain  = __ldg(asymId + i) == __ldg(asymId + j);
+  const bool sameEntity = __ldg(entityId + i) == __ldg(entityId + j);
+  const int ri = __ldg(residueIndex + i), rj = __ldg(residueIndex + j);
+  const int c0 = sameChain ? clamp(ri - rj + 32, 64) : 65;
+  const bool sameRes = sameChain && (ri == rj);
+  const int c1 = 66 + (sameRes ? clamp(__ldg(tokenIndex + i) - __ldg(tokenIndex + j) + 32, 64) : 65);
+  const int c3 = 133 + (sameEntity ? clamp(__ldg(symId + i) - __ldg(symId + j) + 2, 4) : 5);
+  const int col = lane * 4;
+  uint2 tw = __ldg(reinterpret_cast<const uint2*>(tproj16 + row * 128 + col));
+  const half2* th = reinterpret_cast<const half2*>(&tw);
+  float2 a0 = __half22float2(th[0]), a1 = __half22float2(th[1]);
+  float4 w0 = __ldg(reinterpret_cast<const float4*>(Wrel + (size_t)c0 * 128 + col));
+  float4 w1 = __ldg(reinterpret_cast<const float4*>(Wrel + (size_t)c1 * 128 + col));
+  float4 w3 = __ldg(reinterpret_cast<const float4*>(Wrel + (size_t)c3 * 128 + col));
+  float4 b = make_float4(w0.x + w1.x + w3.x, w0.y + w1.y + w3.y, w0.z + w1.z + w3.z, w0.w + w1.w + w3.w);
+  if (sameEntity) {
+    float4 w2 = __ldg(reinterpret_cast<const float4*>(Wrel + (size_t)132 * 128 + col));
+    b.x += w2.x; b.y += w2.y; b.z += w2.z; b.w += w2.w;
+  }
+  float s = (a0.x + a0.y + a1.x + a1.y) + (b.x + b.y + b.z + b.w);
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 256.f);
+  float d0 = a0.x - mean, d1 = a0.y - mean, d2 = a1.x - mean, d3 = a1.y - mean;
+  float e0 = b.x - mean,  e1 = b.y - mean,  e2 = b.z - mean,  e3 = b.w - mean;
+  float v = (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3) + (e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3);
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v * (1.f / 256.f) + 1e-5f);
+  float4 sa = __ldg(reinterpret_cast<const float4*>(scale + col));
+  float4 oa = offset ? __ldg(reinterpret_cast<const float4*>(offset + col)) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 sb = __ldg(reinterpret_cast<const float4*>(scale + 128 + col));
+  float4 ob = offset ? __ldg(reinterpret_cast<const float4*>(offset + 128 + col)) : make_float4(0.f, 0.f, 0.f, 0.f);
+  half2 ha0 = __floats2half2_rn(d0 * inv * sa.x + oa.x, d1 * inv * sa.y + oa.y);
+  half2 ha1 = __floats2half2_rn(d2 * inv * sa.z + oa.z, d3 * inv * sa.w + oa.w);
+  half2 hb0 = __floats2half2_rn(e0 * inv * sb.x + ob.x, e1 * inv * sb.y + ob.y);
+  half2 hb1 = __floats2half2_rn(e2 * inv * sb.z + ob.z, e3 * inv * sb.w + ob.w);
+  uint2 ua, ub;
+  ua.x = *reinterpret_cast<uint32_t*>(&ha0); ua.y = *reinterpret_cast<uint32_t*>(&ha1);
+  ub.x = *reinterpret_cast<uint32_t*>(&hb0); ub.y = *reinterpret_cast<uint32_t*>(&hb1);
+  *reinterpret_cast<uint2*>(out16 + row * 256 + col)       = ua;
+  *reinterpret_cast<uint2*>(out16 + row * 256 + 128 + col) = ub;
+}
+__global__ void __launch_bounds__(256, 8)
+layerNormDualSlowHalf128K(const float* __restrict__ in, half* __restrict__ outA, half* __restrict__ outB,
+                          size_t rows, const float* __restrict__ scA, const float* __restrict__ ofA,
+                          const float* __restrict__ scB) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const int col = lane * 4;
+  float4 x = __ldg(reinterpret_cast<const float4*>(in + row * 128 + col));
+  float s = x.x + x.y + x.z + x.w;
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 128.f);
+  float d0 = x.x - mean, d1 = x.y - mean, d2 = x.z - mean, d3 = x.w - mean;
+  float v = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v * (1.f / 128.f) + 1e-5f);
+  float4 sA = __ldg(reinterpret_cast<const float4*>(scA + col));
+  float4 oA = ofA ? __ldg(reinterpret_cast<const float4*>(ofA + col)) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 sB = __ldg(reinterpret_cast<const float4*>(scB + col));
+  half2 ha0 = __floats2half2_rn(d0 * inv * sA.x + oA.x, d1 * inv * sA.y + oA.y);
+  half2 ha1 = __floats2half2_rn(d2 * inv * sA.z + oA.z, d3 * inv * sA.w + oA.w);
+  half2 hb0 = __floats2half2_rn(d0 * inv * sB.x,        d1 * inv * sB.y);
+  half2 hb1 = __floats2half2_rn(d2 * inv * sB.z,        d3 * inv * sB.w);
+  uint2 ua, ub;
+  ua.x = *reinterpret_cast<uint32_t*>(&ha0); ua.y = *reinterpret_cast<uint32_t*>(&ha1);
+  ub.x = *reinterpret_cast<uint32_t*>(&hb0); ub.y = *reinterpret_cast<uint32_t*>(&hb1);
+  *reinterpret_cast<uint2*>(outA + row * 128 + col) = ua;
+  *reinterpret_cast<uint2*>(outB + row * 128 + col) = ub;
+}
+
 // The plain gated transition used by the conditioning: LN (scale, offset), SwiGLU, project.
 // (in row chunks: at 2088 tokens the pair's wide intermediate alone was 8.9 GB)
-inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P) {
+inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P, bool allowFp8 = false) {
   int I = C * factor;
+  if (allowFp8 && sm89::enabled() && f8a::on() && C == 128 && (I % 32) == 0 && rows >= 128 && fitsSmem(f8a::transition8Smem(8))) {
+    const f8a::E4& w1 = f8a::weight(P + ".ffwTransition1#8", Wh(P + ".ffwTransition1"), C, 2 * I);
+    const float* ofPtr = hasW(P + ".ffwLayerNormOffset") ? W(P + ".ffwLayerNormOffset") : dcZeros128();
+    f8a::launchTransition8(false, 8, x, W(P + ".ffwLayerNormScale"), ofPtr,
+                           w1.wt, Wh(P + ".ffwTransition2"), rows, I, w1.inv / f8a::XN_SCALE, STREAM);
+    return;
+  }
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / (2 * I)));
   float* xn = scratch<float>("pt.xn", per * C);
   float* wide = scratch<float>("pt.wide", per * 2 * I);
@@ -232,9 +368,16 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     int width = chai ? Czt + Cz : split ? 2 * Cz : relpe ? Czt + Cz : Czt + rel;
     // the pair features, normalised and projected in row chunks (whole, they were 9.3 GB at 2088)
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / std::max(width, rel + Czt)));
-    float* f2 = scratch<float>("dc.f2", per * width);
-    float* f2n = scratch<float>("dc.f2n", per * width);
     const bool streamed = (bool)PAIR_CHUNK_SINK;
+    const bool rows16 = streamed && DIFF_PAIR16;
+    const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
+    const bool fastSplit16 = sm89::enabled() && streamed && split && rows16 &&
+                             (dev16 != nullptr) && !chai && (pairs >= 65536) && (Czt == 384) && (Cz == 128) && (width == 256) && (rel == 139);
+    float* f2 = fastSplit16 ? nullptr : scratch<float>("dc.f2", per * width);
+    float* f2n = fastSplit16 ? nullptr : scratch<float>("dc.f2n", per * width);
+    half* tln16 = fastSplit16 ? scratch<half>("dc.tln16", per * Czt) : nullptr;
+    half* tproj16 = fastSplit16 ? scratch<half>("dc.tproj16", per * Cz) : nullptr;
+    half* f2n16 = fastSplit16 ? scratch<half>("dc.f2n16", per * width) : nullptr;
     DCACHE.pair = streamed ? nullptr : scratch<float>("dc.pair", pairs * Cz);
     float* chunk = streamed ? scratch<float>("dc.pairChunk", per * Cz) : nullptr;
     // a trunk pair parked in host memory (af3.cu, a card short of room) is read a chunk of rows at a time:
@@ -244,9 +387,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // ...and a bf16 one (DIFF_PAIR16: the trunk's, or OpenDDE's structural pair), parked or on the device, is widened a
     // chunk of rows at a time
     if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
-    const bool rows16 = streamed && DIFF_PAIR16;
-    const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
-    float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
+    float* trunkRows = (!fastSplit16 && (fromHost || rows16)) ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
@@ -254,6 +395,20 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
+      if (fastSplit16) {
+        layerNormSlowBf16ToHalf384K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+            dev16 + p0 * Czt, tln16, r, W(P + ".zTrunkNormScale"), Wopt(P + ".zTrunkNormOffset"));
+        linear<half, half>(tln16, tproj16, r, Czt, Cz, P + ".zTrunkProjection");
+        relpeConcatNorm256ToHalfK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+            tproj16, W(P + ".relpeProjection"), Idev("batch.features.residueIndex"),
+            Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
+            Idev("batch.features.symId"), W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),
+            f2n16, n, p0, r);
+        linear<half, float>(f2n16, chunk, r, width, Cz, P + ".pairCondInitialProjection");
+        for (int k = 0; k < 2; ++k) plainTransition(chunk, r, Cz, 2, P + ".pairTransitions." + std::to_string(k), true);
+        PAIR_CHUNK_SINK(chunk, p0, r);
+        continue;
+      }
       if (rows16) {
         const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
         if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
@@ -788,6 +943,262 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
     else gatedAddAdaLnK<TO><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
   } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
 }
+
+// Fused residual gated add + adaptive LN directly to E4M3 (__nv_fp8_e4m3) for C == 768 diffusion FP8 blocks
+template <bool RAW, bool HasY>
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnSamplesF8K(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
+                        const half* __restrict__ scale, const half* __restrict__ shift, int lds,
+                        __nv_fp8_e4m3* __restrict__ out8, int period) {
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c = warp * 256 + lane * 4;
+  const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
+  float4 v[2];
+  uint2 update[2], cond[3][2];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  uint64_t keep;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(keep));
+#endif
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(act + base + h * 128), "l"(keep));
+#else
+    v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+#endif
+    const int col = c + h * 128;
+    if constexpr (HasY) {
+      update[h] = *reinterpret_cast<const uint2*>(y + base + h * 128);
+      cond[0][h] = *reinterpret_cast<const uint2*>(gate + token * ldg + col);
+    }
+    cond[1][h] = *reinterpret_cast<const uint2*>(scale + token * lds + col);
+    cond[2][h] = *reinterpret_cast<const uint2*>(shift + token * lds + col);
+  }
+  if constexpr (HasY) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float g = __half2float(reinterpret_cast<const half*>(&cond[0][h])[j]);
+        reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[h])[j]) * sigm(g);
+      }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+      asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                   :: "l"(act + base + h * 128), "f"(v[h].x), "f"(v[h].y), "f"(v[h].z), "f"(v[h].w), "l"(keep) : "memory");
+#else
+      *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
+#endif
+    }
+  }
+  auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
+  auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
+  auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
+  float s = adjacent(sum(v[0])) + adjacent(sum(v[1]));
+  float ss = adjacent(sq(v[0])) + adjacent(sq(v[1]));
+  for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  __shared__ float2 red[3];
+  if (!lane) red[warp] = make_float2(s, ss);
+  __syncthreads();
+  float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
+  float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float o[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+      float sc = __half2float(reinterpret_cast<const half*>(&cond[1][h])[j]);
+      float sh = __half2float(reinterpret_cast<const half*>(&cond[2][h])[j]);
+      o[j] = (RAW ? sc : sigmH(sc)) * norm + sh;
+    }
+    uint32_t lo = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(o[0], o[1]), __NV_SATFINITE, __NV_E4M3);
+    uint32_t hi = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(o[2], o[3]), __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint32_t*>(out8 + base + h * 128) = lo | (hi << 16);
+  }
+}
+
+template <bool RAW>
+__global__ void __launch_bounds__(96, 8)
+gatedAddAdaLnVecF8K(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
+                    const half* __restrict__ scale, const half* __restrict__ shift, int lds,
+                    __nv_fp8_e4m3* __restrict__ out8, int period) {
+  __shared__ float2 red3[3];
+  unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
+  int c = threadIdx.x * 8;
+  float4 x0 = *(const float4*)(act + (size_t)r * 768 + c);
+  float4 x1 = *(const float4*)(act + (size_t)r * 768 + c + 4);
+  uint4 sc8 = __ldg(reinterpret_cast<const uint4*>(scale + (size_t)pr * lds + c));
+  uint4 sh8 = __ldg(reinterpret_cast<const uint4*>(shift + (size_t)pr * lds + c));
+  if (y) {
+    uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + (size_t)r * 768 + c));
+    uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gate + (size_t)pr * ldg + c));
+    const half2* yh = (const half2*)&yy8; const half2* gh = (const half2*)&g8;
+    float2 y0 = __half22float2(yh[0]), y1 = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
+    float2 g0 = __half22float2(gh[0]), g1 = __half22float2(gh[1]), g2_ = __half22float2(gh[2]), g3 = __half22float2(gh[3]);
+    x0 = make_float4(x0.x + y0.x * sigm(g0.x), x0.y + y0.y * sigm(g0.y), x0.z + y1.x * sigm(g1.x), x0.w + y1.y * sigm(g1.y));
+    x1 = make_float4(x1.x + y2_.x * sigm(g2_.x), x1.y + y2_.y * sigm(g2_.y), x1.z + y3.x * sigm(g3.x), x1.w + y3.y * sigm(g3.y));
+    *(float4*)(act + (size_t)r * 768 + c) = x0;
+    *(float4*)(act + (size_t)r * 768 + c + 4) = x1;
+  }
+  float s = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+  float ss = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
+             (x1.x * x1.x + x1.y * x1.y + x1.z * x1.z + x1.w * x1.w);
+  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  if ((threadIdx.x & 31) == 0) red3[threadIdx.x >> 5] = make_float2(s, ss);
+  const half2* sc2 = (const half2*)&sc8; const half2* sh2 = (const half2*)&sh8;
+  float2 sc0 = __half22float2(sc2[0]), sc1 = __half22float2(sc2[1]), sc2_ = __half22float2(sc2[2]), sc3 = __half22float2(sc2[3]);
+  float2 sh0 = __half22float2(sh2[0]), sh1 = __half22float2(sh2[1]), sh2_ = __half22float2(sh2[2]), sh3 = __half22float2(sh2[3]);
+  auto adaH = [](float v) { return RAW ? v : sigmH(v); };
+  sc0 = make_float2(adaH(sc0.x), adaH(sc0.y)); sc1 = make_float2(adaH(sc1.x), adaH(sc1.y));
+  sc2_ = make_float2(adaH(sc2_.x), adaH(sc2_.y)); sc3 = make_float2(adaH(sc3.x), adaH(sc3.y));
+  __syncthreads();
+  float2 r0 = red3[0], r1 = red3[1], r2 = red3[2];
+  float invC = 1.f / 768.f, mean = (r0.x + r1.x + r2.x) * invC;
+  float inv = rsqrtf(fmaxf((r0.y + r1.y + r2.y) * invC - mean * mean, 0.f) + ADA_EPS);
+  float n0x = (x0.x - mean) * inv, n0y = (x0.y - mean) * inv, n0z = (x0.z - mean) * inv, n0w = (x0.w - mean) * inv;
+  float n1x = (x1.x - mean) * inv, n1y = (x1.y - mean) * inv, n1z = (x1.z - mean) * inv, n1w = (x1.w - mean) * inv;
+  uint32_t p0 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y), __NV_SATFINITE, __NV_E4M3);
+  uint32_t p1 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y), __NV_SATFINITE, __NV_E4M3);
+  uint32_t p2 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y), __NV_SATFINITE, __NV_E4M3);
+  uint32_t p3 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y), __NV_SATFINITE, __NV_E4M3);
+  *reinterpret_cast<uint2*>(out8 + (size_t)r * 768 + c) = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+}
+
+
+template <bool RAW, bool HasY>
+__global__ void __launch_bounds__(160, 6)
+gatedAddAdaLn5SamplesF8K(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
+                         const half* __restrict__ scale, const half* __restrict__ shift, int lds,
+                         __nv_fp8_e4m3* __restrict__ out8, int period) {
+  __shared__ float sScale[768];
+  __shared__ float sShift[768];
+  __shared__ float sGate[HasY ? 768 : 1];
+  const size_t token = blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  auto adaH = [](float v) { return RAW ? v : sigmH(v); };
+  if (tid < 96) {
+    const int c = tid * 8;
+    uint4 sc8 = __ldg(reinterpret_cast<const uint4*>(scale + token * lds + c));
+    uint4 sh8 = __ldg(reinterpret_cast<const uint4*>(shift + token * lds + c));
+    const half2* sc2 = reinterpret_cast<const half2*>(&sc8);
+    const half2* sh2 = reinterpret_cast<const half2*>(&sh8);
+    float2 a0 = __half22float2(sc2[0]), a1 = __half22float2(sc2[1]), a2 = __half22float2(sc2[2]), a3 = __half22float2(sc2[3]);
+    float2 b0 = __half22float2(sh2[0]), b1 = __half22float2(sh2[1]), b2 = __half22float2(sh2[2]), b3 = __half22float2(sh2[3]);
+    *reinterpret_cast<float4*>(sScale + c)     = make_float4(adaH(a0.x), adaH(a0.y), adaH(a1.x), adaH(a1.y));
+    *reinterpret_cast<float4*>(sScale + c + 4) = make_float4(adaH(a2.x), adaH(a2.y), adaH(a3.x), adaH(a3.y));
+    *reinterpret_cast<float4*>(sShift + c)     = make_float4(b0.x, b0.y, b1.x, b1.y);
+    *reinterpret_cast<float4*>(sShift + c + 4) = make_float4(b2.x, b2.y, b3.x, b3.y);
+    if constexpr (HasY) {
+      uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gate + token * ldg + c));
+      const half2* g2 = reinterpret_cast<const half2*>(&g8);
+      float2 g0 = __half22float2(g2[0]), g1 = __half22float2(g2[1]), g2_ = __half22float2(g2[2]), g3 = __half22float2(g2[3]);
+      *reinterpret_cast<float4*>(sGate + c)     = make_float4(sigm(g0.x), sigm(g0.y), sigm(g1.x), sigm(g1.y));
+      *reinterpret_cast<float4*>(sGate + c + 4) = make_float4(sigm(g2_.x), sigm(g2_.y), sigm(g3.x), sigm(g3.y));
+    }
+  }
+  __syncthreads();
+  const int s = tid >> 5, lane = tid & 31;
+  const size_t rowBase = ((size_t)s * (size_t)period + token) * 768;
+  float4 x0[3], x1[3];
+  const bool useKeep = (period <= 3200);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  uint64_t keep;
+  if (period > 1600) asm("createpolicy.fractional.L2::evict_last.b64 %0, 0.5;" : "=l"(keep));
+  else               asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(keep));
+#endif
+  float sm = 0.f, sq = 0.f;
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int col = k * 256 + lane * 8;
+    if (useKeep) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                   : "=f"(x0[k].x), "=f"(x0[k].y), "=f"(x0[k].z), "=f"(x0[k].w) : "l"(act + rowBase + col), "l"(keep));
+      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                   : "=f"(x1[k].x), "=f"(x1[k].y), "=f"(x1[k].z), "=f"(x1[k].w) : "l"(act + rowBase + col + 4), "l"(keep));
+#else
+      x0[k] = *reinterpret_cast<const float4*>(act + rowBase + col);
+      x1[k] = *reinterpret_cast<const float4*>(act + rowBase + col + 4);
+#endif
+    } else {
+      x0[k] = *reinterpret_cast<const float4*>(act + rowBase + col);
+      x1[k] = *reinterpret_cast<const float4*>(act + rowBase + col + 4);
+    }
+    if constexpr (HasY) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+      uint4 yy8;
+      asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(yy8.x), "=r"(yy8.y), "=r"(yy8.z), "=r"(yy8.w) : "l"(y + rowBase + col));
+#else
+      uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + rowBase + col));
+#endif
+      const half2* yh = reinterpret_cast<const half2*>(&yy8);
+      float2 y0 = __half22float2(yh[0]), y1 = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
+      float4 g0 = *reinterpret_cast<const float4*>(sGate + col);
+      float4 g1 = *reinterpret_cast<const float4*>(sGate + col + 4);
+      x0[k].x += y0.x * g0.x; x0[k].y += y0.y * g0.y; x0[k].z += y1.x * g0.z; x0[k].w += y1.y * g0.w;
+      x1[k].x += y2_.x * g1.x; x1[k].y += y2_.y * g1.y; x1[k].z += y3.x * g1.z; x1[k].w += y3.y * g1.w;
+      if (useKeep) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(act + rowBase + col), "f"(x0[k].x), "f"(x0[k].y), "f"(x0[k].z), "f"(x0[k].w), "l"(keep) : "memory");
+        asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(act + rowBase + col + 4), "f"(x1[k].x), "f"(x1[k].y), "f"(x1[k].z), "f"(x1[k].w), "l"(keep) : "memory");
+#else
+        *reinterpret_cast<float4*>(act + rowBase + col) = x0[k];
+        *reinterpret_cast<float4*>(act + rowBase + col + 4) = x1[k];
+#endif
+      } else {
+        *reinterpret_cast<float4*>(act + rowBase + col) = x0[k];
+        *reinterpret_cast<float4*>(act + rowBase + col + 4) = x1[k];
+      }
+    }
+    sm += (x0[k].x + x0[k].y + x0[k].z + x0[k].w) + (x1[k].x + x1[k].y + x1[k].z + x1[k].w);
+    sq += (x0[k].x * x0[k].x + x0[k].y * x0[k].y + x0[k].z * x0[k].z + x0[k].w * x0[k].w) +
+          (x1[k].x * x1[k].x + x1[k].y * x1[k].y + x1[k].z * x1[k].z + x1[k].w * x1[k].w);
+  }
+  for (int o = 16; o; o >>= 1) {
+    sm += __shfl_xor_sync(~0u, sm, o);
+    sq += __shfl_xor_sync(~0u, sq, o);
+  }
+  const float mean = sm * (1.f / 768.f);
+  const float inv = rsqrtf(fmaxf(sq * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int col = k * 256 + lane * 8;
+    float4 a0 = *reinterpret_cast<const float4*>(sScale + col);
+    float4 a1 = *reinterpret_cast<const float4*>(sScale + col + 4);
+    float4 b0 = *reinterpret_cast<const float4*>(sShift + col);
+    float4 b1 = *reinterpret_cast<const float4*>(sShift + col + 4);
+    uint32_t p0 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a0.x * (x0[k].x - mean) * inv + b0.x, a0.y * (x0[k].y - mean) * inv + b0.y), __NV_SATFINITE, __NV_E4M3);
+    uint32_t p1 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a0.z * (x0[k].z - mean) * inv + b0.z, a0.w * (x0[k].w - mean) * inv + b0.w), __NV_SATFINITE, __NV_E4M3);
+    uint32_t p2 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a1.x * (x1[k].x - mean) * inv + b1.x, a1.y * (x1[k].y - mean) * inv + b1.y), __NV_SATFINITE, __NV_E4M3);
+    uint32_t p3 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a1.z * (x1[k].z - mean) * inv + b1.z, a1.w * (x1[k].w - mean) * inv + b1.w), __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint2*>(out8 + rowBase + col) = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+  }
+}
+
+inline void gatedAddAdaLnF8(float* act, const half* y, const half* gate, int ldg, const half* scale, const half* shift,
+                            int lds, __nv_fp8_e4m3* out8, int rows, int period) {
+  auto launch = [&](auto rawTag) {
+    constexpr bool R = decltype(rawTag)::value;
+    if (sm89::enabled() && period >= 195 && period <= 65535 && rows == 5 * period) {
+      constexpr unsigned nth5 = 160u;
+      if (y) gatedAddAdaLn5SamplesF8K<R, true><<<period, nth5, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out8, period);
+      else   gatedAddAdaLn5SamplesF8K<R, false><<<period, nth5, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out8, period);
+      return;
+    }
+    if (period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8) {
+      if (y) gatedAddAdaLnSamplesF8K<R, true><<<dim3(5, period), 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out8, period);
+      else   gatedAddAdaLnSamplesF8K<R, false><<<dim3(5, period), 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out8, period);
+      return;
+    }
+    gatedAddAdaLnVecF8K<R><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out8, period);
+  };
+  if (ADA_RAW) launch(std::true_type{});
+  else         launch(std::false_type{});
+}
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
 template <class TI>
 __global__ void addGatedStridedK(float* x, const TI* y, const TI* gate, int ld, size_t rows, int C, int period,
@@ -862,6 +1273,13 @@ struct SuperBias {
                  : (b < 6 ? (b == 4 ? p[4] : p[5]) : (b == 6 ? p[6] : p[7]));
   }
 };
+struct SuperBias8 {
+  sm89::F8* p[8];
+  __device__ __forceinline__ sm89::F8* at(int b) const {
+    return b < 4 ? (b < 2 ? (b ? p[1] : p[0]) : (b == 2 ? p[2] : p[3]))
+                 : (b < 6 ? (b == 4 ? p[4] : p[5]) : (b == 6 ? p[6] : p[7]));
+  }
+};
 __global__ void flatToBiasSuperK(const float* __restrict__ flat, SuperBias out, int ps, int heads, int n, int stride, int i0,
                                  int planeRows = 0) {
   // planeRows: the rows a head's plane holds (0: n) - a sharded pair's held query rows
@@ -887,7 +1305,9 @@ __global__ void flatToBiasSuperK(const float* __restrict__ flat, SuperBias out, 
 // projection and flatToBiasSuperK moved 42.7 GB a super block at 6,916 tokens, this 18.3)
 template <int CZ, int O>
 __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ pn, const half* __restrict__ Wt, SuperBias out,
-                                                      int heads, int n, int stride, int i0, int planeRows = 0, int ldw = O) {
+                                                      int heads, int n, int stride, int i0, int planeRows = 0, int ldw = O,
+                                                      const float* __restrict__ extraBias = nullptr,
+                                                      SuperBias8 out8 = {}, int bias8NPQ = 0, int bias8NK = 0) {
   constexpr int LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = CZ / 16, NT = O / 8;
   static_assert(CZ % 16 == 0 && O % 16 == 0, "whole MMA tiles");
   extern __shared__ __align__(16) unsigned char smem[];
@@ -918,11 +1338,27 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
   __syncthreads();                                   // every warp's fragments are taken: As becomes the output stage
   const int r0 = warp * 16 + g, r1 = r0 + 8;
   const bool l0 = j0 + r0 < n, l1 = j0 + r1 < n;
+  const float eb0 = (l0 && extraBias) ? (__ldg(extraBias + (size_t)(i0 + ii) * (size_t)n + (size_t)(j0 + r0)) * LOG2E) : 0.f;
+  const float eb1 = (l1 && extraBias) ? (__ldg(extraBias + (size_t)(i0 + ii) * (size_t)n + (size_t)(j0 + r1)) * LOG2E) : 0.f;
+  unsigned char* Os8 = smem + O * LDO * 2;
+  auto perm16 = [](int u) { return ((u & 6) << 1) | ((u & 8) >> 2) | (u & 1); };
+  const int p0 = (r0 & ~15) + perm16(r0 & 15);
+  const int p1 = (r1 & ~15) + perm16(r1 & 15);
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     int o = nt * 8 + tig * 2;
-    Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
-    Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
+    float v00 = l0 ? (acc[nt][0] * LOG2E + eb0) : 0.f;
+    float v01 = l0 ? (acc[nt][1] * LOG2E + eb0) : 0.f;
+    float v10 = l1 ? (acc[nt][2] * LOG2E + eb1) : 0.f;
+    float v11 = l1 ? (acc[nt][3] * LOG2E + eb1) : 0.f;
+    Os[o * LDO + r0] = __float2half(v00); Os[(o + 1) * LDO + r0] = __float2half(v01);
+    Os[o * LDO + r1] = __float2half(v10); Os[(o + 1) * LDO + r1] = __float2half(v11);
+    if (bias8NK) {
+      Os8[o * 64 + p0]       = l0 ? (unsigned char)__nv_cvt_float_to_fp8(v00, __NV_SATFINITE, __NV_E5M2) : (unsigned char)0xFBu;
+      Os8[(o + 1) * 64 + p0] = l0 ? (unsigned char)__nv_cvt_float_to_fp8(v01, __NV_SATFINITE, __NV_E5M2) : (unsigned char)0xFBu;
+      Os8[o * 64 + p1]       = l1 ? (unsigned char)__nv_cvt_float_to_fp8(v10, __NV_SATFINITE, __NV_E5M2) : (unsigned char)0xFBu;
+      Os8[(o + 1) * 64 + p1] = l1 ? (unsigned char)__nv_cvt_float_to_fp8(v11, __NV_SATFINITE, __NV_E5M2) : (unsigned char)0xFBu;
+    }
   }
   __syncthreads();
   for (int t = threadIdx.x; t < O * 8; t += 128) {
@@ -932,6 +1368,16 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
     if (j >= stride || !dst) continue;
     *reinterpret_cast<uint4*>(dst + ((size_t)h * (planeRows ? planeRows : n) + i0 + ii) * stride + j) =
       *reinterpret_cast<const uint4*>(Os + o * LDO + c);
+  }
+  if (bias8NK) {
+    for (int t = threadIdx.x; t < O * 4; t += 128) {
+      int o = t >> 2, c16 = (t & 3) << 4;
+      int b = o / heads, h = o % heads;
+      sm89::F8* dst8 = out8.at(b);
+      if (!dst8) continue;
+      *reinterpret_cast<uint4*>(dst8 + ((size_t)h * (size_t)bias8NPQ + (size_t)(i0 + ii)) * (size_t)bias8NK + j0 + c16) =
+        *reinterpret_cast<const uint4*>(Os8 + o * 64 + c16);
+    }
   }
 }
 // layerNormSlowK into f16, no offset: the two-pass variance, the module's convention
@@ -1001,7 +1447,8 @@ struct TransformerCache {
   bool oneBlock = false;               // ...or, at the card's limit, one block's biases, refreshed block by block
   std::vector<float*> pairLogits;      // [h][i][j] per block
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
-  int stride = 0;
+  std::vector<sm89::F8*> bias8;        // sm_89 E5M2 MMA-permuted [h][NP_Q][NK] static diffusion bias
+  int stride = 0, bias8NPQ = 0, bias8NK = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
 };
@@ -1020,15 +1467,17 @@ inline void prepareTransformer(const float* pairCond, int n) {
   for (int sb = 0; hasW(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb)
     for (int k = 0; k < perSuper; ++k) names.push_back(T + ".superBlocks." + std::to_string(sb) + ".blocks." + std::to_string(k));
   tc.nblocks = (int)names.size();
-  if (tc.wNorm.empty() || (!DIFF_HALF && !WF.count(tc.wNorm)) || (DIFF_HALF && !WH.count(tc.wNorm) && !WF.count(tc.wNorm))) {
+  const bool padCond16 = sm89::enabled();
+  const std::string wantWNorm = T + (padCond16 ? ".condNorm16~" : ".condNorm~");
+  const std::string wantWRaw  = T + (padCond16 ? ".condRaw16~"  : ".condRaw~");
+  if (tc.wNorm != wantWNorm || (!DIFF_HALF && !WF.count(tc.wNorm)) || (DIFF_HALF && !WH.count(tc.wNorm) && !WF.count(tc.wNorm))) {
     static LF_TLS bool hooked = false;
     if (!hooked) { FORGET_HOOKS.push_back([] { TCACHE.wNorm.clear(); TCACHE.wRaw.clear(); }); hooked = true; }
     // the folded weights, once per process, built on the device from its copy of the weights (on
     // the host this was 250 ms of every first fold): rows are the conditioning's Cc channels, then
     // the biases (the GEMM's input carries a column of ones - the add after it was 60 us a step at
-    // 261 tokens), then zero rows up to a multiple of 8 so the f16 GEMM's leading dimension stays
-    // aligned (K = 385 put cuBLAS on a slow kernel and the whole step got slower)
-    int Ca = (Cc + 1 + 7) / 8 * 8;
+    // 261 tokens), then zero rows up to a multiple of 8 (or 16 on sm_89 so s16816 runs instead of s1688)
+    int Ca = padCond16 ? ((Cc + 1 + 15) / 16 * 16) : ((Cc + 1 + 7) / 8 * 8);
     size_t ldn = (size_t)tc.nblocks * 4 * C, ldr = (size_t)tc.nblocks * 2 * C;
     float* wn = poolAlloc((size_t)Ca * ldn); float* wr = poolAlloc((size_t)Ca * ldr);
     CONCAT_POOL.insert(wn); CONCAT_POOL.insert(wr);
@@ -1056,7 +1505,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
                            C * 4, cudaMemcpyDeviceToDevice, STREAM));
       }
     }
-    tc.wNorm = T + ".condNorm~"; tc.wRaw = T + ".condRaw~";
+    tc.wNorm = wantWNorm; tc.wRaw = wantWRaw;
     deviceWeight(tc.wNorm, wn, (size_t)Ca * ldn); deviceWeight(tc.wRaw, wr, (size_t)Ca * ldr);
     if (DIFF_HALF) {
       Wh(tc.wNorm); Wh(tc.wRaw);
@@ -1065,6 +1514,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
       WF.erase(tc.wNorm); WF.erase(tc.wRaw);
     }
   }
+  tc.bias8.clear(); tc.bias8NPQ = 0; tc.bias8NK = 0;
   // the pair logits of every block, from the (fold-constant) pair conditioning
   tc.stride = (n + 7) / 8 * 8;
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
@@ -1115,8 +1565,33 @@ inline void prepareTransformer(const float* pairCond, int n) {
         tc.biasHalf[b] = scratch<half>(b / perSuper < kept ? "dt.bh" + std::to_string(b) : "dt.bhL" + std::to_string(tc.oneBlock ? 0 : b % perSuper),
                                        (size_t)heads * std::max(rowsB, 1) * tc.stride);
       tc.n = n; tc.ready = true; tc.kept = kept;
+      const bool fuseBias8 =
+        (!lazy && sm89::enabled() && fp8Tensor() && n > 800 && sh::DLO < 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0);
+      if (fuseBias8) {
+        tc.bias8NPQ = (n + 63) / 64 * 64;
+        tc.bias8NK  = (n + 63) / 64 * 64;
+        tc.bias8.assign(tc.nblocks, nullptr);
+        for (int b = 0; b < tc.nblocks; ++b) {
+          tc.bias8[b] = scratch<sm89::F8>("dt.b8_" + std::to_string(b), (size_t)heads * tc.bias8NPQ * tc.bias8NK);
+          if (tc.bias8NPQ > n) {
+            CK(cudaMemset2DAsync(tc.bias8[b] + (size_t)n * tc.bias8NK, (size_t)tc.bias8NPQ * tc.bias8NK, 0,
+                                 (size_t)(tc.bias8NPQ - n) * tc.bias8NK, heads, STREAM));
+          }
+        }
+      }
       for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
-      if (!lazy) { releaseScratch({ "dt.pn16" }); tc.pn16 = nullptr; }  // every one kept: the f16 pair given back
+      if (!lazy) {
+        releaseScratch({ "dt.pn16" }); tc.pn16 = nullptr;  // every one kept: the f16 pair given back
+        if (!fuseBias8 && sm89::enabled() && fp8Tensor() && n > 800 && sh::DLO < 0) {
+          tc.bias8NPQ = (n + 63) / 64 * 64;
+          tc.bias8NK  = (n + 63) / 64 * 64;
+          tc.bias8.assign(tc.nblocks, nullptr);
+          for (int b = 0; b < tc.nblocks; ++b) {
+            tc.bias8[b] = scratch<sm89::F8>("dt.b8_" + std::to_string(b), (size_t)heads * tc.bias8NPQ * tc.bias8NK);
+            sm89::packDiffBiasHalfToE5m2(tc.biasHalf[b], tc.bias8[b], heads, n, tc.stride, tc.bias8NPQ, tc.bias8NK, STREAM);
+          }
+        }
+      }
       return;
     }
   }
@@ -1159,6 +1634,15 @@ inline void prepareTransformer(const float* pairCond, int n) {
     }
   }
   tc.n = n; tc.ready = true;
+  if (DIFF_HALF && sm89::enabled() && fp8Tensor() && n > 800 && sh::DLO < 0) {
+    tc.bias8NPQ = (n + 63) / 64 * 64;
+    tc.bias8NK  = (n + 63) / 64 * 64;
+    tc.bias8.assign(tc.nblocks, nullptr);
+    for (int b = 0; b < tc.nblocks; ++b) {
+      tc.bias8[b] = scratch<sm89::F8>("dt.b8_" + std::to_string(b), (size_t)heads * tc.bias8NPQ * tc.bias8NK);
+      sm89::packDiffBiasHalfToE5m2(tc.biasHalf[b], tc.bias8[b], heads, n, tc.stride, tc.bias8NPQ, tc.bias8NK, STREAM);
+    }
+  }
 }
 
 // q and k LayerNormed over each token's whole heads x dimension row, two-pass, scale and offset
@@ -1269,9 +1753,14 @@ inline void refreshSuperBlockBias(int sb, int n) {
   const int rowsB = sh::DLO >= 0 ? sh::DROWS : n;
   if (Cz == 128 && ps * heads == 64 && tc.stride % 8 == 0) {   // (AF3's: 128 channels, 4 blocks of 16 heads)
     constexpr int smem = (64 * (128 + 8) + 128 * (64 + 8)) * 2;
+    const bool fuseEb = (sm89::enabled() && sh::DLO < 0 && n > 256);
+    const bool wantB8 = (fuseEb && !tc.bias8.empty() && tc.bias8NK > 0);
+    SuperBias8 sp8{};
+    if (wantB8) for (int b = sb * ps; b < (sb + 1) * ps; ++b) sp8.p[b % ps] = b < tc.nblocks ? tc.bias8[b] : nullptr;
     if (rowsB) pairBiasSuperK<128, 64><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
-                 tc.pn16, Wh(w), sp, heads, n, tc.stride, 0, rowsB);
-    for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
+                 tc.pn16, Wh(w), sp, heads, n, tc.stride, 0, rowsB, 64,
+                 fuseEb ? DIFF_EXTRA_BIAS : nullptr, sp8, wantB8 ? tc.bias8NPQ : 0, wantB8 ? tc.bias8NK : 0);
+    if (!fuseEb) for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
     return;
   }
   float* flatc = scratch<float>("dt.flat", (size_t)ri * n * ps * heads);
@@ -1378,7 +1867,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C;
   size_t rows = (size_t)n * NS;                    // every sample's tokens; the conditioning is shared
   // every block's conditioning, two GEMMs over [x | 1] (the biases are the weights' last row)
-  int Ca = (Cc + 1 + 7) / 8 * 8;
+  const bool padCond16 = sm89::enabled();
+  int Ca = padCond16 ? ((Cc + 1 + 15) / 16 * 16) : ((Cc + 1 + 7) / 8 * 8);
   // several GPUs on a sharded pair, one sample: the TOKENS split - each rank runs every per-token step (the adaptive
   // norms, the projections, the transitions, the conditioning's GEMMs) on its own rows [lo, lo + held) and its query
   // rows of the attention, gathering only every other rank's k and v a block; the output's rows gathered at the end.
@@ -1388,14 +1878,39 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int tlo = 0, thi = n; if (tok) sh::rowsOf(n, mg::RANK, tlo, thi);
   const int held = tok ? sh::DROWS : n;              // this rank's real rows
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
-  T* gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn);
-  T* gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr);
+  const size_t nCondRows = (padCond16 && !tok && std::is_same_v<T, half>) ? padRows16((size_t)n) : (size_t)n;
+  T* gNorm = scratch<T>("dt.gNorm", nCondRows * ldn);
+  T* gRaw = scratch<T>("dt.gRaw", nCondRows * ldr);
   if (held && DT_PHASE != 2) {
-    T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
-    T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
-    layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
-    linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
-    linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
+    bool condFp8Done = false;
+    if constexpr (std::is_same_v<T, half>) {
+      if (sm89::enabled() && fp8Tensor() && !tok && padCond16 && Cc == 384) {
+        const sm89::W8& wn8 = sm89::getWeight8_TN(tc.wNorm + ".sm89.tn384", Wh(tc.wNorm), 384, ldn, 64.f);
+        const sm89::W8& wr8 = sm89::getWeight8_TN(tc.wRaw + ".sm89.tn384", Wh(tc.wRaw), 384, ldr, 64.f);
+        sm89::F8* cn8 = scratch<sm89::F8>("dt.cn8", nCondRows * 384);
+        sm89::F8* condT8 = scratch<sm89::F8>("dt.condT8", nCondRows * 384);
+        sm89::launchLayerNormCondF8_384(cond, cn8, condT8, held, (int)nCondRows, STREAM);
+        bool okN = sm89::tryFp8GemmTN_BiasF16(ldn, (int)nCondRows, 384, wn8.inv * (ADA_RAW ? 1.f : 0.25f),
+                                              wn8.wt, 384, ADA_RAW ? condT8 : cn8, 384,
+                                              Wh(tc.wNorm) + (size_t)384 * ldn, gNorm, ldn);
+        bool okR = okN && sm89::tryFp8GemmTN_BiasF16(ldr, (int)nCondRows, 384, wr8.inv,
+                                                     wr8.wt, 384, condT8, 384,
+                                                     Wh(tc.wRaw) + (size_t)384 * ldr, gRaw, ldr);
+        condFp8Done = okR;
+      }
+    }
+    if (!condFp8Done) {
+      T* cn = scratch<T>("dt.cn", nCondRows * Ca);
+      T* condT = scratch<T>("dt.condT", nCondRows * Ca);
+      if (nCondRows > (size_t)n) {
+        CK(cudaMemsetAsync(cn + (size_t)n * Ca, 0, (nCondRows - (size_t)n) * Ca * sizeof(T), STREAM));
+        CK(cudaMemsetAsync(condT + (size_t)n * Ca, 0, (nCondRows - (size_t)n) * Ca * sizeof(T), STREAM));
+      }
+      layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
+      const size_t condM = (padCond16 && !tok && std::is_same_v<T, half>) ? nCondRows : (size_t)held;
+      linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), condM, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
+      linear<T, T>(at(condT, Ca), at(gRaw, ldr), condM, Ca, ldr, tc.wRaw);
+    }
   }
   if (DT_PHASE == 1) return;
   // the key mask once per sample (the flash kernel reads it per row of its batch)
@@ -1442,6 +1957,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+  bool useDiffFuseAda = false;
+  sm89::F8* diffFuseX8 = nullptr;
+  float* diffPartials = nullptr;
+  unsigned* diffDoneCnt = nullptr;
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -1449,28 +1968,64 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const T* zPrevAtt = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C : nullptr;
     const T* zPrev = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C + C : nullptr;
     if (tok) qkvg = (T*)qS[b % 2]->local;
+    const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+    if constexpr (std::is_same_v<T, half>) {
+      if (useDiffFuseAda) {
+        if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
+        else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
+        std::string wq = qkvgWeight(B, C, Wd, false);
+        const sm89::F8* b8Ptr = (b < (int)tc.bias8.size()) ? tc.bias8[b] : nullptr;
+        sm89::diffAttn8_D48_FusedAdaLn(diffFuseX8, at(act, C), (const half*)at(z, ldr), ldr,
+                                       (const half*)at(g + 2 * C, ldn), (const half*)at(g + 3 * C, ldn), ldn,
+                                       diffFuseX8, diffPartials, diffDoneCnt,
+                                       tc.biasHalf[b], tc.stride,
+                                       hasW(B + ".qBias") ? W(B + ".qBias") : nullptr,
+                                       n, NS, B, wq, ADA_RAW ? 2.f : 1.f, ADA_RAW,
+                                       b8Ptr, tc.bias8NPQ);
+        bool upDummy; std::string w1 = upGatedTransition1(B, C, I, upDummy);
+        const bool hasNext = (b + 1 < tc.nblocks);
+        const half* gNext = hasNext ? (const half*)at(gNorm + (size_t)(b + 1) * 4 * C, ldn) : nullptr;
+        const half* shNext = hasNext ? (const half*)at(gNorm + (size_t)(b + 1) * 4 * C + C, ldn) : nullptr;
+        sm89::diffFfn8_FusedAdaLn(diffFuseX8, at(act, C), (const half*)at(z + C, ldr), ldr,
+                                  gNext, shNext, ldn, diffFuseX8, diffPartials, diffDoneCnt,
+                                  (size_t)krows, C, I, n, B, w1, ADA_RAW, hasNext);
+        continue;
+      }
+    }
+    bool useDiffAttn8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      useDiffAttn8 = !noResidual && sm89::enabled() && fp8Tensor() && !tok && !shardedQ && !bfork &&
+                     !hasW(B + ".queryLayerNormScale") && MASK_ALL_ONES && C == 768 && Wd == 768 && heads == 16 &&
+                     D == 48 && krows == (size_t)NS * n && n > 0 && NS > 0;
+    }
+    sm89::F8* diffX8 = nullptr;
     if (krows) {
       if (noResidual)
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
-      else
+      else if (useDiffAttn8) {
+        diffX8 = scratch<sm89::F8>("sm89.diff.x8", prows * C);
+        gatedAddAdaLnF8(at(act, C), b > 0 ? (const half*)at(proj, C) : nullptr,
+                        zPrev ? (const half*)at(zPrev, ldr) : nullptr, ldr,
+                        (const half*)at(g, ldn), (const half*)at(g + C, ldn), ldn, diffX8, krows, n);
+      } else
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
-    const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool diffAttnDone = false;
     if constexpr (std::is_same_v<T, half>) {
-      if (sm89::enabled() && fp8Tensor() && !tok && !shardedQ && !bfork && !hasW(B + ".queryLayerNormScale") &&
-          MASK_ALL_ONES && C == 768 && Wd == 768 && heads == 16 && D == 48 && krows == (size_t)NS * n) {
+      if (useDiffAttn8) {
         if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
         else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
         std::string wq = qkvgWeight(B, C, Wd, false);
-        diffAttnDone = sm89::diffAttn8_D48(at(x, C), at(att, C), tc.biasHalf[b], tc.stride,
-                                           hasW(B + ".qBias") ? W(B + ".qBias") : nullptr,
-                                           n, NS, B, wq, ADA_RAW ? 2.f : 1.f);
+        const sm89::F8* b8Ptr = (b < (int)tc.bias8.size()) ? tc.bias8[b] : nullptr;
+        diffAttnDone = sm89::diffAttn8_D48_FromX8(diffX8, at(att, C), tc.biasHalf[b], tc.stride,
+                                                  hasW(B + ".qBias") ? W(B + ".qBias") : nullptr,
+                                                  n, NS, B, wq, ADA_RAW ? 2.f : 1.f,
+                                                  b8Ptr, tc.bias8NPQ);
       }
     }
     if (!diffAttnDone) {
@@ -1550,16 +2105,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (!done) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     }
     } // !diffAttnDone
-    if (krows && !noResidual) {
-      gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
-    }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+    bool useDiffFfn8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      useDiffFfn8 = !noResidual && !up && !tok && !bfork && sm89::enabled() && fp8Tensor() &&
+                    C == 768 && I == 1536 && krows > 0 && grows > 0;
+    }
+    if (krows && !noResidual) {
+      if (useDiffFfn8) {
+        diffX8 = scratch<sm89::F8>("sm89.diff.x8", prows * C);
+        gatedAddAdaLnF8(at(act, C), (const half*)at(att, C), (const half*)at(z, ldr), ldr,
+                        (const half*)at(g + 2 * C, ldn), (const half*)at(g + 3 * C, ldn), ldn, diffX8, krows, n);
+      } else {
+        gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
+      }
+    }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
       bool ffnDone = false;
       if constexpr (std::is_same_v<T, half>) {
         if (!up && !tok) {
-          ffnDone = sm89::diffFfn8(at(tn, C), at(proj, C), (size_t)krows, C, I, B, w1);
+          if (useDiffFfn8) ffnDone = sm89::diffFfn8_FromX8(diffX8, at(proj, C), (size_t)krows, C, I, B, w1);
+          else             ffnDone = sm89::diffFfn8(at(tn, C), at(proj, C), (size_t)krows, C, I, B, w1);
           if (!ffnDone && sm89::diffTransUpH16(at(tn, C), at(gated, I), (size_t)krows, C, I, B, w1)) {
             if (sm89::diffLinearH16(at(gated, I), at(proj, C), (size_t)krows, I, C, B + ".ffwTransition2", 1.f)) ffnDone = true;
             else { linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2"); ffnDone = true; }
@@ -1574,7 +2141,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
   }
   // the last block's transition residual
-  if (krows) {
+  if (krows && !useDiffFuseAda) {
     const T* zLastAtt = gRaw + (size_t)(tc.nblocks - 1) * 2 * C;
     const T* zLast = zLastAtt + C;
     size_t gw = (C & 3) == 0 && (ldr & 3) == 0 && (size_t)krows * C < (1ull << 32) ? ((size_t)krows * C) >> 2 : (size_t)krows * C;
@@ -1925,6 +2492,15 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     const size_t pnFirst = shardedPair ? (size_t)sh::DLO * n : 0;
     half* pn16 = scratch<half>("dt.pn16", (shardedPair ? std::max<size_t>((size_t)sh::DROWS * n, 1) : pairs) * Cz);
     PAIR_CHUNK_SINK = [&](const float* chunk, size_t p0, size_t r) {
+      if (sm89::enabled() && Cz == 128 && pairs >= 65536) {
+        half* tpln16 = scratch<half>("enc.tpln16", r * Cz);
+        layerNormDualSlowHalf128K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+            chunk, tpln16, pn16 + (p0 - pnFirst) * Cz, r,
+            W(E + ".lnormTrunkPairCondScale"), Wopt(E + ".lnormTrunkPairCondOffset"),
+            W(T + ".pairInputLayerNormScale"));
+        linear<half, float>(tpln16, tp + p0 * Cp, r, Cz, Cp, E + ".embedTrunkPairCond");
+        return;
+      }
       float* ln = scratch<float>("enc.tpln", r * Cz);
       layerNormSlow(chunk, ln, r, Cz, W(E + ".lnormTrunkPairCondScale"), Wopt(E + ".lnormTrunkPairCondOffset"));
       linear<float, float>(ln, tp + p0 * Cp, r, Cz, Cp, E + ".embedTrunkPairCond");
@@ -1940,8 +2516,8 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     }
     // the chunk loop's working rows given back before the encoder and decoder prepare beside tp and pn16
     // (0.9 GB at 1530 tokens, which is what they ran out of)
-    releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
-                     "enc.tpln", "pt." });
+    releaseScratch({ "dc.f2", "dc.f2n", "dc.tln16", "dc.tproj16", "dc.f2n16", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16",
+                     "dc.rel", "dc.relProj", "dc.tln", "dc.tproj", "enc.tpln", "enc.tpln16", "pt." });
     ENC_TP_GIVEN = tp;
     f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};

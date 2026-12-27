@@ -1690,6 +1690,8 @@ inline LF_TLS const char* MEM_PHASE = "setup";
 // (the room it measured, a fold's own: measured at the fold's first ask and forgotten at its start, never the process's -
 // held for a process, a resident server's first job set the paths of every job after it: Mol-1's 9oeg after 9yrb
 // measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
+inline int ccOf();
+inline bool fp8Tensor();
 inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
   if (SHORT_PAIR_TIMES > 0) {
@@ -1700,7 +1702,9 @@ inline bool shortPair(size_t pairs, int C) {
                                            own / 1e9, own / 1e9 / SHORT_PAIR_TIMES);
     }
     const size_t room = SHORT_PAIR_ROOM ? SHORT_PAIR_ROOM : own;
-    return (double)pairs / SHORT_PAIR_SHARE * C * 4 * SHORT_PAIR_TIMES > (double)room;
+    double times = SHORT_PAIR_TIMES;
+    if (ccOf() == 89 && approxAllowed(2) && C == 384) times = fp8Tensor() ? 3.2 : 6.0;
+    return (double)pairs / SHORT_PAIR_SHARE * C * 4 * times > (double)room;
   }
   static const size_t card = [] { size_t f, t; deviceMemInfo(&f, &t); return t; }();   // (a --memory budget's card)
   return pairs * C * 4 > card / 64;

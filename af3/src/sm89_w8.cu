@@ -8,7 +8,9 @@
 //        - triOutH16V2_384K:       NC=64,  mma16816h, 3-stage (49 KB, 2 blks/SM, 0 spills, -7.6% vs NC=32!)
 //   3) Blocked-Rectangle 16-bit Triangle Input (triInFusedH16V2Rect_384K: onlyB / onlyAT2, 3-stage, scaled FP16)
 #include "sm89_opt.h"
+#include <cstdio>
 #include <type_traits>
+
 
 namespace sm89 {
 
@@ -116,7 +118,11 @@ template <class PT> __device__ __forceinline__ void w8AddPair8(float* pair, size
 }
 
 template <class K> static void w8SmemOnce(K kernel, bool& done, size_t bytes) {
-  if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
+  if (!done) {
+    cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    if (e != cudaSuccess) fprintf(stderr, "smemAttr %d (%zu B): %s\n", (int)e, bytes, cudaGetErrorString(e));
+    done = true;
+  }
 }
 
 // ============================================================================
@@ -647,73 +653,126 @@ gridOutAll384_H16HmK(const half* __restrict__ X16, const half* __restrict__ Wp,
 }
 
 // ============================================================================
-// 5) Upgraded 8-bit E4M3-Prod Triangle Output (NC=128, mma8h, 3-stage, 40 KB = 2 blks/SM, 0 spills!)
-//    Uses existing packWeight8_128x64 layout; supports BOTH whole (i0=0,j0=0,wRow=np,wCol=np) & blocked Rect!
+// 5) Upgraded 8-bit E4M3-Prod Triangle Output (NC=128, mma8h, 3-stage)
+//    Wave 13B: WM=4, WN=2, 256 thr x 2 CTAs/SM = 16 warps/SM, 48 KB SMEM, float4 scale loads, 0 spills!
 // ============================================================================
 template <class PT, class T2>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(256, 2)
 triOut8E4Rect_384K(const F8* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
                    const F8* __restrict__ Wp128, const T2* __restrict__ t2, float* __restrict__ pair,
                    int n, int i0, int j0, int wRow, int wCol, float alpha, float eps) {
 #if W8_SM89
-  constexpr int C = 384, R = 64, WARPS = 4, NTH = 128, NC = 128, KST = 64, K_ITERS = 6, TOTAL_S = 18;
-  extern __shared__ __align__(16) unsigned char smem[];
-  F8* Ps = reinterpret_cast<F8*>(smem);
-  float* stat = reinterpret_cast<float*>(smem + 384 * 64);
+  constexpr int C = 384, R = 64, NTH = 256, K_ITERS = 6, TOTAL_S = 18;
+  extern __shared__ __align__(16) unsigned char smem[];  // 49152 B -> 2 blks/SM (16 warps/SM)
+  F8* Ps = reinterpret_cast<F8*>(smem);                  // [0..24576)
+  unsigned char* Xs = smem + 24576;                      // [24576..49152)
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int wm = warp >> 1, wn = warp & 1;
   const size_t plane = (size_t)wRow * wCol, row0 = (size_t)blockIdx.x * R;
 
 #pragma unroll
-  for (int it = 0; it < 12; ++it) {
+  for (int it = 0; it < 6; ++it) {
     int t = it * NTH + tid, c = t >> 2, r = (t & 3) << 4;
     size_t row = row0 + r;
     w8CpAsync16(Ps + w8PSw64_8(c, r), prod + (size_t)c * plane + (row < plane ? row : (size_t)0), row < plane);
   }
-  w8CpCommit(); w8CpWait<0>(); __syncthreads();
+  w8CpCommit();
 
-  auto doStat = [&](int r, float (&v)[12]) {
-    float s = 0.f;
+  float gs[12], go[12];
 #pragma unroll
-    for (int k = 0; k < 12; ++k) s += v[k];
+  for (int kk = 0; kk < 3; ++kk) {
+    int c = (lane + 32 * kk) * 4;
+    float4 s4 = __ldg(reinterpret_cast<const float4*>(cnScale + c));
+    float4 o4 = __ldg(reinterpret_cast<const float4*>(cnOffset + c));
+    gs[kk * 4 + 0] = s4.x; gs[kk * 4 + 1] = s4.y; gs[kk * 4 + 2] = s4.z; gs[kk * 4 + 3] = s4.w;
+    go[kk * 4 + 0] = o4.x; go[kk * 4 + 1] = o4.y; go[kk * 4 + 2] = o4.z; go[kk * 4 + 3] = o4.w;
+  }
+  w8CpWait<0>();
+  __syncthreads();
+
+  unsigned char* myXs = Xs + wm * (16 * C);
+  for (int lr = wn; lr < 16; lr += 2) {
+    const int r = wm * 16 + lr;
+    float v[12], s = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < 3; ++kk) {
+      int c0 = (lane + 32 * kk) * 4;
+      int rSw = r ^ (((c0 >> 2) & 3) << 4);
+      const F8* base = Ps + (c0 << 6) + rSw;
+      v[kk * 4 + 0] = float(base[0]);
+      v[kk * 4 + 1] = float(base[64]);
+      v[kk * 4 + 2] = float(base[128]);
+      v[kk * 4 + 3] = float(base[192]);
+      s += v[kk * 4 + 0] + v[kk * 4 + 1] + v[kk * 4 + 2] + v[kk * 4 + 3];
+    }
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
     float mean = s / C, q = 0.f;
 #pragma unroll
     for (int k = 0; k < 12; ++k) { float d = v[k] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-    if (lane == 0) { stat[r] = mean; stat[R + r] = rsqrtf(q / C + eps); }
-  };
-  for (int r = 4 * warp; r < R; r += 4 * WARPS) {
-    float v0[12], v1[12], v2[12], v3[12];
+    float inv = rsqrtf(q / C + eps);
 #pragma unroll
-    for (int k = 0; k < 12; ++k) {
-      uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + w8PSw64_8(lane + 32 * k, r));
-      __nv_fp8x4_e4m3 q4; q4.__x = w; float4 f = float4(q4);
-      v0[k] = f.x; v1[k] = f.y; v2[k] = f.z; v3[k] = f.w;
+    for (int kk = 0; kk < 3; ++kk) {
+      int c = (lane + 32 * kk) * 4;
+      int kc = c >> 6, ck = c & 63;
+      *reinterpret_cast<uint32_t*>(myXs + kc * 1024 + w8Sw64b(lr, ck)) = w8F4ToE4m3(
+        ((v[kk * 4 + 0] - mean) * inv * gs[kk * 4 + 0] + go[kk * 4 + 0]) * XN_SCALE,
+        ((v[kk * 4 + 1] - mean) * inv * gs[kk * 4 + 1] + go[kk * 4 + 1]) * XN_SCALE,
+        ((v[kk * 4 + 2] - mean) * inv * gs[kk * 4 + 2] + go[kk * 4 + 2]) * XN_SCALE,
+        ((v[kk * 4 + 3] - mean) * inv * gs[kk * 4 + 3] + go[kk * 4 + 3]) * XN_SCALE);
     }
-    doStat(r, v0); doStat(r + 1, v1); doStat(r + 2, v2); doStat(r + 3, v3);
   }
   __syncthreads();
 
-  const int ra = warp * 16 + g, rb = ra + 8;
-  const float ma = stat[ra], ia = stat[R + ra], mb = stat[rb], ib = stat[R + rb];
-  auto nrm = [&](int r, float m, float inv, int c) {
-    return ((float(Ps[w8PSw64_8(c, r)]) - m) * inv * __ldg(cnScale + c) + __ldg(cnOffset + c)) * XN_SCALE;
+  auto Wst = [&](int s) { return smem + s * 8192; };  // [0..24576), disjoint from Xs [24576..49152)!
+  const int wn_t = tid >> 2, wk_t = (tid & 3) << 4;
+  auto issue = [&](int sIdx, int st) {
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(Wp128) + (size_t)sIdx * 8192 + wn_t * 64 + wk_t;
+    unsigned char* dst = Wst(st);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) w8CpAsync16(dst + w8Sw64b(wn_t + 64 * i, wk_t), src + i * 4096, true);
+    w8CpCommit();
   };
-  uint32_t xa[12][4];
+  issue(0, 0);
+  issue(1, 1);
+
+  const int aLoc = w8Sw64b(lane & 15, (lane >> 4) << 4);
+  const int bn0 = wn * 64 + (lane & 7) + ((lane >> 4) << 3);
+  const int bBase = w8Sw64b(bn0, ((lane >> 3) & 1) << 4);
+  uint32_t acc[3][8][2] = {};
+
 #pragma unroll
-  for (int ks = 0; ks < 12; ++ks) {
-    int k0 = ks * 32 + 4 * tig, k1 = k0 + 16;
-    xa[ks][0] = w8F4ToE4m3(nrm(ra, ma, ia, k0), nrm(ra, ma, ia, k0 + 1), nrm(ra, ma, ia, k0 + 2), nrm(ra, ma, ia, k0 + 3));
-    xa[ks][1] = w8F4ToE4m3(nrm(rb, mb, ib, k0), nrm(rb, mb, ib, k0 + 1), nrm(rb, mb, ib, k0 + 2), nrm(rb, mb, ib, k0 + 3));
-    xa[ks][2] = w8F4ToE4m3(nrm(ra, ma, ia, k1), nrm(ra, ma, ia, k1 + 1), nrm(ra, ma, ia, k1 + 2), nrm(ra, ma, ia, k1 + 3));
-    xa[ks][3] = w8F4ToE4m3(nrm(rb, mb, ib, k1), nrm(rb, mb, ib, k1 + 1), nrm(rb, mb, ib, k1 + 2), nrm(rb, mb, ib, k1 + 3));
+  for (int ch = 0; ch < 3; ++ch) {
+#pragma unroll
+    for (int ks = 0; ks < K_ITERS; ++ks) {
+      int sIdx = ch * K_ITERS + ks, st = sIdx % 3;
+      w8CpWait<1>();
+      __syncthreads();
+      if (sIdx + 2 < TOTAL_S) issue(sIdx + 2, (sIdx + 2) % 3);
+      else w8CpCommit();
+      const unsigned char* Ws = Wst(st);
+      uint32_t a0[4], a1[4];
+      w8Ldsm4(a0, myXs + ks * 1024 + aLoc);
+      w8Ldsm4(a1, myXs + ks * 1024 + (aLoc ^ 32));
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        uint32_t bf0[4], bf1[4];
+        w8Ldsm4(bf0, Ws + bBase + nj * 1024);
+        w8Ldsm4(bf1, Ws + (bBase ^ 32) + nj * 1024);
+        w8Mma8h(acc[ch][2 * nj],     a0, bf0[0], bf0[1]);
+        w8Mma8h(acc[ch][2 * nj + 1], a0, bf0[2], bf0[3]);
+        w8Mma8h(acc[ch][2 * nj],     a1, bf1[0], bf1[1]);
+        w8Mma8h(acc[ch][2 * nj + 1], a1, bf1[2], bf1[3]);
+      }
+    }
   }
+  w8CpWait<0>();
   __syncthreads();
 
-  size_t pr[8], pad[8];
+  size_t pr[4], pad[4];
 #pragma unroll
-  for (int it = 0; it < 8; ++it) {
-    int idx = it * 32 + lane, r = warp * 16 + (idx >> 4);
+  for (int it = 0; it < 4; ++it) {
+    int idx = it * 32 + lane, r = wm * 16 + (idx >> 3);
     size_t row = row0 + r, p = SIZE_MAX;
     if (row < plane) {
       unsigned u = (unsigned)row, li = u / (unsigned)wCol, lj = u - li * (unsigned)wCol;
@@ -723,53 +782,23 @@ triOut8E4Rect_384K(const F8* __restrict__ prod, const float* __restrict__ cnScal
     pr[it] = p; pad[it] = row;
   }
 
-  auto Wst = [&](int s) { return smem + s * 8192; };
-  half* Os = reinterpret_cast<half*>(smem + 3 * 8192) + warp * 16 * NC;  // 24576..40960 B (16 KB)
-  const int wn_t = tid >> 2, wk_t = (tid & 3) << 4;
-  auto issue = [&](int sIdx, int st) {
-    const unsigned char* src = reinterpret_cast<const unsigned char*>(Wp128) + (size_t)sIdx * 8192 + wn_t * 64 + wk_t;
-    unsigned char* dst = Wst(st);
+  half* Os = reinterpret_cast<half*>(smem) + warp * 16 * 64;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) w8CpAsync16(dst + w8Sw64b(wn_t + 32 * i, wk_t), src + i * 2048, true);
-    w8CpCommit();
-  };
-  issue(0, 0); issue(1, 1);
-  const int bn0 = (lane & 7) + ((lane >> 4) << 3), bk0 = ((lane >> 3) & 1) << 4;
   for (int ch = 0; ch < 3; ++ch) {
-    uint32_t acc[16][2] = {};
 #pragma unroll
-    for (int ks = 0; ks < K_ITERS; ++ks) {
-      int sIdx = ch * K_ITERS + ks, st = sIdx % 3;
-      w8CpWait<1>();
-      __syncthreads();
-      if (sIdx + 2 < TOTAL_S) issue(sIdx + 2, (sIdx + 2) % 3);
-      else w8CpCommit();
-      const unsigned char* Ws = Wst(st);
-#pragma unroll
-      for (int sub = 0; sub < 2; ++sub) {
-        uint32_t fb[4];
-#pragma unroll
-        for (int nj = 0; nj < 8; ++nj) {
-          w8Ldsm4(fb, Ws + w8Sw64b(bn0 + nj * 16, sub * 32 + bk0));
-          w8Mma8h(acc[2 * nj],     xa[ks * 2 + sub], fb[0], fb[1]);
-          w8Mma8h(acc[2 * nj + 1], xa[ks * 2 + sub], fb[2], fb[3]);
-        }
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < 8; ++j) {
       int col = j * 8 + tig * 2;
-      float2 f0 = __half22float2(w8AsH2(acc[j][0])), f1 = __half22float2(w8AsH2(acc[j][1]));
-      *reinterpret_cast<uint32_t*>(Os + g * NC + col)       = w8PackH2(f0.x * alpha, f0.y * alpha);
-      *reinterpret_cast<uint32_t*>(Os + (g + 8) * NC + col) = w8PackH2(f1.x * alpha, f1.y * alpha);
+      float2 f0 = __half22float2(w8AsH2(acc[ch][j][0])), f1 = __half22float2(w8AsH2(acc[ch][j][1]));
+      *reinterpret_cast<uint32_t*>(Os + g * 64 + col)       = w8PackH2(f0.x * alpha, f0.y * alpha);
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * 64 + col) = w8PackH2(f1.x * alpha, f1.y * alpha);
     }
     __syncwarp();
-    const int cBase = ch * NC;
+    const int cBase = ch * 128 + wn * 64;
 #pragma unroll
-    for (int it = 0; it < 8; ++it) {
+    for (int it = 0; it < 4; ++it) {
       if (pr[it] == SIZE_MAX) continue;
-      int idx = it * 32 + lane, lr = idx >> 4, c8 = (idx & 15) << 3;
-      uint4 oh = *reinterpret_cast<const uint4*>(Os + lr * NC + c8);
+      int idx = it * 32 + lane, lr = idx >> 3, c8 = (idx & 7) << 3;
+      uint4 oh = *reinterpret_cast<const uint4*>(Os + lr * 64 + c8);
       const half2* o2 = reinterpret_cast<const half2*>(&oh);
       float gv[8];
       if constexpr (std::is_same_v<T2, F8>) {
@@ -807,7 +836,6 @@ triOut8E4Rect_384K(const F8* __restrict__ prod, const float* __restrict__ cnScal
     }
     __syncwarp();
   }
-  w8CpWait<0>();
 #endif
 }
 
@@ -1199,14 +1227,15 @@ void launchGridOutAll384_H16Hm(bool pairBf16, bool trOut, const half* X16, const
 void launchTriOut8E4Rect_384(bool pairBf16, bool t2e4m3, const void* prod, const float* cnScale, const float* cnOffset,
                              const F8* Wp, const void* t2, float* pair,
                              int n, int i0, int j0, int wRow, int wCol, float alpha, float eps, cudaStream_t stream) {
-  constexpr size_t smem = 3 * 8192 + 4 * 16 * 128 * 2;  // 40960 B -> 2 blks/SM!
+  constexpr size_t smem = 49152;  // 48 KB -> 2 blks/SM (16 warps/SM)
+  constexpr int threads = 256;
   unsigned nb = (unsigned)(((size_t)wRow * wCol + 63) / 64);
   auto go = [&](auto ptTag, auto t2Tag) {
     using PT = typename decltype(ptTag)::type;
     using T2 = typename decltype(t2Tag)::type;
     static thread_local bool done = false;
     w8SmemOnce(triOut8E4Rect_384K<PT, T2>, done, smem);
-    triOut8E4Rect_384K<PT, T2><<<nb, 128, smem, stream>>>(
+    triOut8E4Rect_384K<PT, T2><<<nb, threads, smem, stream>>>(
       (const F8*)prod, cnScale, cnOffset, Wp, (const T2*)t2, pair, n, i0, j0, wRow, wCol, alpha, eps);
   };
   struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };

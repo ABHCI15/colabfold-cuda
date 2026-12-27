@@ -1241,7 +1241,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.a8", "tri.b8", "tri.p8", "tri.t2whole" })) {
+    const size_t wholeTriBytes = (C == 384 && PAIR16 && fp8Tensor() && sm89::enabled())
+      ? (5 * (size_t)((n + 15) / 16 * 16) * ((n + 15) / 16 * 16) * C)
+      : (5 * cs * C * 2);
+    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", wholeTriBytes, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.a8", "tri.b8", "tri.p8", "tri.t2whole" })) {
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.a8", "tri.b8", "tri.p8", "tri.t2whole" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
@@ -1268,6 +1271,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
   };
   if constexpr (std::is_same_v<T, half>) {
+    if (C == 64 && HW == 64 && !PAIR16 && into(pair) == pair &&
+        !TIGHT_STACK && !mg::splitting(pair) && sm89::enabled() && fp8Tensor() && n >= 80) {
+      if (sm89::triangle64_8(pair, mask, n, C, pre, outgoing, divideByLength)) return;
+    }
     // 🔴 AT 128 CHANNELS THE STREAMING KERNELS BEAT THE NARROW ONES on an SM with an A100's shared memory: the input
     // kernel at two row tiles a warp, and the output kernel streaming its weight 16 columns a stage (four blocks an SM)
     // where triOutPK holds the whole 128 x 128 weight (one block an SM, 255 registers, the tensor pipe at 10%). The
@@ -1333,7 +1340,23 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
           bool in8Sm89 = false;
-          if (!tcIn && !in8 && CC == 384 && sm89::triIn384_8(pair, mask, pre, a8, b8, t2, true, n, np8, cs8, !outgoing)) {
+          bool t2IsU4 = false;
+          if (!outgoing && CC == 384 && sm89::NEXT_TRI_IN.done && sm89::NEXT_TRI_IN.pre == pre &&
+              sm89::NEXT_TRI_IN.n == n && sm89::NEXT_TRI_IN.np == np8 &&
+              sm89::NEXT_TRI_IN.a8 == a8 && sm89::NEXT_TRI_IN.b8 == b8) {
+            in8Sm89 = true;
+            t2q = sm89::NEXT_TRI_IN.t2In;
+            t2IsU4 = sm89::NEXT_TRI_IN.t2InU4;
+            sm89::NEXT_TRI_IN = {};
+          } else if (outgoing && CC == 384 && sm89::NEXT_BLOCK_TRI_READY.done &&
+                     sm89::NEXT_BLOCK_TRI_READY.nextOutPre == pre &&
+                     sm89::NEXT_BLOCK_TRI_READY.n == n && sm89::NEXT_BLOCK_TRI_READY.np == np8 &&
+                     sm89::NEXT_BLOCK_TRI_READY.a8 == a8 && sm89::NEXT_BLOCK_TRI_READY.b8 == b8) {
+            in8Sm89 = true;
+            t2q = sm89::NEXT_BLOCK_TRI_READY.t2Out;
+            t2IsU4 = sm89::NEXT_BLOCK_TRI_READY.t2u4;
+            sm89::NEXT_BLOCK_TRI_READY = {};
+          } else if (!tcIn && !in8 && CC == 384 && sm89::triIn384_8(pair, mask, pre, a8, b8, t2, true, n, np8, cs8, !outgoing)) {
             in8Sm89 = true;
             t2q = reinterpret_cast<__nv_fp8_e4m3*>(t2);
           }
@@ -1354,10 +1377,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             constexpr float scaleP = 0.125f;
             const float ratio = scaleP / alpha;
             const float eps = 1e-5f * ratio * ratio;
-            const F8 *A = outgoing ? b8 : a8, *B = outgoing ? a8 : b8;
+            const bool wantTransProd = outgoing && (in8 || in8Sm89) && sm89::NEXT_TRI_IN.armed && !sm89::NEXT_TRI_IN.done &&
+                                       sm89::NEXT_TRI_IN.n == n && sm89::NEXT_TRI_IN.np == np8;
+            const F8 *A = (outgoing != wantTransProd) ? b8 : a8, *B = (outgoing != wantTransProd) ? a8 : b8;
             fp8GemmTN(np8, np8, np8, scaleP, A, np8, (long long)cs8, B, np8, (long long)cs8, p8, np8, (long long)cs8, C,
                       CUDA_R_8F_E4M3, 0.f, t2);
-            if (sm89::triOut384_E4(in8 || in8Sm89, p8, pre, (in8 || in8Sm89) ? (const void*)t2q : (const void*)t2, into(pair), n, np8, eps))
+            if (sm89::triOut384_E4(in8 || in8Sm89, p8, pre, (in8 || in8Sm89) ? (const void*)t2q : (const void*)t2, into(pair), n, np8, eps, t2IsU4))
               return;
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
@@ -2111,6 +2136,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       } else if (!fp8Tensor()) {
         if (sm89::gridAttnH16_384(pair, mask, n, C, heads, D, pre, tr, swapBias, qkvgName, wb16Name)) return;
       }
+    } else if (C == 64 && D == 32 && (heads == 2 || heads == 4) &&
+               !PAIR16 && into(pair) == pair && sm89::enabled() && fp8Tensor() && fp8Attn()) {
+      std::string qkvgName = qkvgWeight(pre, C, Wd, true);
+      std::string wb16Name = concatColumns(pre + ".pairBiasProjection~pad16", C, {{pre + ".pairBiasProjection", heads, false}, {"", 16 - heads, false}});
+      if (sm89::gridAttn8_64(pair, mask, n, C, heads, D, pre, tr, swapBias, qkvgName, wb16Name)) return;
     }
   }
   const bool streamNorm = shortPair(pairs, C);
@@ -2282,21 +2312,118 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
-  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
-  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+  const std::string outPre = pre + ".triangleMultiplicationOutgoing";
+  const std::string inPre  = pre + ".triangleMultiplicationIncoming";
+  const bool xFuseOk = std::is_same_v<T, half> && sm89::enabled() &&
+                       fp8Tensor() && PAIR16 && C == 384 && n >= FUSED_WIDE_MIN_TOKENS &&
+                       !shortPair((size_t)n * n, C) && !TIGHT_STACK && !mg::splitting(pair);
+  bool gridFuseFit = ((size_t)n * n <= 2200000);
+  if constexpr (std::is_same_v<T, half>) {
+    if (xFuseOk && !gridFuseFit && (size_t)n * n <= 9000000) {
+      const size_t nkF = (size_t)((n + 63) / 64 * 64);
+      const size_t npQF = (size_t)(((n + 383) / 384) * 384);
+      const size_t needB = (size_t)n * nkF * 384 * 4 + (size_t)12 * npQF * nkF;
+      gridFuseFit = roomFor(needB, { "s89_gridin.q8", "s89_gridin.k8", "s89_gridin.vt8", "s89_gridin.g8", "s89_gridin.b8",
+                                     "grid.s89_q8", "grid.s89_k8", "grid.s89_vt8", "grid.s89_g8", "grid.s89_bias8" });
+    }
+    if (xFuseOk && !isDeadTriangle(outPre) && !isDeadTriangle(inPre) &&
+        lenW(outPre + ".projection") == (size_t)2 * C * C &&
+        lenW(inPre  + ".projection") == (size_t)2 * C * C) {
+      const int np8 = (n + 15) / 16 * 16;
+      const size_t cs8 = (size_t)np8 * np8;
+      half* t2 = scratch<half>("tri.t2whole", cs8 * C);
+      sm89::F8* a8 = scratch<sm89::F8>("tri.a8", cs8 * C);
+      sm89::F8* b8 = scratch<sm89::F8>("tri.b8", cs8 * C);
+      const bool willFuseGridRow = fp8Attn() && !releaseBetween &&
+                                   gridFuseFit &&
+                                   M.has(pre + ".pairAttention1.heads") &&
+                                   (int)M.meta(pre + ".pairAttention1.heads") == 12 &&
+                                   (int)M.meta(pre + ".pairAttention1.dimension") == 32 &&
+                                   (MASK_ALL_ONES || !mask) &&
+                                   !hasW(pre + ".pairAttention1.gatingQueryBias") &&
+                                   !hasW(pre + ".pairAttention1.outputProjectionBias");
+      sm89::NEXT_TRI_IN.pre   = inPre;
+      sm89::NEXT_TRI_IN.mask  = MASK_ALL_ONES ? nullptr : mask;
+      sm89::NEXT_TRI_IN.a8    = a8;
+      sm89::NEXT_TRI_IN.b8    = b8;
+      sm89::NEXT_TRI_IN.t2In  = reinterpret_cast<sm89::F8*>(t2) + cs8 * C;
+      sm89::NEXT_TRI_IN.n     = n;
+      sm89::NEXT_TRI_IN.np    = np8;
+      sm89::NEXT_TRI_IN.cs    = cs8;
+      sm89::NEXT_TRI_IN.armed = true;
+      sm89::NEXT_TRI_IN.done  = false;
+      sm89::NEXT_TRI_IN.t2InU4 = (n > 512) && willFuseGridRow;
+    }
+  }
+  triangle<T>(pair, mask, n, C, outPre, true, divide); stage("tri.out");
+  sm89::NEXT_TRI_IN.armed = false;
+  sm89::NEXT_BLOCK_TRI_XN8 = {};
+  sm89::NEXT_BLOCK_TRI_READY = {};
+  if constexpr (std::is_same_v<T, half>) {
+    if (xFuseOk && fp8Attn() && !releaseBetween &&
+        gridFuseFit && !isDeadTriangle(inPre) &&
+        lenW(inPre + ".projection") == (size_t)2 * C * C &&
+        M.has(pre + ".pairAttention1.heads") &&
+        (int)M.meta(pre + ".pairAttention1.heads") == 12 &&
+        (int)M.meta(pre + ".pairAttention1.dimension") == 32 &&
+        (MASK_ALL_ONES || !mask) &&
+        !hasW(pre + ".pairAttention1.gatingQueryBias") &&
+        !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+      if ((size_t)n * n > 2200000) releaseScratch({ "grid.s89_q8", "grid.s89_k8", "grid.s89_vt8", "grid.s89_g8", "grid.s89_bias8" });
+      const std::string gPre = pre + ".pairAttention1";
+      std::string qkvgName = qkvgWeight(gPre, C, 384, true);
+      std::string wb16Name = concatColumns(gPre + ".pairBiasProjection~pad16", C, {{gPre + ".pairBiasProjection", 12, false}, {"", 4, false}});
+      sm89::armNextGridRow(n, C, 12, 32, gPre, qkvgName, wb16Name);
+    }
+  }
+  triangle<T>(pair, mask, n, C, inPre, false, divide); stage("tri.in");
+  sm89::NEXT_TRI_IN = {};
+  sm89::NEXT_GRID_ROW.armed = false;
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+    if constexpr (std::is_same_v<T, half>) {
+      if (xFuseOk && fp8Attn() && !releaseBetween &&
+          swap && gridFuseFit && heads == 12 && D == 32 && (MASK_ALL_ONES || !mask) &&
+          !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+          M.has(pre + ".pairAttention2.heads") &&
+          (int)M.meta(pre + ".pairAttention2.heads") == 12 &&
+          (int)M.meta(pre + ".pairAttention2.dimension") == 32 &&
+          !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias")) {
+        const std::string gColPre = pre + ".pairAttention2";
+        std::string qkvgCol = qkvgWeight(gColPre, C, 384, true);
+        std::string wb16Col = concatColumns(gColPre + ".pairBiasProjection~pad16", C, {{gColPre + ".pairBiasProjection", 12, false}, {"", 4, false}});
+        sm89::armNextGridCol(n, C, 12, 32, gColPre, qkvgCol, wb16Col);
+      }
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    sm89::NEXT_GRID_ROW = {};
+    sm89::NEXT_GRID_COL.armed = false;
+    if constexpr (std::is_same_v<T, half>) {
+      const size_t w1Len = isDeadTransition(pre + ".pairTransition") ? 0 : lenW(pre + ".pairTransition.transition1");
+      const size_t trI = w1Len / (2 * (size_t)C);
+      if (xFuseOk && !releaseBetween && !RESIDUAL_UNTRANSPOSED &&
+          !mg::splitting(pair) && (size_t)n * n >= 4096 &&
+          w1Len == 2 * (size_t)C * trI &&
+          (trI == 1536 || trI == 768 || trI == 384 || trI == 256 || trI == 128)) {
+        sm89::DEFER_GRID_COL_OUT = { nullptr, nullptr, 1.f, n, true, false };
+      }
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    sm89::NEXT_GRID_COL = {};
+    sm89::DEFER_GRID_COL_OUT.armed = false;
     if (releaseBetween) releaseScratch({ "grid." });
   }
+  sm89::NEXT_GRID_ROW = {};
+  sm89::NEXT_GRID_COL = {};
   if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')
     int lo, hi; mg::myShare(pair, n, 1, lo, hi);
     transition<T>(pairRow(pair, (size_t)lo * n, C), (size_t)(hi - lo) * n, C, transitionFactor, pre + ".pairTransition");
     mg::exchange(false, n, C, PAIR16 ? 2 : 4, n, 1);
   } else transition<T>(pair, (size_t)n * n, C, transitionFactor, pre + ".pairTransition");
+  sm89::flushDeferredGridColOut(into(pair));
+  sm89::NEXT_BLOCK_TRI_ARM = {};
   stage("transition");
   if (releaseBetween) releaseScratch({ "tr." });
 }

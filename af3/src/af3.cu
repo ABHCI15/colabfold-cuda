@@ -8,6 +8,7 @@
 #include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
 #include <future>
+#include <mutex>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
 // the fused pair kernels four blocks deep (LF_SM_SMEM >= 164 KB: an A100, a Hopper part), which hides their latency -
 // AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
@@ -24,6 +25,237 @@
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
+struct FastCifWriter {
+  struct AtomStatic {
+    size_t slot;
+    std::string prefix, suffix;
+  };
+  std::vector<size_t> order;
+  std::string bodyWithBf, bodyNoBf, footer;
+  std::vector<AtomStatic> atomRows;
+  size_t approxBytes = 0;
+  bool valid = false;
+
+  static FastCifWriter build() {
+    FastCifWriter w;
+    const auto& atoms = foldAtoms().atoms;
+    const auto links = pdbLinks(DATA_DIR + "/template.pdb");
+    const auto chains = scoreChains(atoms);
+    bool hasPolymer = false;
+    for (const auto& chain : chains) hasPolymer |= chain.polymer;
+    std::vector<int> entityOf(chains.size());
+    std::vector<size_t> firstOfEntity;
+    {
+      std::map<std::string, int> byContent;
+      for (size_t c = 0; c < chains.size(); ++c) {
+        std::string key = chains[c].polymer ? "P" : "L";
+        for (auto& r : chains[c].residues) key += " " + atoms[r.atoms[0]].comp;
+        auto it = byContent.find(key);
+        if (it == byContent.end()) {
+          it = byContent.emplace(key, (int)firstOfEntity.size() + 1).first;
+          firstOfEntity.push_back(c);
+        }
+        entityOf[c] = it->second;
+      }
+    }
+    char buf[512];
+    auto appFmt = [&](std::string& dst, const char* fmt, auto... args) {
+      int len = snprintf(buf, sizeof buf, fmt, args...);
+      dst.append(buf, len);
+    };
+    std::string body;
+    body.reserve(atoms.size() * 32 + 4096);
+    body += "#\nloop_\n_entity.id\n_entity.type\n";
+    for (size_t e = 0; e < firstOfEntity.size(); ++e)
+      appFmt(body, "%zu %s\n", e + 1, chains[firstOfEntity[e]].polymer ? "polymer" : "non-polymer");
+    auto dnaRes = [](const std::string& r) { return r == "DA" || r == "DC" || r == "DG" || r == "DT"; };
+    auto polyType = [&](const ScoreChain& c) {
+      if (c.protein) return "polypeptide(L)";
+      for (auto& r : c.residues) if (atoms[r.atoms[0]].molecule == 2 || dnaRes(atoms[r.atoms[0]].res)) return "polydeoxyribonucleotide";
+      return "polyribonucleotide";
+    };
+    if (hasPolymer) body += "#\nloop_\n_entity_poly.entity_id\n_entity_poly.type\n";
+    for (size_t e = 0; e < firstOfEntity.size(); ++e)
+      if (chains[firstOfEntity[e]].polymer) appFmt(body, "%zu %s\n", e + 1, polyType(chains[firstOfEntity[e]]));
+    if (hasPolymer) body += "#\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.hetero\n";
+    for (size_t e = 0; e < firstOfEntity.size(); ++e) {
+      const ScoreChain& chain = chains[firstOfEntity[e]];
+      if (!chain.polymer) continue;
+      for (auto& r : chain.residues) {
+        const ScoreAtom& a = atoms[r.atoms[0]];
+        appFmt(body, "%zu %zu %s n\n", e + 1, (size_t)(&r - chain.residues.data()) + 1, a.comp.c_str());
+      }
+    }
+    body += "#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\n";
+    for (size_t c = 0; c < chains.size(); ++c) appFmt(body, "%s %d\n", chains[c].id.c_str(), entityOf[c]);
+    auto insCode = [](char c) { return c == ' ' ? std::string(".") : std::string(1, c); };
+    if (hasPolymer) {
+      body += "#\nloop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n_pdbx_poly_seq_scheme.seq_id\n"
+              "_pdbx_poly_seq_scheme.mon_id\n_pdbx_poly_seq_scheme.pdb_seq_num\n_pdbx_poly_seq_scheme.auth_seq_num\n"
+              "_pdbx_poly_seq_scheme.pdb_strand_id\n_pdbx_poly_seq_scheme.pdb_ins_code\n_pdbx_poly_seq_scheme.hetero\n";
+      for (size_t c = 0; c < chains.size(); ++c) {
+        if (!chains[c].polymer) continue;
+        for (size_t k = 0; k < chains[c].residues.size(); ++k) {
+          const ScoreAtom& a = atoms[chains[c].residues[k].atoms[0]];
+          appFmt(body, "%s %d %zu %s %d %d %s %s n\n", chains[c].id.c_str(), entityOf[c], k + 1, a.comp.c_str(),
+                 a.seq, a.seq, chains[c].id.c_str(), insCode(a.icode).c_str());
+        }
+      }
+    }
+    bool hasLigand = false;
+    for (const auto& chain : chains) hasLigand |= !chain.polymer;
+    if (hasLigand) {
+      body += "#\nloop_\n_pdbx_nonpoly_scheme.asym_id\n_pdbx_nonpoly_scheme.entity_id\n_pdbx_nonpoly_scheme.mon_id\n"
+              "_pdbx_nonpoly_scheme.pdb_seq_num\n_pdbx_nonpoly_scheme.auth_seq_num\n_pdbx_nonpoly_scheme.pdb_strand_id\n"
+              "_pdbx_nonpoly_scheme.pdb_ins_code\n";
+      for (size_t c = 0; c < chains.size(); ++c) {
+        if (chains[c].polymer) continue;
+        for (const auto& r : chains[c].residues) {
+          const ScoreAtom& a = atoms[r.atoms[0]];
+          appFmt(body, "%s %d %s %d %d %s %s\n", chains[c].id.c_str(), entityOf[c], a.comp.c_str(),
+                 a.seq, a.seq, chains[c].id.c_str(), insCode(a.icode).c_str());
+        }
+      }
+    }
+    body += "#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+            "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
+            "_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
+            "_atom_site.Cartn_z\n_atom_site.occupancy\n";
+    w.bodyNoBf = body + "_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n";
+    w.bodyWithBf = body + "_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n";
+
+    std::vector<std::string> labelSeq(atoms.size(), ".");
+    for (size_t c = 0; c < chains.size(); ++c)
+      for (size_t k = 0; k < chains[c].residues.size(); ++k)
+        for (size_t i : chains[c].residues[k].atoms) if (chains[c].polymer) labelSeq[i] = std::to_string(k + 1);
+    size_t serial = 1;
+    w.order.reserve(atoms.size());
+    w.atomRows.reserve(atoms.size());
+    for (size_t c = 0; c < chains.size(); ++c) {
+      for (auto& r : chains[c].residues) {
+        for (size_t i : r.atoms) {
+          const ScoreAtom& a = atoms[i];
+          w.order.push_back(a.slot);
+          std::string el = a.element.empty() ? a.name.substr(0, 1) : a.element;
+          std::string atomId = a.name.find('\'') != std::string::npos ? "\"" + a.name + "\"" : a.name;
+          const std::string& seq = labelSeq[i];
+          std::string icodeStr = a.icode == ' ' ? "?" : std::string(1, a.icode);
+          AtomStatic row;
+          row.slot = a.slot;
+          int lp = snprintf(buf, sizeof buf, "%s %zu %s %s . %s %s %d %s %s ",
+                            a.het ? "HETATM" : "ATOM", serial++, el.c_str(), atomId.c_str(),
+                            a.comp.c_str(), a.chain.c_str(), entityOf[c], seq.c_str(), icodeStr.c_str());
+          row.prefix.assign(buf, lp);
+          int ls = snprintf(buf, sizeof buf, " %d %s 1\n", a.seq, a.chain.c_str());
+          row.suffix.assign(buf, ls);
+          w.atomRows.push_back(std::move(row));
+        }
+      }
+    }
+    if (!links.empty()) {
+      w.footer += "#\nloop_\n_struct_conn.id\n_struct_conn.conn_type_id\n";
+      for (int p : {1, 2})
+        appFmt(w.footer, "_struct_conn.ptnr%d_label_asym_id\n_struct_conn.ptnr%d_label_comp_id\n"
+               "_struct_conn.ptnr%d_label_seq_id\n_struct_conn.ptnr%d_auth_seq_id\n_struct_conn.ptnr%d_label_atom_id\n"
+               "_struct_conn.ptnr%d_auth_asym_id\n", p, p, p, p, p, p);
+      for (size_t k = 0; k < links.size(); ++k) {
+        appFmt(w.footer, "%zu covale", k + 1);
+        for (size_t i : {links[k].first, links[k].second}) {
+          const auto& a = atoms.at(i);
+          appFmt(w.footer, " %s %s %s %d \"%s\" %s", a.chain.c_str(), a.comp.c_str(),
+                 labelSeq.at(i).c_str(), a.seq, a.name.c_str(), a.chain.c_str());
+        }
+        w.footer += "\n";
+      }
+    }
+    w.footer += "#\n";
+    w.approxBytes = w.bodyWithBf.size() + w.footer.size() + w.atomRows.size() * 96 + 256;
+    w.valid = true;
+    return w;
+  }
+
+  static std::string makeHeader(const std::string& path) {
+    std::string name = path.substr(path.find_last_of('/') + 1);
+    name = name.substr(0, name.find_last_of('.'));
+    for (char& c : name) if (c <= ' ' || c > '~') c = '_';
+    std::string hdr;
+    hdr.reserve(name.size() * 2 + 32);
+    hdr += "data_"; hdr += name; hdr += "\n#\n_entry.id '"; hdr += name; hdr += "'\n";
+    return hdr;
+  }
+
+  std::vector<size_t> writeFromTail(const std::string& path, const std::string& tail) const {
+    const std::string hdr = makeHeader(path);
+    FILE* f = fopen(path.c_str(), "w");
+    if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+    static thread_local std::vector<char> cifIoBuf(1 << 22);
+    setvbuf(f, cifIoBuf.data(), _IOFBF, cifIoBuf.size());
+    fwrite(hdr.data(), 1, hdr.size(), f);
+    fwrite(tail.data(), 1, tail.size(), f);
+    bool bad = ferror(f) != 0;
+    if (fclose(f) != 0 || bad) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+    return order;
+  }
+
+  std::vector<size_t> write(const std::string& path, const std::vector<float>& x, const float* bfactors,
+                            std::string* saveTail = nullptr) const {
+    if (!valid || !cifPath(path) || path == "/dev/null") return writeStructure(path, x, bfactors);
+    const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+    if (x.size() < slots * 3) {
+      fprintf(stderr, "the structure to write has %zu coordinates where %zu atom slots want %zu\n", x.size(), slots, slots * 3);
+      exit(1);
+    }
+    const std::vector<float> written = writtenCoordinates(x);
+    const std::string hdr = makeHeader(path);
+    std::string bodyOut;
+    const bool inlineHdr = (saveTail == nullptr);
+    bodyOut.reserve((inlineHdr ? hdr.size() : (size_t)0) + approxBytes);
+    if (inlineHdr) bodyOut += hdr;
+    bodyOut += (bfactors ? bodyWithBf : bodyNoBf);
+    char nbuf[128];
+    for (const auto& r : atomRows) {
+      bodyOut += r.prefix;
+      const float x0 = written[r.slot * 3], y0 = written[r.slot * 3 + 1], z0 = written[r.slot * 3 + 2];
+      const float bf = bfactors ? bfactors[r.slot] : 0.f;
+      if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(z0) && (!bfactors || std::isfinite(bf))) {
+        char* p = nbuf;
+        p = std::to_chars(p, nbuf + sizeof nbuf, x0, std::chars_format::fixed, 3).ptr; *p++ = ' ';
+        p = std::to_chars(p, nbuf + sizeof nbuf, y0, std::chars_format::fixed, 3).ptr; *p++ = ' ';
+        p = std::to_chars(p, nbuf + sizeof nbuf, z0, std::chars_format::fixed, 3).ptr;
+        if (bfactors) {
+          std::memcpy(p, " 1.00 ", 6); p += 6;
+          p = std::to_chars(p, nbuf + sizeof nbuf, bf, std::chars_format::fixed, 2).ptr;
+        } else {
+          std::memcpy(p, " 1.00", 5); p += 5;
+        }
+        bodyOut.append(nbuf, (size_t)(p - nbuf));
+      } else {
+        int len;
+        if (bfactors) {
+          len = snprintf(nbuf, sizeof nbuf, "%.3f %.3f %.3f 1.00 %.2f",
+                         written[r.slot * 3], written[r.slot * 3 + 1], written[r.slot * 3 + 2], bfactors[r.slot]);
+        } else {
+          len = snprintf(nbuf, sizeof nbuf, "%.3f %.3f %.3f 1.00",
+                         written[r.slot * 3], written[r.slot * 3 + 1], written[r.slot * 3 + 2]);
+        }
+        bodyOut.append(nbuf, len);
+      }
+      bodyOut += r.suffix;
+    }
+    bodyOut += footer;
+    FILE* f = fopen(path.c_str(), "w");
+    if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+    static thread_local std::vector<char> cifIoBuf(1 << 22);
+    setvbuf(f, cifIoBuf.data(), _IOFBF, cifIoBuf.size());
+    if (!inlineHdr) fwrite(hdr.data(), 1, hdr.size(), f);
+    fwrite(bodyOut.data(), 1, bodyOut.size(), f);
+    bool bad = ferror(f) != 0;
+    if (fclose(f) != 0 || bad) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+    if (saveTail != nullptr) *saveTail = std::move(bodyOut);
+    return order;
+  }
+};
+
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
@@ -34,6 +266,9 @@
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
+  if (sm89::enabled() && fast && DIFF_HALF && CONF_HALF && C == 384 &&
+      M.flag("trunk.dialect.structuralTokens") && pair16Eligible(probe))
+    return true;
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
          (keep16 || (shortPair(pairs, C) &&
@@ -130,7 +365,8 @@ static int foldMain(int argc, char** argv) {
   // the whole OPM - sharing a slot with opm.*, as it did past 32 MB (AF3, 5CAJ with 1,024 rows), the OPM wrote over the
   // attention's input and the fold's pLDDT fell 95.25 -> 84.69 with its coordinates nearly unmoved)
   SHARED_NESTED = { { "tmpl.", "tri." }, { "tmpl.", "grid." }, { "tmpl.", "tr." }, { "tmpl.", "p16." }, { "emb.", "p16." },
-                    { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
+                    { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." }
+                  };
   // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
   // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
@@ -588,6 +824,14 @@ static int foldMain(int argc, char** argv) {
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
   std::vector<float> x, bestContact;
+  std::string bestContactJson;
+  std::vector<double> bestContactMax;
+  std::string bestSamplePath;
+  FastCifWriter foldFastCif;
+  ConfStaticParts foldConfStatic;
+  std::string bestCifTail;
+  SavedConfIo bestConfIo;
+  bool earlyOutWritten = false;
   std::vector<std::string> ranking;
   FrameStreamer frames;
   for (int gi = 0; gi < G; ++gi) {
@@ -598,7 +842,10 @@ static int foldMain(int argc, char** argv) {
     if (gi == 0) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
-      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); bestSamplePath.clear(); ranking.clear();
+      bestContactJson.clear(); bestContactMax.clear();
+      foldFastCif = FastCifWriter{}; foldConfStatic = ConfStaticParts{};
+      bestCifTail.clear(); bestConfIo = SavedConfIo{}; earlyOutWritten = false;
     }
     if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
@@ -788,7 +1035,8 @@ static int foldMain(int argc, char** argv) {
     // (a sharded pair: after the diffusion, once rank 0 holds the whole pair)
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
     const bool needContact = !embeddingsOnly && out != "/dev/null";
-    std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
+    std::vector<float> contact;
+    if (!sharded(t) && needContact) contact = contactProbabilities(t);
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
@@ -830,12 +1078,36 @@ static int foldMain(int argc, char** argv) {
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
     int nD = t.n;
     std::vector<int> resAsym(M.i("batch.asymId"), M.i("batch.asymId") + t.n);
+    struct ContactPrep { std::string json; std::vector<double> maxC; };
+    std::future<ContactPrep> contactPrepFut;
+    std::string contactJson;
+    std::vector<double> contactMax;
+    bool contactPrepped = false;
+    if (!contact.empty() && out != "/dev/null") {
+      const int* cAsym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+      const float* cSeq = M.f("batch.seqMask");
+      ptm::Layout cL = ptm::layout(cAsym, cSeq, t.n);
+      std::vector<int> cRes(M.i("batch.residueIndex"), M.i("batch.residueIndex") + t.n);
+      contactPrepFut = std::async(std::launch::async, [&contact, n = t.n, cL = std::move(cL), cRes = std::move(cRes)]() -> ContactPrep {
+        ContactPrep cp;
+        cp.json = formatMatrixJson(contact, n, 4);
+        const int nc = cL.nc();
+        cp.maxC.assign((size_t)nc * nc, -1.0);
+        for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+          int a = cL.of[i], b = cL.of[j];
+          if (a < 0 || b < 0 || (a == b && std::abs(cRes[i] - cRes[j]) <= 6)) continue;
+          double v = contact[(size_t)i * n + j];
+          if (v > cp.maxC[(size_t)a * nc + b]) cp.maxC[(size_t)a * nc + b] = cp.maxC[(size_t)b * nc + a] = v;
+        }
+        return cp;
+      });
+    }
     if (structural) {
       // (a large input's trunk scratch given back BEFORE the expansion, not after: its structural pair - ~2 tokens a
       // residue - takes two f32 [pairs, C] buffers of its own, 6.8 GB each at 1080 residues, which beside the trunk's
       // ordinary-path scratch ran out of a 40 GB card)
       releaseScratch();
-      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), TRUNK_PAIR16);
       swapBatch();
       dS = st.single; dP = st.pair; dTf = st.targetFeat; dSeq = st.seqMask; nD = st.n;
       DIFF_EXTRA_BIAS = st.bias;     // (every diffusion transformer block reads it: diffusion.cuh)
@@ -883,6 +1155,12 @@ static int foldMain(int argc, char** argv) {
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
     if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(t.pair)); t.pair = nullptr; df.trunkPair = nullptr; }
+    if (structural && st.pair && seedGroups[gi].size() * (size_t)samples <= std::max<size_t>(samples, 10)) {
+      CK(cudaFreeAsync(st.pair, STREAM)); ++MEM_GEN;
+      st.pair = nullptr;
+      dP = nullptr;
+      df.trunkPair = nullptr;
+    }
     // ...and the pair-sized tensors only the preparation reads, given back before the steps: the
     // transformer's and the encoder's pair LayerNorms and the per-super-block logits (1.4 GB at 1048
     // tokens, held through every step). Not the conditioning's chunk buffers (dc.f2*, pt.*): they are
@@ -1144,10 +1422,23 @@ static int foldMain(int argc, char** argv) {
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
-                        StructureScores ss; double score; };
+                        StructureScores ss; double score; std::string cifTail; SavedConfIo confIo; };
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
+    std::future<void> earlyOutFut;
     foldAtoms();                     // (built here, before any thread reads it)
+    if (!foldFastCif.valid && ext == ".cif" && out != "/dev/null") {
+      foldFastCif = FastCifWriter::build();
+      if (foldFastCif.valid) foldConfStatic = buildConfStaticParts(foldFastCif.order, t.n, dense);
+    }
+    const FastCifWriter& fastCif = foldFastCif;
+    const ConfStaticParts& confStatic = foldConfStatic;
+    if (!contactPrepped && contactPrepFut.valid()) {
+      ContactPrep cp = contactPrepFut.get();
+      contactJson = std::move(cp.json);
+      contactMax = std::move(cp.maxC);
+      contactPrepped = true;
+    }
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
@@ -1163,6 +1454,7 @@ static int foldMain(int argc, char** argv) {
       float* dBeta = scratch<float>("conf.beta", beta.size());
       CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
+      std::future<StructureScores> ssFut;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
         // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
@@ -1183,23 +1475,41 @@ static int foldMain(int argc, char** argv) {
         for (int r = 0; r < t.n; ++r) if (rpm[r]) for (int d = 0; d < 3; ++d) rbeta[r * 3 + d] = xk[(size_t)rpb[r] * 3 + d];
         float* dRBeta = scratch<float>("conf.rbeta", rbeta.size());
         CK(cudaMemcpyAsync(dRBeta, rbeta.data(), rbeta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        ssFut = std::async(std::launch::async, [&xk] { return structureScores(xk); });
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
-        const float* resPair = t.pair; float* widened = nullptr;
-        if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
-          const size_t pc = (size_t)t.n * t.n * t.C;
-          widened = dalloc(pc);
-          fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
-          resPair = widened;
+        DdeConfidence dc;
+        if (sm89::enabled() && CONF_HALF && t.C == 384) {
+          const bool lastSample = (c0 + k + 1 == runs.size()) && !affinityPass;
+          dc = ddeConfidence(t.pair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
+                             t.n, dense, t.n, lastSample, true, TRUNK_PAIR16, /*needPde=*/false, resAsym.data(), k);
+        } else {
+          const float* resPair = t.pair; float* widened = nullptr;
+          if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
+            const size_t pc = (size_t)t.n * t.n * t.C;
+            widened = dalloc(pc);
+            fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
+            resPair = widened;
+          }
+          dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
+                             t.n, dense, t.n, false, true);
+          if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
         }
-        DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
-                                         t.n, dense, t.n, false, true);
-        if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
         ck.plddt = std::move(dc.plddt);
         ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
         std::vector<float> term = std::move(dc.tmTerm), chainTerm = std::move(dc.tmChain);
         const std::vector<char> frame = tokenFrameMask(t.n);   // (pTM's anchors: AF3's pae_single_mask)
         auto reduce = [&](bool interOnly) {
           double bestTm = -1e30; bool any = false;
+          if (dc.hasRowSums) {
+            for (int i = 0; i < t.n; ++i) {
+              if (!frame[i]) continue;
+              double tot = interOnly ? dc.rowTotInter[i] : dc.rowTotAll[i];
+              int cnt = interOnly ? dc.rowCntInter[i] : t.n;
+              if (cnt && std::isnan(tot / cnt)) return (double)NAN;
+              if (cnt) { any = true; bestTm = std::max(bestTm, tot / cnt); }
+            }
+            return any ? bestTm : NAN;
+          }
           for (int i = 0; i < t.n; ++i) {
             if (!frame[i]) continue;
             double tot = 0; int cnt = 0;
@@ -1214,11 +1524,17 @@ static int foldMain(int argc, char** argv) {
         };
         ck.ptm = reduce(false); ck.iptm = familyIptm(reduce(true));
         ck.tmTerm = std::move(chainTerm);   // (the chain-level scores' term: ConfidenceOut's)
+        ck.chainRowSum = std::move(dc.chainRowSum);
+        ck.chainPaeMin = std::move(dc.chainPaeMin);
+        ck.paeJsonPtr = dc.paeJsonPtr;
+        ck.paeJsonLen = dc.paeJsonLen;
+        ck.hasChainSummaries = dc.hasChainSummaries;
         const float* am = M.f("batch.predDenseAtomMask");
         double sum = 0, count = 0;
         for (size_t a = 0; a < ck.plddt.size(); ++a) if (am[a]) { sum += ck.plddt[a]; count += 1; }
         ck.meanPlddt = sum / std::max(count, 1.0);
       } else {
+        ssFut = std::async(std::launch::async, [&xk] { return structureScores(xk); });
         if (!shardedConf.empty()) { ck = std::move(shardedConf[k]); }      // (made on every GPU above)
         else {
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
@@ -1247,6 +1563,7 @@ static int foldMain(int argc, char** argv) {
         }
       }
       confMs += ms(s1, clock());
+      StructureScores preSS = ssFut.get();
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
       if (many) {
@@ -1254,19 +1571,32 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
-        dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
+      const bool lastK = (k + 1 == (int)cn);
+      const std::string* preContactPtr = contactJson.empty() ? nullptr : &contactJson;
+      const std::vector<double>* preMaxPtr = contactMax.empty() ? nullptr : &contactMax;
+      const FastCifWriter* fastCifPtr = fastCif.valid ? &fastCif : nullptr;
+      const ConfStaticParts* confStaticPtr = confStatic.valid ? &confStatic : nullptr;
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, lastK, &contact, preSS, preContactPtr, preMaxPtr, fastCifPtr, confStaticPtr] {
+        dp->ss = preSS;
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
-        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        if (dp->path != "/dev/null")
+        std::string* saveTailPtr = (dp->path != "/dev/null") ? &dp->cifTail : nullptr;
+        SavedConfIo* saveConfPtr = (dp->path != "/dev/null") ? &dp->confIo : nullptr;
+        auto order = fastCifPtr ? fastCifPtr->write(dp->path, dp->xk, dp->ck.plddt.data(), saveTailPtr)
+                                : writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        if (dp->path != "/dev/null") {
+          const std::vector<double>* preRowSum = dp->ck.hasChainSummaries ? &dp->ck.chainRowSum : nullptr;
+          const std::vector<double>* prePaeMin = dp->ck.hasChainSummaries ? &dp->ck.chainPaeMin : nullptr;
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered, preContactPtr, !lastK, preMaxPtr,
+                           nullptr, 0, dp->ck.paeJsonPtr, dp->ck.paeJsonLen, preRowSum, prePaeMin, confStaticPtr, saveConfPtr);
+        }
       }));
     }
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
-    for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    for (auto& w : hostWork) if (w.valid()) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    if (earlyOutFut.valid()) try { earlyOutFut.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1283,7 +1613,24 @@ static int foldMain(int argc, char** argv) {
       }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
+        if (runs.size() > perBatch && conf.paeJsonPtr != nullptr && conf.paeJsonLen > 0) {
+          conf.paeJsonOwned.assign(conf.paeJsonPtr, conf.paeJsonLen);
+          conf.paeJsonPtr = conf.paeJsonOwned.data();
+        }
         bestContact = contact;           // (its own trunk's: one a seed)
+        bestContactJson = contactJson;
+        bestContactMax = contactMax;
+        bestSamplePath = dp->path;
+        bestCifTail = std::move(dp->cifTail);
+        bestConfIo = std::move(dp->confIo);
+        if (runs.size() > perBatch && conf.paeJsonPtr != nullptr && conf.paeJsonLen > 0) {
+          for (auto& ch : bestConfIo.confChunks) {
+            if (ch.kind == SavedConfIo::Chunk::PAE_REF) {
+              ch.refPtr = conf.paeJsonPtr;
+              ch.refLen = conf.paeJsonLen;
+            }
+          }
+        }
       }
     }
     }
@@ -1304,7 +1651,8 @@ static int foldMain(int argc, char** argv) {
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
-      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) CK(cudaFree(p));
+      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask})
+        if (p) { CK(cudaFreeAsync(p, STREAM)); ++MEM_GEN; }
     }
     auto f2 = clock();
     auto f3 = f2;
@@ -1337,11 +1685,35 @@ static int foldMain(int argc, char** argv) {
       affinityDone = true;
     }
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
-    std::vector<size_t> order;
-    try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    if (!earlyOutWritten) {
+      std::vector<size_t> order;
+      if (!foldFastCif.valid && ext == ".cif" && out != "/dev/null") {
+        foldFastCif = FastCifWriter::build();
+        if (foldFastCif.valid) foldConfStatic = buildConfStaticParts(foldFastCif.order, t.n, dense);
+      }
+      const FastCifWriter& bestCif = foldFastCif;
+      const ConfStaticParts& bestStatic = foldConfStatic;
+      try {
+        if (bestCif.valid && !bestCifTail.empty()) order = bestCif.writeFromTail(out, bestCifTail);
+        else if (bestCif.valid)                    order = bestCif.write(out, x, conf.plddt.data());
+        else                                       order = writeStructure(out, x, conf.plddt.data());
+      } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+      if (out != "/dev/null") {
+        if (bestConfIo.valid) {
+          writeSavedConfidences(out, bestConfIo, bestStatic.valid ? &bestStatic : nullptr,
+                                bestContactJson.empty() ? nullptr : &bestContactJson);
+        } else {
+          const std::vector<double>* preRowSum = conf.hasChainSummaries ? &conf.chainRowSum : nullptr;
+          const std::vector<double>* prePaeMin = conf.hasChainSummaries ? &conf.chainPaeMin : nullptr;
+          writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                           conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered,
+                           bestContactJson.empty() ? nullptr : &bestContactJson, false,
+                           bestContactMax.empty() ? nullptr : &bestContactMax,
+                           nullptr, 0, conf.paeJsonPtr, conf.paeJsonLen, preRowSum, prePaeMin,
+                           bestStatic.valid ? &bestStatic : nullptr);
+        }
+      }
+    }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
