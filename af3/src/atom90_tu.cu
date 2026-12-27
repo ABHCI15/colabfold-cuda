@@ -23,6 +23,12 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #define LF_ATOM90_TU 1
 #include "atomffn90ln.cuh"
 #include "atomatt90.cuh"
+#ifndef LF_ATOM_WIN6_S5
+#define LF_ATOM_WIN6_S5 1
+#endif
+#if LF_ATOM_WIN6_S5
+#include "atomatt90_s5.cuh"
+#endif
 
 namespace affn90 {
 
@@ -510,6 +516,48 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
 void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
                        int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+#if LF_ATOM_WIN6_S5
+  static thread_local bool attr = false;
+  if (!attr) {
+    cudaStreamCaptureMode cm = cudaStreamCaptureModeRelaxed;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    const bool relaxed = (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone &&
+                          cudaThreadExchangeStreamCaptureMode(&cm) == cudaSuccess);
+    CK(cudaFuncSetAttribute(atomAttWin6S1NoSpillK, cudaFuncAttributeMaxDynamicSharedMemorySize, WIN6_S1_SMEM));
+    CK(cudaFuncSetAttribute(atomAttWin6S1NoSpillK, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    CK(cudaFuncSetAttribute(atomAttWin6MultiShmK,  cudaFuncAttributeMaxDynamicSharedMemorySize, WIN6_MULTI_SMEM));
+    CK(cudaFuncSetAttribute(atomAttWin6MultiShmK,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    if (relaxed) (void)cudaThreadExchangeStreamCaptureMode(&cm);
+    attr = true;
+  }
+  static const int smCount = [] {
+    int d = 0, n = 132;
+    CK(cudaGetDevice(&d));
+    CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
+    return n;
+  }();
+  const int sChunk = chooseAtomWin6SChunk(subsets, ns, smCount);
+  WinS5Params p{};
+  cuuint64_t dims[3] = { 256u, (cuuint64_t)w.rows, (cuuint64_t)ns }, strides[2] = { 512u, (cuuint64_t)q1 * 512u };
+  cuuint32_t box[3] = { 64u, 128u, 1u }, elem[3] = { 1u, 1u, 1u };
+  const CUresult r = lf_tu::tmaEncoder()(&p.mKv, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(kvAtomAll), dims, strides, box, elem,
+                                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "atomatt90: key and value map encode err %d\n", (int)r); exit(1); }
+  p.qg = qg; p.qBias = qBias; p.plH = pairLogitsH; p.out = out; p.ovf = ovf;
+  p.subsets = subsets; p.ns = ns; p.sChunk = sChunk; p.kBase = w.kBase; p.kLo = w.kLo; p.kHi = w.kHi;
+  p.scale = scale; p.outScale = outScale;
+  if (sChunk == 1) {
+    const dim3 grid(2u, (unsigned)ns, (unsigned)subsets);
+    if (usePdl) pdlLaunch(atomAttWin6S1NoSpillK, grid, dim3(128), (size_t)WIN6_S1_SMEM, p);
+    else atomAttWin6S1NoSpillK<<<grid, 128, WIN6_S1_SMEM, STREAM>>>(p);
+  } else {
+    const unsigned nGroups = (unsigned)((ns + sChunk - 1) / sChunk);
+    const dim3 grid(2u, (unsigned)subsets, nGroups);
+    if (usePdl) pdlLaunch(atomAttWin6MultiShmK, grid, dim3(128), (size_t)WIN6_MULTI_SMEM, p);
+    else atomAttWin6MultiShmK<<<grid, 128, WIN6_MULTI_SMEM, STREAM>>>(p);
+  }
+#else
   constexpr int SMEM = 32768 + 64;
   static thread_local bool attr = false;
   if (!attr) {
@@ -529,6 +577,7 @@ void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll
   const dim3 grid(2u, (unsigned)ns, (unsigned)subsets);
   if (usePdl) pdlLaunch(atomAttWin6K, grid, dim3(128), (size_t)SMEM, p);
   else atomAttWin6K<<<grid, 128, SMEM, STREAM>>>(p);
+#endif
 }
 
 }  // namespace atomatt90
