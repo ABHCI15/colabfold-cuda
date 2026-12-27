@@ -11,6 +11,9 @@
 #ifndef LF_FLASH90_GATED_SHORT
 #define LF_FLASH90_GATED_SHORT 1
 #endif
+#ifndef LF_FLASH90_GATED_MED
+#define LF_FLASH90_GATED_MED 1
+#endif
 
 namespace fl90 {
 struct Params;
@@ -42,4 +45,8 @@ bool launchShortGated32TU(bool e8, int outKind, const half* qkvg, const half* bi
                           void* out, int n, int heads, size_t rows, float scale,
                           size_t ors, size_t ops, float outSc, int sms,
                           cudaStream_t stream, bool usePdl);
+bool launchMedGated32TU(bool e8, int outKind, const half* qkvg, const half* bias, int stride,
+                        void* out, int n, int heads, size_t rows, float scale,
+                        size_t ors, size_t ops, float outSc, int sms,
+                        cudaStream_t stream, bool usePdl);
 }  // namespace fl90
