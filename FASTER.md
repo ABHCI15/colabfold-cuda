@@ -757,6 +757,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #746 `LF_GLU256_80`, on | aozalevsky; review CODEX | RTX 30, 40 and 50 and RTX PRO, Protenix-2 and Chai-1 | The 256-channel transition in one kernel, its gated product no longer written to memory. Last digits change. Author, RTX A4000: Protenix-2's trunk 3.1 to 3.3% shorter. RTX PRO 6000 at 400 tokens: Protenix-2's 5%, Chai-1's 2.6%. Not on an A100, where both trunks were 0.8 to 0.9% longer. |
 | #747 `LF_GINW90_V_STMATRIX`, on | zhencao2006; review CODEX | H100, wide models with `--fp8 --approx` | The packed values of the grid attention's projections are stored by transposing matrix stores. Meant to give the same files. |
 | #739 `LF_GRIDOUT80_I8_SM89`, off | rdk; from #640 (CubeJerry) | RTX 40, default 8-bit, 320 channels and wider | The A100's INT8 output kernel of the wide pair attention. Author, RTX 4090: Mol-1 0.4 to 0.6% shorter. Off until scored. |
+| (this commit) `LF_FTRANS_SWIGLU_M8` (off until scored) | Ink-33 | V100 (`sm_70`), `cf-af3`, the pair transition's SwiGLU product | The transition's SwiGLU product on the card's own `mma.sync.aligned.m8n8k4` instead of the emulated body: kernel 1261.59 -> 147.47 ms and the fold's GPU kernel total -26% in one job with parent and patch paired inside it, launches unchanged at 208, the emulated kernel gone from the profile. One card only. Not byte-identical to the parent - see dev/af3.md. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
