@@ -562,6 +562,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
 #endif
+#if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+    ada::FP16IN_MODEL = m == "opendde";
+#endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
 #endif

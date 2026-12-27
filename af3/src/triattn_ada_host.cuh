@@ -140,12 +140,14 @@ inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int 
 #endif
 
 #if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+inline bool FP16IN_MODEL = false;      // (af3.cu, at the model's load: the models it was scored on)
 // Strictly gated on 142-SM Ada (L40/L40S) before any buffer allocation (negative control: 128-SM sm_89 takes baseline).
 inline bool tryGridInWide16Ada(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
                                bool rawBias, bool maskAllOnes, bool hasOutBias,
                                bool residualUntransposed, bool splitting, bool gridJoin,
                                int sms = gemm16Sms()) {
-  if (ccOf() != 89 || sms != 142 || !pair16) return false;
+  if (!FP16IN_MODEL || ccOf() != 89 || sms != 142 || !pair16) return false;
+  if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208) return false;      // (the attention's kernel is empty there: triattn_ada_tu.cu)
   if (!lfmath::allowApprox() || !fp8Attn() || !haccAllowed()) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (rawBias || !maskAllOnes || hasOutBias || residualUntransposed || splitting || gridJoin) return false;
