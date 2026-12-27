@@ -101,6 +101,19 @@ if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,
   exit 1
 fi
 
+# A newline separates targets just like a space. Later lines must also be validated.
+: > "$SB3/bin/nvcc.log"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs=$'75\n80' af3 >/dev/null 2>&1
+if ! grep -q 'code=sm_75' "$SB3/bin/nvcc.log" || ! grep -q 'code=sm_80' "$SB3/bin/nvcc.log" ||
+   ! grep -q 'code=compute_80' "$SB3/bin/nvcc.log"; then
+  echo "FAIL: multiline --archs dropped a target" >&2
+  exit 1
+fi
+if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs=$'75\nbad' af3 >/dev/null 2>&1; then
+  echo "FAIL: accepted an invalid target on the second line" >&2
+  exit 1
+fi
+
 # 4. A card's own build and `--archs=90a` share the name sm_90a but not the flags: asking for the second after the first
 # must compile again, and asking twice must not.
 cat > "$SB3/bin/nvidia-smi" <<'EOF'
