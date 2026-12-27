@@ -10,6 +10,10 @@
 #define LF_E8UP_X6_WIDE 1  // allow exact divisors nPer in {3, 4, 6} in runE8_128x256 X-resident dispatch; 0 restores nPer==2 only
 #endif
 
+#ifndef LF_UPSW90_PACKED_XPOSE
+#define LF_UPSW90_PACKED_XPOSE 1
+#endif
+
 namespace upsw90 {
 
 struct Params {
@@ -527,7 +531,21 @@ __device__ __forceinline__ void wgmma_ss_n256k32_e4m3(float (&d)[128], uint64_t 
       "+f"(d[120]),"+f"(d[121]),"+f"(d[122]),"+f"(d[123]),"+f"(d[124]),"+f"(d[125]),"+f"(d[126]),"+f"(d[127])
     : "l"(da), "l"(db), "n"(SD));
 }
-__device__ __forceinline__ uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig, uint32_t mask) {
+__device__ __forceinline__ uint2 xpose4x4_u16(uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3, int tig, uint32_t mask) {
+#if LF_UPSW90_PACKED_XPOSE
+  // Each p is a zero-extended E4M3 pair. Exchange columns (0,2) or (1,3)
+  // together so one XOR 1 suffices for both pairs.
+  const uint32_t even = p0 | (p2 << 16), odd = p1 | (p3 << 16);
+  const uint32_t recv = __shfl_xor_sync(mask, (tig & 1) ? even : odd, 1);
+  const uint32_t a = (tig & 1) ? recv : even, b = (tig & 1) ? odd : recv;
+  // Take the low halves of a and b, then the high halves, in lane order.
+  // XOR 2 finishes the transpose with a whole-word exchange.
+  const uint32_t u0 = __byte_perm(a, b, 0x5410);
+  const uint32_t u1 = __byte_perm(a, b, 0x7632);
+  const uint32_t sw = __shfl_xor_sync(mask, (tig & 2) ? u0 : u1, 2);
+  return (tig & 2) ? make_uint2(sw, u1) : make_uint2(u0, sw);
+#else
+  const uint32_t lo = p0 | (p1 << 16), hi = p2 | (p3 << 16);
   uint32_t send2 = (tig & 2) ? lo : hi;
   uint32_t recv2 = __shfl_xor_sync(mask, send2, 2);
   uint32_t a0 = (tig & 2) ? recv2 : lo;
@@ -540,6 +558,7 @@ __device__ __forceinline__ uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig,
   uint32_t k1 = (tig & 1) ? (a1 >> 16) : (a1 & 0xffffu);
   return make_uint2((tig & 1) ? (r0 | (k0 << 16)) : (k0 | (r0 << 16)),
                     (tig & 1) ? (r1 | (k1 << 16)) : (k1 | (r1 << 16)));
+#endif
 }
 #endif
 
@@ -656,7 +675,7 @@ upSwiglu90K(const __grid_constant__ Params p) {
       uint16_t p1 = pack_e4m3x2(silu_(acc[b+4]*si)*acc[v+4]*so*uf(4),   silu_(acc[b+5]*si)*acc[v+5]*so*uf(5));
       uint16_t p2 = pack_e4m3x2(silu_(acc[b+8]*si)*acc[v+8]*so*uf(8),   silu_(acc[b+9]*si)*acc[v+9]*so*uf(9));
       uint16_t p3 = pack_e4m3x2(silu_(acc[b+12]*si)*acc[v+12]*so*uf(12), silu_(acc[b+13]*si)*acc[v+13]*so*uf(13));
-      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      uint2 out = xpose4x4_u16(p0, p1, p2, p3, tig, gmask);
       *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
     }
     if (r1 < p.T) {
@@ -664,7 +683,7 @@ upSwiglu90K(const __grid_constant__ Params p) {
       uint16_t p1 = pack_e4m3x2(silu_(acc[b+6]*si)*acc[v+6]*so*uf(6),   silu_(acc[b+7]*si)*acc[v+7]*so*uf(7));
       uint16_t p2 = pack_e4m3x2(silu_(acc[b+10]*si)*acc[v+10]*so*uf(10), silu_(acc[b+11]*si)*acc[v+11]*so*uf(11));
       uint16_t p3 = pack_e4m3x2(silu_(acc[b+14]*si)*acc[v+14]*so*uf(14), silu_(acc[b+15]*si)*acc[v+15]*so*uf(15));
-      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      uint2 out = xpose4x4_u16(p0, p1, p2, p3, tig, gmask);
       *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
     }
   }
@@ -3457,6 +3476,12 @@ upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p) {
       const uint32_t e1 = pack_e4m3x2(sw8(acc[b+4],  acc[v+4],  acc[uu+4]),  sw8(acc[b+5],  acc[v+5],  acc[uu+5]));
       const uint32_t e2 = pack_e4m3x2(sw8(acc[b+8],  acc[v+8],  acc[uu+8]),  sw8(acc[b+9],  acc[v+9],  acc[uu+9]));
       const uint32_t e3 = pack_e4m3x2(sw8(acc[b+12], acc[v+12], acc[uu+12]), sw8(acc[b+13], acc[v+13], acc[uu+13]));
+#if LF_UPSW90_PACKED_XPOSE
+      const uint2 out2 = xpose4x4_u16(e0, e1, e2, e3, tig, 0xffffffffu);
+      if (row < p.T) {
+        *reinterpret_cast<uint2*>(out8 + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out2;
+      }
+#else
       const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? e0 : e1, 1);
       const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? e2 : e3, 1);
       const uint32_t u0 = ((tig & 1) ? s01 : e0) | (((tig & 1) ? e1 : s01) << 16);
@@ -3466,6 +3491,7 @@ upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p) {
         const uint2 out2 = (tig & 2) ? make_uint2(sw, u1) : make_uint2(u0, sw);
         *reinterpret_cast<uint2*>(out8 + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out2;
       }
+#endif
     }
   };
 
@@ -4287,7 +4313,6 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
   static const int ctPdl = 1;
   const bool usePdl = allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536));
   if (ctF16ZyOn() && (((uintptr_t)out & 15) == 0)) {
-    static LF_TLS bool attrZy0 = false, attrZy768 = false, attrP0 = false, attrP768 = false;
     CtParams p{};
     makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 192, 64);
     makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
