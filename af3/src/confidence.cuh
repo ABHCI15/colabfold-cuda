@@ -1652,8 +1652,9 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
     const double* meanP = reinterpret_cast<const double*>(d.pin + d.tmMeanOff);
     const uint8_t* hasP = reinterpret_cast<const uint8_t*>(d.pin + d.tmHasOff);
     if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
-      auto planesDone = std::async(std::launch::async, planes);
-      auto chainDone = std::async(std::launch::async, chain);
+      auto planesDone = matrixjson::spawn(planes);
+      auto chainDone = matrixjson::spawn(chain);
+    matrixjson::WaitAll waitPlanes(planesDone, chainDone);
       confidenceTmFromRows(out, meanP, hasP, {}, d.n);
       out.tmTerm = chainDone.get();
       planesDone.get();
@@ -1672,8 +1673,9 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   // (the planes' copies - 8 MB each at 1,400 tokens - beside the TM reduction where they are worth a thread; the TM
   // plane is read in place, not copied)
   if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
-    auto planesDone = std::async(std::launch::async, planes);
-    auto chainDone = std::async(std::launch::async, chain);
+    auto planesDone = matrixjson::spawn(planes);
+    auto chainDone = matrixjson::spawn(chain);
+    matrixjson::WaitAll waitPlanes(planesDone, chainDone);
     confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
     out.tmTerm = chainDone.get();
     planesDone.get();

@@ -1137,7 +1137,7 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
+        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
@@ -1151,6 +1151,7 @@ static int foldMain(int argc, char** argv) {
     // ...and their text, the same in every sample's file: rendered once, on a thread beside the diffusion (each sample's
     // writer rendered its own, half of what the fold waited for after its last confidence head)
     std::shared_future<std::vector<std::string>> contactText;
+    struct JoinText { std::shared_future<std::vector<std::string>>& f; ~JoinText() { if (f.valid()) f.wait(); } } joinText{contactText};
     auto renderContacts = [&] {
       if (contactFuture.valid()) {
         ContactReady cr = contactFuture.get();
@@ -1162,7 +1163,7 @@ static int foldMain(int argc, char** argv) {
         }
       }
       if (detailContacts && !contact.empty() && !contactText.valid())
-        contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
+        contactText = matrixjson::spawn([&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
     if (!contactFuture.valid()) renderContacts();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
@@ -1302,7 +1303,8 @@ static int foldMain(int argc, char** argv) {
     releaseConcatCopies(); memReport("diffusion prepared");
     // (the input's atoms and chains, which the scores and the files read: template.pdb parsed while the GPU samples)
     std::future<void> atomsRead;
-    if (!structural && !noConfidence) atomsRead = std::async(std::launch::async, [ids = chainNames()] { chainNames() = ids; foldAtoms(); });
+    struct JoinAtoms { std::future<void>& f; ~JoinAtoms() { if (f.valid()) f.wait(); } } joinAtoms{atomsRead};
+    if (!structural && !noConfidence) atomsRead = matrixjson::spawn([ids = chainNames()] { chainNames() = ids; foldAtoms(); });
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
@@ -1624,15 +1626,25 @@ static int foldMain(int argc, char** argv) {
     renderContacts();                // (a sharded pair's, read above; or the async contact result)
     // the clash and disorder terms need the coordinates alone: every sample's on a thread from here, beside the heads
     std::vector<std::future<StructureScores>> scoring;
+    struct JoinScoring {
+      std::vector<std::future<StructureScores>>& v;
+      ~JoinScoring() { for (auto& w : v) if (w.valid()) w.wait(); }
+    } joinScoring{scoring};
     if (!structural)                 // (OpenDDE's read the residues' atoms, gathered below)
       for (size_t k = 0; k < cn; ++k)
-        scoring.push_back(std::async(std::launch::async, [&xs, &inputAtoms, k, cn, atoms3] {
+        scoring.push_back(matrixjson::spawn([&xs, &inputAtoms, k, cn, atoms3] {
           return scoresfast::structureScoresFast(std::vector<float>(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3), inputAtoms, (int)cn);
         }));
     // (the files' atom order, every sample's the same: the first structure written gives it, and a later sample's two files then
     // need not wait for each other)
     auto orderOut = std::make_shared<std::promise<std::vector<size_t>>>();
     const std::shared_future<std::vector<size_t>> atomOrder = orderOut->get_future().share();
+    // (what every sample's files share, or can be told of them before a head has run: sampler.cuh's ConfidencesAhead)
+    const bool filesAhead = LF_HOST_TAIL && many && detail;
+    const size_t headGuess = filesAhead ? confidencesHeadGuess(inputAtoms.atoms, t.n, dense, detailContacts && !contact.empty()) : 0;
+    std::shared_future<std::vector<double>> maxContact;
+    if (many && !contact.empty()) maxContact = matrixjson::spawn([&contact, n = t.n] { return confidencesMaxContact(contact, n); }).share();
+    struct JoinMax { std::shared_future<std::vector<double>>& f; ~JoinMax() { if (f.valid()) f.wait(); } } joinMax{maxContact};
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     struct ConfStateReset { ~ConfStateReset() { CONF_DEFER = nullptr; CONF_REUSE = false; CONF_HELD = false; } } confStateReset;
     ConfDeferred* lastDeferSlot = nullptr;
@@ -1749,40 +1761,21 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
         struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         try {
           chainNames() = ids;  // The writer thread has its own chain labels.
-          // (the PAE's text beside the structure's file)
-          std::future<std::vector<std::string>> paeText;
-          std::future<void> structure;
-          if (slot) {
-            confidenceFinishPlddt(*slot, dp->ck);
-            if (many) {
-              if (detail && dp->path != "/dev/null")
-                paeText = std::async(std::launch::async, [slot, n] { return matrixText2(confidencePae(*slot), n); });
-              structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
-                FailMode sfm(failThrows);
-                try {
-                  chainNames() = ids;
-                  auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-                  if (myOrder) myOrder->set_value(std::move(order));
-                } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
-              });
-            }
-            confidenceFinishPairs(*slot, dp->ck);
-          } else if (many && detail && dp->path != "/dev/null") {
-            paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
-          }
-          // AF3's clash and disorder terms, this sample's
-          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
-          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-          if (!many) return;
-          if (!structure.valid()) {
-            structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
+          // (the structure's file and the confidences' beside each other and the scores, each from the moment what it reads of
+          // the head is on the host)
+          const bool files = many && dp->path != "/dev/null";
+          ConfidencesAhead ahead;
+          std::future<void> structure, confidences;
+          matrixjson::WaitAll waitFiles(structure, confidences);
+          auto writeFiles = [&] {
+            structure = matrixjson::spawn([dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
               FailMode sfm(failThrows);
               try {
                 chainNames() = ids;
@@ -1790,12 +1783,29 @@ static int foldMain(int argc, char** argv) {
                 if (myOrder) myOrder->set_value(std::move(order));
               } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
             });
-          }
-          if (dp->path != "/dev/null")
-            writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                             contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
-                             dp->ck.ptmRna, detail, detailContacts);
+            if (!files || !detail) return;
+            confidences = matrixjson::spawn([&, dp, slot, n, dense, failThrows] {
+              FailMode sfm(failThrows);
+              chainNames() = ids;
+              writeConfidencesFile(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, contact, contactText.valid() ? &contactText.get() : nullptr,
+                                   [&] { return matrixText2(slot ? confidencePae(*slot) : dp->ck.pae.data(), n); }, detailContacts, &ahead);
+            });
+          };
+          if (slot) {
+            if (files && filesAhead) confidencesAhead(ahead, dp->path, headGuess, n, contactText.valid() ? &contactText.get() : nullptr);
+            confidenceFinishPlddt(*slot, dp->ck);
+            if (many) writeFiles();
+            confidenceFinishPairs(*slot, dp->ck);
+          } else if (many) writeFiles();
+          // AF3's clash and disorder terms, this sample's
+          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
+          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+          if (!many) return;
+          if (files)
+            writeConfidencesSummary(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                                    dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered, dp->ck.ptmRna,
+                                    maxContact.valid() ? &maxContact.get() : nullptr);
+          if (confidences.valid()) confidences.get();
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
