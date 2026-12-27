@@ -412,8 +412,8 @@ struct Trunk {
   bool prevRow = false;                // t.prevPair is one zero row (prevPairOneRow)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
   int* msaRows; float* deletion;
-  // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
-  // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
+  // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): each pass's S rows from the featuriser's P-row pool
+  // are widened into msaRows/deletion/msaMask, which the trunk owns
   int P = 0; bool drawn = false; std::string drawMode; uint64_t drawSeed = 0;
   // the most rows a pass can read (S after the draw rules: the whole pool for protenix's count, chai-1's up to 16,384) -
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
@@ -438,6 +438,7 @@ struct Trunk {
   int* msaPairedRows = nullptr; int* hostPaired = nullptr;
   int opmNormPass = -1, keyMaskPass = -1;
   cudaEvent_t drawDone = nullptr;
+  size_t drawUsed = 0;        // words in hostRows still reserved for queued transfers
   bool swap, divide;
   int pass = 0;              // the recycle pass embed() is building (chai-1 seeds the first from z_init/s_init)
   // several GPUs on a sharded pair (sharded.cuh): `pair` is this rank's slab, rows [shardLo, shardLo + shardRows); zS
@@ -800,8 +801,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   outerMaskK<<<blocks(pairs), 256, 0, STREAM>>>(t.seqMask, t.pairMask, t.n);
   if (skipTrunk) return t;
   // The trunk's own S rows, widened from the pool (batch.msaPacked, msa_draw.h) - the first S here, and a pass's own
-  // draw from drawMsa where the rows are drawn. The pool never goes to the device: 16384 rows of a large fold would
-  // be 1.6 GB beside its pair.
+  // draw from drawMsa where the rows are drawn. Never allocate a separate device copy of the pool.
   // A packed pool (batch.msaPacked, every featuriser's) is staged as its packed cells, one int a cell, and widened on the
   // device (fillMsaRows): the deletion, mask and pairing staging only for a pool of three entries (an AF3 dump's batch)
   const size_t rows = (size_t)t.S * t.n;
@@ -835,6 +835,62 @@ __global__ void expandMsaCellsK(int* codes, float* deletion, float* mask, int* p
   mask[i] = (float)((v >> 16) & 1);
   if (paired) paired[i] = (v >> 17) & 1;
 }
+
+// As in WARP's unpackMsaPoolK, read just the selected cells of the input's own device copy.
+// The draw holds S original row ids, optionally followed by S x chains donor ids and the token-to-chain map.
+__global__ void gatherMsaCellsK(const int32_t* pool, const int* draw, int chains, int n,
+                                int* codes, float* deletion, float* mask, int* paired, int* query) {
+  const unsigned j = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
+  if (j >= (unsigned)n) return;
+  const int own = draw[s];
+  if (s == 0 && j == 0) *query = own == 0;
+  int row = own;
+  if (chains) {
+    const int* src = draw + gridDim.y;
+    const int* chainOf = src + (size_t)gridDim.y * chains;
+    row = src[(size_t)s * chains + chainOf[j]];
+  }
+  const int32_t v = pool[(size_t)row * n + j];
+  const size_t i = (size_t)s * n + j;
+  codes[i] = (int8_t)(v & 0xff);
+  deletion[i] = (float)((v >> 8) & 0xff);
+  mask[i] = (float)((v >> 16) & 1);
+  if (paired) paired[i] = row == own ? (v >> 17) & 1 : 0;
+}
+
+#ifndef LF_MSA_DEVICE_DRAW
+#define LF_MSA_DEVICE_DRAW 1
+#endif
+inline bool drawPackedOnDevice(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
+  if (!LF_MSA_DEVICE_DRAW || !t.drawn || sharded(t) || !t.msa || t.Cm < 1 || t.S <= 0 || t.S > 65535) return false;
+  const Entry& e = M.at("batch.msaPacked");
+  const size_t n = (size_t)t.n;
+  if ((e.kind != 'i' && e.kind != 't') || e.devOffset == Model::DROPPED || e.length < (size_t)t.P * n ||
+      !M.segs[e.seg].device || M.pending.count(e.seg)) return false;
+  const int chains = slotSrc && !(t.slotChains == 1 && *slotSrc == chosen) ? t.slotChains : 0;
+  const size_t words = chosen.size() + (chains ? slotSrc->size() + n : 0);
+  const size_t capacity = (size_t)t.Smax * n;
+  if (words >= chosen.size() * n) return false;
+
+  // The pinned staging fits many draws. Wait for the last transfer only when wrapping, even across seeds.
+  if (words > capacity - t.drawUsed) { CK(cudaEventSynchronize(t.drawDone)); t.drawUsed = 0; }
+  int* h = t.hostRows + t.drawUsed;
+  t.drawUsed += words;
+  std::memcpy(h, chosen.data(), chosen.size() * sizeof(int));
+  if (chains) {
+    std::memcpy(h + chosen.size(), slotSrc->data(), slotSrc->size() * sizeof(int));
+    std::memcpy(h + chosen.size() + slotSrc->size(), t.slotChain.data(), n * sizeof(int));
+  }
+  // The previous pass's MSA is dead. Borrow its first words on the same stream until embed replaces it.
+  int* d = reinterpret_cast<int*>(t.msa);
+  CK(cudaMemcpyAsync(d, h, words * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaEventRecord(t.drawDone, STREAM));
+  gatherMsaCellsK<<<dim3((unsigned)((n + 255) / 256), t.S), 256, 0, STREAM>>>(
+      reinterpret_cast<const int32_t*>(M.dev("batch.msaPacked")), d, chains, t.n,
+      t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
+  return true;
+}
+
 // the S rows' packed cells from a packed pool: each drawn row whole, or - the slot draw - each run of one chain's tokens
 // from the pool row slotSrc names for that chain, a donor's paired bit cleared (unpackSlotRow: a filled part is never a
 // pairing). One pass over the row's cells, where unpacking a donor row whole for each chain was chains x n a row.
@@ -861,11 +917,13 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   lf::MsaPoolView pool;
   if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
   else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
-  // (one staging buffer: the last pass's rows must have left it before this pass's are written over them)
-  CK(cudaEventSynchronize(t.drawDone));
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
   t.opmNormPass = -1; t.keyMaskPass = -1;
+  if (pool.packed && drawPackedOnDevice(t, chosen, slotSrc)) return;
+  // The host path owns all of hostRows until its transfer finishes, including on a switch back to device draws.
+  CK(cudaEventSynchronize(t.drawDone));
+  t.drawUsed = (size_t)t.Smax * n;
   if (pool.packed) {                 // (a quarter of the bytes across, widened on the device)
     gatherPackedRows(t, pool.packed, chosen, slotSrc, t.hostRows);
     *t.hostQuery = chosen[0] == 0;
