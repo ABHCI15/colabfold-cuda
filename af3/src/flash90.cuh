@@ -96,7 +96,7 @@ constexpr int STREAM_4X4_QT = 8;       // (the 4 x 4 form from this many query t
 #define LF_KEEPKV_TAIL 1
 #endif
 #ifndef LF_STREAM16_288_APPROX
-#define LF_STREAM16_288_APPROX 1
+#define LF_STREAM16_288_APPROX 0
 #endif
 inline bool stream8(int n) { return n >= STREAM_MIN8; }
 static inline bool stream16(int n) {
