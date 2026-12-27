@@ -133,7 +133,7 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
   uint32_t* sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(inK >> 7) * (size_t)Mp);
   fl90::PV_HACC_USED = true;
   quantF16(X, x8, sfX, M, Mp, inK, ovf, STREAM);
-  return launchGemm(x8, sfX, we->w8, we->sf, Y, M, outN, inK, Mp, we->Np, outN, alpha, ovf, STREAM);
+  return launchGemm(x8, sfX, we->w8, we->sf, Y, M, outN, inK, Mp, we->Np, outN, alpha, ovf, STREAM, SCRATCH_NS != nullptr);
 }
 #endif
 

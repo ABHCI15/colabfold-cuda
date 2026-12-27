@@ -3,9 +3,11 @@
 // so 9-arch builds (sm_75..121a + compute_100) compile with 0 warnings and 0 B spills.
 // Zero -lcuda dependency (runtime cuTensorMapEncodeTiled via cudaGetDriverEntryPointByVersion).
 #include "mx8diff2_12.h"
+#include "mx8diff12.h"      // (launchFew)
 #if LF_MXFP8_DIFF2_SM12
 #include <cuda.h>
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -375,7 +377,7 @@ mx8DiffGemm2K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ C
     const uint32_t* pA = sfA + (size_t)kb * Mp + rA_base;
     const uint32_t* pB = sfB + (size_t)kb * Np + rB_base;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) dstA[mt] = __ldg(pA + mt * 16);
+    for (int mt = 0; mt < MT; ++mt) dstA[mt] = __ldg(pA + (128 % BM ? min(mt * 16, Mp - 1 - rA_base) : mt * 16));      // (a last tile of 96 rows may end past Mp)
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) dstB[nt] = __ldg(pB + nt * 8);
   };
@@ -740,6 +742,10 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_DT_TILES12
+  for (auto k : {mx8DiffGemm2K<64, 96, 2, 2, 3, 2, 4>, mx8DiffGemm2K<96, 96, 2, 2, 3, 2, 4>, mx8DiffGemm2K<128, 96, 2, 2, 3, 2, 4>})
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_128x128) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+#endif
   return true;
 }
 
@@ -774,15 +780,35 @@ void quantUpSwiglu2W(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I,
 
 bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha,
-                unsigned* ovf, cudaStream_t stream) {
+                unsigned* ovf, cudaStream_t stream, bool side) {
   if (!x8 || !sfX || !w8 || !sfW || !Y || M <= 0 || N <= 0 || K < 128 ||
       (K & 127) != 0 || (N & 15) != 0 || (ldy & 7) != 0 || ldy < N ||
       (((uintptr_t)Y) & 15u) != 0 || Mp < ((M + 127) & ~127) || Np < ((N + 127) & ~127))
     return false;
+#if LF_MXFP8_DIFF_SM12 && LF_DT_TILES12
+  if (mx8df12::launchFew(x8, sfX, w8, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf, stream)) return true;
+#endif
   const int sms = deviceSmCount();
   const int tiles128 = ((M + 127) / 128) * ((N + 127) / 128);
   const bool use64 = (sms > 0) && (tiles128 < sms);
   CUtensorMap tmA, tmB;
+#if LF_DT_TILES12
+  // Exactly 70 SMs (RTX PRO 4000), over launchFew's 704 rows, 768 -> 768: the tile with the least cost, a full wave of 140 blocks and a last one of 70 or fewer (tenths of a us).
+  // 5 to 12% less at 705 to 1,088 rows, 18 to 22% at 1,409 to 1,632, 9 to 14% to 2,176; between them the 128 columns below
+  if (!side && sms == 70 && N == 768 && K == 768 && M <= 3008) {
+    auto cost = [&](int bm, int bn, int full, int half) { const int w = ((M + bm - 1) / bm * (768 / bn) + 69) / 70; return w / 2 * full + w % 2 * half; };
+    const int today = use64 ? cost(64, 128, 123, 88) : cost(128, 128, 212, 110);
+    const int c64 = cost(64, 96, 110, 78), c96 = cost(96, 96, 155, 93), c128 = cost(128, 96, 185, 130), best = std::min({c64, c96, c128});
+    if (best < today) {
+      const int bm = best == c64 ? 64 : best == c96 ? 96 : 128;
+      if (!encode2D(&tmA, x8, K, M, 64u, (uint32_t)bm, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 64u, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+      const auto k = bm == 64 ? mx8DiffGemm2K<64, 96, 2, 2, 3, 2, 4> : bm == 96 ? mx8DiffGemm2K<96, 96, 2, 2, 3, 2, 4> : mx8DiffGemm2K<128, 96, 2, 2, 3, 2, 4>;
+      k<<<(unsigned)((M + bm - 1) / bm * 8), 128, SM_128x128, stream>>>(tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      return true;
+    }
+  }
+#endif
   const uint32_t boxM = use64 ? 64u : 128u;
   if (!encode2D(&tmA, x8, K, M, 64u, boxM, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
       !encode2D(&tmB, w8, K, N, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))

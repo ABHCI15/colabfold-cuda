@@ -82,10 +82,15 @@ inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const st
   static LF_TLS int asked = 0;      // (ready() loads kernels: not inside a capture)
   if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
       lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
-  if (!takesQkv16((int)rows, N, K)) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
+  const bool side = SCRATCH_NS != nullptr;
+  const Qkv16 takes = takesQkv16((int)rows, N, K, side);
+  if (takes == Qkv16::no) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
   asked = 1;
   if (!roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks, and the output product's 28)
-  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, STREAM);
+  // (kept for the process, asked before the step's other memory levers: only beside a quarter of the PHYSICAL card, not
+  //  the --memory budget's smaller card, so a tight budget never carves out a kept copy a later, longer job then lacks)
+  if (takes == Qkv16::roomy && !roomFor((cardBytes() + MEM_BALLAST) / 4)) return false;
+  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, side, STREAM);
 }
 #endif
 
