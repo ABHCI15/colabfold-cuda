@@ -1501,6 +1501,9 @@ __global__ void tmplTrans2_64K(const float* src, float* dst) {
   else if (i >= 128 && i < 256 && c >= 64) v = src[(i - 128) * 64 + (c - 64)];
   dst[t] = v;
 }
+#ifndef LF_TMPL64_FP8
+#define LF_TMPL64_FP8 0
+#endif
 inline bool ensureTemplateC128Weights(const std::string& P, int nb) {
   static LF_TLS std::set<std::string> built;
   static LF_TLS std::vector<float*> allocs;
@@ -1702,21 +1705,22 @@ void templateEmbedding(Trunk& t, float* out) {
       return nb > 0;
     };
     const bool shapes64Ok = (Ct == 64 && nb > 0 && hopperKernels() && bf16Tensor() && !M.flag("trunk.dialect.bf16TriAttBias")) ? tmpl64ShapesOk() : false;
+    // (LF_TMPL64_FP8: under --fp8 too the 64-wide stack in its own 16-bit kernels, where they run - not padded to 128 columns for
+    // the 8-bit ones, which is twice the work: 22 blocks of a 10-recycle fold)
+    static const int tmpl64Env = 1;
+    static const int tmpl64MaxN = 1408;
+    const bool tmpl64Ok = tmpl64Env > 0 && lfmath::allowApprox() && shapes64Ok &&
+        Cq == 128 && t.p16 && !PAIR16 && !tight && !outer && !sharded(t) &&
+        n >= 128 && n <= tmpl64MaxN && MASK_ALL_ONES && !M.flag("trunk.dialect.parallelPairformer") &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !flashRegStaged() && !FLASH_QHI && fl90::use(n, (size_t)n);
     static const int tmplC128Mask = 1;
     const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
-    if (lfmath::allowApprox() && modeOk && !anyRealTmpl && shapes64Ok &&
+    if (lfmath::allowApprox() && modeOk && !(LF_TMPL64_FP8 && tmpl64Ok) && !anyRealTmpl && shapes64Ok &&
         !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
         n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
       if (ensureTemplateC128Weights(P, nb)) canUseC128 = true;
     }
-    static const int tmpl64Env = 1;
-    static const int tmpl64MaxN = 1408;
-    if (tmpl64Env > 0 && !canUseC128 && lfmath::allowApprox() && shapes64Ok &&
-        Cq == 128 && t.p16 && !PAIR16 && !tight && !outer && !sharded(t) &&
-        n >= 128 && n <= tmpl64MaxN && MASK_ALL_ONES && !M.flag("trunk.dialect.parallelPairformer") &&
-        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !flashRegStaged() && !FLASH_QHI && fl90::use(n, (size_t)n)) {
-      canUseTmpl64 = true;
-    }
+    if (!canUseC128 && tmpl64Ok) canUseTmpl64 = true;
   }
   bool fusedExit = false, fusedExitProj = false;
   for (int k = 0; k < passes; ++k) {
