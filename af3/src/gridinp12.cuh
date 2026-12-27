@@ -19,14 +19,19 @@
 #ifndef LF_GRID_IN_P12_GATED_H16_SM89
 #define LF_GRID_IN_P12_GATED_H16_SM89 1
 #endif
+#ifndef LF_GRID_IN_WAVES
+#define LF_GRID_IN_WAVES 1      // a launch of over one block an SM and under a wave goes as one block an SM (waveWarps); 0: always 2 x 8 warps an SM
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
 static_assert(STAGE + (size_t)WARPS * 16 * C * 2 <= SMEM && 2 * STAGE + (size_t)WARPS * 16 * NC * 2 <= SMEM, "gridInPK: 48 KB");
 // out: the queries, k8, vt8: in LF_GRID_LINES's order (flash.cuh). Without it: q WQ bytes at the head of each position's NQ halves, k8
 // [position][WQ], vt8 [grid row][WQ][NK]. q0, rows: whole grid rows
-template <bool BIAS>
-__global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
+// FAT: one block an SM of blockDim.x / 32 warps, 16 at most. The first eight warps' threads load the stages, and the rows of the warps past
+// eight lie behind the third stage: STAGE + 4 KB a warp
+template <bool BIAS, bool FAT = false>
+__global__ void __launch_bounds__(FAT ? 512 : WARPS * 32, FAT ? 1 : 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, uint8_t* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     int n, int row0, int rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s) {
 #if LF_GRID_IN_P12 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200      // (not LF_LN8's switch: this kernel has no other form)
@@ -44,6 +49,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
   static_assert(C * (NC / 8) % NTH == 0 && C * 2 == NTH, "whole stages");
   auto issueW = [&](int j, int st) {
     unsigned char* d = smem + st * STAGE;
+    if (FAT && (int)threadIdx.x >= NTH) { cpCommit(); return; }
     if (BIAS && j == CHUNKS) {
       const int k = (int)threadIdx.x >> 1, c = ((int)threadIdx.x & 1) * 8;
       cpAsync16(d + k * 48 + c * 2, Wb + k * 16 + c, true);
@@ -58,7 +64,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
   };
   float4 sc[8], of[8];
   ln8Weights(lnScale, lnOffset, lane, sc, of);
-  const unsigned t = blockIdx.x * WARPS + warp;          // the warp's tile: 16 positions of one grid row, p0 .. p0 + len
+  const unsigned t = blockIdx.x * (FAT ? blockDim.x >> 5 : (unsigned)WARPS) + warp;          // the warp's tile: 16 positions of one grid row, p0 .. p0 + len
   const bool live = t < tiles;
   const unsigned gr = live ? t / per : 0, p0 = live ? (t - gr * per) * 16 : 0, G = (unsigned)row0 + gr;
   const int len = !live ? 0 : p0 + 16 > (unsigned)n ? n - (int)p0 : 16;
@@ -464,6 +470,13 @@ inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::a
 inline int minTokens() { return 240; }
 #endif
 #if LF_GRID_IN_P12
+// A lone block's time is its weight stages arriving in turn, whatever its warps, and two blocks on an SM slow each other. Between one block an
+// SM and a full wave the 2 x 8 form doubles up some SMs and the launch waits on those, so there the tiles go as one block an SM of this many
+// warps; 0: the 2 x 8 form. Timed on 70 SMs only
+inline int waveWarps(unsigned tiles, int sms) {
+  return !LF_GRID_IN_WAVES || tiles <= (unsigned)sms * WARPS || tiles > (unsigned)sms * 16 ? 0 : (int)((tiles + sms - 1) / sms);
+}
+constexpr size_t fatSmem(int warps) { return STAGE + (size_t)warps * 16 * C * 2; }
 // the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 or f16 queries, f32 sums
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                 const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs) {
@@ -497,12 +510,18 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     if (capturingNow()) return false;                    // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInPK<true>)); ptx = a.ptxVersion;
     if (ptx == 120) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
+    if (ptx == 120 && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
   }
   if (ptx != 120) return false;
-  const unsigned g = (unsigned)(rows / n), grid = (g * (((unsigned)n + 15) / 16) + WARPS - 1) / WARPS;
+  const unsigned g = (unsigned)(rows / n), tiles = g * (((unsigned)n + 15) / 16), grid = (tiles + WARPS - 1) / WARPS;
+  const int fat = fitsSmem(fatSmem(16)) ? waveWarps(tiles, gemm16Sms()) : 0;
   auto go = [&](auto B) {
-    gridInPK<decltype(B)::value><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
-      reinterpret_cast<uint8_t*>(out), kv8, vt8, n, (int)(q0 / n), (int)g, tr, Wb, bias, heads, stride, swap, qs); };
+    if (fat)
+      gridInPK<decltype(B)::value, true><<<(tiles + fat - 1) / fat, 32 * fat, fatSmem(fat), STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale,
+        lnOffset, Wq, reinterpret_cast<uint8_t*>(out), kv8, vt8, n, (int)(q0 / n), (int)g, tr, Wb, bias, heads, stride, swap, qs);
+    else
+      gridInPK<decltype(B)::value><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
+        reinterpret_cast<uint8_t*>(out), kv8, vt8, n, (int)(q0 / n), (int)g, tr, Wb, bias, heads, stride, swap, qs); };
   if (bias) go(std::true_type{}); else go(std::false_type{});
   GRID_Q8.lines = LF_GRID_LINES;
   return true;
