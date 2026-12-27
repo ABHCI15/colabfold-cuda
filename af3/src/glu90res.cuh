@@ -17,6 +17,9 @@
 #ifndef LF_GLU90_RES_FAST
 #define LF_GLU90_RES_FAST 1
 #endif
+#ifndef LF_GLU90_RES_STMATRIX
+#define LF_GLU90_RES_STMATRIX 1
+#endif
 namespace glu90 {
 // (ResForm and ParamsR: glu90.cuh)
 template <int C, int FORM> struct ResLay {
@@ -276,8 +279,13 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
         if constexpr (L::F16) {
 #if LF_GLU90_RES_FAST
+#if LF_GLU90_RES_STMATRIX
+          uint32_t words[4];
+          const int sr = w * 16 + (l & 15);
+#else
           const int rl = w * 16 + l / 4;
           const uint32_t sw = (uint32_t)(rl & 7) << 3;
+#endif
           const float* coeff = reinterpret_cast<const float*>(smem + L::P0);
 #pragma unroll
           for (int j = 0; j < H / 8; ++j) {
@@ -297,9 +305,24 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
                 const float ya = fmaf(st.y, ac[4 * j + e] - st.x * csa, bia), yb = fmaf(st.y, ac[4 * (j + H / 8) + e] - st.x * csb, bib);
                 hv[e] = ya * sigm(ya) * yb;
               }
+#if LF_GLU90_RES_STMATRIX
+              // Top/bottom 8x8, then the next eight columns (M=64) or the next 64 rows.
+              const int second = M == 64 ? (j & 1) : h;
+              words[2 * second] = pack_bf16(hv[0], hv[1]);
+              words[2 * second + 1] = pack_bf16(hv[2], hv[3]);
+              if (second) {
+                // Each group of eight lanes supplies one matrix's row addresses in SW128.
+                const int box = M == 64 ? j / 8 : l >> 4;
+                const int group = M == 64 ? (j & 6) + (l >> 4) : j;
+                const uint32_t at = su32(outs + box * 4096 + sr * 64 + ((group ^ (sr & 7)) * 8));
+                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                             :: "r"(at), "r"(words[0]), "r"(words[1]), "r"(words[2]), "r"(words[3]) : "memory");
+              }
+#else
               __nv_bfloat16* box = outs + (c / 64 + h) * 64 * 64;
               *reinterpret_cast<uint32_t*>(box + rl * 64 + ((uint32_t)(c & 63) ^ sw)) = pack_bf16(hv[0], hv[1]);
               *reinterpret_cast<uint32_t*>(box + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw)) = pack_bf16(hv[2], hv[3]);
+#endif
             }
           }
 #else
