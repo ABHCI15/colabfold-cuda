@@ -1174,14 +1174,14 @@ static int foldMain(int argc, char** argv) {
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
     bool structural = M.flag("trunk.dialect.structuralTokens");
     Structural st;
-    // (a served job that fails throws past the frees below: these are given back then, or its next jobs run short of the card - CODEX)
+    // (a served job that fails throws or returns past the frees below: these are given back then, or its next jobs run short of the card - CODEX)
     auto freeStructural = [&st] {
       if (!st.pair && !st.single) return;
       DIFF_EXTRA_BIAS = nullptr;
       for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) if (p) CK(cudaFree(p));
       st = Structural{};
     };
-    struct OnThrow { std::function<void()> f; int at = std::uncaught_exceptions(); ~OnThrow() { if (std::uncaught_exceptions() > at) f(); } } stGuard{ freeStructural };
+    struct AtExit { std::function<void()> f; ~AtExit() { f(); } } stGuard{ freeStructural };     // (nothing left to free on the ordinary way out)
     // (chai-1's diffusion reads its own projection of the token features, not the trunk's: SEPARATE_STRUCTURE_TARGET_FEAT)
     const float *dS = t.single, *dP = t.pair, *dSeq = t.seqMask;
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
@@ -1241,7 +1241,7 @@ static int foldMain(int argc, char** argv) {
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
     DiffusionFold df;
-    OnThrow dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
+    AtExit dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
