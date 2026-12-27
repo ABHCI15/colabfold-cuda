@@ -707,7 +707,10 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   half* d; CK(keptMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
+  if (cap == cudaStreamCaptureStatusNone) {
+    foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
+    pdlMarkPack();          // (read by the next kernel's TMA before its PDL_WAIT: a longer job's other K shift packs this alone - CODEX)
+  }
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
