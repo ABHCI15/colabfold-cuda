@@ -14,6 +14,7 @@ def main():
     parser.add_argument("bundle", type=Path, help="local OpenBind-0 weights")
     parser.add_argument("--tokens", type=int, default=928, help="adjust for the available GPU memory")
     parser.add_argument("--memory", type=float, help="optional GPU budget in GB")
+    parser.add_argument("--approx", action="store_true", help="exercise approximate inference near the same boundary")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with TemporaryDirectory() as tmp:
@@ -23,10 +24,12 @@ def main():
         for directory in (cold, warm):
             directory.mkdir()
         (work / "jobs").write_text(f"cold/out.cif --sequence={seq}\nwarm/out.cif --sequence={seq}\n")
-        budget = [] if args.memory is None else [f"--memory={args.memory}"]
+        flags = [] if args.memory is None else [f"--memory={args.memory}"]
+        if args.approx:
+            flags.append("--approx")
         subprocess.run([root / "cf-af3", "--model=openbind0", f"--weights={args.bundle.resolve()}", "--batch=jobs",
                         "--recycles=1", "--steps=8", "--samples=5", "--seed=42", "--confidence=summary", "--mem",
-                        *budget], cwd=work, check=True)
+                        *flags], cwd=work, check=True)
         files = {p.name for p in cold.iterdir()}
         assert len(files) == 13 and files == {p.name for p in warm.iterdir()}
         for name in sorted(files):
