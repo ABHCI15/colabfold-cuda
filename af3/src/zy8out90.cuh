@@ -359,26 +359,10 @@ inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const
   else                       launch<4, 192, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
 }
 
-// SwiGLU as upswiglu90.cuh's sv and sv_h2 round it: x sigmoid(x) v, the sigmoid from a tanh
-__device__ __forceinline__ float gluF(float x, float v) {
-  const float h = 0.5f * x; float t;
-  asm("tanh.approx.f32 %0, %1;\n" : "=f"(t) : "f"(h));
-  return fmaf(h, t, h) * v;
-}
-__device__ __forceinline__ uint32_t gluH2(uint32_t x2, uint32_t v2) {
-  uint32_t h2, th, sl, r2;
-  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(x2), "r"(0x38003800u));
-  asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
-  asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
-  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(v2));
-  return r2;
-}
-
 // The 16-bit Q, K, V and G projection in the same shape (WARP's f16Tile192ZeroYK and f16Tile192x256_3WgZeroYK, e149e7ab): X [M][768] and
 // W [3072][768] f16, W's rows permuted inside each 32 (kMajor<true>), 64 of K a stage. HACC: f16 sums, else f32: in both the
 // products and their order are those of f16CtK and launchF16ZeroY192, so the bytes are too.
-// (GLU: the up-projection, x and gate columns 32 and 32 as upswiglu90's packUpW16CtK leaves them, SwiGLU on the way out, half as many columns)
-template <int NW, int BN, int ST, bool HACC, int K = 768, bool GLU = false>
+template <int NW, int BN, int ST, bool HACC, int K = 768>
 __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = K / BK, PRE = ZyPre<NW, ST, true>::V;
@@ -477,23 +461,7 @@ __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P 
   for (int side = 0; side < 2; ++side) {
     const int row = r0 + 8 * side;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + (GLU ? n0 / 2 : n0) + tig * 8;
-      if constexpr (GLU) {
-#pragma unroll
-        for (int gg = 0; gg < BN / 64; ++gg) {
-          uint4 v;
-          if constexpr (HACC) {
-            const uint32_t* a = acc + gg * 16 + side;
-            v = make_uint4(gluH2(a[0], a[2]), gluH2(a[4], a[6]), gluH2(a[8], a[10]), gluH2(a[12], a[14]));
-          } else {
-            const float* a = acc + gg * 32 + 2 * side;
-            v = make_uint4(pack_h2(gluF(a[0], a[4]), gluF(a[1], a[5])), pack_h2(gluF(a[8], a[12]), gluF(a[9], a[13])),
-                           pack_h2(gluF(a[16], a[20]), gluF(a[17], a[21])), pack_h2(gluF(a[24], a[28]), gluF(a[25], a[29])));
-          }
-          *reinterpret_cast<uint4*>(dst + gg * 32) = v;
-        }
-        continue;
-      }
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
 #pragma unroll
       for (int gg = 0; gg < BN / 32; ++gg) {
         uint4 v;
@@ -511,26 +479,20 @@ __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P 
 #endif
 }
 
-template <int NW, int BN, int ST, bool HACC, int K = 768, int N = 3072, bool GLU = false>
+template <int NW, int BN, int ST, bool HACC, int K = 768, int N = 3072>
 inline void launchQkv16(const half* x, const half* w, half* out, int M) {
   constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 128 + 128;
   static_assert(smem <= 232448, "qkv16 smem");
   static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(qkv16K<NW, BN, ST, HACC, K, GLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  if (!attr) { CK(cudaFuncSetAttribute(qkv16K<NW, BN, ST, HACC, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, BM > 128 ? BM / 2 : BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, N, (size_t)K * 2, 64, BN > 128 ? BN / 2 : BN);
-  p.out = out; p.warm = reinterpret_cast<const uint8_t*>(w); p.M = M; p.N = GLU ? N / 2 : N;
+  p.out = out; p.warm = reinterpret_cast<const uint8_t*>(w); p.M = M; p.N = N;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   // (the output projections: two blocks of the same rows on neighbouring SMs, as launchF16ZeroYTile has them)
-  if constexpr (N == 768) clusterLaunch2D(qkv16K<NW, BN, ST, HACC, K, GLU>, gr, dim3(128 * NW), smem, 1, (zyCl12Mask() & 2) && (gr.y & 1u) == 0 ? 2 : 1, true, p);
-  else pdlLaunch(qkv16K<NW, BN, ST, HACC, K, GLU>, gr, dim3(128 * NW), smem, p);
-}
-// The 16-bit up-projection with its SwiGLU, [M][1536] (the caller has asked up16Takes)
-template <bool HACC>
-inline void runUp16(const half* x, const half* w, half* out, int M, int sms) {
-  if ((M + 127) / 128 * 16 <= sms) launchQkv16<2, 192, 4, HACC, 768, 3072, true>(x, w, out, M);
-  else                             launchQkv16<3, 256, 4, HACC, 768, 3072, true>(x, w, out, M);
+  if constexpr (N == 768) clusterLaunch2D(qkv16K<NW, BN, ST, HACC, K>, gr, dim3(128 * NW), smem, 1, (zyCl12Mask() & 2) && (gr.y & 1u) == 0 ? 2 : 1, true, p);
+  else pdlLaunch(qkv16K<NW, BN, ST, HACC, K>, gr, dim3(128 * NW), smem, p);
 }
 // The 16-bit output and down projections, [M][768] from K = 768 or 1536, on the same kernel (the caller has asked out16Takes)
 template <bool HACC, int K>

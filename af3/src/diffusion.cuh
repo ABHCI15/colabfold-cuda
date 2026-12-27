@@ -5015,7 +5015,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   // (the residual as f16 / 64: every block's two norms take gatedAddAdaLnF16K, the first block seeds it, decoderNorm reads it last)
-  const bool wantActF16 = useAct16 && LF_ADALN_F16 && getenv("NOF16") == nullptr && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&
+  const bool wantActF16 = useAct16 && LF_ADALN_F16 && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&
                       n <= LF_ADALN_F16_MAX && (ldn & 7) == 0 && (ldr & 7) == 0 && tri90::smCount() >= 114 &&
                       !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
   unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
@@ -5088,7 +5088,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     //  product. e4m3 keeps its relative precision at any scale; what a row's own scale buys is values past 28)
     bool x16 = false;
     if constexpr (std::is_same_v<T, half>)
-      x16 = LF_QKV_X16 && getenv("NOX16") == nullptr && qkvAllE8 && !noResidual && !qkvOnly && lfmath::allowApprox() && dgemm90::zy8QkvTakes((int)grows, C, 4 * Wd, at(qkvg, 4 * Wd));
+      x16 = LF_QKV_X16 && qkvAllE8 && !noResidual && !qkvOnly && lfmath::allowApprox() && dgemm90::zy8QkvTakes((int)grows, C, 4 * Wd, at(qkvg, 4 * Wd));
     if (qkvHyb && !x16) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
     [[maybe_unused]] bool qkvMx2 = false;
@@ -5821,10 +5821,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = sp24Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 && down8Off && !up && hopperKernels() && upsw90::oneWaveF16((int)grows, C, I) &&
                    (((uintptr_t)at(gated, I) & 15) == 0)) {
-          if (!bfork && ((uintptr_t)at(gated, I) & 15) == 0 && (dgemm90::zy16OutMask() & (upsw90::oneWaveF16((int)grows, C, I) == 1 ? 16 : 32)))
-            dgemm90::runUp16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows);
-          else
-            upsw90::runCtF16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows, C, I, !bfork);
+          upsw90::runCtF16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows, C, I, !bfork);
           upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
