@@ -2160,6 +2160,7 @@ inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
 // ...and what the fold will make of its weights once it runs (the caches modules build on first use - af3's trunk.cuh,
 // familyCacheBytes): not yet held when the room is measured, so taken off it here and kept back by the fit check
 inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
+inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;     // growth of the held pool between served AF3 jobs, before this input
 // ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
 // its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
 // 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free
@@ -2172,7 +2173,9 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
+  // Free memory already excludes resident weight caches. Reserve only the rest for path selection.
+  const size_t pending = FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
+  const size_t keep = spareKept(t, 20) + pending + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // A shared slot can be larger than the operand that will reuse it. A sized
