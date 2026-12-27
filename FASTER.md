@@ -684,6 +684,9 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #684 `LF_TRIIN80_I8` (off until scored) | CubeJerry; review CODEX and s2-m | A100 and RTX 30, `--fp8`, pairs of 320 channels and more | The wide triangle's input on INT8 products. |
 | #687 `LF_FL64_GATE16_SWZ` | zhencao2006; review CODEX | Hopper, 64-wide attention with 16-bit gates (Chai-1, IntelliFold-2) | The gates are read and the output written four rows at a time. @T687@ |
 | #688 `LF_WIDE_H16_SM89` (off until scored) | rdk; review CODEX | RTX 40 and L40S, `--approx`, pairs of 320 channels and more | #340 and #355's products with FP16 sums. Mol-1's trunk −6 to −7% at 400–1,000 tokens on an RTX 4090 (author). |
+| #691 `LF_TRANS_WIDE_ADA` (off until scored) | aozalevsky; review CODEX, KITE | RTX 40 and L40S, `--approx`, pairs of 256–512 channels | The transition in one FP8 kernel with FP32 sums and no buffers between. Trunk on an L40 (author): Protenix-2 −7.1/−6.2%, OpenDDE −4.3/−4.8% at 400/1,000 tokens. |
+| #692 `LF_AF2_FLASH16_12` | ramithuh | AlphaFold 2 on RTX 50 and RTX PRO | The FP16-sum attention with 48-key tiles and two blocks an SM. Author's RTX 5090: a fold −1.5 to −3.5%, the same bytes. @T692@ |
+| #693 `LF_PAE_INTER90` | ramithuh; review KITE | Boltz-2 on Hopper, `--approx` | PAE, pTM and chain TM from the pair in one kernel, 5 launches for 100. PAE moves by at most 0.06 Å (author). @T693@ |
 | the single track's fork | CODEX | every card | A block that does not fork waits for the one that did; pair logits asked of a dead triangle are made before the pair is written; a triangle with an output bias is not dead for a zero matrix. No released model is known to meet these. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)

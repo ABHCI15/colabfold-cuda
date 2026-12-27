@@ -14,6 +14,8 @@
 #if LF_TRANS_WIDE_ADA
 #include <cuda_fp8.h>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include "pair16.h"
 
 namespace trans_wide_ada {
@@ -562,7 +564,8 @@ static void launchOne(const P16* x, P16* dst, const float* lnScale, const float*
   constexpr int BM = WM * 16;
   static thread_local bool attr = false;
   if (!attr) {
-    cudaFuncSetAttribute(transWideAdaK<C, WM, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+    const cudaError_t e = cudaFuncSetAttribute(transWideAdaK<C, WM, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+    if (e != cudaSuccess) { fprintf(stderr, "transWideAdaK: %s\n", cudaGetErrorString(e)); exit(1); }
     attr = true;
   }
   const unsigned nb = (unsigned)((rows + (size_t)BM - 1u) / (size_t)BM);
