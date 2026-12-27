@@ -20,6 +20,7 @@
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
+#include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -687,6 +688,9 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
 #define LF_AF2_EXTRA_D16_MINL 513
 #endif
 
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+#include "af2_msa_ada_host.cuh"
+#endif
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                             const float* msaMask, const unsigned char* keep) {
   auto add = [&](auto project) {
@@ -791,6 +795,18 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             return;
           }
         }
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+        if (emitLn && !keep) {
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+          bool didTrans = false;
+          if (af2_msa_ada::runRowAttn(xn8, bias, stride, R, blk, w, P(R + "/attention/output_b", blk), m16,
+                                      P(ln + "/scale", blk), P(ln + "/offset", blk), xn2,
+                                      L, rowsN, rows, t.msaLive, t.msaOnes, keep != nullptr, didTrans)) {
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, didTrans };
+            return;
+          }
+        }
+#endif
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
         msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? std::string("/qkvg") : "/qkvg.vs" + std::to_string(-ilogbf(vs))), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
@@ -1046,6 +1062,23 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           return;
         }
       }
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+      if (em == xn8 && xnTrans) {
+        bool adaTrDone = false;
+        F8* adaXt = nullptr;
+        if (af2_msa_ada::runColAttn(xn8, xnTrans, A, S + "msa_transition", blk, w,
+                                    P(A + "/attention/output_b", blk), m16,
+                                    P(ln + "/scale", blk), P(ln + "/offset", blk),
+                                    L, rowsN, rows, live, t.msaOnes, emit, adaTrDone, adaXt)) {
+          if (adaTrDone) {
+            transitionDone = true;
+            return;
+          }
+          EMITTED_LN = EmittedLn{ ln, blk, msa, adaXt, live };
+          return;
+        }
+      }
+#endif
       if (em != xn8 || xnTrans)
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
@@ -1342,6 +1375,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                      P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                      PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                      P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+      return;
+#endif
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+    if (msa16F8 &&
+        af2_msa_ada::runTransition(T + "#" + std::to_string(blk), x, emittedF8, rows, I,
+                                   P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                   PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                   P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
       return;
 #endif
     if (msa16F8 &&
@@ -3643,6 +3684,9 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
   t.msaLive = !extraStack && last && t.opmFirst ? std::max<size_t>(t.L, transitionChunk((int)dimW(S + "msa_transition/transition1/weights", 2))) : 0;
   if (t.opmFirst) { PAIR16 = AF2_P16; outerProductMean(t, S, blk, msa, rowsN, C, mask); PAIR16 = false; }
   if (!skipMsa) {
+#if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
+    if (!extraStack && blk == 0) af2_msa_ada::warm();
+#endif
     PAIR16 = AF2_P16;
     msaRowAttention(t, S, blk, msa, rowsN, C, H, D, mask, keep ? keep + (size_t)4 * t.L * 128 : nullptr);
     PAIR16 = false;
