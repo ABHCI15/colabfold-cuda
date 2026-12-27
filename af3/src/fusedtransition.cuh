@@ -1331,7 +1331,7 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;
 #if LF_TRANS128_I8_SM80
-  if (trans128_80::run(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+  if (!lastTrunkTransition(pre) && trans128_80::run(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                        Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
 #endif
 #if LF_FTRANS16H_SM12

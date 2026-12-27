@@ -22,6 +22,12 @@
 #ifndef LF_GRID_IN_WAVES
 #define LF_GRID_IN_WAVES 1      // a launch of over one block an SM and under a wave goes as one block an SM (waveWarps); 0: always 2 x 8 warps an SM
 #endif
+#ifndef LF_GRID_IN_P12_ADA_EXT
+#define LF_GRID_IN_P12_ADA_EXT 1
+#endif
+#ifndef LF_GRID_IN_P12_ADA_EXT_SMS
+#define LF_GRID_IN_P12_ADA_EXT_SMS 140   // gate bias in either form, and H16 above 448
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
@@ -209,7 +215,11 @@ template <bool WITH_GATE = false, bool Q8 = false, bool H = false>
 __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     int n, int row0, int rows, int wRows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s = 0.f,
-    unsigned* __restrict__ pvOvf = nullptr) {
+    unsigned* __restrict__ pvOvf = nullptr
+#if LF_GRID_IN_P12_ADA_EXT
+    , const float* __restrict__ qb = nullptr
+#endif
+    ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_GRID_IN_P12_GATED_SM89 && __CUDA_ARCH__ == 890))
   if constexpr ((WITH_GATE || H) && __CUDA_ARCH__ != 890) return;
   if constexpr ((!WITH_GATE || !Q8) && __CUDA_ARCH__ == 890) return;
@@ -299,6 +309,25 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
             }
           }
         }
+#if LF_GRID_IN_P12_ADA_EXT
+        if constexpr (WITH_GATE) {
+          if (qb && j * NC >= 3 * WQ) {
+#pragma unroll
+            for (int nt = 0; nt < NC / 8; ++nt) {
+              const float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + j * NC + nt * 8 + tig * 2));
+              if constexpr (H) {
+                const half2 bh = __floats2half2_rn(qbv.x, qbv.y);
+                const half2 h0 = __hadd2(*reinterpret_cast<const half2*>(&acc[nt][0]), bh);
+                const half2 h1 = __hadd2(*reinterpret_cast<const half2*>(&acc[nt][1]), bh);
+                acc[nt][0] = *reinterpret_cast<const uint32_t*>(&h0);
+                acc[nt][1] = *reinterpret_cast<const uint32_t*>(&h1);
+              } else {
+                acc[nt][0] += qbv.x; acc[nt][1] += qbv.y; acc[nt][2] += qbv.x; acc[nt][3] += qbv.y;
+              }
+            }
+          }
+        }
+#endif
         if constexpr (H) {
           if (pvOvf) {
             uint32_t ca = 0u, cb = 0u, zero = 0u;
@@ -529,8 +558,10 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
 // Gated Q8+K8+VT8+G16 2-CTA/SM form for Ada (sm_89): bit-exact to gridInK<..., false, true, false> with q8s != 0
 inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
-                       const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs) {
+                       const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs,
+                       const float* qb = nullptr) {
   if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+  if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_EXT_SMS || ((uintptr_t)qb & 7))) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
   static LF_TLS int ptxG = -1;
@@ -543,17 +574,24 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
   const unsigned g = (unsigned)(rows / n), wg = (unsigned)((whi < rows ? whi : rows) / n);
   const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
   gridInP16K<true, true><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
-    out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs);
+    out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs
+#if LF_GRID_IN_P12_ADA_EXT
+    , nullptr, qb
+#endif
+    );
   return true;
 }
 #endif
 #if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89 && LF_GRID_IN_P12_GATED_H16_SM89
-// Gated Q8+K8+VT8+G16 2-CTA/SM FP16-accum form for Ada (sm_89, n <= 448): bit-exact to gridInK<..., true, true, false> with q8s != 0.
-// Capped at n <= 448: wins in RTX 4090's 72 MB L2 (L=200 +1.16% / -15.7% kernel, L=400 +0.31% / -4.2%), breaks even at L=480 (0.00%),
-// and loses -0.08..-0.17% once HBM-bandwidth bound at L>=600 (~836 GB/s).
+// Gated Q8+K8+VT8+G16 2-CTA/SM FP16-accum form for Ada (sm_89): bit-exact to gridInK<..., true, true, false> with q8s != 0.
+// Capped at n <= 448 on <= 128-SM RTX 4090 (72 MB L2); on >= 140-SM L40/L40S (48 MB L2), 2-CTA/SM beats 1-CTA/SM gridInK
+// by -15.7% (-395 ms @ L=1000) at all lengths.
 inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
-                        const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf) {
-  if (ccOf() != 89 || n > 448 || qs == 0.f || !pvOvf || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+                        const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf,
+                        const float* qb = nullptr) {
+  const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
+  if (ccOf() != 89 || (!extended && n > 448) || qs == 0.f || !pvOvf || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+  if (qb && (!extended || ((uintptr_t)qb & 7))) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
   static LF_TLS int ptxGH = -1;
@@ -566,7 +604,11 @@ inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* ln
   const unsigned g = (unsigned)(rows / n), wg = (unsigned)((whi < rows ? whi : rows) / n);
   const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
   gridInP16K<true, true, true><<<grid, 32 * WARPS, SMEM, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, Wq,
-    out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs, pvOvf);
+    out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs, pvOvf
+#if LF_GRID_IN_P12_ADA_EXT
+    , qb
+#endif
+    );
   return true;
 }
 #endif

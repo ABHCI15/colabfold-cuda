@@ -1,0 +1,39 @@
+// flash8_ada.h - Ada (sm_89) 0-ULP bit-exact Blocked-Floyd-Warshall FP8 pair attention (flash8 & flash8hSm12K).
+// Separate translation unit (flash8_ada_tu.cu) so af3.cu's SASS is untouched when compiled off
+// (--define=LF_FLASH8_ADA_BFW=0).
+//
+// Cuts BOTH K+V AND Bias L2/HBM traffic 2.0x on L40/L40S/RTX 4090 (sm_89, >70 SMs) for n >= 768:
+//   - flash8BfwFp32K : BQ=128, RR=6, BK=64 (80 KB SMEM, 384t, 168r, 0 B spills), 0-ULP bit-exact to flash8
+//   - flash8hBfwK    : BQ=128, RR=8, BK=64 (96 KB SMEM, 512t, 128r, 0 B spills), ldsm4 Bias + mma8h_lsum,
+//                      0-ULP bit-exact to flash8hSm12K (Ovf1 + pvOvf sticky fallback)
+#pragma once
+#ifndef LF_FLASH8_ADA_BFW
+#define LF_FLASH8_ADA_BFW 1
+#endif
+#ifndef LF_FLASH8_ADA_BFW_SMS
+#define LF_FLASH8_ADA_BFW_SMS 140      // (measured on an L40, 142 SMs; an RTX 4090's 128 with 72 MB of L2 still to be timed)
+#endif
+#if LF_FLASH8_ADA_BFW
+#include <cstddef>
+#include <cstdint>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+
+namespace flash8_ada {
+constexpr int BQ = 128, BK = 64, RR_FP32 = 6, RR_H16 = 8;
+constexpr size_t SMEM_FP32 = 2u * (RR_FP32 * (BK * 32 + 32 * BK) + BQ * BK * 2); // 81,920 B (80 KB)
+constexpr size_t SMEM_H16  = 2u * (RR_H16  * (BK * 32 + 32 * BK) + BQ * BK * 2); // 98,304 B (96 KB)
+
+// Verify native sm_89 SASS (CUDA >= 12.8) and raise max dynamic SMEM. Call once outside CUDA graph capture.
+bool readyFp32();
+bool readyH16();
+
+void launchFp32(bool spec, bool nogate,
+                const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
+                half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream);
+
+void launchH16(bool nogate,
+               const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
+               half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream);
+}  // namespace flash8_ada
+#endif

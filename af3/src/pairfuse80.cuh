@@ -1412,6 +1412,7 @@ struct FuseTransState {
   const float* hOffset = nullptr;
   const half* Wh = nullptr;
   float* hOut = nullptr;
+  bool keep16 = false;       // (skip the INT8 variant only, preserving the 16-bit fusion and its logits)
 };
 
 inline LF_TLS FuseTinState FUSE_TIN;
@@ -1565,7 +1566,7 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
                          MakeW1t&& makeW1t, int n, size_t r0Chunk, size_t rowsChunk) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TRANS.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
-  if (pairfuse80_i8::tryRunGoutTrans(gathered, Wout, ob, pair,
+  if (!FUSE_TRANS.keep16 && pairfuse80_i8::tryRunGoutTrans(gathered, Wout, ob, pair,
                                      FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
                                      FUSE_TRANS.W1, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I)) {
     FUSE_TRANS.hOut = nullptr;      // (the INT8 form writes no pair logits: the single track makes all of them itself)

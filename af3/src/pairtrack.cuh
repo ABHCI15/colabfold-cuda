@@ -10,6 +10,18 @@
 #include "common.cuh"
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
+#include "gout_trans8h_ada.h"
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+namespace gout_trans8h_ada {
+struct FuseState {
+  bool want = false; size_t doneRows = 0;
+  const float* lnScale = nullptr; const float* lnOffset = nullptr;
+  const __nv_fp8_e4m3* W1t = nullptr; const half* W2h = nullptr;
+  int I = 0; float s1 = 0.f; unsigned* pvOvf = nullptr;
+};
+inline LF_TLS FuseState FUSE;
+}  // namespace gout_trans8h_ada
+#endif
 
 // a device's shared memory an SM, bytes
 inline int maxSharedPerSm() {
@@ -2321,21 +2333,24 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   size_t w1 = lenW(pre + ".transition1");
   if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); lfExit(1); }
   int I = (int)(w1 / (2 * (size_t)C));
+  // Keep the last trunk pair transition on the existing 16-bit paths, including when another
+  // 8-bit implementation would take the call after the first one declines it.
+  const bool last16 = std::is_same_v<T, half> && !xnGiven && lastTrunkTransition(pre);
 #if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8hyb12::run(x, into(x), rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && mx8hyb12::run(x, into(x), rows, C, I, pre)) return;
 #endif
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
   // (an FP8 card at 128 channels under --approx: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form; else the f16 fused kernel)
 #if LF_MXFP8_TRANS_SM12 && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && mx8tr12::run(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && !RESIDUAL_INTO && mx8tr12::run(x, rows, C, I, pre)) return;
 #endif
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8w12::run(x, into(x), rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && mx8w12::run(x, into(x), rows, C, I, pre)) return;
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !lastTrunkTransition(pre) && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
 #endif
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
 #if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && tc5glu::run(x, into(x), rows, C, I, pre, neverWhole, rowsMost)) return;
@@ -2346,10 +2361,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // same seed 0.07 A from --no-fp8, pLDDT -0.00, dev/ef2.md - and here: Protenix-2 on 5CAJ with its alignment 94.89 with glu90,
     // 94.87 f16, 95.02 e4m3, each within 0.03 A of the first. A GH200, warm trunk: 245 -> 225 (f16) -> 214 ms at 256 tokens,
     // 1,020 -> 944 -> 907 at 512. Chai-1's parallel updates come this way since the kernels took a residual of their own (dst).)
-    tri90::transition(x, rows, pre + ".", !lastTrunkTransition(pre), into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
+    tri90::transition(x, rows, pre + ".", !last16, into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
     return;
   }
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows) && !lastTrunkTransition(pre)) {
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows) && !last16) {
     // Hopper float MSA track (Mol-1 C=192 I=768, optional Chai-1 C=256): LN->e4m3 + glu90Fp8K + FP8->FP32 residual down-proj.
     const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>((size_t)65536, ((size_t)1 << 29) / I / glu90::BM * glu90::BM));
     const size_t chunk = std::min(rowsPer, rows);
@@ -2378,7 +2393,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows) && !lastTrunkTransition(pre)) {
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows) && !last16) {
     // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
     // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.
     using B16 = __nv_bfloat16;
@@ -2416,7 +2431,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     using B16 = __nv_bfloat16;
     if (glu90::tryFusedWide16(reinterpret_cast<const B16*>(pairRow(x, 0, C)), reinterpret_cast<B16*>(pairRow(into(x), 0, C)), rows, C, I, pre)) return;
     static const bool useDown = false;
-    const bool reuse = fp8Asked90() && lastTrunkTransition(pre);
+    const bool reuse = fp8Asked90() && last16;
     const size_t rowsPer = reuse ? lastChunk(128) : std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
     const size_t chunk = std::min(rowsPer, rows);
     half* x16 = scratch<half>(reuse ? "tr.x8" : "tr.x16", chunk * C);
@@ -2443,7 +2458,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     using B16 = __nv_bfloat16;
     // (all the rows in one chunk where they fit the budget: rounding a single chunk down to BM rows launched every
     // transition twice, the second for a tail of fewer than BM rows - NEON's 450aa28a)
-    const bool reuse = fp8Asked90() && lastTrunkTransition(pre);
+    const bool reuse = fp8Asked90() && last16;
     const size_t budget = ((size_t)1 << 29) / I;
     const size_t rowsPer = reuse ? lastChunk(glu90::BM) :
         (rows <= budget ? rows : std::max<size_t>(glu90::BM, budget / glu90::BM * glu90::BM));
@@ -2457,7 +2472,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   }
   // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
   if constexpr (std::is_same_v<T, half>)
-    if (!xnGiven && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Asked() && smHolds(3, ti8f::smem()) &&
+    if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Asked() && smHolds(3, ti8f::smem()) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
                                          [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
@@ -2468,7 +2483,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // then the second GEMM into the pair as below)
   // (and 384 channels - OpenDDE: with the INT8 triangle input and output below, its trunk 624 -> 556 ms on 5CAJ's alignment,
   // 171 -> 158 at 128 tokens, 10.76 -> 9.30 s at 1,024, never behind from 64; pLDDT 96.35 -> 96.24 over eight seeds)
-  if constexpr (std::is_same_v<T, half>) {
+  if constexpr (std::is_same_v<T, half>) if (!last16) {
     bool done = false;
     auto wide8 = [&](auto width) {
     constexpr int CW = decltype(width)::value;
@@ -2519,7 +2534,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #endif
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
-    if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
+    // Both the 16- and 32-column stages read complete 32-column W1 tiles. A partial tile
+    // would leave channels unwritten or read past the packed weight. Use the generic path for it.
+    if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && I % 32 == 0 && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
       wideWidth(C, [&](auto width) {
         constexpr int CC = decltype(width)::value;
@@ -3566,9 +3583,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             && !go12::GATE_OUT12.att
 #endif
         ) {
-          if (!tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+          if (tr && C == 128 && Wd == 128 && !g128I8 && gout_trans8h_ada::FUSE.want) {
+            const half* Wout = Wh(pre + ".outputProjection");
+            if ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)pair | (uintptr_t)gout_trans8h_ada::FUSE.W1t | (uintptr_t)gout_trans8h_ada::FUSE.W2h) & 15) == 0 &&
+                (!outBias || ((uintptr_t)outBias & 15) == 0)) {
+              gout_trans8h_ada::launch(gathered, Wout, outBias, pair,
+                                       gout_trans8h_ada::FUSE.lnScale, gout_trans8h_ada::FUSE.lnOffset,
+                                       gout_trans8h_ada::FUSE.W1t, gout_trans8h_ada::FUSE.W2h,
+                                       n, r0, rows, gout_trans8h_ada::FUSE.I, gout_trans8h_ada::FUSE.s1,
+                                       gout_trans8h_ada::FUSE.pvOvf, STREAM);
+              gout_trans8h_ada::FUSE.doneRows += rows * (size_t)n;
+              outFused80 = true;
+            }
+          }
+#endif
+          if (!outFused80 && !tr && whole && !f8 && !vtDone && pairfuse80::FUSE_GOUT_GIN.want)
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
-          else if (tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
+          else if (!outFused80 && tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
             const int cc = ccOf();
             if (LF_TRANS_HEADS && LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 &&
                 pairfuse80::FUSE_TRANS.doneRows == 0 && !pairfuse80::FUSE_TRANS.hOut &&
@@ -4752,8 +4784,30 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         if (I > 0 && (I % 16 == 0)) {
           pairfuse80::FUSE_TRANS = { true, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                      Wh(trP + ".transition1"), Wh(trP + ".transition2"), I };
+          pairfuse80::FUSE_TRANS.keep16 = lastTrunkTransition(trP);
         }
       }
+#if LF_GOUT_TRANS8H_ADA && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      if (!pairfuse80::FUSE_TRANS.want && ccOf() == 89 && gemm16Sms() >= LF_GOUT_TRANS8H_ADA_SMS && PAIR16 && C == 128 && heads * D == 128 &&
+          lfmath::allowApprox() && LF_HACC_SM89 && f8a::on() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
+          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
+          fitsSmem(gout_trans8h_ada::SMEM) &&
+          (!smallSetsCard() || ((size_t)n * n + 63) / 64 > (size_t)pairfuse80::smCount())) {
+        static LF_TLS int readyGta = -1;
+        if (readyGta < 0 && !capturingNow()) readyGta = gout_trans8h_ada::ready() ? 1 : 0;
+        const size_t w1Len = lenW(trP + ".transition1");
+        const int I = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+        const std::string w1Key = trP + ".transition1#8";
+        if (readyGta == 1 && I > 0 && (I % 32 == 0) && !(capturingNow() && f8a::cache().find(w1Key) == f8a::cache().end())) {
+          if (unsigned* ovf = f8a::pvHaccAcquire()) {
+            const f8a::E4& w1 = f8a::weight(w1Key, Wh(trP + ".transition1"), C, 2 * I);
+            gout_trans8h_ada::FUSE = { true, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
+                                       w1.wt, Wh(trP + ".transition2"), I, w1.inv / f8a::XN_SCALE_H, ovf };
+          }
+        }
+      }
+#endif
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
     gout90::FUSE_GIN = {};
@@ -4766,6 +4820,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (transDone80 && pairfuse80::FUSE_TRANS.hOut) TRANS_HEADS.made = true;
     transDone = transDone || transDone80;
     pairfuse80::FUSE_TRANS = {};
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+    const bool transDoneAda8h = gout_trans8h_ada::FUSE.doneRows == (size_t)n * n;
+    if (gout_trans8h_ada::FUSE.doneRows && !transDoneAda8h) { fprintf(stderr, "pairUpdates: partial goutTrans8hAda fusion\n"); lfExit(1); }
+    transDone = transDone || transDoneAda8h;
+    gout_trans8h_ada::FUSE = {};
+#endif
     if (releaseBetween) releaseScratch({ "grid." });
   }
   if (!transDone) {

@@ -1,5 +1,5 @@
 // emb12.cuh - a recycle pass's way into and out of the template stack, a kernel a step where each wrote planes the next one read
-// back (sm_120 and Ampere sm_80..sm_87, a bf16 pair of 128 channels, a 64-channel template activation; @Poko18 #549), to the byte:
+// back (sm_80+, a bf16 pair of 128 channels, a 64-channel template activation; @Poko18 #549), to the byte:
 //   recycleK: the last pass's pair normed and projected, onto left + right, and the relative encoding (layerNormK, outerSumK, the
 //             cuBLAS product, pairAddK, relativeEncodingK), in place. The two 16-bit roundings between them are made in registers;
 //   queryK:   the template's query (layerNormK, the 128 x 64 product) with its aatype row and column (addRowColumnK);
@@ -13,6 +13,9 @@
 #endif
 #ifndef LF_EMB12_SM80
 #define LF_EMB12_SM80 1 // 0: off on Ampere (sm_80..sm_87)
+#endif
+#ifndef LF_EMB12_MODERN
+#define LF_EMB12_MODERN 1 // 0: off on Ada/Hopper/Blackwell (sm_89, sm_90, sm_100+)
 #endif
 #ifndef LF_EMB12_EXIT
 #define LF_EMB12_EXIT LF_EMB12      // 0: exitK alone off
@@ -35,7 +38,8 @@ __device__ __forceinline__ void acc4(float4& s, float4& q, const float4& v) {
   q.x = fmaf(v.x, v.x, q.x); q.y = fmaf(v.y, v.y, q.y); q.z = fmaf(v.z, v.z, q.z); q.w = fmaf(v.w, v.w, q.w);
 }
 // 16 rows of the pair from pair row r0, normed (layerNormK<bf16, half, 128>) into the warp's tile; rows past the end are zeros
-__device__ __forceinline__ void norm128(const P16* __restrict__ pair, size_t r0, size_t rows, const float4* sc, const float4* of,
+__device__ __forceinline__ void norm128(const P16* __restrict__ pair, size_t r0, size_t rows,
+                                        const float* __restrict__ lnS, const float* __restrict__ lnO,
                                         unsigned char* X, int lane) {
   const int g = lane >> 2, t = (lane & 3) * 4;
   float4 v[2][8];
@@ -60,10 +64,13 @@ __device__ __forceinline__ void norm128(const P16* __restrict__ pair, size_t r0,
     const float inv = rsqrtf(fmaxf(ss / 128 - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      half2 h[2] = { __floats2half2_rn((v[b][i].x - mean) * inv * sc[i].x + of[i].x, (v[b][i].y - mean) * inv * sc[i].y + of[i].y),
-                     __floats2half2_rn((v[b][i].z - mean) * inv * sc[i].z + of[i].z, (v[b][i].w - mean) * inv * sc[i].w + of[i].w) };
+      const int c = t + (i & 1) * 16 + (i >> 1) * 32;
+      const float4 sci = __ldg(reinterpret_cast<const float4*>(lnS + c));
+      const float4 ofi = __ldg(reinterpret_cast<const float4*>(lnO + c));
+      half2 h[2] = { __floats2half2_rn((v[b][i].x - mean) * inv * sci.x + ofi.x, (v[b][i].y - mean) * inv * sci.y + ofi.y),
+                     __floats2half2_rn((v[b][i].z - mean) * inv * sci.z + ofi.z, (v[b][i].w - mean) * inv * sci.w + ofi.w) };
       if (!ok) h[0] = h[1] = __floats2half2_rn(0.f, 0.f);
-      *reinterpret_cast<uint2*>(X + (b * 8 + g) * LDX + (t + (i & 1) * 16 + (i >> 1) * 32) * 2) = *reinterpret_cast<const uint2*>(h);
+      *reinterpret_cast<uint2*>(X + (b * 8 + g) * LDX + c * 2) = *reinterpret_cast<const uint2*>(h);
     }
   }
 }
@@ -106,15 +113,13 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW1 + warp * 16 * LDX;
   loadWeight<128>(W, sm, LDW1);
-  float4 sc[8], of[8];
-  ln8Weights(lnS, lnO, lane, sc, of);
   const size_t rows = (size_t)n * n;
   cpWait<0>();
   __syncthreads();
   constexpr int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;      // (relativeEncodingK's)
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   for (size_t r0 = ((size_t)blockIdx.x * WARPS + warp) * 16; r0 < rows; r0 += (size_t)gridDim.x * WARPS * 16) {
-    norm128(pair, r0, rows, sc, of, X, lane);
+    norm128(pair, r0, rows, lnS, lnO, X, lane);
     __syncwarp();
     float acc[16][4];
     product<16>(acc, X, sm, LDW1, lane);
@@ -164,13 +169,11 @@ queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float*
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW2 + warp * 16 * LDX;
   loadWeight<64>(W, sm, LDW2);
-  float4 sc[8], of[8];
-  ln8Weights(lnS, lnO, lane, sc, of);
   const size_t rows = (size_t)n * n;
   cpWait<0>();
   __syncthreads();
   for (size_t r0 = ((size_t)blockIdx.x * WARPS + warp) * 16; r0 < rows; r0 += (size_t)gridDim.x * WARPS * 16) {
-    norm128(pair, r0, rows, sc, of, X, lane);
+    norm128(pair, r0, rows, lnS, lnO, X, lane);
     __syncwarp();
     float acc[8][4];
     product<8>(acc, X, sm, LDW2, lane);
@@ -218,11 +221,6 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW3 + warp * 16 * LDX;
   for (int p = threadIdx.x; p < 64 * 128; p += WARPS * 32) *reinterpret_cast<float*>(sm + (p & 127) * LDW3 + (p >> 7) * 4) = tf32(W[p]);
-  float4 sc[4], of[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    sc[i] = *reinterpret_cast<const float4*>(lnS + tig * 4 + i * 16); of[i] = *reinterpret_cast<const float4*>(lnO + tig * 4 + i * 16);
-  }
   __syncthreads();
   for (size_t r0 = ((size_t)blockIdx.x * WARPS + warp) * 16; r0 < rows; r0 += (size_t)gridDim.x * WARPS * 16) {
     float4 v[2][4];
@@ -241,9 +239,11 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
       const float mean = tree(s[0], s[1]) / 64.f, sq = tree(q[0], q[1]), inv = rsqrtf(sq / 64.f - mean * mean + 1e-5f);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
+        const float4 sci = __ldg(reinterpret_cast<const float4*>(lnS + tig * 4 + i * 16));
+        const float4 ofi = __ldg(reinterpret_cast<const float4*>(lnO + tig * 4 + i * 16));
         auto f = [&](float x, float c, float o) { const float y = (x - mean) * inv * c + o; return ok ? tf32(fmaxf(0.f, (repeat * y) * divisor)) : 0.f; };
         reinterpret_cast<float4*>(X + (b * 8 + g) * LDX)[tig + i * 4] =
-            make_float4(f(v[b][i].x, sc[i].x, of[i].x), f(v[b][i].y, sc[i].y, of[i].y), f(v[b][i].z, sc[i].z, of[i].z), f(v[b][i].w, sc[i].w, of[i].w));
+            make_float4(f(v[b][i].x, sci.x, ofi.x), f(v[b][i].y, sci.y, ofi.y), f(v[b][i].z, sci.z, ofi.z), f(v[b][i].w, sci.w, ofi.w));
       }
     }
     __syncwarp();
@@ -319,7 +319,9 @@ inline bool ready() {
 // (a pair of 128 and an activation of 64 channels; under 128 tokens cuBLAS may split k, and rounds otherwise)
 inline bool on(bool p16, int C, int n) {
   const int cc = ccOf();
-  const bool archOk = cc == 120 || (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels());
+  const bool archOk = cc == 120 ||
+                      (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels()) ||
+                      (LF_EMB12_MODERN && cc >= 89 && cc != 120 && bf16Kernels());
   return LF_EMB12 && p16 && C == 128 && n >= 128 && archOk && ready();
 }
 inline void recycle(float* pair, const float* lnS, const float* lnO, const half* W, const float* left, const float* right, const int* res,
