@@ -2461,7 +2461,7 @@ inline bool m8Runnable() {
     // where m8n8k4 does not exist - so the m8 arm is not dispatchable whatever the card reports)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
     if (a.ptxVersion >= 75) return false;
-    return ccOf() < 75;
+    return ccOf() < 80;     // (a Turing card runs a Volta image as it is, m8n8k4 and that image's shared memory with it - CODEX)
   }();
   return on;
 }
