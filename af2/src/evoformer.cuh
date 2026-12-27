@@ -490,6 +490,7 @@ inline void msaQkvg16(const half* x, const half* w, half* y, size_t rows, int C,
 #endif
   ltGemm(x, w, y, true, rows, C, out, bias, false, 0.f);
 }
+#include "af2fp8gemm12host.cuh"
 inline void msaQkvg8(const f8m::F8* x, const f8m::W& w, half* y, size_t rows, int C, int out, const float* bias) {
 #if LF_AF2_QKVG90
   if (!LF_FP8_EMULATE && f8m::hasFp8() &&
@@ -2438,7 +2439,13 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     float* Y = direct ? nullptr : scratch<float>("fopm.Y", (size_t)Bi * L * 128);
     for (int i0 = 0; i0 < L; i0 += Bi) {
       int bi = std::min(Bi, L - i0);
-      if (f8) fp8GemmTN(LO, bi * O, Sp, down, r8, Sp, 0, l8 + (size_t)i0 * O * Sp, Sp, 0, Pm, LO, 0, 1, CUDA_R_16F);
+      if (f8) {
+#if LF_AF2_FP8GEMM12
+        if (!LF_FP8_EMULATE && af2fp8gemm12::runOpmF16(bi * O, LO, Sp, down, l8 + (size_t)i0 * O * Sp, r8, Pm)) {
+        } else
+#endif
+        fp8GemmTN(LO, bi * O, Sp, down, r8, Sp, 0, l8 + (size_t)i0 * O * Sp, Sp, 0, Pm, LO, 0, 1, CUDA_R_16F);
+      }
       else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, L * O, bi * O, rowsN, &down, rt, CUDA_R_16F, L * O, lt + (size_t)i0 * O,
                            CUDA_R_16F, L * O, &zero, Pm, CUDA_R_16F, L * O, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       if (direct) {
@@ -2774,7 +2781,12 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
 #else
       constexpr bool adaFuseTin = false;
 #endif
-      if (outgoing && !adaFuseTin) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
+      const bool ab = outgoing && !adaFuseTin;
+#if LF_AF2_FP8GEMM12
+      if (!LF_FP8_EMULATE && af2fp8gemm12::runTriBf16(np8, cs8, C, 1.f, ab ? a8 : b8, ab ? b8 : a8, pb)) {
+      } else
+#endif
+      if (ab) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
       if (adaFuseTin) {
