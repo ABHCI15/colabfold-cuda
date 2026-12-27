@@ -503,10 +503,10 @@ rowFlashAdaK(const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8, const uin
       uint32_t pa[MT][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        // (the maximum taken off first, then the 8: from 8,192 on half(mx - 8) is mx again and the largest weight came out 2^16 instead of 2^8)
+        // (the maximum taken off first, then the 8: half(mx - 8) loses the 8, or doubles it, once half steps by 16: a weight then came out 2^16, not 2^8)
         const __half2 h8 = __float2half2_rn(8.f), hn0 = __float2half2_rn(mx[mt][0]), hn1 = __float2half2_rn(mx[mt][1]);
         auto e = [&](int nt, int hr) {
-          __half2 d = __hsub2(__hsub2(*reinterpret_cast<__half2*>(&sh[mt][nt][hr]), hr ? hn1 : hn0), h8);
+          __half2 d = __hadd2(__hsub2(*reinterpret_cast<__half2*>(&sh[mt][nt][hr]), hr ? hn1 : hn0), h8);
           return e4m3x2_h(ex2h2(*reinterpret_cast<uint32_t*>(&d)));
         };
         pa[mt][0] = e(4 * t, 0)     | (e(4 * t + 1, 0) << 16);
@@ -867,7 +867,7 @@ colFlashAdaK(const uint8_t* colPack, uint8_t* O8, int L, int N, unsigned* ovf) {
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
         auto e = [&](int nt, int hr) {
-          __half2 d = __hsub2(__hsub2(*reinterpret_cast<__half2*>(&sh[nt][hr]), hr ? hn1 : hn0), h8);
+          __half2 d = __hadd2(__hsub2(*reinterpret_cast<__half2*>(&sh[nt][hr]), hr ? hn1 : hn0), h8);
           return e4m3x2_h(ex2h2(*reinterpret_cast<uint32_t*>(&d)));
         };
         uint32_t pa[4];
