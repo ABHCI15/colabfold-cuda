@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         int n, int heads, float scale, const float* qBias, size_t rowsTotal, unsigned* pvOvf) {
 #if FG2R48L2_DEV
-  if constexpr (PACK && __CUDA_ARCH__ != 1200) return;      // (launched on sm_120 only)
+  if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_89 only)
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   constexpr int KV_CHUNKS = (PACK ? 2 : 1) * BK * 6;
@@ -525,11 +525,12 @@ bool ready(int cc) {
 }
 
 #if LF_TOK_PACK12
-bool readyPack() {
+bool readyPack(int cc) {
   bool ok = true;
   auto one = [&](auto* f) {
     cudaFuncAttributes a{};
-    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess &&
+         (cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120) &&
          cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
   };
   one(fg2r48K<uint8_t, false, true>); one(fg2r48K<uint8_t, true, true>); one(fg2r48K<half, false, true>); one(fg2r48K<half, true, true>);

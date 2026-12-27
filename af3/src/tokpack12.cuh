@@ -8,6 +8,9 @@
 #ifndef LF_TOK_PACK12
 #define LF_TOK_PACK12 1
 #endif
+#ifndef LF_TOK_PACK_SM89
+#define LF_TOK_PACK_SM89 1
+#endif
 #if LF_TOK_PACK12
 namespace tokpack12 {
 constexpr int D = 48, BK = 48, WARPS = 8, KV = BK * D * 2, STAGE = 4 * KV, BIAS = WARPS * 16 * BK * 2, SMEM = 2 * STAGE + BIAS;
@@ -19,7 +22,7 @@ __device__ __forceinline__ int off(int row, int c8) { return row * 96 + ((c8 ^ (
 template <bool OUT8>
 __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int T = (n + 15) >> 4, units = rows * heads, first = blockIdx.x * WARPS, u0 = first / T;
@@ -205,13 +208,15 @@ inline int blocksFor(int n, size_t units) { return (int)(((size_t)((n + 15) / 16
 // taken where it needs fewer waves than flashGridHalf's four- and eight-warp blocks (tokWide12), all two an SM; a block spans two pairs at most from
 // 113 queries. The first call outside a graph capture asks for the kernel (a binary without sm_120 code holds an empty one)
 template <bool OUT8> bool use(int n, int stride, size_t units) {
+  const int cc = ccOf();
   const size_t sms = gemm16Sms();
-  if (ccOf() != 120 || sms >= 114 || n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
+  if (!((cc == 120 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150)) || n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
   static LF_TLS int ok = -1;
   if (ok < 0) {
     if (capturingNow()) return false;
     cudaFuncAttributes a{};
-    ok = cudaFuncGetAttributes(&a, packK<OUT8>) == cudaSuccess && a.ptxVersion >= 120;
+    ok = cudaFuncGetAttributes(&a, packK<OUT8>) == cudaSuccess &&
+         (cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120);
   }
   auto waves = [&](size_t blocks) { return (blocks + 2 * sms - 1) / (2 * sms); };
   return ok > 0 && waves(blocksFor(n, units)) < waves((size_t)((n + 127) / 128) * units);

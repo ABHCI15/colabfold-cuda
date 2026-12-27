@@ -50,12 +50,15 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
 #ifndef LF_TOK_PACK12
 #define LF_TOK_PACK12 1       // (tokpack12.cuh)
 #endif
+#ifndef LF_TOK_PACK_SM89
+#define LF_TOK_PACK_SM89 1
+#endif
 #if LF_TOK_PACK12
 // the packed form (fg2r48K's PACK): one pair of K, V stages for each of two (head, sample) pairs, one bias stage: 48 KB, two blocks an SM
 constexpr size_t PACK_SMEM = 8 * KV_BYTES + (size_t)BQ * BK * 2;
 static_assert(2 * (PACK_SMEM + 1024) <= 100 << 10, "two blocks an SM");
 constexpr size_t packBlocks(int n, size_t pairs) { return ((size_t)((n + 31) / 32) * pairs + WARPS - 1) / WARPS; }      // (a block spans two pairs at most from 65 queries)
-bool readyPack();       // as ready(): sm_120 code and the shared memory; once, outside capture
+bool readyPack(int cc); // as ready(): sm_120 (or sm_89 if LF_TOK_PACK_SM89) code and the shared memory; once, outside capture
 template <class OT>
 void launchPack(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out, int n, int heads, float scale, const float* qBias,
                 size_t rows, unsigned* pvOvf, cudaStream_t stream);
