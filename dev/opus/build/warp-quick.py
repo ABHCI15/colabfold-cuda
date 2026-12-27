@@ -2191,7 +2191,10 @@ def diffusion_trim_host(c):
                 require(helper.rstrip().endswith("}"), f"Unexpected {key} helper")
                 src += helper
             late = block(c, "inline int dTrimLateT()", "\n}")
-            require("dTrimFxqLate()" in late and late.count("inline ") == 1,
+            # C313 moved late FXQ selection into dTrim16 and left dTrimLateT as its mask fallback.
+            require(c.count("inline int dTrimLateT()") == 1 and late.count("inline ") == 1
+                    and "dTrimLateT()" in trim and "dTrimFxqLate()" in (late + trim)
+                    and 'getenv("AF3_DTRIM16_LATE")' in late,
                     "Unexpected late FXQ selector")
         else:
             late = block(c, "inline int dTrimLateT()", "\n")
