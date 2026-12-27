@@ -66,10 +66,11 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
 }
 
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx) {
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf) {
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
+  gPvOvf = pvOvf;
   runGated8Impl<32>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
 }
 

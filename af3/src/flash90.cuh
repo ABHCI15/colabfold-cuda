@@ -2177,6 +2177,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool sgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
 #endif
           const int okind = std::is_same_v<OT, half> ? 1 : (std::is_same_v<OT, __nv_bfloat16> ? 2 : 0);
+#if LF_FLASH90_GATED_HACC
+          unsigned* sgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+          sgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+          if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) sgOvf = pvOvfDev();
+#endif
+          if (p.approx && pv8ApproxOn() && sgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+            PV_HACC_USED = true;
+#endif
+            if (launchShortGated32HaccTU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                         n, heads, r, scale, ors, ops, 1.f, sgOvf, sms, STREAM, sgPdl3)) continue;
+          }
+#endif
           if (launchShortGated32TU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
                                    n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
         }
@@ -2189,6 +2204,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool mgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
 #endif
           const int okind = std::is_same_v<OT, half> ? 1 : (std::is_same_v<OT, __nv_bfloat16> ? 2 : 0);
+#if LF_FLASH90_GATED_HACC
+          unsigned* mgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+          mgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+          if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) mgOvf = pvOvfDev();
+#endif
+          if (p.approx && pv8ApproxOn() && mgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+            PV_HACC_USED = true;
+#endif
+            if (launchMedGated32HaccTU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                       n, heads, r, scale, ors, ops, 1.f, mgOvf, sms, STREAM, mgPdl3)) continue;
+          }
+#endif
           if (launchMedGated32TU(true, okind, qkvg + at * rowS, bias, stride, out + at * ors,
                                  n, heads, r, scale, ors, ops, 1.f, sms, STREAM, mgPdl3)) continue;
         }
@@ -2271,6 +2301,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool sgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
 #endif
           const int okind = std::is_same_v<OT, half> ? 1 : 2;
+#if LF_FLASH90_GATED_HACC
+          unsigned* sgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+          sgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+          if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) sgOvf = pvOvfDev();
+#endif
+          if (p.approx && pv8ApproxOn() && sgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+            PV_HACC_USED = true;
+#endif
+            if (launchShortGated32HaccTU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                         n, heads, r, scale, ors, ops, 1.f, sgOvf, sms, STREAM, sgPdl3)) continue;
+          }
+#endif
           if (launchShortGated32TU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
                                    n, heads, r, scale, ors, ops, 1.f, sms, STREAM, sgPdl3)) continue;
         }
@@ -2284,6 +2329,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool mgPdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
 #endif
           const int okind = std::is_same_v<OT, half> ? 1 : 2;
+#if LF_FLASH90_GATED_HACC
+          unsigned* mgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+          mgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+          if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) mgOvf = pvOvfDev();
+#endif
+          if (p.approx && pv8ApproxOn() && mgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+            PV_HACC_USED = true;
+#endif
+            if (launchMedGated32HaccTU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
+                                       n, heads, r, scale, ors, ops, 1.f, mgOvf, sms, STREAM, mgPdl3)) continue;
+          }
+#endif
           if (launchMedGated32TU(false, okind, qkvg + at * rowS, bias, stride, out + at * ors,
                                  n, heads, r, scale, ors, ops, 1.f, sms, STREAM, mgPdl3)) continue;
         }
@@ -2743,15 +2803,49 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
       }
 #if LF_FLASH90_GATED_SHORT
       if (rb && sms >= 114 && n >= 129 && n <= 256 && !GATE_OUT.kvPack) {
+        const bool g8Pdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#if LF_FLASH90_GATED_HACC
+        unsigned* sgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+        sgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+        if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) sgOvf = pvOvfDev();
+#endif
+        if (p.approx && pv8ApproxOn() && sgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+          PV_HACC_USED = true;
+#endif
+          if (launchShortGated32HaccTU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
+                                       n, heads, r, scale, ors, ops, outSc, sgOvf, sms, STREAM, g8Pdl3))
+            continue;
+        }
+#endif
         if (launchShortGated32TU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
-                                 n, heads, r, scale, ors, ops, outSc, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0))
+                                 n, heads, r, scale, ors, ops, outSc, sms, STREAM, g8Pdl3))
           continue;
       }
 #endif
 #if LF_FLASH90_GATED_MED
       if (rb && sms >= 114 && n >= 257 && n <= 512 && !GATE_OUT.kvPack) {
+        const bool g8Pdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#if LF_FLASH90_GATED_HACC
+        unsigned* mgOvf = nullptr;
+#ifdef LF_D32_PVOVF
+        mgOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+        if (p.approx && pv8ApproxOn() && !PV_HACC_OFF && !PV_HACC_HOLD) mgOvf = pvOvfDev();
+#endif
+        if (p.approx && pv8ApproxOn() && mgOvf != nullptr) {
+#if !defined(LF_D32_PVOVF) && !defined(LF_FLASH90_TU)
+          PV_HACC_USED = true;
+#endif
+          if (launchMedGated32HaccTU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
+                                     n, heads, r, scale, ors, ops, outSc, mgOvf, sms, STREAM, g8Pdl3))
+            continue;
+        }
+#endif
         if (launchMedGated32TU(true, 0, qkvg + at * n * 4 * W, bias, stride, out + at * ors,
-                               n, heads, r, scale, ors, ops, outSc, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0))
+                               n, heads, r, scale, ors, ops, outSc, sms, STREAM, g8Pdl3))
           continue;
       }
 #endif
@@ -2951,7 +3045,7 @@ void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx);
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                      size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 
@@ -2964,11 +3058,11 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 #if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
   PV8_APPROX = lfmath::allowApprox();
 #else
-  PV8_APPROX = (!GATE_OUT.k8 && n >= 288 && n < STREAM_MIN16) ? lfmath::allowApprox() : ap;
+  PV8_APPROX = ((!GATE_OUT.k8 && n >= 288 && n < STREAM_MIN16) || (LF_FLASH90_GATED_HACC && n >= 129 && n <= 512)) ? lfmath::allowApprox() : ap;
 #endif
   if constexpr (D == 32) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
-    if (ovf && ((LF_FLASH90_NOGATE_SHORT && n >= 129 && n <= 192) || (n >= 193 && n <= 256) || (LF_FLASH90_NOGATE_MED && n >= 257 && n <= 320))) PV_HACC_USED = true;
+    if (ovf && ((LF_FLASH90_NOGATE_SHORT && n >= 129 && n <= 192) || (n >= 193 && n <= 256) || (LF_FLASH90_NOGATE_MED && n >= 257 && n <= 320) || (LF_FLASH90_GATED_HACC && lfmath::allowApprox() && n >= 129 && n <= 512))) PV_HACC_USED = true;
     tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, 0, 0, ovf);
   }
   else if constexpr (D == 16) {
@@ -3003,9 +3097,13 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
 #if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
   PV8_APPROX = lfmath::allowApprox();
 #else
-  PV8_APPROX = ap;
+  PV8_APPROX = (LF_FLASH90_GATED_HACC && n >= 129 && n <= 512) ? lfmath::allowApprox() : ap;
 #endif
-  if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
+  if constexpr (D == 32) {
+    unsigned* ovf = (LF_FLASH90_GATED_HACC && ap && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD && n >= 129 && n <= 512) ? pvOvfDev() : nullptr;
+    if (ovf) PV_HACC_USED = true;
+    tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap, ovf);
+  }
   else {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
