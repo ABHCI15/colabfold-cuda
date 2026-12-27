@@ -1740,11 +1740,28 @@ void templateEmbedding(Trunk& t, float* out) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
       int K = (int)M.meta(S + "featuresK");
       if (M.len(S + "featuresIdx") != allPairs * K) { fprintf(stderr, "%sfeatures: %zu entries, not %zu x %d\n", S.c_str(), M.len(S + "featuresIdx"), allPairs, K); lfExit(1); }
+#ifndef LF_TMPL_FEAT_CHUNK
+#define LF_TMPL_FEAT_CHUNK 1
+#endif
+#if LF_TMPL_FEAT_CHUNK
+      const size_t maxRows = (size_t(16) << 20) / (size_t)width;
+      const size_t perF = std::max<size_t>(1, std::min(pairs, maxRows >= 256 ? (maxRows & ~size_t(255)) : maxRows));
+      float* dense = scratch<float>("tmpl.features", perF * width);
+      for (size_t r0 = 0; r0 < pairs; r0 += perF) {
+        const size_t cur = std::min(perF, pairs - r0);
+        CK(cudaMemsetAsync(dense, 0, cur * width * 4, STREAM));
+        scatterRowsK<<<blocks(cur * K), 256, 0, STREAM>>>(Idev(S + "featuresIdx") + (hf + r0) * K,
+                                                          Fdev(S + "featuresVal") + (hf + r0) * K,
+                                                          dense, cur, K, width);
+        linear<float, float>(dense, act + r0 * Ct, cur, width, Ct, P + "aProjection", false, 1.f);
+      }
+#else
       float* dense = scratch<float>("tmpl.features", pairs * width);
       CK(cudaMemsetAsync(dense, 0, pairs * width * 4, STREAM));
       scatterRowsK<<<blocks(pairs * K), 256, 0, STREAM>>>(Idev(S + "featuresIdx") + hf * K, Fdev(S + "featuresVal") + hf * K, dense,
                                                          pairs, K, width);
       linear<float, float>(dense, act, pairs, width, Ct, P + "aProjection", false, 1.f);
+#endif
     } else {
       onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
