@@ -5,11 +5,24 @@
 // H100 SXM, 1,000 tokens: 256 channels -13%, 320 -7%, 384 -8%, 448 -5% (8-bit keys packed for the attention). Four warpgroups were level
 // at 256 to 384 channels and slower above. (ginw90_tu.cu's: after ginw90.cuh.)
 #pragma once
+#ifndef LF_GINW90_COEFF_SMEM
+#define LF_GINW90_COEFF_SMEM 1
+#endif
+
 namespace ginw90 {
 template <int C, int NW> struct LayMany {
   static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1), X = ROWS * CP, STG = NW * 2 * STG_BUF;
   static constexpr int NSL = (232448 - 256 - X - STG) / 16384 < 6 ? (232448 - 256 - X - STG) / 16384 : 6;
+#if LF_GINW90_COEFF_SMEM
+  // Cache the target widths without shrinking the weight ring; 448/512 channels lack room for all three FP32 vectors.
+  static constexpr bool CACHE_COEFF = NW == 3 && (C == 320 || C == 384);
+  static constexpr int COEFF_O = X + NSL * 16384 + STG + 256;
+  static constexpr int SMEM = COEFF_O + (CACHE_COEFF ? 3 * C * 4 : 0);
+  static_assert(!CACHE_COEFF || (COEFF_O > 232448 / 2 && SMEM <= 232448), "ginw90 coefficient cache: one CTA/SM");
+  static_assert(!CACHE_COEFF || (COEFF_O % 16 == 0 && (C % 4) == 0), "ginw90 coefficient cache: 16B alignment");
+#else
   static constexpr int SMEM = X + NSL * 16384 + STG + 256;
+#endif
 };
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 template <int OA, int OB>
@@ -65,6 +78,19 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int t64 = PACK ? p.n * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
   const int nIter = tiles > (int)blockIdx.x ? (tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
+#if LF_GINW90_COEFF_SMEM
+  float* const sCoeff = reinterpret_cast<float*>(smem + LayMany<C, NW>::COEFF_O);
+  if constexpr (LayMany<C, NW>::CACHE_COEFF) {
+    // Immutable model coefficients, published by the existing CTA barrier below; no prescaling or rounding.
+    if (nIter > 0) {
+      for (int ch = tid; ch < C; ch += LayMany<C, NW>::NTH) {
+        sCoeff[ch] = p.gamma[ch];
+        sCoeff[C + ch] = p.beta[ch];
+        if (p.qb) sCoeff[2 * C + ch] = p.qb[ch];
+      }
+    }
+  }
+#endif
   if (tid == 0) {
     for (int s = 0; s < NSL; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NW); }
     fence_barrier_init();
@@ -158,10 +184,17 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl) {
           const int ch = sl * 64 + (slane << 3);
+#if LF_GINW90_COEFF_SMEM
+          const float4 g0 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch));
+          const float4 g1 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch + 4));
+          const float4 b0 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch) : __ldg(reinterpret_cast<const float4*>(p.beta + ch));
+          const float4 b1 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.beta + ch + 4));
+#else
           const float4 g0 = __ldg(reinterpret_cast<const float4*>(p.gamma + ch));
           const float4 g1 = __ldg(reinterpret_cast<const float4*>(p.gamma + ch + 4));
           const float4 b0 = __ldg(reinterpret_cast<const float4*>(p.beta + ch));
           const float4 b1 = __ldg(reinterpret_cast<const float4*>(p.beta + ch + 4));
+#endif
           const uint32_t w0 = cvt_e4x2(fmaf(fmaf(bflo(raw[sl].x), r, nmr), g0.x, b0.x) * 16.f, fmaf(fmaf(bfhi(raw[sl].x), r, nmr), g0.y, b0.y) * 16.f) |
                               (cvt_e4x2(fmaf(fmaf(bflo(raw[sl].y), r, nmr), g0.z, b0.z) * 16.f, fmaf(fmaf(bfhi(raw[sl].y), r, nmr), g0.w, b0.w) * 16.f) << 16);
           const uint32_t w1 = cvt_e4x2(fmaf(fmaf(bflo(raw[sl].z), r, nmr), g1.x, b1.x) * 16.f, fmaf(fmaf(bfhi(raw[sl].z), r, nmr), g1.y, b1.y) * 16.f) |
@@ -220,7 +253,11 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             const int cc = 8 * h + c;
             float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
             if (gate) {
+#if LF_GINW90_COEFF_SMEM
+              const float4 bv = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + 2 * C + loc0 + 8 * c + 4 * q) : __ldg(reinterpret_cast<const float4*>(p.qb + loc0 + 8 * c + 4 * q));
+#else
               const float4 bv = __ldg(reinterpret_cast<const float4*>(p.qb + loc0 + 8 * c + 4 * q));
+#endif
               b0 = bv.x * 16.f; b1 = bv.y * 16.f; b2 = bv.z * 16.f; b3 = bv.w * 16.f;
             }
             const uint32_t eA0 = cvt_e4x2(fmaf(acc[4 * cc], sc, b0), fmaf(acc[4 * cc + 1], sc, b1));
@@ -245,7 +282,11 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             const int cc = 8 * h + c;
             float b0 = 0.f, b1 = 0.f;
             if (gate) {
+#if LF_GINW90_COEFF_SMEM
+              const float2 bv = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float2*>(sCoeff + 2 * C + loc0 + 8 * c + 2 * q) : __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
+#else
               const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
+#endif
               b0 = bv.x; b1 = bv.y;
             }
             o[h][2 * c] = pack_h2(fmaf(acc[4 * cc], invV, b0), fmaf(acc[4 * cc + 1], invV, b1));
