@@ -44,7 +44,7 @@ named=(${ports[@]+"${ports[@]}"}); ports=()
 for a in ${named[@]+"${named[@]}"}; do case " ${ports[*]-} " in *" $a "*) ;; *) ports+=("$a") ;; esac; done
 arch_list=()
 if [ -n "$archs" ]; then
-  read -r -a arch_list <<< "$archs"
+  read -r -a arch_list <<< "${archs//$'\n'/ }"
   [ ${#arch_list[@]} -gt 0 ] || { echo "--archs= takes compute capabilities like \"75 80 90\", not '$archs'" >&2; exit 1; }
   for a in "${arch_list[@]}"; do
     case "${a%a}" in *[!0-9]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
