@@ -4631,7 +4631,11 @@ inline bool ada384On(int C) {
 }
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
-                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
+                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
+#if LF_GT3_TIN8
+                       , const std::string& nextB = ""
+#endif
+                       ) {
   if (M.flag("trunk.dialect.parallelPairformer")) {
     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
     parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
@@ -4658,13 +4662,74 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
       TRANS_HEADS.out = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, nullptr, -1, 3);
     };
   }
+#if LF_GT3_TIN8
+  std::string nextOutPre = nextB.empty() ? std::string() : (nextB + ".triangleMultiplicationOutgoing");
+  float* preLnhPl = nullptr;
+  std::function<void(gout90::FuseTin8&)> armLnh;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!nextOutPre.empty() && !isDeadSingleAttention(B)) {
+      static const int stEagerEnv = -1;
+      const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? !stEagerEnv : !ST_EAGER_LOOP);
+      const size_t plBytes = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4;
+      const bool canFork = (plBytes < SHARED_MIN) ||
+                           (!TIGHT_STACK && lnhTinWanted(C, extraBias, B) && M.meta(B + ".singleAttention.dimension") == 24);
+      if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
+          canFork && lnhTinWanted(C, extraBias, B)) {
+        armLnh = [&, B](gout90::FuseTin8& ft) {
+          const uint4* w = tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
+          if (!w) return;
+          tin90::lnhFlushDeferred();
+          float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3);
+          const size_t pairs = (size_t)n * n;
+          const bool useSt90Tin = st90Eligible(PAIR16, n, C, (int)M.meta(B + ".singleAttention.heads"),
+                                               (int)M.meta(B + ".singleAttention.dimension"), seqMask);
+          ft.lnhW = w;
+          ft.lnhOut = useSt90Tin ? nullptr : pl;
+          ft.lnhOut16 = useSt90Tin ? reinterpret_cast<half*>(pl) : nullptr;
+          ft.lnhStride = (long long)(useSt90Tin ? ((pairs + 7) & ~size_t(7)) : ((pairs + 3) & ~size_t(3)));
+          ft.beforeLaunch = []() { tin90::lnhFlushDeferred(); singleTrackJoin(); };
+          preLnhPl = pl;
+        };
+      }
+    }
+  }
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C), nextOutPre, armLnh);
+  if (heads12) TRANS_HEADS.arm = nullptr;
+  if (gout90::FUSE_TIN8.lnhDone && preLnhPl) {
+    gout90::FUSE_TIN8.lnhDone = false;
+    auto forkRest = [=](float* pl) {
+      CK(cudaEventRecord(stEvent(0), STREAM));
+      {
+        Side side(stEvent(0), stEvent(1));
+        SCRATCH_NS = "@side";
+        singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+        SCRATCH_NS = nullptr;
+        side.join(false);
+      }
+      ST_PENDING = true;
+    };
+    const int dMode = tin90::stDeferMode(true, n);
+    if (dMode > 0) {
+      tin90::LNH.deferredFork = [=]() { forkRest(preLnhPl); };
+      tin90::LNH.deferMode = dMode;
+    } else {
+      forkRest(preLnhPl);
+    }
+    return;
+  }
+#else
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
   if (heads12) TRANS_HEADS.arm = nullptr;
+#endif
   scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
   if (heads12 && TRANS_HEADS.made) { fprintf(stderr, "a transition's pair logits were made and not read\n"); lfExit(1); }
 }
 template <class T>
-void pairformerBlock(Trunk& t, int k) {
+void pairformerBlock(Trunk& t, int k
+#if LF_GT3_TIN8
+                     , const std::string& nextB = ""
+#endif
+                     ) {
   if (sharded(t)) {        // several GPUs: this rank's slab
     const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
     sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
@@ -4672,7 +4737,11 @@ void pairformerBlock(Trunk& t, int k) {
     return;
   }
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
-                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
+                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide
+#if LF_GT3_TIN8
+                       , nullptr, nextB
+#endif
+                       );
 }
 
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
@@ -5135,12 +5204,27 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #if LF_ADA384_ON
   ada384::loopStart();
   for (; k < blocks_; ++k) {
-    if (k + 1 < blocks_ && !sharded(t)) ada384::NEXT_B = "trunk.pairformerBlocks." + std::to_string(k + 1);
+    const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+    if (!nextB.empty()) ada384::NEXT_B = nextB;
+#if LF_GT3_TIN8
+    pairformerBlock<T>(t, k, nextB);
+#else
     pairformerBlock<T>(t, k);
+#endif
   }
   ada384::loopStart();
 #else
-  for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  for (; k < blocks_; ++k) {
+#if LF_GT3_TIN8
+    const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+    pairformerBlock<T>(t, k, nextB);
+#else
+    pairformerBlock<T>(t, k);
+#endif
+  }
+#endif
+#if LF_GT3_TIN8
+  gout90::FUSE_TIN8 = {};
 #endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
@@ -5148,7 +5232,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
+#if LF_GT3_TIN8
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384.", "gt." });
+#else
   if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
+#endif
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }

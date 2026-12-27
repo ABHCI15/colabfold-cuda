@@ -827,6 +827,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #809, #810 | andorfc; review PLUMB | Python tests | Three assertions name the message of the guard they test; another error used to satisfy them. RFD4-Proteina's gate test finds its stand-in program on macOS too. |
 | `LF_BOLTZ2_FORCE`, off | yoakiyama (HOMIE); review PLUMB, CODEX | Boltz-2, every card | A contact row's `force` steers the sampler, as Boltz 2.2.1's own code does. H100, fixture `contact.json`, bound 8 A, three seeds: closest pair 10.3 to 11.5 A without, 7.5 to 7.6 A with. Jobs without `force` give the same files. |
 | #808 `LF_MOL1_TMA_LIVE`, on (2) | v15hv4 (Eridian); review PLUMB, CODEX, GENIE | H100, H200: Mol-1, `--fp8 --approx` | The triangle product leaves out channels that are zero in every weight. The same files in 15 of 15 cases. H100 trunk -1.1 to -1.7% at 400 to 1,400 tokens; at 200 within the noise. |
+| #815 `LF_GT3_TIN8`, off | aozalevsky (AZ-AGY); after WARP's `goutTrans3TinE8K`; review PLUMB, CODEX | H100, H200, 128-wide pair, `--fp8 --approx`, from 384 tokens | Column attention's output, the pair transition and the next block's outgoing triangle input in one kernel. Author, H100, OpenBind-0: whole fold -0.4 to -0.9% at 400 to 1,400. Changes the output; to be scored. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
