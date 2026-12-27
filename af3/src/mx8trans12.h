@@ -15,6 +15,9 @@
 #ifndef LF_MXFP8_TRANS_HEADS
 #define LF_MXFP8_TRANS_HEADS 1      // the kernel writes the single track's pair logits too, as the f16 one (LF_TRANS_HEADS); 0: lnHeadsK reads the pair again
 #endif
+#ifndef LF_MX8TR_WAVES
+#define LF_MX8TR_WAVES 1            // under 114 SMs a launch of over one block an SM and under a wave goes as one block an SM; 0: always 2 x 8 warps an SM
+#endif
 #if LF_MXFP8_TRANS_SM12
 #include <cstdint>
 #include <cstddef>
