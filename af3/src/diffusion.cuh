@@ -4387,6 +4387,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const uint8_t* vtBlk = nullptr; float vtBlkScale = 0.f; bool vtMustRun = false;      // (=3: this block's V^T e4m3, for tok90)
     const uint8_t* qkBlk = nullptr; bool qkMustRun = false;                              // (=6: this block's e4m3 Q / K, for tok90)
     const uint8_t* g8Blk = nullptr; bool g8MustRun = false;                              // (#815: this block's u8 sigmoid(gate), for tok90)
+    const uint8_t* q8Blk = nullptr; bool q8MustRun = false;                              // (#1129: 16a2 diffusion E4M3 Q at x4, for tok90)
     int qkvg8Mode = 0;
     if constexpr (std::is_same_v<T, half>) {
       static int af3OwnQ8 = -1;
@@ -4815,6 +4816,35 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             // form: 128 tiles of 192x192 against 96 of 192x256, a quarter less work on the busiest SM for the same
             // round. The same kernels AF3_192X256=0 selects there, same bytes. AF3_192_ONE=0: the 192x256 form as before.
             static const bool one192 = !(getenv("AF3_192_ONE") && !atoi(getenv("AF3_192_ONE")));
+            // (#1129, credit @bio-rat) 16a2 diffusion read-once Q8 (E4M3 x4) + G8 (u8 sigmoid) on top of B8 (--approx=2 only, L>=641 / QT>=11).
+            static const bool diff16Qg8Env = !(getenv("AF3_DIFF16_QG8") && !atoi(getenv("AF3_DIFF16_QG8")));
+            static const int tok5s2qOn = getenv("AF3_TOK_5S2Q") ? atoi(getenv("AF3_TOK_5S2Q")) : 1;
+            static const int tok5s2q800On = getenv("AF3_TOK_5S2Q_800") ? atoi(getenv("AF3_TOK_5S2Q_800")) : 2;
+            static const int tok5s2qGenOn = getenv("AF3_TOK_5S2Q_GEN") ? atoi(getenv("AF3_TOK_5S2Q_GEN")) : 1;
+            static const int tok468On = getenv("AF3_TOK_468") ? atoi(getenv("AF3_TOK_468")) : 1;
+            static const int tok468Qt1112On = getenv("AF3_TOK_468_QT1112") ? atoi(getenv("AF3_TOK_468_QT1112")) : 1;
+            static const int tok5s3q16On = getenv("AF3_TOK_5S3Q") ? atoi(getenv("AF3_TOK_5S3Q")) : 1;
+            static const int tok469_16On = getenv("AF3_TOK_469") ? atoi(getenv("AF3_TOK_469")) : 1;
+            static const bool tok5s3q16GenOn = !(getenv("AF3_TOK_5S3Q16_GEN") && !atoi(getenv("AF3_TOK_5S3Q16_GEN")));
+            const int qtDiff = (n + 63) / 64, lastDiff = n - (qtDiff - 1) * 64;
+            const bool tokTakes16Qg8 =
+                (tok468On > 0 && tok468Qt1112On > 0 && tok5s2qOn > 0 && (qtDiff == 11 || qtDiff == 12) && sms >= 128) ||
+                (tok5s2qOn > 0 && sms >= 128 && (qtDiff == 16 || (tok5s2q800On >= 2 && qtDiff == 13) || (tok5s2qGenOn > 0 && (qtDiff == 14 || qtDiff == 15 || ((qtDiff == 11 || qtDiff == 12) && lastDiff <= 48))))) ||
+                (tok469_16On > 0 && tok5s3q16On > 0 && qtDiff == 19 && sms >= 132) ||
+                (tok5s3q16On > 0 && qtDiff >= 20 && qtDiff <= 22 && (lastDiff > 48 || tok5s3q16GenOn) && sms >= 128);
+            const bool can16Qg8Base = diff16Qg8Env && tokTakes16Qg8 && !fp8TriHopper() && lfmath::allowApprox2() &&
+                tokV256 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shardedQ && !tok && !qkvOnly && !kqNorm &&
+                NS == 5 && heads == 16 && D == 48 && MASK_ALL_ONES && !useO8 &&
+                b < (int)tc.bias8.size() && tc.bias8[b] != nullptr &&
+                tc.stride8 >= tc.stride && (tc.stride8 & 63) == 0 &&
+                tk90::tok16B8Env() && tk90::tokH2EpiOn();
+            uint8_t *q8p = nullptr, *g8p = nullptr;
+            bool didQg8 = false;
+            if (can16Qg8Base) {
+              const size_t sz = std::max(prows, grows) * (size_t)Wd;
+              q8p = scratch<uint8_t>("dt.q8_16", sz); zeroOnce(q8p, sz);
+              g8p = scratch<uint8_t>("dt.g8_16", sz); zeroOnce(g8p, sz);
+            }
             if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2 && !(one192 && qkv192_3wg && w192 == 1))
               dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             else if (p32 && qkv192_3wg && sms >= 132 && w192 <= (af3W192Three() ? 3 : 2) && w192 < w256) {
@@ -4823,11 +4853,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               else
                 dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             } else if (p32 && ws192x256 && sms >= 132 && w192x256 > 1 && 3 * w192x256 <= 2 * w256)
-              dgemm90::launchF16Tile192x256WsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
+              dgemm90::launchF16Tile192x256WsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows, q8p, g8p, &didQg8);
             else if (p32 && hyb1000 && sms >= 132 && w256 >= 4 && hybW >= 1 && hybW * 12 <= sms && m192 > hybW)
-              dgemm90::launchF16TileHyb192_256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, hybW, m192 - hybW, liveRows);
+              dgemm90::launchF16TileHyb192_256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, hybW, m192 - hybW, liveRows, q8p, g8p, &didQg8);
             else
-              dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32, liveRows);
+              dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32, liveRows, q8p, g8p, &didQg8);
+            if (didQg8) { q8Blk = q8p; q8MustRun = true; g8Blk = g8p; g8MustRun = true; }
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)
@@ -4881,6 +4912,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tk90::TOK90_BIAS8 = (!shardedQ && b < (int)tc.bias8.size()) ? tc.bias8[b] : nullptr;
       tk90::TOK90_BIAS8_STRIDE = tk90::TOK90_BIAS8 ? tc.stride8 : 0;
       tk90::TOK90_G8 = g8Blk; tk90::TOK90_G8_RAN = false;
+      tk90::TOK90_Q8 = q8Blk; tk90::TOK90_Q8_RAN = false;
       o8 = nullptr;
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -4910,9 +4942,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tk90::TOK90_QK8 = nullptr;
       tk90::TOK90_BIAS8 = nullptr; tk90::TOK90_BIAS8_STRIDE = 0;
       tk90::TOK90_G8 = nullptr;
+      tk90::TOK90_Q8 = nullptr;
       if (qkMustRun && !tk90::TOK90_QK8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 Q / K it was given (AF3_QKVG8=6, AF3_QK8_EXPAND=0)\n"); lfExit(1); }
       if (vtMustRun && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 V^T it was given (AF3_QKVG8=3)\n"); lfExit(1); }
       if (g8MustRun && !tk90::TOK90_G8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the u8 gate it was given (AF3_TOK_G8)\n"); lfExit(1); }
+      if (q8MustRun && !tk90::TOK90_Q8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 Q it was given (AF3_DIFF16_QG8)\n"); lfExit(1); }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();

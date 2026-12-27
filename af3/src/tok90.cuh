@@ -53,6 +53,10 @@ struct R2TailParams : Params {
   CUtensorMap mqT;           // qkvg f16 box {16, 16, 1}, 32B swizzle (512 B)
   CUtensorMap mbT;           // bias f16 box {16, 64, 1}, 32B swizzle (2,048 B)
 };
+struct ParamsQg8 : Params {
+  CUtensorMap mq8;           // (#1129: 16a2 diffusion E4M3 Q8 SW_NONE {48, 64, 1 or 5})
+};
+static_assert(offsetof(ParamsQg8, mq8) == 640, "tk90::ParamsQg8 flat ABI");
 using SixWgParams = Params;
 // ---- #1119b LayR4_128E8: 128-CTA 3-WG 1-wave L=200 (193..208) 8a2 E8+QK8+B8+G8+S192 with merged 80-key stage 2 ----
 template <bool B8>
@@ -103,6 +107,9 @@ inline LF_TLS int TOK90_BIAS8_STRIDE = 0;
 // (#815: level-2 1-byte u8 round_even(255 * sigmoid(gate)) [samples][n][768], read by tok90_{7wg600,6wg2q,5s3q}_pv8tK)
 inline LF_TLS const uint8_t* TOK90_G8 = nullptr;
 inline LF_TLS bool TOK90_G8_RAN = false;
+// (#1129, credit @bio-rat: 16a2 diffusion read-once E4M3 Q at x4 [samples][n][768], paired with TOK90_G8)
+inline LF_TLS const uint8_t* TOK90_Q8 = nullptr;
+inline LF_TLS bool TOK90_Q8_RAN = false;
 inline int tokDeviceSms();
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
@@ -185,6 +192,11 @@ FL90_DEVI uint16_t tokPackE8H2(__half2 y) {
   uint16_t e;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(asU32(y)));
   return e;
+}
+FL90_DEVI uint32_t tokUnpackE8H2(uint16_t e) {
+  uint32_t h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h) : "h"(e));
+  return h;
 }
 FL90_DEVI uint32_t tokDecB8_2(uint32_t r, uint32_t sel) {
   uint32_t v;
@@ -9067,8 +9079,8 @@ struct Lay5s2qB8 {
 };
 static_assert(Lay5s2qB8::BYTES <= 232448, "Lay5s2qB8 smem");
 
-template <bool E8, int LAST_W, bool PV_HACC = true, int AP_MODE = 2, bool B8 = false>
-__global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ Params p) {
+template <bool E8, int LAST_W, bool PV_HACC = true, int AP_MODE = 2, bool B8 = false, bool QG8 = false>
+__global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ std::conditional_t<QG8, ParamsQg8, Params> p) {
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
@@ -9214,10 +9226,12 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         auto advK = [&]() __attribute__((always_inline)) { ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; } };
         if (isSpill) {
           const int baseH = (item - 128) * 4;
-          barExpect(qFull, 4 * KV_B);
+          barExpect(qFull, 4 * (QG8 ? (KV_B / 2) : KV_B));
 #pragma unroll
-          for (int j = 0; j < 4; ++j)
-            tma3(qg + (uint32_t)j * L::PLANE128, &p.mq, qFull, (baseH + j) * D, 12 * BQ, 4);
+          for (int j = 0; j < 4; ++j) {
+            if constexpr (QG8) tma3(qg + (uint32_t)j * L::PLANE128, &p.mq8, qFull, (baseH + j) * D, 12 * BQ, 4);
+            else               tma3(qg + (uint32_t)j * L::PLANE128, &p.mq,  qFull, (baseH + j) * D, 12 * BQ, 4);
+          }
           for (int t = 0; t < tiles; ++t) {
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
             barExpect(kvFull + ks, 4 * KV_B);
@@ -9243,20 +9257,26 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
             advK();
           }
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g0Full, 4 * KV_B);
+          barExpect(g0Full, 4 * (QG8 ? (KV_B / 2) : KV_B));
           const uint32_t gBase = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
 #pragma unroll
           for (int j = 0; j < 4; ++j)
-            tma3(gBase + (uint32_t)j * KV_B, &p.mg, g0Full, 3 * Wd + (baseH + j) * D, 12 * BQ, 4);
+            tma3(gBase + (uint32_t)j * KV_B, &p.mg, g0Full, QG8 ? ((baseH + j) * D) : (3 * Wd + (baseH + j) * D), 12 * BQ, 4);
         } else {
-          barExpect(qFull, (uint32_t)((5 + nB468) * KV_B));
+          barExpect(qFull, (uint32_t)((5 + nB468) * (QG8 ? (KV_B / 2) : KV_B)));
 #pragma unroll
           for (int w = 0; w < 5; ++w) {
             const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
             const int qw = (int)(e & 15u), s0 = (int)((e >> 6) & 7u), s1 = (int)((e >> 9) & 7u);
-            tma3(qg + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s0);
-            if (w < nB468)
-              tma3(qg + L::KV_SLOT + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s1);
+            if constexpr (QG8) {
+              tma3(qg + (uint32_t)w * L::PLANE128, &p.mq8, qFull, hReg * D, qw * BQ, s0);
+              if (w < nB468)
+                tma3(qg + L::KV_SLOT + (uint32_t)w * L::PLANE128, &p.mq8, qFull, hReg * D, qw * BQ, s1);
+            } else {
+              tma3(qg + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s0);
+              if (w < nB468)
+                tma3(qg + L::KV_SLOT + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s1);
+            }
           }
           for (int t = 0; t < tiles; ++t) {
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
@@ -9284,31 +9304,37 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
             advK();
           }
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g0Full, 5 * KV_B);
+          barExpect(g0Full, 5 * (QG8 ? (KV_B / 2) : KV_B));
           const uint32_t g0Base = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
 #pragma unroll
           for (int w = 0; w < 5; ++w) {
             const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
-            tma3(g0Base + (uint32_t)w * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, (int)(e & 15u) * BQ, (int)((e >> 6) & 7u));
+            tma3(g0Base + (uint32_t)w * KV_B, &p.mg, g0Full, QG8 ? (hReg * D) : (3 * Wd + hReg * D), (int)(e & 15u) * BQ, (int)((e >> 6) & 7u));
           }
           advK();
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g1Full, (uint32_t)(nB468 * KV_B));
+          barExpect(g1Full, (uint32_t)(nB468 * (QG8 ? (KV_B / 2) : KV_B)));
           const uint32_t g1Base = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
 #pragma unroll
           for (int w = 0; w < 3; ++w) {
             if (w < nB468) {
               const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
-              tma3(g1Base + (uint32_t)w * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, (int)(e & 15u) * BQ, (int)((e >> 9) & 7u));
+              tma3(g1Base + (uint32_t)w * KV_B, &p.mg, g1Full, QG8 ? (hReg * D) : (3 * Wd + hReg * D), (int)(e & 15u) * BQ, (int)((e >> 9) & 7u));
             }
           }
         }
         return;
       }
-      // 2 single {48,64,5} SW128 boxes for Q0 & Q1 (was 20 requests!)
-      barExpect(qFull, 2 * L::KV_TX);
-      tma3(qg,             &p.mq32, qFull, h * D, qt0 * BQ, 0);
-      tma3(qg + L::KV_SLOT,&p.mq32, qFull, h * D, qt1 * BQ, 0);
+      // 2 single {48,64,5} SW128 boxes for Q0 & Q1 (or SW_NONE UINT8 for QG8!)
+      if constexpr (QG8) {
+        barExpect(qFull, 2 * (L::KV_TX / 2));
+        tma3(qg,             &p.mq8, qFull, h * D, qt0 * BQ, 0);
+        tma3(qg + L::KV_SLOT,&p.mq8, qFull, h * D, qt1 * BQ, 0);
+      } else {
+        barExpect(qFull, 2 * L::KV_TX);
+        tma3(qg,             &p.mq32, qFull, h * D, qt0 * BQ, 0);
+        tma3(qg + L::KV_SLOT,&p.mq32, qFull, h * D, qt1 * BQ, 0);
+      }
 
       uint32_t bu = 0, ku = 0;
       int bs = 0; uint32_t bph = 0;
@@ -9364,15 +9390,15 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, 2 * Wd + h * D, t * BK, 0);
         advK();
       }
-      // GTMA: 2x {48,64,5} SW_NONE 30 KiB boxes into first two released 40 KiB KV slots (no future V!)
+      // GTMA: 2x {48,64,5} SW_NONE 30 KiB (15 KiB for QG8) boxes into first two released 40 KiB KV slots (no future V!)
       barWait(kvEmpty + ks, kph ^ 1u);
-      barExpect(g0Full, L::KV_TX);
-      tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g0Full, 3 * Wd + h * D, qt0 * BQ, 0);
+      barExpect(g0Full, QG8 ? (L::KV_TX / 2) : L::KV_TX);
+      tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g0Full, QG8 ? (h * D) : (3 * Wd + h * D), qt0 * BQ, 0);
       advK();
       if (hasQ1) {
         barWait(kvEmpty + ks, kph ^ 1u);
-        barExpect(g1Full, L::KV_TX);
-        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, 3 * Wd + h * D, qt1 * BQ, 0);
+        barExpect(g1Full, QG8 ? (L::KV_TX / 2) : L::KV_TX);
+        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, QG8 ? (h * D) : (3 * Wd + h * D), qt1 * BQ, 0);
       }
     }
     return;
@@ -9416,27 +9442,78 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   half* Ys = reinterpret_cast<half*>(qp0 + warp * 1536);
 
   barWait(qFull, 0);
-  auto scaleQ128 = [&](uint8_t* qp) __attribute__((always_inline)) {
+  if constexpr (QG8) {
     const int ltid = tid & 127;
+    auto decRaw128 = [&](uint8_t* qpDst, const uint2 (&raw)[3]) __attribute__((always_inline)) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      const int sec = ltid + 128 * j;
-      const int r = sec / 6, c = sec - r * 6;
-      const int pChunk = c ^ (r & 7);
-      uint4* ptr = reinterpret_cast<uint4*>(qp + r * 128 + (pChunk << 4));
-      uint4 v = *ptr;
-      uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+      for (int j = 0; j < 3; ++j) {
+        const int sec = ltid + 128 * j;
+        const int r = sec / 6, c = sec - r * 6;
+        const int pChunk = c ^ (r & 7);
+        const uint16_t e[4] = {
+          (uint16_t)(raw[j].x & 0xffffu), (uint16_t)(raw[j].x >> 16),
+          (uint16_t)(raw[j].y & 0xffffu), (uint16_t)(raw[j].y >> 16)
+        };
+        uint4 v;
+        uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        float2 f = __half22float2(asH2(u4[k]));
-        if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
-        u4[k] = pack2(f.x * qs, f.y * qs);
+        for (int k = 0; k < 4; ++k) {
+          float2 f = __half22float2(asH2(tokUnpackE8H2(e[k])));
+          f.x *= 0.25f; f.y *= 0.25f;
+          if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
+          u4[k] = pack2(f.x * qs, f.y * qs);
+        }
+        *reinterpret_cast<uint4*>(qpDst + r * 128 + (pChunk << 4)) = v;
       }
-      *ptr = v;
+    };
+    if constexpr (C468) {
+      uint2 raw0[3], raw1[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int sec = ltid + 128 * j, r = sec / 6, c = sec - r * 6;
+        raw0[j] = *reinterpret_cast<const uint2*>(qp0 + r * D + c * 8);
+        if (hasB468) raw1[j] = *reinterpret_cast<const uint2*>(qp1 + r * D + c * 8);
+      }
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      decRaw128(qp0, raw0);
+      if (hasB468) decRaw128(qp1, raw1);
+    } else {
+      const uint8_t* q8_0 = smem + L::Q_OFF + wg * (KV_B / 2);
+      const uint8_t* q8_1 = smem + L::Q_OFF + L::KV_SLOT + wg * (KV_B / 2);
+      uint2 raw0[3], raw1[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int sec = ltid + 128 * j, r = sec / 6, c = sec - r * 6;
+        raw0[j] = *reinterpret_cast<const uint2*>(q8_0 + r * D + c * 8);
+        raw1[j] = *reinterpret_cast<const uint2*>(q8_1 + r * D + c * 8);
+      }
+      asm volatile("barrier.cta.sync 14, 640;\n" ::: "memory");
+      decRaw128(qp0, raw0);
+      decRaw128(qp1, raw1);
     }
-  };
-  scaleQ128(qp0);
-  if (!C468 || hasB468) scaleQ128(qp1);
+  } else {
+    auto scaleQ128 = [&](uint8_t* qp) __attribute__((always_inline)) {
+      const int ltid = tid & 127;
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const int sec = ltid + 128 * j;
+        const int r = sec / 6, c = sec - r * 6;
+        const int pChunk = c ^ (r & 7);
+        uint4* ptr = reinterpret_cast<uint4*>(qp + r * 128 + (pChunk << 4));
+        uint4 v = *ptr;
+        uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float2 f = __half22float2(asH2(u4[k]));
+          if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
+          u4[k] = pack2(f.x * qs, f.y * qs);
+        }
+        *ptr = v;
+      }
+    };
+    scaleQ128(qp0);
+    if (!C468 || hasB468) scaleQ128(qp1);
+  }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   if constexpr (BS) asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
   else asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
@@ -9812,20 +9889,35 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n);
     const float invNum = (E8 ? p.e8 : 1.f) * ((S192 && !ONES) ? 256.f : 1.f);
     const float inv0 = invNum / l0, inv1 = invNum / l1;
+    if constexpr (QG8) {
+      const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
 #pragma unroll
-    for (int et = 0; et < 6; ++et) {
-      const int e = et * 8 + tig * 2;
-      const float2 a = __half22float2(*reinterpret_cast<const half2*>(Gs + ql * D + e));
-      const float2 b = __half22float2(*reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e));
-      float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
-      auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-      if constexpr (E8) {
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
-        continue;
+      for (int et = 0; et < 6; ++et) {
+        const int e = et * 8 + tig * 2;
+        const __half2 sA = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + ql * D + e));
+        const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
+        const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
+        const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
+        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    } else {
+#pragma unroll
+      for (int et = 0; et < 6; ++et) {
+        const int e = et * 8 + tig * 2;
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(Gs + ql * D + e));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e));
+        float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
+        auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+        if constexpr (E8) {
+          *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+          *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+          continue;
+        }
+        *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      }
     }
     __syncwarp();
     if constexpr (E8) {
@@ -9861,25 +9953,27 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       writeOut(sB468, qA468 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * KV_B), acc1, outP1, outO1, l0b, l1b);
     }
   } else if constexpr (BS) {
+    constexpr int G_WG_STRIDE = QG8 ? (KV_B / 2) : KV_B;
     if (tqA == 0) {
       barWait(g0Full, 0);
-      writeOut(sA, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sA * KV_B), acc0, outP0, outO0, l0a, l1a);
+      writeOut(sA, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sA * G_WG_STRIDE), acc0, outP0, outO0, l0a, l1a);
     } else if (hasQ1) {
       barWait(g1Full, 0);
-      writeOut(sA, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sA * KV_B), acc0, outP0, outO0, l0a, l1a);
+      writeOut(sA, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sA * G_WG_STRIDE), acc0, outP0, outO0, l0a, l1a);
     }
     if (tqB == 0) {
-      writeOut(sB, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sB * KV_B), acc1, outP1, outO1, l0b, l1b);
+      writeOut(sB, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sB * G_WG_STRIDE), acc1, outP1, outO1, l0b, l1b);
     } else if (hasQ1) {
       if (tqA == 0) barWait(g1Full, 0);
-      writeOut(sB, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sB * KV_B), acc1, outP1, outO1, l0b, l1b);
+      writeOut(sB, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sB * G_WG_STRIDE), acc1, outP1, outO1, l0b, l1b);
     }
   } else {
+    constexpr int G_WG_STRIDE = QG8 ? (KV_B / 2) : KV_B;
     barWait(g0Full, 0);
-    writeOut(sA, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sA * KV_B), acc0, outP0, outO0, l0a, l1a);
+    writeOut(sA, qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + sA * G_WG_STRIDE), acc0, outP0, outO0, l0a, l1a);
     if (hasQ1) {
       barWait(g1Full, 0);
-      writeOut(sB, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sB * KV_B), acc1, outP1, outO1, l0b, l1b);
+      writeOut(sB, qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + sB * G_WG_STRIDE), acc1, outP1, outO1, l0b, l1b);
     }
   }
 #endif
@@ -10623,7 +10717,7 @@ struct Lay5s3qB8 {
 };
 static_assert(Lay5s3qB8::BYTES <= 232448, "Lay5s3qB8 smem");
 
-template <bool E8, int LAST_W, bool PV_HACC = true, int AP_MODE = 2, bool B8 = false>
+template <bool E8, int LAST_W, bool PV_HACC = true, int AP_MODE = 2, bool B8 = false, bool QG8 = false>
 __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_constant__ Params p) {
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
@@ -10694,16 +10788,24 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if ((tid & 127) == 0) {
       const uint32_t qg = su(smem) + L::Q_OFF;
-      barExpect(qFull, (uint32_t)(nq * L::KV_TX));
-      auto ldQ = [&](int tq, int qt) __attribute__((always_inline)) {
-        const uint32_t dst = qg + (uint32_t)(3 * tq) * L::QCHUNK;
-        tma3(dst + 0 * L::QCHUNK, &p.mq, qFull, h * D + 0,  qt * BQ, 0);
-        tma3(dst + 1 * L::QCHUNK, &p.mq, qFull, h * D + 16, qt * BQ, 0);
-        tma3(dst + 2 * L::QCHUNK, &p.mq, qFull, h * D + 32, qt * BQ, 0);
-      };
-      ldQ(0, qt0);
-      ldQ(1, qt1);
-      if (hasQ2) ldQ(2, qt2);
+      if constexpr (QG8) {
+        constexpr uint32_t Q8_TX = L::KV_TX / 2;
+        barExpect(qFull, (uint32_t)(nq * Q8_TX));
+        tma3(qg + 0u * Q8_TX, &p.mq, qFull, h * D, qt0 * BQ, 0);
+        tma3(qg + 1u * Q8_TX, &p.mq, qFull, h * D, qt1 * BQ, 0);
+        if (hasQ2) tma3(qg + 2u * Q8_TX, &p.mq, qFull, h * D, qt2 * BQ, 0);
+      } else {
+        barExpect(qFull, (uint32_t)(nq * L::KV_TX));
+        auto ldQ = [&](int tq, int qt) __attribute__((always_inline)) {
+          const uint32_t dst = qg + (uint32_t)(3 * tq) * L::QCHUNK;
+          tma3(dst + 0 * L::QCHUNK, &p.mq, qFull, h * D + 0,  qt * BQ, 0);
+          tma3(dst + 1 * L::QCHUNK, &p.mq, qFull, h * D + 16, qt * BQ, 0);
+          tma3(dst + 2 * L::QCHUNK, &p.mq, qFull, h * D + 32, qt * BQ, 0);
+        };
+        ldQ(0, qt0);
+        ldQ(1, qt1);
+        if (hasQ2) ldQ(2, qt2);
+      }
 
       uint32_t bu = 0, ku = 0;
       int ks = 0; uint32_t kph = 0;
@@ -10758,11 +10860,11 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
           ++bu;
         }
       }
-      // GTMA: 3x {48,64,5} SW_NONE 30 KiB boxes into 3 dead 40 KiB KV slots!
+      // GTMA: 3x {48,64,5} SW_NONE 30 KiB (15 KiB for QG8) boxes into 3 dead 40 KiB KV slots!
       auto ldG = [&](int qt, uint64_t* gBar) __attribute__((always_inline)) {
         barWait(kvEmpty + ks, kph ^ 1u);
-        barExpect(gBar, L::KV_TX);
-        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, gBar, 3 * Wd + h * D, qt * BQ, 0);
+        barExpect(gBar, QG8 ? (L::KV_TX / 2) : L::KV_TX);
+        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, gBar, QG8 ? (h * D) : (3 * Wd + h * D), qt * BQ, 0);
         advK();
       };
       ldG(qt0, g0Full);
@@ -10791,7 +10893,46 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + warp * L::QCHUNK + wg * 2048);
 
   barWait(qFull, 0);
-  {
+  if constexpr (QG8) {
+    const int r = warp * 16 + (lane >> 1), ch = lane & 1;
+    uint2 raw[3][3];
+#pragma unroll
+    for (int tq = 0; tq < 3; ++tq) {
+      if (tq < nq) {
+        const uint8_t* q8Tile = smem + L::Q_OFF + tq * (L::KV_TX / 2) + wg * (KV_B / 2);
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          const int col = c * 16 + (ch ^ ((r >> 2) & 1)) * 8;
+          raw[tq][c] = *reinterpret_cast<const uint2*>(q8Tile + r * D + col);
+        }
+      }
+    }
+    asm volatile("barrier.cta.sync 14, 640;\n" ::: "memory");
+#pragma unroll
+    for (int tq = 0; tq < 3; ++tq) {
+      if (tq < nq) {
+        uint8_t* base = smem + L::Q_OFF + (3 * tq) * L::QCHUNK + wg * 2048;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          const int col = c * 16 + (ch ^ ((r >> 2) & 1)) * 8;
+          const uint16_t e[4] = {
+            (uint16_t)(raw[tq][c].x & 0xffffu), (uint16_t)(raw[tq][c].x >> 16),
+            (uint16_t)(raw[tq][c].y & 0xffffu), (uint16_t)(raw[tq][c].y >> 16)
+          };
+          uint4 v;
+          uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(asH2(tokUnpackE8H2(e[j])));
+            f.x *= 0.25f; f.y *= 0.25f;
+            if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
+            u4[j] = pack2(f.x * qs, f.y * qs);
+          }
+          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(base + c * L::QCHUNK) + r * 16 + ch * 8) = v;
+        }
+      }
+    }
+  } else {
     auto scaleQ16 = [&](half* qp16, int colBase) __attribute__((always_inline)) {
       const int r = warp * 16 + (lane >> 1), ch = lane & 1;
       const int col = colBase + (ch ^ ((r >> 2) & 1)) * 8;
@@ -10966,7 +11107,20 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n);
     const float invNum = (E8 ? p.e8 : 1.f);
     const float inv0 = invNum / l0, inv1 = invNum / l1;
-    { auto epiF32 = [&]() __attribute__((always_inline)) {
+    if constexpr (QG8) {
+      const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
+#pragma unroll
+      for (int et = 0; et < 6; ++et) {
+        const int e = et * 8 + tig * 2;
+        const __half2 sA = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + ql * D + e));
+        const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
+        const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
+        const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
+        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
+      }
+    } else { auto epiF32 = [&]() __attribute__((always_inline)) {
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
         const int e = et * 8 + tig * 2;
@@ -11021,16 +11175,17 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     }
     __syncwarp();
   };
+  constexpr int G_WG_STRIDE = QG8 ? (KV_B / 2) : KV_B;
   const int gs0 = cks; advCK();
   const int gs1 = cks; advCK();
   const int gs2 = cks;
   barWait(g0Full, 0);
-  writeOut(qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + wg * KV_B), acc0, peaks0, ovfBad);
+  writeOut(qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + wg * G_WG_STRIDE), acc0, peaks0, ovfBad);
   barWait(g1Full, 0);
-  writeOut(qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * KV_B), acc1, peaks1, ovfBad);
+  writeOut(qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * G_WG_STRIDE), acc1, peaks1, ovfBad);
   if (hasQ2) {
     barWait(g2Full, 0);
-    writeOut(qt2 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs2 * L::KV_SLOT + wg * KV_B), acc2, peaks2, ovfBad);
+    writeOut(qt2 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs2 * L::KV_SLOT + wg * G_WG_STRIDE), acc2, peaks2, ovfBad);
   }
 #endif
 }
@@ -11071,7 +11226,7 @@ struct Lay6Wg2qB8 {
 };
 static_assert(Lay6Wg2qB8::BYTES <= 232448, "Lay6Wg2qB8 smem");
 
-template <int LAST_W, bool B8 = false>
+template <int LAST_W, bool B8 = false, bool QG8 = false>
 __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __grid_constant__ Params6Wg2q p) {
 #if LF_FL90
   using L = std::conditional_t<B8, Lay6Wg2qB8, Lay6Wg2q>;
@@ -11147,12 +11302,16 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       const uint32_t qg = su(smem) + L::Q_OFF;
       auto ldQ1 = [&](int qSlot, int hq, int qt, int s) __attribute__((always_inline)) {
         const uint32_t dst = qg + (uint32_t)qSlot * KV_B;
-        tma3(dst + 0u,    &p.mq, qFull, hq * D + 0,  qt * BQ, s);
-        tma3(dst + 2048u, &p.mq, qFull, hq * D + 16, qt * BQ, s);
-        tma3(dst + 4096u, &p.mq, qFull, hq * D + 32, qt * BQ, s);
+        if constexpr (QG8) {
+          tma3(dst, &p.mq, qFull, hq * D, qt * BQ, s);
+        } else {
+          tma3(dst + 0u,    &p.mq, qFull, hq * D + 0,  qt * BQ, s);
+          tma3(dst + 2048u, &p.mq, qFull, hq * D + 16, qt * BQ, s);
+          tma3(dst + 4096u, &p.mq, qFull, hq * D + 32, qt * BQ, s);
+        }
       };
       if (isSpill) {
-        barExpect(qFull, KV_B);
+        barExpect(qFull, QG8 ? (KV_B / 2) : KV_B);
         ldQ1(2 * pw, baseH + pw, 18, 4);
         if (pw == 0) {
           uint32_t ku = 0; int ks = 0; uint32_t kph = 0;
@@ -11179,25 +11338,26 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
             advK();
           }
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g0Full, 4 * KV_B);
+          barExpect(g0Full, 4 * (QG8 ? (KV_B / 2) : KV_B));
           const uint32_t gBase = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
 #pragma unroll
           for (int j = 0; j < 4; ++j)
-            tma3(gBase + (uint32_t)j * KV_B, &p.mg, g0Full, 3 * Wd + (baseH + j) * D, 18 * BQ, 4);
+            tma3(gBase + (uint32_t)j * KV_B, &p.mg, g0Full, QG8 ? ((baseH + j) * D) : (3 * Wd + (baseH + j) * D), 18 * BQ, 4);
         }
       } else {
         const bool wg4HasB = (bReg < 6);
+        constexpr uint32_t Q1_TX = QG8 ? (KV_B / 2) : KV_B;
         if (pw == 0) {
-          barExpect(qFull, 3 * KV_B);
+          barExpect(qFull, 3 * Q1_TX);
           ldQ1(0, hReg, qt0, 0); ldQ1(1, hReg, qt0, 1); ldQ1(2, hReg, qt0, 2);
         } else if (pw == 1) {
-          barExpect(qFull, 3 * KV_B);
+          barExpect(qFull, 3 * Q1_TX);
           ldQ1(3, hReg, qt0, 3); ldQ1(4, hReg, qt1, 0); ldQ1(5, hReg, qt1, 1);
         } else if (pw == 2) {
-          barExpect(qFull, 3 * KV_B);
+          barExpect(qFull, 3 * Q1_TX);
           ldQ1(6, hReg, qt1, 2); ldQ1(7, hReg, qt1, 3); ldQ1(8, hReg, qt2, e0);
         } else {
-          barExpect(qFull, (uint32_t)((wg4HasB ? 3 : 2) * KV_B));
+          barExpect(qFull, (uint32_t)((wg4HasB ? 3 : 2) * Q1_TX));
           if (wg4HasB) ldQ1(9, hReg, qt2, e0 + 1);
           ldQ1(10, hReg, qt0, 4); ldQ1(11, hReg, qt1, 4);
         }
@@ -11215,24 +11375,25 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
             advK();
           }
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g0Full, 6 * KV_B);
+          barExpect(g0Full, 6 * Q1_TX);
           const uint32_t g0Base = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
-          tma3(g0Base + 0u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt0 * BQ, 0);
-          tma3(g0Base + 1u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt0 * BQ, 2);
-          tma3(g0Base + 2u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt1 * BQ, 0);
-          tma3(g0Base + 3u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt1 * BQ, 2);
-          tma3(g0Base + 4u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt2 * BQ, e0);
-          tma3(g0Base + 5u * KV_B, &p.mg, g0Full, 3 * Wd + hReg * D, qt0 * BQ, 4);
+          const int gCol = QG8 ? (hReg * D) : (3 * Wd + hReg * D);
+          tma3(g0Base + 0u * KV_B, &p.mg, g0Full, gCol, qt0 * BQ, 0);
+          tma3(g0Base + 1u * KV_B, &p.mg, g0Full, gCol, qt0 * BQ, 2);
+          tma3(g0Base + 2u * KV_B, &p.mg, g0Full, gCol, qt1 * BQ, 0);
+          tma3(g0Base + 3u * KV_B, &p.mg, g0Full, gCol, qt1 * BQ, 2);
+          tma3(g0Base + 4u * KV_B, &p.mg, g0Full, gCol, qt2 * BQ, e0);
+          tma3(g0Base + 5u * KV_B, &p.mg, g0Full, gCol, qt0 * BQ, 4);
           advK();
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g1Full, (uint32_t)((wg4HasB ? 6 : 5) * KV_B));
+          barExpect(g1Full, (uint32_t)((wg4HasB ? 6 : 5) * Q1_TX));
           const uint32_t g1Base = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
-          tma3(g1Base + 0u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt0 * BQ, 1);
-          tma3(g1Base + 1u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt0 * BQ, 3);
-          tma3(g1Base + 2u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt1 * BQ, 1);
-          tma3(g1Base + 3u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt1 * BQ, 3);
-          if (wg4HasB) tma3(g1Base + 4u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt2 * BQ, e0 + 1);
-          tma3(g1Base + 5u * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, qt1 * BQ, 4);
+          tma3(g1Base + 0u * KV_B, &p.mg, g1Full, gCol, qt0 * BQ, 1);
+          tma3(g1Base + 1u * KV_B, &p.mg, g1Full, gCol, qt0 * BQ, 3);
+          tma3(g1Base + 2u * KV_B, &p.mg, g1Full, gCol, qt1 * BQ, 1);
+          tma3(g1Base + 3u * KV_B, &p.mg, g1Full, gCol, qt1 * BQ, 3);
+          if (wg4HasB) tma3(g1Base + 4u * KV_B, &p.mg, g1Full, gCol, qt2 * BQ, e0 + 1);
+          tma3(g1Base + 5u * KV_B, &p.mg, g1Full, gCol, qt1 * BQ, 4);
         } else if (pw == 1) {
           if constexpr (B8) {
             for (int t = 0; t < tiles; ++t) {
@@ -11313,26 +11474,59 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
   half* Ys = reinterpret_cast<half*>(qpA + warp * 1536);
 
   barWait(qFull, 0);
-  auto scaleQ16 = [&](half* qp16, int colBase) __attribute__((always_inline)) {
+  if constexpr (QG8) {
     const int r = warp * 16 + (lane >> 1), ch = lane & 1;
-    const int col = colBase + (ch ^ ((r >> 2) & 1)) * 8;
-    uint4 v = *reinterpret_cast<const uint4*>(qp16 + r * 16 + ch * 8);
-    uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+    auto decQTile = [&](uint8_t* base) __attribute__((always_inline)) {
+      uint2 raw[3];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      float2 f = __half22float2(asH2(u4[j]));
-      if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
-      u4[j] = pack2(f.x * qs, f.y * qs);
-    }
-    *reinterpret_cast<uint4*>(qp16 + r * 16 + ch * 8) = v;
-  };
-  auto scaleQTile = [&](uint8_t* base) __attribute__((always_inline)) {
-    scaleQ16(reinterpret_cast<half*>(base + 0u), 0);
-    scaleQ16(reinterpret_cast<half*>(base + 2048u), 16);
-    scaleQ16(reinterpret_cast<half*>(base + 4096u), 32);
-  };
-  scaleQTile(qpA);
-  if (hasB) scaleQTile(qpB);
+      for (int c = 0; c < 3; ++c) {
+        const int col = c * 16 + (ch ^ ((r >> 2) & 1)) * 8;
+        raw[c] = *reinterpret_cast<const uint2*>(base + r * D + col);
+      }
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+#pragma unroll
+      for (int c = 0; c < 3; ++c) {
+        const int col = c * 16 + (ch ^ ((r >> 2) & 1)) * 8;
+        const uint16_t e[4] = {
+          (uint16_t)(raw[c].x & 0xffffu), (uint16_t)(raw[c].x >> 16),
+          (uint16_t)(raw[c].y & 0xffffu), (uint16_t)(raw[c].y >> 16)
+        };
+        uint4 v;
+        uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 f = __half22float2(asH2(tokUnpackE8H2(e[j])));
+          f.x *= 0.25f; f.y *= 0.25f;
+          if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
+          u4[j] = pack2(f.x * qs, f.y * qs);
+        }
+        *reinterpret_cast<uint4*>(reinterpret_cast<half*>(base + c * 2048u) + r * 16 + ch * 8) = v;
+      }
+    };
+    decQTile(qpA);
+    if (hasB) decQTile(qpB);
+  } else {
+    auto scaleQ16 = [&](half* qp16, int colBase) __attribute__((always_inline)) {
+      const int r = warp * 16 + (lane >> 1), ch = lane & 1;
+      const int col = colBase + (ch ^ ((r >> 2) & 1)) * 8;
+      uint4 v = *reinterpret_cast<const uint4*>(qp16 + r * 16 + ch * 8);
+      uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = __half22float2(asH2(u4[j]));
+        if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + col + 2 * j)); f.x += qbv.x; f.y += qbv.y; }
+        u4[j] = pack2(f.x * qs, f.y * qs);
+      }
+      *reinterpret_cast<uint4*>(qp16 + r * 16 + ch * 8) = v;
+    };
+    auto scaleQTile = [&](uint8_t* base) __attribute__((always_inline)) {
+      scaleQ16(reinterpret_cast<half*>(base + 0u), 0);
+      scaleQ16(reinterpret_cast<half*>(base + 2048u), 16);
+      scaleQ16(reinterpret_cast<half*>(base + 4096u), 32);
+    };
+    scaleQTile(qpA);
+    if (hasB) scaleQTile(qpB);
+  }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 
@@ -11501,7 +11695,20 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
     acc.loadL(l0, l1);
     tokCheckApproxOvf<true>(peaks, l0, l1, i0, i1, n);
     const float inv0 = 1.f / l0, inv1 = 1.f / l1;
-    if (p.halfEpi) {
+    if constexpr (QG8) {
+      const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
+#pragma unroll
+      for (int et = 0; et < 6; ++et) {
+        const int e = et * 8 + tig * 2;
+        const __half2 sA = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + ql * D + e));
+        const __half2 sB = tokDecG8H2(*reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e));
+        const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
+        const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
+        *reinterpret_cast<half2*>(Ys + g * D + e)       = __hmul2(__hmul2(opA, inv0h), sA);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __hmul2(__hmul2(opB, inv1h), sB);
+      }
+    } else if (p.halfEpi) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
@@ -12242,6 +12449,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const bool can16B8 = p.e8 == 0.f && !fp8TriHopper() && tokApMode == 2 && usePvHacc && tok16B8Env()
                        && TOK90_BIAS8 != nullptr && TOK90_BIAS8_STRIDE >= stride && (TOK90_BIAS8_STRIDE & 63) == 0
                        && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const bool can16Qg8 = can16B8 && TOK90_Q8 != nullptr && TOK90_G8 != nullptr && tokH2EpiOn();
   auto set16B8Map = [&](Params& dst) {
     const uint64_t s8 = (uint64_t)TOK90_BIAS8_STRIDE;
     dst.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8,
@@ -12312,7 +12520,25 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if (last <= 48) go468b(std::integral_constant<int, 48>{}, b8Tag);
       else                 go468b(std::integral_constant<int, 64>{}, b8Tag);
     };
-    if (can16B8) { set16B8Map(p); disp468b(std::true_type{}); }
+    if (can16Qg8) {
+      ParamsQg8 pq{};
+      static_cast<Params&>(pq) = p;
+      set16B8Map(pq);
+      const uint64_t w8 = (uint64_t)heads * D;
+      pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
+      auto go468bQg = [&](auto lwTag) {
+        auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 5, true, true>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2qB8::BYTES)); ready = true; }
+        pdlLaunch(kernel, dim3(128u), dim3(Lay5s2qB8::THREADS), (size_t)Lay5s2qB8::BYTES, pq);
+      };
+      if (last <= 16)      go468bQg(std::integral_constant<int, 16>{});
+      else if (last <= 32) go468bQg(std::integral_constant<int, 32>{});
+      else if (last <= 48) go468bQg(std::integral_constant<int, 48>{});
+      else                 go468bQg(std::integral_constant<int, 64>{});
+    } else if (can16B8) { set16B8Map(p); disp468b(std::true_type{}); }
     else         disp468b(std::false_type{});
     return;
   }
@@ -12340,7 +12566,25 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else if (last <= 48) go468(std::integral_constant<int, 48>{}, b8Tag);
         else                 go468(std::integral_constant<int, 64>{}, b8Tag);
       };
-      if (can16B8) { set16B8Map(p); disp468(std::true_type{}); }
+      if (can16Qg8) {
+        ParamsQg8 pq{};
+        static_cast<Params&>(pq) = p;
+        set16B8Map(pq);
+        const uint64_t w8 = (uint64_t)heads * D;
+        pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+        pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+        TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
+        auto go468Qg = [&](auto lwTag) {
+          auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 4, true, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2qB8::BYTES)); ready = true; }
+          pdlLaunch(kernel, dim3(132u), dim3(Lay5s2qB8::THREADS), (size_t)Lay5s2qB8::BYTES, pq);
+        };
+        if (last <= 16)      go468Qg(std::integral_constant<int, 16>{});
+        else if (last <= 32) go468Qg(std::integral_constant<int, 32>{});
+        else if (last <= 48) go468Qg(std::integral_constant<int, 48>{});
+        else                 go468Qg(std::integral_constant<int, 64>{});
+      } else if (can16B8) { set16B8Map(p); disp468(std::true_type{}); }
       else         disp468(std::false_type{});
       return;
     }
@@ -12362,7 +12606,25 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if (last <= 48) go(std::integral_constant<int, 48>{});
       else                 go(std::integral_constant<int, 64>{});
     };
-    if (can16B8) {
+    if (can16Qg8) {
+      ParamsQg8 pq{};
+      static_cast<Params&>(pq) = p;
+      set16B8Map(pq);
+      const uint64_t w8 = (uint64_t)heads * D;
+      pq.mq8 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      pq.mg  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
+      auto go5s2Qg = [&](auto lwTag) {
+        auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 2, true, true>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2qB8::BYTES)); ready = true; }
+        pdlLaunch(kernel, dim3((unsigned)pq.items), dim3(Lay5s2qB8::THREADS), (size_t)Lay5s2qB8::BYTES, pq);
+      };
+      if (last <= 16)      go5s2Qg(std::integral_constant<int, 16>{});
+      else if (last <= 32) go5s2Qg(std::integral_constant<int, 32>{});
+      else if (last <= 48) go5s2Qg(std::integral_constant<int, 48>{});
+      else                 go5s2Qg(std::integral_constant<int, 64>{});
+    } else if (can16B8) {
       set16B8Map(p);
       launch5s2(std::false_type{}, std::integral_constant<int, 2>{}, std::true_type{});
     } else if (p.e8 > 0.f) {
@@ -12382,22 +12644,29 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     p62.items = 132;
     p62.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p62.mq1  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
-    auto go62 = [&](auto lwTag, auto b8Tag) {
-      constexpr bool B8 = decltype(b8Tag)::value;
+    auto go62 = [&](auto lwTag, auto b8Tag, auto qg8Tag) {
+      constexpr bool B8 = decltype(b8Tag)::value, QG8 = decltype(qg8Tag)::value;
       using L = std::conditional_t<B8, Lay6Wg2qB8, Lay6Wg2q>;
-      auto kernel = tok90_6wg2qK<decltype(lwTag)::value, B8>;
+      auto kernel = tok90_6wg2qK<decltype(lwTag)::value, B8, QG8>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(132u), dim3(L::THREADS), (size_t)L::BYTES, p62);
     };
-    auto disp62 = [&](auto b8Tag) {
-      if (last <= 16)      go62(std::integral_constant<int, 16>{}, b8Tag);
-      else if (last <= 32) go62(std::integral_constant<int, 32>{}, b8Tag);
-      else if (last <= 48) go62(std::integral_constant<int, 48>{}, b8Tag);
-      else                 go62(std::integral_constant<int, 64>{}, b8Tag);
+    auto disp62 = [&](auto b8Tag, auto qg8Tag) {
+      if (last <= 16)      go62(std::integral_constant<int, 16>{}, b8Tag, qg8Tag);
+      else if (last <= 32) go62(std::integral_constant<int, 32>{}, b8Tag, qg8Tag);
+      else if (last <= 48) go62(std::integral_constant<int, 48>{}, b8Tag, qg8Tag);
+      else                 go62(std::integral_constant<int, 64>{}, b8Tag, qg8Tag);
     };
-    if (can16B8) { set16B8Map(p62); disp62(std::true_type{}); }
-    else         disp62(std::false_type{});
+    if (can16Qg8) {
+      set16B8Map(p62);
+      const uint64_t w8 = (uint64_t)heads * D;
+      p62.mq = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      p62.mg = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
+      disp62(std::true_type{}, std::true_type{});
+    } else if (can16B8) { set16B8Map(p62); disp62(std::true_type{}, std::false_type{}); }
+    else         disp62(std::false_type{}, std::false_type{});
     return;
   }
   static const bool tok5s3q16Gen = !(getenv("AF3_TOK_5S3Q16_GEN") && !atoi(getenv("AF3_TOK_5S3Q16_GEN")));
@@ -12407,22 +12676,29 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_32B,  tokKvL2p(n));
     p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
-    auto go5s3_16 = [&](auto lwTag, auto b8Tag) {
-      constexpr bool B8 = decltype(b8Tag)::value;
+    auto go5s3_16 = [&](auto lwTag, auto b8Tag, auto qg8Tag) {
+      constexpr bool B8 = decltype(b8Tag)::value, QG8 = decltype(qg8Tag)::value;
       using L = std::conditional_t<B8, Lay5s3qB8, Lay5s3q>;
-      auto kernel = tok90_5s3qK<false, decltype(lwTag)::value, true, 2, B8>;
+      auto kernel = tok90_5s3qK<false, decltype(lwTag)::value, true, 2, B8, QG8>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3((unsigned)p.items), dim3(L::THREADS), (size_t)L::BYTES, p);
     };
-    auto disp5s3_16 = [&](auto b8Tag) {
-      if (last <= 16)      go5s3_16(std::integral_constant<int, 16>{}, b8Tag);
-      else if (last <= 32) go5s3_16(std::integral_constant<int, 32>{}, b8Tag);
-      else if (last <= 48) go5s3_16(std::integral_constant<int, 48>{}, b8Tag);
-      else                 go5s3_16(std::integral_constant<int, 64>{}, b8Tag);
+    auto disp5s3_16 = [&](auto b8Tag, auto qg8Tag) {
+      if (last <= 16)      go5s3_16(std::integral_constant<int, 16>{}, b8Tag, qg8Tag);
+      else if (last <= 32) go5s3_16(std::integral_constant<int, 32>{}, b8Tag, qg8Tag);
+      else if (last <= 48) go5s3_16(std::integral_constant<int, 48>{}, b8Tag, qg8Tag);
+      else                 go5s3_16(std::integral_constant<int, 64>{}, b8Tag, qg8Tag);
     };
-    if (can16B8) { set16B8Map(p); disp5s3_16(std::true_type{}); }
-    else         disp5s3_16(std::false_type{});
+    if (can16Qg8) {
+      set16B8Map(p);
+      const uint64_t w8 = (uint64_t)heads * D;
+      p.mq = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_Q8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      p.mg = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8, { w8, (uint64_t)n, (uint64_t)rows }, { w8, (uint64_t)n * w8 }, { (uint32_t)D, 64u, 5u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+      TOK90_Q8_RAN = true; TOK90_G8_RAN = true;
+      disp5s3_16(std::true_type{}, std::true_type{});
+    } else if (can16B8) { set16B8Map(p); disp5s3_16(std::true_type{}, std::false_type{}); }
+    else         disp5s3_16(std::false_type{}, std::false_type{});
     return;
   }
   static const bool tok5wg = !(getenv("AF3_TOK_5WG") && !atoi(getenv("AF3_TOK_5WG"))); // 0=off; auto-fires when 5-WG drops a wave (1000: 3->2, 1400: 4->3 on 132 SMs)
