@@ -536,6 +536,8 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   constexpr int Q = C / LANES / 4;            // float4s a lane
   const int lane = threadIdx.x & 31;
   const int group = lane / LANES, gl = lane % LANES;
+  constexpr unsigned laneMask = LANES == 32 ? ~0u : ((1u << (LANES & 31)) - 1u);
+  const unsigned groupMask = laneMask << (group * LANES);
 #if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
   static_assert(LANES == 8, "pair bias tile uses eight lanes per pair");
   // Keep the entire CTA (and every shuffle lane) alive through the tile barrier.
@@ -569,7 +571,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
     sq += v4[q].x * v4[q].x + v4[q].y * v4[q].y + v4[q].z * v4[q].z + v4[q].w * v4[q].w;
   }
   #pragma unroll
-  for (int o = LANES / 2; o; o >>= 1) sq += __shfl_xor_sync(~0u, sq, o);
+  for (int o = LANES / 2; o; o >>= 1) sq += __shfl_xor_sync(groupMask, sq, o);
   const float inv = rsqrtf(sq / (float)C + 1e-5f);
   #pragma unroll
   for (int q = 0; q < Q; ++q) {
@@ -592,7 +594,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   #pragma unroll
   for (int o = LANES / 2; o; o >>= 1) {
     #pragma unroll
-    for (int h = 0; h < HEADS; ++h) dot[h] += __shfl_xor_sync(~0u, dot[h], o);
+    for (int h = 0; h < HEADS; ++h) dot[h] += __shfl_xor_sync(groupMask, dot[h], o);
   }
   // Every lane of the group now holds every head's sum; the group's lanes share out the writes.
   #pragma unroll
