@@ -18,10 +18,11 @@ struct Attn { F8 *Q, *K, *V, *G, *bias; int NK, NQ; };      // [row, head, n, 32
 struct Heads { const float *sc, *of; const F8* W; const float* inv; float* out; };      // the single track's 16 pair logits; out null: none
 struct Next { const float *mask, *sc, *of; const F8* W; float alpha; F8 *a, *b, *t2; };      // the next block's outgoing triangle; a null: none
 void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np, float alpha, unsigned* ovf, cudaStream_t s);
-void product(const F8* A, const F8* B, F8* out, int np, float alpha, unsigned* ovf, cudaStream_t s);
-void triOutIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
+// (the product in E4M3, and what a stored 1 stands for in each tile of 64 x 64 pairs and channel: scale[tiles][tiles][C])
+void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s);
+void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
               const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s);
-void triOutRowIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
+void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
                  const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
 void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s);
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,

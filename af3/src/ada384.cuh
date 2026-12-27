@@ -99,11 +99,13 @@ inline bool blockOn(const std::string& pre) {
   return I >= 64 && I % 64 == 0 && lenW(tr + ".transition1") == (size_t)2 * C * I && lenW(tr + ".transition2") == (size_t)C * I;
 }
 // The buffer: six planes and the bias [head, NQ, NK]
-struct Room { int np, NK, NQ; size_t plane, bytes; };
+struct Room { int np, NK, NQ; size_t plane, bias, bytes; };
 inline Room roomOf(int n) {
-  Room r{ (n + 15) / 16 * 16, (n + 63) / 64 * 64, (n + 127) / 128 * 128, 0, 0 };
+  Room r{ (n + 15) / 16 * 16, (n + 63) / 64 * 64, (n + 127) / 128 * 128, 0, 0, 0 };
   r.plane = std::max((size_t)r.np * r.np, (size_t)n * r.NK) * C;
-  r.bytes = 6 * r.plane + (size_t)HEADS * r.NQ * r.NK;
+  r.bias = (size_t)HEADS * r.NQ * r.NK;
+  const size_t tiles = (size_t)((r.np + 63) / 64);
+  r.bytes = 6 * r.plane + r.bias + tiles * tiles * C * sizeof(float);      // (the last: the products' scales)
   return r;
 }
 inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
@@ -138,12 +140,12 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   F8* s = scratch<F8>("ada384.planes", rm.bytes);
   F8 *A = s, *B = s + plane, *P = s + 2 * plane, *T1 = s + 3 * plane, *T2 = s + 4 * plane, *X = s + 5 * plane;
   const Attn at{ A, B, T1, X, s + 6 * plane, NK, NQ };
+  float* scale = reinterpret_cast<float*>(s + 6 * plane + rm.bias);
   if (NQ > n) CK(cudaMemset2DAsync(at.bias + (size_t)n * NK, (size_t)NQ * NK, 0, (size_t)(NQ - n) * NK, HEADS, STREAM));      // (queries past the end)
   const std::string out = pre + ".triangleMultiplicationOutgoing", in = pre + ".triangleMultiplicationIncoming", row = pre + ".pairAttention1",
                     col = pre + ".pairAttention2", tr = pre + ".pairTransition";
-  // the product is kept at 1/8 of the sum; the centre normalisation's epsilon follows it
-  constexpr float PS = 0.125f;
-  const float ratio = PS * (divide ? (float)n : 1.f), eps = 1e-5f * ratio * ratio, qScale = (1.f / sqrtf(32.f)) * 1.4426950408889634f;
+  // (the product is not divided by the rows: the centre normalisation's epsilon follows it)
+  const float ratio = divide ? (float)n : 1.f, eps = 1e-5f * ratio * ratio, qScale = (1.f / sqrtf(32.f)) * 1.4426950408889634f;
   const float* m = MASK_ALL_ONES ? nullptr : mask;
   auto g = [](const std::string& w) { return W(w); };
   const W8 oW = linearW(out + ".outputProjection", C, C), iW = linearW(in + ".outputProjection", C, C), inW = triInW(in);
@@ -157,11 +159,11 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
     const W8 ow = triInW(out);
     triIn(pair, m, g(out + ".leftNormInputScale"), g(out + ".leftNormInputOffset"), ow.w, A, B, T1, n, np, ow.inv / XN, ovf, STREAM);
   }
-  product(A, B, P, np, PS, ovf, STREAM);
-  triOutIn(P, g(out + ".centerNormScale"), g(out + ".centerNormOffset"), oW.w, T1, pair, m, g(in + ".leftNormInputScale"), g(in + ".leftNormInputOffset"), inW.w,
+  product(A, B, P, scale, np, ovf, STREAM);
+  triOutIn(P, scale, g(out + ".centerNormScale"), g(out + ".centerNormOffset"), oW.w, T1, pair, m, g(in + ".leftNormInputScale"), g(in + ".leftNormInputOffset"), inW.w,
            A, B, T2, n, np, oW.inv / XN, eps, inW.inv / XN, ovf, STREAM);
-  product(A, B, P, np, PS, ovf, STREAM);
-  triOutRowIn(P, g(in + ".centerNormScale"), g(in + ".centerNormOffset"), iW.w, T2, pair, g(row + ".actNormScale"), g(row + ".actNormOffset"), q1.w, b1.w, b1.invs, at,
+  product(A, B, P, scale, np, ovf, STREAM);
+  triOutRowIn(P, scale, g(in + ".centerNormScale"), g(in + ".centerNormOffset"), iW.w, T2, pair, g(row + ".actNormScale"), g(row + ".actNormOffset"), q1.w, b1.w, b1.invs, at,
               n, np, iW.inv / XN, eps, q1.inv / XN, qScale, ovf, STREAM);
   attn(at, P, n, ovf, STREAM);
   rowOutColIn(P, o1.w, pair, g(col + ".actNormScale"), g(col + ".actNormOffset"), q2.w, b2.w, b2.invs, at, n, o1.inv, q2.inv / XN, qScale, ovf, STREAM);

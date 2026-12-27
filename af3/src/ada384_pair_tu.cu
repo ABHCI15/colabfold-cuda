@@ -174,7 +174,7 @@ template <class PT> __device__ __forceinline__ void w9LdPair4(const PT* p, float
 // ============================================================================
 template <class PT, bool CS = true>
 __global__ void __launch_bounds__(256, 2)
-triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict__ prodScale, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
                          const F8* __restrict__ WpOut, const F8* __restrict__ t2Out, float* __restrict__ pair,
                          const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                          const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
@@ -207,6 +207,15 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
   // Phase 1b: centerNorm(p8_T) -> XsOut [24576..49152)
   {
     unsigned char* myXs = XsOut + wm * (16 * C);
+    const int T64 = (np + 63) >> 6;
+    float ps[12];      // (the product's scale in this tile: one kernel block lies in one)
+    { const float* sp = prodScale + ((size_t)(j0 >> 6) * T64 + (i0 >> 6)) * C;
+#pragma unroll
+      for (int kk = 0; kk < 3; ++kk) {
+        const float4 u4 = __ldg(reinterpret_cast<const float4*>(sp + (lane + 32 * kk) * 4));
+        ps[kk * 4 + 0] = u4.x; ps[kk * 4 + 1] = u4.y; ps[kk * 4 + 2] = u4.z; ps[kk * 4 + 3] = u4.w;
+      }
+    }
     for (int lr = wn; lr < 16; lr += WN) {
       int r = wm * 16 + lr;
       float v[12], s = 0.f;
@@ -215,10 +224,10 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
         int c0 = (lane + 32 * kk) * 4;
         int rSw = r ^ (((c0 >> 2) & 3) << 4);
         const F8* base = Ps + (c0 << 6) + rSw;
-        v[kk * 4 + 0] = float(base[0]);
-        v[kk * 4 + 1] = float(base[64]);
-        v[kk * 4 + 2] = float(base[128]);
-        v[kk * 4 + 3] = float(base[192]);
+        v[kk * 4 + 0] = float(base[0]) * ps[kk * 4 + 0];
+        v[kk * 4 + 1] = float(base[64]) * ps[kk * 4 + 1];
+        v[kk * 4 + 2] = float(base[128]) * ps[kk * 4 + 2];
+        v[kk * 4 + 3] = float(base[192]) * ps[kk * 4 + 3];
         s += v[kk * 4 + 0] + v[kk * 4 + 1] + v[kk * 4 + 2] + v[kk * 4 + 3];
       }
       for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
@@ -823,7 +832,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
 // ============================================================================
 template <class PT, bool CS = true, bool T2OUT_U4 = false, bool T2IN_U4 = false>
 __global__ void __launch_bounds__(512, 1)
-triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restrict__ prodScale, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
                           const F8* __restrict__ WpOut, const F8* __restrict__ t2Out, float* __restrict__ pair,
                           const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                           const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
@@ -879,17 +888,27 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
     }
     w9CpWait<0>();
     __syncthreads();
+    const int T64 = (np + 63) >> 6;
+    float ps[12];
     for (int di = warp; di < 128; di += 16) {
+      if (di == warp || di == warp + 64) {      // (the product's scale in this tile of 64)
+      const float* sp = prodScale + ((size_t)(jq >> 6) * T64 + min((i0 + di) >> 6, T64 - 1)) * C;
+#pragma unroll
+      for (int kk = 0; kk < 3; ++kk) {
+        const float4 u4 = __ldg(reinterpret_cast<const float4*>(sp + (lane + 32 * kk) * 4));
+        ps[kk * 4 + 0] = u4.x; ps[kk * 4 + 1] = u4.y; ps[kk * 4 + 2] = u4.z; ps[kk * 4 + 3] = u4.w;
+      }
+      }
       float v[12], s = 0.f;
 #pragma unroll
       for (int kk = 0; kk < 3; ++kk) {
         int c0 = (lane + 32 * kk) * 4;
         int rSw = di ^ (((c0 >> 2) & 7) << 4);
         const F8* base = Ps + (c0 << 7) + rSw;
-        v[kk * 4 + 0] = float(base[0]);
-        v[kk * 4 + 1] = float(base[128]);
-        v[kk * 4 + 2] = float(base[256]);
-        v[kk * 4 + 3] = float(base[384]);
+        v[kk * 4 + 0] = float(base[0]) * ps[kk * 4 + 0];
+        v[kk * 4 + 1] = float(base[128]) * ps[kk * 4 + 1];
+        v[kk * 4 + 2] = float(base[256]) * ps[kk * 4 + 2];
+        v[kk * 4 + 3] = float(base[384]) * ps[kk * 4 + 3];
         s += v[kk * 4 + 0] + v[kk * 4 + 1] + v[kk * 4 + 2] + v[kk * 4 + 3];
       }
       for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
@@ -1695,7 +1714,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
 
 template <class PT, bool CS = true, bool G4_MODE = false, bool T2IN_U4 = false>
 __global__ void __launch_bounds__(512, 1)
-triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restrict__ prodScale, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
                             const F8* __restrict__ WpOut, const F8* __restrict__ t2In, float* __restrict__ pair,
                             const float* __restrict__ gSc, const float* __restrict__ gOf,
                             const F8* __restrict__ Wqkvg, const F8* __restrict__ Wbias8, const float* __restrict__ biasInv,
@@ -1735,17 +1754,27 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
     }
     w9CpWait<0>();
     __syncthreads();
+    const int T64 = (np + 63) >> 6;
+    float ps[12];
     for (int dc = warp; dc < 128; dc += 16) {
+      if (dc == warp || dc == warp + 64) {      // (the product's scale in this tile of 64)
+      const float* sp = prodScale + ((size_t)(iq >> 6) * T64 + min((k0 + dc) >> 6, T64 - 1)) * C;
+#pragma unroll
+      for (int kk = 0; kk < 3; ++kk) {
+        const float4 u4 = __ldg(reinterpret_cast<const float4*>(sp + (lane + 32 * kk) * 4));
+        ps[kk * 4 + 0] = u4.x; ps[kk * 4 + 1] = u4.y; ps[kk * 4 + 2] = u4.z; ps[kk * 4 + 3] = u4.w;
+      }
+      }
       float v[12], s = 0.f;
 #pragma unroll
       for (int kk = 0; kk < 3; ++kk) {
         int c0 = (lane + 32 * kk) * 4;
         int rSw = dc ^ (((c0 >> 2) & 7) << 4);
         const F8* base = Ps + (c0 << 7) + rSw;
-        v[kk * 4 + 0] = float(base[0]);
-        v[kk * 4 + 1] = float(base[128]);
-        v[kk * 4 + 2] = float(base[256]);
-        v[kk * 4 + 3] = float(base[384]);
+        v[kk * 4 + 0] = float(base[0]) * ps[kk * 4 + 0];
+        v[kk * 4 + 1] = float(base[128]) * ps[kk * 4 + 1];
+        v[kk * 4 + 2] = float(base[256]) * ps[kk * 4 + 2];
+        v[kk * 4 + 3] = float(base[384]) * ps[kk * 4 + 3];
         s += v[kk * 4 + 0] + v[kk * 4 + 1] + v[kk * 4 + 2] + v[kk * 4 + 3];
       }
       for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
@@ -2221,27 +2250,27 @@ void triIn(const float* pair, const float* mask, const float* sc, const float* o
   smem(triInFused8_1x128_384K<B16, false, true>, done, bytes);
   triInFused8_1x128_384K<B16, false, true><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(pair, mask, sc, of, W, a, b, t2, n, np, (size_t)np * np, alpha, nullptr, ovf);
 }
-void triOutIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
+void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
               const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s) {
   const size_t cs = (size_t)np * np;
   if (n <= 512) {      // (64 pairs a block, two blocks an SM: less padding on a small plane)
     constexpr size_t bytes = 49152;
     static thread_local bool done = false;
     smem(triOutInFused8_16x4_384K<B16, true>, done, bytes);
-    triOutInFused8_16x4_384K<B16, true><<<dim3(np / 16, (np + 3) / 4), 256, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
+    triOutInFused8_16x4_384K<B16, true><<<dim3(np / 16, (np + 3) / 4), 256, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
     return;
   }
   constexpr size_t bytes = 100352;
   static thread_local bool done = false;
   smem(triOutInFused8_128x1_384K<B16, true, false, false>, done, bytes);
-  triOutInFused8_128x1_384K<B16, true, false, false><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
+  triOutInFused8_128x1_384K<B16, true, false, false><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
 }
-void triOutRowIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
+void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
                  const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s) {
   constexpr size_t bytes = 100352;
   static thread_local bool done = false;
   smem(triOutGridRowIn8_1x128_384K<B16, true, false, false>, done, bytes);
-  triOutGridRowIn8_1x128_384K<B16, true, false, false><<<dim3((o.NK + 127) / 128, n), 512, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
+  triOutGridRowIn8_1x128_384K<B16, true, false, false><<<dim3((o.NK + 127) / 128, n), 512, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
     n, np, o.NK, o.NQ, HEADS, (size_t)np * np, alphaOut, eps, alphaQ, qScale, ovf);
 }
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,

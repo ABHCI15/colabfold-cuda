@@ -1078,11 +1078,11 @@ __global__ void packTriIn8K(const half* __restrict__ Wp, const half* __restrict_
 }
 
 template <bool FULL_TILE>
-__global__ void __launch_bounds__(128, 3)
-fp8GemmTN_128_2S_H16K(int m, int n, int k, float alpha,
+__global__ void __launch_bounds__(128, 2)
+fp8GemmTN_128_2S_H16K(int m, int n, int k,
                       const unsigned char* __restrict__ A, int lda, long long sA,
                       const unsigned char* __restrict__ B, int ldb, long long sB,
-                      unsigned char* __restrict__ Cm, int ldc, long long sC, unsigned* ovf) {
+                      unsigned char* __restrict__ Cm, int ldc, long long sC, float* __restrict__ scale, unsigned* ovf) {
 #if SM89_DEV
   extern __shared__ __align__(16) unsigned char smem[];
   const int tilesR = (n + 127) >> 7;
@@ -1147,7 +1147,7 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k, float alpha,
   };
 
   issue(0);
-  uint32_t acc[4][8][2] = {};
+  uint32_t acc[4][8][2] = {}, tot[4][8][2] = {};
   uint32_t af[2][4][4], bf[2][4][4];
   auto load = [&](int buf, int st, int ks_) {
     const unsigned char *a0 = As(st) + (aBase ^ (ks_ * 32));
@@ -1173,6 +1173,15 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k, float alpha,
     load(1, kc & 1, 1); mmas(0);
     if (kc + 1 < KC) { cpWait<0>(); __syncthreads(); issue(kc + 2); load(0, (kc + 1) & 1, 0); }
     mmas(1);
+    if ((kc & 1) == 1 || kc + 1 == KC) {      // 128 terms at a time, added at 1/64: the whole sum passes FP16's range from 400 tokens
+      const __half2 down = __float2half2_rn(1.f / 64.f);
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) { tot[mi][j][h] = asU32(__hfma2(asH2(acc[mi][j][h]), down, asH2(tot[mi][j][h]))); acc[mi][j][h] = 0u; }
+    }
   }
   cpWait<0>();
   __syncthreads();
@@ -1182,18 +1191,30 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k, float alpha,
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-    for (int j = 0; j < 8; ++j) top = maxAbs(top, maxAbs(acc[mi][j][0], acc[mi][j][1]));
+    for (int j = 0; j < 8; ++j) top = maxAbs(top, maxAbs(tot[mi][j][0], tot[mi][j][1]));
   if (__any_sync(~0u, notFinite(top) != 0u) && lane == 0) atomicExch(ovf, 1u);
+  // This warp's 64 x 64 products share a scale: a few channels hold sums a thousand times the others', and one scale for all of them
+  // clamps those or loses the rest
+  top &= 0x7fff7fffu;      // (maxAbs leaves the signs' parity in the sign bits)
+  top = max(top & 0xffffu, top >> 16);
+#pragma unroll
+  for (int b = 16; b; b >>= 1) top = max(top, __shfl_xor_sync(~0u, top, b));
+  const float peak = __half2float(__ushort_as_half((unsigned short)top));
+  const __half fit = __float2half_rd(peak > 0.f ? fminf(448.f / peak, 32768.f) : 1.f);
+  const __half2 ah = __half2half2(fit);
+  if (lane == 0) {
+    const int r64 = 2 * tr + wm, c64 = 2 * tc + wn, T = (n + 63) >> 6;
+    if (r64 < T && c64 < T) scale[((size_t)r64 * T + c64) * C + bIdx] = 64.f / __half2float(fit);
+  }
   unsigned char* Os = smem + warp * 4096;
-  const __half2 ah = __float2half2_rn(alpha);
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
     const int rA = mi * 16 + g, rB = rA + 8;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int col = j * 8 + tig * 2;
-      const uint32_t h0 = asU32(__hmul2(asH2(acc[mi][j][0]), ah));
-      const uint32_t h1 = asU32(__hmul2(asH2(acc[mi][j][1]), ah));
+      const uint32_t h0 = asU32(__hmul2(asH2(tot[mi][j][0]), ah));
+      const uint32_t h1 = asU32(__hmul2(asH2(tot[mi][j][1]), ah));
       *reinterpret_cast<unsigned short*>(Os + sw64b(rA, col) + (col & 15)) = (unsigned short)e4m3x2h(h0);
       *reinterpret_cast<unsigned short*>(Os + sw64b(rB, col) + (col & 15)) = (unsigned short)e4m3x2h(h1);
     }
@@ -1266,7 +1287,7 @@ void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s) {
   flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false><<<dim3((n + BQ - 1) / BQ, (n + RR - 1) / RR, HEADS), WARPS * RR * 32, bytes, s>>>(
     a.Q, a.K, a.V, a.G, a.bias, a.NQ, out, n, a.NK, HEADS, (size_t)n, ovf);
 }
-void product(const F8* A, const F8* B, F8* out, int np, float alpha, unsigned* ovf, cudaStream_t s) {
+void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s) {
   const unsigned t = (unsigned)((np + 127) >> 7);
   const size_t cs = (size_t)np * np;
   constexpr size_t bytes = 32768;
@@ -1275,8 +1296,8 @@ void product(const F8* A, const F8* B, F8* out, int np, float alpha, unsigned* o
     constexpr bool FULL = decltype(full)::value;
     static thread_local bool done = false;
     smem(fp8GemmTN_128_2S_H16K<FULL>, done, bytes);
-    fp8GemmTN_128_2S_H16K<FULL><<<dim3(t * t, C), 128, bytes, s>>>(np, np, np, alpha, u(A), np, (long long)cs, u(B), np, (long long)cs,
-                                                                  reinterpret_cast<unsigned char*>(out), np, (long long)cs, ovf);
+    fp8GemmTN_128_2S_H16K<FULL><<<dim3(t * t, C), 128, bytes, s>>>(np, np, np, u(A), np, (long long)cs, u(B), np, (long long)cs,
+                                                                  reinterpret_cast<unsigned char*>(out), np, (long long)cs, scale, ovf);
   };
   if ((np & 127) == 0) go(std::true_type{}); else go(std::false_type{});
 }
