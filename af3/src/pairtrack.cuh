@@ -1056,7 +1056,7 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   const half* tdWd = nullptr;
   const std::string t2w = pre + ".transition2";
   if (I >= 64 && (I & 63) == 0 && (C == 320 || C == 448 || C == 512) &&
-      (ccOf() == 120 || ccOf() == 121) && lfmath::allowApprox() && haccAllowed() &&
+      (ccOf() == 120 || ccOf() == 121 || (LF_WIDE_H16_SM89 && ccOf() == 89)) && lfmath::allowApprox() && haccAllowed() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(gated)) & 15) == 0 &&
       lenW(t2w) == (size_t)I * (size_t)C && h16KernReady<transDownGemm80K>()) {
