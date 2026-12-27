@@ -12,9 +12,11 @@
 #include "diffcluster80.h"
 #endif
 
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
 inline LF_TLS int DC_STEP_CALL = -1;
 inline LF_TLS bool DC_FORCE_REFRESH = false;
 inline LF_TLS bool DC_ROOM_OK = false;
+#endif
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -6290,7 +6292,9 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
+#endif
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
