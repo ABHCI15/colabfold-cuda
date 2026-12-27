@@ -88,7 +88,7 @@ inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
   const half* w1Ptr = Wh(w1Name);
   const half* w2Ptr = Wh(w2Name);
   const WEntry* we1 = packedWeight(w1Ptr, C, upCols, 1, ovf);
-  const WEntry* we2 = packedWeight(w2Ptr, I, C, 0, ovf);
+  const WEntry* we2 = we1 ? packedWeight(w2Ptr, I, C, 0, ovf) : nullptr;     // (both or neither: a lone copy would only take room)
   if (!we1 || !we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
