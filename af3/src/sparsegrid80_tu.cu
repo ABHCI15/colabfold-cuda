@@ -2012,7 +2012,7 @@ select_topk_aniso_k(
       if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (lane == k) sel_i = bi;
-    if (lane == 0 && bi < nkBlk) my_sc[bi] = -INFINITY;
+    if (bi < nkBlk && (bi & 31) == lane) my_sc[bi] = -INFINITY;  // (by the lane that reads it: CODEX)
     __syncwarp();
   }
   for (int sz = 2; sz <= 32; sz <<= 1) {
