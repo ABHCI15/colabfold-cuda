@@ -167,7 +167,7 @@ static int esm2Group(const std::vector<Record>& records, size_t first, int width
   if (chains > 1) {
     // x, xn, qkv, ctx, h and output (11C floats), xh (4C halves), ids and rotation table.
     const size_t scratchBytes = chains * rows * (13 * width + 65) * sizeof(float);
-    if (!roomFor(scratchBytes + 4 * width * width * sizeof(__half) + (width / 64) * rows * rows * sizeof(float))) return 1;
+    if (!esm2::groupRoom(scratchBytes + 4 * width * width * sizeof(__half) + (width / 64) * rows * rows * sizeof(float))) return 1;
   }
   return chains;
 }
@@ -268,6 +268,7 @@ static int run(int argc, char** argv) {
   FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
   FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
   EsmcReplay replay;
+  esm2::PersistW16Scope weightCache(esm2Model);
   for (size_t first = 0; first < records.size(); ) {
     auto& r = records[first];
     const int chains = esm2Model && layer > 0 ? esm2Group(records, first, width) : 1;
@@ -281,7 +282,7 @@ static int run(int argc, char** argv) {
       tokens.push_back(2);
     }
     first += chains;
-    int* ids = scratch<int>("plm.ids", tokens.size());
+    int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;
     auto save = [&](int k, const float* x) {
@@ -297,7 +298,7 @@ static int run(int argc, char** argv) {
       else save(k, x);
     };
     if (esm2Model) {
-      float* x = scratch<float>("plm.last", chains * count);
+      float* x = esm2::cacheScratch<float>("plm.last", chains * count);
       esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1, earlier, chains);
       for (int i = 0; i < chains; ++i) save(layer, x + i * count);
     } else {

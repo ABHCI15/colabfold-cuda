@@ -1457,6 +1457,9 @@ struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
+  // Optional derived resident-weight caches. Notify before resident names/storage can be reused;
+  // ordinary input unloads do not invalidate a resident tower.
+  std::vector<std::function<void()>> residentForgetHooks;
   bool tryLoad(const std::string& dir, std::string& err) {
     std::ifstream idx(dir + "/model.idx");
     if (!idx) { err = "no " + dir + "/model.idx"; return false; }
@@ -1865,6 +1868,11 @@ struct Model {
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
     if (seg < 0) return names;
+    for (size_t si = (size_t)seg; si < segs.size(); ++si) if (!segs[si].residentRecs.empty()) {
+      waitUploads();
+      for (auto& f : residentForgetHooks) f();
+      break;
+    }
     for (auto it = index.begin(); it != index.end();) {
       if (it->second.seg >= seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
@@ -1872,6 +1880,7 @@ struct Model {
     for (size_t si = (size_t)seg; si < segs.size(); ++si) {
       Segment& s = segs[si];
       if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
+      if (s.resident) { CK(lfDeviceSynchronize()); CK(lfFree(s.resident)); s.resident = nullptr; ++MEM_GEN; }
       for (auto& [g, h] : s.halfMirrors) lfFree(h);
       s.halfMirrors.clear();
       if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
@@ -2012,6 +2021,11 @@ struct Model {
   // 6.4 GB, idle once the language model has run), and the next fold reads it back from its shards - the
   // same codes and scales bundleUp copied
   size_t parkResident() {
+    for (const auto& s : segs) if (s.resident) {
+      waitUploads();
+      for (auto& f : residentForgetHooks) f();
+      break;
+    }
     size_t freed = 0;
     for (auto& s : segs) if (s.resident) { CK(lfFree(s.resident)); s.resident = nullptr; freed += s.residentBytes; ++MEM_GEN; }
     return freed;
