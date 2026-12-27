@@ -633,7 +633,7 @@ __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, in
 // ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
 __device__ __align__(16) unsigned long long LF_DT_OFF[2];
 __device__ __forceinline__ uint32_t adaPk16(float a, float b) { const __half2 h = __floats2half2_rn(a * (1.f / 64.f), b * (1.f / 64.f)); return *reinterpret_cast<const uint32_t*>(&h); }   // (adaln_f16_90.cuh's residual)
-struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* actBf; bool f16; };   // (f16: actBf holds f16 / 64, adaln_f16_90.cuh)
+struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* actBf; unsigned* f16Ovf; };   // (f16Ovf set: actBf holds f16 / 64, adaln_f16_90.cuh)
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
 inline LF_TLS bool DT_PRE_ON = false;
@@ -4749,6 +4749,9 @@ inline void diffusionSharedBuffers(int n) {
 // encoder, which reads neither); 2: everything after them; 0: both
 inline LF_TLS int DT_PHASE = 0;
 // The e4m3 scales (x16 AdaLN, x0.25 Chai-1 / x4 other gated per H100A 9f03227 ATP audit).
+#ifndef LF_QKV_X16
+#define LF_QKV_X16 1
+#endif
 inline float adaln8Scale() { static const float s = 16.f; return s; }
 inline float down8Scale() {
   return ADA_RAW ? 0.25f : 4.f;
@@ -5012,8 +5015,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   // (the residual as f16 / 64: every block's two norms take gatedAddAdaLnF16K, the first block seeds it, decoderNorm reads it last)
-  const bool actF16 = useAct16 && LF_ADALN_F16 && getenv("NOF16") == nullptr && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&
-                      n <= LF_ADALN_F16_MAX && (ldn & 7) == 0 && (ldr & 7) == 0 && tri90::smCount() >= 114 && dtAct16On();
+  const bool wantActF16 = useAct16 && LF_ADALN_F16 && getenv("NOF16") == nullptr && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&
+                      n <= LF_ADALN_F16_MAX && (ldn & 7) == 0 && (ldr & 7) == 0 && tri90::smCount() >= 114 &&
+                      !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
+  unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
+  const bool actF16 = actF16Ovf != nullptr;
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
   int8_t* i8Q   = useDiffI8 ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8 ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
@@ -5079,6 +5085,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
+    // (--approx: the rows at a fixed x16 like the up projection's, in place of a scale a row written beside them and read back by the
+    //  product. e4m3 keeps its relative precision at any scale; what a row's own scale buys is values past 28)
+    bool x16 = false;
+    if constexpr (std::is_same_v<T, half>)
+      x16 = LF_QKV_X16 && getenv("NOX16") == nullptr && qkvAllE8 && !noResidual && !qkvOnly && lfmath::allowApprox() && dgemm90::zy8QkvTakes((int)grows, C, 4 * Wd, at(qkvg, 4 * Wd));
     bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
     [[maybe_unused]] bool qkvMx2 = false;
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
@@ -5126,8 +5137,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
         if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
       } else {
-        if (qkv8) ADALN_E8 = qkv8Sc;
-        if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
+        if (qkv8 || x16) ADALN_E8 = qkv8Sc;
+        if (qkvHyb && !x16) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
         if ((wQkvI8 || wQkvVgI8) && !qkv8 && !qkvHyb && (!useAct16 || LF_ACTBF_SM8X)) {
           ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
           ADALN_I8_DUAL_OUT = (wQkvVgI8 != nullptr);
@@ -5149,7 +5160,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n);
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -5254,10 +5265,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scV512, NQ, 2 * Wd, 3 * Wd, 1.f / 512.f);
           pdlMarkPack();
         }
-        if (!dualDone) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
-        e8Sat("denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
+        if (!dualDone && !x16) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
+        e8Sat(x16 ? "denoiser: QKV All-E8 AdaLN (x16)" : "denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
         const float* useWSc = useTokQk8 ? w8.scVtQk8 : (useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc));
-        if (zy8q) dgemm90::runZy8Qkv(x8, w8.w8p, xSc, useWSc, at(qkvg, NQ), (int)grows);
+        if (zy8q) dgemm90::runZy8Qkv(x8, w8.w8p, x16 ? nullptr : xSc, useWSc, at(qkvg, NQ), (int)grows);
         else
         dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0, qk8Buf, useTokQk8 ? w8.qBiasSc : nullptr);
         qkvEarly = true;
@@ -5952,7 +5963,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
                                                           ldr, krows, C, n, at(proj, C), at(zLast, ldr));
     else if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
-      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, n, true, useAct16 ? actBf : nullptr, actF16 };
+      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, n, true, useAct16 ? actBf : nullptr, actF16 ? actF16Ovf : nullptr };
     else
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(proj, C), at(zLast, ldr),
                                                           ldr, krows, C, n);
@@ -5975,7 +5986,7 @@ inline bool dec16On() { static const bool on = true; return on; }
 template <bool ADD, bool ACT16 = false, bool ACTF16 = false>
 __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x, const half* __restrict__ y, const half* gate, int ld,
                                                      int period, size_t rows, const float* __restrict__ scale,
-                                                     const float* __restrict__ offset, half* __restrict__ out) {
+                                                     const float* __restrict__ offset, half* __restrict__ out, unsigned* f16Ovf = nullptr) {
   if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   size_t r, pr;
@@ -6012,6 +6023,9 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  // A nonfinite stored residual survives every gated add. The decoder already reduces each row in float.
+  if constexpr (ACTF16)
+    if (lane == 0 && (__float_as_uint(s) & 0x7f800000u) == 0x7f800000u) atomicExch(f16Ovf, 1u);
   const float mean = s * (1.f / 768.f);
   float q = 0.f;
 #pragma unroll
@@ -6089,7 +6103,10 @@ inline void decoderNorm(const DtParts& p, const float* act, half* actH, int n, s
     if (!r) continue;
     const DtLastRes& lr = p.r[k]; const float* a = act + r0 * 768; half* o = actH + r0 * 768;
     const dim3 grid((unsigned)((r + lr.period - 1) / std::max(lr.period, 1)), (unsigned)((lr.period + 7) / 8));
-    if (lr.pending && lr.actBf && lr.f16) addLnHalf768K<true, true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
+    if (lr.pending && lr.actBf && lr.f16Ovf) {
+      fl90::PV_HACC_USED = true;
+      addLnHalf768K<true, true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o, lr.f16Ovf);
+    }
     else if (lr.pending && lr.actBf) addLnHalf768K<true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
     else if (lr.pending) addLnHalf768K<true, false><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
     else addLnHalf768K<false><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o);

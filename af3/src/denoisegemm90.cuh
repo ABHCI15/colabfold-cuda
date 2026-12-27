@@ -6687,7 +6687,7 @@ inline bool qkv16Takes(int M, int K, int N, const half* out) {
 // no shuffles in the epilogue, more of the weight on its way before the kernel ahead has finished. The same products in the same
 // order as launchF16ZeroYTile's, so the same bytes. The caller packs W for the form this answers: ask once, use the answer for both.
 #ifndef LF_ZY16_OUT90
-#define LF_ZY16_OUT90 25      // 1: to 1,024 rows on 132 SMs (64 x 96 tiles). 2: 1,537 to 2,048 (128 x 96). 4: 3,169 to 4,224 (128 x 192). 8: 5,761 to 6,336 (192 x 192). 16, 32: the up-projection
+#define LF_ZY16_OUT90 9      // 1: to 1,024 rows on 132 SMs (64 x 96 tiles). 2: 1,537 to 2,048 (128 x 96). 4: 3,169 to 4,224 (128 x 192). 8: 5,761 to 6,336 (192 x 192). 16, 32: the up-projection
 #endif
 inline int zy16OutMask() { static const int m = getenv("ZY16") ? atoi(getenv("ZY16")) : LF_ZY16_OUT90; return m; }   // TEST ONLY
 inline int zy16Sms() { static const int s = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }(); return s; }

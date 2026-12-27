@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p)
     const int row = r0 + 8 * side;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      const float sx = SC ? p.xSc[row] : 0.f;
+      const float sx = SC ? (p.xSc ? p.xSc[row] : p.alpha) : 0.f;
       store(acc, dst, 2 * side, sSc + tig * 8, sx);
       if constexpr (TWO) store(acc1, dst + 128, 2 * side, sSc + 128 + tig * 8, sx);
     }
@@ -285,8 +285,8 @@ __global__ void __launch_bounds__(512, 1) qkvAllE8WResZyK(const __grid_constant_
     runChunk(std::integral_constant<int, 0>{});
     if (ub == sj) PDL_WAIT();
     const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
-    const float sx0 = (r0 < p.M) ? p.xSc[r0] : 0.f;
-    const float sx1 = (r1 < p.M) ? p.xSc[r1] : 0.f;
+    const float sx0 = (r0 < p.M) ? (p.xSc ? p.xSc[r0] : p.alpha) : 0.f;
+    const float sx1 = (r1 < p.M) ? (p.xSc ? p.xSc[r1] : p.alpha) : 0.f;
     runChunk(std::integral_constant<int, 1>{});
     wgmma_wait<1>();
     if (rel) mbar_arrive_cta(xeM + 0);
@@ -341,21 +341,22 @@ inline void launchQkvWRes(const uint8_t* x8, const uint8_t* w8, const float* xSc
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 768, 3072, 768, 128, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  p.out = out; p.M = M; p.N = 3072; p.xSc = xSc; p.wSc = wSc;
+  p.out = out; p.M = M; p.N = 3072; p.alpha = 1.f / 16.f; p.xSc = xSc; p.wSc = wSc;
   const int per = sms / 16;
   pdlLaunch(qkvAllE8WResZyK, dim3((unsigned)(16 * per)), dim3(512), smem, p);
 }
 
 // The Q, K, V and G projection, [M][3072] in one launch, with a scale a row of X and one a column of W: the smallest tile that gives
 // every tile its own SM (or weight-resident qkvAllE8WResZyK past one wave). The same bytes as qkvAllE8_144WsPersistK.
+// (no xSc: every row of x at x16)
 inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms) {
   const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192, m256 = (M + 255) / 256;
   if (m256 * 16 > sms)       { launchQkvWRes(x8, w8, xSc, wSc, out, M, sms); return; }
-  if (m64 * 32 <= sms)       launch<1, 96, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else if (m64 * 16 <= sms)  launch<1, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else if (m128 * 16 <= sms) launch<2, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else if (m192 * 16 <= sms) launch<3, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else                       launch<4, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  if (m64 * 32 <= sms)       launch<1, 96, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
+  else if (m64 * 16 <= sms)  launch<1, 192, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
+  else if (m128 * 16 <= sms) launch<2, 192, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
+  else if (m192 * 16 <= sms) launch<3, 192, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
+  else                       launch<4, 192, 4, 768, true>(x8, w8, out, M, 1.f / 16.f, 3072, xSc, wSc);
 }
 
 // SwiGLU as upswiglu90.cuh's sv and sv_h2 round it: x sigmoid(x) v, the sigmoid from a tanh
