@@ -2008,6 +2008,33 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn, /*m8tile=*/false));
             });
           }
+#ifndef LF_MOL1_TMA_LIVE
+#define LF_MOL1_TMA_LIVE 0
+#endif
+#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+          // Compact FP8 contraction on Hopper. Preserve the input packing
+          // and the 64-plane output slabs. Only the last slab may be short.
+          if constexpr (CC == 320 || CC == 448) {
+            if (C == CC && PAIR16 && approxAllowed(2) && M.flag("trunk.dialect.pairMixer") &&
+                hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15) &&
+                !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2 && K < C && (K == 64 || K == 128)) {
+              const int products = std::max(8, (live::products(pre, C) + 7) & ~7);
+              if (products < K) {
+                if (!capturingNow()) fp8LtHold();
+                fp8GemmTN(np8, np8, np8, alpha, outgoing ? b8 : a8, np8, (long long)cs8,
+                          outgoing ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
+                const float* g = W(pre + ".centerNormScale");
+                const float* z = W(pre + ".centerNormOffset");
+                const half* w = Wh(pre + ".outputProjection");
+                if (!toutw90::run<CC>(PAIR16, pb, g, z, w, t2, into(pair), n, np8, K, products)) {
+                  toutw90::zeroPlanes(pb, cs8, products, K);
+                  triangleOutRun<CC, WO, __nv_bfloat16>(pb, g, z, w, t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+                }
+                return;
+              }
+            }
+          }
+#endif
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
