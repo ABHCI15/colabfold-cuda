@@ -13,6 +13,9 @@
 #ifndef LF_PAE_INTER90
 #define LF_PAE_INTER90 1
 #endif
+#ifndef LF_CONF_TM_GPU
+#define LF_CONF_TM_GPU 1
+#endif
 
 namespace gout90 {
 void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
@@ -863,6 +866,155 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
                          const float* hostSeq = nullptr) {
   confidenceTm(out, term.data(), std::move(chain), seqMask, n, hostSeq);
 }
+#if LF_CONF_TM_GPU
+// WARP #8115157791 exact 53-bit parallel FP64 row reduction for global pTM / ipTM:
+// For n <= 16384, any FP32 value with x == 0 or 2^-15 <= |x| < 2 is an exact multiple of 2^-38,
+// so any sum of <= 16384 terms fits exactly in IEEE-754 FP64's 53-bit significand (0-ULP associative).
+// Rows with any outlier (including NaN, Inf, subnormal, |x| < 2^-15, |x| >= 2) fall back inside the
+// same CTA to warp-0 coalesced serial ascending-j FP64 summation (0 atomics, 100% bit-exact).
+__global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* __restrict__ seqMask,
+                                   const int* __restrict__ asym, const char* __restrict__ frame,
+                                   int n, double* __restrict__ meanOut, uint8_t* __restrict__ hasOut) {
+  const int i = (int)blockIdx.x;
+  if (i >= n) return;
+  const int tid = (int)threadIdx.x;
+  if (!frame[i] || !(seqMask[i] > 0.f)) {
+    if (tid == 0) {
+      hasOut[(size_t)i * 2] = 0;
+      hasOut[(size_t)i * 2 + 1] = 0;
+      meanOut[(size_t)i * 2] = 0.0;
+      meanOut[(size_t)i * 2 + 1] = 0.0;
+    }
+    return;
+  }
+  const int ai = asym[i];
+  const float* row = term + (size_t)i * (size_t)n;
+  double tot = 0.0, totX = 0.0;   // +0.0 init prevents -0.0 under RN-even
+  int cnt = 0, cntX = 0;
+  int outlier = 0;
+  for (int j = tid; j < n; j += 256) {
+    if (!(seqMask[j] > 0.f)) continue;
+    const float x = row[j];
+    const uint32_t u = __float_as_uint(x) & 0x7fffffffu;
+    if (!(u == 0u || (u >= 0x38000000u && u < 0x40000000u))) outlier = 1;
+    const double dx = (double)x;
+    tot = __dadd_rn(tot, dx);
+    ++cnt;
+    if (ai != asym[j]) {
+      totX = __dadd_rn(totX, dx);
+      ++cntX;
+    }
+  }
+  __shared__ double sTot[256], sTotX[256];
+  __shared__ int sCnt[256], sCntX[256], sOut[256];
+  sTot[tid] = tot; sTotX[tid] = totX;
+  sCnt[tid] = cnt; sCntX[tid] = cntX;
+  sOut[tid] = outlier;
+  __syncthreads();
+  for (int w = 128; w > 0; w >>= 1) {
+    if (tid < w) {
+      sTot[tid]  = __dadd_rn(sTot[tid],  sTot[tid + w]);
+      sTotX[tid] = __dadd_rn(sTotX[tid], sTotX[tid + w]);
+      sCnt[tid]  += sCnt[tid + w];
+      sCntX[tid] += sCntX[tid + w];
+      sOut[tid]  |= sOut[tid + w];
+    }
+    __syncthreads();
+  }
+  if (sOut[0] == 0) {
+    if (tid == 0) {
+      const int c0 = sCnt[0], c1 = sCntX[0];
+      hasOut[(size_t)i * 2]      = c0 ? 1u : 0u;
+      hasOut[(size_t)i * 2 + 1]  = c1 ? 1u : 0u;
+      meanOut[(size_t)i * 2]     = c0 ? __ddiv_rn(sTot[0],  (double)c0) : 0.0;
+      meanOut[(size_t)i * 2 + 1] = c1 ? __ddiv_rn(sTotX[0], (double)c1) : 0.0;
+    }
+    return;
+  }
+  // Warp-0 coalesced serial fallback in strict ascending j order for outlier/NaN/Inf rows
+  if (tid < 32) {
+    double st = 0.0, stX = 0.0;
+    int sc = 0, scX = 0;
+    for (int j0 = 0; j0 < n; j0 += 32) {
+      const int j = j0 + tid;
+      const bool live = (j < n) && (seqMask[j] > 0.f);
+      const float x = live ? row[j] : 0.f;
+      const bool inter = live && (ai != asym[j]);
+      const uint32_t liveMask  = __ballot_sync(0xffffffffu, live);
+      const uint32_t interMask = __ballot_sync(0xffffffffu, inter);
+#pragma unroll
+      for (int lane = 0; lane < 32; ++lane) {
+        const float v = __shfl_sync(0xffffffffu, x, lane);
+        if (tid == 0 && (liveMask & (1u << lane))) {
+          const double dv = (double)v;
+          st = __dadd_rn(st, dv);
+          ++sc;
+          if (interMask & (1u << lane)) {
+            stX = __dadd_rn(stX, dv);
+            ++scX;
+          }
+        }
+      }
+    }
+    if (tid == 0) {
+      hasOut[(size_t)i * 2]      = sc  ? 1u : 0u;
+      hasOut[(size_t)i * 2 + 1]  = scX ? 1u : 0u;
+      meanOut[(size_t)i * 2]     = sc  ? __ddiv_rn(st,  (double)sc)  : 0.0;
+      meanOut[(size_t)i * 2 + 1] = scX ? __ddiv_rn(stX, (double)scX) : 0.0;
+    }
+  }
+}
+
+inline const char* frameMaskDevice(int n) {
+  struct FrameMaskCache {
+    char* pin = nullptr; size_t cap = 0;
+    uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0;
+    char* dev = nullptr;
+  };
+  static LF_TLS FrameMaskCache fmc;
+  static LF_TLS bool fmcHooked = false;
+  if (!fmcHooked) {
+    FORGET_HOOKS.push_back([] {
+      if (fmc.pin) { CK(cudaFreeHost(fmc.pin)); fmc.pin = nullptr; fmc.cap = 0; }
+      fmc.dev = nullptr;
+    });
+    fmcHooked = true;
+  }
+  char* dFrame = scratch<char>("conf.frameMask", n);
+  if (fmc.atomGen == (uint64_t)SCORE_ATOMS_GEN && fmc.scratchRel == SCRATCH_RELEASES &&
+      fmc.n == n && fmc.dev == dFrame) {
+    return dFrame;
+  }
+  const std::vector<char> frame = tokenFrameMask(n);
+  if (fmc.cap < (size_t)n) {
+    if (fmc.pin) CK(cudaFreeHost(fmc.pin));
+    CK(cudaMallocHost(&fmc.pin, (size_t)n));
+    fmc.cap = (size_t)n;
+  }
+  memcpy(fmc.pin, frame.data(), (size_t)n);
+  CK(cudaMemcpyAsync(dFrame, fmc.pin, (size_t)n, cudaMemcpyHostToDevice, STREAM));
+  fmc.atomGen = (uint64_t)SCORE_ATOMS_GEN; fmc.scratchRel = SCRATCH_RELEASES;
+  fmc.n = n; fmc.dev = dFrame;
+  return dFrame;
+}
+
+inline void confidenceTmFromRows(ConfidenceOut& out, const double* mean, const uint8_t* has,
+                                 std::vector<float> chain, int n) {
+  auto reduce = [&](int which) {
+    double best = -1e30; bool any = false;
+    for (int i = 0; i < n; ++i) {
+      if (!has[(size_t)i * 2 + which]) continue;
+      const double v = mean[(size_t)i * 2 + which];
+      if (std::isnan(v)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
+      any = true; best = std::max(best, v);
+    }
+    return any ? best : NAN;
+  };
+  out.ptm = reduce(0); out.iptm = familyIptm(reduce(1));     // (protenix's: one chain's ipTM is 0, scores.cuh)
+  out.tmTerm = std::move(chain);
+}
+#endif
+
 // (opus-55-opt-h100) deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
 // pinned memory and returns at once; confidenceFinish waits for them and does the host part. af3.cu queues the next
 // sample's head before it finishes this one, so the host's scoring of a sample runs beside the next one's GPU work
@@ -872,6 +1024,10 @@ struct ConfDeferred {
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
   std::vector<float> seqBuf; const float* hostSeq = nullptr;
   bool hasPde = true;
+#if LF_CONF_TM_GPU
+  bool gpuTm = false;
+  size_t tmMeanOff = 0, tmHasOff = 0;   // offsets in float units inside pin[] (tmMeanOff is 8-byte aligned)
+#endif
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
@@ -1359,8 +1515,35 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   else confidencePlddt(out, single, n, Cs, headNorm);
   if (CONF_DEFER) {
     ConfDeferred& d = *CONF_DEFER;
+    const size_t pd = (size_t)n * std::min(dense, 24);
+#if LF_CONF_TM_GPU
+    const bool useGpuTm = (n > 0 && n <= 16384);
+    if (useGpuTm) {
+      double* dTmMean = scratch<double>("conf.tmMean", (size_t)n * 2);
+      uint8_t* dTmHas = scratch<uint8_t>("conf.tmHas", (size_t)n * 2);
+      tmReduceRowsExactK<<<(unsigned)n, 256, 0, STREAM>>>(tmTerm, tmSeqMask, asymDev, frameMaskDevice(n), n, dTmMean, dTmHas);
+      const size_t nMat = needPde ? 3 : 2;
+      const size_t tmMeanOff = (nMat * pairs + pd + 1) & ~size_t(1);   // 8-byte aligned in float units
+      const size_t tmHasOff = tmMeanOff + (size_t)n * 4;               // 2*n doubles = 4*n floats
+      const size_t need = tmHasOff + ((size_t)n * 2 + 3) / 4;
+      if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
+      if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+      CK(cudaMemcpyAsync(d.pin, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaMemcpyAsync(d.pin + pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+      if (needPde) CK(cudaMemcpyAsync(d.pin + 2 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaMemcpyAsync(d.pin + tmMeanOff, dTmMean, (size_t)n * 2 * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaMemcpyAsync(d.pin + tmHasOff, dTmHas, (size_t)n * 2 * sizeof(uint8_t), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaEventRecord(d.ev, STREAM));
+      d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = tmSeqMask; d.hasPde = needPde;
+      d.gpuTm = true; d.tmMeanOff = tmMeanOff; d.tmHasOff = tmHasOff;
+      d.seqBuf.clear(); d.hostSeq = nullptr;
+      return out;
+    }
+    d.gpuTm = false;
+#endif
     const size_t nMat = needPde ? 4 : 3;
-    const size_t pd = (size_t)n * std::min(dense, 24), need = nMat * pairs + pd;
+    const size_t need = nMat * pairs + pd;
     if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
     if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
     CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
@@ -1373,6 +1556,32 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
     return out;
   }
+#if LF_CONF_TM_GPU
+  const bool useGpuTmEager = (n > 0 && n <= 16384);
+  std::vector<double> tmMeanHost; std::vector<uint8_t> tmHasHost;
+  std::vector<float> tmHost;
+  std::vector<float> chainHost(pairs);
+  out.pae.resize(pairs);
+  if (needPde) out.pde.resize(pairs);
+  if (useGpuTmEager) {
+    double* dTmMean = scratch<double>("conf.tmMean", (size_t)n * 2);
+    uint8_t* dTmHas = scratch<uint8_t>("conf.tmHas", (size_t)n * 2);
+    tmReduceRowsExactK<<<(unsigned)n, 256, 0, STREAM>>>(tmTerm, tmSeqMask, asymDev, frameMaskDevice(n), n, dTmMean, dTmHas);
+    tmMeanHost.resize((size_t)n * 2); tmHasHost.resize((size_t)n * 2);
+    CK(cudaMemcpyAsync(tmMeanHost.data(), dTmMean, (size_t)n * 2 * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(tmHasHost.data(), dTmHas, (size_t)n * 2 * sizeof(uint8_t), cudaMemcpyDeviceToHost, STREAM));
+  } else {
+    tmHost.resize(pairs);
+    CK(cudaMemcpyAsync(tmHost.data(), tmTerm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
+  CK(cudaMemcpyAsync(chainHost.data(), tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(out.pae.data(), pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (needPde) CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  finishConfidencePlddt(out, n, dense);
+  if (useGpuTmEager) confidenceTmFromRows(out, tmMeanHost.data(), tmHasHost.data(), std::move(chainHost), n);
+  else confidenceTm(out, tmHost, std::move(chainHost), tmSeqMask, n);
+#else
   std::vector<float> tmHost(pairs), chainHost(pairs);
   out.pae.resize(pairs);
   if (needPde) out.pde.resize(pairs);
@@ -1383,6 +1592,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   CK(cudaStreamSynchronize(STREAM));
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), tmSeqMask, n);
+#endif
   if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
   if (tmRna) {     // the best RNA anchor's mean over the RNA tokens (0 where no RNA token has a frame, as Nucleo's)
     const std::vector<float> term = download(tmRna, pairs);
@@ -1405,18 +1615,49 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 // confidenceFinish copies them out - af3.cu's sample thread renders the file's text and reduces the summary's chain
 // scores from them while confidenceFinish runs)
 inline void confidenceWait(ConfDeferred& d) { CK(cudaEventSynchronize(d.ev)); }
+#if LF_CONF_TM_GPU
+inline const float* confidencePae(const ConfDeferred& d) { return d.pin + (d.gpuTm ? d.pairs : 2 * d.pairs); }
+inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + (d.gpuTm ? 0 : d.pairs); }
+#else
 inline const float* confidencePae(const ConfDeferred& d) { return d.pin + 2 * d.pairs; }
 inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + d.pairs; }     // (ConfidenceOut's tmTerm)
+#endif
 // confidenceFinish in its two parts: the per-atom pLDDT first - all a structure file needs of the head, so af3.cu starts
 // the sample's structure on it - then the pair planes and the TM scores
 inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   CK(cudaEventSynchronize(d.ev));
+#if LF_CONF_TM_GPU
+  const size_t p = d.pairs, nMat = (d.hasPde ? 4 : 3) - (d.gpuTm ? 1 : 0);
+#else
   const size_t p = d.pairs, nMat = d.hasPde ? 4 : 3;
+#endif
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
   finishConfidencePlddt(out, d.n, d.dense);
 }
 inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   const size_t p = d.pairs;
+#if LF_CONF_TM_GPU
+  if (d.gpuTm) {
+    auto planes = [&] {
+      out.pae.assign(d.pin + p, d.pin + 2 * p);
+      if (d.hasPde) out.pde.assign(d.pin + 2 * p, d.pin + 3 * p);
+    };
+    auto chain = [&] { return std::vector<float>(d.pin, d.pin + p); };
+    const double* meanP = reinterpret_cast<const double*>(d.pin + d.tmMeanOff);
+    const uint8_t* hasP = reinterpret_cast<const uint8_t*>(d.pin + d.tmHasOff);
+    if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
+      auto planesDone = std::async(std::launch::async, planes);
+      auto chainDone = std::async(std::launch::async, chain);
+      confidenceTmFromRows(out, meanP, hasP, {}, d.n);
+      out.tmTerm = chainDone.get();
+      planesDone.get();
+    } else {
+      planes();
+      confidenceTmFromRows(out, meanP, hasP, chain(), d.n);
+    }
+    return;
+  }
+#endif
   auto planes = [&] {
     out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);
     if (d.hasPde) out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
