@@ -658,6 +658,12 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if (LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16) && !LF_PAIR_FP16
     ada::FP16IN_MODEL = m == "opendde";
+#if LF_TRIATTN_ADA_F32
+    ada::F32_MODEL = (m == "protenix2");
+    if (ada::F32_MODEL && ccOf() == 89 && gemm16Sms() == 142) {
+      if (ada_f32::ready()) (void)fl90::pvOvfDev();
+    }
+#endif
 #endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
