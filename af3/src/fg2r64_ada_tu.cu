@@ -42,8 +42,13 @@ static_assert((size_t)A16_WARPS * RR * 16 * D * 2 <= A16_STAGE, "A16 epilogue fi
 #define FG2R64_ADA_MINB3 1
 #endif
 
-#if FG2R64_ADA_DEV && LF_FG2R64_ADA_E8 && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define FG2R64_ADA_E8_CUDA_OK 1
+#else
+#define FG2R64_ADA_E8_CUDA_OK 0
+#endif
+
+#if FG2R64_ADA_DEV && LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
 #define FG2R64_ADA_E8_DEV 1
 #else
 #define FG2R64_ADA_E8_DEV 0
@@ -1313,7 +1318,7 @@ static int probeAndConfigure(int dev) {
     mask |= 2;
   }
 #endif
-#if LF_FG2R64_ADA_E8
+#if LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
   if ((size_t)perSm >= (size_t)2 * (E8_SMEM + 1024) && (size_t)maxOpt >= E8_SMEM &&
       cfgKernel(fg2r64AdaE8hK<half, false>, E8_SMEM) &&
       cfgKernel(fg2r64AdaE8hK<half, true>,  E8_SMEM) &&
@@ -1349,7 +1354,7 @@ static void launchImpl(Mode mode, const half* qkvg, const half* bias, int biasSt
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
-#if LF_FG2R64_ADA_E8
+#if LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
     if (mode == MODE_E8) {
       dim3 grid((unsigned)((n + E8_BQ - 1) / E8_BQ), (unsigned)((r + RR - 1) / RR * heads));
       if (qBias) {
