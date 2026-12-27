@@ -5,6 +5,7 @@
 #include "ctr16pp.cuh"
 #include "ctr400s.cuh"
 #include "fp8pair.h"
+#include "tribean80.h"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -558,6 +559,16 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
 }
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
+#if LF_TRI_BEAN80 && defined(LF_AF3_MAIN_TU)
+  if (lfmath::allowApprox() && tribean80::eligible(ccOf(), np, cs, C, a, b, p) && tribean80::ready()) {
+    const size_t tbBytes = tribean80::scratchBytes(np, C);
+    if (lever("tri.bean80", tbBytes)) {
+      unsigned char* tbBuf = scratch<unsigned char>("tri.bean80", tbBytes);
+      tribean80::run(outgoing, np, C, alpha, a, b, p, tbBuf, STREAM);
+      return;
+    }
+  }
+#endif
   const float zero = 0.f;
   if (bf16TileBig(!outgoing, np) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
     if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
