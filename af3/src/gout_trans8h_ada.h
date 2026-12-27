@@ -11,10 +11,7 @@
 #define LF_GOUT_TRANS8H_ADA 1
 #endif
 #ifndef LF_GOUT_TRANS8H_ADA_SMS
-#define LF_GOUT_TRANS8H_ADA_SMS 140      // (at every length: measured on 142 SMs)
-#endif
-#ifndef LF_GOUT_TRANS8H_ADA_SMS_LONG      // (from 768 tokens: DAYLIT's RTX 4070 Ti, 60 SMs, trunk -3.0 to -4.5%, same bytes; shorter not timed there)
-#define LF_GOUT_TRANS8H_ADA_SMS_LONG 60
+#define LF_GOUT_TRANS8H_ADA_SMS 60       // (measured on 142 SMs, and by DAYLIT on an RTX 4070 Ti, 60 SMs: 96 to 1,400 tokens, trunk -2.3 to -5.6%, same bytes)
 #endif
 #if LF_GOUT_TRANS8H_ADA
 #include <cstddef>
