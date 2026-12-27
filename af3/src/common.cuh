@@ -1,5 +1,6 @@
 // Shared infrastructure: the exported model file, device weights, scratch, cuBLAS.
 #pragma once
+#include <atomic>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -769,7 +770,9 @@ struct Run { size_t src, dst, bytes; };
 // data: the file mapped, only once the host reads an entry (f()): a large file goes to the device by
 // pread into pinned buffers - a mapping of the 2.9 GB ef2 weights cost ~300 ms of page faults to
 // read and 275 ms more to tear down when the process exited, after its PDB was written
+inline std::atomic<long> SEGMENTS_MADE{0};
 struct Segment { const float* data; size_t bytes; float* device; std::map<std::string, void*> halfMirrors;
+                 long id = ++SEGMENTS_MADE;           // (never given twice: a file's place in Model::segs is, to the next input's)
                  int fd = -1;
                  size_t deviceBytes = 0; std::vector<Run> runs;
                  bool bundle = false; std::string dir; std::vector<std::string> files; std::vector<BRec> recs;
