@@ -9,6 +9,10 @@
 #include <cmath>
 #include <cstdint>
 
+#ifndef LF_SPARSE_GRID80_FAST_SELECTOR
+#define LF_SPARSE_GRID80_FAST_SELECTOR 1
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define SPARSEGRID80_DEV 1
 #else
@@ -61,6 +65,43 @@ __global__ void pool_direct_qkvg_k(
   float wsum = 0.0f;
   int count = 0;
 
+  // On complete blocks the sample count is a constant. Keep K in registers
+  // between the weighted mean and radius passes. Re-read the larger Q tile.
+  if (LF_SPARSE_GRID80_FAST_SELECTOR && RB == 8 && b1 - b0 == RB && t1 - t0 == BLK) {
+    constexpr int samples = RB / 2 * BLK;
+    float cached[NORM_WEIGHTED ? samples : 1];
+    const half* start = qkvg + (((size_t)b0 * N + t0) * 16 + fh) * 32 + d;
+    auto read = [&](int j) { return __half2float(start[((size_t)(j / BLK) * 2 * N + j % BLK) * (16 * D_HEAD)]); };
+#pragma unroll
+    for (int j = 0; j < samples; ++j) {
+      const float x = read(j);
+      if constexpr (NORM_WEIGHTED) {
+        cached[j] = x;
+        float n2 = x * x;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) n2 += __shfl_xor_sync(~0u, n2, mask);
+        const float w = sqrtf(n2 + 1e-8f);
+        acc += x * w;
+        wsum += w;
+      } else acc += x;
+    }
+    const float m = NORM_WEIGHTED ? (wsum > 1e-8f ? acc / wsum : 0.f) : acc / (float)samples;
+    const size_t pos = (size_t)gh * NB + blk;
+    mean_out[pos * 32 + d] = m;
+    float rad = 0.f;
+#pragma unroll
+    for (int j = 0; j < samples; ++j) {
+      float x;
+      if constexpr (NORM_WEIGHTED) x = cached[j]; else x = read(j);
+      const float diff = x - m;
+      float d2 = diff * diff;
+#pragma unroll
+      for (int mask = 16; mask; mask >>= 1) d2 += __shfl_xor_sync(~0u, d2, mask);
+      rad += sqrtf(d2 + 1e-12f);
+    }
+    if (!d) rad_out[pos] = rad / (float)samples;
+    return;
+  }
   for (int b = b0; b < b1; b += b_step) {
     const size_t b_base = (size_t)b * N;
     for (int t = t0; t < t1; ++t) {
@@ -248,38 +289,74 @@ __global__ void evolved_topk_gather_bias_k(
   }
   __syncthreads();
 
-  for (int r = 0; r < NK_KEEP; ++r) {
-    float best_v = -1e30f;
-    int best_i = 0;
-    for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
-      const float v = s_scores[kb];
-      if (v > best_v) { best_v = v; best_i = kb; }
+  // Up to two keys per thread. Count strictly larger scores in parallel.
+  // Compact in key order, the order Bean consumes. A tie across the cutoff
+  // gives too many winners, so keep the original tie break in that case.
+  bool compacted = false;
+  if (LF_SPARSE_GRID80_FAST_SELECTOR && NK_KEEP == 16 && NK_BLK <= 256) {
+    const float a = tid < NK_BLK ? s_scores[tid] : -1.e30f;
+    const float b = tid + 128 < NK_BLK ? s_scores[tid + 128] : -1.e30f;
+    int ra = 0, rb = 0;
+#pragma unroll 8
+    for (int j = 0; j < NK_BLK; ++j) {
+      const float v = s_scores[j];
+      ra += v > a;
+      rb += v > b;
     }
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
-      const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
-      if (ov > best_v) { best_v = ov; best_i = oi; }
-    }
-    if ((tid & 31) == 0) { s_val[tid >> 5] = best_v; s_idx[tid >> 5] = best_i; }
+    const unsigned lo = __ballot_sync(~0u, a > -1.e30f && ra < NK_KEEP);
+    const unsigned hi = __ballot_sync(~0u, b > -1.e30f && rb < NK_KEEP);
+    __shared__ unsigned wins[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    if (!lane) { wins[warp] = lo; wins[warp + 4] = hi; }
     __syncthreads();
-    if (tid == 0) {
-      float fv = s_val[0];
-      int fi = s_idx[0];
-      for (int w = 1; w < 4; ++w) {
-        if (s_val[w] > fv) { fv = s_val[w]; fi = s_idx[w]; }
-      }
-      s_sel[r] = fi;
-      s_scores[fi] = -1e30f;
+    int count = 0, beforeLo = 0, beforeHi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (warp == i) beforeLo = count;
+      if (warp + 4 == i) beforeHi = count;
+      count += __popc(wins[i]);
     }
-    __syncthreads();
+    compacted = count == NK_KEEP;
+    if (compacted) {
+      const unsigned bit = 1u << lane;
+      if (lo & bit) s_sel[beforeLo + __popc(lo & (bit - 1))] = tid;
+      if (hi & bit) s_sel[beforeHi + __popc(hi & (bit - 1))] = tid + 128;
+    }
   }
+  if (!compacted) {
+    for (int r = 0; r < NK_KEEP; ++r) {
+      float best_v = -1e30f;
+      int best_i = 0;
+      for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
+        const float v = s_scores[kb];
+        if (v > best_v) { best_v = v; best_i = kb; }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+      }
+      if ((tid & 31) == 0) { s_val[tid >> 5] = best_v; s_idx[tid >> 5] = best_i; }
+      __syncthreads();
+      if (tid == 0) {
+        float fv = s_val[0];
+        int fi = s_idx[0];
+        for (int w = 1; w < 4; ++w) {
+          if (s_val[w] > fv) { fv = s_val[w]; fi = s_idx[w]; }
+        }
+        s_sel[r] = fi;
+        s_scores[fi] = -1e30f;
+      }
+      __syncthreads();
+    }
 
-  if (tid == 0) {
-    for (int i = 1; i < NK_KEEP; ++i) {
-      const int key = s_sel[i];
-      int j = i - 1;
-      while (j >= 0 && s_sel[j] > key) { s_sel[j + 1] = s_sel[j]; --j; }
-      s_sel[j + 1] = key;
+    if (tid == 0) {
+      for (int i = 1; i < NK_KEEP; ++i) {
+        const int key = s_sel[i];
+        int j = i - 1;
+        while (j >= 0 && s_sel[j] > key) { s_sel[j + 1] = s_sel[j]; --j; }
+        s_sel[j + 1] = key;
+      }
     }
   }
   __syncthreads();

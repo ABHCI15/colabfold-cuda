@@ -18,6 +18,7 @@
 //
 // Compile-time switches (pass via build.sh --define=NAME=VALUE):
 //   LF_SPARSE_GRID80             : 0 (default until scored: compiled out) or 1 (active under --approx)
+//   LF_SPARSE_GRID80_FAST_SELECTOR : 0 restores the original pooling and key selection kernels
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
 //   LF_SPARSE_GRID80_MIN_A100    : the same on an A100 (default 1100)
