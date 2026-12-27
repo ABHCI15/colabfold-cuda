@@ -415,7 +415,7 @@ def served_arm(weights):
     server = [os.path.join(REPO, "cf-bioemu2"), "-", f"--weights={weights or fetched('bioemu2')[0]}"]
     jobs = []
     for name, (inputs, _, _) in fold_cases(weights).items():
-        featurise, fold = split(inputs)
+        featurise, fold = split(inputs, "bioemu2")
         jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), "{dir}", *featurise],
                      fold + ["--samples=5", "--steps=200", "--seed=0"], os.path.join(TMP, name + ".pdb")))
     print("served on one bioemu2 server:", flush=True)

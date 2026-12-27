@@ -205,7 +205,7 @@ def served_arm():
     jobs = []
     for case in fold_cases():
         name, inputs = case[0], case[1]
-        featurise, fold = split(inputs)
+        featurise, fold = split(inputs, "ef2")
         jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--weights={trunk}",
                             *featurise], fold, os.path.join(TMP, name + ".pdb")))
     print("served on one ef2-fast-600m server:", flush=True)
@@ -275,7 +275,7 @@ def samples_arm():
         jobs = []
         for name, inputs, _ in cases:
             if name not in cold3: continue
-            featurise, fold = split(inputs)
+            featurise, fold = split(inputs, "ef2")
             jobs.append((name + "-samples3", [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}",
                                               f"--weights={trunk}", *featurise], [*fold, "--samples=3"], cold3[name]))
         print("--samples=3 served on one ef2-fast-600m server:", flush=True)

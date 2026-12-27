@@ -349,7 +349,7 @@ def served_arm():
                   *([f"--esm-weights={dirs[1]}"] if len(dirs) > 1 else []), "--fold"]
         jobs = []
         for name, _, inputs, fold, *_ in group:
-            featurise, more = split(inputs)
+            featurise, more = split(inputs, "af3")
             jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), "{dir}", "--no-weights",
                                 f"--family={model}", *featurise], more + list(fold), os.path.join(TMP, name + ".pdb")))
         print(f"served on one {model} server:", flush=True)

@@ -194,7 +194,7 @@ class ScratchProofTests(Files):
 
     def test_served_run_times_out_and_reaps_killed_server(self):
         m = self.subject()
-        m.split = lambda inputs: ([], [])
+        m.split = lambda inputs, port: ([], [])
         m.server_for = lambda model: ([], ["true", "{dir}"], ())
 
         class HungProc:
@@ -224,7 +224,7 @@ class ScratchProofTests(Files):
 
     def test_served_run_handles_corrupt_done_and_missing_log(self):
         m = self.subject()
-        m.split = lambda inputs: ([], [])
+        m.split = lambda inputs, port: ([], [])
         m.server_for = lambda model: ([], ["true", "{dir}"], ())
         ok = subprocess.CompletedProcess([], 0, "", "")
         for done_text, expected in (("", "invalid exit status"), ("1\n", "exit 1")):

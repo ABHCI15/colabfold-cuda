@@ -165,7 +165,7 @@ def multi_arm():
         if not os.path.exists(cold):
             return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
         w = weights(model)[0]
-        featurise, _ = split(cases[name][1])
+        featurise, _ = split(cases[name][1], "af2")
         p = subprocess.run([os.path.join(REPO, "cpp", "featurise", "af2-featurise"), os.path.join(root, name),
                             f"--weights={w}", *featurise], cwd=REPO, capture_output=True, text=True)
         if p.returncode:
@@ -180,7 +180,7 @@ def multi_arm():
                 return [f"cf-af2 --multi exited: {open(log.name).read()[-400:]}"]
             time.sleep(0.05)
         for k, (model, name) in enumerate(lanes):      # (both handed before either is awaited: the lanes fold together)
-            _, fold = split(cases[name][1])
+            _, fold = split(cases[name][1], "af2")
             job = os.path.join(root, f"jobs-{k}", "000")
             with open(job + ".tmp", "w") as f:
                 f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
@@ -436,7 +436,7 @@ def served_arm():
         server = [os.path.join(REPO, "cf-af2"), "-", f"--weights={dirs[0]}", "--warm=64,8,8,0"]
         jobs = []
         for name, inputs in cases:
-            featurise, fold = split(inputs)
+            featurise, fold = split(inputs, "af2")
             # (--recycles both reads; --seed is the alignment's, the featuriser's alone: standalone.cpp's af2)
             jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af2-featurise"), "{dir}",
                                 f"--weights={dirs[0]}", *featurise],

@@ -133,7 +133,7 @@ def served_run(mode, run, model, order, tag, startup_timeout=300):
     os.makedirs(jobs)
     flags, featuriser, dropped = server_for(model)
     for name, inputs in {n: i for n, i in order}.items():
-        featurise, _ = split(inputs)
+        featurise, _ = split(inputs, PORT)
         p = subprocess.run([a.replace("{dir}", os.path.join(root, name)) for a in featuriser] + featurise, cwd=REPO,
                            capture_output=True, text=True)
         if p.returncode:
@@ -151,7 +151,7 @@ def served_run(mode, run, model, order, tag, startup_timeout=300):
                 return None, f"server did not start within {startup_timeout}s: " + _read_text(log.name)[-400:]
             time.sleep(0.05)
         for k, (name, inputs) in enumerate(order):
-            _, fold = split(inputs)
+            _, fold = split(inputs, PORT)
             out = os.path.join(root, f"{k:02d}-{name}.pdb")
             job = os.path.join(jobs, f"{k:03d}")
             with open(job + ".tmp", "w") as f:
