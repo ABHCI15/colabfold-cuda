@@ -27,6 +27,7 @@ struct Trunk {
   float* msa;                   // [N, L, 256]
   float* extra;                 // [E, L, 64]
   float* extra16 = nullptr;     // BF16 extra MSA while extra blocks run (extra90::EXTRA16), else null
+  bool extra16Direct = false;   // extraEmbedBf16K wrote BF16 straight into extra (reused by rest() & graph capture)
   float* pair;                  // [L, L, 128]
   const float* msaMask;         // [N, L]
   const float* extraMask;       // [E, L]
@@ -257,6 +258,28 @@ __global__ void extraEmbedK(const int* __restrict__ codes, const float* __restri
   v += hasDel[r] * sw[23 * 64 + c] + delVal[r] * sw[24 * 64 + c];
   out[t] = v + sb[c];
 }
+#ifndef LF_AF2_EXTRA_DIRECT_BF16
+#define LF_AF2_EXTRA_DIRECT_BF16 1
+#endif
+__global__ void extraEmbedBf16K(const int* __restrict__ codes, const float* __restrict__ hasDel,
+                                const float* __restrict__ delVal, const float* __restrict__ w,
+                                const float* __restrict__ b, __nv_bfloat16* __restrict__ out, size_t rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ float sw[25 * 64], sb[64];
+  for (int i = threadIdx.x; i < 25 * 64; i += blockDim.x) sw[i] = w[i];
+  if (threadIdx.x < 64) sb[threadIdx.x] = b[threadIdx.x];
+  __syncthreads();
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * 64) return;
+  size_t r = t >> 6; int c = (int)(t & 63);
+  int code = codes[r];
+  float v = (code >= 0 && code < 23) ? sw[code * 64 + c] : 0.f;
+  v += hasDel[r] * sw[23 * 64 + c] + delVal[r] * sw[24 * 64 + c];
+  out[t] = __float2bfloat16_rn(v + sb[c]);
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
 __global__ void pairMaskK(const float* seqMask, float* out, int L) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)L * L) out[t] = seqMask[t / L] * seqMask[t % L];
@@ -272,7 +295,8 @@ inline LF_TLS bool AF2_TIGHT = false;
 #include "tc5af2trhost.cuh"
 #endif
 // prev: prevMsaRow [L, 256], prevPair [L, L, 128] (null: the pair itself, re-embedded in place), prevPos [L, 37, 3]
-inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prevPair, const float* prevPos) {
+inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prevPair, const float* prevPos,
+                  bool allowExtra16 = false) {
   const std::string E = "evoformer/";
   int L = t.L, N = t.N;
   std::string f = "f" + std::to_string(pass) + "/";
@@ -313,10 +337,18 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
   t.msaOnes = ones(M.f(f + "msa_mask"), (size_t)N * L) && tmplOnes();     // (a template row's mask is the template's)
   t.extraOnes = ones(M.f(f + "extra_msa_mask"), erows);
   t.extraZeros = zeros(M.f(f + "extra_msa_mask"), erows);
+  t.extra16Direct = LF_AF2_EXTRA_DIRECT_BF16 && allowExtra16 && !t.extraZeros && t.extraOnes;
   if (!t.extraZeros) {
-    extraEmbedK<<<blocks(erows * 64), 256, 0, STREAM>>>(
-      Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
-      P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1), t.extra, erows);
+    if (t.extra16Direct) {
+      extraEmbedBf16K<<<blocks(erows * 64), 256, 0, STREAM>>>(
+        Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
+        P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1),
+        reinterpret_cast<__nv_bfloat16*>(t.extra), erows);
+    } else {
+      extraEmbedK<<<blocks(erows * 64), 256, 0, STREAM>>>(
+        Idev(f + "extra_msa"), W(f + "extra_has_deletion"), W(f + "extra_deletion_value"),
+        P(E + "extra_msa_activations/weights", -1), P(E + "extra_msa_activations/bias", -1), t.extra, erows);
+    }
   }
   // the masks into fixed buffers: the stacks after this are replayed as one CUDA graph from pass 1 on,
   // and a graph's pointers do not change between passes
