@@ -10,6 +10,9 @@
 #ifndef LF_GOUT_TRANS8H_ADA
 #define LF_GOUT_TRANS8H_ADA 1
 #endif
+#ifndef LF_GOUT_TRANS8H_ADA_SMS
+#define LF_GOUT_TRANS8H_ADA_SMS 140      // (measured on 142 SMs; smaller Ada cards still to be timed)
+#endif
 #if LF_GOUT_TRANS8H_ADA
 #include <cstddef>
 #include <cstdint>

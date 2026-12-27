@@ -4788,9 +4788,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
 #if LF_GOUT_TRANS8H_ADA && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
-      if (!pairfuse80::FUSE_TRANS.want && ccOf() == 89 && PAIR16 && C == 128 && heads * D == 128 &&
+      if (!pairfuse80::FUSE_TRANS.want && ccOf() == 89 && gemm16Sms() >= LF_GOUT_TRANS8H_ADA_SMS && PAIR16 && C == 128 && heads * D == 128 &&
           lfmath::allowApprox() && LF_HACC_SM89 && f8a::on() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
+          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
           !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
           fitsSmem(gout_trans8h_ada::SMEM) &&
           (!smallSetsCard() || ((size_t)n * n + 63) / 64 > (size_t)pairfuse80::smCount())) {

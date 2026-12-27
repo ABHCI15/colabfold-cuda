@@ -10,6 +10,9 @@
 #ifndef LF_FLASH8_ADA_BFW
 #define LF_FLASH8_ADA_BFW 1
 #endif
+#ifndef LF_FLASH8_ADA_BFW_SMS
+#define LF_FLASH8_ADA_BFW_SMS 140      // (measured on an L40 and an L40S, 142 SMs; an RTX 4090's 128 with 72 MB of L2 still to be timed)
+#endif
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
 #include <cstdint>

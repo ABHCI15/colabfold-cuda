@@ -3809,7 +3809,7 @@ inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (
 inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, const float* qBias,
                                 bool useSpec, bool nogate, bool q8, int sw) {
-  if (ccOf() != 89 || gemm16Sms() <= 70 || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
+  if (ccOf() != 89 || gemm16Sms() < LF_FLASH8_ADA_BFW_SMS || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
   const int q64 = (n + 63) >> 6;
   if (n < 768 || ((q64 & 1) && n < 800)) return false;
@@ -4029,7 +4029,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
-  if (ccOf() == 89 && gemm16Sms() > 70 && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
+  if (ccOf() == 89 && gemm16Sms() >= LF_FLASH8_ADA_BFW_SMS && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
     if (n >= 768 && ((q64 & 1) == 0 || n >= 800) &&
         (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
