@@ -4526,7 +4526,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   // (an sm_120 card: the transition's kernel makes the single track's pair logits off the rows it writes. Their buffer is
   // the previous block's until its single track, on the second stream, is done with it: joined before the kernel, not after)
   const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && C == 128 && !extraBias && !STAGES && !shortPair((size_t)n * n, C) &&
-                       ccOf() == 120 && !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
+                       (ccOf() == 120 || (LF_TRANS_HEADS_SM89 && ccOf() == 89)) && !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
   if (heads12) {
     TRANS_HEADS.rows = (size_t)n * n; TRANS_HEADS.made = false;
     TRANS_HEADS.arm = [=] {
