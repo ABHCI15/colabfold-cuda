@@ -183,6 +183,62 @@ __global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int T
   float inv = 1.f / red[0];
   for (int j = threadIdx.x; j < T; j += blockDim.x) out[j] *= inv;
 }
+
+#ifndef LF_MSAP_PWA_SOFTMAX_H
+#define LF_MSAP_PWA_SOFTMAX_H 1
+#endif
+#if LF_MSAP_PWA_SOFTMAX_H
+// pwaSoftmaxK + pwaWeightsHK, keeping each thread's logits/exponentials in registers.
+// Keep the 128-thread stride, both reduction trees, and the f32 rounding before f16.
+template <int K>
+__global__ void __launch_bounds__(128)
+pwaSoftmaxHK(const float* flat, half* wh, int T, int Tp, int heads) {
+  size_t rowId = blockIdx.x; int h = (int)(rowId / T), i = (int)(rowId % T);
+  half* out = wh + rowId * Tp;
+  __shared__ float red[32];
+  float values[K], mx = -INFINITY;
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < T) { float v = flat[((size_t)i * T + j) * heads + h]; values[k] = v; mx = fmaxf(mx, v); }
+  }
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = mx;
+  __syncthreads();
+  if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : -INFINITY;
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); if (threadIdx.x == 0) red[0] = v; }
+  __syncthreads(); mx = red[0]; __syncthreads();
+  float s = 0;
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < T) { float e = expf(values[k] - mx); values[k] = e; s = __fadd_rn(s, e); }
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = s;
+  __syncthreads();
+  if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); if (threadIdx.x == 0) red[0] = v; }
+  __syncthreads();
+  float inv = 1.f / red[0];
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < T) out[j] = __float2half(__fmul_rn(values[k], inv));
+  }
+  for (int j = T + threadIdx.x; j < Tp; j += 128) out[j] = __float2half(0.f);
+}
+// Bounded register use; larger rows retain the streaming baseline. Only grid.x is used.
+inline bool pwaSoftmaxH(const float* flat, half* wh, int T, int Tp, int heads) {
+  if (T <= 0 || T > 4096 || Tp < T || heads <= 0 || (size_t)heads * T > 2147483647u) return false;
+  const unsigned rows = (unsigned)((size_t)heads * T);
+  if (T <= 512) pwaSoftmaxHK<4><<<rows, 128, 0, STREAM>>>(flat, wh, T, Tp, heads);
+  else if (T <= 1024) pwaSoftmaxHK<8><<<rows, 128, 0, STREAM>>>(flat, wh, T, Tp, heads);
+  else if (T <= 2048) pwaSoftmaxHK<16><<<rows, 128, 0, STREAM>>>(flat, wh, T, Tp, heads);
+  else pwaSoftmaxHK<32><<<rows, 128, 0, STREAM>>>(flat, wh, T, Tp, heads);
+  return true;
+}
+#endif
 // v [s][j][h d + e] -> [h][j][s][e]
 template <class TI, class TO>
 __global__ void pwaToHeadsK(const TI* v, TO* out, int S, int T, int heads, int d) {
@@ -503,8 +559,14 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
       else layerNormH(pb + r0 * C, pln, r, C, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
       ltGemm(pln, Fh(Bn + "pairLogits"), flat + r0 * heads, false, r, C, heads, nullptr, false, 0.f);
     }
-    pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
-    pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
+#if LF_MSAP_PWA_SOFTMAX_H
+    if (!pwaSoftmaxH(flat, wh, T, Tp, heads)) {
+#endif
+      pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
+      pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
+#if LF_MSAP_PWA_SOFTMAX_H
+    }
+#endif
     for (int s0 = 0; s0 < S; s0 += Sc) {
       int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * T;
       const half* lnc = ln + (size_t)s0 * T * Cm;
