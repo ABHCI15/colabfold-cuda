@@ -2871,7 +2871,7 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
 inline int dTrimLateT() { static const int v = [] { const char* e = getenv("AF3_DTRIM16_LATE"); const int x = e ? atoi(e) : 3; return x >= 0 && x <= 7 ? x : 0; }(); return v; }
 inline double dTrimSigma() { static const double v = getenv("AF3_DTRIM16_SIGMA") ? atof(getenv("AF3_DTRIM16_SIGMA")) : 8.2; return v; }
 inline int dTrim16(int site) {
-  static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 7 ? v : 0; }();
+  static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 7; return v >= 0 && v <= 7 ? v : 0; }();
   static const int sites = getenv("AF3_DTRIM16_SITES") ? atoi(getenv("AF3_DTRIM16_SITES")) : 31;
   return ((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) ? (lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t) : 0;
 }
