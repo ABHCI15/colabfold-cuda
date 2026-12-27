@@ -1651,7 +1651,6 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   ptm::Chains cs;
   std::vector<double> mn;
   auto paeMin = matrixjson::spawn([&] { mn = confidencesPaeMin(pae.data(), n); });
-  matrixjson::WaitAll waitMin(paeMin);
   if (!tmTerm.empty()) {
     // (ptm::chainScores: its row sums - each anchor's row summed per chain in j order, no row touching another's - by row
     // ranges, then the same reduction)
@@ -1742,8 +1741,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              bool hasClash, double fractionDisordered,
                              const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {},
                              double ptmRna = NAN, bool detail = true, bool detailContacts = true) {
-  std::future<void> writing;
-  matrixjson::WaitAll waitWriting(writing);
+  matrixjson::Task<void> writing;
   if (detail)
     writing = matrixjson::spawn([&, ids = chainNames(), failThrows = lfdone::failThrows] {
       struct Set { bool prev; ~Set() { lfdone::failThrows = prev; } } set{lfdone::failThrows};
