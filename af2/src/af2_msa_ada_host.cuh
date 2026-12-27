@@ -105,6 +105,19 @@ inline bool runRowAttn(const f8m::F8* xn8, const half* bias, int stride,
   return true;
 }
 
+enum class ColOutPath : int { None = 0, FusedTrans = 1, UnfusedEmit = 2 };
+
+// Pure host path selector for Column Attention output (unit-testable without GPU):
+//   - Fused ColOut+Transition skips F8_TR_LN completely, so it is NEVER gated on `emit` (`roomFor(F8_TR_LN)`).
+//   - Unfused OutLn materializes F8_TR_LN, so it strictly requires `emit`.
+inline ColOutPath selectColOutPath(bool baseOk, bool xnTrans, bool fullLive, int rowsN, int L,
+                                   bool colSmemOk, bool fusedReady, bool emit) {
+  if (!baseOk || !xnTrans || !fullLive || rowsN < 64 || rowsN > MAX_COL_N || L < 1 || !colSmemOk)
+    return ColOutPath::None;
+  if (fusedReady) return ColOutPath::FusedTrans;
+  return emit ? ColOutPath::UnfusedEmit : ColOutPath::None;
+}
+
 // 2) Main MSA16 Column Attention (Packed QKVg -> Resident-KV ColFlash -> Fused ColOut+Transition or OutLn).
 inline bool runColAttn(const f8m::F8* xn8, bool xnTrans,
                        const std::string& A, const std::string& T, int blk, const AttnW& w,
@@ -114,18 +127,38 @@ inline bool runColAttn(const f8m::F8* xn8, bool xnTrans,
                        bool& transitionDoneOut, f8m::F8*& emittedXtOut) {
   transitionDoneOut = false;
   emittedXtOut = nullptr;
-  if (!xnTrans || !emit || live != rows || rowsN < 64 || rowsN > MAX_COL_N || L < 1) return false;
-  if (!eligibleBase(ccOf(), fp8Tensor(), f8m::on(), LF_FP8_EMULATE != 0,
-                    fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, fitsSmem(SMEM_QKVG),
-                    false, msaOnes, C_WIDTH, w.H, w.D, rows))
-    return false;
-  if (!fitsSmem(colFlashSmem(rowsN)) || (size_t)L * (size_t)HEADS > 65535u ||
+  const bool baseOk = eligibleBase(ccOf(), fp8Tensor(), f8m::on(), LF_FP8_EMULATE != 0,
+                                   fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, fitsSmem(SMEM_QKVG),
+                                   false, msaOnes, C_WIDTH, w.H, w.D, rows);
+  if (!baseOk || !xnTrans || live != rows || rowsN < 64 || rowsN > MAX_COL_N || L < 1) return false;
+  const bool colSmemOk = fitsSmem(colFlashSmem(rowsN));
+  if (!colSmemOk || (size_t)L * (size_t)HEADS > 65535u ||
       (size_t)L > 65535u || (size_t)((rowsN + 63) / 64) > 65535u)
     return false;
   if (!xn8 || !outBias || !msa || !trLnS || !trLnO) return false;
   if ((((uintptr_t)xn8 | (uintptr_t)msa | (uintptr_t)trLnS | (uintptr_t)trLnO) & 15u) != 0) return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
+
+  // Check fused ColOut + MSA Transition eligibility separately from `emit` (the fused path skips F8_TR_LN).
+  const int transI = (int)dimW(T + "/transition1/weights", 2);
+  const float* b1 = nullptr;
+  const float* b2 = nullptr;
+  const f8m::W* w1 = nullptr;
+  const f8m::W* w2 = nullptr;
+  bool fusedReady = false;
+  if (transI == TRANS_I && fitsSmem(SMEM_TRANS)) {
+    b1 = P(T + "/transition1/bias", blk);
+    b2 = P(T + "/transition2/bias", blk);
+    if (b1 && b2 && ((((uintptr_t)b1 | (uintptr_t)b2) & 15u) == 0)) {
+      w1 = &f8m::weight(T + "#" + std::to_string(blk) + "/w1", PH(T + "/transition1/weights", blk), C_WIDTH, TRANS_I);
+      w2 = &f8m::weight(T + "#" + std::to_string(blk) + "/w2", PH(T + "/transition2/weights", blk), TRANS_I, C_WIDTH);
+      if (w1->wt && w2->wt && ((((uintptr_t)w1->wt | (uintptr_t)w2->wt) & 15u) == 0))
+        fusedReady = true;
+    }
+  }
+  const ColOutPath path = selectColOutPath(baseOk, xnTrans, live == rows, rowsN, L, colSmemOk, fusedReady, emit);
+  if (path == ColOutPath::None) return false;
 
   const f8m::W& wq8 = f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C_WIDTH, 4 * C_WIDTH);
   const f8m::W& wo8 = f8m::weight(A + "#" + std::to_string(blk) + "/out",  w.out,  C_WIDTH, C_WIDTH);
@@ -135,32 +168,26 @@ inline bool runColAttn(const f8m::F8* xn8, bool xnTrans,
   uint8_t* o8      = scratch<uint8_t>("fatt.o16", rows * (size_t)C_WIDTH);
   if ((((uintptr_t)colPack | (uintptr_t)o8) & 15u) != 0) return false;
 
+  f8m::F8* xt = nullptr;
+  if (path == ColOutPath::UnfusedEmit) {
+    xt = scratch<f8m::F8>(F8_TR_LN, rows * (size_t)C_WIDTH);
+    if (((uintptr_t)xt & 15u) != 0) return false;
+  }
+
   fl90::PV_HACC_USED = true;
   const float attnScale = 1.f / sqrtf((float)w.D);
   launchColQkvgPack(xn8, wq8.wt, w.qkvgBias + 3 * C_WIDTH, colPack, L, rowsN,
                     wq8.inv / XN_SCALE, attnScale, ovf, STREAM);
   launchColFlash(colPack, o8, L, rowsN, ovf, STREAM);
 
-  // Try fusing ColOut + MSA Transition (eliminates F8_TR_LN scratch & outLnK launch completely!).
-  const int transI = (int)dimW(T + "/transition1/weights", 2);
-  if (transI == TRANS_I && fitsSmem(SMEM_TRANS)) {
-    const float* b1 = P(T + "/transition1/bias", blk);
-    const float* b2 = P(T + "/transition2/bias", blk);
-    const f8m::W& w1 = f8m::weight(T + "#" + std::to_string(blk) + "/w1", PH(T + "/transition1/weights", blk), C_WIDTH, TRANS_I);
-    const f8m::W& w2 = f8m::weight(T + "#" + std::to_string(blk) + "/w2", PH(T + "/transition2/weights", blk), TRANS_I, C_WIDTH);
-    if (b1 && b2 && w1.wt && w2.wt &&
-        ((((uintptr_t)b1 | (uintptr_t)b2 | (uintptr_t)w1.wt | (uintptr_t)w2.wt) & 15u) == 0)) {
-      launchColOutTrans(o8, wo8.wt, outBias, wo8.inv / OUT_E8_SCALE,
-                        msa, trLnS, trLnO, w1.wt, w2.wt, b1, b2,
-                        w1.inv / XN_SCALE, w2.inv / MID_SCALE, rows, ovf, STREAM);
-      transitionDoneOut = true;
-      return true;
-    }
+  if (path == ColOutPath::FusedTrans) {
+    launchColOutTrans(o8, wo8.wt, outBias, wo8.inv / OUT_E8_SCALE,
+                      msa, trLnS, trLnO, w1->wt, w2->wt, b1, b2,
+                      w1->inv / XN_SCALE, w2->inv / MID_SCALE, rows, ovf, STREAM);
+    transitionDoneOut = true;
+    return true;
   }
 
-  // Fallback: emit F8_TR_LN via Ada E4M3 OutLn.
-  f8m::F8* xt = scratch<f8m::F8>(F8_TR_LN, rows * (size_t)C_WIDTH);
-  if (((uintptr_t)xt & 15u) != 0) return false;
   launchOutLn(o8, wo8.wt, outBias, msa, trLnS, trLnO, xt,
               wo8.inv / OUT_E8_SCALE, rowsN, L, false, ovf, STREAM);
   emittedXtOut = xt;
