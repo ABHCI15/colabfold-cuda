@@ -306,7 +306,7 @@ inline void orderPlanes(int seg, bool f32) {
     orderRowsK<<<1024, 256, 0, STREAM>>>(g0, b0, o0, dt, dt + C, nGone, live, nU, nV, C, w, w + C, w + 2 * C);
     CK(cudaMemcpyAsync(g0, w, C * 4, cudaMemcpyDeviceToDevice, STREAM)); CK(cudaMemcpyAsync(b0, w + C, C * 4, cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaMemcpyAsync(o0, w + 2 * C, (size_t)C * C * 4, cudaMemcpyDeviceToDevice, STREAM));
-    PLANES[l.pre] = K;
+    PLANES[l.pre] = {K, live};
   }
   CK(cudaStreamSynchronize(STREAM));
   for (void* q : tmp) CK(cudaFree(q));

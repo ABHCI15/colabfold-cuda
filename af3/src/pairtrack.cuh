@@ -2113,6 +2113,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
+          // The packed center norm still needs the two groups of stand-ins.
+          // Their A and B weights are zero, so only contract the live prefix.
+          int products = K;
+#if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
+          if constexpr (CC == 320 || CC == 448) {
+            if (C == CC && approxAllowed(2) && (K == 64 || K == 128) && PAIR16 && ccOf() == 80 && bf16Kernels() && n >= 160 &&
+                !(np & 7) && !(((uintptr_t)pb | (uintptr_t)t2 | (uintptr_t)into(pair)) & 15))
+              products = std::max(1, live::products(pre, C));
+          }
+#endif
           const bool skipTin80 = !outgoing && CC == 128 && pairfuse80::FUSE_TIN.done &&
                                  pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
                                  pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
@@ -2122,14 +2132,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (!i8In && C == CC && PAIR16 && int8Asked() &&
               triin80::run<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                               pre, ab, bb, t2, n, np, cs, K)) {
+                               pre, ab, bb, t2, n, np, cs, products)) {
             i8In = true;
           }
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (!i8In && C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
-            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
+            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, (products + 31) & ~31);
             i8In = true;
           }
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
@@ -2148,7 +2158,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                           pre, ab, bb, t2, n, np, cs)) {
+                                           pre, ab, bb, t2, n, np, cs, false, products)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
@@ -2164,7 +2174,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
-              RectMap rmIn{}; if (K < C) rmIn.ab1 = K / 8;
+              RectMap rmIn{}; if (products < C) rmIn.ab1 = (products + 7) / 8;
               WITH_PAIR_T(
                 static LF_TLS bool attr = false;
                 constexpr auto kern = triIn256For<CC, WI, __nv_bfloat16, PT>();
@@ -2173,7 +2183,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false));
             });
           }
-          triContractBf16(outgoing, np, cs, K, alpha, ab, bb, pb);
+          triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+#if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
+          if constexpr (CC == 320 || CC == 448) {
+            if (products < K) {
+              triout80::runCompact<CC>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                       Wh(pre + ".outputProjection"), t2, into(pair), n, np, K, products);
+              return;
+            }
+          }
+#endif
           bool outFused80 = false;
           if constexpr (CC == 128) {
             if (into(pair) == pair) {
