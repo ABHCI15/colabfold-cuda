@@ -1,0 +1,55 @@
+// af2_pairfuse80.h - Non-Hopper (sm_80/86/87/89/120/121) C=128 cross-module pairformer fusion for cf-af2.
+// Separate TU (af2_pairfuse80_tu.cu) avoids register-pressure perturbation of neighbour kernels in af2.cu
+// and keeps Hopper sm_90a device SASS 100% bit-identical.
+// Compile with --define=LF_AF2_PAIRFUSE80=0 to disable cleanly.
+#pragma once
+#include <cstddef>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#ifndef LF_AF2_PAIRFUSE80
+#define LF_AF2_PAIRFUSE80 1
+#endif
+
+namespace af2pf80 {
+
+constexpr size_t SMEM_TOUT_TIN   = 19456; // 19.0 KB (3 blk/SM on sm_80/86/89/120)
+constexpr size_t SMEM_TOUT_GIN   = 32768; // 32.0 KB (3 blk/SM)
+constexpr size_t SMEM_GOUT_GIN   = 32768; // 32.0 KB (3 blk/SM)
+constexpr size_t SMEM_GOUT_TRANS = 32768; // 32.0 KB = 16 KB Zmid + 2 * 8 KB ReLU stages (3 blk/SM)
+
+#if LF_AF2_PAIRFUSE80
+bool ready();
+
+void launchToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                   const half* Woutt, const float* obOut, half* t2, float* pair,
+                   const float* mask, const float* inLnScale, const float* inLnOffset,
+                   const half* WtIn, const float* biasIn,
+                   __nv_bfloat16* aIn, __nv_bfloat16* bIn,
+                   int n, int np, size_t cs, cudaStream_t stream);
+
+void launchToutGin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                   const half* Woutt, const float* obOut, const half* t2In, float* pair,
+                   const float* gLnScale, const float* gLnOffset,
+                   const half* Wq, const half* Wb, const float* qb,
+                   half* qkvgOut, half* biasOut,
+                   int n, int np, size_t cs, int heads, int biasStride, cudaStream_t stream);
+
+void launchGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow,
+                   float* pair,
+                   const float* gLnScale, const float* gLnOffset,
+                   const half* WqCol, const half* WbCol, const float* qbCol,
+                   half* qkvgCol, half* biasCol,
+                   int n, int heads, int biasStride, bool swapBias, cudaStream_t stream);
+
+void launchGoutTrans(const half* gathered, const half* Wout, const float* ob,
+                     float* pair,
+                     const float* lnScale, const float* lnOffset,
+                     const half* W1t, const float* b1, const half* W2, const float* b2,
+                     int n, size_t r0Chunk, size_t rowsChunk, int I, cudaStream_t stream);
+#else
+inline bool ready() { return false; }
+#endif
+
+}  // namespace af2pf80
