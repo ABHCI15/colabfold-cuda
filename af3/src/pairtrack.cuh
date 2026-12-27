@@ -3212,7 +3212,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       // (the sparse form chooses its keys for eight rows together: a chunk ends between two such groups, or the room at hand
       // would change the choice - KITE's finding)
-      if (lfmath::allowApprox() && !f8 && !mg::splitting(pair) && R < (size_t)n && R > (size_t)sparsegrid80::RB &&
+      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > (size_t)sparsegrid80::RB &&
           sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str())) R -= R % sparsegrid80::RB;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
