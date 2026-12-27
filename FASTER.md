@@ -823,6 +823,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #737 `LF_DIFF16_SOL_SM80`, `LF_DIFF16_W8A16_SM80`, `LF_DIFF_ATTN80_BK32`, `LF_DIFF_ATTN80_SKIP`, all off | CubeJerry; review PLUMB, CODEX | A100, `--approx` for the last three | Tiles for the denoiser's products that fit an A100 at short lengths, 8-bit weights, attention with FP16 sums (an overflow folds the seed again), and skipping key tiles whose weights are tiny. Author's A100: diffusion −1 to −3.6%. Off until scored. Before `LF_DIFF16_W8A16_SM80` goes on it needs an overflow flag: its rounded weights can take a product just past FP16's range that the 16-bit weights keep inside (CODEX). |
 | (this commit) Chai-1 in little memory | PLUMB; fix by CODEX | H100, H200, pairs 256 wide with 4 heads of 64 | At 1,109 tokens held to 12 GB the second fold of a process ended in a row chunk of 44, which another kernel computes, so its bytes differed from the first fold's. No last chunk is under 64 rows now. |
 | #801, #805 | andorfc | `omm-relax` | It stops with a message instead of aborting; an output it cannot write is an error too. |
+| #809 | andorfc; review PLUMB | three Python tests | Each names the message of the guard it tests; another error used to satisfy it. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
