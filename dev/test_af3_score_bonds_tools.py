@@ -134,10 +134,14 @@ class CheckpointsTests(Files):
                 raise Done
             return {}
 
-        with self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()):
-            load("dev/tools/export_msap.py", str(self.tmp / "output"), f"--weights={folder}",
-                 torch=SimpleNamespace(load=capture), numpy=SimpleNamespace(),
-                 huggingface_hub=SimpleNamespace(snapshot_download=download))
+        # export_msap does its work in main() now, not at import (#471), and imports torch and
+        # huggingface_hub lazily inside it, so the stubs have to stay in place for the call
+        stubs = dict(torch=SimpleNamespace(load=capture), numpy=SimpleNamespace(),
+                     huggingface_hub=SimpleNamespace(snapshot_download=download))
+        export = load("dev/tools/export_msap.py", **stubs)
+        with self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()), \
+                patch.dict(sys.modules, stubs):
+            export.main([str(self.tmp / "output"), f"--weights={folder}"])
         return paths
 
     def test_incomplete_snapshots_cannot_mix(self):
