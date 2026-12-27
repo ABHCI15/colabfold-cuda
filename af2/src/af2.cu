@@ -1303,6 +1303,10 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
     return 1;
   }
+  if (embeddingsOnly && (saveDistogram || RAW_CONFIDENCES)) {
+    fprintf(stderr, "Error: --embeddings-only stops before the heads: no --save-distogram or --raw-confidences with it\n");
+    return 1;
+  }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);

@@ -859,6 +859,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (NSAMP == 1 || !pairBytes) return;
     if (snapHave < pairBytes) {
       if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
+      snap = nullptr; snapHave = 0;     // (a growth that fails leaves none, and the next job asks again - CODEX)
       snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
       if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
       if (!snap) {
