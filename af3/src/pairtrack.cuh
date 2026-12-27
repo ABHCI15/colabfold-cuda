@@ -3866,7 +3866,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutWhole = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
-    bool made = false, g256K8 = false;
+    bool made = false, g256K8 = false, ginPacked = false;
     if constexpr (std::is_same_v<T, half>) {
       if (gFused) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
         static const bool g256Q8On = true;
@@ -3901,6 +3901,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
         }
         fl90::GATE_OUT.kvPack = kvPack;
+        ginPacked = kvPack && !g256 && (C <= 384 || n >= 700);      // (ginw90ManyK's packing form reads this pass, and will read the column pass)
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
         const float q8s = LF_Q16_BYTES && bytes16::MODEL && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
@@ -4110,7 +4111,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // normalising different tensors (PLUMB, issue 5 #8114137399). gridAttention refuses
             // at the reader as well; this keeps the plane from being reserved at all.
             const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
-            if (ginmoments::at(C) && gpWhole && !RESIDUAL_INTO && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
+            // ...and only where the column pass will be read by the packing form of ginw90ManyK, the one that takes them (CODEX's finding)
+            if (ginmoments::at(C) && gpWhole && ginPacked && !RESIDUAL_INTO && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
               gp.stats = scratch<float2>("gout.moments", (size_t)n * (size_t)n);
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
