@@ -87,8 +87,9 @@ inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const st
   if (takes == Qkv16::no) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
   asked = 1;
   if (!roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks, and the output product's 28)
-  // (kept for the process, and asked for before the step's other memory levers: where today's tile needs none, only beside a quarter of the card)
-  if (takes == Qkv16::roomy && !roomFor(cardBytes() / 4)) return false;
+  // (kept for the process, asked before the step's other memory levers: only beside a quarter of the PHYSICAL card, not
+  //  the --memory budget's smaller card, so a tight budget never carves out a kept copy a later, longer job then lacks)
+  if (takes == Qkv16::roomy && !roomFor((cardBytes() + MEM_BALLAST) / 4)) return false;
   return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, side, STREAM);
 }
 #endif
