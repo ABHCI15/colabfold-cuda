@@ -6429,13 +6429,15 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   };
 #if defined(LF_AF3_MAIN_TU)
   const bool fqOn = preNorm0 && atomFqOn(Dd, d.blocks, q1, C, d.heads * d.D, st.noResidual, false, part);
+  atomatt90::ByteOut fqOut{};
 #else
   const bool fqOn = false;
 #endif
   if (fqOn) {
 #if defined(LF_AF3_MAIN_TU)
     actBf16 = scratch<__nv_bfloat16>("ab.act16", qRows * C);
-    atomFqStart(1, Dd + ".blocks.0", d.blocks[0], q1, enc.skip, proj, t2q.idx, t2q.mask, enc.qMask, nullptr, (size_t)sh.tokens, sh.dense, actBf16);
+    if (LF_ATOM_ATT_E8) fqOut = atomBytesFor(Dd + ".blocks.0", sh, C, d.heads, d.D, st);
+    atomFqStart(1, Dd + ".blocks.0", d.blocks[0], q1, enc.skip, proj, t2q.idx, t2q.mask, enc.qMask, nullptr, (size_t)sh.tokens, sh.dense, actBf16, fqOut);
 #endif
   } else if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
@@ -6448,8 +6450,12 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     bool folded = false;
     const AtomFq* fq = nullptr;
 #if defined(LF_AF3_MAIN_TU)
-    const AtomFq fqStep{ last ? nullptr : &d.blocks[b + 1], Dd + ".blocks." + std::to_string(b + 1), actBf16 };
-    if (fqOn) fq = &fqStep;
+    AtomFq fqStep{ last ? nullptr : &d.blocks[b + 1], Dd + ".blocks." + std::to_string(b + 1), actBf16, fqOut, {} };
+    if (fqOn) {
+      if (LF_ATOM_ATT_E8 && !last)
+        fqOut = fqStep.nextOut8 = atomBytesFor(fqStep.nextB, sh, C, d.heads, d.D, st);
+      fq = &fqStep;
+    }
 #endif
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,

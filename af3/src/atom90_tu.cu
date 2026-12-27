@@ -23,6 +23,9 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #define LF_ATOM90_TU 1
 #include "atomffn90ln.cuh"
 #include "atomatt90.cuh"
+#if LF_ATOM_ATT_E8
+#include "atomatt90_e8.cuh"
+#endif
 #ifndef LF_ATOM_WIN6_S5
 #define LF_ATOM_WIN6_S5 1
 #endif
@@ -31,6 +34,18 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #endif
 
 namespace affn90 {
+#if LF_ATOM_ATT_E8
+// Keep the projection's weight format, CTA geometry and sample order. The guarded output
+// specializations handle both full tiles and tails. First-use weight packing precedes an ordinary launch.
+template <class K, class P>
+static void launchByteQkv(K k, unsigned blocks, size_t smem, bool pdl, const P& p) {
+  static thread_local std::map<const void*, bool> ready;
+  bool& ok = ready[reinterpret_cast<const void*>(k)];
+  lf_tu::setSmemOnce(k, ok, smem, "atom byte projection");
+  if (pdl) pdlLaunch(k, dim3(blocks), dim3(512), smem, p);
+  else k<<<blocks, 512, smem, STREAM>>>(p);
+}
+#endif
 
 void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
@@ -44,7 +59,12 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
   static const bool qkvPre = true;
   static const bool fullEnv = true;
   static const int twoCtaEnv = 1;
+#if LF_ATOM_ATT_E8
+  // A failed half projection must not feed the same infinities into the FP32 attention retry.
+  const bool haccEnvTop = haccAllowed() && !p.retry;
+#else
   const bool haccEnvTop = haccAllowed();
+#endif
   static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
 #ifndef LF_ATOM_QKV2_WAVE
 #define LF_ATOM_QKV2_WAVE 1
@@ -63,6 +83,15 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
     static const bool s5Env = true;
     constexpr int NA = Qkv2Lay64::NA;
     constexpr size_t SM = Qkv2Lay64::SMEM;
+#if LF_ATOM_ATT_E8
+    if (p.out8.ovf) {
+      auto k = preNormed ? atomQkv90Ln2K<true, false, false, false, true>
+                         : p.cond16 ? atomQkv90Ln2K<false, false, true, true, true>
+                                    : atomQkv90Ln2K<false, false, true, false, true>;
+      launchByteQkv(k, (A + NA - 1) / NA, SM, !fresh, p);
+      return;
+    }
+#endif
     static LF_TLS bool attr2 = false;
     if (!attr2) {
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
@@ -98,6 +127,15 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
     if (na == 80 || na == 96) {
       auto launchT = [&](auto tag) {
         constexpr int NA = decltype(tag)::value;
+#if LF_ATOM_ATT_E8
+        if (p.out8.ovf) {
+          auto k = preNormed ? atomQkv90LnTK<true, NA, true, false, false, false, true, true>
+                             : p.cond16 ? atomQkv90LnTK<false, NA, true, false, true, true, true, true>
+                                        : atomQkv90LnTK<false, NA, true, false, true, false, true, true>;
+          launchByteQkv(k, (A + NA - 1) / NA, Q4LNT_SMEM_V<NA>, !fresh, p);
+          return;
+        }
+#endif
         static LF_TLS bool attrT = false;
         if (!attrT) {
           CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
@@ -123,7 +161,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
         static const bool s5Env = true;
-        const bool haccEnv = haccAllowed();
+        const bool haccEnv = haccEnvTop;
         const bool isS5 = s5Env && qkvPre && !preNormed && q1 > 0 && A == 5 * q1;
         if constexpr (NA == 80) {
           const bool useFull = fullEnv && qkvPre && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)p.qg & 15) == 0) && (((uintptr_t)p.kv & 15) == 0);
@@ -155,6 +193,13 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
       return;
     }
   }
+#if LF_ATOM_ATT_E8
+  if (p.out8.ovf) {
+    auto k = preNormed ? atomQkv90LnK<true, true> : atomQkv90LnK<false, true>;
+    launchByteQkv(k, (A + 63) / 64, Q4LN_SMEM, false, p);
+    return;
+  }
+#endif
   if (preNormed) atomQkv90LnK<true><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 }
@@ -372,6 +417,15 @@ void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed,
   static const bool fullEnv = true;
   constexpr int NA = e8::QkvE8Lay64::NA;
   constexpr size_t SM = e8::QkvE8Lay64::SMEM;
+#if LF_ATOM_ATT_E8
+  if (p.out8.ovf) {
+    auto k = preNormed ? e8::atomQkv90LnE8K<true, false, false, false, true>
+                       : p.cond16 ? e8::atomQkv90LnE8K<false, false, true, true, true>
+                                  : e8::atomQkv90LnE8K<false, false, true, false, true>;
+    launchByteQkv(k, (A + NA - 1) / NA, SM, !fresh, p);
+    return;
+  }
+#endif
   static LF_TLS bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));

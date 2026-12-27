@@ -8,6 +8,7 @@
 #pragma once
 #include "bf16x2.cuh"
 #include "../../ef2/src/atomffn90.cuh"
+#include "atomatt90_store.cuh"
 
 namespace affn90 {
 
@@ -31,6 +32,10 @@ struct QkvLnParams {
   const __nv_bfloat16 *qShift16, *kShift16; // optional [q1][128] bf16 shifts (--approx)
   const __nv_bfloat16 *actBf16;     // optional [A][128] bf16 internal atom state (--approx)
   bool cond16, actIn16;
+#if LF_ATOM_ATT_E8
+  atomatt90::ByteOut out8;
+  bool retry;
+#endif
 };
 
 struct LnParams {
@@ -127,7 +132,7 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
 __device__ __forceinline__ int fastMod(int row, int q1, unsigned invQ);
 #endif
 
-template <bool PRE_NORMED>
+template <bool PRE_NORMED, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -298,6 +303,12 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
   __syncthreads(); // sW is now free for sOut!
 
   const int wiw = warp & 3, g = lane >> 2, q = lane & 3;
+#if LF_ATOM_ATT_E8 && defined(LF_ATOM90_TU)
+  if constexpr (OUT8) {
+    atomatt90::bytes::storeAcc<false>(p, wg, a0, wiw, lane, sW + wg * SX_B, acc);
+    return;
+  }
+#endif
   const int rA = wiw * 16 + g, rB = rA + 8;
   uint32_t* myOut32 = reinterpret_cast<uint32_t*>(sW + wg * SX_B);
   uint2* myOutU2 = reinterpret_cast<uint2*>(sW + wg * SX_B);
@@ -717,10 +728,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const half* qScale16 = nullptr, const __nv_bfloat16* qShift16 = nullptr,
                      const half* kScale16 = nullptr, const __nv_bfloat16* kShift16 = nullptr,
                      const __nv_bfloat16* actBf16 = nullptr, bool cond16 = false, bool actIn16 = false,
-                     bool useE8 = false) {
+                     bool useE8 = false, atomatt90::ByteOut out8 = {}, bool retry = false) {
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Qkv = true;
-  if (useE8 && e8Qkv && !prevY && !prevAtt && A >= 80) {
+  if (useE8 && !retry && e8Qkv && !prevY && !prevAtt && A >= 80) {
     struct PackedE8 { uint8_t* w = nullptr; half* sc = nullptr; };
     static std::map<const half*, PackedE8> packedE8;
     static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
@@ -740,6 +751,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     pe.A = A; pe.q1 = q1; pe.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; pe.eps = eps;
     pe.qScale16 = qScale16; pe.qShift16 = qShift16; pe.kScale16 = kScale16; pe.kShift16 = kShift16;
     pe.actBf16 = actBf16; pe.cond16 = cond16; pe.actIn16 = actIn16;
+#if LF_ATOM_ATT_E8
+    pe.out8 = out8;
+#endif
     tu_launchQkvLnE8(pe, A, q1, preNormed, fresh, STREAM, pdlOn());
     return;
   }
@@ -762,6 +776,11 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
   p.qScale16 = qScale16; p.qShift16 = qShift16; p.kScale16 = kScale16; p.kShift16 = kShift16;
   p.actBf16 = actBf16; p.cond16 = cond16; p.actIn16 = actIn16;
+#if LF_ATOM_ATT_E8
+  p.out8 = out8; p.retry = retry;
+#else
+  (void)out8; (void)retry;
+#endif
 #if defined(LF_AF3_MAIN_TU)
   tu_launchQkvLn(p, A, q1, preNormed, fresh, STREAM, pdlOn());
   return;

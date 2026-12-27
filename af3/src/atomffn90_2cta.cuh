@@ -51,7 +51,7 @@ struct Qkv2Lay64 {
   static_assert(2 * SMEM <= 232448, "atomQkv90Ln2K<64> fits 2 CTAs/SM");
 };
 
-template <bool PRE_NORMED, bool FULL, bool S5, bool C16>
+template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90Ln2K S5 requires !PRE_NORMED");
@@ -278,6 +278,20 @@ __global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ 
     const int pos = idx / 5, smp = idx - pos * 5;
     return smp * p.q1 + pos;
   };
+#if LF_ATOM_ATT_E8 && defined(LF_ATOM90_TU)
+  if constexpr (OUT8) {
+    const int col = (lane & 15) * 8;
+#pragma unroll 2
+    for (int j = 0; j < NA / 8; ++j) {
+      const int srow = w4 * (NA / 4) + 2 * j + (lane >> 4);
+      if (a0 + srow >= p.A) continue;
+      const int off = (col >> 6) * 8192 + srow * 128 + (((lane & 7) ^ (srow & 7)) << 4);
+      uint4 v = *reinterpret_cast<const uint4*>(sO + off);
+      atomatt90::bytes::storeHalf<S5>(p, wg, a0 + srow, col, v);
+    }
+    return;
+  }
+#endif
   if (FULL || (a0 + NA <= p.A && (((uintptr_t)dstBase & 15) == 0))) {
     const int halfSide = (lane & 15) >> 3;
     const int gCol = lane & 7;

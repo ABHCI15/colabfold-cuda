@@ -24,6 +24,9 @@ struct QkvLnE8Params {
   const __nv_bfloat16 *qShift16, *kShift16;
   const __nv_bfloat16 *actBf16;
   bool cond16, actIn16;
+#if LF_ATOM_ATT_E8
+  atomatt90::ByteOut out8;
+#endif
 };
 
 struct LnE8Params {
@@ -222,7 +225,7 @@ struct QkvE8Lay64 {
   static_assert(2 * SMEM <= 232448, "atomQkv90LnE8K<64> fits 2 CTAs/SM");
 };
 
-template <bool PRE_NORMED, bool FULL, bool S5, bool C16>
+template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__ QkvLnE8Params p) {
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90LnE8K S5 requires !PRE_NORMED");
@@ -431,6 +434,26 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
     const int pos = idx / 5, smp = idx - pos * 5;
     return smp * p.q1 + pos;
   };
+#if LF_ATOM_ATT_E8 && defined(LF_ATOM90_TU)
+  if constexpr (OUT8) {
+    const int col = (lane & 15) * 8;
+    const uint4 ws = __ldg(reinterpret_cast<const uint4*>(p.wSc + wg * 128 + col));
+#pragma unroll 2
+    for (int j = 0; j < NA / 8; ++j) {
+      const int srow = w4 * (NA / 4) + 2 * j + (lane >> 4);
+      if (a0 + srow >= p.A) continue;
+      const int off = (col >> 6) * 8192 + srow * 128 + (((lane & 7) ^ (srow & 7)) << 4);
+      uint4 v = *reinterpret_cast<const uint4*>(sO + off);
+      const uint32_t sx2 = h2splat(mySc[srow]);
+      v.x = hmul2u(hmul2u(v.x, ws.x), sx2);
+      v.y = hmul2u(hmul2u(v.y, ws.y), sx2);
+      v.z = hmul2u(hmul2u(v.z, ws.z), sx2);
+      v.w = hmul2u(hmul2u(v.w, ws.w), sx2);
+      atomatt90::bytes::storeHalf<S5>(p, wg, a0 + srow, col, v);
+    }
+    return;
+  }
+#endif
   if constexpr (!FULL && S5) {
     if (((p.q1 & 31) == 0) && (a0 + w4 * 16 >= p.A)) return;
   }

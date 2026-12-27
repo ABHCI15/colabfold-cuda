@@ -58,12 +58,18 @@ struct QkvStParams : QkvLnParams {  // (#545: atomQkvSt90LnK, the start kernel's
   const float* stWp;                // SRC 0: [3][128]
   size_t stN;                       // SRC 0: atoms a sample;                SRC 1: tokens
   int stDense;
+#if LF_ATOM_ATT_E8
+  atomatt90::ByteOut out8;
+#endif
 };
 struct LnQParams : LnParams {
   CUtensorMap tm_w;                 // the next Qkv's packed weights [128 k][128 n][4] f16, box {64, 128, 1}
   const uint4 *qScSh16, *kScSh16;   // its [q1][32] packed AdaLN rows
   half *qg, *kv;                    // its outputs [A][256] f16
   float qEps;
+#if LF_ATOM_ATT_E8
+  atomatt90::ByteOut out8;
+#endif
 };
 
 #ifndef LF_ATOM_FQ
@@ -2377,7 +2383,7 @@ struct Q2Lay {
 static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory");
 
 // atomQkvSt90Ln2K (fable 12-21, #545b / #545c; gemini #588 COND16/ACT16_OUT/SKIP16/E8): atomQkvSt90LnK at two blocks an SM
-template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
+template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p) {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, ACT16_IN = false;
@@ -2693,11 +2699,19 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     }
   }
   __syncthreads();             // Xq is dead in both warpgroups
+#if LF_ATOM_ATT_E8
+  if constexpr (OUT8) atomatt90::bytes::storeAcc<true>(p, wg, a0, wiw, lane, stg, acc);
+  else
+#endif
   stageAndStore(p.qg);
   // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
   if constexpr (!E8) barWait(full + wg, 1);
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
+#if LF_ATOM_ATT_E8
+  if constexpr (OUT8) atomatt90::bytes::storeAcc<true>(p, wg + 2, a0, wiw, lane, stg, acc);
+  else
+#endif
   stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
@@ -2711,7 +2725,7 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // sums there, warpgroup 0's weights at 80 KiB (slot 1, free after chunk 2: asked for then), warpgroup 1's at 48 KiB
 // (slot 0's down third + slot 1's head, free after chunk 3), warpgroup 0's output stage at 32 KiB. Two blocks an SM, 256
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
-template <bool ACT16_IN, bool E8>
+template <bool ACT16_IN, bool E8, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p) {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
@@ -3301,11 +3315,19 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           }
         }
         __syncthreads();             // Xq is dead in both warpgroups
+#if LF_ATOM_ATT_E8
+        if constexpr (OUT8) atomatt90::bytes::storeAcc<true>(p, wg, a0, wiw, lane, stg, acc);
+        else
+#endif
         stageAndStore(p.qg);
         // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
         if constexpr (!E8) barWait(fullQ + wg, 1);
         product(su(sXk), E8 ? 16384u : 0u);
         __syncwarp();   // the warp's row stores of the first output are issued
+#if LF_ATOM_ATT_E8
+        if constexpr (OUT8) atomatt90::bytes::storeAcc<true>(p, wg + 2, a0, wiw, lane, stg, acc);
+        else
+#endif
         stageAndStore(p.kv);
       }
     } else {
@@ -3346,6 +3368,15 @@ inline void go(K k, int A, int threads, size_t smem, bool carve, bool fresh, con
 }
 void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+#if LF_ATOM_ATT_E8
+  // 2 * NS * subsets > 4 * SMs implies A = 32 * NS * subsets > 64 * SMs.
+  // Only the two-CTA form can own this output. Keep the one-wave instantiations unchanged.
+  if (p.out8.ovf) {
+    auto k = src == 0 ? atomQkvSt90Ln2K<0, true, true, false, false, true> : atomQkvSt90Ln2K<1, true, true, false, false, true>;
+    go(k, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
+    return;
+  }
+#endif
   if (twoAnSm(p.A)) {
     if (src == 0) go(atomQkvSt90Ln2K<0, true, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
     else          go(atomQkvSt90Ln2K<1, true, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
@@ -3357,6 +3388,12 @@ void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stre
 constexpr size_t FFN_SMEM = SX_B + 4 * STG_B + 256 + SX_B;
 void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+#if LF_ATOM_ATT_E8
+  if (p.out8.ovf) {
+    go(atomFfnQkv90Ln2K<true, false, true>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
+    return;
+  }
+#endif
   if (twoAnSm(p.A)) go(atomFfnQkv90Ln2K<true, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
   else              go(atomFfnQkv90LnK<true>, p.A, 384, FFN_SMEM, false, fresh, p);
 }

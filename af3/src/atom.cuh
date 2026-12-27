@@ -5,6 +5,9 @@
 #include "pairtrack.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
+#if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
+#include "sharded.cuh"
+#endif
 #include "atom80.cuh"        // (sm_80+: fused cross-arch atom QKV + FFN kernels on mma.sync)
 #include "atom12fq.cuh"      // (sm_120/sm_121 >=114 SMs: exact-16-bit W8 fused Start+QKV & FFN+QKV)
 #include "../../plm/esm2.cuh"
@@ -525,6 +528,10 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
 //           engine fills with zeros as the other kernels' masked copies do.
 // (opus-55-opt-h100's atomwg::plan.) Neither: not ok, and the kernels that read the table run.
 inline LF_TLS atomatt90::Windows ATOM_WINDOWS;
+#if LF_ATOM_ATT_E8
+inline LF_TLS unsigned* ATOM_BYTE_OVF = nullptr;
+inline LF_TLS int ATOM_BYTE_QUERIES = 0;
+#endif
 inline atomatt90::Windows atomKeyWindows(int subsets, int keys, int queries) {
   atomatt90::Windows no;
   const int* q2k = M.i("batch.queriesToKeys.indices"); const float* q2km = M.f("batch.queriesToKeys.mask");
@@ -1674,8 +1681,31 @@ inline const float* zeros(size_t n) {          // a device vector of zeros, at l
 // rank's own atoms and a halo (atomRangeFor); ATOM_S1 0: every subset
 inline LF_TLS int ATOM_S0 = 0, ATOM_S1 = 0;
 #if defined(LF_AF3_MAIN_TU)
+// This record belongs to one block. An FFN can make the following block's Q/G/K/V, so make
+// its decision before the FFN and carry the result to the reader, including a declined choice.
+template <class Stack>
+inline atomatt90::ByteOut atomBytesFor(const std::string& B, const AtomShape& sh, int C, int heads, int D, const Stack& st) {
+#if LF_ATOM_ATT_E8
+  if (NS != 5 || C != 128 || heads != 4 || D != 32 || sh.keys != 128 || sh.queries != 32 ||
+      sh.subsets < 4 || sh.subsets > 1024 || !ATOM_HALF || !hopperKernels() || !fp8Denoiser() ||
+      !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      ::sh::DLO >= 0 || ATOM_S1 > ATOM_S0 || st.keyMasked || st.slotRope || st.noResidual || ADA_RAW ||
+      !atomAttH2On() || !atomU4On() || !ATOM_WINDOWS.ok || !ATOM_BYTE_OVF || ATOM_BYTE_QUERIES <= 0 ||
+      (long)NS * sh.subsets * 2 <= 4L * tri90::smCount() || B.compare(0, 11, "targetFeat.") == 0 ||
+      hasW(B + ".queryLayerNormScale") || hasW(B + ".keyLayerNormScale")) return {};
+  const float* qb = W(B + ".qBias");
+  if (qb) return {qb, ATOM_BYTE_OVF, ATOM_BYTE_QUERIES, ATOM_WINDOWS.rows, ((1.f / sqrtf(32.f)) * LOG2E) * atomatt90::KV_INV};
+#endif
+  return {};
+}
+
 // atomfq90.cuh's chain: a stack's start with block 0's projections, then each block's feed-forward with the next one's
-struct AtomFq { const AtomBlockCache* next; std::string nextB; __nv_bfloat16* act16; };   // (next: null at the last block)
+struct AtomFq {
+  const AtomBlockCache* next;  // null at the last block
+  std::string nextB;
+  __nv_bfloat16* act16;
+  atomatt90::ByteOut out8, nextOut8;
+};
 #if LF_ATOM12_FQ
 inline LF_TLS bool ATOM12_FQ_ACTIVE = false;
 #endif
@@ -1736,7 +1766,8 @@ inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& bl
 #endif
 }
 inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
-                        const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16) {
+                        const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16,
+                        atomatt90::ByteOut out8) {
   const size_t A = (size_t)NS * q1;
   half* qg = scratch<half>("ab.qgkv", 2 * A * 2 * 128);
 #if LF_ATOM12_FQ
@@ -1761,6 +1792,11 @@ inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc
 #endif
   bool fresh = false;
   affn90::fq::QkvStParams p{};
+#if LF_ATOM_ATT_E8
+  p.out8 = out8;
+#else
+  (void)out8;
+#endif
   p.tm_w = atomFqQkvMap(atomFqQkvW(B0, fresh));
   p.qScSh16 = bc.qSS; p.kScSh16 = bc.kSS; p.qg = qg; p.kv = qg + A * 2 * 128;
   p.A = (int)A; p.q1 = (int)q1; p.invQ = 0xffffffffu / (unsigned)q1; p.eps = 1e-5f;
@@ -1839,6 +1875,9 @@ inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCac
     p.actOut16 = fq.act16;
     p.tm_w = atomFqQkvMap(atomFqQkvW(fq.nextB, fresh));
     p.qScSh16 = fq.next->qSS; p.kScSh16 = fq.next->kSS; p.qg = qg; p.kv = qg + A * 2 * 128; p.qEps = 1e-5f;
+#if LF_ATOM_ATT_E8
+    p.out8 = fq.nextOut8;
+#endif
     affn90::fq::tu_launchFfnQkv(p, fresh, STREAM, pdlOn());
   } else {
     p.act = act; p.act16Out = act16Out;
@@ -1907,17 +1946,26 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       false;
 #endif
   bool fusedQkv = fq != nullptr;            // (atomfq90.cuh: made by the kernel before)
+  atomatt90::ByteOut out8{};
+  bool qkvRetry = false;
+#if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
+  qkvRetry = fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD;
+  if (fq) out8 = fq->out8;
+#endif
   static const size_t atomE8MinA = (size_t)(175 * tri90::smCount());
   const bool useAtomE8 = fp8Denoiser() && lfmath::allowApprox() && R >= atomE8MinA;     // (its products sum in f16)
   if constexpr (std::is_same_v<T, half>) {
     if (!fq && (!st.noResidual || canFuseFfn) && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
+#if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
+      out8 = atomBytesFor(B, sh, C, heads, D, st);
+#endif
       const bool qC16 = cond16 && !preNormed && bc.qScale16 != nullptr;
       affn90::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
                        Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
                        (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed, prevAtt, prevAttGate,
                        qC16 ? bc.qScale16 : nullptr, qC16 ? bc.qShift16 : nullptr,
                        qC16 ? bc.kScale16 : nullptr, qC16 ? bc.kShift16 : nullptr,
-                       (qC16 && actIn16) ? actBf16All : nullptr, qC16, qC16 && actIn16, useAtomE8);
+                       (qC16 && actIn16) ? actBf16All : nullptr, qC16, qC16 && actIn16, useAtomE8, out8, qkvRetry);
       fusedQkv = true;
     }
 #if LF_ATOM80
@@ -1966,7 +2014,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
        std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
   }
-  const float* qBias = W(B + ".qBias");
+  const float* qBias = out8.ovf ? out8.qBias : W(B + ".qBias");
   if (hasW(B + ".queryLayerNormScale")) {       // rf3: normalised per atom row, the q bias inside
     atomKqNormK<T><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qg, kvAtom, qBias, W(B + ".queryLayerNormScale"),
       W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), R, Wd);
@@ -1979,6 +2027,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   dim3 grid((unsigned)nS, heads);
   const int ropeBase = st.slotRope ? (part ? ATOM_S0 : 0) : -1;
   if constexpr (std::is_same_v<T, half>) {
+#if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
+    if (out8.ovf) {
+      fl90::PV_HACC_USED = true;
+      atomatt90::tu_launchAtomE8(qg, kvAtomAll, q1, reinterpret_cast<const half*>(bc.pairLogits), gathered,
+                                 subs, NS, outScale, ATOM_WINDOWS, out8, STREAM, pdlOn());
+    } else
+#endif
     if (D == 32 && sh.keys == 128 && sh.queries == 32 && !st.slotRope) {
       // (Hopper: launched dependent on atomQkv90LnTK, so its blocks are resident when the projection drains; AF3_ATOM_PDL=0)
       static const bool pdl = true;
@@ -2008,9 +2063,10 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           const int wOrd = (atomWgmmaEnv == 2) ? 0 : (atomWgmmaEnv == 3 ? 1 : (subs >= 180 ? 0 : 1));
           // (not in the input embedder: its queries and keys reach 2,000, Q K^T passes 65,504 with some ligands, nothing there
           // raises the overflow flag and the fold's retry does not run it again - pLDDT 93 -> 28 with a ligand 032)
-          const bool atomAttHacc = lfmath::allowApprox() && B.compare(0, 11, "targetFeat.") != 0;
+          const bool atomAttHacc = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                                   B.compare(0, 11, "targetFeat.") != 0;
           // (several samples, more than one wave of blocks; with f32 sums asked for, or no flag to raise, the kernel below)
-          if (LF_ATOM_WIN6 && atomAttHacc && ATOM_WINDOWS.ok && NS > 1 && sh.keys == 128 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          if (LF_ATOM_WIN6 && atomAttHacc && ATOM_WINDOWS.ok && NS > 1 && sh.keys == 128 &&
               (long)NS * subs * 2 > 4L * tri90::smCount()) {
             fl90::PV_HACC_USED = true;
             atomatt90::tu_launchAtomWin6((const half*)qg, qBias, (const half*)kvAtomAll, q1, plH, gathered, subs, NS, 1.f / sqrtf((float)D),
@@ -2834,9 +2890,18 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   if (atomAttH2On() && (LF_ATOM_H2_KM || !keyMasked)) {
     const bool packIds = atomU4On() && subsets <= 1024;
 #if defined(LF_AF3_MAIN_TU)
-    if (LF_ATOM_WIN6 && hopperKernels() && lfmath::allowApprox()) {
+    if ((LF_ATOM_WIN6 || LF_ATOM_ATT_E8) && hopperKernels() && lfmath::allowApprox()) {
       ATOM_WINDOWS = atomKeyWindows(subsets, keys, queries);
+#if LF_ATOM_ATT_E8
+      // The query gather and the key window need not end on the same row.
+      ATOM_BYTE_QUERIES = subsets * queries;
+      const float* mask = M.f("batch.tokenAtomsToQueries.mask");
+      if (mask && M.len("batch.tokenAtomsToQueries.mask") >= (size_t)ATOM_BYTE_QUERIES)
+        while (ATOM_BYTE_QUERIES > 0 && mask[ATOM_BYTE_QUERIES - 1] == 0.f) --ATOM_BYTE_QUERIES;
+      if (!capturingNow()) ATOM_BYTE_OVF = fl90::pvOvfDev();
+#else
       if (!capturingNow()) (void)fl90::pvOvfDev();      // (its first call allocates: not inside a graph's capture)
+#endif
     }
 #endif
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
@@ -3139,14 +3204,16 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   __nv_bfloat16* actBf16 = encAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
 #if defined(LF_AF3_MAIN_TU)
   const bool fqOn = preNorm0 && atomFqOn(E, o.blocks, q1, C, o.heads * o.D, o.noResidual, chiral, encPart);
+  atomatt90::ByteOut fqOut{};
 #else
   const bool fqOn = false;
 #endif
   if (fqOn) {
 #if defined(LF_AF3_MAIN_TU)
     actBf16 = scratch<__nv_bfloat16>("ab.act16", qRows * C);
+    if (LF_ATOM_ATT_E8) fqOut = atomBytesFor(E + ".blocks.0", sh, C, o.heads, o.D, o);
     atomFqStart(0, E + ".blocks.0", o.blocks[0], q1, o.qStart, atomPositions, t2q.idx, t2q.mask, o.qMask, W(E + ".atomPositionsToFeatures"),
-                atoms, sh.dense, actBf16);
+                atoms, sh.dense, actBf16, fqOut);
 #endif
   } else if (atomPositions) {
     // the start, the positions (and optional chirality gradients) gathered to queries, their three-row projections,
@@ -3234,8 +3301,12 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     bool folded = false;
     const AtomFq* fq = nullptr;
 #if defined(LF_AF3_MAIN_TU)
-    const AtomFq fqStep{ last ? nullptr : &o.blocks[b + 1], E + ".blocks." + std::to_string(b + 1), actBf16 };
-    if (fqOn) fq = &fqStep;
+    AtomFq fqStep{ last ? nullptr : &o.blocks[b + 1], E + ".blocks." + std::to_string(b + 1), actBf16, fqOut, {} };
+    if (fqOn) {
+      if (LF_ATOM_ATT_E8 && !last)
+        fqOut = fqStep.nextOut8 = atomBytesFor(fqStep.nextB, sh, C, o.heads, o.D, st);
+      fq = &fqStep;
+    }
 #endif
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, prevMask, !last, last ? o.qMask : nullptr,

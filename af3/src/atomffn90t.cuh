@@ -999,7 +999,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
-template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false, bool HACC = false>
+template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false, bool HACC = false, bool OUT8 = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -1413,6 +1413,20 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
     const int pos = idx / 5, smp = idx - pos * 5;
     return smp * p.q1 + pos;
   };
+#if LF_ATOM_ATT_E8 && defined(LF_ATOM90_TU)
+  if constexpr (OUT8) {
+    const int col = (lane & 15) * 8;
+#pragma unroll 2
+    for (int j = 0; j < NA / 8; ++j) {
+      const int srow = w4 * (NA / 4) + 2 * j + (lane >> 4);
+      if (a0 + srow >= p.A) continue;
+      const int off = srow * OST + col * 2;
+      uint4 v = *reinterpret_cast<const uint4*>(sO + off);
+      atomatt90::bytes::storeHalf<S5>(p, wg, a0 + srow, col, v);
+    }
+    return;
+  }
+#endif
   if (FULL || (a0 + NA <= p.A && (((uintptr_t)dstBase & 15) == 0))) {
     const int col16 = (lane & 15) * 16;
     const int col8 = (lane & 15) * 8;

@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstring>
+#include "atomatt90_store.cuh"
 
 namespace atomatt90 {
 
@@ -703,5 +704,10 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
                              int ord, cudaStream_t stream, bool usePdl, bool hacc = false);
 void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
                        int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl);
+#if LF_ATOM_ATT_E8
+void tu_launchAtomE8(const half* qg, const half* kv, size_t q1, const half* pl, half* out,
+                     int subsets, int ns, float scale, const Windows& w, const ByteOut& bytes,
+                     cudaStream_t stream, bool usePdl);
+#endif
 
 }  // namespace atomatt90
