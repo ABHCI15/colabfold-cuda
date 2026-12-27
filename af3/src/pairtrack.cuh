@@ -3155,6 +3155,10 @@ inline int gridBiasStride(int n) {
   return (n + a - 1) / a * a;
 }
 
+#ifndef LF_GRID_EVEN_CHUNKS
+#define LF_GRID_EVEN_CHUNKS 1
+#endif
+
 #ifndef LF_GRID_CHAIN_F8
 #define LF_GRID_CHAIN_F8 1
 #endif
@@ -3337,6 +3341,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (w != SIZE_MAX && (w < bw || (w == bw && c < bc))) { best = r; bw = w; bc = c; }
           }
           R = best;
+        }
+      }
+      // On Hopper a 1..63-row tail loses GATE_OUT (including K8/Q8) and can rule out transition fusion for the
+      // entire grid. Keep the same number of chunks and a uniform step, as runGateTrans predicts the tail from
+      // the first step. At n=800, R=256 this gives four chunks of 200. Leave the wave choice alone if it fits.
+      if (LF_GRID_EVEN_CHUNKS && R >= 64 && R < (size_t)n && !f8 && PAIR16 && D == 32 && MASK_ALL_ONES &&
+          hopperKernels() && !mg::splitting(pair)) {
+        const size_t tail = n % R;
+        if (tail && tail < 64) {
+          const size_t chunks = n / R + 1, r = (n + chunks - 1) / chunks;
+          if ((chunks - 1) * r + 64 <= (size_t)n) R = r;
         }
       }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
@@ -3895,9 +3910,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (a Hopper card's chunks: a multiple of 16 rows each and a last one of 64 + total % 16, whatever R is. R follows the free memory
   // to the row, and a last chunk under fl90::use's 64 rows, or a chunk off the 16, takes another kernel: OpenDDE at 400 tokens held
   // to 10 GB gave other bytes after another job than alone. CODEX found the cause)
-#ifndef LF_GRID_EVEN_CHUNKS
-#define LF_GRID_EVEN_CHUNKS 1
-#endif
   const size_t gridTotal = (size_t)(ghi - glo), lastRows = 64 + gridTotal % 16, evenR = R / 16 * 16;
   const size_t gridBody = gridTotal > lastRows ? gridTotal - lastRows : 0, bodyChunks = evenR ? (gridBody + evenR - 1) / evenR : 0;
   const bool evenChunks = LF_GRID_EVEN_CHUNKS && hopperKernels() && !GRID_JOIN.want && evenR >= 80 && gridTotal > R && gridBody >= 64 &&
