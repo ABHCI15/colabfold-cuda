@@ -1017,7 +1017,7 @@ static int foldMain(int argc, char** argv) {
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (int r = inputsWindowFlag(argv[i])) { if (r < 0) return 1; }  // --inputs-window=128: biohub's (the default); 0: dense
-    else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
+    else if (int r = msaDrawFlag(argv[i])) { if (r < 0) return 1; }                                  // --msa-draw=slot|native (msa.cuh)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (!loadPairPath.empty() && !serveDir.empty()) {
@@ -1219,7 +1219,7 @@ static int foldMain(int argc, char** argv) {
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (int r = inputsWindowFlag(f.c_str())) { if (r < 0) return 1; }
-        else if (msaDrawFlag(f.c_str())) {}
+        else if (int r = msaDrawFlag(f.c_str())) { if (r < 0) return 1; }
         else if (f == "--save-embeddings") j.saveEmbeddings = true;
         else if (f == "--embeddings-only") { j.saveEmbeddings = true; j.embeddingsOnly = true; }
         else if (!f.compare(0, 22, "--load-pair-embedding=")) {
