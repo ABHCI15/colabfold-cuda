@@ -2,23 +2,13 @@
 // Kernels by Bryan Briney (colabfold-cuda #676, sm89_w5, w6 and sm89_opt.cu), cut down to those the 384-channel pair block runs (ada384.cuh). Changed here:
 // the device guard, as in ada384_pair_tu.cu; the attention and the product report FP16 sums that overflowed; weights that are not finite stay so.
 #include "ada384.h"
+#include "ada384_dev.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 #include <algorithm>
 
 namespace ada384 {
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-// (the larger magnitude of each half; NaN if either is)
-static __device__ __forceinline__ uint32_t maxAbs(uint32_t a, uint32_t b) {
-  uint32_t r; asm("max.NaN.xorsign.abs.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;
-}
-#else
-static __device__ __forceinline__ uint32_t maxAbs(uint32_t a, uint32_t) { return a; }
-#endif
-// (nonzero where a half is infinite or not a number)
-static __device__ __forceinline__ uint32_t notFinite(uint32_t u) { return ((u & 0x7c007c00u) + 0x04000400u) & 0x80008000u; }
 
 __device__ __forceinline__ __half2 w6AsH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
 __device__ __forceinline__ uint32_t w6AsU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }

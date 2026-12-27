@@ -4,7 +4,7 @@
 //   triangle input > product > [output + incoming's input] > product > [output + row attention's input] > attention >
 //   [output + column attention's input] > attention > [output + transition + single track's logits + next block's triangle input]
 // What it can run is decided by the model, the shape and the card before anything of the block is computed; where the memory for it is
-// refused the fold ends with an error, as another kernel would give other bytes. The attention and the products sum in FP16: an overflow
+// refused the fold ends with an error, as another kernel would give other bytes. Every kernel's products sum in FP16: an overflow
 // reruns the job without them (fl90::pvOverflowed), as Hopper's kernels do.
 #pragma once
 #include "ada384.h"
@@ -152,16 +152,16 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
 
   if (readyB != pre) {
     const W8 ow = triInW(out);
-    triIn(pair, m, g(out + ".leftNormInputScale"), g(out + ".leftNormInputOffset"), ow.w, A, B, T1, n, np, ow.inv / XN, STREAM);
+    triIn(pair, m, g(out + ".leftNormInputScale"), g(out + ".leftNormInputOffset"), ow.w, A, B, T1, n, np, ow.inv / XN, ovf, STREAM);
   }
   product(A, B, P, np, PS, ovf, STREAM);
   triOutIn(P, g(out + ".centerNormScale"), g(out + ".centerNormOffset"), oW.w, T1, pair, m, g(in + ".leftNormInputScale"), g(in + ".leftNormInputOffset"), inW.w,
-           A, B, T2, n, np, oW.inv / XN, eps, inW.inv / XN, STREAM);
+           A, B, T2, n, np, oW.inv / XN, eps, inW.inv / XN, ovf, STREAM);
   product(A, B, P, np, PS, ovf, STREAM);
   triOutRowIn(P, g(in + ".centerNormScale"), g(in + ".centerNormOffset"), iW.w, T2, pair, g(row + ".actNormScale"), g(row + ".actNormOffset"), q1.w, b1.w, b1.invs, at,
-              n, np, iW.inv / XN, eps, q1.inv / XN, qScale, STREAM);
+              n, np, iW.inv / XN, eps, q1.inv / XN, qScale, ovf, STREAM);
   attn(at, P, n, ovf, STREAM);
-  rowOutColIn(P, o1.w, pair, g(col + ".actNormScale"), g(col + ".actNormOffset"), q2.w, b2.w, b2.invs, at, n, o1.inv, q2.inv / XN, qScale, STREAM);
+  rowOutColIn(P, o1.w, pair, g(col + ".actNormScale"), g(col + ".actNormOffset"), q2.w, b2.w, b2.invs, at, n, o1.inv, q2.inv / XN, qScale, ovf, STREAM);
   attn(at, P, n, ovf, STREAM);
 
   Heads h{};
@@ -178,7 +178,7 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
     x = Next{ m, g(no + ".leftNormInputScale"), g(no + ".leftNormInputOffset"), nw.w, nw.inv / XN, A, B, T1 };
     READY_B = nextB;
   }
-  colOutTrans(P, o2.w, o2.inv, pair, g(tr + ".inputLayerNormScale"), g(tr + ".inputLayerNormOffset"), w1.w, w2.w, n, np, I, w1.inv / XN, w2.inv, h, x, STREAM);
+  colOutTrans(P, o2.w, o2.inv, pair, g(tr + ".inputLayerNormScale"), g(tr + ".inputLayerNormOffset"), w1.w, w2.w, n, np, I, w1.inv / XN, w2.inv, h, x, ovf, STREAM);
   if (heads) TRANS_HEADS.made = true;
   return true;
 }

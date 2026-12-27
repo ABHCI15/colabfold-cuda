@@ -1,7 +1,8 @@
 // An L40S's 384-channel pair block in 8 bits: triangle input, and the kernels that end one update and begin the next
 // Kernels by Bryan Briney (colabfold-cuda #676, sm89_w9.cu), cut down to those the 384-channel pair block runs (ada384.cuh). Changed here:
-// the device guard (this card's code alone, and a compiler that knows the FP8 products with FP16 sums), and the 4-bit gates are not used.
+// the device guard (this card's code alone, and a compiler that knows the FP8 products with FP16 sums), FP16 sums that overflow are reported, and the 4-bit gates are not used.
 #include "ada384.h"
+#include "ada384_dev.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -177,8 +178,9 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
                          const F8* __restrict__ WpOut, const F8* __restrict__ t2Out, float* __restrict__ pair,
                          const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                          const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
-                         int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn) {
+                         int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn, unsigned* ovf) {
 #if W9_SM89
+  uint32_t ovfTop = 0u;
   constexpr int C = 384, WN = 2, NTH = 256;
   extern __shared__ __align__(16) unsigned char smem[];  // 49152 B -> 2 CTAs/SM (16 warps/SM)!
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -285,6 +287,7 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
         }
       }
     }
+      take(ovfTop, accOut);
     __syncthreads();
 
     half* Os = reinterpret_cast<half*>(smem);
@@ -431,6 +434,7 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
         w9Mma8h(acc[2 * nj + 1], xa[2 * kc + 1], bf1[2], bf1[3]);
       }
     }
+      take(ovfTop, acc);
     if (t < 12) {
       F8* Tw = reinterpret_cast<F8*>(myEs);
 #pragma unroll
@@ -477,6 +481,7 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
       __syncwarp();
     }
   }
+  report(ovfTop, ovf);
 #endif
 }
 
@@ -488,8 +493,9 @@ __global__ void __launch_bounds__(512, 1)
 triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__ mask,
                        const float* __restrict__ sc, const float* __restrict__ of,
                        const F8* __restrict__ Wp, F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2,
-                       int n, int np, size_t cs, float alpha, const F8* __restrict__ preXn8) {
+                       int n, int np, size_t cs, float alpha, const F8* __restrict__ preXn8, unsigned* ovf) {
 #if W9_SM89
+  uint32_t ovfTop = 0u;
   constexpr int C = 384;
   extern __shared__ __align__(16) unsigned char smem[];  // 98304 B (96 KB)
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -675,6 +681,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
           }
         }
       }
+      take(ovfTop, acc);
       if (tp < 6) {
         F8* Es = reinterpret_cast<F8*>(smem);  // [128 arr: 64 a + 64 b][128 jq] = 16 KB at smem[0..16384)
 #pragma unroll
@@ -785,6 +792,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
           }
         }
       }
+      take(ovfTop, acc14);
       F8* myOs = reinterpret_cast<F8*>(smem + warp * 1024);
       const int cBase = 256 + wn4 * 32;
 #pragma unroll
@@ -806,6 +814,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
       }
     }
   }
+  report(ovfTop, ovf);
 #endif
 }
 
@@ -818,8 +827,9 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
                           const F8* __restrict__ WpOut, const F8* __restrict__ t2Out, float* __restrict__ pair,
                           const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                           const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
-                          int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn) {
+                          int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn, unsigned* ovf) {
 #if W9_SM89
+  uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
   extern __shared__ __align__(16) unsigned char smem[];  // 100352 B
@@ -990,6 +1000,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
       else if (kc == 2) runWoStepReg(xa0[2][0], xa0[2][1], Bs3);
       else              runWoStepSmem(smem + kc * 8192, Bs3);
     }
+      take(ovfTop, accOut);
     __syncthreads();
 
     half* Os = reinterpret_cast<half*>(smem + 49152);  // 64 rows x OS_STRIDE half
@@ -1205,6 +1216,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
           }
         }
       }
+      take(ovfTop, acc);
       if (tp < 6) {
         F8* Es = reinterpret_cast<F8*>(smem);  // [128 arr: 64 aIn + 64 bIn][128 iq] = 16 KB at smem[0..16384)
         unsigned char* EsU8 = smem;
@@ -1348,6 +1360,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
           }
         }
       }
+      take(ovfTop, acc14);
       const int cBase = 256 + wn4 * 32;
       if constexpr (T2IN_U4) {
         unsigned char* myOs = smem + warp * 256;
@@ -1390,6 +1403,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
       }
     }
   }
+  report(ovfTop, ovf);
 #endif
 }
 
@@ -1403,7 +1417,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
                     const float* __restrict__ biasInv, F8* __restrict__ Q8, F8* __restrict__ K8,
                     F8* __restrict__ Vt8, F8* __restrict__ G8, F8* __restrict__ bias8,
                     size_t rl, int k0, int n, int NK, int NP_Q, int heads,
-                    float alphaQkvg, float qScaleLog2e) {
+                    float alphaQkvg, float qScaleLog2e, uint32_t& ovfTop) {
 #if W9_SM89
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int tSub = warp >> 3;        // 0..1
@@ -1598,6 +1612,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
         }
       }
     }
+    take(ovfTop, acc);
     if (tp == 3) {
       unsigned char* myVt8K = smem + tSub * 8192;
       emitVtHalf64(0, acc, myVt8K);
@@ -1650,6 +1665,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
       w9Mma8h(bh, af, b0, b1);
     }
   }
+  take(ovfTop, bh);
   const float2 b01 = __half22float2(w9AsH2(bh[0]));
   const float2 b23 = __half22float2(w9AsH2(bh[1]));
   const float bacc[4] = { b01.x, b01.y, b23.x, b23.y };
@@ -1685,8 +1701,9 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
                             const F8* __restrict__ Wqkvg, const F8* __restrict__ Wbias8, const float* __restrict__ biasInv,
                             F8* __restrict__ Q8, F8* __restrict__ K8, F8* __restrict__ Vt8, F8* __restrict__ G8,
                             F8* __restrict__ bias8, int n, int np, int NK, int NP_Q, int heads, size_t cs,
-                            float alphaOut, float epsOut, float alphaQkvg, float qScaleLog2e) {
+                            float alphaOut, float epsOut, float alphaQkvg, float qScaleLog2e, unsigned* ovf) {
 #if W9_SM89
+  uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
   extern __shared__ __align__(16) unsigned char smem[];  // 100352 B
@@ -1814,6 +1831,7 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
       }
       buf ^= 1;
     }
+      take(ovfTop, accOut);
     __syncthreads();
 
     half* Os = reinterpret_cast<half*>(smem + 49152);
@@ -1929,7 +1947,8 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
   __syncthreads();
 
   w9GridQkvgBias8_128<CS, G4_MODE>(smem, Wqkvg, Wbias8, biasInv, Q8, K8, Vt8, G8, bias8,
-                                   (size_t)iq, k0, n, NK, NP_Q, heads, alphaQkvg, qScaleLog2e);
+                                   (size_t)iq, k0, n, NK, NP_Q, heads, alphaQkvg, qScaleLog2e, ovfTop);
+  report(ovfTop, ovf);
 #endif
 }
 
@@ -1940,8 +1959,9 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
                             const F8* __restrict__ Wqkvg, const F8* __restrict__ Wbias8, const float* __restrict__ biasInv,
                             F8* __restrict__ Q8, F8* __restrict__ K8, F8* __restrict__ Vt8, F8* __restrict__ G8,
                             F8* __restrict__ bias8, int n, int NK, int NP_Q, int heads,
-                            float alphaOut, float alphaQkvg, float qScaleLog2e) {
+                            float alphaOut, float alphaQkvg, float qScaleLog2e, unsigned* ovf) {
 #if W9_SM89
+  uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
   extern __shared__ __align__(16) unsigned char smem[];  // 100352 B
@@ -2039,6 +2059,7 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
       }
       buf ^= 1;
     }
+      take(ovfTop, accOut);
     __syncthreads();
 
     half* Os = reinterpret_cast<half*>(smem + 49152);
@@ -2177,7 +2198,8 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
   __syncthreads();
 
   w9GridQkvgBias8_128<CS, G4_MODE>(smem, Wqkvg, Wbias8, biasInv, Q8, K8, Vt8, G8, bias8,
-                                   (size_t)jq, k0, n, NK, NP_Q, heads, alphaQkvg, qScaleLog2e);
+                                   (size_t)jq, k0, n, NK, NP_Q, heads, alphaQkvg, qScaleLog2e, ovfTop);
+  report(ovfTop, ovf);
 #endif
 }
 
@@ -2193,41 +2215,41 @@ static void smem(K k, bool& done, size_t bytes) {
 
 using B16 = __nv_bfloat16;
 void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np,
-           float alpha, cudaStream_t s) {
+           float alpha, unsigned* ovf, cudaStream_t s) {
   constexpr size_t bytes = 98304;
   static thread_local bool done = false;
   smem(triInFused8_1x128_384K<B16, false, true>, done, bytes);
-  triInFused8_1x128_384K<B16, false, true><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(pair, mask, sc, of, W, a, b, t2, n, np, (size_t)np * np, alpha, nullptr);
+  triInFused8_1x128_384K<B16, false, true><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(pair, mask, sc, of, W, a, b, t2, n, np, (size_t)np * np, alpha, nullptr, ovf);
 }
 void triOutIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
-              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, cudaStream_t s) {
+              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s) {
   const size_t cs = (size_t)np * np;
   if (n <= 512) {      // (64 pairs a block, two blocks an SM: less padding on a small plane)
     constexpr size_t bytes = 49152;
     static thread_local bool done = false;
     smem(triOutInFused8_16x4_384K<B16, true>, done, bytes);
-    triOutInFused8_16x4_384K<B16, true><<<dim3(np / 16, (np + 3) / 4), 256, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn);
+    triOutInFused8_16x4_384K<B16, true><<<dim3(np / 16, (np + 3) / 4), 256, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
     return;
   }
   constexpr size_t bytes = 100352;
   static thread_local bool done = false;
   smem(triOutInFused8_128x1_384K<B16, true, false, false>, done, bytes);
-  triOutInFused8_128x1_384K<B16, true, false, false><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn);
+  triOutInFused8_128x1_384K<B16, true, false, false><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
 }
 void triOutRowIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
-                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, cudaStream_t s) {
+                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s) {
   constexpr size_t bytes = 100352;
   static thread_local bool done = false;
   smem(triOutGridRowIn8_1x128_384K<B16, true, false, false>, done, bytes);
   triOutGridRowIn8_1x128_384K<B16, true, false, false><<<dim3((o.NK + 127) / 128, n), 512, bytes, s>>>(prod, cSc, cOf, Wout, t2, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
-    n, np, o.NK, o.NQ, HEADS, (size_t)np * np, alphaOut, eps, alphaQ, qScale);
+    n, np, o.NK, o.NQ, HEADS, (size_t)np * np, alphaOut, eps, alphaQ, qScale, ovf);
 }
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
-                 int n, float alphaOut, float alphaQ, float qScale, cudaStream_t s) {
+                 int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s) {
   constexpr size_t bytes = 100352;
   static thread_local bool done = false;
   smem(gridOutRowColIn8_128x1_384K<B16, true, false>, done, bytes);
   gridOutRowColIn8_128x1_384K<B16, true, false><<<dim3(8, (o.NK + 127) / 128, (n + 7) / 8), 512, bytes, s>>>(out, Wo, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
-    n, o.NK, o.NQ, HEADS, alphaOut, alphaQ, qScale);
+    n, o.NK, o.NQ, HEADS, alphaOut, alphaQ, qScale, ovf);
 }
 }  // namespace ada384

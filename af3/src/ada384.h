@@ -17,17 +17,17 @@ constexpr float XN = 2.f;      // a normalised row's scale in E4M3
 struct Attn { F8 *Q, *K, *V, *G, *bias; int NK, NQ; };      // [row, head, n, 32], K and V to NK keys; bias [head, NQ, NK]
 struct Heads { const float *sc, *of; const F8* W; const float* inv; float* out; };      // the single track's 16 pair logits; out null: none
 struct Next { const float *mask, *sc, *of; const F8* W; float alpha; F8 *a, *b, *t2; };      // the next block's outgoing triangle; a null: none
-void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np, float alpha, cudaStream_t s);
+void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np, float alpha, unsigned* ovf, cudaStream_t s);
 void product(const F8* A, const F8* B, F8* out, int np, float alpha, unsigned* ovf, cudaStream_t s);
 void triOutIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
-              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, cudaStream_t s);
+              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s);
 void triOutRowIn(const F8* prod, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
-                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, cudaStream_t s);
+                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
 void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s);
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
-                 int n, float alphaOut, float alphaQ, float qScale, cudaStream_t s);
+                 int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
 void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,
-                 float a1, float a2, const Heads& h, const Next& x, cudaStream_t s);
+                 float a1, float a2, const Heads& h, const Next& x, unsigned* ovf, cudaStream_t s);
 void absMax(const half* W, size_t n, unsigned* top, cudaStream_t s);
 void packTN(const half* W, F8* out, int K, int N, float sc, cudaStream_t s);
 void packTriIn(const half* Wp, const half* Wg, const half* Wl, F8* out, float sc, cudaStream_t s);

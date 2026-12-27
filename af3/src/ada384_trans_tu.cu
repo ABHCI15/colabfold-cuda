@@ -1,7 +1,8 @@
 // An L40S's 384-channel pair block in 8 bits: the column attention's output, the transition, the single track's pair logits and the next block's triangle input
 // Kernels by Bryan Briney (colabfold-cuda #676, sm89_w4.cu), cut down to those the 384-channel pair block runs (ada384.cuh). Changed here:
-// the device guard, as in ada384_pair_tu.cu.
+// the device guard and the reported sums, as in ada384_pair_tu.cu.
 #include "ada384.h"
+#include "ada384_dev.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -244,8 +245,8 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
                                 const float* __restrict__ nextMask, const float* __restrict__ nextTriSc,
                                 const float* __restrict__ nextTriOf, const F8* __restrict__ WpNext, float alphaNext,
                                 F8* __restrict__ aOut, F8* __restrict__ bOut, F8* __restrict__ t2Out,
-                                const F8* __restrict__ Wh8 = nullptr, const float* __restrict__ hInv = nullptr,
-                                const float* __restrict__ extraBias = nullptr) {
+                                const F8* __restrict__ Wh8, const float* __restrict__ hInv,
+                                const float* __restrict__ extraBias, unsigned* ovf) {
 #if W4_SM89
   constexpr int C = 384, WARPS = 16, R = 128, NTH = 512;
   constexpr int OS_STRIDE = 392;
@@ -373,6 +374,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
       }
       bufG ^= 1;
     }
+      check(ovf, accG);
     __syncthreads();
 
     half* OsG = reinterpret_cast<half*>(smem + 49152);
@@ -619,6 +621,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           runUpSmem(5, Wst6(sb1 + 2));
           buf ^= 1;
 
+          check(ovf, upG, upV);
           const float halfAlpha1 = 0.5f * alpha1;
           const float alpha1Sq   = alpha1 * alpha1;
 #pragma unroll
@@ -746,6 +749,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
       }
       if constexpr (FUSE_HEADS && !(!DO_NEXT_TRI && std::is_same_v<PT, __nv_bfloat16>)) w4CpWait<0>();
     }
+      check(ovf, acc);
     __syncthreads();
 
     // Scope 3: 4-quarter epilogue (32 rows/quarter)
@@ -800,6 +804,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           w4Ldsm4(bf, Wb8Ptr() + kc * 1024 + (bBaseBias ^ ks));
           w4Mma8h(bh, af, nt ? bf[2] : bf[0], nt ? bf[3] : bf[1]);
         }
+      check(ovf, bh);
         float2 b01 = __half22float2(w4AsH2(bh[0])), b23 = __half22float2(w4AsH2(bh[1]));
         int h = nt * 8 + tig * 2, lr0 = rTile * 16 + g;
         float* myPl = PlPartPtr() + (kGrp * 16 + h) * 32;
@@ -1217,6 +1222,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
             w4Ldsm4(bf, Wb8Ptr() + kc * 1024 + (bBaseBias ^ ks));
             w4Mma8h(bh, af, nt ? bf[2] : bf[0], nt ? bf[3] : bf[1]);
           }
+      check(ovf, bh);
           float2 b01 = __half22float2(w4AsH2(bh[0])), b23 = __half22float2(w4AsH2(bh[1]));
           int h = nt * 8 + tig * 2, lr0 = rTile * 16 + g;
           float* myPl = PlPartPtr() + (kGrp * 16 + h) * 32;
@@ -1362,6 +1368,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           }
         }
       }
+      check(ovf, accN);
       if (tp < 6) {
         F8* Es = reinterpret_cast<F8*>(smem + 52224);  // [128 arr: 64 aOut + 64 bOut][128 jq] = 16 KB
         unsigned char* EsU8 = smem + 52224;
@@ -1506,6 +1513,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           }
         }
       }
+      check(ovf, acc14);
       const int cBase = 256 + wn4 * 32;
       if constexpr (T2OUT_U4) {
         unsigned char* OsU4 = smem + 52224;  // [128 rows][64 B] = 8192 B in dead [52224..60416)
@@ -1572,7 +1580,7 @@ void packW2(const half* W, F8* out, int I, float s, cudaStream_t st) {
   packFusedTransW2_8K<<<(unsigned)(((size_t)C * I + 255) / 256), 256, 0, st>>>(W, out, I, C, s);
 }
 void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,
-                 float a1, float a2, const Heads& h, const Next& x, cudaStream_t s) {
+                 float a1, float a2, const Heads& h, const Next& x, unsigned* ovf, cudaStream_t s) {
   constexpr size_t bytes = 101376;
   auto go = [&](auto H, auto T) {
     constexpr bool HD = decltype(H)::value, TI = decltype(T)::value;
@@ -1581,7 +1589,7 @@ void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const f
     const int m = TI ? np : n;
     fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, HD, TI, false, false><<<dim3(16, (m + 127) / 128, (m + 15) / 16), 512, bytes, s>>>(
       out, Wo, alphaO, pair, sc, of, W1, W2, n, m, TI ? (size_t)np * np : 0, I, a1, a2, h.sc, h.of, h.out, 16, x.mask, x.sc, x.of, x.W, x.alpha, x.a, x.b, x.t2,
-      h.W, h.inv, nullptr);
+      h.W, h.inv, nullptr, ovf);
   };
   auto t = [&](auto H) { if (x.a) go(H, std::true_type{}); else go(H, std::false_type{}); };
   if (h.out) t(std::true_type{}); else t(std::false_type{});
