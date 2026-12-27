@@ -3806,8 +3806,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   constexpr bool gridWhole = LF_GRID_WHOLE;
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
-  // (when streamNorm is set, stay chunked so grid.qkvg/o fit beside the pair)
+  // (when streamNorm is set, grid80::runI8 still holds no grid.norm/rawbias/act — allow up to n rows when
+  // leverRows and <= cardBytes()/4 permit, releasing grid.qkvg/grid.gathered right after gridAttention so
+  // triangle/pairTransition retain full VRAM headroom)
   if (anyI8 && !streamNorm) maxR = n;
+#ifndef LF_GRID80_STREAM_WHOLE
+#define LF_GRID80_STREAM_WHOLE 1
+#endif
+  const bool g80StreamWhole = LF_GRID80_STREAM_WHOLE && g80I8 && streamNorm && !GRID_JOIN.want && !capturingNow() &&
+                              perRow * (size_t)n <= cardBytes() / 4;
+  if (g80StreamWhole) maxR = n;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16);
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
@@ -4258,6 +4266,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     linear<T, float>(gathered, o, prs, Wd, C, pre + ".outputProjection");
     if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
+  }
+  if (g80StreamWhole && !capturingNow()) {
+    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
   }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
