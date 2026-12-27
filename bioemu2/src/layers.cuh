@@ -247,6 +247,45 @@ inline void windowBiasBatch(const float* pr, const WinBiasPtrs& ptrs, float* out
   const size_t wb = (size_t)N * WK * H;
   for (int l = 0; l < layers; ++l) windowBias(pr, ptrs.normW[l], ptrs.projZ[l], out + (size_t)l * wb, N, H);
 }
+#ifndef LF_BE2_TBIAS_TRANSPOSE
+#define LF_BE2_TBIAS_TRANSPOSE 1
+#endif
+#if LF_BE2_TBIAS_TRANSPOSE
+// [rows, H] -> [H, P2], preserving the projection's FP32 bits. A padded shared tile
+// makes both global accesses contiguous without changing any normalization or GEMM.
+__global__ void __launch_bounds__(256, 4)
+tokenBiasTransposeK(const float* __restrict__ proj, float* __restrict__ out,
+                    size_t P2, int H, size_t r0, size_t rows) {
+  __shared__ float tile[32][33];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const size_t row0 = (size_t)blockIdx.x * 32;
+  const int h0 = blockIdx.y * 32;
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const size_t row = row0 + ty + j;
+    const int h = h0 + tx;
+    if (row < rows && h < H) tile[ty + j][tx] = __ldg(proj + row * H + h);
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const size_t row = row0 + tx;
+    const int h = h0 + ty + j;
+    if (row < rows && h < H) out[(size_t)h * P2 + r0 + row] = tile[tx][ty + j];
+  }
+}
+#endif
+inline bool transposeTokenBias(const float* proj, float* out, size_t P2, int H, size_t r0, size_t rows) {
+#if LF_BE2_TBIAS_TRANSPOSE
+  if (ccMajor() == 9 && H >= 16 && H <= 32 * 65535 && rows >= 32) {
+    tokenBiasTransposeK<<<dim3((unsigned)((rows + 31) / 32), (unsigned)((H + 31) / 32)),
+                          dim3(32, 8), 0, STREAM>>>(proj, out, P2, H, r0, rows);
+    return true;
+  }
+#endif
+  return false;
+}
+
 // the token pair's bias: LN(z) (scale, no offset) -> proj_z [H, C], heads first: out[h][i][j]
 __global__ void tokenBiasK(const float* zn, const float* biasHC, float* out, int T, int H, size_t r0 = 0, size_t rows = 0) {
   // zn is already projected: [rows, H]
@@ -266,7 +305,8 @@ inline void tokenBias(const float* z, const float* normW, const float* projZ, fl
     size_t r = std::min(chunk, P2 - r0);
     layerNorm(z + r0 * C, zn, r, C, normW, nullptr);
     linear(zn, projZ, proj, r, C, H);
-    tokenBiasK<<<blocks(r * H), 256, 0, STREAM>>>(proj, nullptr, out, T, H, r0, r);
+    if (!transposeTokenBias(proj, out, P2, H, r0, r))
+      tokenBiasK<<<blocks(r * H), 256, 0, STREAM>>>(proj, nullptr, out, T, H, r0, r);
   }
 }
 // Fused 16-layer tokenBias under GEMM_HALF: since norm_z has no bias offset, LN_l(z)_{ij,c} = z_hat_{ij,c} * norm_z[l, c].
@@ -314,7 +354,8 @@ inline void tokenBiasAll(const float* z, const float* normWAll, const float* pro
     size_t r = std::min(chunk, P2 - r0);
     lnTo<half>(z + r0 * C, znh, r, C, nullptr, nullptr);
     linearPre<half>(znh, wh, proj, r, C, LH);
-    tokenBiasBatchK<<<blocks(r * LH), 256, 0, STREAM>>>(proj, out, P2, LH, r0, r);
+    if (!transposeTokenBias(proj, out, P2, LH, r0, r))
+      tokenBiasBatchK<<<blocks(r * LH), 256, 0, STREAM>>>(proj, out, P2, LH, r0, r);
   }
 }
 
