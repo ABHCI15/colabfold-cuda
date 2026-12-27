@@ -1577,7 +1577,9 @@ inline const half* packQkvW(const half* wq, const half* wg, const half* wk, cons
   CK(keptMalloc(&pw, (size_t)4 * 128 * 128 * sizeof(half)));
   if (capturingNow()) {
     CaptureRelaxed scope;
-    cudaStream_t s = sideStream().s;
+    // A first pack during capture cannot rely on an eager step having prepared a cuBLAS handle.
+    static LF_TLS cudaStream_t s = nullptr;
+    if (!s) CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     packAtomQkv80K<<<32, 256, 0, s>>>(wq, wg, wk, wv, pw);
     CK(cudaStreamSynchronize(s));
   } else {
