@@ -1214,6 +1214,9 @@ tribean80_prep_row_vec(const __nv_bfloat16* __restrict__ X,
         e2 = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
              f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
       }
+      // A nonfinite input: fmaxf drops a NaN and the energy mask compares it false, so its row would come out zero or finite. The row's
+      // peak is made infinite and its scale NaN, which reaches every element it feeds; the mask gets a finite energy (CODEX)
+      if (!isfinite(e2)) { row_amax = INFINITY; e2 = 0.0f; }
       // 8-lane butterfly reduce for this kb block's sum-of-squares!
       #pragma unroll
       for (int off = 4; off > 0; off >>= 1) {
@@ -1228,10 +1231,11 @@ tribean80_prep_row_vec(const __nv_bfloat16* __restrict__ X,
     for (int off = 16; off > 0; off >>= 1) {
       row_amax = fmaxf(row_amax, __shfl_xor_sync(0xffffffffu, row_amax, off));
     }
-    const float sc = fmaxf(row_amax * (1.0f / 127.0f), 1e-6f);
+    const bool bad = !isfinite(row_amax);
+    const float sc = bad ? 1.0f : fmaxf(row_amax * (1.0f / 127.0f), 1e-6f);
     const float inv = 1.0f / sc;
     if (lane == 0) {
-      Scale[(size_t)c * np + i] = sc * alpha;
+      Scale[(size_t)c * np + i] = bad ? __uint_as_float(0x7FC00000u) : sc * alpha;
     }
 
     // Pass 2 (hits L1 cache: row is <= 3 KB): vectorized uint4 load -> uint2 (8x int8) store!
