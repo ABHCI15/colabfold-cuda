@@ -148,11 +148,13 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
       // On mt == 3 (rows 384..447, at most 32 valid rows for np <= 416), rows 448..511 are empty.
       // Alternate which physical WG owns the valid half every 4 passes (KITE); the idle WG skips wgmma+epilogue.
       if (mt == 3 && w != ((pass >> 2) & 1)) {
+        // (one thread waits and releases, and the group joins after: with all 128 waiting and one releasing, a warp two laps late
+        //  would find its slot's phase come round again and wait for ever - CODEX)
         for (int kt = 0; kt < p.kt; ++kt) {
-          barWait(full + slot, (uint32_t)(lap & 1));
-          if (lead) barArrive(empty + slot);
+          if (lead) { barWait(full + slot, (uint32_t)(lap & 1)); barArrive(empty + slot); }
           slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
         }
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
         continue;
       }
     }
