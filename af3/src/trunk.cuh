@@ -1003,6 +1003,7 @@ inline void freeTrunk(Trunk& t) {
   t = Trunk{};
 }
 
+template <class T> void rnaTemplateEmbedding(Trunk& t);
 template <class T> void templateEmbedding(Trunk& t, float* pairOut);     // adds its output into pairOut
 __global__ void onehotK(const int* idx, float* out, int n, int classes) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1274,6 +1275,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
+  if (M.has("batch.rnaTemplates")) rnaTemplateEmbedding<T>(t);
   onSeam("z_after_template", t.pair, pairs * C);
   // msa and single
   auto buildSingle = [&]() {
@@ -2017,6 +2019,8 @@ void templateEmbedding(Trunk& t, float* out) {
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)
   if (giveBack) { mg::release({ "sh.tz", "sh.bg", "sh.biasg" }); if (zTBytes) t.zTS = &mg::shared("sh.zT", zTBytes); }
 }
+
+#include "nucleo_templates.cuh"
 
 // ---------------------------------------------------------------- MSA stack
 template <class T>
