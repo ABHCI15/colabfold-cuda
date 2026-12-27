@@ -99,6 +99,7 @@ the selected state. Two more arrays have the same residue rows and FASTA offsets
 `PREFIX_sae_ids.npy` holds zero-based feature IDs (int32) and `PREFIX_sae_values.npy` their activations (float32),
 largest first, ties by increasing ID. Ignore zero activations. `--sae-normalize` applies `value / max[id] * idf[id]`
 after selection, keeping that order. Missing statistics count as ones.
+If `PREFIX_sae.json` exists, a FASTA run without `--sae` requires a different `--out` prefix to preserve the original record IDs and offsets.
 
 ### Atlas annotations
 
