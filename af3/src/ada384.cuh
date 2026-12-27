@@ -18,7 +18,16 @@ struct W8 { const F8* w = nullptr; float inv = 1.f; const float* invs = nullptr;
 inline std::map<std::string, W8>& packs() {
   static LF_TLS std::map<std::string, W8> c;
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { c.clear(); }); hooked = true; }
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {      // (packed() and biasW each own their pool allocations)
+      for (auto& [key, r] : c) {
+        CK(cudaFreeAsync(const_cast<F8*>(r.w), STREAM));
+        if (r.invs) CK(cudaFreeAsync(const_cast<float*>(r.invs), STREAM));
+      }
+      c.clear();
+    });
+    hooked = true;
+  }
   return c;
 }
 // the power of two that brings the largest weight to at most `most`; NaN where one is infinite (E4M3 would clamp it)
