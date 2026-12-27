@@ -1474,7 +1474,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   std::string pgOf[2] = { operandWeight(pre, C, 0), operandWeight(pre, C, 1) };
   float alpha = divideByLength ? 1.f / n : 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-  size_t per = std::max<size_t>(32, CHUNK / (4 * C));            // rows a chunk of the row-wise steps
+  size_t per = std::min(cs, std::max<size_t>(32, CHUNK / (4 * C)));      // rows a chunk of the row-wise steps (no rectangle is over a plane: at 96 tokens 6 MB of scratch, not 161)
   float* m = scratch<float>("trib.mask", per);
   T* ln = scratch<T>("trib.ln", per * C); T* pgOut = scratch<T>("trib.pg", per * 2 * C);
   // LN(pair) -> [projection | gate] -> one operand (side 0 = a, 1 = b), over a rectangle in chunks
