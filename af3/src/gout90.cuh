@@ -3127,7 +3127,9 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
       }
       barWait(pFull, it & 1);
       uint32_t go8[4][4];
-      bool lnBad0 = false, lnBad1 = false;
+      // Keep one peak per row from the first unbounded half gate through W1.
+      // satfinite maps an infinite half to a finite byte before W1 can see it.
+      uint32_t w1Peak[2] = {0u, 0u};
       {
         uint32_t x0[16], x1[16];
         ldTile128(x0, x1, uPw, wiw, ln);
@@ -3151,8 +3153,8 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
         const float2 r1 = __half22float2(*reinterpret_cast<const __half2*>(&i1h));
         const float n0f = fmaf(-m0, r0.x, 4.f), n1f = fmaf(-m1, r1.x, 4.f);
         const uint32_t n0h = packH(n0f, n0f), n1h = packH(n1f, n1f);
-        if (!(q0 < 4.29e9f && fabsf(n0f) <= 132.f)) lnBad0 = true;
-        if (!(q1 < 4.29e9f && fabsf(n1f) <= 132.f)) lnBad1 = true;
+        if (!(q0 < 4.29e9f && fabsf(n0f) <= 132.f)) w1Peak[0] = 0x7c007c00u;
+        if (!(q1 < 4.29e9f && fabsf(n1f) <= 132.f)) w1Peak[1] = 0x7c007c00u;
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
 #pragma unroll
@@ -3238,8 +3240,8 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(xa), "r"(t0));
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(xb), "r"(t1));
           const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
-          go8[st][2 * hh]     |= e8x2h(g0) << sh;
-          go8[st][2 * hh + 1] |= e8x2h(g1) << sh;
+          go8[st][2 * hh]     |= w1Pack(g0, w1Peak[0]) << sh;
+          go8[st][2 * hh + 1] |= w1Pack(g1, w1Peak[1]) << sh;
         }
       }
 #pragma unroll
@@ -3301,8 +3303,8 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
         const float2 r1 = __half22float2(*reinterpret_cast<const __half2*>(&i1h));
         const float n0f = -m0 * r0.x, n1f = -m1 * r1.x;
         const uint32_t n0h = packH(n0f, n0f), n1h = packH(n1f, n1f);
-        if (!(q0 < 4.29e9f && fabsf(n0f) <= 8.f)) lnBad0 = true;
-        if (!(q1 < 4.29e9f && fabsf(n1f) <= 8.f)) lnBad1 = true;
+        if (!(q0 < 4.29e9f && fabsf(n0f) <= 8.f)) w1Peak[0] = 0x7c007c00u;
+        if (!(q1 < 4.29e9f && fabsf(n1f) <= 8.f)) w1Peak[1] = 0x7c007c00u;
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
 #pragma unroll
@@ -3321,8 +3323,10 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
             asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(a1) : "r"(a1),      "r"(gm1), "r"(bt1));
             asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(c1) : "r"(x1[nb1]), "r"(i1h), "r"(n1h));
             asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(c1) : "r"(c1),      "r"(gm1), "r"(bt1));
-            af8[st][2 * hh]     = e8x2h(a0) | (e8x2h(a1) << 16);
-            af8[st][2 * hh + 1] = e8x2h(c0) | (e8x2h(c1) << 16);
+            const uint32_t pa = w1Pack(a0, w1Peak[0]);
+            const uint32_t pc = w1Pack(c0, w1Peak[1]);
+            af8[st][2 * hh]     = pa | (w1Pack(a1, w1Peak[0]) << 16);
+            af8[st][2 * hh + 1] = pc | (w1Pack(c1, w1Peak[1]) << 16);
           }
         }
       }
@@ -3337,7 +3341,6 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
         const uint32_t hInvU = *reinterpret_cast<const uint32_t*>(&hInvH);
         const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
         uint32_t hf8[4] = {0u, 0u, 0u, 0u}, hf8b[4] = {0u, 0u, 0u, 0u};
-        uint32_t w1Peak[2] = { lnBad0 ? 0x7c007c00u : 0u, lnBad1 ? 0x7c007c00u : 0u };
         const uint32_t sW1 = su(smem + L::WR_O), sW2 = su(smem + L::W2_O);
         auto act4 = [&](const uint32_t* src, uint32_t (&out)[4]) __attribute__((always_inline)) {
           uint32_t e8[8];
