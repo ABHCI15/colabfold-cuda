@@ -681,6 +681,41 @@ int main(int argc, char** argv) {
 
     xEdge[0] = 5e153;
     assertExactParity("overflow_5e153", pEdge, kEdge, xEdge, 1000, false);
+
+    // Out-of-crop truncated P.name (`namedTokens < P.n`, missing donor rows) differential parity
+    {
+      of3::PermInput pTrunc;
+      std::vector<int> kTrunc;
+      std::vector<double> xTrunc;
+      buildComplex({{{4, 12, 10, false}}, 48, false, false}, 1111, pTrunc, kTrunc, xTrunc);
+      // Crop keeps only copies 0 and 1 (tokens 0..23), while P.name is truncated to 30 tokens (copy 2 partial, copy 3 missing)
+      std::vector<int> keep24(24);
+      for (int i = 0; i < 24; ++i) keep24[i] = i;
+      std::vector<double> xp24(xTrunc.begin(), xTrunc.begin() + 24 * pTrunc.dense * 3);
+      pTrunc.name.resize(30 * (size_t)pTrunc.dense);
+      assertExactParity("truncated_namedTokens_contig", pTrunc, keep24, xp24, 1111, false);
+      assertExactParity("truncated_namedTokens_spatial", pTrunc, keep24, xp24, 1112, true);
+    }
+
+    // Pathological mixed-entity asym (single asym ID spanning two entities, cropped vs uncropped)
+    {
+      of3::PermInput pMix;
+      std::vector<int> kMix;
+      std::vector<double> xMix;
+      buildComplex({{{2, 8, 8, false}, {2, 8, 8, false}}, 32, false, false}, 2222, pMix, kMix, xMix);
+      // Merge asym of token 16 (second entity) into copy 0's asym, then crop without token 16
+      pMix.asym[16] = pMix.asym[0];
+      std::vector<int> keepSub;
+      std::vector<double> xpSub;
+      for (int k = 0; k < (int)kMix.size(); ++k) {
+        if (kMix[k] == 16) continue;
+        keepSub.push_back(kMix[k]);
+        const size_t base = (size_t)k * pMix.dense * 3;
+        xpSub.insert(xpSub.end(), xMix.begin() + base, xMix.begin() + base + pMix.dense * 3);
+      }
+      assertExactParity("mixed_entity_asym_contig", pMix, keepSub, xpSub, 2222, false);
+      assertExactParity("mixed_entity_asym_spatial", pMix, keepSub, xpSub, 2223, true);
+    }
   }
 
   // 2. Randomized 0-ULP fuzzing across contiguous and spatial multi-chain complexes
