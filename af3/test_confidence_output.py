@@ -37,7 +37,8 @@ def main():
                                cwd=work, capture_output=True, text=True)
             assert r.returncode and "duplicate seed 7" in r.stderr and not (work / "bad.cif").exists(), r.stderr
         if args.family == "boltz2":
-            (work / "jobs").write_text(f"bad.cif --sequence={seq} --affinity=A\n")
+            # (the binder is a ligand: a polymer there is refused earlier, for that reason)
+            (work / "jobs").write_text(f"bad.cif --sequence={seq} --ligands=GOL --affinity=B\n")
             r = subprocess.run([root / "cf-af3", "--model=boltz2", f"--weights={args.bundle.resolve()}",
                                 "--batch=jobs", "--confidence=none"], cwd=work, capture_output=True, text=True)
             assert r.returncode > 0 and "--affinity requires confidence" in r.stderr + r.stdout
