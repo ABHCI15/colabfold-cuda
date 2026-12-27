@@ -12,6 +12,10 @@
 #define LF_RFD4P_FUSE_RECYCLE_INIT 1
 #endif
 
+#ifndef LF_RFD4P_PAIR_BIAS_TILE
+#define LF_RFD4P_PAIR_BIAS_TILE 1
+#endif
+
 namespace rfd4p {
 
 // The compute type for the two GEMMs this port issues directly (the triangle's contraction and the
@@ -510,10 +514,22 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   constexpr int Q = C / LANES / 4;            // float4s a lane
   const int lane = threadIdx.x & 31;
   const int group = lane / LANES, gl = lane % LANES;
+#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  static_assert(LANES == 8, "pair bias tile uses eight lanes per pair");
+  // Keep the entire CTA (and every shuffle lane) alive through the tile barrier.
+  // Tail groups read pair zero; their results are never written to global memory.
+  const size_t rawPair =
+      (size_t)blockIdx.x * (blockDim.x / LANES) + (threadIdx.x / 32) * (32 / LANES) + group;
+  const size_t pair = rawPair < (size_t)n * n ? rawPair : 0;
+  // Each warp writes four pairs x eight heads: 4*head + group is bank-conflict-free.
+  // The drain reads 32 consecutive pairs per head. FP32 staging is a pure bit copy.
+  __shared__ float tile[HEADS][32 + 4];
+#else
   const size_t pair =
       (size_t)blockIdx.x * (blockDim.x / LANES) + (threadIdx.x / 32) * (32 / LANES) + group;
   if (pair >= (size_t)n * n) return;
   const int i = (int)(pair / n), j = (int)(pair % n);
+#endif
 
   float4 v4[Q];
   float sq = 0.f;
@@ -560,9 +576,25 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   #pragma unroll
   for (int h = gl; h < HEADS; h += LANES) {
     const float out = dead ? -1e4f : dot[h] * scale;
+#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    tile[h][threadIdx.x / LANES] = out;
+#else
     bias[(size_t)h * n * stride + (size_t)i * stride + j] =
         std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
+#endif
   }
+#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  __syncthreads();
+  const size_t dstPair = (size_t)blockIdx.x * (blockDim.x / LANES) + lane;
+  if (lane < blockDim.x / LANES && dstPair < (size_t)n * n) {
+    const size_t at = (dstPair / n) * stride + dstPair % n;
+    for (int h = threadIdx.x / 32; h < HEADS; h += blockDim.x / 32) {
+      const float out = tile[h][lane];
+      bias[(size_t)h * n * stride + at] =
+          std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
+    }
+  }
+#endif
 }
 
 // The padding columns flash reads past the chain's end, zeroed once a shape rather than every layer.
