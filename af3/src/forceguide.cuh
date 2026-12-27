@@ -118,9 +118,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
 
   const size_t n3 = atoms * 3, all3 = n3 * (size_t)ns, np = p.a.size();
   float* g = scratch<float>("sample.guided", all3);
-  CK(cudaMemcpyAsync(g, d, all3 * 4, cudaMemcpyDeviceToDevice, STREAM));
   std::vector<float> host(all3);
-  CK(cudaMemcpyAsync(host.data(), g, all3 * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(host.data(), d, all3 * 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
 
   std::vector<double> upd(n3), grad(n3), E(np), dE(np), negExp(np), soft(np), unit(np * 3), Z, F;
