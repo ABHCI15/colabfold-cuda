@@ -7,13 +7,15 @@
 //     BQ=128, RR=2, BK=64, 256 threads -> seats 2 CTAs/SM = 16 warps/SM on 164 KB sm_80
 //     (A100/A30) with ~34 KB free L1, -33% L2 K/V traffic vs BQ=64, 1 BAR.SYNC/tile, fused
 //     HADD2 lsum, peeled-2 linear loop, <= 128 regs, 0 B stack/spills, STL=0 / LDL=0.
-//   - Dynamic online-softmax tile skip (SKIP_T10): computes full QK^T + bias on every tile
-//     (zero step/block/update reuse), skipping V/PV only when all 32 warp query rows fall
-//     > tau log2 below running max (tau=11.5 exact, 8.5 --approx) and no NaN is present
-//     (__hmax2_nan + unordered __hgtu2 preserve non-finite propagation across all tiles).
+//   - Dynamic online-softmax tile skip (SKIP_T10, --approx ONLY): computes full QK^T + bias
+//     on every tile (zero step/block/update reuse), skipping V/PV only under --approx when all
+//     32 warp query rows fall > 8.5 log2 below running max and no NaN is present (__hmax2_nan
+//     + unordered __hgtu2 preserve non-finite propagation across all tiles). Exact mode never
+//     skips tiles.
 //   - --approx ONLY hybrid HFMA2 minimax exp2 (HYB_EXP=1, NEVER in exact mode): offloads 25%
 //     of exp2 ops (pa[mt][3]) onto the parallel HFMA2 pipe to relieve sm_80's 2x SFU bottleneck,
-//     using __hmax2_nan so NaN/Inf always propagate cleanly.
+//     using __hmax2_nan so NaN/Inf always propagate cleanly and clamping d <= -15.0h (-Inf
+//     masked keys) to bit-exact 0.0h.
 //   - Loaded-code & capture safety: warm() probes per-SM SMEM (>= 2 x 64 KB, keeping 100 KB
 //     sm_86 cards on 2-CTA/SM 48 KB), cudaFuncGetAttributes ptxVersion in [80, 89) (T4-only
 //     builds never launch sm_80 stubs), and smemAttr outside capture at model load time.
@@ -21,7 +23,7 @@
 // Compile-time switches (pass via build.sh --define=NAME=VALUE; no runtime env knobs):
 //   LF_FLASH80_64K         : 0 (default: compiled out until FoldBench-scored), 1 (opt-in)
 //   LF_FLASH80_64K_MIN_N   : minimum sequence length n (default 768, disjoint from flash80v2)
-//   LF_FLASH80_64K_SKIP    : 0=off, 1=11.5 exact / 8.5 --approx, 2=0 exact / 8.5 --approx (default)
+//   LF_FLASH80_64K_SKIP    : --approx ONLY: 0=off, 1=8.5 --approx (default; exact never skips)
 //   LF_FLASH80_64K_HYB_EXP : --approx ONLY: 0=pure hardware ex2h2, 1=25% HFMA2 minimax exp2 (default)
 #pragma once
 
@@ -32,20 +34,17 @@
 #define LF_FLASH80_64K_MIN_N 768
 #endif
 #ifndef LF_FLASH80_64K_SKIP
-#define LF_FLASH80_64K_SKIP 2      // (a skipped tile can hold weight that counts, many small keys together: never in the default mode)
+#define LF_FLASH80_64K_SKIP 1
 #endif
 #ifndef LF_FLASH80_64K_HYB_EXP
 #define LF_FLASH80_64K_HYB_EXP 1
 #endif
 
-#if LF_FLASH80_64K_SKIP == 1
-#define LF_FL80_64K_SKIP_EX 115
-#define LF_FL80_64K_SKIP_AP 85
-#elif LF_FLASH80_64K_SKIP == 2
+// Exact mode NEVER skips tiles; LF_FLASH80_64K_SKIP applies strictly under --approx.
 #define LF_FL80_64K_SKIP_EX 0
+#if LF_FLASH80_64K_SKIP
 #define LF_FL80_64K_SKIP_AP 85
 #else
-#define LF_FL80_64K_SKIP_EX 0
 #define LF_FL80_64K_SKIP_AP 0
 #endif
 
@@ -121,13 +120,15 @@ __device__ __forceinline__ void fl80MmaPairAccLsum(
 #endif
 }
 
-// NaN-preserving FP16 exp2(s - m - 8) on HFMA2 pipe (--approx ONLY, parallel to MUFU.EX2 SFU).
-// Uses __hmax2_nan so NaN propagates cleanly (never clamped) and +Inf yields NaN;
-// finite/negative inputs clamp at -23.0h, where the exponent field is 0: masked keys (-inf) and all below 2^-22.5 give zero.
-__device__ __forceinline__ uint32_t fl80Ex2FmaM8(uint32_t s_minus_m8) {
+// NaN-preserving FP16 exp2(d - 8) on HFMA2 pipe (--approx ONLY, parallel to MUFU.EX2 SFU),
+// where d = score - mx (already <= LF_SPEC_RISE16 for finite scores).
+// Uses __hmax2_nan so NaN propagates cleanly (never clamped) and clamps d <= -15.0h
+// (including -Inf for masked keys k >= n) to -15.0h -> t = 1024.0h -> exp2n = +0.0h,
+// guaranteeing bit-exact 0.0h weight on masked keys while preserving smooth decay to 2^-22.5.
+__device__ __forceinline__ uint32_t fl80Ex2FmaM8(uint32_t d) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
-  const __half2 u = __hmax2_nan(asH2(s_minus_m8), asH2(0xCDC0CDC0u)); // -23.0h: exponent bits 0, so exactly zero
-  const __half2 magic = asH2(0x64176417u);                           // 1047.0h = 1024 + 15 + 8
+  const __half2 u = __hmax2_nan(asH2(d), asH2(0xCB80CB80u)); // -15.0h -> t = 1024.0h -> exp2n = 0.0h
+  const __half2 magic = asH2(0x640F640Fu);                   // 1039.0h = 1024 + 15
   const __half2 t = __hadd2(u, magic);
   const __half2 f = __hsub2(u, __hsub2(t, magic));
   __half2 p = __hfma2(asH2(0x13B013B0u), f, asH2(0x198C198Cu));
@@ -135,7 +136,7 @@ __device__ __forceinline__ uint32_t fl80Ex2FmaM8(uint32_t s_minus_m8) {
   const uint32_t exp2n = (asU32(t) & 0x001F001Fu) << 10;
   return asU32(__hmul2(p, asH2(exp2n)));
 #else
-  return s_minus_m8;
+  return d;
 #endif
 }
 
@@ -357,7 +358,7 @@ flashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restric
       }
     }
     uint32_t bm[MT], overBits = 0u, liveBits = 0u;
-    const __half2 hSkip = __float2half2_rn(-(float)SKIP_T10 * 0.1f);
+    (void)liveBits;
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
@@ -370,7 +371,10 @@ flashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restric
                                  asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       const __half2 diff = __hsub2(asH2(bm[mt]), mxh[mt]);
       overBits |= asU32(__hgt2(diff, h4));
-      if constexpr (SKIP_T10 > 0) liveBits |= asU32(__hgtu2(diff, hSkip));
+      if constexpr (SKIP_T10 > 0) {
+        const __half2 hSkip = __float2half2_rn(-(float)SKIP_T10 * 0.1f);
+        liveBits |= asU32(__hgtu2(diff, hSkip));
+      }
     }
     if constexpr (SKIP_T10 > 0) {
       if (!isFirst && !__any_sync(~0u, liveBits != 0u)) return;
@@ -399,25 +403,27 @@ flashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restric
         mxh[mt] = nm;
       }
     }
-    __half2 hm8[MT][2];
+    __half2 hm[MT][2];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
-      const uint32_t nm8 = asU32(__hadd2(mxh[mt], h8));
-      hm8[mt][0] = asH2(__byte_perm(nm8, nm8, 0x1010u));
-      hm8[mt][1] = asH2(__byte_perm(nm8, nm8, 0x3232u));
+      const uint32_t nm = asU32(mxh[mt]);
+      hm[mt][0] = asH2(__byte_perm(nm, nm, 0x1010u));
+      hm[mt][1] = asH2(__byte_perm(nm, nm, 0x3232u));
     }
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
       uint32_t pa[MT][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        pa[mt][0] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][0]),     hm8[mt][0])));
-        pa[mt][1] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][1]),     hm8[mt][1])));
-        pa[mt][2] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hm8[mt][0])));
+        // Subtract mx first, then 8 (matching flash.cuh): avoids FP16 rounding loss in half(mx + 8)
+        // at large finite biases (e.g. mx = 16384 where ULP = 16 rounds mx + 8 back to mx).
+        pa[mt][0] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][0]),     hm[mt][0]), h8)));
+        pa[mt][1] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][1]),     hm[mt][1]), h8)));
+        pa[mt][2] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][0]), hm[mt][0]), h8)));
         if constexpr (HYB_EXP >= 1)
-          pa[mt][3] = fl80Ex2FmaM8(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm8[mt][1])));
+          pa[mt][3] = fl80Ex2FmaM8(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm[mt][1])));
         else
-          pa[mt][3] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm8[mt][1])));
+          pa[mt][3] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm[mt][1]), h8)));
       }
       fl80Ldsm4t(vb[1], V + (uint32_t)(fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (2 + (lane >> 4)) * 8) * 2));
 #pragma unroll
