@@ -1,0 +1,264 @@
+// gridin_wide_ada_host.cuh - Load-time weight preparation, host dispatch, and Conf16Scope
+// for gridin_wide_ada_tu.cu. Included inside pairtrack.cuh ONLY when
+// LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU).
+//
+// Load-time-only invariant (lone == --serve == capture == replay == eager):
+//   - prepareModel() probes ready(), resolves fl90::pvOvfDev(), runs upfront coldHalfBytes +
+//     packed E4M3 roomFor() preflight, and pre-packs ALL eligible wide non-confidence pair-attention
+//     Q/K/V/G weights ONCE at model load (and again after FORGET_HOOKS clears the cache).
+//   - runCompact() and runFull() NEVER call capturingNow(), roomFor(), keptMalloc(), or lazy packers.
+#pragma once
+#include "gridin_wide_ada.h"
+
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace gridwa {
+
+inline LF_TLS bool IN_CONF_HEAD = false;
+
+struct Conf16Scope {
+  bool prev;
+  Conf16Scope() : prev(IN_CONF_HEAD) { IN_CONF_HEAD = true; }
+  ~Conf16Scope() { IN_CONF_HEAD = prev; }
+  Conf16Scope(const Conf16Scope&) = delete;
+  Conf16Scope& operator=(const Conf16Scope&) = delete;
+};
+
+struct PackedQkvg {
+  uint8_t* w8 = nullptr;
+  float* colInv = nullptr;
+  const half *wq = nullptr, *wk = nullptr, *wv = nullptr, *wg = nullptr;
+  int C = 0;
+};
+
+struct State {
+  int readySt = -1;       // -1 unprobed, 0 unavailable, 1 ready
+  bool declined = false;  // sticky until FORGET_HOOKS clear so tight cards never flip arithmetic mid-job
+  bool prepared = false;
+  unsigned* ovf = nullptr;
+  bool hooked = false;
+  std::map<std::string, PackedQkvg> cache;
+};
+
+inline State& state() {
+  static LF_TLS State s;
+  return s;
+}
+
+inline void clearCache() {
+  State& s = state();
+  CaptureRelaxed scope;
+  for (auto& [k, v] : s.cache) {
+    if (v.w8) CK(lfFree(v.w8));
+    if (v.colInv) CK(lfFree(v.colInv));
+  }
+  s.cache.clear();
+  s.prepared = s.declined = false;
+}
+
+inline void decline() {
+  clearCache();
+  state().declined = true;
+}
+
+inline bool isWideC(int C) {
+  return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
+}
+
+// Probe readiness & pre-pack ALL eligible wide non-confidence pair-attention Q/K/V/G weights
+// directly from (qProjection, kProjection, vProjection, gatingQuery) once at load time.
+inline void prepareModel() {
+  State& s = state();
+  if (!s.hooked) {
+    FORGET_HOOKS.push_back([] { clearCache(); });
+    s.hooked = true;
+  }
+  if (s.prepared || s.declined) return;
+  if (capturingNow()) return;
+  if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return;
+  if (s.readySt < 0) {
+    s.readySt = ready() ? 1 : 0;
+    if (s.readySt && !s.ovf) {
+      s.ovf = fl90::pvOvfDev();
+      if (!s.ovf) s.readySt = 0;
+    }
+  }
+  if (s.readySt != 1 || !s.ovf) return;
+
+  struct Target {
+    std::string pre;
+    int C;
+  };
+  std::vector<Target> targets;
+  const std::string suffix = ".pairBiasProjection";
+  for (const auto& [name, e] : M.index) {
+    if (e.kind != 't' || e.devOffset == Model::DROPPED) continue;
+    if (name.size() <= suffix.size() ||
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+      continue;
+    const std::string pre = name.substr(0, name.size() - suffix.size());
+    if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) continue;
+    if (!hasW(pre + ".actNormScale") || !hasW(pre + ".actNormOffset") ||
+        !hasW(pre + ".qProjection") || !hasW(pre + ".kProjection") ||
+        !hasW(pre + ".vProjection") || !hasW(pre + ".gatingQuery"))
+      continue;
+    const size_t cLen = lenW(pre + ".actNormScale");
+    int C = 0;
+    for (int cand : {256, 320, 384, 448, 512}) {
+      if (cLen == (size_t)cand) { C = cand; break; }
+    }
+    if (!C) continue;
+    const size_t cc = (size_t)C * (size_t)C;
+    if (lenW(pre + ".qProjection") != cc || lenW(pre + ".kProjection") != cc ||
+        lenW(pre + ".vProjection") != cc || lenW(pre + ".gatingQuery") != cc)
+      continue;
+    const size_t wbLen = lenW(name);
+    if (wbLen == 0 || wbLen % (size_t)C != 0 || wbLen / (size_t)C > 16u) continue;
+    targets.push_back({pre, C});
+  }
+
+  size_t needBytes = 0;
+  std::vector<std::string> cold;
+  for (const Target& t : targets) {
+    const int C = t.C;
+    if (s.cache.find(t.pre) == s.cache.end()) {
+      needBytes += (size_t)4 * (size_t)C * (size_t)C + (size_t)4 * (size_t)C * sizeof(float);
+      cold.push_back(t.pre + ".qProjection");
+      cold.push_back(t.pre + ".kProjection");
+      cold.push_back(t.pre + ".vProjection");
+      cold.push_back(t.pre + ".gatingQuery");
+      cold.push_back(t.pre + ".pairBiasProjection");
+    }
+  }
+  needBytes += coldHalfBytes(cold);
+  if (needBytes > 0 && !roomFor(needBytes)) {
+    decline();
+    return;
+  }
+
+  bool packedAny = false;
+  for (const Target& t : targets) {
+    const int C = t.C;
+    const half* Wq = Wh(t.pre + ".qProjection");
+    const half* Wk = Wh(t.pre + ".kProjection");
+    const half* Wv = Wh(t.pre + ".vProjection");
+    const half* Wg = Wh(t.pre + ".gatingQuery");
+    const half* Wb = Wh(t.pre + ".pairBiasProjection");
+    if (!Wq || !Wk || !Wv || !Wg || !Wb) {
+      decline();
+      return;
+    }
+    auto it = s.cache.find(t.pre);
+    if (it == s.cache.end() || it->second.wq != Wq || it->second.wk != Wk ||
+        it->second.wv != Wv || it->second.wg != Wg || it->second.C != C) {
+      if (it != s.cache.end()) {
+        if (it->second.w8) CK(lfFree(it->second.w8));
+        if (it->second.colInv) CK(lfFree(it->second.colInv));
+        s.cache.erase(it);
+      }
+      PackedQkvg p{};
+      p.wq = Wq; p.wk = Wk; p.wv = Wv; p.wg = Wg; p.C = C;
+      if (keptMalloc(&p.w8, (size_t)4 * (size_t)C * (size_t)C) != cudaSuccess) {
+        cudaGetLastError();
+        decline();
+        return;
+      }
+      if (keptMalloc(&p.colInv, (size_t)4 * (size_t)C * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        CK(lfFree(p.w8));
+        decline();
+        return;
+      }
+      // ovf=nullptr at load time: nonfinite weights poison colInv=NaN & w8=0x7F so any fold reading
+      // this block trips ovf via badH2/NaN propagation without poisoning unrelated jobs at load.
+      packQkvgDirect(C, Wq, Wk, Wv, Wg, p.w8, p.colInv, nullptr, STREAM);
+      CK(cudaGetLastError());
+      s.cache[t.pre] = p;
+      packedAny = true;
+    }
+  }
+  if (packedAny) pdlMarkPack();
+  s.prepared = true;
+}
+
+inline unsigned* ovfDev() {
+  return state().ovf;
+}
+
+inline const PackedQkvg* lookup(const std::string& pre, int C) {
+  const State& s = state();
+  if (!s.prepared || s.readySt != 1 || !s.ovf) return nullptr;
+  auto it = s.cache.find(pre);
+  if (it == s.cache.end() || it->second.C != C) return nullptr;
+  return &it->second;
+}
+
+// Mode A: Single-kernel fused compact gridIn replacing ada::launchGridInWide16Ada (OpenDDE / Protenix-2).
+inline bool runCompact(const std::string& pre, int C,
+                       const float* pair, const float* lnScale, const float* lnOffset,
+                       const half* Wb, const float* qb,
+                       half* qgOut, uint8_t* k8, uint8_t* vt8, half* bias,
+                       int n, int heads, int stride, bool tr, bool swap, unsigned* pvOvf) {
+  if (!PAIR16 || ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
+  if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
+  if (C != 256 && C != 384) return false;
+  if (!pair || !lnScale || !lnOffset || !Wb || !qgOut || !k8 || !vt8 || !bias || !pvOvf) return false;
+  if (n <= 0 || heads <= 0 || heads > 16 || stride < n) return false;
+  if (!fitsSmem(compactSmem(C))) return false;
+  if ((((uintptr_t)pair | (uintptr_t)qgOut | (uintptr_t)vt8) & 15u) != 0) return false;
+  if ((((uintptr_t)lnScale | (uintptr_t)lnOffset) & 15u) != 0) return false;
+  if (((uintptr_t)k8 & 7u) != 0) return false;
+
+  const PackedQkvg* p = lookup(pre, C);
+  if (!p) return false;
+
+  fl90::PV_HACC_USED = true;
+  return launchCompact(C, reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset,
+                       p->w8, p->colInv, Wb, qb, qgOut, k8, vt8, bias,
+                       n, heads, stride, tr, swap, pvOvf, STREAM);
+}
+
+// Mode B eligibility check (pure deterministic load/job constants; never touches capturingNow()/roomFor()).
+inline bool canFull(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs) {
+  if (!PAIR16 || ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
+  if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
+  if (!isWideC(C) || Wd != C || heads <= 0 || heads > 16) return false;
+  if (n < 128 || pairs > (size_t)UINT32_MAX || !pair) return false;
+  if (((uintptr_t)pair & 15u) != 0) return false;
+  const float *ls = W(pre + ".actNormScale"), *lo = W(pre + ".actNormOffset");
+  if (!ls || !lo || (((uintptr_t)ls | (uintptr_t)lo) & 15u) != 0) return false;
+  if (!fitsSmem(lnBiasFullSmem(C)) || !fitsSmem(fullGemmSmem())) return false;
+  return lookup(pre, C) != nullptr;
+}
+
+// Mode B execution: L2-hot 2-kernel full-FP16 QKVG gridIn (Mol-1 / Chai-1 / 16-bit attention).
+inline bool runFull(const std::string& pre, int C,
+                    const float* pair, const float* lnScale, const float* lnOffset,
+                    const half* Wb, const float* qb, half* qkvgOut, half* bias,
+                    int n, int heads, int stride, int r0, int rows, bool tr, bool swap) {
+  const State& s = state();
+  const PackedQkvg* p = lookup(pre, C);
+  if (!p || !s.ovf) return false;
+  if (!qkvgOut || (((uintptr_t)qkvgOut & 15u) != 0)) return false;
+  if ((((uintptr_t)lnScale | (uintptr_t)lnOffset) & 15u) != 0) return false;
+
+  const size_t maxChunkRows = std::max<size_t>((size_t)n, (CHUNK_X8_BYTES / (size_t)C));
+  const size_t allocRows = std::min<size_t>((size_t)rows * (size_t)n, maxChunkRows);
+  uint8_t* x8 = scratch<uint8_t>("grid.waX8", allocRows * (size_t)C);
+  float* rowInv = scratch<float>("grid.waRi", allocRows);
+  if (((uintptr_t)x8 & 15u) != 0) return false;
+
+  fl90::PV_HACC_USED = true;
+  return launchFull(C, reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset,
+                    p->w8, p->colInv, Wb, qb, x8, rowInv, allocRows,
+                    qkvgOut, bias, n, heads, stride, r0, rows, tr, swap, s.ovf, STREAM);
+}
+
+}  // namespace gridwa
+#endif

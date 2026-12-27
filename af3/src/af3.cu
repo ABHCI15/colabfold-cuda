@@ -465,6 +465,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) trans_wide_ada::prepareModel();
 #endif
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) gridwa::prepareModel();
+#endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -516,6 +519,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) trans_wide_ada::prepareModel();
 #endif
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    if (fast) gridwa::prepareModel();
+#endif
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     if (fast) diff_ada_fp8::prepareModel();
 #endif
@@ -559,6 +565,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
+#endif
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    gridwa::prepareModel();
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
