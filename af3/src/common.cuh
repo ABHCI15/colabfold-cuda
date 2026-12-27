@@ -2214,7 +2214,7 @@ inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
 inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
 inline LF_TLS size_t DIRECT_DEN_W8_BYTES = 0;     // direct e4m3 diffusion packs in wpool, outside heldPool
 inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;    // held pool growth and direct packs, measured before this input
-inline LF_TLS uint64_t WIDE_ADA_HELD_BYTES = 0;   // load-time wide-Ada slabs in heldPool, excluded from RESIDENT_CACHE_BYTES
+inline LF_TLS uint64_t MODEL_SLAB_HELD_BYTES = 0;   // load-time weight slabs in heldPool, excluded from RESIDENT_CACHE_BYTES
 
 namespace wide_ada_slab {
 inline size_t alignUp256(size_t n) { return (n + 255u) & ~size_t(255); }
@@ -2226,8 +2226,8 @@ struct HeldSlab {
 };
 
 // Allocates a 256B-aligned slab from heldPool() (falling back to keptMalloc() only on cudaErrorMemoryAllocation).
-// Unexpected CUDA errors propagate via CK(e). Tracks heldPool growth in WIDE_ADA_HELD_BYTES so af3.cu excludes
-// wide-Ada slabs symmetrically from RESIDENT_CACHE_BYTES across --weights and bundled-weight jobs.
+// Unexpected CUDA errors propagate via CK(e). Tracks heldPool growth in MODEL_SLAB_HELD_BYTES so af3.cu excludes
+// weight slabs symmetrically from RESIDENT_CACHE_BYTES across --weights and bundled-weight jobs.
 inline bool allocHeldSlab(HeldSlab& out, size_t bytes) {
   out = {};
   if (!bytes) return true;
@@ -2254,7 +2254,7 @@ inline bool allocHeldSlab(HeldSlab& out, size_t bytes) {
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &u1));
     out.fromPool = true;
     out.poolBytes = u1 > u0 ? u1 - u0 : 0;
-    WIDE_ADA_HELD_BYTES += out.poolBytes;
+    MODEL_SLAB_HELD_BYTES += out.poolBytes;
     return true;
   }
   if (e != cudaErrorMemoryAllocation) CK(e);
@@ -2285,7 +2285,7 @@ inline bool freeHeldSlabOne(HeldSlab& s, bool trimAfter = false) {
   if (wasPool) {
     CK(cudaFreeAsync(s.ptr, STREAM));
     CK(cudaStreamSynchronize(STREAM));
-    WIDE_ADA_HELD_BYTES = WIDE_ADA_HELD_BYTES > s.poolBytes ? WIDE_ADA_HELD_BYTES - s.poolBytes : 0;
+    MODEL_SLAB_HELD_BYTES = MODEL_SLAB_HELD_BYTES > s.poolBytes ? MODEL_SLAB_HELD_BYTES - s.poolBytes : 0;
     if (trimAfter) CK(cudaMemPoolTrimTo(heldPool(), 0));
   } else {
     CK(lfDeviceSynchronize());
@@ -2306,7 +2306,7 @@ inline bool freeHeldSlabs(VisitFn&& visit, bool trimAfter = false) {
     if (!s.ptr) return;
     if (s.fromPool) {
       CK(cudaFreeAsync(s.ptr, STREAM));
-      WIDE_ADA_HELD_BYTES = WIDE_ADA_HELD_BYTES > s.poolBytes ? WIDE_ADA_HELD_BYTES - s.poolBytes : 0;
+      MODEL_SLAB_HELD_BYTES = MODEL_SLAB_HELD_BYTES > s.poolBytes ? MODEL_SLAB_HELD_BYTES - s.poolBytes : 0;
       s = {};
       anyPool = true;
     } else {

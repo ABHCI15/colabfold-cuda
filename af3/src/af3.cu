@@ -480,13 +480,13 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
     CK(cudaStreamSynchronize(STREAM));
 #endif
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA
-    used = used > WIDE_ADA_HELD_BYTES ? used - WIDE_ADA_HELD_BYTES : 0;
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
+    used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
 #endif
     return used;
   };

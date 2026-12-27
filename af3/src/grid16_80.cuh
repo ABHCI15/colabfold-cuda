@@ -783,53 +783,19 @@ inline bool wavesFilled128(size_t rows) {
   return blks >= (size_t)deviceSms() * 2;
 }
 
-inline bool allocHeldSlab(half*& p, size_t bytes, bool& fromPool) {
-  p = nullptr;
-  fromPool = false;
-  ++MEM_GEN;
-  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
-  if (e != cudaSuccess) {
-    if (e != cudaErrorMemoryAllocation) CK(e);
-    cudaGetLastError();
-    trimPool();
-    e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
-  }
-  if (e == cudaSuccess) { fromPool = true; return true; }
-  if (e != cudaErrorMemoryAllocation) CK(e);
-  cudaGetLastError();
-  e = keptMalloc(&p, bytes);
-  if (e == cudaSuccess) { fromPool = false; return true; }
-  if (e != cudaErrorMemoryAllocation) CK(e);
-  cudaGetLastError();
-  p = nullptr;
-  return false;
-}
-
 using GridKey = std::tuple<const half*, const half*, const half*, const half*, const half*, int, int, int>;
 
 struct GridPackCache {
-  half* slab = nullptr;
-  size_t bytes = 0;
-  bool fromPool = false;
+  wide_ada_slab::HeldSlab storage{};
+  half* slab = nullptr;  // typed view for the launch and optional grid80 borrower
   bool prepared = false;
   bool declined = false;  // no room at load-time ask: kept until FORGET_HOOKS so folds never depend on transient free VRAM
   std::map<GridKey, const half*> entries;
   bool hooked = false;
 
   void evict() {
-    if (slab) {
-      if (fromPool) {
-        CK(cudaFreeAsync(slab, STREAM));
-        CK(cudaStreamSynchronize(STREAM));
-      } else {
-        CK(lfDeviceSynchronize());
-        CK(lfFree(slab));
-      }
-      slab = nullptr;
-      ++MEM_GEN;
-    }
-    bytes = 0;
-    fromPool = false;
+    wide_ada_slab::freeHeldSlabOne(storage);
+    slab = nullptr;
     prepared = false;
     declined = false;
     entries.clear();
@@ -1036,16 +1002,15 @@ inline void prepareModel() {
 
   // Evict any stale slab before allocating replacement so old and new slabs never coexist.
   GRID_CACHE.evict();
-  half* slab = nullptr;
-  bool fromPool = false;
-  if (!allocHeldSlab(slab, totalBytes, fromPool)) {
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
     GRID_CACHE.decline();
     return;
   }
 
   size_t byteOff = 0;
   for (const auto& s : specs) {
-    half* d = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(slab) + byteOff);
+    half* d = reinterpret_cast<half*>(guard.slab.ptr + byteOff);
     byteOff += gridPackedBytes(s.C, s.Wd);
     const size_t nel = (size_t)4 * (size_t)s.Wd * (size_t)s.C + (size_t)16 * (size_t)s.C;
     const unsigned grid = (unsigned)((nel + 255) / 256);
@@ -1062,9 +1027,8 @@ inline void prepareModel() {
   }
   pdlMarkPack();
   GRID_CACHE.entries.swap(entries);
-  GRID_CACHE.slab = slab;
-  GRID_CACHE.bytes = totalBytes;
-  GRID_CACHE.fromPool = fromPool;
+  GRID_CACHE.storage = guard.release();
+  GRID_CACHE.slab = reinterpret_cast<half*>(GRID_CACHE.storage.ptr);
   GRID_CACHE.prepared = true;
 }
 
