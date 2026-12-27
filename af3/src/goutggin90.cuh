@@ -1218,8 +1218,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int c = 8 * nb + 2 * q;
         uint32_t h0, h1;
         if constexpr (FOLD) {
-          h0 = packH(fmaf(zs::lo(p0[nb]), i0, mi0), fmaf(zs::hi(p0[nb]), i0, mi0));
-          h1 = packH(fmaf(zs::lo(p1[nb]), i1, mi1), fmaf(zs::hi(p1[nb]), i1, mi1));
+          h0 = lnQ16<KVRND && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(p0[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i0), lnM<KVRND && AF3_LNTRIM16_KV>(mi0)), fmaf(zs::hi(p0[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i0), lnM<KVRND && AF3_LNTRIM16_KV>(mi0))));
+          h1 = lnQ16<KVRND && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(p1[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i1), lnM<KVRND && AF3_LNTRIM16_KV>(mi1)), fmaf(zs::hi(p1[nb]), lnR<KVRND && AF3_LNTRIM16_KV>(i1), lnM<KVRND && AF3_LNTRIM16_KV>(mi1))));
         } else {
           const float2 gm = SM ? *reinterpret_cast<const float2*>(sGmQ + c) : __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
           const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
@@ -2095,7 +2095,7 @@ inline float qkvKShift(int n, bool haccPlan) {
 // c = AF3_VSHIFT16 (default 4) / AF3_VSHIFT8 (explicit override 0..16, 0 honoured; unset defaults to AF3_VSHIFT8_BIG=3 in V8T window).
 inline float qkvVShift(float vScalePlan, int n, bool v8tPlan) {
   static const bool set8 = getenv("AF3_VSHIFT8") != nullptr;
-  static const float c16 = kshiftEnv("AF3_VSHIFT16"), c8 = kshiftEnv("AF3_VSHIFT8", 0.f);
+  static const float c16 = kshiftEnv("AF3_VSHIFT16", 5.375f), c8 = kshiftEnv("AF3_VSHIFT8", 0.f);
   static const float big8 = kshiftEnv("AF3_VSHIFT8_BIG", 3.f);
   static const int min8 = getenv("AF3_VSHIFT8_MINN") ? atoi(getenv("AF3_VSHIFT8_MINN")) : 577;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || vScalePlan == 1.f) return 0.f;

@@ -1008,11 +1008,23 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
 // (#745/#1161 P8, compile-time literal variant): P6=true uses FP16 arithmetic rounded to 2 mantissa bits (P8: 0x0004, << 8)
 // on 16-bit --approx=2 (AF3_P8_16=0 or AF3_P6_16=0 restores P4); P6=false is exact P4 (6 mantissa bits) everywhere else.
 template <bool P6 = false>
-FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
+FL90_DEVI uint32_t ex2h2Fold192sP8(uint32_t s, uint32_t b) {
   uint32_t r, q;
   if constexpr (P6) {
     asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00040004u), "r"(b));
     asm("shf.l.clamp.b32 %0, 0, %1, 8;" : "=r"(q) : "r"(r));
+  } else {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
+    asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  }
+  return q;
+}
+template <bool P6 = false>
+FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
+  uint32_t r, q;
+  if constexpr (P6) {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00020002u), "r"(b));
+    asm("shf.l.clamp.b32 %0, 0, %1, 9;" : "=r"(q) : "r"(r));
   } else {
     asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
     asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
@@ -1026,8 +1038,8 @@ template <bool P6 = false>
 FL90_DEVI uint32_t foldB192s(uint32_t x, bool p6D4 = false) {
   uint32_t b;
   if constexpr (P6) {
-    const uint32_t add = p6D4 ? 0x00300030u : 0x00480048u;
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80048004u), "r"(add));
+    const uint32_t add = p6D4 ? 0x00180018u : 0x00240024u;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80028002u), "r"(add));
   } else
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
   return b;

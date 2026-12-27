@@ -2871,8 +2871,8 @@ inline bool pTrim16On(int n) {
 // codes do after #1174. NaN / Inf pass; a product within C of 65504 would overflow in the add, so E stays <= 8 (C <= 384).
 // Carried as (E + 1) << 3 in the upper bits of ptrimBits (no Params change); default E = 6, negative = off.
 inline uint8_t pTrim16Bits(int n) {
-  static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 6;
-  static const int e = getenv("AF3_PFX16_E") ? atoi(getenv("AF3_PFX16_E")) : 6;
+  static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 5;
+  static const int e = getenv("AF3_PFX16_E") ? atoi(getenv("AF3_PFX16_E")) : 7;
   static const uint8_t fx = (e >= 0 && e <= 8) ? (uint8_t)((e + 1) << 3) : (uint8_t)0u;
   return pTrim16On(n) ? (uint8_t)(t | fx) : 0u;
 }
@@ -2991,7 +2991,7 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
 // The noise is far above any rounding in the early steps and the damage of a coarse operand is made below ~8 A (#1114), so the full T
 // holds while a step ends at AF3_DTRIM16_SIGMA (default 8.2 A) or above, and AF3_DTRIM16_LATE (default 3) after it.
 inline bool dTrimFxqOn() { static const bool on = !(getenv("AF3_DTRIM16_FXQ") && !atoi(getenv("AF3_DTRIM16_FXQ"))); return on; }
-inline int dTrimFxqEarly()  { static const int v = getenv("AF3_DTRIM16_FXE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE")), 3, 10) : 8; return v; }
+inline int dTrimFxqEarly()  { static const int v = getenv("AF3_DTRIM16_FXE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE")), 3, 10) : 7; return v; }
 inline int dTrimFxqLate()   { static const int v = getenv("AF3_DTRIM16_FXE_LATE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_LATE")), 0, 10) : 0; return v; }
 inline int dTrimFxqS1()     { static const int v = getenv("AF3_DTRIM16_FXE_S1") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_S1")), 0, 10) : std::max(3, dTrimFxqEarly() - 3); return v; }
 inline int dTrimFxqS1Late() { static const int v = getenv("AF3_DTRIM16_FXE_S1_LATE") ? std::clamp(atoi(getenv("AF3_DTRIM16_FXE_S1_LATE")), 0, 10) : 0; return v; }

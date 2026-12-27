@@ -349,7 +349,7 @@ __device__ __forceinline__ void lnProdE8ToFa8(uint32_t (&fa8)[NF][4], uint32_t (
   }
 }
 // (16a2 pb8): E4M3 SW64 register decode -> FP16x2 + FP32 centerNorm -> fa[8][4] for 100% FP16/FP32 HGMMA
-template <int NF, int NR>
+template <bool LNTR = false, int NF, int NR>
 __device__ __forceinline__ void lnProdE8ToFa16(uint32_t (&fa)[NF][4], const uint32_t (&raw8)[NR][4], float epsScaled, int g, int q) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
@@ -397,10 +397,10 @@ __device__ __forceinline__ void lnProdE8ToFa16(uint32_t (&fa)[NF][4], const uint
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][1]));
     const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][2]));
     const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][3]));
-    const uint32_t qA0 = tr90::packH(fmaf(f0.x, rA, mArA), fmaf(f0.y, rA, mArA));
-    const uint32_t qB0 = tr90::packH(fmaf(f1.x, rB, mBrB), fmaf(f1.y, rB, mBrB));
-    const uint32_t qA2 = tr90::packH(fmaf(f2.x, rA, mArA), fmaf(f2.y, rA, mArA));
-    const uint32_t qB2 = tr90::packH(fmaf(f3.x, rB, mBrB), fmaf(f3.y, rB, mBrB));
+    const uint32_t qA0 = lnQ16<LNTR>(tr90::packH(fmaf(f0.x, lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(f0.y, lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+    const uint32_t qB0 = lnQ16<LNTR>(tr90::packH(fmaf(f1.x, lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(f1.y, lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+    const uint32_t qA2 = lnQ16<LNTR>(tr90::packH(fmaf(f2.x, lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(f2.y, lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+    const uint32_t qB2 = lnQ16<LNTR>(tr90::packH(fmaf(f3.x, lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(f3.y, lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
     const uint32_t v0A = __shfl_sync(~0u, qA0, src0), v0B = __shfl_sync(~0u, qB0, src1);
     const uint32_t v1A = __shfl_sync(~0u, qA2, src0), v1B = __shfl_sync(~0u, qB2, src1);
     fa[ks][0] = isOdd ? v0B : v0A; fa[ks][1] = isOdd ? v0A : v0B;
@@ -1559,7 +1559,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           if constexpr (PROD_MODE == 3) lnProdI8ToFa8(fa8, raw8, epsScaled, g, q, sSd);
           else lnProdE8ToFa8(fa8, raw8, epsScaled, g, q);
         } else if constexpr (PROD_MODE == 2 && !E8) {
-          lnProdE8ToFa16(fa, raw8, epsScaled, g, q);
+          lnProdE8ToFa16<KVRND && !E8 && AF3_LNTRIM16_KV>(fa, raw8, epsScaled, g, q);
         } else {
           if constexpr (PROD_MODE == 1) amaxAccumBf16(amaxB, fa);
           float saP = 0.f, sbP = 0.f, vaP = 0.f, vbP = 0.f;
@@ -2162,10 +2162,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       } else {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        ax[ks][0] = packH(fmaf(zs::lo(ax[ks][0]), rA, mArA), fmaf(zs::hi(ax[ks][0]), rA, mArA));
-        ax[ks][1] = packH(fmaf(zs::lo(ax[ks][1]), rB, mBrB), fmaf(zs::hi(ax[ks][1]), rB, mBrB));
-        ax[ks][2] = packH(fmaf(zs::lo(ax[ks][2]), rA, mArA), fmaf(zs::hi(ax[ks][2]), rA, mArA));
-        ax[ks][3] = packH(fmaf(zs::lo(ax[ks][3]), rB, mBrB), fmaf(zs::hi(ax[ks][3]), rB, mBrB));
+        ax[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(ax[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        ax[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(ax[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
+        ax[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(ax[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        ax[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(ax[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
         fenceR4(ax[ks]);
       }
 
@@ -2976,10 +2976,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       const float mArA = fmaf(-mA, rA, 0.25f), mBrB = fmaf(-mB, rB, 0.25f);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        ax[ks][0] = packH(fmaf(zs::lo(ax[ks][0]), rA, mArA), fmaf(zs::hi(ax[ks][0]), rA, mArA));
-        ax[ks][1] = packH(fmaf(zs::lo(ax[ks][1]), rB, mBrB), fmaf(zs::hi(ax[ks][1]), rB, mBrB));
-        ax[ks][2] = packH(fmaf(zs::lo(ax[ks][2]), rA, mArA), fmaf(zs::hi(ax[ks][2]), rA, mArA));
-        ax[ks][3] = packH(fmaf(zs::lo(ax[ks][3]), rB, mBrB), fmaf(zs::hi(ax[ks][3]), rB, mBrB));
+        ax[ks][0] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(ax[ks][0]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        ax[ks][1] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(ax[ks][1]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
+        ax[ks][2] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA)), fmaf(zs::hi(ax[ks][2]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rA), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mArA))));
+        ax[ks][3] = lnQ16<KVRND && !E8 && AF3_LNTRIM16_KV>(packH(fmaf(zs::lo(ax[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB)), fmaf(zs::hi(ax[ks][3]), lnR<KVRND && !E8 && AF3_LNTRIM16_KV>(rB), lnM<KVRND && !E8 && AF3_LNTRIM16_KV>(mBrB))));
         fenceR4(ax[ks]);
       }
     } else {
@@ -4873,10 +4873,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
       const float mArA = fmaf(-meanA, rA, 0.25f), mBrB = fmaf(-meanB, rB, 0.25f);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        pOrig[ks][0] = packH(fmaf(zs::lo(pOrig[ks][0]), rA, mArA), fmaf(zs::hi(pOrig[ks][0]), rA, mArA));
-        pOrig[ks][1] = packH(fmaf(zs::lo(pOrig[ks][1]), rB, mBrB), fmaf(zs::hi(pOrig[ks][1]), rB, mBrB));
-        pOrig[ks][2] = packH(fmaf(zs::lo(pOrig[ks][2]), rA, mArA), fmaf(zs::hi(pOrig[ks][2]), rA, mArA));
-        pOrig[ks][3] = packH(fmaf(zs::lo(pOrig[ks][3]), rB, mBrB), fmaf(zs::hi(pOrig[ks][3]), rB, mBrB));
+        pOrig[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(pOrig[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        pOrig[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(pOrig[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+        pOrig[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(pOrig[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        pOrig[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(pOrig[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
         fenceR4(pOrig[ks]);
       }
 
@@ -5064,7 +5064,7 @@ struct ParamsTT16P8 {
   uint8_t ptrimBits = 0;
 };
 
-template <int PROD_MODE>
+template <int PROD_MODE, bool LNTR = false>
 __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const __grid_constant__ ParamsTT16P8 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -5185,10 +5185,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(zs::lo(af[ks][0]), rA, mArA), fmaf(zs::hi(af[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(zs::lo(af[ks][1]), rB, mBrB), fmaf(zs::hi(af[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(zs::lo(af[ks][2]), rA, mArA), fmaf(zs::hi(af[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(zs::lo(af[ks][3]), rB, mBrB), fmaf(zs::hi(af[ks][3]), rB, mBrB));
+            af[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+            af[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -5228,7 +5228,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
         if constexpr (PROD_MODE == 2) {
           uint32_t raw8[4][4];
           loadProdE8Sw64(raw8, uXY, wiw, lane);
-          lnProdE8ToFa16(af, raw8, epsScaled, g, q);
+          lnProdE8ToFa16<LNTR>(af, raw8, epsScaled, g, q);
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
         } else {
@@ -5263,10 +5263,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+            af[ks][0] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][1] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+            af[ks][2] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+            af[ks][3] = lnQ16<LNTR>(packH(fmaf(bflo(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -5328,10 +5328,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
       const float mArA = fmaf(-meanA, rA, 0.25f), mBrB = fmaf(-meanB, rB, 0.25f);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        pOrig[ks][0] = packH(fmaf(zs::lo(pOrig[ks][0]), rA, mArA), fmaf(zs::hi(pOrig[ks][0]), rA, mArA));
-        pOrig[ks][1] = packH(fmaf(zs::lo(pOrig[ks][1]), rB, mBrB), fmaf(zs::hi(pOrig[ks][1]), rB, mBrB));
-        pOrig[ks][2] = packH(fmaf(zs::lo(pOrig[ks][2]), rA, mArA), fmaf(zs::hi(pOrig[ks][2]), rA, mArA));
-        pOrig[ks][3] = packH(fmaf(zs::lo(pOrig[ks][3]), rB, mBrB), fmaf(zs::hi(pOrig[ks][3]), rB, mBrB));
+        pOrig[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(pOrig[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        pOrig[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(pOrig[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+        pOrig[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(pOrig[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        pOrig[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(pOrig[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(pOrig[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
         fenceR4(pOrig[ks]);
       }
       const int jA = j0 + 16 * wiw + g, jB = jA + 8;
@@ -5464,18 +5464,32 @@ inline bool runGatedTin16_3WgPb8(const __nv_bfloat16* prodT, const float* gc, co
   p.ptrimBits = pTrim16Bits(L);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned gr = (unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms);
-  if (PROD_P8.mode == 2) {
+  if (lnTrim16On(L)) {
+    if (PROD_P8.mode == 2) {
+      static LF_TLS bool attrP2L = false;
+      if (!attrP2L) { smemAttrNamed((toutgTin90K16_3WgPb8<2, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2,LNTR>"); attrP2L = true; }
+      trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<2, true>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+    } else {
+      static LF_TLS bool attrP1L = false;
+      if (!attrP1L) {
+        smemAttrNamed((toutgTin90K16_3WgPb8<1, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<1,LNTR>");
+        smemAttrNamed((toutgTin90K16_3WgPb8<2, true>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2,LNTR>");
+        attrP1L = true;
+      }
+      trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<1, true>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+    }
+  } else if (PROD_P8.mode == 2) {
     static LF_TLS bool attrP2 = false;
-    if (!attrP2) { smemAttrNamed((toutgTin90K16_3WgPb8<2>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2>"); attrP2 = true; }
-    trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<2>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+    if (!attrP2) { smemAttrNamed((toutgTin90K16_3WgPb8<2, false>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2>"); attrP2 = true; }
+    trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<2, false>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
   } else {
     static LF_TLS bool attrP1 = false;
     if (!attrP1) {
-      smemAttrNamed((toutgTin90K16_3WgPb8<1>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<1>");
-      smemAttrNamed((toutgTin90K16_3WgPb8<2>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2>");
+      smemAttrNamed((toutgTin90K16_3WgPb8<1, false>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<1>");
+      smemAttrNamed((toutgTin90K16_3WgPb8<2, false>), (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WgPb8<2>");
       attrP1 = true;
     }
-    trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<1>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+    trunkPdlLaunch<1>((toutgTin90K16_3WgPb8<1, false>), dim3(gr), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
   }
   PROD_P8.ran = true;
   FUSE_TIN16.done = true;
@@ -6576,7 +6590,7 @@ struct ParamsGPb8 {
   int L, Lp, tilesRow, tiles;
 };
 
-template <int PROD_MODE>
+template <int PROD_MODE, bool LNTR = false>
 __global__ void __launch_bounds__(256, 1) toutg90Pb8K(const __grid_constant__ ParamsGPb8 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -6660,10 +6674,10 @@ __global__ void __launch_bounds__(256, 1) toutg90Pb8K(const __grid_constant__ Pa
       const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        af[ks][0] = packH(fmaf(zs::lo(af[ks][0]), rA, mArA), fmaf(zs::hi(af[ks][0]), rA, mArA));
-        af[ks][1] = packH(fmaf(zs::lo(af[ks][1]), rB, mBrB), fmaf(zs::hi(af[ks][1]), rB, mBrB));
-        af[ks][2] = packH(fmaf(zs::lo(af[ks][2]), rA, mArA), fmaf(zs::hi(af[ks][2]), rA, mArA));
-        af[ks][3] = packH(fmaf(zs::lo(af[ks][3]), rB, mBrB), fmaf(zs::hi(af[ks][3]), rB, mBrB));
+        af[ks][0] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(af[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        af[ks][1] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(af[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+        af[ks][2] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(zs::hi(af[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        af[ks][3] = lnQ16<LNTR>(packH(fmaf(zs::lo(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(zs::hi(af[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
         fenceR4(af[ks]);
       }
     }
@@ -6676,7 +6690,7 @@ __global__ void __launch_bounds__(256, 1) toutg90Pb8K(const __grid_constant__ Pa
     if constexpr (PROD_MODE == 2) {
       uint32_t raw8[4][4];
       loadProdE8Sw64(raw8, st, wiw, lane);
-      lnProdE8ToFa16(fa, raw8, epsScaled, g, q);
+      lnProdE8ToFa16<LNTR>(fa, raw8, epsScaled, g, q);
     } else {
       const int m = lane >> 3, r8 = lane & 7;
 #pragma unroll
@@ -6705,10 +6719,10 @@ __global__ void __launch_bounds__(256, 1) toutg90Pb8K(const __grid_constant__ Pa
       const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-        fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-        fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-        fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        fa[ks][0] = lnQ16<LNTR>(packH(fmaf(bflo(fa[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(fa[ks][0]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        fa[ks][1] = lnQ16<LNTR>(packH(fmaf(bflo(fa[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(fa[ks][1]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
+        fa[ks][2] = lnQ16<LNTR>(packH(fmaf(bflo(fa[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA)), fmaf(bfhi(fa[ks][2]), lnR<LNTR>(rA), lnM<LNTR>(mArA))));
+        fa[ks][3] = lnQ16<LNTR>(packH(fmaf(bflo(fa[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB)), fmaf(bfhi(fa[ks][3]), lnR<LNTR>(rB), lnM<LNTR>(mBrB))));
       }
     }
     wgWait0(); fenceF(acc);
@@ -6802,18 +6816,32 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
     p.ob = fo.bias; p.gb = fg.bias; p.dAmax = PROD_P8.dAmax; p.dEpsScaled = PROD_P8.dEpsScaled;
     p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
     static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-    if (PROD_P8.mode == 2) {
+    if (lnTrim16On(L)) {
+      if (PROD_P8.mode == 2) {
+        static LF_TLS bool attrP2L = false;
+        if (!attrP2L) { smemAttrNamed((toutg90Pb8K<2, true>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<2,LNTR>"); attrP2L = true; }
+        trunkPdlLaunch<1>((toutg90Pb8K<2, true>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+      } else {
+        static LF_TLS bool attrP1L = false;
+        if (!attrP1L) {
+          smemAttrNamed((toutg90Pb8K<1, true>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<1,LNTR>");
+          smemAttrNamed((toutg90Pb8K<2, true>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<2,LNTR>");
+          attrP1L = true;
+        }
+        trunkPdlLaunch<1>((toutg90Pb8K<1, true>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+      }
+    } else if (PROD_P8.mode == 2) {
       static LF_TLS bool attrP2 = false;
-      if (!attrP2) { smemAttrNamed(toutg90Pb8K<2>, (size_t)LY::SMEM, "tout90::toutg90Pb8K<2>"); attrP2 = true; }
-      trunkPdlLaunch<1>(toutg90Pb8K<2>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+      if (!attrP2) { smemAttrNamed((toutg90Pb8K<2, false>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<2>"); attrP2 = true; }
+      trunkPdlLaunch<1>((toutg90Pb8K<2, false>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
     } else {
       static LF_TLS bool attrP1 = false;
       if (!attrP1) {
-        smemAttrNamed(toutg90Pb8K<1>, (size_t)LY::SMEM, "tout90::toutg90Pb8K<1>");
-        smemAttrNamed(toutg90Pb8K<2>, (size_t)LY::SMEM, "tout90::toutg90Pb8K<2>");
+        smemAttrNamed((toutg90Pb8K<1, false>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<1>");
+        smemAttrNamed((toutg90Pb8K<2, false>), (size_t)LY::SMEM, "tout90::toutg90Pb8K<2>");
         attrP1 = true;
       }
-      trunkPdlLaunch<1>(toutg90Pb8K<1>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+      trunkPdlLaunch<1>((toutg90Pb8K<1, false>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
     }
     PROD_P8.ran = true;
     return true;
