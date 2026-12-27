@@ -298,7 +298,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   }
 #if LF_BE2_LONG_TBIAS
   // Above 1024 tokens the sampler would project the same pair once per layer at every step.
-  // Plain EDM owns z. Its last reader is tokenBias, and 16 layers x 16 heads fit z exactly.
+  // When the denoiser owns z, its last reader is tokenBias, and 16 layers x 16 heads fit z exactly.
   // Stage the result separately until all layers have read z. foldInput drops this scratch
   // before sampling. Allow another GiB for projection scratch and the half weight pool.
   if (ownZ && GEMM_HALF && !d.tbias && Pn > ((size_t)1 << 20) && d.layers == 16 && Ht == 16 &&

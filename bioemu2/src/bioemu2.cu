@@ -404,8 +404,12 @@ static int foldInput(const Opts& given) {
   // (the denoiser side - its static context and every call - on the f16 tensor cores under --fast; the trunk keeps TF32)
   GEMM_HALF = FAST_PATH;
   releaseScratch();
-  Denoiser d = staticContext(s, z, sInputs, Si, tap, reuseZ);
-  if (reuseZ) {
+  // GD and FK need only the forward context. The FKC corrector still needs the
+  // original trunk for its exact VJP context. Keep the trunk allocation policy above.
+  const bool guidedBias = LF_BE2_LONG_TBIAS && !check && o.samples > 0 && GEMM_HALF && Pn > ((size_t)1 << 20) &&
+                          (o.sampler == "edm_gd" || o.sampler == "edm_fk");
+  Denoiser d = staticContext(s, z, sInputs, Si, tap, reuseZ || guidedBias);
+  if (reuseZ || guidedBias) {
     z = nullptr;
     for (float* p : {sInputs, s}) CK(cudaFree(p));
     sInputs = s = nullptr;
@@ -514,7 +518,7 @@ static int foldInput(const Opts& given) {
     if (o.sampler != "edm") {
       if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); cleanup(); return 1; }
       try {
-        out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
+        out = steeredFold(d, ss, o, o.samples, FAST_PATH && o.sampler == "edm_fkc" ? std::function<Denoiser()>([&] {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
