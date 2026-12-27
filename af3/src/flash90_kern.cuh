@@ -398,7 +398,8 @@ FL90_DEVI uint32_t foldBHacc(uint32_t x) {
 // The peak scores the 16-bit-sum softmax takes (log2 units); one outside sends the fold round again in f32 sums. foldBHacc's offset is within one
 // unit (a 32nd of a doubling) of exact at every half from -2036 up to 8192 - below that the constant falls between two halves - and the exponent
 // of a score near its peak comes out of one fused multiply-add, so a high peak costs nothing. It was -1024 .. 1000: Chai-1 peaks at 1057 and
-// IntelliFold-2 at 2978, and both folded twice. NONE stands for a row without a score yet
+// IntelliFold-2 at 2978, and both folded twice. NONE stands for a row without a score yet. (One peak's threshold rounds up: 2047 + 4 is 2052, so a
+// weight there can reach 4 where 2 is the most elsewhere; a sum past a half's range is still caught at the end.)
 constexpr float HACC_PEAK_LO = -2032.f, HACC_PEAK_HI = 4000.f, HACC_PEAK_NONE = -2033.f;
 // Exact nonfinite-preserving magnitude reduction for half2 overflow checks (single HMNMX2.NAN.XORSIGN on sm_86+).
 FL90_DEVI uint32_t h2MaxNanAbs(uint32_t a, uint32_t b) {
