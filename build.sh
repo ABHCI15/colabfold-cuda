@@ -145,15 +145,28 @@ pids=()
 # the stamps below hash these too, so a header another port's kernel pulls in (af3 including one of ef2/src's, say)
 # rebuilds that port without being named in the lists below by hand
 includes() {
-  local -A seen=(); local todo=() f inc p
-  for f in "$@"; do [ -f "$f" ] && todo+=("$(readlink -f "$f")"); done
+  local -A seen=(); local todo=() batch=() dir base f inc p
+  for f in "$@"; do [ -f "$f" ] && todo+=("$f"); done
   while [ ${#todo[@]} -gt 0 ]; do
-    f="${todo[-1]}"; unset 'todo[-1]'
-    [ -z "${seen[$f]+x}" ] || continue
-    seen[$f]=1
+    # Quoted includes from the same directory resolve against the same base.
+    # Resolve that directory once and give sed a bounded batch of siblings.
+    dir="${todo[-1]%/*}"; batch=()
+    base="$(readlink -f "${dir:-/}")" || base="$dir"
+    while [ ${#todo[@]} -gt 0 ] && [ "${todo[-1]%/*}" = "$dir" ] && [ ${#batch[@]} -lt 64 ]; do
+      f="${todo[-1]}"; unset 'todo[-1]'
+      # A symlink's target can have a different parent. Scan it with that directory.
+      if [ -L "$f" ]; then
+        todo+=("$(readlink -f "$f")")
+        continue
+      fi
+      f="${base%/}/${f##*/}"
+      [ -z "${seen[$f]+x}" ] || continue
+      seen[$f]=1; batch+=("$f")
+    done
+    [ ${#batch[@]} -gt 0 ] || continue
     while IFS= read -r inc; do
-      p="$(dirname "$f")/$inc"; [ -f "$p" ] && todo+=("$(readlink -f "$p")")
-    done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$f")
+      p="$base/$inc"; [ -f "$p" ] && todo+=("$p")
+    done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "${batch[@]}")
   done
   printf '%s\n' "${!seen[@]}" | sort
 }
