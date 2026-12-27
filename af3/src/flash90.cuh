@@ -13,6 +13,8 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline bool PV8T_REFUSED = false;
+// The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
+inline bool PV_HACC_REFUSED = false;
 inline unsigned* pvOvfDev() {
   static LF_TLS unsigned* d = nullptr;
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
@@ -30,7 +32,7 @@ inline bool pvOverflowed() {
   return v != 0u;
 }
 inline void resetJobPvHacc() {
-  PV_HACC_OFF = false;
+  PV_HACC_OFF = PV_HACC_REFUSED;
   PV_HACC_USED = false;
 }
 #endif

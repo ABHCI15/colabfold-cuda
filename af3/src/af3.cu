@@ -531,9 +531,16 @@ static int foldMain(int argc, char** argv) {
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
+    // (IntelliFold-2: 30 folds of 30 of FoldBench's overflowed them on an H100, in 8 and in 16 bits, and ran again with f32 sums.
+    // --define=LF_IF2_HACC=1: tried first, as in the other models)
+#ifndef LF_IF2_HACC
+#define LF_IF2_HACC 0
+#endif
+    fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && hopperKernels();
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
-    bytes16::MODEL = m == "openbind0" || m == "boltz2" || m == "mol1" || m == "opendde";
+    // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
+    bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     DIFF_I8_MODEL = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
 #if LF_MXFP8_DIFF2_SM12
     const auto* dr = family.empty() ? nullptr : lf::weights::dialectNamed(family).t;
