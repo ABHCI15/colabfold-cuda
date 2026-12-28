@@ -726,14 +726,16 @@ static int foldMain(int argc, char** argv) {
         (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2"));
     if (certflash80_grid::MODEL_ON && lfmath::allowApprox()) certflash80_grid::warm();
 #endif
-    // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
+    // (OpenBind-0 takes them on Hopper since FoldBench on six fresh seeds: mean DockQ +0.0012 [-0.0077, +0.0112]. Boltz-2 missed in the
+    // same test, -0.0074 [-0.0203, +0.0040], and keeps the milder settings: FASTER.md)
 #if LF_TRIM16_RF3
 #if LF_TRIM16_SM89
-    trim16::rf3 = m == "rosettafold3" && !proc().f32 && lfmath::allowApprox() &&
-                  ((hopperKernels() && !fp8Asked90()) || (ccOf() == 89 && proc().noFp8 && !fp8Tensor()));
+    trim16::rf3 = !proc().f32 && lfmath::allowApprox() &&
+                  (((m == "rosettafold3" || (LF_TRIM16_OB0 && m == "openbind0")) && hopperKernels() && !fp8Asked90()) ||
+                   (m == "rosettafold3" && ccOf() == 89 && proc().noFp8 && !fp8Tensor()));
     if (trim16::rf3 && ccOf() == 89) (void)fl90::pvOvfDev();
 #else
-    trim16::rf3 = m == "rosettafold3" && !fp8Asked90() && !proc().f32 && lfmath::allowApprox() && hopperKernels();
+    trim16::rf3 = (m == "rosettafold3" || (LF_TRIM16_OB0 && m == "openbind0")) && !fp8Asked90() && !proc().f32 && lfmath::allowApprox() && hopperKernels();
 #endif
 #endif
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";

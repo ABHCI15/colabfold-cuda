@@ -5,6 +5,10 @@
 #ifndef LF_TRIM16_RF3
 #define LF_TRIM16_RF3 1
 #endif
+// (OpenBind-0 on Hopper too: the same seven settings, scored on it alone)
+#ifndef LF_TRIM16_OB0
+#define LF_TRIM16_OB0 1
+#endif
 #ifndef LF_TRIM16_SM89
 #define LF_TRIM16_SM89 0
 #endif
