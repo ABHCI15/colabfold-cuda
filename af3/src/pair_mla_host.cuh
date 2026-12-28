@@ -23,6 +23,7 @@ struct HostState {
   int ready = -1;            // bit 0: 16-bit, bit 1: 8-bit sm_89
   int pass = -1;
   int blockIdx = -1;
+  bool inConf = false;
   bool armed = false;        // true for current block iff solved fresh on STREAM
   bool is8bit = false;       // true -> 8-bit sm_89 path, false -> 16-bit path
   int armedN = 0;
@@ -69,19 +70,62 @@ inline void beginBlock(int pass, int blockIdx) {
   HostState& s = STATE;
   s.pass = pass;
   s.blockIdx = blockIdx;
+  s.inConf = false;
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
   if (pass == 0 && blockIdx == BLOCK_START) s.declined = false;
 }
 
+inline void beginConfBlock(int blockIdx) {
+#if LF_PAIR_MLA_CONF
+  HostState& s = STATE;
+  s.pass = -1;
+  s.blockIdx = blockIdx;
+  s.inConf = true;
+  s.armed = false;
+  s.is8bit = false;
+  s.armedN = 0;
+#else
+  (void)blockIdx;
+#endif
+}
+
 inline void endBlock() {
   HostState& s = STATE;
   s.pass = -1;
   s.blockIdx = -1;
+  s.inConf = false;
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
+}
+
+// Shared device/mode/shape eligibility predicate used by both maybeSolve() and af3.cu's pass-4 graph rebuild.
+inline bool canRun(bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
+  if (!pair16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded) return false;
+  if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (ccOf() != 89) return false;
+  const bool f8 = fp8Attn();
+  if (f8) {
+    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return false;
+    if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return false;
+  } else {
+    if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return false;
+    if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return false;
+  }
+  if (shortPair((size_t)n * n, C)) return false;
+  return true;
+}
+
+// Run-level stable-gate prefilter for the pass-4 trunkGraph rebuild when LF_PAIR_MLA_LATE is enabled;
+// per-block metadata and runtime alloc/solve checks remain inside maybeSolve().
+inline bool lateEligible(bool fast, bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
+  const HostState& s = STATE;
+  const int bit = fp8Attn() ? 2 : 1;
+  return LF_PAIR_MLA_LATE != 0 && fast && !s.declined &&
+         (s.ready < 0 || (s.ready & bit) != 0) &&
+         canRun(pair16, n, C, hasMask, hasRawBias, isSharded);
 }
 
 // Called inside pairUpdates<half> right after tri.out and BEFORE pairfuse80::FUSE_GIN arms & tri.in runs.
@@ -92,20 +136,23 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
-  if (s.pass < 0 || s.blockIdx < BLOCK_START || s.blockIdx >= BLOCK_END) return;
-  if (!PAIR16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded || hasResidualInto) return;
-  if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
-  if (s.pass < PASS_MIN && s.storage) return;
-  if (ccOf() != 89) return;
-  const bool f8 = fp8Attn();
-  if (f8) {
-    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return;
-    if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return;
+  int zone = 0;
+  if (s.inConf) {
+#if LF_PAIR_MLA_CONF
+    if (s.blockIdx < CONF_BLOCK_START) return;
+    zone = 2;
+#else
+    return;
+#endif
   } else {
-    if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return;
-    if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return;
+    const bool isLate = (LF_PAIR_MLA_LATE != 0 && s.pass >= LATE_PASS_MIN);
+    const int b0 = isLate ? LATE_BLOCK_START : BLOCK_START;
+    if (s.pass < 0 || s.blockIdx < b0 || s.blockIdx >= BLOCK_END) return;
+    zone = (isLate && s.blockIdx < BLOCK_START) ? 1 : 0;
   }
-  if (shortPair((size_t)n * n, C)) return;
+  if (!s.inConf && s.pass < PASS_MIN && s.storage) return;
+  if (hasResidualInto || !canRun(PAIR16, n, C, hasMask, hasRawBias, isSharded)) return;
+  const bool f8 = fp8Attn();
 
   const std::string p1 = pre + ".pairAttention1", p2 = pre + ".pairAttention2";
   if (!M.has(p1 + ".heads") || !M.has(p2 + ".heads") ||
@@ -115,7 +162,7 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   if (heads != 4 || D != 32 || (int)M.meta(p2 + ".heads") != 4 || (int)M.meta(p2 + ".dimension") != 32) return;
   if (hasW(p1 + ".gatingQueryBias") || hasW(p2 + ".gatingQueryBias")) return;
 
-  if (!ensureAllocated(f8) || s.pass < PASS_MIN) return;
+  if (!ensureAllocated(f8) || (!s.inConf && s.pass < PASS_MIN)) return;
 
   const std::string q1 = qkvgWeight(p1, C, 128, true);
   const std::string q2 = qkvgWeight(p2, C, 128, true);
@@ -129,10 +176,20 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   if (cudaGetLastError() != cudaSuccess) return;
   static LF_TLS int loggedN = -1;
   static LF_TLS bool logged8 = false;
-  if (loggedN != n || logged8 != f8) {
-    fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d)\n",
-            f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
-    loggedN = n; logged8 = f8;
+  static LF_TLS int loggedZones = 0;
+  if (loggedN != n || logged8 != f8) { loggedN = n; logged8 = f8; loggedZones = 0; }
+  if (!(loggedZones & (1 << zone))) {
+    loggedZones |= (1 << zone);
+    if (zone == 0) {
+      fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
+    } else if (zone == 1) {
+      fprintf(stderr, "[PAIR_MLA] active [LATE]: %s n=%d pass=%d blocks %d..%d (late_pass>=%d, D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, s.pass, LATE_BLOCK_START, BLOCK_END - 1, LATE_PASS_MIN, DQK, DV);
+    } else {
+      fprintf(stderr, "[PAIR_MLA] active [CONF]: %s n=%d conf blocks %d..3 (D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, CONF_BLOCK_START, DQK, DV);
+    }
   }
   s.armed = true;
   s.is8bit = f8;
