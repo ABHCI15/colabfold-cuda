@@ -1,14 +1,14 @@
-// diff_attn48_bg16_v4.bean - Formal CuBeans Algorithmic Specification for Evolved 100% Shift-Invariant
+// diff_attn48_bg16_v4.bean - Real-arithmetic description of the evolved
 // Rank-2 Half-Tile (BK=16 fine + BG16 coarse) Diffusion Attention (D=48, H=16).
 //
 // Discovered by 4,000-eval open-ended Bitter Lesson evolution warm-started from PR #950 (cb018410)
 // on real OpenBind-0 24-block dumps (CuBeans/pfkernels/cbean_diff_v4_shiftinv_evo.py):
-//   - 100% single-step fresh (zero cross-step state), 100% sample-independent (S=1 == S=5).
+//   - Per-sample pools and tile selection use the current step. Retry is group-wide.
 //   - Unanimous convergence on BK=16 fine tiles + BG16 (Rank-2 half-tile) coarse background.
-//   - Evolved anisotropic selector + 100% shift-invariant threshold (invariant to B -> B + C):
+//   - The threshold shifts with B in real arithmetic. Floating-point masks can change.
 //       S_sel(qb, kb16) = (dot(Q_mean, K_mean) + 1.5 * dot(Q_std, K_std)) * scale + B_max[qb, kb16]
 //       T_thr(qb)       = mean(S_sel) + log1p(max(S_sel) - mean(S_sel))
-//   - Shift-invariant KITE-safe (B_rmax, B_rw16) factorization for BG16:
+//   - BG16 weights relative to the row maximum
 //       B_rmax[q, kb16] = max_{r in 0..16} B_log2[q, kb16*16 + r]
 //       B_rw16[q, kb16] = (1/16) * sum_{r in 0..16} exp2(B_log2[q, kb16*16 + r] - B_rmax[q, kb16])
 //       P_bg(q, kb16)   = exp2((Q[q] . K_bar[kb16]) * scale2 + B_rmax[q, kb16] - m + 4.0) * B_rw16[q, kb16]

@@ -1,17 +1,17 @@
-// diffbg80_v4.cuh - V4 Bitter-Lesson-Evolved 100% Shift-Invariant Rank-2 Half-Tile (BK=16 fine + BG16 coarse)
+// diffbg80_v4.cuh - V4 rank-2 half-tile attention (BK=16 fine + BG16 coarse)
 // Ampere Tensor-Core Diffusion Attention (D=48, H=16, BQ=32, BK=16).
 //
 // Discovered by 4,000-eval open-ended Bitter Lesson evolution warm-started from merged PR #950 (cb018410)
 // on real OpenBind-0 24-block dumps (CuBeans/pfkernels/cbean_diff_v4_shiftinv_evo.py):
-//   - 100% single-step fresh (zero cross-step state), 100% sample-independent (S=1 == S=5).
+//   - Recomputes each sample's pools and tile selection every step. Retry uses a group-wide flag.
 //   - Packs pairs of active BK=16 fine tiles into full 32-key Tensor Core stages (zero wasted TC lanes!).
-//   - Anisotropic (mean + 1.5*std) tile envelope + FP32 bMaxNat + 100% shift-invariant threshold
-//       thr = mean + log1p(max - mean)   (exact mask invariance even under sub-ULP FP16 shifts!).
-//   - Shift-invariant KITE-safe (B_rmax, B_rw16) factorization for BG16:
+//   - Anisotropic (mean + 1.5*std) tile envelope + FP32 bMaxNat.
+//     Adding a constant to B preserves the mask in real arithmetic. Rounding can change ties.
+//   - BG16 weights relative to the row maximum
 //       P_bg = exp2((score - m) + 4.0) * B_rw16,  B_rw16 in [1/16, 1] (exact dyadic for uniform/partial tails).
 //   - Held-out 8 unseen blocks (unseen step st175): frac=0.325 (-41% fewer fine tokens than #950),
 //     ValTokP99.9=0.2372 (-34% lower worst-token error than #950's 0.3598!).
-//   - 16.0 KB double-buffered SMEM, 64 threads (2 warps), 6 CTAs/SM on sm_86, 0 B spills across sm_75/80/86.
+//   - 16 KiB double-buffered shared memory, 64 threads (2 warps).
 //   - Formal bean-lang 0.5.3 spec: af3/src/bean/diff_attn48_bg16_v4.bean.
 #pragma once
 
@@ -71,7 +71,7 @@ inline BlockPersistLayout blockPersistLayout(int n) {
   size_t cur = 0;
   l.offRowMax  = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half));
   l.offRowW16  = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half));
-  // FP32 bMaxNat preserves exact shift-invariance even under sub-ULP FP16 bias shifts (KITE #8153270702)!
+  // Keep the selector's tile maximum in FP32 to avoid a second rounding to half.
   l.offTileMax = cur; cur = align16(cur + (size_t)HEADS * (size_t)nq * (size_t)nk * sizeof(float));
   l.offColW    = cur; cur = align16(cur + (size_t)HEADS * (size_t)nk * 16u * sizeof(float));
   l.totalBytes = cur;
@@ -199,7 +199,10 @@ __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride
     const int qr = idx >> 4, kr = idx & 15;
     const int q = q0 + qr, k = k0 + kr;
     if (q < n && k < n) {
-      mx = nanMaxf(mx, __half2float(bias[((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride + (size_t)k]));
+      // A masked key can disappear in a tile maximum and still affect column pooling.
+      // Force that query tile to read all keys so the normal nonfinite check requests a dense retry.
+      const float v = __half2float(bias[((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride + (size_t)k]);
+      mx = nanMaxf(mx, v == -INFINITY ? INFINITY : v);
     }
   }
 #pragma unroll
@@ -244,7 +247,7 @@ __global__ void prepBiasColW16K(const half* __restrict__ bias, int biasStride,
 
 // ----------------------------------------------------------------------------
 // 2. Per-Step Fresh Pooler: Q (QB=32 -> q96=[mean,std]), K/V (BK=16 -> k96=[mean,std] + PM=2 kBar, vBar)
-//    Grid: (HEADS, rows * nq), block: 64 (48 active dims = D_HEAD, zero spills!)
+//    Grid (HEADS, nq, rows), block of 64 threads with 48 active dimensions.
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(64)
 poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
@@ -253,9 +256,8 @@ poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
            half* __restrict__ kBar, half* __restrict__ vBar,
            int n, int heads, int nq, int nk, int nkPad) {
   const int h  = (int)blockIdx.x;
-  const int rq = (int)blockIdx.y;
-  const int rl = rq / nq;
-  const int qb = rq - rl * nq;
+  const int rl = (int)blockIdx.z;
+  const int qb = (int)blockIdx.y;
   const int rh = rl * heads + h;
   const int d  = (int)threadIdx.x;
   if (d >= D_HEAD) return;
@@ -311,18 +313,18 @@ poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
 }
 
 // ----------------------------------------------------------------------------
-// 3. 100% Shift-Invariant Evolved Tile Selector for BK=16 (up to 256 tiles = N <= 4096)
+// 3. Tile selector for BK=16 (up to 256 tiles at N = 4096)
 //    score = (dot(qMean, kMean) + 1.5*dot(qStd, kStd))*scale + bMaxNat[FP32]
-//    thr   = mean + log1pf(max - mean)  (exact shift-invariance under B -> B + C!)
-//    Grid: ((nq + 3) / 4, rows * HEADS), block: 128 (4 warps = 4 qbs/CTA; 0 B spills!).
+//    thr   = mean + log1pf(max - mean)
+//    Grid ((nq + 3) / 4, HEADS, rows), block of 128 threads (four query tiles).
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128)
 selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
                const float* __restrict__ bMaxNat,
                uint16_t* __restrict__ actCnt, uint8_t* __restrict__ actList, uint64_t* __restrict__ actMask,
                int heads, int nq, int nk, float scale, int minFine) {
-  const int rh   = (int)blockIdx.y;
-  const int h    = rh % heads;
+  const int h    = (int)blockIdx.y;
+  const int rh   = (int)blockIdx.z * heads + h;
   const int tid  = (int)threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -398,7 +400,7 @@ selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
     maxSel  = nanMaxf(maxSel, __shfl_xor_sync(0xffffffffu, maxSel, m));
   }
   const float meanSel = sumSel / (float)nk;
-  // 100% shift-invariant evolved threshold: thr = mean + log1p(max - mean)
+  // Rounding in the score or reduction can change which tiles meet the threshold.
   const float thr = meanSel + log1pf(fmaxf(maxSel - meanSel, 0.f));
   const bool readAll = !isfinite(thr);
 
@@ -465,7 +467,7 @@ selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
 // 4. V4 High-Throughput Tensor Core Attention Kernel (diffAttn48Bg16V4K):
 //    Packs pairs of active BK=16 fine tiles into 32-key TC stages + 32-atom BG16 stages
 //    with KITE-safe exp2((score - m) + 4.0) * bRowW16!
-//    16.0 KB SMEM, 64 threads (2 warps), 6 CTAs/SM on sm_86, 0 B spills!
+//    16 KiB shared memory, 64 threads (2 warps).
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(64, 6)
 diffAttn48Bg16V4K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
@@ -974,10 +976,10 @@ inline void run(const half* qkvg, const half* biasHalf, int biasStride,
   uint8_t*  actList = reinterpret_cast<uint8_t*>(stepTmp + tl.offActList);
   uint64_t* actMask = reinterpret_cast<uint64_t*>(stepTmp + tl.offActMask);
 
-  const int rh = rows * HEADS;
-  poolQKV16K<<<dim3((unsigned)HEADS, (unsigned)(rows * nq)), 64, 0, stream>>>(
+  // Use the same row limit as denseRetryK. At n=4096 even 512 * nq exceeds 65535.
+  poolQKV16K<<<dim3((unsigned)HEADS, (unsigned)nq, (unsigned)rows), 64, 0, stream>>>(
       qkvg, qBias, bColW, q96, k96, kBar, vBar, n, HEADS, nq, nk, nkPad);
-  selectTiles16K<<<dim3((unsigned)((nq + 3) / 4), (unsigned)rh), 128, 0, stream>>>(
+  selectTiles16K<<<dim3((unsigned)((nq + 3) / 4), (unsigned)HEADS, (unsigned)rows), 128, 0, stream>>>(
       q96, k96, bMaxNat, actCnt, actList, actMask, HEADS, nq, nk, scale, MIN_FINE);
   diffAttn48Bg16V4K<<<dim3((unsigned)rows, (unsigned)(nq * HEADS)), 64, SMEM_BYTES, stream>>>(
       qkvg, biasHalf, biasStride, kBar, vBar, bRowMax, bRowW16, nkPad,

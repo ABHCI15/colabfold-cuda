@@ -4774,7 +4774,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.diffBg80V4MaxRows = 0;
     if (capturingNow()) return;
     const int D = (int)M.meta(T + ".dimension");
-    const int maxRows = std::max(NS, 5);
+    const int maxRows = std::min(65535, std::max(NS, 5));
     const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
                     tc.diffBg80V4MinRows <= (size_t)maxRows &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -6323,7 +6323,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dcDone && tc.diffBg80V4On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tc.diffBg80V4Ovf &&
             MASK_ALL_ONES && !vtBlk && tc.diffBg80V4Persist && tc.diffBg80V4Step && biasPtr &&
-            (int)NS <= tc.diffBg80V4MaxRows &&
+            NS > 0 && NS <= tc.diffBg80V4MaxRows &&
             (((uintptr_t)qkvg | (uintptr_t)biasPtr | (uintptr_t)o) & 15u) == 0 &&
             diffbg80_v4::eligible(ccOf(), n, heads, D)) {
           fl90::PV_HACC_USED = true;
