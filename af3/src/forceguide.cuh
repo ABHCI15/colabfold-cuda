@@ -53,7 +53,9 @@ struct Pairs {
 
 // Is a forced constraint present? Read before the sampler builds anything, to keep the captured-graph loop off
 // (sampler.cuh's loopPath), since the update runs on the host.
-inline bool active() { return M.has("batch.forcePairs") && M.len("batch.forcePairs") >= 2; }
+// A batch may come from a featuriser built with different switches. Each
+// reader must honor its own opt-in even when the other one enabled this file.
+inline bool active() { return LF_BOLTZ2_FORCE && M.has("batch.forcePairs") && M.len("batch.forcePairs") >= 2; }
 
 // The forced pairs, built once a job (known by its segment's own id, as in constraints.cuh: a served job reuses the slot).
 inline const Pairs& pairs() {
@@ -126,7 +128,7 @@ constexpr int CONN_INTERVAL = 1;
 
 struct Conns { std::vector<int> a, b; bool any = false; };
 
-inline bool connActive() { return M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
+inline bool connActive() { return LF_PHYS_GUIDE && M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
 
 // Built once a job, known by its segment's own id, as pairs() above is.
 inline const Conns& conns() {
