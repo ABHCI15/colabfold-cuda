@@ -97,6 +97,7 @@ build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
 build grad/test-protenixperm -O2 grad/test_protenixperm.cu
 build grad/test-droplines -O2 grad/test_droplines.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu af2/src/fp8pair.cu
+build grad/train-plm -O2 grad/train_plm.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
 build grad/test-af3 -O1 --default-stream per-thread grad/test_af3.cu
@@ -184,6 +185,7 @@ run grad/test-af2tmpl --weights=af2/weights-model_1_ptm --input=af2/data-5caj-t 
 run grad/test-af2tmpl-f64 --weights=af2/weights-model_1_ptm --input=af2/data-5caj-t
 run grad/test-plm
 run grad/test-plm-f64
+run python3 grad/test_train_plm.py
 run grad/test-af3-f64
 run grad/test-af3diff-f64
 for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f32 protenix2" "model-intellifold2-int5 intellifold2" \

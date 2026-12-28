@@ -8,11 +8,12 @@ includes `grad/`.
 
 On top of that graph sit training programs for the AlphaFold 3 lineage, each following one published training
 recipe (OpenFold3, Boltz-2, Protenix, Mol-1, RoseTTAFold3), read from that project's own training code.
+[ESM-C and ESM2](#training-esm-c-and-esm2) have a separate masked language model trainer.
 
 **This is experimental research code.** Every piece is checked against its reference (see "What is verified"), but
-the training programs have only been run as short checks: 20-60 step smoke runs on one structure, and one 150-step run
-on a 54-datapoint set. No model has been trained to completion with them. Some details of each recipe are not matched
-(see "Limits"). A checkpoint they write is not read by the inference ports.
+the training programs have only been run as short checks. The structure trainers have run 20-60 steps on one
+structure and 150 steps on a 54-datapoint set. No model has been trained to completion with these programs.
+See "Limits" for the unmatched recipe details. The folding ports use their own inference bundles.
 
 ## What it does
 
@@ -23,7 +24,7 @@ on a 54-datapoint set. No model has been trained to completion with them. Some d
 | AlphaFold 2 | the whole model: input embedder, extra-MSA and main Evoformer stacks, template embedders (monomer and multimer), structure module with side chains, every head |
 | AlphaFold 3 lineage (af3, boltz2, protenix2, intellifold2, rosettafold3, opendde, openbind0, mol1, chai1) | input embedder, template embedder, MSA module, pairformer, diffusion denoiser, distogram and confidence heads; OpenDDE's structural tokens and its own confidence head |
 | ESMFold2 | trunk, language-model shim, inputs embedder, atom stack, diffusion module, MSA encoder, confidence head |
-| ESM-C / ESM2 | the towers, ESM-C's sequence head, a masked-LM loss |
+| ESM-C / ESM2 | the towers, both sequence heads, a masked-LM loss |
 | MSA Pairformer | the whole model, both contact heads and the LM head |
 | BioEmu2 | trunk and denoiser |
 | RFD4-Proteina | trunk (one cycle) and autoencoder |
@@ -31,7 +32,7 @@ on a 54-datapoint set. No model has been trained to completion with them. Some d
 Not differentiated: rf3's chirality term (a constant input to the denoiser), a template's geometry and a sampler's
 coordinates.
 
-**Training programs** (each its own binary, sharing one core):
+**Training programs**
 
 | program | trains | recipe | stages (`--stage=`) |
 |---|---|---|---|
@@ -40,18 +41,78 @@ coordinates.
 | `train-protenix` | protenix2 (Protenix-v2) | Protenix's | `initial` (default), `finetune1`, `finetune2`, `finetune3` |
 | `train-mol1` | mol1 | Protenix's, with Mol-1's settings | as `train-protenix` |
 | `train-rf3` | rosettafold3 | RoseTTAFold3's | `structure` (default), `confidence` |
+| [`train-plm`](#training-esm-c-and-esm2) | ESM-C, ESM2 | masked language modelling on FASTA | from scratch or fine-tuning |
 | `train-af2-smoke` | AlphaFold 2's stack | a test loop: perturbed weights trained back | - |
 
 There is no AlphaFold 3 recipe (DeepMind never published its training), so `train-of3 --family=af3` trains AF3's
 parameters by OpenFold3's recipe. chai-1 and OpenDDE cannot be trained yet: the core refuses them.
 
-A step follows its recipe: the crop, the MSA, template and conformer draws, the trunk's cycles (the gradient through
+A structure training step follows its recipe with the crop, MSA, template and conformer draws, the trunk's cycles (the gradient through
 the last), the noised diffusion samples, the rollout for the confidence head where the recipe has one, the truth's
 permutation, the recipe's losses and weights, then clipping, Adam and an EMA of the weights.
 
+## Training ESM-C and ESM2
+
+`train-plm` trains the masked language model on one GPU. It takes uppercase protein FASTA, with no alignments,
+structure files or featurisation. Build from the repository root with the `cpp` submodule present.
+
+```sh
+nvcc -O2 -std=c++17 -arch=sm_80 -o grad/train-plm grad/train_plm.cu \
+  -lcublas -lcublasLt -ldl -lcurand
+
+# From random weights
+grad/train-plm --model=esm2-8m --init=random --fasta=train.fa --val=valid.fa \
+  --batch=8 --max-length=256 --steps=128 --warmup=12 --save=run.safetensors
+
+# Continue for another 128 steps and export the weights
+grad/train-plm --model=esm2-8m --resume=run.safetensors --fasta=train.fa --val=valid.fa \
+  --batch=8 --max-length=256 --steps=128 --warmup=12 --save=run.safetensors --out=model.safetensors
+
+# Fine-tune the last two blocks, final norm and sequence head
+grad/train-plm --model=esmc-300m --weights=weights/ESMC-300M --train-layers=2 \
+  --fasta=train.fa --val=valid.fa --batch=8 --max-length=256 --steps=128 --lr=1e-5 --out=tuned.safetensors
+```
+
+| `--model=` | maximum crop in residues, also the default |
+|---|---|
+| `esmc-300m`, `esmc-600m`, `esmc-6b` | 2046 |
+| `esm2-8m`, `esm2-35m`, `esm2-150m`, `esm2-650m`, `esm2-3b`, `esm2-15b` | 1024 |
+
+- **Weights**. `--weights=` reads float32 masked-LM safetensors in the Hugging Face layout, either a file or a
+  directory containing `model.safetensors` or `model.safetensors.index.json` and its shards. Examples are
+  [ESM-C 300M](https://huggingface.co/biohub/ESMC-300M) and
+  [ESM2 8M](https://huggingface.co/biohub/esm2_t6_8M_UR50D). For a PyTorch-only release, load it once with
+  Transformers' `AutoModelForMaskedLM.from_pretrained` in float32 and call `save_pretrained` to write safetensors.
+  The binary needs neither Python nor NCCL. The quantised inference bundles have a different layout.
+- **What trains**. `--init=random` starts the whole model from random weights. `--weights=` fine-tunes the
+  whole masked language model by default. With `--weights=`, `--train-layers=N` trains the last N
+  blocks plus the final norm and head. Zero trains just the norm and head. Freezing any prefix freezes the embedding,
+  including its use as ESM2's tied decoder. The trainer preserves the ESM2 contact predictor when supplied and leaves it frozen.
+- **A step**. Shuffle the records, batch similar lengths, take random crops of long records and select 15% of each
+  sequence (at least one residue). Of the selected residues, mask 80%, substitute a random residue for 10% and keep
+  10%. The loss is mean cross entropy on all selected positions across `--accumulate=` batches. AdamW uses
+  `--lr=1e-4`, `--weight-decay=0.01` and global norm clipping at `--clip=1` by default. `--warmup=N` ramps the rate
+  up linearly over N updates. `--val=` uses fixed masks and crops at the start, end and every `--eval-every=N` steps.
+- **Memory**. BF16 matrix products on sm_80 and newer, or `--fp32`. Weights, gradients and moments are float32.
+  Before activations, allow 16 bytes per trainable parameter and 4 per frozen one, plus a BF16 copy of frozen
+  matrices when space permits. `--remat` replays each block in the backward. With `--remat --clip=0 --accumulate=1`
+  it updates each block in turn, using 12 bytes per block parameter and one shared gradient buffer. This disables
+  clipping and fits a full ESM-C 6B step at `--batch=8 --max-length=256` on an 80 GB A100. For ESM2 15B on that
+  card use e.g. `--train-layers=2 --batch=4 --max-length=128`. On sm_75 build with `-arch=sm_75` and use FP32.
+- **Output**. `--out=` writes weights for `--weights=`. To reload in Transformers, put the file in a new directory
+  as `model.safetensors` with the matching `config.json`. `--save=` also saves AdamW and the step for `--resume=`.
+  Use the same training sequences in the same order and the same training settings.
+  `--steps=` counts additional updates. `--save-every=N` replaces the restart file every N steps. Use `--steps=0`
+  with `--val=` to evaluate only. See `grad/train-plm --help` for all options.
+
+For a small training and restart check, run `python3 grad/test_train_plm.py`. Add
+`--esmc=weights/ESMC-300M --esm2=weights/esm2_t6_8M_UR50D` to check the loss and gradients against
+Transformers on those local snapshots. [Test details and results](../dev/grad.md#masked-language-models).
+
 ## Quick start
 
-Build from the repository root (each training program needs NCCL):
+The following sections on input, options and output cover the structure trainers. Build them from the repository root
+with NCCL.
 
 ```
 bash build.sh featurise
@@ -112,7 +173,7 @@ grad/train-of3 --bundle=<bundle directory> --examples=work/6mrr/example.txt \
 
 ## Options
 
-The five training programs share these flags. An unknown flag is refused, including another recipe's.
+The five AF3-lineage training programs share these flags. An unknown flag is refused, including another recipe's.
 
 | flag | default | what it does |
 |---|---|---|
@@ -242,7 +303,7 @@ can each be that far from float32 in different directions. (A JAX float32 refere
 
 ## Weights and licences
 
-The trainer reads the same weights as the inference ports, and each carries its authors' licence (see the top-level
+The structure trainers read the same weights as the inference ports, and each carries its authors' licence (see the top-level
 README). Statements specific to training:
 
 - AF3's weight terms allow modifying the parameters and forbid training on AlphaFold 3's OUTPUT, so a training set
@@ -266,6 +327,7 @@ development notes.
 | AF3-lineage blocks, denoiser, embedder, templates, confidence head (nine families) | the af3 port's float32 path |
 | OpenDDE structural tokens and confidence head | the af3 port, on 6MRR |
 | ESMFold2 atom stack, trunk glue, confidence head | the ef2 port and the vendor's own float32 tensors on 6MRR |
+| ESM-C and ESM2 masked-LM loss and gradients | Transformers on a padded batch with the same crops and masks |
 | ESM-C, MSA Pairformer, BioEmu2, RFD4-Proteina | each port's float32 path |
 | Training trunks (openbind0, af3, boltz2, mol1, rosettafold3) | the af3 port's trunk, pass 0 and three recycled passes |
 | Losses (OpenFold3, Boltz-2, Protenix, RF3) | each project's own loss functions, imported and called |

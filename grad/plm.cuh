@@ -4,13 +4,14 @@
 //   ESM-C:  h = LN(x; attn_norm) qkv;  q, k = LN(q; q_norm), LN(k; k_norm) over the full width, scale only;
 //           RoPE (split halves, head 64, position = row); attention within a chain; x += h_attn Wout / r;
 //           x += swiglu(LN(x; ffn_norm) W1) W2 / r   (r = sqrt(layers / 36)); out = LN(x; final_norm), scale only
-//   ESM2:   biases on every Linear, no q/k norms, x = embed * 0.88, exact GELU, final LN with offset
+//   ESM2:   biases on every Linear, no q/k norms, x = embed * 0.88 for unmasked inputs (train_plm.cu
+//           accounts for the observed mask fraction), exact GELU, final LN with offset
 //
-// The sequence head (ESM-C's: Linear, GELU, LayerNorm, Linear to the vocabulary) and a masked-LM cross entropy
+// The sequence head (Linear, GELU, LayerNorm, Linear to the vocabulary) and a masked-LM cross entropy
 // close it into a loss. Rematerialised per block like grad/af2.cuh's stack: each block's input kept, its
 // forward replayed before its backward.
 #pragma once
-#include "pair.cuh"
+#include "ops.cuh"
 
 namespace grad {
 namespace plm {
@@ -18,16 +19,23 @@ namespace plm {
 struct Config {
   int C = 1152, H = 18, D = 64, F = 3072, layers = 36, vocab = 64;
   bool swiglu = true, qkNorm = true, bias = false, finalOffset = false;
+  bool trans = false, tied = false;   // published (out, in) matrices; ESM2 shares the decoder with the embedding
   real residual = 1;      // the residual branch's multiplier, 1 / sqrt(layers / 36) for ESM-C
   real embedScale = 1;    // ESM2: 1 - 0.15 * 0.8
   double ropeBase = 10000;
+  const real* angles = nullptr;
 };
 
+struct BlockLinear : Linear {
+#ifndef GRAD_F64
+  const bf* frozen = nullptr;   // optional rounded copy of a frozen weight
+#endif
+};
 struct Block {
   LayerNorm ln1, qn, kn, ln2;
-  Linear qkv, out, fc1, fc2;
+  BlockLinear qkv, out, fc1, fc2;
 };
-struct Head {             // ESM-C's sequence head
+struct Head {
   Linear dense, out;
   LayerNorm ln;
   bool present = false;
@@ -48,7 +56,8 @@ inline void forEachParam(Tower& t, const std::function<void(const std::string&, 
     l.C = C; f(n + "/scale", l.g, C); if (offset) f(n + "/offset", l.b, C);
   };
   auto lin = [&](const std::string& n, Linear& l, int K, int N, bool bias) {
-    l.K = K; l.N = N; l.hasBias = bias; f(n + "/weights", l.w, (size_t)K * N); if (bias) f(n + "/bias", l.b, N);
+    l.K = K; l.N = N; l.hasBias = bias; l.trans = c.trans;
+    f(n + "/weights", l.w, (size_t)K * N); if (bias) f(n + "/bias", l.b, N);
   };
   f("embed/weights", t.embed, (size_t)c.vocab * c.C);
   t.blocks.resize(c.layers);
@@ -67,26 +76,127 @@ inline void forEachParam(Tower& t, const std::function<void(const std::string&, 
   if (t.head.present) {
     lin("head/dense", t.head.dense, c.C, c.C, true);
     ln("head/norm", t.head.ln, c.C, true);
-    lin("head/out", t.head.out, c.C, c.vocab, true);
+    if (c.tied) {
+      Linear& out = t.head.out;
+      out.K = c.C; out.N = c.vocab; out.hasBias = out.trans = true;
+      out.w = t.embed;   // both gradients accumulate into one Param, stepped once
+      f("head/out/bias", out.b, c.vocab);
+    } else lin("head/out", t.head.out, c.C, c.vocab, true);
   }
 }
 inline void allocTower(Tower& t) {
   forEachParam(t, [&](const std::string& n, Param& p, size_t len) { allocParam(p, n, len); t.params.add(p); });
 }
 
-inline void copyCols(const real* x, int ldx, real* y, int ldy, size_t rows, int cols, bool accumulate = false) {
-  copyColsK<<<blocks(rows * cols), 256, 0, STREAM>>>(x, ldx, y, ldy, rows, cols, accumulate);
-}
 // y = x + a * u
 __global__ void addScaledK(real* y, const real* x, const real* u, real a, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = x[t] + a * u[t];
 }
 
+// Cache RoPE's cosines and sines once for a training run. Rotate both projections
+// together, directly in the QKV rows when there are no Q/K norms.
+__global__ void rotateK(real* q, real* k, int rows, int C, int ld, int D, const int* pos, const real* angles, real sign) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)rows * C / 2) return;
+  int r = i / (C / 2), d = i % (D / 2);
+  const real* cs = angles + pos[r] * D + 2 * d;
+  real co = cs[0], si = sign * cs[1];
+  size_t j = (size_t)r * ld + (i % (C / 2)) * 2 - d;
+  real a = q[j], b = q[j + D / 2], x = k[j], y = k[j + D / 2];
+  q[j] = a * co - b * si; q[j + D / 2] = a * si + b * co;
+  k[j] = x * co - y * si; k[j + D / 2] = x * si + y * co;
+}
+inline void rotate(const Config& c, real* q, real* k, int rows, int ld, const int* pos, bool inverse = false) {
+  if (c.angles) {
+    rotateK<<<blocks((size_t)rows * c.C / 2), 256, 0, STREAM>>>(q, k, rows, c.C, ld, c.D, pos, c.angles, inverse ? -1 : 1);
+  } else {
+    rope(q, rows, c.H, c.D, ld, pos, c.ropeBase, inverse);
+    rope(k, rows, c.H, c.D, ld, pos, c.ropeBase, inverse);
+  }
+}
+
+__global__ void scaledK(real* y, const real* x, real a, size_t n) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = a * x[i];
+}
+
+// The batch length changes frequently. Use cuBLAS's heuristic for each BF16 product,
+// keeping the rounded inputs for the two backward products. The results, including
+// all accumulated weight gradients, stay float32.
+struct Projection {
+  real* input = nullptr;
+#ifndef GRAD_F64
+  bf* x = nullptr;
+  const bf* w = nullptr;
+#endif
+  // Write the input in the type the GEMM will read, also kept for its weight gradient.
+  void prepare(const BlockLinear& l, size_t rows, real* src = nullptr) {
+#ifndef GRAD_F64
+    if (BF16 && l.trans) {
+      w = l.frozen ? l.frozen : toBf(l.w.w, l.w.n);
+      x = src ? toBf(src, rows * l.K) : bfGet(rows * l.K);
+      return;
+    }
+#endif
+    input = src ? src : ARENA.get(rows * l.K);
+  }
+  LnSave normalize(const BlockLinear& l, const LayerNorm& ln, const real* src, size_t rows) {
+    prepare(l, rows);
+#ifndef GRAD_F64
+    if (x) return lnForward(ln, src, x, rows);
+#endif
+    return lnForward(ln, src, input, rows);
+  }
+  void activate(const BlockLinear& l, const real* h, size_t rows, bool swiglu) {
+    prepare(l, rows);
+    auto run = [&](auto* dst) {
+      if (swiglu) grad::swigluK<<<blocks(rows * l.K), 256, 0, STREAM>>>(h, dst, rows, l.K);
+      else grad::geluK<<<blocks(rows * l.K), 256, 0, STREAM>>>(dst, h, rows * l.K);
+    };
+#ifndef GRAD_F64
+    if (x) return run(x);
+#endif
+    run(input);
+  }
+#ifndef GRAD_F64
+  static void product(cublasOperation_t a, cublasOperation_t b, int M, int N, int K,
+                      const bf* x, int ldx, const bf* y, int ldy, real* out, float beta = 0) {
+    const float one = 1;
+    GB(cublasGemmEx(BLAS, a, b, M, N, K, &one, x, CUDA_R_16BF, ldx, y, CUDA_R_16BF, ldy,
+                     &beta, out, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+#endif
+  void forward(const Linear& l, real* out, int rows) const {
+#ifndef GRAD_F64
+    if (w) {
+      product(CUBLAS_OP_T, CUBLAS_OP_N, l.N, rows, l.K, w, l.K, x, l.K, out);
+      if (l.hasBias) biasK<<<blocks((size_t)rows * l.N), 256, 0, STREAM>>>(out, l.b.w, rows, l.N);
+      return;
+    }
+#endif
+    l.forward(input, out, rows);
+  }
+  void backward(Linear& l, const real* dy, real* dx, int rows) const {
+#ifndef GRAD_F64
+    if (w) {
+      Scratch scratch;
+      const bf* d = toBf(dy, (size_t)rows * l.N);
+      if (l.w.g) product(CUBLAS_OP_N, CUBLAS_OP_T, l.K, l.N, rows, x, l.K, d, l.N, l.w.g, 1);
+      if (l.hasBias) colSum(l.b.g, dy, rows, l.N);
+      product(CUBLAS_OP_N, CUBLAS_OP_N, l.K, rows, l.N, w, l.K, d, l.N, dx);
+      return;
+    }
+#endif
+    l.backward(input, dy, dx, rows);
+  }
+};
+
 struct BlockSave {
+  Projection qkvProj, outProj, up, down;
   const real* x0;
   LnSave l1, lq, lk, l2;
-  real *xn1, *qkv, *qraw, *kraw, *q, *k, *ctx, *x1, *xn2, *h;
+  real *qkv, *q, *k, *ctx, *x1, *h;
   real* lse = nullptr;   // the attention's logit max and log-sum, kept for its backward
 };
 inline Sdpa towerSdpa(const Config& c, int R, const int* seq) {
@@ -97,48 +207,42 @@ inline Sdpa towerSdpa(const Config& c, int R, const int* seq) {
 }
 
 // x0 [R, C] -> x2 [R, C]
-inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x2, size_t R, const int* seq,
+inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x2, size_t R, const Sdpa& sd,
                               const int* pos) {
   const int C = c.C, F = c.F, F1 = c.swiglu ? 2 * F : F;
   BlockSave s{};
   s.x0 = x0;
-  s.xn1 = ARENA.get(R * C);
-  s.l1 = lnForward(b.ln1, x0, s.xn1, R);
+  s.l1 = s.qkvProj.normalize(b.qkv, b.ln1, x0, R);
   s.qkv = ARENA.get(R * 3 * C);
-  b.qkv.forward(s.xn1, s.qkv, R);
-  s.q = ARENA.get(R * C); s.k = ARENA.get(R * C);
+  s.qkvProj.forward(b.qkv, s.qkv, R);
+  const int ld = c.qkNorm ? C : 3 * C;
   if (c.qkNorm) {
-    s.qraw = ARENA.get(R * C); s.kraw = ARENA.get(R * C);
-    copyCols(s.qkv, 3 * C, s.qraw, C, R, C);
-    copyCols(s.qkv + C, 3 * C, s.kraw, C, R, C);
-    s.lq = lnForward(b.qn, s.qraw, s.q, R);
-    s.lk = lnForward(b.kn, s.kraw, s.k, R);
+    s.q = ARENA.get(R * C); s.k = ARENA.get(R * C);
+    s.lq = lnForward(b.qn, s.qkv, s.q, R, 0, 3 * C);
+    s.lk = lnForward(b.kn, s.qkv + C, s.k, R, 0, 3 * C);
   } else {
-    copyCols(s.qkv, 3 * C, s.q, C, R, C);
-    copyCols(s.qkv + C, 3 * C, s.k, C, R, C);
+    s.q = s.qkv; s.k = s.qkv + C;
   }
-  rope(s.q, (int)R, c.H, c.D, C, pos, c.ropeBase);
-  rope(s.k, (int)R, c.H, c.D, C, pos, c.ropeBase);
+  rotate(c, s.q, s.k, (int)R, ld, pos);
   s.ctx = ARENA.get(R * C);
-  { const Sdpa sd_ = towerSdpa(c, (int)R, seq); s.lse = ARENA.get((size_t)2 * sd_.B * sd_.H * sd_.Q); sdpaForward(sd_, s.q, C, s.k, C, s.qkv + 2 * C, 3 * C, s.ctx, C, s.lse); }
+  s.lse = ARENA.get((size_t)2 * sd.B * sd.H * sd.Q);
+  sdpaForward(sd, s.q, ld, s.k, ld, s.qkv + 2 * C, 3 * C, s.ctx, C, s.lse);
   s.x1 = ARENA.get(R * C);
+  s.outProj.prepare(b.out, R, s.ctx);
   {
     Scratch scratch;
     real* u = ARENA.get(R * C);
-    b.out.forward(s.ctx, u, R);
+    s.outProj.forward(b.out, u, R);
     addScaledK<<<blocks(R * C), 256, 0, STREAM>>>(s.x1, x0, u, c.residual, R * C);
   }
-  s.xn2 = ARENA.get(R * C);
-  s.l2 = lnForward(b.ln2, s.x1, s.xn2, R);
+  s.l2 = s.up.normalize(b.fc1, b.ln2, s.x1, R);
   s.h = ARENA.get(R * F1);
-  b.fc1.forward(s.xn2, s.h, R);
+  s.up.forward(b.fc1, s.h, R);
+  s.down.activate(b.fc2, s.h, R, c.swiglu);
   {
     Scratch scratch;
-    real* g = ARENA.get(R * F);
-    if (c.swiglu) swigluK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, g, R, F);
-    else geluK<<<blocks(R * F), 256, 0, STREAM>>>(g, s.h, R * F);
     real* u = ARENA.get(R * C);
-    b.fc2.forward(g, u, R);
+    s.down.forward(b.fc2, u, R);
     addScaledK<<<blocks(R * C), 256, 0, STREAM>>>(x2, s.x1, u, c.residual, R * C);
   }
   return s;
@@ -146,50 +250,39 @@ inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x
 
 // dx2 -> dx0 (written; may alias dx2)
 inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const real* dx2, real* dx0, size_t R,
-                          const int* seq, const int* pos) {
+                          const Sdpa& sd, const int* pos) {
   Scratch scratch;
   const int C = c.C, F = c.F, F1 = c.swiglu ? 2 * F : F;
-  real* dx1 = ARENA.get(R * C);
-  GK(cudaMemcpyAsync(dx1, dx2, R * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-  real* du = ARENA.get(R * C);
-  GK(cudaMemcpyAsync(du, dx2, R * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-  scaleK<<<blocks(R * C), 256, 0, STREAM>>>(du, c.residual, R * C);
-  // the feed-forward: u = act(h) W2 + b2
+  if (dx0 != dx2) GK(cudaMemcpyAsync(dx0, dx2, R * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  real* du = c.residual == 1 ? dx0 : ARENA.get(R * C);
+  if (du != dx0) scaledK<<<blocks(R * C), 256, 0, STREAM>>>(du, dx0, c.residual, R * C);
   {
-    real* g = ARENA.get(R * F);
-    if (c.swiglu) swigluK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, g, R, F);
-    else geluK<<<blocks(R * F), 256, 0, STREAM>>>(g, s.h, R * F);
+    Scratch ff;
     real* dg = ARENA.get(R * F);
-    b.fc2.backward(g, du, dg, R);
-    real* dh = ARENA.get(R * F1);
+    s.down.backward(b.fc2, du, dg, R);
+    real* dh = c.swiglu ? ARENA.get(R * F1) : dg;
     if (c.swiglu) swigluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, dg, dh, R, F);
-    else { GK(cudaMemcpyAsync(dh, dg, R * F * sizeof(real), cudaMemcpyDeviceToDevice, STREAM)); geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dh, s.h, R * F); }
+    else geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dh, s.h, R * F);
     real* dxn2 = ARENA.get(R * C);
-    b.fc1.backward(s.xn2, dh, dxn2, R);
-    lnBackward(b.ln2, s.l2, dxn2, dx1, R, true);
+    s.up.backward(b.fc1, dh, dxn2, R);
+    lnBackward(b.ln2, s.l2, dxn2, dx0, R, true);
   }
-  // the attention: u = ctx Wout + b
-  GK(cudaMemcpyAsync(du, dx1, R * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-  scaleK<<<blocks(R * C), 256, 0, STREAM>>>(du, c.residual, R * C);
+  if (du != dx0) scaledK<<<blocks(R * C), 256, 0, STREAM>>>(du, dx0, c.residual, R * C);
   real* dctx = ARENA.get(R * C);
-  b.out.backward(s.ctx, du, dctx, R);
+  s.outProj.backward(b.out, du, dctx, R);
   real* dqkv = ARENA.get(R * 3 * C);
-  real *dq = ARENA.get(R * C), *dk = ARENA.get(R * C);
-  sdpaBackward(towerSdpa(c, (int)R, seq), s.q, C, s.k, C, s.qkv + 2 * C, 3 * C, dctx, C, dq, C, dk, C, dqkv + 2 * C, 3 * C, false, false, false, s.ctx, C, s.lse);
-  rope(dq, (int)R, c.H, c.D, C, pos, c.ropeBase, true);
-  rope(dk, (int)R, c.H, c.D, C, pos, c.ropeBase, true);
+  const int ld = c.qkNorm ? C : 3 * C;
+  real *dq = c.qkNorm ? ARENA.get(R * C) : dqkv, *dk = c.qkNorm ? ARENA.get(R * C) : dqkv + C;
+  sdpaBackward(sd, s.q, ld, s.k, ld, s.qkv + 2 * C, 3 * C, dctx, C, dq, ld, dk, ld, dqkv + 2 * C, 3 * C,
+               false, false, false, s.ctx, C, s.lse);
+  rotate(c, dq, dk, (int)R, ld, pos, true);
   if (c.qkNorm) {
-    real *dqr = ARENA.get(R * C), *dkr = ARENA.get(R * C);
-    lnBackward(b.qn, s.lq, dq, dqr, R, false);
-    lnBackward(b.kn, s.lk, dk, dkr, R, false);
-    dq = dqr; dk = dkr;
+    lnBackward(b.qn, s.lq, dq, dqkv, R, false);
+    lnBackward(b.kn, s.lk, dk, dqkv + C, R, false);
   }
-  copyCols(dq, C, dqkv, 3 * C, R, C);
-  copyCols(dk, C, dqkv + C, 3 * C, R, C);
   real* dxn1 = ARENA.get(R * C);
-  b.qkv.backward(s.xn1, dqkv, dxn1, R);
-  lnBackward(b.ln1, s.l1, dxn1, dx1, R, true);
-  GK(cudaMemcpyAsync(dx0, dx1, R * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  s.qkvProj.backward(b.qkv, dqkv, dxn1, R);
+  lnBackward(b.ln1, s.l1, dxn1, dx0, R, true);
 }
 
 // ---------------------------------------------------------------- the whole tower, rematerialised
@@ -217,7 +310,7 @@ inline void towerForward(Tower& t, Run& run, const int* ids, const int* seq, con
   embedK<<<blocks(R * c.C), 256, 0, STREAM>>>(ids, t.embed.w, run.xs[0], R, c.C, c.embedScale);
   for (int l = 0; l < L; ++l) {
     Scratch sc;
-    blockForward(c, t.blocks[l], run.xs[l], run.xs[l + 1], R, seq, pos);
+    blockForward(c, t.blocks[l], run.xs[l], run.xs[l + 1], R, towerSdpa(c, (int)R, seq), pos);
   }
   run.finalSave = lnForward(t.final, run.xs[L], run.out, R);   // (its stats live in the arena until the next reset)
 }
@@ -240,8 +333,9 @@ inline void towerBackward(Tower& t, Run& run, const real* dout, const int* ids, 
   real* scratchOut; GK(cudaMallocAsync(&scratchOut, R * c.C * sizeof(real), STREAM));
   for (int l = L; l-- > 0;) {
     Scratch sc;
-    BlockSave s = blockForward(c, t.blocks[l], run.xs[l], scratchOut, R, seq, pos);
-    blockBackward(c, t.blocks[l], s, dx, dx, R, seq, pos);
+    Sdpa sd = towerSdpa(c, (int)R, seq);
+    BlockSave s = blockForward(c, t.blocks[l], run.xs[l], scratchOut, R, sd, pos);
+    blockBackward(c, t.blocks[l], s, dx, dx, R, sd, pos);
     if (dstate) dstate(l, dx);
   }
   if (t.embed.g) {   // (frozen: none; DETERMINISTIC: in fixed point)

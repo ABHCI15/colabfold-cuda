@@ -54,7 +54,7 @@ relative step); `test-af2model --extra-rows=<n>`; `test-af2-block <dump> --gc-re
 | **ESMFold2's diffusion module** (`ef2diff.cuh`) | one denoiser call: the conditioning pair (its relative encoding, the two transitions) and every token block's bias, the noise-conditioned single, the atom encoder and decoder (the SWA stacks), the 12 adaLN token blocks with pair-biased gated attention and gated SwiGLU, the pooling and broadcast, EDM's combine | `makeDenoiser` + `denoise` in their float32 arm: 1.1e-6 | 349 tensors <= 2.6e-5 |
 | **ESMFold2's trunk glue** (`ef2trunk.cuh`) | the language-model shim (the softmax mix of all 37 hidden states - their cotangents go back into the tower through `towerBackward`'s `dstate` - the projection, the zero row of a token the tower never saw, the pair MLP over `[a*b \| a-b]`, rebuilt a block of rows at a time in the backward rather than kept), the inputs embedder (c0, the windowed atom stack, toToken, the masked pool, the tail), z_init (the outer sum, the relative one-hot, the bonds, lm_z), both recycles (the experimental tier's `Linear(LN(z)) + z_init`; the parcae recycle's lmEncoder over the dropped-out pair, the per-channel decay, the readout and the coda - with the port's own dropout draw, so a seed drops what it drops), the full ESMFold2's MSA encoder (the embedding and s_inputs' projection, the count-clamped outer product, the unmasked pair-weighted averaging, the transition, the pair block), the distogram | **the vendor's own tensors** on 6MRR (its float32-attention dump): lm_z 1.8e-7, s_inputs 1.0e-7, z_init 5.7e-8, all four passes in <= 1.2e-7 and out <= 9.5e-7, the distogram 5.2e-7; `foldingTrunk` 7.4e-7. The parcae recycle against `foldingTrunk` (deterministic, its parameter): ESMFold2 4.1e-5, ESMFold2-Fast 1.2e-4 - the port moves 4.1e-5 and 5.5e-5 by itself for a 1e-7 nudge of these random inputs, and the bar is 4x that. The MSA encoder against `msaEncode` on a real 59-residue alignment's first 1,024 rows: 1.9e-7 | 67 tensors <= 1.3e-5 (experimental), 114 <= 1.9e-5 (parcae, dropout on), the inputs embedder's 22 <= 3.0e-6, the MSA encoder's 140 <= 8.3e-6 (a column mask on) |
 | **ESMFold2's confidence head** (`ef2conf.cuh`) | Synthyra's head: the four s_inputs projections and their outer product, the normalised trunk pair with z_init's relative and bond tables (shared parameters, both gradients), the distance embedding, four pair-only blocks around a residual, the row-attention pooling, the per-slot pLDDT tables, the PAE | **the vendor's own tensors** on 6MRR: per-atom pLDDT 7.2e-8, PAE logits 4.6e-7; `confidenceHead` 9.4e-8 | 102 tensors <= 4.5e-6 |
-| **ESM-C / ESM2** (`plm.cuh`) | the towers, ESM-C's sequence head, a masked-LM cross entropy | `esmcTower`, 36 layers: 5.8e-7 | <= 5.3e-7 |
+| **ESM-C / ESM2** (`plm.cuh`) | the towers, both sequence heads and masked-LM cross entropy | 7.9e-7 against `esmcTower` over 36 layers | <= 1.9e-6 including ESM2's tied decoder |
 | **MSA Pairformer** (`msap.cuh`) | its layer: PWA, transition, query-biased OPM (differential sequence weights), pair block | the port's float32 path: <= 4.2e-7 | 2.6e-6 |
 | **MSA Pairformer's whole model** (`msapmodel.cuh`) | the MSA embedding, the initial pair (relative position over the break-shifted index, the bond), the layers, both contact heads (Cb, ConFind) at their layers and the LM head on the query row | `msaEmbedK`, `pairInitK`, `contacts()`, `lmHead()`: 0 to 1.5e-7 (the layers: the row above) | 115 tensors <= 2.8e-6 |
 | **BioEmu2** (`bioemu2.cuh`) | MSA layer and PairMixer layer (Boltz modules, stacked (out, in) weights) | `pairWeightedAveraging`/`transition`/`outerProductMean`/`trimul`: <= 2.1e-6 | <= 2.1e-6 |
@@ -795,6 +795,77 @@ random noise the network's part of d/dx read 2.1e-2 against the port's vjp tape,
 layers, the context agrees to 1e-7, the float64 gradcheck holds every tensor, and this denoiser's float32 is 1.0e-2 from
 its own float64 - as far as the port's float32 is. The port's vjp and denoise() agree to 8e-6 because they make the
 same cuBLAS calls in the same order. A nudge of the INPUT measures conditioning; it does not measure rounding.
+
+## Masked language models
+
+[`grad/train-plm`](../grad/README.md#training-esm-c-and-esm2) uses `plm.cuh` with the released (out, in)
+matrices. Q, K and V are slices of a single projection, as are ESM-C's gate and up projections. Attention
+has one batch entry per sequence, with its own padding mask and positions. Only selected rows pass through the
+final norm and sequence head. Microbatches contribute their sums divided by the **whole update's** target count.
+
+ESM2 shares its decoder matrix with the embedding. The two gradients accumulate into one parameter. Token
+dropout zeros the mask embeddings and scales the rest by `0.88 / (1 - masks / tokens)` per sequence. Count actual
+mask tokens, with BOS and EOS in the denominator and padding excluded. The published rotary frequencies can
+be rounded even in a float32 file. Reading them reduced the ESM2 8M validation loss difference from 1.8e-5 to
+2.1e-9 on 32 sequences cropped to 256 residues. In that validation check the largest absolute loss
+difference against float32 Transformers across all nine sizes was 2.53e-7.
+
+BF16 keeps the rounded inputs of a linear for both backward products. The four block projections use the cuBLAS
+heuristic because the padded length changes between batches. Frozen projections cache their BF16 weights when
+there is room. AdamW operates on one packed array. With `--remat --clip=0 --accumulate=1` it updates each block
+after computing the input gradient, before reusing that block's gradient buffer. The shared embedding waits until
+both gradients are complete. The restart records the completed step, training settings and a digest of the token
+stream. That step selects the epoch and batch, and each record's crop and masks depend on its index and epoch.
+Floating-point reductions can still differ in the low bits.
+
+```sh
+python3 grad/test_train_plm.py
+python3 grad/test_train_plm.py --esmc=weights/ESMC-300M --esm2=weights/esm2_t6_8M_UR50D --bf16
+```
+
+The first check uses only Python's standard library and the CUDA executable. The second also needs NumPy,
+safetensors, PyTorch and Transformers with ESM-C support. It rebuilds one padded, cropped batch independently,
+checks the loss against the float32 model, recovers each gradient from the first Adam moment with clipping off,
+and checks the updated weights. On an A100 with Transformers 5.27.1 and PyTorch 2.9.0, with 257-residue crops,
+the relative gradient error is the L2 norm of the difference divided by the reference gradient norm.
+
+| model | products | absolute loss difference | relative gradient error |
+|---|---|---:|---:|
+| ESM-C 300M | float32 | 2.5e-7 | 4.1e-6 |
+| ESM-C 300M | BF16 | 4.3e-4 | 3.4e-2 |
+| ESM2 8M | float32 | 1.8e-7 | 3.2e-6 |
+| ESM2 8M | BF16 | 1.1e-3 | 2.6e-2 |
+
+On one A100 80 GB, one pass over 1,024 ESM Atlas v1 sequences with `--max-length=256` gave 188,720 residues
+and 28,180 targets. The table gives median residues/s over three runs with BF16 products, AdamW at `--lr=1e-5`
+and clipping at 1. Timing includes the forward, backward and update and excludes weight loading and validation.
+Transformers used the same batches, crops and masks with BF16 autocast, SDPA and fused AdamW.
+
+For the same sample, read files `0000.parquet` through `0015.parquet` in
+`s3://esm-protein-atlas/v1/sequences/deduplicated_0/` from [Biohub's ESM Atlas](https://registry.opendata.aws/biohub-esm-atlas/).
+Keep `protein_hash` starting with `000` and sequences of 60–1,000 residues from `ACDEFGHIKLMNPQRSTVWYX`.
+Sort by increasing hash and write the first 1,024 sequences in that order to FASTA.
+
+To repeat the comparison with a local Transformers snapshot and this or another FASTA, build `grad/train-plm`
+as in [grad/README.md](../grad/README.md#training-esm-c-and-esm2), then run
+
+```sh
+python3 grad/bench_plm.py --model=esmc-300m --weights=weights/ESMC-300M --fasta=train1024.fa --batch=32 --steps=32
+```
+
+For batch 8 use `--batch=8 --steps=128`. Add `--train-layers=2` for the last two blocks. The script uses
+`c++` to build a temporary reader from `plmdata.h` so Transformers sees the trainer's exact inputs.
+Use the same C++ standard library as nvcc for the shuffle. The reference pins its batches before timing.
+Each trial starts a new process. Wall time also includes imports, input preparation and weight loading.
+
+| model | batch | blocks trained | train-plm | Transformers |
+|---|---:|---|---:|---:|
+| ESM-C 300M | 8 | all | 28,427 | 13,156 |
+| ESM-C 300M | 32 | all | 39,507 | 28,089 |
+| ESM-C 300M | 8 | last two | 85,264 | 31,321 |
+| ESM2 650M | 8 | all | 17,995 | 10,441 |
+| ESM2 650M | 32 | all | 25,128 | 18,565 |
+| ESM2 650M | 8 | last two | 53,697 | 28,025 |
 
 ## The reference-free gate (`gradcheck.cuh`)
 

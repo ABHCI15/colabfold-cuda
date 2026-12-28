@@ -3,6 +3,7 @@ test-af2-block
 bench-af2-block
 *.o
 train-af2-smoke
+train-plm
 test-af2-block-f64
 test-plm
 test-plm-f64

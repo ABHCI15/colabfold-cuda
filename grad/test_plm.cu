@@ -3,12 +3,13 @@
 //      ESMFold2 run), every layer: the conventions - norms, RoPE, the chain mask, the residual scale - are the port's;
 //   2. (-DGRAD_F64) its backward against central differences of its own forward (gradcheck.cuh): ESM-C's blocks
 //      and a randomly initialised sequence head with the masked-LM cross entropy, and an ESM2-shaped tower (biases,
-//      GELU, no q/k norms, embedding scale).
+//      GELU, no q/k norms, embedding scale, tied embedding and decoder).
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-plm grad/test_plm.cu -lcublas -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-plm grad/test_plm.cu -lcublas -lcublasLt -ldl -lcurand
 //   nvcc ... -DGRAD_F64 -o grad/test-plm-f64 ...
 //   grad/test-plm [--bundle=model-esmc-600m-f32] [--rows=67]
 #include "../plm/esmc.cuh"
+#include "cli.h"
 #include "gradcheck.cuh"
 #include "plm.cuh"
 
@@ -90,17 +91,21 @@ int main(int argc, char** argv) {
   std::string bundle = "model-esmc-600m-f32";
   int R = 67;
   for (int i = 1; i < argc; ++i) {
-    if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
-    else if (!strncmp(argv[i], "--rows=", 7)) R = atoi(argv[i] + 7);
+    const char* a = argv[i];
+    if (auto v = g::cli::value(a, "--bundle")) bundle = g::cli::path(a, v);
+    else if (auto v = g::cli::value(a, "--rows")) R = g::cli::count(a, v);
+    else g::cli::unknown(a);
   }
+  if (R < 4) g::cli::refuse("--rows", "need a start and end token for each of two chains");
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
   g::init();
   int failed = 0;
-  // two chains, so the chain mask is exercised: rows [0, 40) chain 0, the rest chain 1
+  // Keep two complete chains even on short inputs.
+  int split = R >= 42 ? 40 : R / 2;
   std::vector<int> ids(R), seq(R);
-  for (int r = 0; r < R; ++r) { ids[r] = 4 + (r * 13 + 5) % 20; seq[r] = r < 40 ? 0 : 1; }
-  ids[0] = 0; ids[39] = 2; ids[40] = 0; ids[R - 1] = 2;
+  for (int r = 0; r < R; ++r) { ids[r] = 4 + (r % 20 * 13 + 5) % 20; seq[r] = r < split ? 0 : 1; }
+  ids[0] = 0; ids[split - 1] = 2; ids[split] = 0; ids[R - 1] = 2;
 
 #ifndef GRAD_F64
   // ---- 1. the forward against plm's esmcTower
@@ -146,10 +151,11 @@ int main(int argc, char** argv) {
     g::plm::Tower t;
     t.cfg.C = 128; t.cfg.H = 2; t.cfg.F = 256; t.cfg.layers = 2; t.cfg.vocab = 33;
     t.cfg.swiglu = false; t.cfg.qkNorm = false; t.cfg.bias = true; t.cfg.finalOffset = true; t.cfg.embedScale = 0.88;
+    t.cfg.trans = t.cfg.tied = true;
     t.head.present = true;
     g::plm::allocTower(t);
     randomise(t.params, 2, 0.08);
-    failed += gradcheckTower(t, R, ids, seq, "ESM2-shaped (gelu, biases, no q/k norms)");
+    failed += gradcheckTower(t, R, ids, seq, "ESM2-shaped (gelu, biases, tied decoder)");
   }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");
