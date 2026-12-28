@@ -214,6 +214,16 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     const PGE& p = *pge;
     if (k8 && q8) {
       if (goE8 && ggFold && ggHacc) {
+        if (qkvE8 && ggK136) {
+#if LF_GG3_QKV8 && LF_GG3_QKV8_EDGE
+          const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);
+          constexpr size_t smE8F = gridbias90::biased<PGE> ? LayGGE8R3F::SMEM_B : LayGGE8R3F::SMEM;
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((goutgGin90K<true, true, PGE, true, true, false, false, true, false, true, 3, true>), a, smE8F, "gout90::goutgGin90K");
+          lf_tu::launchPdl((goutgGin90K<true, true, PGE, true, true, false, false, true, false, true, 3, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), smE8F, stream, usePdl, p);
+          return;
+#endif
+        }
         if (useDyn) {
           if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PGE, true, true, true, true, true, false, true>, a, LayGG::K136_SMEM, p); }
           else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, PGE, true, true, true, true, false, false, true>, a, LayGG::AF_O, p); }
