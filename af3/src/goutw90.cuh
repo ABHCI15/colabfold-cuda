@@ -1,7 +1,7 @@
 // goutw90.cuh - the grid-attention output projection, width-generic.
 //
 // gout90.cuh fixes C at 128 (a namespace constant), so Protenix-2 (pair 256), Mol-1 (320/448) and
-// OpenDDE (512) never reach it: under --fp8 their output projection is a cuBLAS e4m3 GEMM instead,
+// OpenDDE (384; OpenDDE-v2 and IntelliFold-2 are 512) never reach it: under --fp8 their output projection is a cuBLAS e4m3 GEMM instead,
 // and the fusions that hang off gout90 - the transition, the column-direction projection - are out
 // of reach with it. This is the same kernel with C and Wd as parameters.
 //
