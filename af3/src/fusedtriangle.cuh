@@ -1887,8 +1887,9 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   __syncthreads();
   // (LF_ACC16: the 16 x C output accumulated in f16 over WD - AF2's 128 - 32 registers where f32 took 64)
   constexpr bool A16 = LF_ACC16 && !PF;
-  // (the m8 product writes four f32 accumulators, so it is only reachable with A16 off)
-  constexpr bool OM8 = PF || (LF_GOUT_M8_BF16 && !A16);
+  // (the m8 product writes four f32 accumulators, so it is only reachable with A16 off;
+  // maybe_unused because its only reader sits inside the m8 #if, which is empty off Volta)
+  [[maybe_unused]] constexpr bool OM8 = PF || (LF_GOUT_M8_BF16 && !A16);
   using AT = std::conditional_t<A16, uint32_t, float>;
   AT acc[NT][A16 ? 2 : 4] = {};
 #if LF_REG_STAGES
