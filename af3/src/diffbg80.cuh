@@ -635,30 +635,28 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       if (nt + 2 < 4) ldsm4(kb,  sBase + kRdB + (uint32_t)((nt + 2) * 256));
     }
 
-    // Mask out invalid keys (tail or active-fine in BG pass) with -HALF_MAX (0xfbff)
-    if (validMask32 != 0xffffffffu) {
+    // A masked -65504 ties a valid -65504 and contributes exp2(0). Check
+    // only real scores for overflow, then give excluded keys exactly zero
+    // weight via exp2(-inf). Empty masks are skipped before processTile.
+    if (validMask32 == 0xffffffffu) {
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
-        const int c0 = nt * 8 + tig * 2;
-        const bool ok0 = ((validMask32 >> c0) & 1u) != 0u;
-        const bool ok1 = ((validMask32 >> (c0 + 1)) & 1u) != 0u;
-        if (!ok0 && !ok1) {
-          sh[nt][0] = 0xfbfffbffu; sh[nt][1] = 0xfbfffbffu;
-        } else if (!ok0) {
-          sh[nt][0] = (sh[nt][0] & 0xffff0000u) | 0xfbffu;
-          sh[nt][1] = (sh[nt][1] & 0xffff0000u) | 0xfbffu;
-        } else if (!ok1) {
-          sh[nt][0] = (sh[nt][0] & 0x0000ffffu) | 0xfbff0000u;
-          sh[nt][1] = (sh[nt][1] & 0x0000ffffu) | 0xfbff0000u;
-        }
+        bad0 |= nonfinite(sh[nt][0]);
+        bad1 |= nonfinite(sh[nt][1]);
       }
-    }
-
-    // Check after masking. A negative infinity can silently get zero softmax weight.
+    } else {
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      bad0 |= nonfinite(sh[nt][0]);
-      bad1 |= nonfinite(sh[nt][1]);
+      for (int nt = 0; nt < 4; ++nt) {
+        const unsigned bits = validMask32 >> (nt * 8 + tig * 2);
+        const uint32_t keep = ((bits & 1u) ? 0xffffu : 0u) | ((bits & 2u) ? 0xffff0000u : 0u);
+        const uint32_t row0 = sh[nt][0] & keep;
+        const uint32_t row1 = sh[nt][1] & keep;
+        bad0 |= nonfinite(row0);
+        bad1 |= nonfinite(row1);
+        const uint32_t pad = ~keep & 0xfc00fc00u;
+        sh[nt][0] = row0 | pad;
+        sh[nt][1] = row1 | pad;
+      }
     }
     // Prefetch first V tile under softmax!
     uint32_t va0[4], va1[4], vb0[4];
