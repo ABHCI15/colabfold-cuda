@@ -296,5 +296,129 @@ inline int projectChiralityPasses(const double* coords, size_t atoms,
   return lastLive;
 }
 
+
+// ---------------------------------------------------------------- PairwiseDistancePotential
+// protenix2's other projected term. potentials.py _get_distance_bounds / _project_masked /
+// _project. Three things that reading the formula does not make obvious:
+//
+//   - the buffers are RELATIVE factors, not distances: lower = lb * (1 - l[state]) and
+//     upper = ub * (1 + u[state]). The class default is 0.05; the shipped preset sets 0.00
+//   - a clash pair (state 0) has NO upper bound, and the VDW limit RAISES its lower bound. A bond
+//     pair gets that same limit as a CEILING on its upper bound instead
+//   - clash pairs are never projected. Only angle pairs and then bond pairs are, and the second
+//     stage runs at the coordinates the first stage moved. A clash pair can therefore come out of
+//     a projection WORSE than it went in, which is Protenix's behaviour and not a mistake here
+struct PairBounds {
+  std::vector<double> lower, upper;    // upper is INFINITY for a clash pair
+  std::vector<int> state;              // 0 clash, 1 bond, 2 angle, 3 both
+};
+
+inline PairBounds pairBounds(const int* idx, size_t pairs, const double* lbBase, const double* ubBase,
+                             const int* isBond, const int* isAngle, const double* radius,
+                             double bBuf, double aBuf, double cBuf) {
+  PairBounds out;
+  out.lower.resize(pairs);
+  out.upper.resize(pairs);
+  out.state.resize(pairs);
+  const double minBA = std::min(bBuf, aBuf);
+  const double lTable[4] = {cBuf, bBuf, aBuf, minBA};
+  const double uTable[4] = {0.0,  bBuf, aBuf, minBA};
+  for (size_t m = 0; m < pairs; ++m) {
+    const int st = (isBond[m] ? 1 : 0) + (isAngle[m] ? 2 : 0);
+    out.state[m] = st;
+    const int i = idx[m], j = idx[pairs + m];        // index is [2, M], row-major
+    const double vdwLimit = 0.35 + 0.5 * (radius[i] + radius[j]);
+    double lo = lbBase[m] * (1.0 - lTable[st]);
+    double up = (st == 0) ? INFINITY : ubBase[m] * (1.0 + uTable[st]);
+    if (st & 1) up = std::min(up, vdwLimit);         // bond: the limit is a ceiling
+    else        lo = std::max(lo, vdwLimit);         // otherwise it is a floor
+    out.lower[m] = lo;
+    out.upper[m] = up;
+  }
+  return out;
+}
+
+// _project_masked: one class of pairs, only those outside their interval.
+inline int projectPairsMasked(const double* coords, size_t atoms, const int* idx, size_t pairs,
+                              const PairBounds& b, const int* select, double* delta,
+                              double eps = 1e-8) {
+  std::vector<int> live;
+  std::vector<double> v;
+  for (size_t m = 0; m < pairs; ++m) {
+    if (!select[m]) continue;
+    const int i = idx[m], j = idx[pairs + m];
+    double r[3];
+    double n2 = 0.0;
+    for (int c = 0; c < 3; ++c) { r[c] = coords[(size_t)i * 3 + c] - coords[(size_t)j * 3 + c]; n2 += r[c] * r[c]; }
+    const double len = std::max(std::sqrt(n2), 1e-8);          // clamp_min(1e-8)
+    if (len < b.lower[m])      { live.push_back((int)m); v.push_back(len - b.lower[m]); }
+    else if (len > b.upper[m]) { live.push_back((int)m); v.push_back(len - b.upper[m]); }
+  }
+  const int m = (int)live.size();
+  if (m == 0) return 0;
+
+  // the unit vector along each violated pair: grad is (r_hat, -r_hat) on (i, j)
+  std::vector<double> hat((size_t)m * 3);
+  for (int a = 0; a < m; ++a) {
+    const size_t p = (size_t)live[(size_t)a];
+    const int i = idx[p], j = idx[pairs + p];
+    double n2 = 0.0, r[3];
+    for (int c = 0; c < 3; ++c) { r[c] = coords[(size_t)i * 3 + c] - coords[(size_t)j * 3 + c]; n2 += r[c] * r[c]; }
+    const double len = std::max(std::sqrt(n2), 1e-8);
+    for (int c = 0; c < 3; ++c) hat[(size_t)a * 3 + c] = r[c] / len;
+  }
+
+  // J J^T from the atoms two pairs share. A pair's row is +r_hat on i and -r_hat on j, so a shared
+  // atom contributes with the sign of the slot it occupies in each.
+  std::vector<double> A((size_t)m * m, 0.0), rhs(v.begin(), v.end());
+  for (int a = 0; a < m; ++a) {
+    const size_t pa = (size_t)live[(size_t)a];
+    const int ia = idx[pa], ja = idx[pairs + pa];
+    for (int bb = 0; bb < m; ++bb) {
+      const size_t pb = (size_t)live[(size_t)bb];
+      const int ib = idx[pb], jb = idx[pairs + pb];
+      double acc = 0.0;
+      for (int c = 0; c < 3; ++c) {
+        const double ha = hat[(size_t)a * 3 + c], hb = hat[(size_t)bb * 3 + c];
+        if (ia == ib) acc += ha * hb;
+        if (ia == jb) acc -= ha * hb;
+        if (ja == ib) acc -= ha * hb;
+        if (ja == jb) acc += ha * hb;
+      }
+      A[(size_t)a * m + bb] = acc;
+    }
+    A[(size_t)a * m + a] += eps;
+  }
+
+  if (!solveDense(A, rhs, m)) return 0;              // rhs now holds lambda
+
+  for (int a = 0; a < m; ++a) {
+    const size_t p = (size_t)live[(size_t)a];
+    const int i = idx[p], j = idx[pairs + p];
+    const double lam = rhs[(size_t)a];
+    for (int c = 0; c < 3; ++c) {
+      const double h = hat[(size_t)a * 3 + c];
+      if ((size_t)i < atoms) delta[(size_t)i * 3 + c] -= h * lam;
+      if ((size_t)j < atoms) delta[(size_t)j * 3 + c] += h * lam;
+    }
+  }
+  return m;
+}
+
+// _project: angle pairs, then bond pairs AT the moved coordinates, the two deltas summed.
+inline int projectPairs(const double* coords, size_t atoms, const int* idx, size_t pairs,
+                        const PairBounds& b, const int* isBond, const int* isAngle, double* delta) {
+  std::vector<double> dAngle(atoms * 3, 0.0);
+  const int nA = projectPairsMasked(coords, atoms, idx, pairs, b, isAngle, dAngle.data());
+
+  std::vector<double> moved(atoms * 3);
+  for (size_t k = 0; k < atoms * 3; ++k) moved[k] = coords[k] + dAngle[k];
+  std::vector<double> dBond(atoms * 3, 0.0);
+  const int nB = projectPairsMasked(moved.data(), atoms, idx, pairs, b, isBond, dBond.data());
+
+  for (size_t k = 0; k < atoms * 3; ++k) delta[k] += dAngle[k] + dBond[k];
+  return nA + nB;
+}
+
 }  // namespace pxproject
 }  // namespace lf
