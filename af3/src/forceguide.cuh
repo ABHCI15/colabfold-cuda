@@ -153,6 +153,57 @@ constexpr int CHIRAL_INTERVAL = 1;
 
 struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; double buffer = CHIRAL_BUFFER_BOLTZ2; };
 
+// ---------------------------------------------------------------- stereo double bonds
+// boltz/model/potentials/potentials.py StereoBondPotential and protenix/tfg/potentials.py's of the
+// same name, on the ABSOLUTE dihedral across a double bond:
+//
+//   reference trans -> |phi| held in [pi - buffer, +inf)
+//   reference cis   -> |phi| held in (-inf, buffer]
+//
+// k = 1, buffer 0.52360 rad in BOTH models - they agree here, as they did on the inter-chain bond
+// and did not on chirality. Boltz's weight is 0.05, half the chirality term's.
+//
+// AbsDihedralPotential takes |phi| and flips the gradient where phi was negative, which is the only
+// difference from the signed form the chirality term uses.
+constexpr double STEREO_BUFFER = 0.52360;
+constexpr double STEREO_WEIGHT = 0.05;
+constexpr int STEREO_INTERVAL = 1;
+
+struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false; };
+
+inline bool stereoActive() { return M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
+
+inline const Stereos& stereos() {
+  static const Stereos NONE;
+  if (!stereoActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Stereos held;
+  const long id = M.segs[M.at("batch.stereoIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Stereos{};
+  const float* ix = M.f("batch.stereoIndex");
+  const float* tr = M.f("batch.stereoOrient");
+  const size_t n = M.len("batch.stereoOrient");
+  if (M.len("batch.stereoIndex") != 4 * n) lfFailJob("stereo bonds: the index and the orientations disagree on their length");
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    for (int c = 0; c < 4; ++c) {
+      const long long a = (long long)ix[4 * k + c];
+      if (a < 0 || (size_t)a >= slots)
+        lfFailJob("stereo bonds: bond " + std::to_string(k) + " names atom slot " + std::to_string(a) +
+                  " of " + std::to_string(slots));
+      held.q.push_back((int)a);
+    }
+    held.trans.push_back(tr[k] >= 0.5f ? 1.f : 0.f);
+  }
+  held.any = !held.trans.empty();
+  seen = id;
+  printf("stereo bonds: %zu double bond(s) held to their reference geometry (buffer %.5f rad, weight %.2f)\n",
+         held.trans.size(), STEREO_BUFFER, STEREO_WEIGHT);
+  return held;
+}
+
 // Boltz runs every one of these under its `physical_guidance_update` steering argument, and
 // --physical-guidance is that argument here. The featuriser exports a guidance table only when the
 // fold asks (af3_export.h), so there is nothing to gate on this side: a job that did not ask
@@ -257,13 +308,16 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const Pairs& p = pairs();
   const Conns& c = conns();
   const Chirals& ch = chirals();
+  const Stereos& st = stereos();
   if (step >= steps) return d;                    // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
   // the contacts fall silent over the last quarter of the schedule; the bonds and centres do not
   const bool doContacts = p.any && w > 0;
-  if (!doContacts && !c.any && !ch.any) return d;
+  if (!doContacts && !c.any && !ch.any && !st.any) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
+  for (size_t k = 0; k < st.q.size(); ++k)
+    if ((size_t)st.q[k] >= atoms) lfFailJob("stereo bonds: a bond lies outside the sampler's atoms");
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
   for (size_t k = 0; k < c.a.size(); ++k)
@@ -283,7 +337,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
       const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
       const bool chiralIt = ch.any && (it % CHIRAL_INTERVAL) == 0;
-      if (!contactIt && !connIt && !chiralIt) continue;   // (no term of ours on the other iterations)
+      const bool stereoIt = st.any && (it % STEREO_INTERVAL) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt) continue;   // (nothing of ours this iteration)
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -316,6 +371,24 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           if (dE == 0.0) continue;
           for (int v = 0; v < 4; ++v)
             for (int cc = 0; cc < 3; ++cc) grad[(size_t)q[v] * 3 + cc] += CHIRAL_WEIGHT * dE * g[v * 3 + cc];
+        }
+      // the stereo double bonds: a flat bottom on |phi|, the gradient flipped where phi was negative
+      if (stereoIt)
+        for (size_t k = 0; k < st.trans.size(); ++k) {
+          const int* q = &st.q[k * 4];
+          double xs[4][3], g[12];
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
+          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
+          const double a = phi < 0 ? -phi : phi;         // (AbsDihedralPotential's variable)
+          const double flip = phi < 0 ? -1.0 : 1.0;      // (...and its gradient, flipped below zero)
+          const double lo = st.trans[k] > 0 ? 3.14159265358979323846 - STEREO_BUFFER : -INFINITY;
+          const double hi = st.trans[k] > 0 ? INFINITY : STEREO_BUFFER;
+          const double dE = a < lo ? -1.0 : (a > hi ? 1.0 : 0.0);
+          if (dE == 0.0) continue;
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc)
+              grad[(size_t)q[v] * 3 + cc] += STEREO_WEIGHT * dE * flip * g[v * 3 + cc];
         }
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
