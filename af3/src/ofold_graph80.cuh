@@ -1703,13 +1703,7 @@ struct ConfTextCache {
     order.clear();
     order.reserve(T);
     for (const auto& v : o.ref.get("tokens")->arr) order.push_back((int)v.num);
-    std::vector<float> reord((size_t)T * (size_t)T);
-    for (int i = 0; i < T; ++i) {
-      const float* srcRow = o.contact.data() + (size_t)order[i] * (size_t)T;
-      float* dstRow = reord.data() + (size_t)i * (size_t)T;
-      for (int k = 0; k < T; ++k) dstRow[k] = srcRow[order[k]];
-    }
-    contactText = matrixText2(reord.data(), T);
+    contactText = ofoldMatrixText(o.contact, order);
 
     const auto& ids = o.ref.get("token_chain_ids")->arr;
     const auto& res = o.ref.get("token_res_ids")->arr;
@@ -1738,25 +1732,14 @@ struct ConfTextCache {
   }
 };
 
-// Byte-identical counterpart of ofold.cuh::writeOfoldConfidences using cached contactText and parallel matrixText2.
-inline std::vector<std::string> writeOfoldConfidencesCached(
+// Keep contact text across samples and use the same formatter for each PAE.
+inline void writeOfoldConfidencesCached(
     const std::string& pdbPath, const Host& h, const OfoldOut& o, const OfoldScores& r,
-    const ConfTextCache& tc, const std::vector<std::string>* prePaeText = nullptr) {
+    const ConfTextCache& tc) {
   const std::string stem = stemOf(pdbPath);
   const int T = h.T;
 
-  std::vector<std::string> ownedPae;
-  const std::vector<std::string>* paePtr = prePaeText;
-  if (!paePtr) {
-    std::vector<float> reord((size_t)T * (size_t)T);
-    for (int i = 0; i < T; ++i) {
-      const float* srcRow = r.pae.data() + (size_t)tc.order[i] * (size_t)T;
-      float* dstRow = reord.data() + (size_t)i * (size_t)T;
-      for (int k = 0; k < T; ++k) dstRow[k] = srcRow[tc.order[k]];
-    }
-    ownedPae = matrixText2(reord.data(), T);
-    paePtr = &ownedPae;
-  }
+  const auto paeText = ofoldMatrixText(r.pae, tc.order);
 
   std::string head;
   head.reserve(o.atoms.size() * 16 + 128);
@@ -1776,7 +1759,7 @@ inline std::vector<std::string> writeOfoldConfidencesCached(
   for (const auto& piece : tc.contactText) fwrite(piece.data(), 1, piece.size(), f);
   const char* mid = ",\n \"pae\": ";
   fwrite(mid, 1, std::strlen(mid), f);
-  for (const auto& piece : *paePtr) fwrite(piece.data(), 1, piece.size(), f);
+  for (const auto& piece : paeText) fwrite(piece.data(), 1, piece.size(), f);
   fwrite(tc.tail.data(), 1, tc.tail.size(), f);
   closeOut(f, stem + "_confidences.json");
 
@@ -1834,7 +1817,6 @@ inline std::vector<std::string> writeOfoldConfidencesCached(
   f = openOut(stem + "_summary_confidences.json", "w");
   fwrite(s.data(), 1, s.size(), f);
   closeOut(f, stem + "_summary_confidences.json");
-  return ownedPae;
 }
 
 }  // namespace graph80

@@ -561,17 +561,40 @@ inline OfoldScores ofoldScores(const Host& h, const OfoldOut& o, const Confidenc
   r.ranking = rankingScore(r.ptm, r.iptm, r.ss);
   return r;
 }
+// The OFold exporter writes tokens in order. Avoid an entire T x T copy
+// before formatting each contact or PAE matrix. Older bundles may permute
+// both axes, in which case each worker gathers one row at a time.
+inline std::vector<std::string> ofoldMatrixText(const std::vector<float>& m, const std::vector<int>& order) {
+  const int n = (int)order.size();
+  int i = 0;
+  while (i < n && order[i] == i) ++i;
+  if (i == n) return matrixText2(m.data(), n);
+  const int parts = n >= 128 ? (int)std::min<unsigned>(8, std::max<unsigned>(1, std::thread::hardware_concurrency())) : 1;
+  std::vector<std::string> pieces(parts);
+  matrixjson::forRanges(n, parts, [&](int k, int first, int end) {
+    auto& text = pieces[k];
+    text.reserve((size_t)(end - first) * n * 7 + 16);
+    std::vector<float> row(n);
+    if (first == 0) text += '[';
+    for (int r = first; r < end; ++r) {
+      const float* src = m.data() + (size_t)order[r] * n;
+      for (int c = 0; c < n; ++c) row[c] = src[order[c]];
+      text += r ? ",\n  [" : "[";
+      matrixjson::appendRow(text, row.data(), n);
+      text += ']';
+    }
+    if (end == n) text += ']';
+  });
+  return pieces;
+}
+
 // <stem>_confidences.json and <stem>_summary_confidences.json, the layout the af3 port writes (sampler.cuh writeConfidences)
 inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, const OfoldOut& o, const OfoldScores& r) {
   const std::string stem = stemOf(pdbPath);
   const int T = h.T;
   std::vector<int> order; for (auto& v : o.ref.get("tokens")->arr) order.push_back((int)v.num);
   auto& ids = o.ref.get("token_chain_ids")->arr; auto& res = o.ref.get("token_res_ids")->arr;
-  auto reorder = [&](const std::vector<float>& m) {
-    std::vector<float> out((size_t)T * T);
-    for (int i = 0; i < T; ++i) for (int k = 0; k < T; ++k) out[(size_t)i * T + k] = m[(size_t)order[i] * T + order[k]];
-    return out;
-  };
+
   std::string j = "{\"atom_chain_ids\": [";
   for (size_t k = 0; k < o.atoms.size(); ++k) { if (k) j += ", "; j += "\"" + o.atoms[k].chain + "\""; }
   j += "],\n \"atom_plddts\": [";
@@ -579,8 +602,8 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
     if (k) j += ", ";
     char b[64]; auto e = std::to_chars(b, b + sizeof b, r.plddt[o.atoms[k].slot], std::chars_format::fixed, 2); j.append(b, e.ptr);
   }
-  j += "],\n \"contact_probs\": "; appendMatrix2(j, reorder(o.contact).data(), T);
-  j += ",\n \"pae\": "; appendMatrix2(j, reorder(r.pae).data(), T);
+  j += "],\n \"contact_probs\": "; for (const auto& piece : ofoldMatrixText(o.contact, order)) j += piece;
+  j += ",\n \"pae\": "; for (const auto& piece : ofoldMatrixText(r.pae, order)) j += piece;
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < T; ++i) { if (i) j += ", "; j += "\"" + ids[i].str + "\""; }
   j += "],\n \"token_res_ids\": [";
@@ -948,7 +971,7 @@ inline int foldOne(const Opts& o) {
           struct Set { bool prev; ~Set() { lfdone::failThrows = prev; } } set{lfdone::failThrows};
           lfdone::failThrows = failThrows;
           writer.write(outPath, xs, scores.plddt);
-          (void)graph80::writeOfoldConfidencesCached(outPath, h, oo, scores, textCache);
+          graph80::writeOfoldConfidencesCached(outPath, h, oo, scores, textCache);
           if (!isNewBest) scores = OfoldScores{};
           return std::move(scores);
         });
@@ -960,7 +983,7 @@ inline int foldOne(const Opts& o) {
     if (o.out != "/dev/null") {
       writer.write(o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
       if (o.samples == 1 || !writer.copyBestConfidences(best))
-        (void)graph80::writeOfoldConfidencesCached(o.out, h, oo, bestR, textCache);
+        graph80::writeOfoldConfidencesCached(o.out, h, oo, bestR, textCache);
     }
   }
 #else
