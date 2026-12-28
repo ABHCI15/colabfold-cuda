@@ -25,6 +25,16 @@ shared by them), and the training graph's are `grad/run_gates.sh`. Training - th
 the training recipes - has its own reference, [`grad/README.md`](../grad/README.md). How to work in this repository,
 and the traps that repeat across ports, are in [`CLAUDE.md`](../CLAUDE.md).
 
+## Fast AF3 Hopper builds
+
+Check existing runtime switches first and skip compilation whenever a binary already exposes the dial you need.
+For AF3 Hopper (`opus-55-opt-h100`) iteration, see [`dev/opus/build/README.md`](opus/build/README.md):
+
+- Keep a complete base split (`$work/base`) and validate launchers with `dev/opus/build/check-launchers.py`.
+- For focused kernel edits on covered dispatchers, preview and relink with `dev/opus/build/warp-quick.py --relink "$work/base" --list` then `--focus <specialization>` (and confirm the variant ran in `cf-af3-dispatch.json`).
+- For broader same-toolchain changes, build into a fresh slot with `dev/opus/build/warp-split.py --previous "$work/base" --overlap-front-end` (or `--host-only` against a matching `--prepare-host-only` reference for strictly host-only edits), and always confirm gains in a complete build.
+- Avoid the old stubbed `dev/opus/fastbuild.sh` for timed totals or shipped binaries (its host `-O0` and stubbed kernels are dev-only).
+
 [`dev/tools/`](tools/) holds the development scripts that serve only these ports, moved from LocalFold's `tools/` on
 2026-11-16 - none of them imports LocalFold:
 

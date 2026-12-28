@@ -20,6 +20,10 @@
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # No environment variable is read: every setting is one of these flags.
+#
+# Fast AF3 Hopper iteration (do not use stubbed dev/opus/fastbuild.sh for timed totals): check existing runtime
+# switches first; for code edits use dev/opus/build/README.md (check-launchers.py, warp-quick.py --relink
+# --list/--focus against a saved split, or warp-split.py --previous --overlap-front-end).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
