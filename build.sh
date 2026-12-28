@@ -243,7 +243,9 @@ rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "${rf_src[@]}" "$here"/cpp/rf
   | sha256sum | cut -c1-16)"
 rfobj="$here/cpp/rfd4p/featurise/featurise.o"
 rfpid=""
-if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
+if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
+   [ ! -x "$here/cpp/rfd4p/featurise/assign-probe" ] || [ ! -x "$here/cpp/rfd4p/featurise/superpose-probe" ] ||
+   [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
   # ...and the same code as an object the fold links, by the same g++ with the same flags, so a
   # `--job` fold reads the featuriser's own bytes.
   # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
