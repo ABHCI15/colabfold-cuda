@@ -60,7 +60,7 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false>
+template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false>
 __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
@@ -346,24 +346,12 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
-#if LF_VSMOOTH_WIDE
-            const float2 bv = p.vBias ? __ldg(reinterpret_cast<const float2*>(p.vBias + loc0 + 8 * c + 2 * q)) : make_float2(0.f, 0.f);
+            const uint32_t v = packV<VBIAS>(acc + 4 * cc, invV, g, p, loc0 + 8 * c + 2 * q);
 #if LF_GINW90_V_STMATRIX
-            o[h][c] = packV(acc + 4 * cc, invV, g, bv.x, bv.y);
+            o[h][c] = v;
 #else
-            const uint32_t v = cvt_e4x2(fmaf(acc[4 * cc], invV, -bv.x), fmaf(acc[4 * cc + 1], invV, -bv.y))
-                             | (cvt_e4x2(fmaf(acc[4 * cc + 2], invV, -bv.x), fmaf(acc[4 * cc + 3], invV, -bv.y)) << 16);
             const uint32_t x = __shfl_xor_sync(0xffffffffu, v, 4);
             o[h][c] = (g & 1) ? __byte_perm(x, v, 0x7351u) : __byte_perm(v, x, 0x6240u);
-#endif
-#else
-#if LF_GINW90_V_STMATRIX
-            o[h][c] = packV(acc + 4 * cc, invV, g);
-#else
-            const uint32_t v = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
-            const uint32_t x = __shfl_xor_sync(0xffffffffu, v, 4);
-            o[h][c] = (g & 1) ? __byte_perm(x, v, 0x7351u) : __byte_perm(v, x, 0x6240u);
-#endif
 #endif
           }
         } else {
@@ -533,25 +521,28 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
     constexpr int CC = decltype(c)::value;
     using L = LayMany<CC, 3>;
     if (pack) {
-      // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
-      // precedence and keeps STATSIN false, so its output is the stock output.
-      if constexpr (ginmoments::at(CC)) {
-        if (p.statsIn && p.vcnt) {
-          static LF_TLS bool av = false;
-          lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true>), av, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
-          ginw90ManyK<CC, 3, true, true, false, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
-          return;
+      dispatchPackV(p, [&](auto tag) {
+        constexpr bool VBIAS = decltype(tag)::value;
+        // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
+        // precedence and keeps STATSIN false, so its output is the stock output.
+        if constexpr (ginmoments::at(CC)) {
+          if (p.statsIn && p.vcnt) {
+            static LF_TLS bool av = false;
+            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS>), av, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
+            ginw90ManyK<CC, 3, true, true, false, true, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+            return;
+          }
+          if (p.statsIn) {
+            static LF_TLS bool as = false;
+            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS>), as, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
+            ginw90ManyK<CC, 3, true, true, true, false, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+            return;
+          }
         }
-        if (p.statsIn) {
-          static LF_TLS bool as = false;
-          lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true>), as, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
-          ginw90ManyK<CC, 3, true, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
-          return;
-        }
-      }
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
-      ginw90ManyK<CC, 3, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
+        ginw90ManyK<CC, 3, true, true, false, false, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+      });
     } else {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1>");

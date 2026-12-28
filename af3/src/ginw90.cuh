@@ -166,19 +166,28 @@ GW90_DEVI int packRow(int r) {
 GW90_DEVI int packSlot(int r) {
   return (r & ~9) | ((r >> 3) & 1) | (((r << 3) ^ r) & 8);
 }
-#if LF_GINW90_V_STMATRIX
+template <bool VBIAS>
+GW90_DEVI uint32_t packV(const float* a, float scale, int g, const Params& p, int col) {
+  uint32_t lo, hi;
 #if LF_VSMOOTH_WIDE
-GW90_DEVI uint32_t packV(const float* a, float scale, int g, float bx = 0.f, float by = 0.f) {
-  const uint32_t lo = cvt_e4x2(fmaf(a[0], scale, -bx), fmaf(a[1], scale, -by));
-  const uint32_t hi = cvt_e4x2(fmaf(a[2], scale, -bx), fmaf(a[3], scale, -by));
-#else
-GW90_DEVI uint32_t packV(const float* a, float scale, int g) {
-  const uint32_t lo = cvt_e4x2(a[0] * scale, a[1] * scale);
-  const uint32_t hi = cvt_e4x2(a[2] * scale, a[3] * scale);
+  if constexpr (VBIAS) {
+    const float2 bv = __ldg(reinterpret_cast<const float2*>(p.vBias + col));
+    lo = cvt_e4x2(fmaf(a[0], scale, -bv.x), fmaf(a[1], scale, -bv.y));
+    hi = cvt_e4x2(fmaf(a[2], scale, -bv.x), fmaf(a[3], scale, -bv.y));
+  } else
 #endif
+  {
+    lo = cvt_e4x2(a[0] * scale, a[1] * scale);
+    hi = cvt_e4x2(a[2] * scale, a[3] * scale);
+  }
+#if LF_GINW90_V_STMATRIX
   // [A0,A1,B0,B1] -> [A0,B0,A1,B1] (B first on odd g).
   return __byte_perm(lo | (hi << 16), 0u, (g & 1) ? 0x1302u : 0x3120u);
+#else
+  return lo | (hi << 16);
+#endif
 }
+#if LF_GINW90_V_STMATRIX
 GW90_DEVI void storeV(uint32_t sb, int wiw, int lane, const uint32_t* v) {
   // Address lane 8*j + d selects channel 8*j + d in each 32-channel head.
   const uint32_t at = sb + lane * 64u + ((wiw ^ ((lane >> 1) & 3)) << 4);
@@ -907,7 +916,7 @@ static_assert(smemBytes8_256<320>() <= 232448 && smemBytes8_256<384>() <= 232448
 // 8-bit Hopper WGMMA (m64n256k32.f32.e4m3.e4m3 + m64n16k32 bias, zero section padding, 8-lane LDG.128/STS.64 LN).
 // PACK (--approx, the gated 4 x 4 attention): a tile is 64 keys of one row, not 64 pairs in line. Keys and values go to the attention's own
 // 16 KB blocks, [row / 4][key tile][head]: four rows' e4m3 keys x4, then their e4m3 values / 16, transposed. Queries and gates: [pair][2 C] e4m3.
-template <int C, bool K8Q8, bool PP = false, bool PACK = false>
+template <int C, bool K8Q8, bool PP = false, bool PACK = false, bool VBIAS = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
@@ -1170,21 +1179,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
-#if LF_VSMOOTH_WIDE
-            const float2 bv = p.vBias ? __ldg(reinterpret_cast<const float2*>(p.vBias + loc0 + 8 * c + 2 * q)) : make_float2(0.f, 0.f);
-#if LF_GINW90_V_STMATRIX
-            v8[c] = packV(acc + 4 * cc, invV, g, bv.x, bv.y);
-#else
-            v8[c] = cvt_e4x2(fmaf(acc[4 * cc], invV, -bv.x), fmaf(acc[4 * cc + 1], invV, -bv.y))
-                  | (cvt_e4x2(fmaf(acc[4 * cc + 2], invV, -bv.x), fmaf(acc[4 * cc + 3], invV, -bv.y)) << 16);
-#endif
-#else
-#if LF_GINW90_V_STMATRIX
-            v8[c] = packV(acc + 4 * cc, invV, g);
-#else
-            v8[c] = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
-#endif
-#endif
+            v8[c] = packV<VBIAS>(acc + 4 * cc, invV, g, p, loc0 + 8 * c + 2 * q);
           }
           if (elect) { tma_wait_read1(); }
           named_bar_sync(bar, 128);
@@ -2022,14 +2017,27 @@ GW90_API void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_
   else go(std::integral_constant<int, 512>{});
 }
 
+// Select once per launch. The ordinary PACK kernels use the same multiply as
+// a build without V-Smooth and never read vBias. Each tag owns its smem setup.
+template <class Launch>
+inline void dispatchPackV(const Params& p, Launch launch) {
+#if LF_VSMOOTH_WIDE
+  if (p.vBias) return launch(std::true_type{});
+#endif
+  launch(std::false_type{});
+}
+
 GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream) {
   auto go = [&](auto cTag) {
     constexpr int CC = decltype(cTag)::value;
     constexpr int sm = smemBytes8_256<CC>();
     if (p.kvPack) {
-      static LF_TLS bool ak = false;
-      lf_tu::setSmemOnce((ginw90K256<CC, true, true, true>), ak, (size_t)sm, "ginw90::ginw90K256<C,1,PP,PACK>");
-      ginw90K256<CC, true, true, true><<<grid, NTHR, sm, stream>>>(p);
+      dispatchPackV(p, [&](auto tag) {
+        constexpr bool VBIAS = decltype(tag)::value;
+        static LF_TLS bool ak = false;
+        lf_tu::setSmemOnce((ginw90K256<CC, true, true, true, VBIAS>), ak, (size_t)sm, "ginw90::ginw90K256<C,1,PP,PACK>");
+        ginw90K256<CC, true, true, true, VBIAS><<<grid, NTHR, sm, stream>>>(p);
+      });
     } else if (k8q8) {
       if (pp) {
         static LF_TLS bool ap = false;
