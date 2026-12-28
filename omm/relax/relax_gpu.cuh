@@ -10,7 +10,7 @@
 // Nonbonded: every pair, no cutoff (amber99sb in vacuum, as AlphaFold's relax runs it), over 32 x 32 tiles (rxTiles),
 // relative to each 32-atom block's first atom; a pair the exceptions replace is skipped by a mask over the 128 atoms
 // after the lower one (the exceptions of a protein's atoms in residue order lie within ~35 of each other; one further
-// - a disulfide's - is taken out again by rxPair, leaving the pair's rounding; those within its C-S-S-C are skipped).
+// - a disulfide's - is taken out again by termPair in rxTerms, leaving the pair's rounding; those within its C-S-S-C are skipped).
 // The exceptions, bonded terms, restraints and the minimizer's constraint springs: one kernel, a thread a term
 // (rxTerms), on a branch of the evaluation's graph beside the pairs.
 #pragma once
@@ -33,8 +33,8 @@ struct Pos {
 
 // Every pair once over tiles of 32 x 32 atoms (blocks I <= J of 32 consecutive atoms; a diagonal tile its pairs j > i),
 // a warp a tile, four tiles a block: thread l holds atom I*32+l and walks the J block's 32 (held in shared memory) in a
-// rotated order, so each step every lane touches a different j and the j's forces accumulate in shared memory without
-// atomics. Each atom's position relative to its block's first (rxPrep), the pair's difference that plus the two
+// rotated order, so each step every lane touches a different j and the j's forces accumulate in rotated registers
+// (__shfl_sync) before one atomicAdd per tile. Each atom's position relative to its block's first (rxPrep), the pair's difference that plus the two
 // blocks' first atoms' difference; the tile's forces and energy summed in float. P says what a pair is: P::I / P::J an
 // atom's parameters, P::pair(i-params, j-params, i, j, r2, &e, &g) whether it counts, its energy and g (the force on i
 // is g (x_i - x_j)).
@@ -121,7 +121,7 @@ inline std::vector<int4> tileList(int n, const std::vector<char>* need = nullptr
     return t;
 }
 // amber99sb's nonbonded pair, no cutoff: Coulomb and Lennard-Jones (Lorentz-Berthelot), but a pair an exception
-// replaces within EXW in atom order (the mask of the lower atom; one further is taken out by rxPair). Per atom: q
+// replaces within EXW in atom order (the mask of the lower atom; one further is taken out by termPair in rxTerms). Per atom: q
 // (times sqrt(138.935456)), sigma / 2 and sqrt(4 epsilon)
 struct AmberPair {
     static constexpr float cutoff2 = 0;

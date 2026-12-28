@@ -1,4 +1,4 @@
-// omm as an OpenMM force: OmmNonbondedForce stands in for a NonbondedForce (PME, rectangular box) on the CUDA platform,
+// omm as an OpenMM force: OmmNonbondedForce stands in for a NonbondedForce (all methods, rectangular or triclinic box) on the CUDA platform,
 // computing the same physics with omm's ESP electrostatics and pair list (omm/src). Made from a NonbondedForce - in Python
 // with omm_openmm.NonbondedForce(force), which goes through OpenMM's XmlSerializer and needs no wrapper build.
 #pragma once

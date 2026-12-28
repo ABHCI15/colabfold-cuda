@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(128) columnPairs(int ncx, int ncy, int cap, in
     int amin = l < ni ? ia[wl][l] : 0x7fffffff, amax = l < ni ? ia[wl][l] : -0x7fffffff;
     for (int o = 16; o; o >>= 1) { amin = min(amin, __shfl_xor_sync(0xffffffffu, amin, o)); amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, o)); }
     int qh = 0, qn = 0;
-    // the ring's j (slot | the 8 pairs it may make, in bits 24-31), 32 at a time, every lane busy
+    // the ring's j (slot | bit 31 = self-column flag), 32 at a time, every lane busy
     auto pairsFromRing = [&](int cnt) {
         if (l >= cnt) return;
         const int at = (qh + l) & 63, code = qs[wl][at], sl = code & 0x7fffffff; const bool self = code < 0;
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(128) columnPairs(int ncx, int ncy, int cap, in
         for (int q = 0; q < 3; q++) { rS[wl][q][l] = st[q]; rN[wl][q][l] = nn[q]; }
         __syncwarp();
         // the runs packed end to end, a lane a slot: each against the group's box; the ones that can reach it go to the
-        // ring with the pairs they may make (the exclusions; in the group's own column, only the later slots)
+        // ring with bit 31 marking the group's own column (exclusions and self-column slot order checked in pairsFromRing)
         for (int b0 = 0; b0 < all; b0 += 32) {
             const int it = b0 + l;
             bool keep = false; float4 pj = make_float4(0.f, 0.f, 0.f, 0.f); int sl = 0; bool self = false;

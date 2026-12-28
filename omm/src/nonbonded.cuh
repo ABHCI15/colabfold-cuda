@@ -1,10 +1,10 @@
-// omm's nonbonded force: the pair list (pairlist.cuh), the pair and exception kernels (shortrange.cuh) and the ESP mesh
+// omm's nonbonded force: the pair list and pair kernel (pairlist.cuh), short-range constants and exceptions (shortrange.cuh) and the ESP mesh
 // (mesh.cuh), as one object a driver owns. Host side: the parameters, the device buffers, the cuFFT plans.
 //
 // Order of things. Atoms keep their system order everywhere outside this object; inside, they live in SLOTS (the
 // column layout), set at each rebuild. gather() copies the system-order positions into the slots each step, minus the
 // periodic image fixed at the rebuild - so a slot's position is continuous between rebuilds and the list's image codes
-// stay valid until an atom has moved half the skin (displacement() checks). forces() writes slot-order forces;
+// stay valid until an atom has moved half the skin (checkDisplacement() checks). forces() writes slot-order forces;
 // addForces() adds them into a system-order array.
 #pragma once
 #include "prolate.h"
@@ -118,7 +118,7 @@ struct NonbondedParams {
                           // triggers the rebuild at half its own skin
 
     double colw = 0.45;   // column width, nm
-    int P = 5;            // window points a dimension (5 or 6)
+    int P = 5;            // window points a dimension (5 or 6; also 8 or 10 in double)
     double c1 = 12.0;     // the window's shape
     int nf = 0;           // mesh points along every axis (0: along each, ceil(c L_k / (pi rc)) rounded up to 2,3,5,7-smooth)
     bool sorted = false;  // no pair list: the columns re-sorted every step and the pairs found from them (sorted.cuh)
@@ -204,7 +204,7 @@ __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const
     const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) sc6[inv[a]] = c6[a];
 }
 // (INFL lanes a wavevector, each a share of the quadrature's nodes, summed across them: one thread a wavevector was a
-// chain of 48 cosines in double - 42 us on DHFR's mesh however few the wavevectors, a barostat's trial box's every move)
+// chain of 160 cosines in double - 42 us on DHFR's mesh however few the wavevectors, a barostat's trial box's every move)
 constexpr int INFL = 8;
 template <class T>
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double rc, double invV,
@@ -310,10 +310,10 @@ struct Nonbonded {
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
-    std::function<void(cudaStream_t, bool)> afterPairs;
+    std::function<void(cudaStream_t, bool)> afterPairs;   // (a caller's own pair terms over the list as the pair kernel has it: after it, on its stream; with the energy)
     std::function<bool(cudaStream_t, bool)> ownPairs;   // (a caller's kernel in place of the plain float pair kernel - the same pairs and terms, with its own: true when it ran)
     // (a caller's Lennard-Jones table by class, in the pair kernel's own pass - groupForcesT's TAB: the table, each slot's class, the classes a side; null: none)
-    const float2* ljTab = nullptr; const int* ljCls = nullptr; int ljNc = 0;   // (a caller's own pair terms over the list as the pair kernel has it: after it, on its stream; with the energy)
+    const float2* ljTab = nullptr; const int* ljCls = nullptr; int ljNc = 0;
     // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
     // start sooner and the mesh runs beside them. Under OpenMM (OmmForce.cu), whose bonded kernel is held until the
     // relist is in: ApoA1 540 -> 557 ns/day, Cellulose and STMV +0.5% and +0.2%, DHFR and JAC -1%; omm-md, whose bonded
@@ -337,7 +337,7 @@ struct Nonbonded {
     }
     bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh: ESP)
     int T = 0, apGrid = 0, apRun = 1; int* excIdx = nullptr; unsigned* excMask = nullptr;   // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
-    int* fallback = nullptr; const float4* sysPos = nullptr;
+    int* fallback = nullptr; const float4* sysPos = nullptr;   // (internalBox: the caller's flag, its system-order positions)
     // groups whose list overflowed its room (pairlist.cuh: their pairs computed directly) and the room they wanted; the
     // arguments of that direct path (on the device: the pair kernel takes a pointer)
     int* govf = nullptr; DirectArgs* dDirect = nullptr;
@@ -349,7 +349,7 @@ struct Nonbonded {
         hostC6.resize(n); double s2 = 0;
         for (int i = 0; i < n; i++) { const double c = 2 * std::sqrt(eps[i]) * sig[i] * sig[i] * sig[i]; hostC6[i] = (float)c; s2 += c * c; }
         eSelf6 = std::pow(prm.ljBeta, 6) / 12 * s2;   // (the mesh's self interaction, -c^2 beta^6 / 12 an atom, given back)
-    }                    // (internalBox: the caller's flag, its system-order positions)
+    }
     void allPairSetup(const HostSystem& hs) {
         T = (n + 31) / 32;
         std::vector<int> xi; std::vector<unsigned> xm; allPairMasks(n, hs.ei, hs.ej, xi, xm); if (xm.empty()) xm.push_back(0u);
@@ -365,8 +365,8 @@ struct Nonbonded {
         for (int S : {8, 4, 2}) if ((long long)T * ((T + S - 1) / S) / 2 >= 8LL * apGrid * 4) { apRun = S; break; }
         CK(dmalloc(&fallback, 4)); CK(cudaMemset(fallback, 0, 4));
     }
-    bool exceptionsHere = true;
-    bool sharedConsts = false;                   // another engine shares this CUDA context's constants (uploadConsts)                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
+    bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
+    bool sharedConsts = false;                   // another engine shares this CUDA context's constants (uploadConsts)
 
     // the slots a layout of these positions (system order, x y z) closes early at gaps (layoutColumns' rule): each column
     // padded to whole groups, a group closed early at a gap in z - setup allocates for twice this; a host-side check of
@@ -679,8 +679,8 @@ struct Nonbonded {
         CK(cudaMemcpyAsync(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice, st));
         return true;
     }
-    // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the constants,
-    // the influence function (on the device: a 48-point quadrature a wavevector) and the background term. The lists and
+    // a new box (rectangular or triclinic; the mesh's point counts and the columns' counts stay, their spacings follow): the
+    // constants, the influence function (on the device: a 160-point quadrature a wavevector) and the background term. The lists and
     // slots are the old box's - rebuild before the next forces.
     // the spread tile's points across: SPREAD_CG columns' worth of mesh, a window and room for the drift. A column is
     // L / ncx and a mesh step L / nm, so the columns' share is CG nm / ncx whatever the box (and taken in integers: in
@@ -717,7 +717,7 @@ struct Nonbonded {
         const int tw = tileAcross(prm.P);
         if (!prm.dbl && tw > tileW) tileless = true;   // (the box reshaped past the tile set up for it: no tiles from here)
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
-        // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
+        // so it is evaluated once and scaled by P / 2 in mesh units (h = 1) - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
         std::vector<double> w1; w1.reserve(chiW.size());
         for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P / 2.0) * chiW[q++]);
@@ -973,8 +973,8 @@ struct Nonbonded {
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
-    // all pairs, the short way (a small system's every microsecond is a launch): the exceptions and the pairs on one
-    // stream, from the caller's system-order positions (posq; posqD in double) - no slots to gather into; the forces into
+    // all pairs, the short way (a small system's every microsecond is a launch): the pairs on st and the exceptions beside
+    // them on sExc, from the caller's system-order positions (posq; posqD in double) - no slots to gather into; the forces into
     // fslot (fslotD), which the caller reads and zeroes (ommOut)
     // fo: the forces straight into a caller's fixed-point buffer (OpenMM's) rather than the slots
     void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD, FixedOut fo = FixedOut{}, const float* qSep = nullptr) {

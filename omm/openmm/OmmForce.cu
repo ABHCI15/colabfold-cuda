@@ -5,8 +5,8 @@
 // Each force evaluation: OpenMM's positions (its own atom order, mixed precision's correction added) into the engine's
 // system-order posq; atoms past their half skin since the list was built found here (OpenMM integrates, not omm) - the
 // list relisted past the overflow cap, else those atoms computed directly; a full rebuild (the atoms re-sorted into
-// columns) every RESORT evaluations, when the box changes (a barostat), when OpenMM reorders its atoms, and whenever
-// energy is asked for (the overflow path computes forces only); the forces added into OpenMM's 64-bit fixed-point buffer.
+// columns) every RESORT evaluations, when the box changes (a barostat), or when OpenMM reorders its atoms (when energy
+// is asked for, it runs directly with overflow cap 0 since the overflow path computes forces only); the forces added into OpenMM's 64-bit fixed-point buffer.
 #include "OmmForce.h"
 #include "OmmIntegrator.h"
 #include <set>
@@ -86,7 +86,7 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
-    // chosen to stay under it (accuracyFor, below)
+    // chosen to stay under it (accuracyFor, above)
     // (below what omm can reach: OpenMM's own kernel computes it - OmmNonbondedForceImpl::initialize)
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
     useSwitching = src.getUseSwitchingFunction(); switchingDistance = src.getSwitchingDistance();
@@ -162,7 +162,7 @@ struct OmmNextIn { double4* outD = nullptr;   // (the engine in double: its doub
 // ...and the forces taken by it where they are: an atom's slot (slotOf) and the slots' forces
 struct OmmSlotForces { const float4* fslot = nullptr; const int* slotOf = nullptr; };
 struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
-                 std::function<bool()> wantsDirect;
+                 std::function<bool()> wantsDirect;   // (true: the force wants to be called directly before more graphed steps)
                  // a barostat's move on the device (OmmBarostat.cuh; set by omm's integrator around the step it captures):
                  // run between the engine's forces - evaluated with their energy, the list rebuilt first - and their way
                  // out. baroOk: this force's engine can take one; boxMoved: the box a graph's moves left, for the host's
@@ -180,7 +180,7 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
                  // overflow cap were all left out; setList takes new ones (the list rebuilt at the force's next call)
                  std::function<void(ContextImpl&)> listOnly;   // (the list rebuilt for the context as it is, no forces: executeIn)
-                 std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };   // (true: the force wants to be called directly before more graphed steps)
+                 std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0;
                    int paramGeneration = 0;   // (moved when an omm force's parameters on the device change, or its engine is built again: the integrator's own copies - omm-md's loop's exception terms - are read again)
                    // a barostat's move and the step after it (OmmBarostat.cuh, OmmIntegrator.cuh): OpenMM's barostat asks for
@@ -486,7 +486,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (prm.allPairs) cap = 0;
     if (internalBox) {
         // the internal box: each width the atoms' extent and half again, the cutoff and 2 nm (at least twice the cutoff and
-        // skin, the list's own bound) - the columns as many as fit the sort key's 4096 at 0.45 nm or wider
+        // skin, the list's own bound) - at most 60 x 60 columns (3600 <= the sort key's 65536) at 0.45 nm or wider
         double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
         for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], hs.pos[3 * i + k]); hi[k] = std::max(hi[k], hs.pos[3 * i + k]); }
         for (int k = 0; k < 3; k++) hs.box[k] = std::max(1.5 * (hi[k] - lo[k]) + force->cutoff + 2.0, 2 * (force->cutoff + std::max(prm.skin, prm.skinH)) + 0.2);
@@ -682,7 +682,7 @@ bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
 // the tolerance omm holds the forces to: the NonbondedForce's - or, with its PME parameters given (setPMEParameters),
 // the accuracy they imply, by OpenMM's own rules inverted (alpha = sqrt(-ln(2 tol)) / rc, a grid of 2 alpha L / (3
 // tol^(1/5)) points an axis: NonbondedForceImpl::calcPMEParameters) - the coarser of the two; omm's split is its own,
-// so the parameters say how accurate, not how. Past omm's reach (1e-4), refused, as the tolerance is
+// so the parameters say how accurate, not how. Past omm's reach (1e-7), OpenMM's kernel takes it at setup (or refused if a box squeeze crosses it)
 // the accuracy a force asks for: its tolerance, or its given PME parameters' (OpenMM's rules inverted, the coarser of the
 // two parts) - in a box of these widths
 static double impliedTolerance(const OmmNonbondedForce& f, const double* box) {
@@ -968,8 +968,8 @@ public:
         throw OpenMMException("omm: no kernel " + name + " on the " + platform.getName() + " platform");
     }
 };
-// serialized as the NonbondedForce it stands for, under its own type, with omm's settings beside: so Python makes one by
-// serializing a NonbondedForce and renaming its type (omm_openmm.py), with no wrapper build
+// serialized as the NonbondedForce it stands for, under its own type, with omm's settings beside: Python constructs one
+// via a tiny XML node carrying the NonbondedForce's address (ommFrom in omm_openmm.py), with no wrapper build
 class OmmNonbondedForceProxy : public SerializationProxy {
 public:
     OmmNonbondedForceProxy() : SerializationProxy("OmmNonbondedForce") {}
