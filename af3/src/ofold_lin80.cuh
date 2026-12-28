@@ -1,7 +1,7 @@
 // ofold_lin80.cuh - Ampere+ (sm_80+) Dense Linear Crusher & INT8 IMMA Engine for OFold (--model=ofold).
 //
 // Five independent opt-in compile-time flags (all default OFF, zero env-var lookups):
-//   1. -DLF_OFOLD_LIN80=1         : Exact-grade 16-bit Dense Linear (TF32-split router GEMM, cublasLt s16816,
+//   1. -DLF_OFOLD_LIN80=1         : 16-bit Dense Linear (cublasLt s16816,
 //                                   FP16 OPM/PWA, 2x/4x weight concat, folded AdaLN, batched diffusion gates).
 //   2. -DLF_OFOLD_LIN80_I8=1      : Native sm_80 INT8 IMMA Engine V1 (per-channel weight cache, dynamic per-row
 //                                   quantizer, fused mma.sync.m16n8k32 IMMA GEMM, cublasLt INT8 fallback).
@@ -9,6 +9,9 @@
 //   4. -DLF_OFOLD_LIN80_I8_V3=1   : Wave-4 8-warp double-occupancy INT8 IMMA V3 (fi64Fast, half-warp K=128 quantizer).
 //   5. -DLF_OFOLD_TRIMULT80_I8=1  : Wave-4 BF16-safe sm_80 INT8 IMMA TriangleMultiplication contraction
 //                                   (post-FP16 bit-exact abs-max triGatePerm8I8 + BF16 intermediate u).
+//
+// With LF_OFOLD_LIN80, set LF_OFOLD_LIN80_ROUTER=1 to also try the
+// three-term TF32 approximation for router logits (off by default).
 //
 // Portability & Hygiene:
 //   - All sm_80 PTX guarded by __CUDA_ARCH__ >= 800 + runtime cudaFuncGetAttributes ptxVersion >= 80 probe.
@@ -18,6 +21,9 @@
 
 #ifndef LF_OFOLD_LIN80
 #define LF_OFOLD_LIN80 0
+#endif
+#ifndef LF_OFOLD_LIN80_ROUTER
+#define LF_OFOLD_LIN80_ROUTER 0
 #endif
 #ifndef LF_OFOLD_LIN80_I8
 #define LF_OFOLD_LIN80_I8 0
@@ -176,10 +182,10 @@ OL80_DEV void splitTf32(float, uint32_t& hi, uint32_t& lo) { hi = lo = 0u; }
 OL80_DEV void mmaTf32(float (&c)[4], const uint32_t (&)[4], uint32_t, uint32_t) { c[0] = 0.f; __trap(); }
 #endif
 
-// ---------------------------------------------------------------- 1. Exact 2-term TF32-split Router GEMM (sm_80+)
+// ---------------------------------------------------------------- 1. Three-term TF32-split Router GEMM (sm_80+)
 // Computes Y[rows, 64] = X[rows, C] * W[64, C]^T with ~22-bit mantissa accuracy (relRMS ~2e-7 vs FP32 pedantic)
 // via 3-term mma.sync.m16n8k8.tf32: (a_hi * b_hi) + (a_hi * b_lo) + (a_lo * b_hi).
-// Eliminates ampere_sgemm_32x128_tn & ampere_sgemm_32x32_sliced1x4_tn in gemmF32 with zero router flips.
+// Omitting a_lo * b_lo can change the order of near-tied router scores.
 template <int BM, int BN, int WM, int WN>
 __global__ void __launch_bounds__(WM * WN * 32, 4)
 routerGemm80K(const float* __restrict__ X, const float* __restrict__ W, float* __restrict__ Y,
@@ -3373,7 +3379,7 @@ inline bool tryGemm16LtS16816(const half* X, const half* Wt, void* Y, bool halfO
 // Exact 2-term TF32-split router GEMM dispatch for gemmF32 on datacenter full-rate TF32 GPUs (cc == 80 || cc >= 90,
 // where TF32 TC is >= 8x FP32 SIMT; consumer sm_86/sm_89 have half-rate 2x TF32 TC so FP32 SIMT stays faster there).
 inline bool tryRouterGemm80(const float* X, const float* Wt, float* Y, size_t rows, int in, int out) {
-  if (out != 64 || in < 64 || (in & 15) != 0 || rows < 1000 || rows > (size_t)INT_MAX) return false;
+  if (out != 64 || in < 64 || (in & 15) != 0 || rows < 1000 || rows > 65535u * 64u) return false;
   if ((((uintptr_t)X | (uintptr_t)Wt) & 15u) != 0 || (((uintptr_t)Y) & 7u) != 0) return false;
   int cc = 0;
   if (!ready80(nullptr, &cc)) return false;

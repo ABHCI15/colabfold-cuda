@@ -455,10 +455,10 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
   if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
 #endif
 }
-// the router's logits: float32 on every path (routing near-ties are what a narrower product would move)
+// Use pedantic FP32 for router logits unless the split TF32 experiment is enabled.
 inline void gemmF32(const float* X, const float* Wt, float* Y, size_t rows, int in, int out) {
   if (!rows || !out) return;
-#if LF_OFOLD_LIN80
+#if LF_OFOLD_LIN80 && LF_OFOLD_LIN80_ROUTER
   if (!EXACT && lin80::tryRouterGemm80(X, Wt, Y, rows, in, out)) return;
 #endif
   const float one = 1.f, zero_ = 0.f;
