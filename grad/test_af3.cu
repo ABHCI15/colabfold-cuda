@@ -82,7 +82,7 @@ static int msaParity(int blk, int n, const std::string& family, const std::strin
   GK(cudaMalloc(&t.pair, nn * Cz * 4)); GK(cudaMalloc(&t.msa, rows * Cm * 4));
   GK(cudaMemcpy(t.pair, pair, nn * Cz * 4, cudaMemcpyDeviceToDevice)); GK(cudaMemcpy(t.msa, msa, rows * Cm * 4, cudaMemcpyDeviceToDevice));
   t.pairMask = dPm; t.seqMask = dSeq; t.msaMask = dMm;
-  msaBlock<float>(t, blk);
+  msaBlock<float>(t, blk, false);
   CK(cudaStreamSynchronize(STREAM));
   auto ourP = g::host(po, nn * Cz), refP = g::host(t.pair, nn * Cz), ourM = g::host(mo, rows * Cm), refM = g::host(t.msa, rows * Cm);
   std::vector<float> a, r, a2, r2;
