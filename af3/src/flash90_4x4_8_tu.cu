@@ -5,7 +5,9 @@
 // TEST-ONLY build: --define=LF_FL8_ONLY=1 keeps the gated wide family (Mol-1, OpenDDE, ...), 2 the ungated one (OpenBind-0), 3 both;
 // every other streamRows8_4x4K and every streamRows16_4x4K body is __trap(). The unit compiles in minutes. Never time or ship it.
 #include <cstdio>
+#ifndef FL8_4X4_LAST   // (once, not again from each tail unit)
 static const int lfFl8OnlyWarn_ = (std::fprintf(stderr, "WARNING: built with --define=LF_FL8_ONLY=%d: test build, most attention kernels trap; do not time it\n", (int)(LF_FL8_ONLY)), 0);
+#endif
 #endif
 namespace fl90 {
 // The last fragment's codes of a row are kept in their registers until its product is done by folding their top bit into the
