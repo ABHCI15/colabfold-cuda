@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
   const bool elect = wiw == 0 && lane == 0;
   const unsigned n = (unsigned)p.n;
   const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
-  const float invQ = inv * (p.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f;
+  const float invQ = inv * (p.qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f)), invK = inv * (LF_QK_BALANCE ? 0.5f : 4.f), invG = inv * 16.f;
   const float invV = PACK ? inv * 0.0625f : K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
   uint32_t w = 0;

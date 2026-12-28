@@ -8,6 +8,9 @@
 //   - EDGE mode (1 <= n % 64 <= 16, e.g. 261 tail=5, 522 tail=10): packs 4 consecutive rows of the short tail into one 64-row tile
 //     ({64, 16, 4} loads/pair store, 4x {128, 1, 16}/{64, 1, 16} transposed qkvgOut stores), cutting 261-tok tiles 1305 -> 1110 (-15%).
 #pragma once
+#ifndef LF_QK_BALANCE
+#define LF_QK_BALANCE 0
+#endif
 
 struct FuseGin {
   bool want = false, done = false, swapBias = false, k8 = false, q8 = false, q16Pre = false;
@@ -427,7 +430,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   float4* sQkvSB = reinterpret_cast<float4*>(smem + (SEP_X ? LayGGE8R3::QKV_SB_O : LayGGE8::QKV_SB_O));
   if constexpr (HAS_SB) {
     if (tid < 64) {
-      const float qm = p.q8s, km = 4.f, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
+      constexpr float km = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
+      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
       const float2 qs = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + tid);
       const float2 qb = __ldg(reinterpret_cast<const float2*>(p.e8Bi) + tid);
       sQkvSB[tid] = make_float4(qs.x * qm, qs.y * qm, qb.x * qm, qb.y * qm);
@@ -1509,7 +1513,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if constexpr (QKV_E8) {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const float4 sb = loadQkvSB(1, nb, 4.f);
+                const float4 sb = loadQkvSB(1, nb, (LF_QK_BALANCE && Q8) ? 0.5f : 4.f);
                 uint16_t e0, e1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e0) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e1) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
@@ -1519,7 +1523,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + (rl + 8) * 32u + off) = e1;
               }
             } else if constexpr (HACC) {
-              const __half2 scH2 = __float2half2_rn(4.f);
+              const __half2 scH2 = __float2half2_rn((LF_QK_BALANCE && Q8) ? 0.5f : 4.f);
               const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
@@ -1536,8 +1540,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             } else {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const __nv_fp8x2_e4m3 e0(make_float2(4.f * acc[4 * nb],     4.f * acc[4 * nb + 1])),
-                                      e1(make_float2(4.f * acc[4 * nb + 2], 4.f * acc[4 * nb + 3]));
+                constexpr float k8s = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
+                const __nv_fp8x2_e4m3 e0(make_float2(k8s * acc[4 * nb],     k8s * acc[4 * nb + 1])),
+                                      e1(make_float2(k8s * acc[4 * nb + 2], k8s * acc[4 * nb + 3]));
                 const uint32_t hh = (uint32_t)(nb >> 2);
                 const uint32_t off = ((((uint32_t)((nb >> 1) & 1)) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
                 *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + rl * 32u + off)       = *reinterpret_cast<const uint16_t*>(&e0);
@@ -1562,7 +1567,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const bool pkQ = PACKED && (blk == 0) && p.qPk;
         const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
         if constexpr (QKV_E8) {
-          const float m8 = blk ? 4.f : p.q8s;
+          const float m8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             const float4 sb = loadQkvSB(blk, nb, m8);
@@ -1575,7 +1580,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else if constexpr (HACC) {
-          const float sc8 = blk ? 4.f : p.q8s;
+          const float sc8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
           const __half2 scH2 = __float2half2_rn(sc8);
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
 #pragma unroll
@@ -1591,7 +1596,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else {
-          const float sc8 = blk ? 4.f : p.q8s;
+          const float sc8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
@@ -2191,7 +2196,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias;
-    p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    p.q8s = q8 ? ((LF_QK_BALANCE ? 2.0f : 0.25f) * FUSE_GIN.qs) : 0.f;
     const bool q16Pre = !k8 && FUSE_GIN.qs > 0.f && fl90::q16PreWant(n, 4, 32, false);
     FUSE_GIN.q16Pre = q16Pre;
     p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;

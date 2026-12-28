@@ -4,6 +4,9 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#ifndef LF_QK_BALANCE
+#define LF_QK_BALANCE 0
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -600,7 +603,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Param
   const bool elect = wiw == 0 && lane == 0;
   const unsigned n = (unsigned)p.n;
   const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
-  const float invQ = inv * (p.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f;
+  const float invQ = inv * (p.qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f)), invK = inv * (LF_QK_BALANCE ? 0.5f : 4.f), invG = inv * 16.f;
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
   uint32_t w = 0, eb = 0, ordStep = 0;
 
@@ -971,7 +974,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
   const bool elect = wiw == 0 && lane == 0;
   const unsigned n = (unsigned)p.n;
   const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
-  const float invQ = inv * (p.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f;
+  const float invQ = inv * (p.qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f)), invK = inv * (LF_QK_BALANCE ? 0.5f : 4.f), invG = inv * 16.f;
   const float invV = PACK ? inv * 0.0625f : K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
   uint32_t w = 0, eb = 0, ordStep = 0;

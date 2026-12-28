@@ -5,6 +5,9 @@
 // lie), the whole weight resident in shared memory (K-major, 128 KB, loaded once by TMA), four wgmma products of 128 columns a
 // tile (m64n128k16, both operands in shared memory), each staged and stored as whole 16-byte pieces.
 #pragma once
+#ifndef LF_QK_BALANCE
+#define LF_QK_BALANCE 0
+#endif
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <utility>
@@ -234,7 +237,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
         const bool gate = p.qb && blk == 3;
         const int rl = 16 * wiw + g;
         if (K8 && (blk == 1 || (Q8 && blk == 0))) {
-          const float sc8 = blk ? 4.f : p.q8s;
+          const float sc8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
           const uint32_t sw = (uint32_t)(rl & 7);
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -368,7 +371,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
       static LF_TLS bool attr8 = false;
       if (!attr8) { CK(cudaFuncSetAttribute((gin90K<2, 3, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<2, 3, true>::SMEM)); attr8 = true; }
       if (fl90::GATE_OUT.qs > 0.f) {       // (the caller's attention scale: the queries e4m3 too)
-        p.q8s = 0.25f * fl90::GATE_OUT.qs; fl90::GATE_OUT.q8 = true;
+        p.q8s = (LF_QK_BALANCE ? 2.0f : 0.25f) * fl90::GATE_OUT.qs; fl90::GATE_OUT.q8 = true;
         using LQ = Lay<2, 3, true, true>;
         static LF_TLS bool attrq = false;
         if (!attrq) { CK(cudaFuncSetAttribute((gin90K<2, 3, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LQ::SMEM)); attrq = true; }

@@ -6,6 +6,9 @@
 // products against the resident weight, the gate and the residual formed in the pair tile and stored by TMA.
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
+#ifndef LF_QK_BALANCE
+#define LF_QK_BALANCE 0
+#endif
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
@@ -1084,7 +1087,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       *reinterpret_cast<uint4*>(dst + swz(r1, (uint32_t)(c16 * 16))) = v;
     }
     if (tid < 64) {
-      const float qm = p.q8s, km = 4.f, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
+      constexpr float km = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
+      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
       const float2 qs = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + tid);
       const float2 qb = __ldg(reinterpret_cast<const float2*>(p.e8Bi) + tid);
       sQkvSB[tid] = make_float4(qs.x * qm, qs.y * qm, qb.x * qm, qb.y * qm);
@@ -1741,7 +1745,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                 *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + (rl + 8) * 32u + off) = e1;
               }
             } else if constexpr (EPI_H) {
-              const __half2 scH2 = __float2half2_rn(4.f);
+              const __half2 scH2 = __float2half2_rn((LF_QK_BALANCE && Q8) ? 0.5f : 4.f);
               const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
@@ -1758,7 +1762,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             } else {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const __nv_fp8x2_e4m3 e0(make_float2(4.f * acc[4 * nb], 4.f * acc[4 * nb + 1])), e1(make_float2(4.f * acc[4 * nb + 2], 4.f * acc[4 * nb + 3]));
+                constexpr float k8s = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
+                const __nv_fp8x2_e4m3 e0(make_float2(k8s * acc[4 * nb], k8s * acc[4 * nb + 1])), e1(make_float2(k8s * acc[4 * nb + 2], k8s * acc[4 * nb + 3]));
                 const uint32_t hh = (uint32_t)(nb >> 2);
                 const uint32_t off = ((((uint32_t)((nb >> 1) & 1)) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
                 *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + rl * 32u + off)       = *reinterpret_cast<const uint16_t*>(&e0);
@@ -1796,7 +1801,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else if constexpr (EPI_H) {
-          const float sc8 = blk ? 4.f : p.q8s;
+          const float sc8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
           const __half2 scH2 = __float2half2_rn(sc8);
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
 #pragma unroll
@@ -1812,7 +1817,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else {
-          const float sc8 = blk ? 4.f : p.q8s;
+          const float sc8 = blk ? ((LF_QK_BALANCE && Q8) ? 0.5f : 4.f) : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
@@ -2433,7 +2438,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
-  p.q8s = 0.25f * FUSE_GIN.qs;
+  p.q8s = (LF_QK_BALANCE ? 2.0f : 0.25f) * FUSE_GIN.qs;
   const bool q16Pre = !FUSE_GIN.k8 && FUSE_GIN.qs > 0.f && fl90::q16PreWant(L, FUSE_GIN.heads, 32, false);
   FUSE_GIN.q16Pre = q16Pre;
   p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;
