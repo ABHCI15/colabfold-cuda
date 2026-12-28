@@ -36,6 +36,7 @@
 //   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
+#include "pxproject.cuh"
 
 namespace lf::force {
 
@@ -132,12 +133,18 @@ struct ModelGuidance {
   int connInterval, chiralInterval, stereoInterval, vdwInterval;
   bool vdwVina;        // Protenix's Vina energy rather than Boltz's flat bottom
   bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
+  bool chiralProject;  // chirality enforced by projection (protenix2) rather than by gradient
+  // Add new fields HERE, at the end, and at the end of both initialisers below. Adding this one in
+  // the middle while appending its value swapped vdwScheduled and chiralProject in both rows: Boltz
+  // silently ran the projection and lost its steric schedule, and only a print of what the
+  // projection did caught it.
 };
 
+//                  conn w/buf          chiral w/buf     stereo w/buf     vdw w/buf  intervals    vina  sched  project
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
-    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1, 1, 1, 5, false, true};
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1, 1, 1, 5, false, true,  false};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
-    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 1, 1, 1, 1, true,  false};
+    0.15, 2.0,                  0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 1, 1, 1, 1, true,  false, true};
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
@@ -467,9 +474,54 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   CK(cudaStreamSynchronize(STREAM));
 
   std::vector<double> upd(n3), grad(n3), E(np), dE(np), negExp(np), soft(np), unit(np * 3), Z, F;
+
+  // protenix2 enforces chirality by projection, not by gradient, and its preset gives the gradient
+  // weight 0 - so for that model this IS the term, and without it the centres are not held at all.
+  // engine.py projects x0 BEFORE the gradient refinement, so this runs outside the iteration loop.
+  std::vector<int> chainOf;
+  std::vector<double> pOrient, px, pdelta;
+  if (guide().chiralProject && ch.any) {
+    const int dense = (int)M.meta("batch.dense");
+    const int* asym = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+    if (asym && dense > 0) {
+      chainOf.assign(atoms, 0);
+      for (size_t a = 0; a < atoms; ++a) chainOf[a] = asym[a / (size_t)dense];
+      pOrient.assign(ch.sign.begin(), ch.sign.end());
+      px.assign(n3, 0.0);
+      pdelta.assign(n3, 0.0);
+    }
+  }
+
   for (int s = 0; s < ns; ++s) {
     float* x = host.data() + (size_t)s * n3;
     std::fill(upd.begin(), upd.end(), 0.0);
+
+    if (!chainOf.empty()) {
+      for (size_t k = 0; k < n3; ++k) px[k] = (double)x[k];
+      std::fill(pdelta.begin(), pdelta.end(), 0.0);
+      const int before = lf::pxproject::countViolated(px.data(), ch.q.data(), pOrient.data(),
+                                                      pOrient.size(), guide().chiralBuffer);
+      lf::pxproject::projectChiralityPasses(px.data(), atoms, ch.q.data(), pOrient.data(),
+                                            pOrient.size(), chainOf.data(), guide().chiralBuffer,
+                                            pdelta.data());
+      double moved = 0.0;
+      for (size_t k = 0; k < n3; ++k) moved = std::fmax(moved, std::fabs(pdelta[k]));
+      for (size_t k = 0; k < n3; ++k) px[k] += pdelta[k];
+      // Count again at the moved coordinates. The solver's own return is the count at the START of
+      // its last pass, before that pass corrected anything, so reporting it overstates what is left.
+      const int after = lf::pxproject::countViolated(px.data(), ch.q.data(), pOrient.data(),
+                                                     pOrient.size(), guide().chiralBuffer);
+      for (size_t k = 0; k < n3; ++k) x[k] = (float)px[k];
+      static int said = 0;
+      if (said < 1) {
+        ++said;
+        std::fprintf(stderr,
+                     "[guide] chirality projection: %zu centre(s), %d violated before and %d after "
+                     "%d passes, largest atom move %.4f A\n",
+                     pOrient.size(), before, after, 2 * 10, moved);
+      }
+    }
+
     for (int it = 0; it < GD_STEPS; ++it) {
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
       const bool connIt = c.any && (it % guide().connInterval) == 0;
