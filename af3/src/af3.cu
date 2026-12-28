@@ -1322,11 +1322,8 @@ static int foldMain(int argc, char** argv) {
 #if LF_GLU256_80
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
-        cudaGraph_t g;
         pdlClearPack();
-        CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-        recyclePass();
-        CK(cudaStreamEndCapture(STREAM, &g));
+        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
         const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
@@ -2455,6 +2452,7 @@ static int foldMain(int argc, char** argv) {
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
+      const bool savedTf32 = F32_TF32;
       int code = 1;
       try { code = affinityChain.empty() ? runInput(0) : foldWithAffinity(); }
       catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
@@ -2462,23 +2460,91 @@ static int foldMain(int argc, char** argv) {
       CK(cudaDeviceSynchronize());
       if (code) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+        fl90::resetJobPvHacc();
+        fl90::PV_HACC_HOLD = false;
+        FRAME_HOOK = nullptr;
         // A throw inside a pair update skips the normal resets. A later template
         // stack reads its float pair before the trunk sets PAIR16 again.
         PAIR16 = TIGHT_STACK = RESIDUAL_UNTRANSPOSED = false;
         RESIDUAL_INTO = nullptr;
+        F32_TF32 = savedTf32; LEVER_FLOOR = 0; DEEP_MSA_FLOOR = 0;
+        PAIR_CHUNK_SINK = nullptr; PAIR_MEGA_SKIP = false;
+        ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+        PN16_GIVEN = nullptr; ATOM_S0 = ATOM_S1 = 0;
+#if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
+        ATOM_BYTE_OVF = nullptr; ATOM_BYTE_QUERIES = 0;
+#endif
+#if LF_ATOM12_FQ && defined(LF_AF3_MAIN_TU)
+        ATOM12_FQ_ACTIVE = false;
+#endif
+        HF3_CONF_POSITIONS = nullptr; HF3_CONF_AUGMENT = nullptr;
+        DIFF_EXTRA_BIAS = nullptr;
+        DIFF_BIAS_E8_ROWS5 = false;
+        SWIGLU_E8 = 0.f;
+        MSA_OT_PRE.clear(); MSA_OT_DONE = false;
+        CONF_DEFER = nullptr; CONF_PLDDT_DEV = nullptr; CONF_REUSE = false; CONF_HELD = false;
         GRID_JOIN = {};
         GRID_Q8 = {};
         fl90::GATE_OUT = {};
         // Packed attention inputs normally live from their writer to the next reader.
         // A failed job can skip that reader, then unload its weights and buffers.
         fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr;
+        fl90::V8T_L = fl90::V8T_T = fl90::KV16_L = fl90::KV16_T = 0;
         fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr;
         fl90::Q_PACKED = false; fl90::Q_BYTES = false;
+#if LF_Q16_BYTES
+        tri90::Q8_WRITTEN = false;
+#endif
+        FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+        diffattn80::CUR_BIAS8 = nullptr;
+        diffattn80::CUR_BIAS8_SC = nullptr;
+        diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+        FG2R48_BIAS_E8 = false;
+        FG2R48_BIAS_E8_RAN = false;
+#endif
+        tk90::TOK90_BIASPRE = false; tk90::TOK90_E8 = 0.f; tk90::TOK90_RAN = false;
+        tk90::TOK90_V512 = false; tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+        tk90::TOK90_VT8_RAN = false; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
+        DT_PHASE = 0; DT_FORK = false; DT_FORK_PLAN = false;
+        DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false; DEC_FUSE_LN = {};
+        DT_PRE_ON = false; DT_PRE_GN = nullptr; DT_PRE_GR = nullptr;
+        DT_DEFER_LAST = false; DT_LAST_RES = {};
+        ADALN_E8 = 0.f; ADALN_E8B = 0.f;
+        ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
+        ADALN_MX = {}; ADALN_ACT_F16 = false; ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
+#if LF_ADA_MX2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        adamx2_12::ADALN_MX2 = {};
+#endif
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr;
+        ADALN_I8_DONE = false; ADALN_I8_DUAL_OUT = false;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+        DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
+#endif
+#if LF_DIFF_OPTA12
+        TCACHE.optA12On = false;
+        TCACHE.optA12Persist = nullptr;
+#endif
+#if LF_DIFF_BG80
+        TCACHE.diffBg80On = false; TCACHE.diffBg80Used = false;
+        TCACHE.diffBg80Persist = nullptr; TCACHE.diffBg80Step = nullptr;
+        TCACHE.diffBg80Ovf = nullptr; TCACHE.diffBg80MaxRows = 0; TCACHE.diffBg80MinRows = 0;
+#endif
+#if LF_DIFF_BG80_V4
+        TCACHE.diffBg80V4On = false; TCACHE.diffBg80V4Used = false;
+        TCACHE.diffBg80V4Persist = nullptr; TCACHE.diffBg80V4Step = nullptr;
+        TCACHE.diffBg80V4Ovf = nullptr; TCACHE.diffBg80V4MaxRows = 0; TCACHE.diffBg80V4MinRows = 0;
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         pair_mla::endBlock();  // Templates and MSA can run before the next beginBlock.
 #endif
 #if LF_GATE_OUT_SM12
         go12::GATE_OUT12 = {};
+#endif
+#if LF_ADA384 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+        ada384::loopStart();
 #endif
         TRANS_HEADS = {};
         TRI_PROD8.end();
@@ -2500,8 +2566,11 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_TIN8 = {};
         tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
+        toutw90::WIDE_T2_E8_PTR = nullptr;
         tin90::LNH = {};
-        ST_PENDING = ST_FORK = false;
+        SLOT_CAPTURED.clear();
+        ST_PENDING = ST_FORK = ST_EAGER_LOOP = false;
+        pdlClearPack();
         SCRATCH_NS = nullptr;
         NS = 1; affinityFirstX.clear();
       }
