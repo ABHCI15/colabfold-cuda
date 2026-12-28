@@ -276,6 +276,13 @@ inline int jobProcessFlag(const std::string& f) {
 // started at): 0 not one, 1 taken (it changes nothing), -1 refused (said why). A job cannot switch the path: the
 // weights and every buffer are laid out for it.
 inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  // Check the server's precision before the per-card FP8 default or a
+  // redundant --fp8 on its command line can answer for an FP32 server.
+  if (f32 && f == "--fp8") {
+    fprintf(stderr, "--fp8: this server runs in --f32 mode. Start one with --fp8 and without --f32 for this fold\n");
+    return -1;
+  }
+  if (f32 && f == "--no-fp8") return 1;
   if (int p = jobProcessFlag(f)) return p;
   if (f == "--fast") { noteFastRetired(); return 1; }
   if (isApproxFlag(f.c_str())) {
