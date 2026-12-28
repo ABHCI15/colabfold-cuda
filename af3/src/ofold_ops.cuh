@@ -10,6 +10,13 @@
 #include <type_traits>
 
 namespace ofo {
+#ifndef LF_OFOLD_GRAPH
+#define LF_OFOLD_GRAPH 0
+#endif
+#ifndef LF_OFOLD_FUSE_ELEM
+#define LF_OFOLD_FUSE_ELEM 0
+#endif
+
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
 inline LF_TLS std::vector<void*> FOLD_OWNED;
@@ -19,7 +26,168 @@ inline void freeOwned(void* p) {   // one of them early, once nothing after read
   if (!p) return;
   for (auto it = FOLD_OWNED.begin(); it != FOLD_OWNED.end(); ++it) if (*it == p) { FOLD_OWNED.erase(it); CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(p)); return; }
 }
-inline void freeFoldOwned() { CK(cudaDeviceSynchronize()); for (void* p : FOLD_OWNED) CK(cudaFree(p)); FOLD_OWNED.clear(); }
+#if LF_OFOLD_GRAPH
+// Persistent free-list arena for ofo::tmp()/ofo::fr(): eliminates per-step cudaMallocAsync/cudaFreeAsync and keeps
+// deterministic device addresses across CUDA Graph capture & replay. Handles arbitrary non-LIFO fr() order via
+// sorted interval coalescing, and invokes ARENA_RELEASE_HOOKS before freeing any slab so cached graphs never dangle.
+struct ArenaCaptureMiss {};
+inline LF_TLS std::vector<std::function<void()>> ARENA_RELEASE_HOOKS;
+struct TempArena {
+  struct Slab { char* base; size_t size; };
+  struct Block { char* ptr; size_t size; int slab; };
+  struct Live { void* ptr; size_t size; int slab; };
+  std::vector<Slab> slabs;
+  std::vector<Block> freeList;
+  std::vector<Live> live;
+  uint64_t epoch = 1;
+  size_t totalBytes = 0;
+  bool forgetHooked = false;
+
+  void notifyRelease() {
+    for (auto& fn : ARENA_RELEASE_HOOKS) fn();
+    ++epoch;
+  }
+  void ensureForgetHook();
+  void* alloc(size_t bytes) {
+    if (bytes > SIZE_MAX - 255u) lfFailJob("ofold: temporary allocation size overflow");
+    const size_t need = (std::max<size_t>(bytes, 1) + 255u) & ~size_t(255u);
+    size_t best = freeList.size();
+    for (size_t i = 0; i < freeList.size(); ++i) {
+      if (freeList[i].size >= need && (best == freeList.size() || freeList[i].size < freeList[best].size)) best = i;
+    }
+    if (best != freeList.size()) {
+      Block b = freeList[best];
+      if (b.size == need) freeList.erase(freeList.begin() + (ptrdiff_t)best);
+      else { freeList[best].ptr += need; freeList[best].size -= need; }
+      live.push_back({b.ptr, need, b.slab});
+      return b.ptr;
+    }
+    if (capturingNow()) {
+      throw ArenaCaptureMiss{};
+    }
+    ensureForgetHook();
+    constexpr size_t MIN_SLAB = (size_t)64 << 20;
+    constexpr size_t GROW_ALIGN = (size_t)16 << 20;
+    size_t slabBytes = need >= MIN_SLAB ? ((need + GROW_ALIGN - 1) & ~(GROW_ALIGN - 1)) : MIN_SLAB;
+    char* base = nullptr;
+    cudaError_t err = devMalloc(&base, slabBytes);
+    if (err != cudaSuccess && slabBytes > need) {
+      cudaGetLastError();
+      slabBytes = need;
+      err = devMalloc(&base, slabBytes);
+    }
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      releaseIdle();
+      slabBytes = need;
+      err = devMalloc(&base, slabBytes);
+    }
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      scratchReportOOM("ofold temporary arena", need);
+      lfFailJob("ofold: out of device memory");
+    }
+    const int slabIdx = (int)slabs.size();
+    slabs.push_back({base, slabBytes});
+    totalBytes += slabBytes;
+    if (slabBytes > need) freeList.push_back({base + need, slabBytes - need, slabIdx});
+    live.push_back({base, need, slabIdx});
+    return base;
+  }
+  void rollbackLive(size_t liveMark) {
+    while (live.size() > liveMark) free(live.back().ptr);
+  }
+  void free(void* ptr) {
+    if (!ptr) return;
+    size_t idx = live.size();
+    for (size_t i = live.size(); i-- > 0;) {
+      if (live[i].ptr == ptr) { idx = i; break; }
+    }
+    if (idx == live.size()) return;
+    const Live lv = live[idx];
+    live.erase(live.begin() + (ptrdiff_t)idx);
+    Block nb{static_cast<char*>(lv.ptr), lv.size, lv.slab};
+    size_t pos = 0;
+    while (pos < freeList.size() &&
+           (freeList[pos].slab < nb.slab || (freeList[pos].slab == nb.slab && freeList[pos].ptr < nb.ptr))) ++pos;
+    if (pos > 0 && freeList[pos - 1].slab == nb.slab && freeList[pos - 1].ptr + freeList[pos - 1].size == nb.ptr) {
+      freeList[pos - 1].size += nb.size;
+      if (pos < freeList.size() && freeList[pos].slab == nb.slab &&
+          freeList[pos - 1].ptr + freeList[pos - 1].size == freeList[pos].ptr) {
+        freeList[pos - 1].size += freeList[pos].size;
+        freeList.erase(freeList.begin() + (ptrdiff_t)pos);
+      }
+    } else if (pos < freeList.size() && freeList[pos].slab == nb.slab && nb.ptr + nb.size == freeList[pos].ptr) {
+      freeList[pos].ptr = nb.ptr;
+      freeList[pos].size += nb.size;
+    } else {
+      freeList.insert(freeList.begin() + (ptrdiff_t)pos, nb);
+    }
+  }
+  void releaseIdle() {
+    if (slabs.empty() || capturingNow()) return;
+    std::vector<char> idle(slabs.size(), 0);
+    bool any = false;
+    for (const Block& b : freeList) {
+      if (b.slab >= 0 && (size_t)b.slab < slabs.size() &&
+          b.ptr == slabs[b.slab].base && b.size == slabs[b.slab].size) {
+        idle[b.slab] = 1;
+        any = true;
+      }
+    }
+    if (!any) return;
+    notifyRelease();
+    CK(cudaStreamSynchronize(STREAM));
+    std::vector<int> remap(slabs.size(), -1);
+    std::vector<Slab> kept;
+    kept.reserve(slabs.size());
+    for (size_t i = 0; i < slabs.size(); ++i) {
+      if (idle[i]) {
+        totalBytes -= slabs[i].size;
+        CK(lfFree(slabs[i].base));
+      } else {
+        remap[i] = (int)kept.size();
+        kept.push_back(slabs[i]);
+      }
+    }
+    slabs.swap(kept);
+    std::vector<Block> newFree;
+    newFree.reserve(freeList.size());
+    for (Block b : freeList) {
+      if (!idle[b.slab]) { b.slab = remap[b.slab]; newFree.push_back(b); }
+    }
+    freeList.swap(newFree);
+    for (Live& lv : live) lv.slab = remap[lv.slab];
+  }
+  void releaseAll() {
+    notifyRelease();
+    if (slabs.empty()) return;
+    if (!capturingNow()) CK(cudaDeviceSynchronize());
+    for (const Slab& s : slabs) CK(lfFree(s.base));
+    slabs.clear();
+    freeList.clear();
+    live.clear();
+    totalBytes = 0;
+  }
+};
+inline TempArena& tempArena() {
+  static LF_TLS TempArena a;
+  return a;
+}
+inline void TempArena::ensureForgetHook() {
+  if (forgetHooked) return;
+  forgetHooked = true;
+  FORGET_HOOKS.push_back([] { tempArena().releaseAll(); });
+}
+#endif
+inline void freeFoldOwned() {
+#if LF_OFOLD_GRAPH
+  tempArena().releaseAll();
+#endif
+  CK(cudaDeviceSynchronize());
+  for (void* p : FOLD_OWNED) CK(cudaFree(p));
+  FOLD_OWNED.clear();
+}
 
 
 // ---------------------------------------------------------------- weights
@@ -63,16 +231,27 @@ struct L {
   Wp opt(const std::string& n) const { return has(n) ? (*this)(n) : Wp(); }
 };
 
-// ---------------------------------------------------------------- temporaries (stream-ordered)
+// ---------------------------------------------------------------- temporaries (stream-ordered or persistent arena)
 template <class T> inline T* tmp(size_t n) {
+#if LF_OFOLD_GRAPH
+  return static_cast<T*>(tempArena().alloc(std::max<size_t>(n, 1) * sizeof(T)));
+#else
   T* p = nullptr;
   if (cudaMallocAsync(&p, std::max<size_t>(n, 1) * sizeof(T), STREAM) != cudaSuccess) {
     fprintf(stderr, "ofold: out of device memory (%.2f GB more wanted)\n", n * sizeof(T) / 1e9); lfExit(1);
   }
   return p;
+#endif
 }
 inline float* tmpf(size_t n) { return tmp<float>(n); }
-template <class T> inline void fr(T*& p) { if (p) CK(cudaFreeAsync(p, STREAM)); p = nullptr; }
+template <class T> inline void fr(T*& p) {
+#if LF_OFOLD_GRAPH
+  if (p) tempArena().free((void*)p);
+#else
+  if (p) CK(cudaFreeAsync(p, STREAM));
+#endif
+  p = nullptr;
+}
 inline void zero(void* p, size_t bytes) { CK(cudaMemsetAsync(p, 0, bytes, STREAM)); }
 inline void copyD(float* d, const float* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * 4, cudaMemcpyDeviceToDevice, STREAM)); }
 template <class T> inline void copyT(T* d, const T* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * sizeof(T), cudaMemcpyDeviceToDevice, STREAM)); }
@@ -103,6 +282,38 @@ __global__ void addBiasK(float* y, const float* b, size_t rows, int C, int ld) {
   if (t >= rows * (size_t)C) return;
   y[(t / C) * ld + t % C] += b[t % C];
 }
+#if LF_OFOLD_FUSE_ELEM
+inline bool isAligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+inline bool isAligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0; }
+__global__ void addBiasVec4K(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C4) return;
+  const int c4 = (int)(t % (size_t)C4);
+  float4 yv = reinterpret_cast<const float4*>(y)[t];
+  const float4 bv = reinterpret_cast<const float4*>(b)[c4];
+  yv.x += bv.x; yv.y += bv.y; yv.z += bv.z; yv.w += bv.w;
+  reinterpret_cast<float4*>(y)[t] = yv;
+}
+__global__ void toHalfContigVec4K(const float* __restrict__ x, half* __restrict__ y, size_t n4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float4 v = reinterpret_cast<const float4*>(x)[t];
+  const half2 a = __floats2half2_rn(v.x, v.y);
+  const half2 b = __floats2half2_rn(v.z, v.w);
+  uint2 u;
+  u.x = *reinterpret_cast<const unsigned int*>(&a);
+  u.y = *reinterpret_cast<const unsigned int*>(&b);
+  reinterpret_cast<uint2*>(y)[t] = u;
+}
+inline void addBiasDispatch(float* y, const float* b, size_t rows, int C, int ld) {
+  if (ld == C && (C & 3) == 0 && isAligned16(y) && isAligned16(b)) {
+    const int C4 = C >> 2;
+    addBiasVec4K<<<blocks(rows * (size_t)C4), 256, 0, STREAM>>>(y, b, rows, C4);
+  } else {
+    addBiasK<<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(y, b, rows, C, ld);
+  }
+}
+#endif
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, const float* bias, float beta,
                  int ldx, int ldy, int ldw) {
   if (!rows || !out) return;
@@ -117,7 +328,11 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
       CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &one, Wt, CUDA_R_32F, ldw, X + r0 * ldx, CUDA_R_32F, ldx,
                       &beta, Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
+#if LF_OFOLD_FUSE_ELEM
+  if (bias) addBiasDispatch(Y, bias, rows, out, ldy);
+#else
   if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+#endif
 }
 // the default path's GEMM: the weight's f16 mirror, X in f16 (a LayerNorm's output written so) or converted a page at a
 // time from float or bf16, float32 accumulation and output. --f32 takes the float32 weight and a float X alone
@@ -150,13 +365,29 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
     half* xh = tmp<half>(page * in);
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
+#if LF_OFOLD_FUSE_ELEM
+      if constexpr (std::is_same_v<TX, float>) {
+        if (ldx == in && ((n * (size_t)in) & 3u) == 0 && isAligned16(X + r0 * ldx) && isAligned8(xh)) {
+          toHalfContigVec4K<<<blocks((n * (size_t)in) >> 2), 256, 0, STREAM>>>(X + r0 * ldx, xh, (n * (size_t)in) >> 2);
+        } else {
+          toHalfRowsK<float><<<blocks(n * (size_t)in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+        }
+      } else {
+        toHalfRowsK<TX><<<blocks(n * (size_t)in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+      }
+#else
       toHalfRowsK<<<blocks(n * in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+#endif
       CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)n, in, &one, w.h, CUDA_R_16F, ldw, xh, CUDA_R_16F, in, &beta,
                       Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     fr(xh);
   }
+#if LF_OFOLD_FUSE_ELEM
+  if (bias) addBiasDispatch(Y, bias, rows, out, ldy);
+#else
   if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+#endif
 }
 // the router's logits: float32 on every path (routing near-ties are what a narrower product would move)
 inline void gemmF32(const float* X, const float* Wt, float* Y, size_t rows, int in, int out) {
@@ -212,11 +443,63 @@ __global__ void lnK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, i
     yr[c] = stf<TO>(t);
   }
 }
+#if LF_OFOLD_FUSE_ELEM
+// Single-read register-cached LayerNorm for OFold's warp-aligned widths (C = K * 32): preserves exact warp-stride-32
+// reduction order (0-ULP bit-exact vs lnK) while eliminating 2 of 3 global reads of x.
+template <class TI, class TO, int K>
+__global__ void lnRegK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int ldx, int ldy,
+                       const float* __restrict__ w, const float* __restrict__ b, float eps) {
+  constexpr int C = K * 32;
+  size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const TI* xr = x + r * ldx;
+  float xv[K];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const float val = ldf(xr[lane + k * 32]);
+    xv[k] = val;
+    s += val;
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const float d = xv[k] - mu;
+    v += d * d;
+  }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  TO* yr = y + r * ldy;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int c = lane + k * 32;
+    float t = (xv[k] - mu) * inv;
+    if (w) t *= w[c];
+    if (b) t += b[c];
+    yr[c] = stf<TO>(t);
+  }
+}
+inline int lnBlockThreads(size_t rows) { return rows <= 512 ? 32 : (rows <= 2048 ? 64 : 256); }
+#endif
 template <class TI, class TO>
 inline void ln(const TI* x, TO* y, size_t rows, int C, const float* w = nullptr, const float* b = nullptr,
                int ldx = 0, int ldy = 0, float eps = 1e-5f) {
   if (!rows) return;
-  lnK<<<blocks(rows * 32), 256, 0, STREAM>>>(x, y, rows, C, ldx ? ldx : C, ldy ? ldy : C, w, b, eps);
+  const int sx = ldx ? ldx : C, sy = ldy ? ldy : C;
+#if LF_OFOLD_FUSE_ELEM
+  const int bs = lnBlockThreads(rows);
+  if (C == 64) { lnRegK<TI, TO, 2><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, sx, sy, w, b, eps); return; }
+  if (C == 128) { lnRegK<TI, TO, 4><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, sx, sy, w, b, eps); return; }
+  if (C == 256) { lnRegK<TI, TO, 8><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, sx, sy, w, b, eps); return; }
+  if (C == 384) { lnRegK<TI, TO, 12><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, sx, sy, w, b, eps); return; }
+  if (C == 768) { lnRegK<TI, TO, 24><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, sx, sy, w, b, eps); return; }
+  lnK<TI, TO><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(x, y, rows, C, sx, sy, w, b, eps);
+#else
+  lnK<TI, TO><<<blocks(rows * 32), 256, 0, STREAM>>>(x, y, rows, C, sx, sy, w, b, eps);
+#endif
 }
 
 // ---------------------------------------------------------------- elementwise
@@ -231,8 +514,50 @@ __global__ void gateK(float* y, const float* a, const float* b, size_t n, int ac
   if (rowMask) v *= rowMask[t / C];
   y[t] = v;
 }
+#if LF_OFOLD_FUSE_ELEM
+__global__ void gateVec4NoMaskK(float* __restrict__ y, const float* __restrict__ a, const float* __restrict__ b,
+                                size_t n4, int act) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float4 av = reinterpret_cast<const float4*>(a)[t];
+  const float4 bv = reinterpret_cast<const float4*>(b)[t];
+  float4 out;
+  if (act == 0) {
+    out = make_float4(sigm(av.x) * bv.x, sigm(av.y) * bv.y, sigm(av.z) * bv.z, sigm(av.w) * bv.w);
+  } else if (act == 1) {
+    out = make_float4(silu(av.x) * bv.x, silu(av.y) * bv.y, silu(av.z) * bv.z, silu(av.w) * bv.w);
+  } else {
+    out = make_float4(av.x * bv.x, av.y * bv.y, av.z * bv.z, av.w * bv.w);
+  }
+  reinterpret_cast<float4*>(y)[t] = out;
+}
+__global__ void gateVec4MaskK(float* __restrict__ y, const float* __restrict__ a, const float* __restrict__ b,
+                              size_t n4, int act, const float* __restrict__ rowMask, int C4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float m = rowMask[t / (size_t)C4];
+  const float4 av = reinterpret_cast<const float4*>(a)[t];
+  const float4 bv = reinterpret_cast<const float4*>(b)[t];
+  float4 out;
+  if (act == 0) {
+    out = make_float4(sigm(av.x) * bv.x * m, sigm(av.y) * bv.y * m, sigm(av.z) * bv.z * m, sigm(av.w) * bv.w * m);
+  } else if (act == 1) {
+    out = make_float4(silu(av.x) * bv.x * m, silu(av.y) * bv.y * m, silu(av.z) * bv.z * m, silu(av.w) * bv.w * m);
+  } else {
+    out = make_float4(av.x * bv.x * m, av.y * bv.y * m, av.z * bv.z * m, av.w * bv.w * m);
+  }
+  reinterpret_cast<float4*>(y)[t] = out;
+}
+#endif
 inline void gate(float* y, const float* a, const float* b, size_t n, int act, const float* rowMask = nullptr, int C = 1) {
-  if (n) gateK<<<blocks(n), 256, 0, STREAM>>>(y, a, b, n, act, rowMask, C);
+  if (!n) return;
+#if LF_OFOLD_FUSE_ELEM
+  if ((n & 3u) == 0 && isAligned16(y) && isAligned16(a) && isAligned16(b)) {
+    if (!rowMask) { gateVec4NoMaskK<<<blocks(n >> 2), 256, 0, STREAM>>>(y, a, b, n >> 2, act); return; }
+    if ((C & 3) == 0) { gateVec4MaskK<<<blocks(n >> 2), 256, 0, STREAM>>>(y, a, b, n >> 2, act, rowMask, C >> 2); return; }
+  }
+#endif
+  gateK<<<blocks(n), 256, 0, STREAM>>>(y, a, b, n, act, rowMask, C);
 }
 // y[r, c] (+)= x[r, c] * s[r] (s may be null: 1)
 __global__ void scaleRowsK(float* y, const float* x, const float* s, size_t rows, int C, int accumulate) {
@@ -249,8 +574,45 @@ __global__ void addK(TY* y, const TX* x, size_t n, float a) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = stf<TY>(ldf(y[t]) + a * ldf(x[t]));
 }
+#if LF_OFOLD_FUSE_ELEM
+__global__ void addFloatVec4K(float* __restrict__ y, const float* __restrict__ x, size_t n4, float a) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  float4 yv = reinterpret_cast<const float4*>(y)[t];
+  const float4 xv = reinterpret_cast<const float4*>(x)[t];
+  yv.x += a * xv.x; yv.y += a * xv.y; yv.z += a * xv.z; yv.w += a * xv.w;
+  reinterpret_cast<float4*>(y)[t] = yv;
+}
+struct Bf16x4Pack { __nv_bfloat16 v[4]; };
+__global__ void addBf16FloatVec4K(__nv_bfloat16* __restrict__ y, const float* __restrict__ x, size_t n4, float a) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const uint2 yu = reinterpret_cast<const uint2*>(y)[t];
+  Bf16x4Pack p = *reinterpret_cast<const Bf16x4Pack*>(&yu);
+  const float4 xv = reinterpret_cast<const float4*>(x)[t];
+  p.v[0] = __float2bfloat16_rn(__bfloat162float(p.v[0]) + a * xv.x);
+  p.v[1] = __float2bfloat16_rn(__bfloat162float(p.v[1]) + a * xv.y);
+  p.v[2] = __float2bfloat16_rn(__bfloat162float(p.v[2]) + a * xv.z);
+  p.v[3] = __float2bfloat16_rn(__bfloat162float(p.v[3]) + a * xv.w);
+  reinterpret_cast<uint2*>(y)[t] = *reinterpret_cast<const uint2*>(&p);
+}
+#endif
 template <class TY, class TX>
-inline void add(TY* y, const TX* x, size_t n, float a = 1.f) { if (n) addK<<<blocks(n), 256, 0, STREAM>>>(y, x, n, a); }
+inline void add(TY* y, const TX* x, size_t n, float a = 1.f) {
+  if (!n) return;
+#if LF_OFOLD_FUSE_ELEM
+  if constexpr (std::is_same_v<TY, float> && std::is_same_v<TX, float>) {
+    if ((n & 3u) == 0 && isAligned16(y) && isAligned16(x)) {
+      addFloatVec4K<<<blocks(n >> 2), 256, 0, STREAM>>>(y, x, n >> 2, a); return;
+    }
+  } else if constexpr (std::is_same_v<TY, __nv_bfloat16> && std::is_same_v<TX, float>) {
+    if ((n & 3u) == 0 && isAligned8(y) && isAligned16(x)) {
+      addBf16FloatVec4K<<<blocks(n >> 2), 256, 0, STREAM>>>(y, x, n >> 2, a); return;
+    }
+  }
+#endif
+  addK<TY, TX><<<blocks(n), 256, 0, STREAM>>>(y, x, n, a);
+}
 __global__ void reluK(float* y, const float* x, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = fmaxf(x[t], 0.f);
@@ -261,7 +623,269 @@ __global__ void mulSigK(float* y, const float* g, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] *= sigm(g[t]);
 }
-inline void mulSig(float* y, const float* g, size_t n) { if (n) mulSigK<<<blocks(n), 256, 0, STREAM>>>(y, g, n); }
+#if LF_OFOLD_FUSE_ELEM
+__global__ void mulSigVec4K(float* __restrict__ y, const float* __restrict__ g, size_t n4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  float4 yv = reinterpret_cast<const float4*>(y)[t];
+  const float4 gv = reinterpret_cast<const float4*>(g)[t];
+  yv.x *= sigm(gv.x); yv.y *= sigm(gv.y); yv.z *= sigm(gv.z); yv.w *= sigm(gv.w);
+  reinterpret_cast<float4*>(y)[t] = yv;
+}
+__global__ void mulSigToHalfVec4K(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float4 ov = reinterpret_cast<const float4*>(o)[t];
+  const float4 gv = reinterpret_cast<const float4*>(g)[t];
+  const half2 a = __floats2half2_rn(ov.x * sigm(gv.x), ov.y * sigm(gv.y));
+  const half2 b = __floats2half2_rn(ov.z * sigm(gv.z), ov.w * sigm(gv.w));
+  uint2 u;
+  u.x = *reinterpret_cast<const unsigned int*>(&a);
+  u.y = *reinterpret_cast<const unsigned int*>(&b);
+  reinterpret_cast<uint2*>(y)[t] = u;
+}
+__global__ void mulSigToHalfK(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) y[t] = __float2half_rn(o[t] * sigm(g[t]));
+}
+inline void mulSigToHalf(half* y, const float* o, const float* g, size_t n) {
+  if (!n) return;
+  if ((n & 3u) == 0 && isAligned8(y) && isAligned16(o) && isAligned16(g)) {
+    mulSigToHalfVec4K<<<blocks(n >> 2), 256, 0, STREAM>>>(y, o, g, n >> 2);
+  } else {
+    mulSigToHalfK<<<blocks(n), 256, 0, STREAM>>>(y, o, g, n);
+  }
+}
+__global__ void mulSigPeriodBiasVec4K(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ g,
+                                      const float* __restrict__ bias, size_t rows, int C4, size_t gRows) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C4) return;
+  const size_t r = t / (size_t)C4;
+  const int c4 = (int)(t - r * (size_t)C4);
+  const size_t gr = (r % gRows) * (size_t)C4 + (size_t)c4;
+  float4 yv = reinterpret_cast<const float4*>(y)[t];
+  const float4 xv = reinterpret_cast<const float4*>(x)[t];
+  const float4 gv = reinterpret_cast<const float4*>(g)[gr];
+  const float4 bv = bias ? reinterpret_cast<const float4*>(bias)[c4] : make_float4(0.f, 0.f, 0.f, 0.f);
+  yv.x = __fadd_rn(yv.x, __fmul_rn(xv.x, sigm(gv.x + bv.x)));
+  yv.y = __fadd_rn(yv.y, __fmul_rn(xv.y, sigm(gv.y + bv.y)));
+  yv.z = __fadd_rn(yv.z, __fmul_rn(xv.z, sigm(gv.z + bv.z)));
+  yv.w = __fadd_rn(yv.w, __fmul_rn(xv.w, sigm(gv.w + bv.w)));
+  reinterpret_cast<float4*>(y)[t] = yv;
+}
+__global__ void mulSigPeriodBiasK(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ g,
+                                  const float* __restrict__ bias, size_t rows, int C, size_t gRows) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C) return;
+  const size_t r = t / (size_t)C;
+  const int c = (int)(t - r * (size_t)C);
+  const float gv = g[(r % gRows) * (size_t)C + c] + (bias ? bias[c] : 0.f);
+  y[t] = __fadd_rn(y[t], __fmul_rn(x[t], sigm(gv)));
+}
+inline void mulSigPeriodBias(float* y, const float* x, const float* g, const float* bias, size_t rows, int C, size_t gRows) {
+  if (!rows || !C) return;
+  if ((C & 3) == 0 && isAligned16(y) && isAligned16(x) && isAligned16(g) && (!bias || isAligned16(bias))) {
+    const int C4 = C >> 2;
+    mulSigPeriodBiasVec4K<<<blocks(rows * (size_t)C4), 256, 0, STREAM>>>(y, x, g, bias, rows, C4, gRows);
+  } else {
+    mulSigPeriodBiasK<<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(y, x, g, bias, rows, C, gRows);
+  }
+}
+// Fused LayerNorm + AdaptiveLayerNorm finish (and optional row valid mask before/after):
+// exact warp-stride-32 reduction order (0-ULP bit-exact vs maskRows + lnK + adaFinishK + maskRows + toHalfRowsK).
+template <class TO, bool MASKED, int K>
+__global__ void lnAdaFinishRegK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
+                                const float* __restrict__ ss, const float* __restrict__ sb,
+                                size_t rows, size_t cRows, float eps) {
+  constexpr int C = K * 32;
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  TO* yr = y + r * (size_t)C;
+  if constexpr (MASKED) {
+    if (valid && valid[r] == 0.f) {
+#pragma unroll
+      for (int k = 0; k < K; ++k) yr[lane + k * 32] = stf<TO>(0.f);
+      return;
+    }
+  }
+  const float* xr = x + r * (size_t)C;
+  float xv[K];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) { const float val = xr[lane + k * 32]; xv[k] = val; s += val; }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) { const float d = xv[k] - mu; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  const float* sr = ss + (r % cRows) * (size_t)(2 * C);
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int c = lane + k * 32;
+    const float xn = (xv[k] - mu) * inv;
+    yr[c] = stf<TO>(sigm(sr[c] + sb[c]) * xn + sr[C + c]);
+  }
+}
+template <class TO, bool MASKED>
+__global__ void lnAdaFinishGenK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
+                                const float* __restrict__ ss, const float* __restrict__ sb,
+                                size_t rows, int C, size_t cRows, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  TO* yr = y + r * (size_t)C;
+  if constexpr (MASKED) {
+    if (valid && valid[r] == 0.f) {
+      for (int c = lane; c < C; c += 32) yr[c] = stf<TO>(0.f);
+      return;
+    }
+  }
+  const float* xr = x + r * (size_t)C;
+  float s = 0.f;
+  for (int c = lane; c < C; c += 32) s += xr[c];
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+  for (int c = lane; c < C; c += 32) { const float d = xr[c] - mu; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  const float* sr = ss + (r % cRows) * (size_t)(2 * C);
+  for (int c = lane; c < C; c += 32) {
+    const float xn = (xr[c] - mu) * inv;
+    yr[c] = stf<TO>(sigm(sr[c] + sb[c]) * xn + sr[C + c]);
+  }
+}
+template <class TO, bool MASKED>
+inline void lnAdaFinish(TO* y, const float* x, const float* valid, const float* ss, const float* sb,
+                        size_t rows, int C, size_t cRows, float eps = 1e-5f) {
+  if (!rows) return;
+  const int bs = lnBlockThreads(rows);
+  if (C == 128) { lnAdaFinishRegK<TO, MASKED, 4><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(y, x, valid, ss, sb, rows, cRows, eps); return; }
+  if (C == 256) { lnAdaFinishRegK<TO, MASKED, 8><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(y, x, valid, ss, sb, rows, cRows, eps); return; }
+  if (C == 384) { lnAdaFinishRegK<TO, MASKED, 12><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(y, x, valid, ss, sb, rows, cRows, eps); return; }
+  if (C == 768) { lnAdaFinishRegK<TO, MASKED, 24><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(y, x, valid, ss, sb, rows, cRows, eps); return; }
+  lnAdaFinishGenK<TO, MASKED><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(y, x, valid, ss, sb, rows, C, cRows, eps);
+}
+template <int K>
+__global__ void lnAdaFinishDualRegK(float* __restrict__ yF, half* __restrict__ yH, const float* __restrict__ x,
+                                    const float* __restrict__ ss, const float* __restrict__ sb,
+                                    size_t rows, size_t cRows, float eps) {
+  constexpr int C = K * 32;
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const float* xr = x + r * (size_t)C;
+  float xv[K];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) { const float val = xr[lane + k * 32]; xv[k] = val; s += val; }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) { const float d = xv[k] - mu; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  const float* sr = ss + (r % cRows) * (size_t)(2 * C);
+  float* yrF = yF + r * (size_t)C;
+  half* yrH = yH + r * (size_t)C;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int c = lane + k * 32;
+    const float out = sigm(sr[c] + sb[c]) * ((xv[k] - mu) * inv) + sr[C + c];
+    yrF[c] = out;
+    yrH[c] = __float2half_rn(out);
+  }
+}
+__global__ void lnAdaFinishDualGenK(float* __restrict__ yF, half* __restrict__ yH, const float* __restrict__ x,
+                                    const float* __restrict__ ss, const float* __restrict__ sb,
+                                    size_t rows, int C, size_t cRows, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const float* xr = x + r * (size_t)C;
+  float s = 0.f;
+  for (int c = lane; c < C; c += 32) s += xr[c];
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+  for (int c = lane; c < C; c += 32) { const float d = xr[c] - mu; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  const float* sr = ss + (r % cRows) * (size_t)(2 * C);
+  float* yrF = yF + r * (size_t)C;
+  half* yrH = yH + r * (size_t)C;
+  for (int c = lane; c < C; c += 32) {
+    const float out = sigm(sr[c] + sb[c]) * ((xr[c] - mu) * inv) + sr[C + c];
+    yrF[c] = out;
+    yrH[c] = __float2half_rn(out);
+  }
+}
+inline void lnAdaFinishDual(float* yF, half* yH, const float* x, const float* ss, const float* sb,
+                            size_t rows, int C, size_t cRows, float eps = 1e-5f) {
+  if (!rows) return;
+  const int bs = lnBlockThreads(rows);
+  if (C == 128) { lnAdaFinishDualRegK<4><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(yF, yH, x, ss, sb, rows, cRows, eps); return; }
+  if (C == 256) { lnAdaFinishDualRegK<8><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(yF, yH, x, ss, sb, rows, cRows, eps); return; }
+  if (C == 384) { lnAdaFinishDualRegK<12><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(yF, yH, x, ss, sb, rows, cRows, eps); return; }
+  if (C == 768) { lnAdaFinishDualRegK<24><<<blocks(rows * 32, bs), bs, 0, STREAM>>>(yF, yH, x, ss, sb, rows, cRows, eps); return; }
+  lnAdaFinishDualGenK<<<blocks(rows * 32, bs), bs, 0, STREAM>>>(yF, yH, x, ss, sb, rows, C, cRows, eps);
+}
+__global__ void prepCondVec4K(const float* __restrict__ c, const float* __restrict__ valid,
+                              half* __restrict__ cH, float* __restrict__ cm, half* __restrict__ cmH,
+                              size_t rows, int C4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C4) return;
+  const size_t r = t / (size_t)C4;
+  const float4 cv = reinterpret_cast<const float4*>(c)[t];
+  const half2 h0 = __floats2half2_rn(cv.x, cv.y);
+  const half2 h1 = __floats2half2_rn(cv.z, cv.w);
+  uint2 hu;
+  hu.x = *reinterpret_cast<const unsigned int*>(&h0);
+  hu.y = *reinterpret_cast<const unsigned int*>(&h1);
+  reinterpret_cast<uint2*>(cH)[t] = hu;
+  if (!valid || valid[r] != 0.f) {
+    reinterpret_cast<float4*>(cm)[t] = cv;
+    reinterpret_cast<uint2*>(cmH)[t] = hu;
+  } else {
+    reinterpret_cast<float4*>(cm)[t] = make_float4(0.f, 0.f, 0.f, 0.f);
+    reinterpret_cast<uint2*>(cmH)[t] = make_uint2(0u, 0u);
+  }
+}
+__global__ void prepCondK(const float* __restrict__ c, const float* __restrict__ valid,
+                          half* __restrict__ cH, float* __restrict__ cm, half* __restrict__ cmH,
+                          size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C) return;
+  const size_t r = t / (size_t)C;
+  const float v = c[t];
+  const half h = __float2half_rn(v);
+  cH[t] = h;
+  if (!valid || valid[r] != 0.f) { cm[t] = v; cmH[t] = h; }
+  else { cm[t] = 0.f; cmH[t] = __float2half_rn(0.f); }
+}
+inline void prepCond(const float* c, const float* valid, half* cH, float* cm, half* cmH, size_t rows, int C) {
+  if (!rows || !C) return;
+  if ((C & 3) == 0 && isAligned16(c) && isAligned8(cH) && isAligned16(cm) && isAligned8(cmH)) {
+    const int C4 = C >> 2;
+    prepCondVec4K<<<blocks(rows * (size_t)C4), 256, 0, STREAM>>>(c, valid, cH, cm, cmH, rows, C4);
+  } else {
+    prepCondK<<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(c, valid, cH, cm, cmH, rows, C);
+  }
+}
+#endif
+inline void mulSig(float* y, const float* g, size_t n) {
+  if (!n) return;
+#if LF_OFOLD_FUSE_ELEM
+  if ((n & 3u) == 0 && isAligned16(y) && isAligned16(g)) {
+    mulSigVec4K<<<blocks(n >> 2), 256, 0, STREAM>>>(y, g, n >> 2); return;
+  }
+#endif
+  mulSigK<<<blocks(n), 256, 0, STREAM>>>(y, g, n);
+}
 // a strided copy: dst (contiguous over d0 x d1 x d2) [i0, i1, i2] = src[i0 s0 + i1 s1 + i2 s2]
 template <class TD, class TS>
 __global__ void permK(TD* dst, const TS* src, long long d1, long long d2, long long s0, long long s1, long long s2,
@@ -285,8 +909,57 @@ __global__ void gatherRowsK(float* y, const float* x, const int* idx, size_t row
   int s = idx[r];
   y[t] = s < 0 ? 0.f : x[(size_t)s * ldx + c];
 }
+#if LF_OFOLD_FUSE_ELEM
+__global__ void gatherRowsVec4K(float* __restrict__ y, const float* __restrict__ x, const int* __restrict__ idx,
+                                size_t rows, int C4) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C4) return;
+  const size_t r = t / (size_t)C4;
+  const int c4 = (int)(t - r * (size_t)C4);
+  const int s = idx[r];
+  reinterpret_cast<float4*>(y)[t] = s < 0 ? make_float4(0.f, 0.f, 0.f, 0.f)
+                                          : reinterpret_cast<const float4*>(x)[(size_t)s * (size_t)C4 + (size_t)c4];
+}
+__global__ void gatherRowsHalfVec8K(half* __restrict__ y, const half* __restrict__ x, const int* __restrict__ idx,
+                                    size_t rows, int C8) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C8) return;
+  const size_t r = t / (size_t)C8;
+  const int c8 = (int)(t - r * (size_t)C8);
+  const int s = idx[r];
+  reinterpret_cast<uint4*>(y)[t] = s < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                                         : reinterpret_cast<const uint4*>(x)[(size_t)s * (size_t)C8 + (size_t)c8];
+}
+__global__ void gatherRowsHalfK(half* __restrict__ y, const half* __restrict__ x, const int* __restrict__ idx,
+                                size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C) return;
+  const size_t r = t / (size_t)C;
+  const int c = (int)(t - r * (size_t)C);
+  const int s = idx[r];
+  y[t] = s < 0 ? __float2half_rn(0.f) : x[(size_t)s * (size_t)C + (size_t)c];
+}
+inline void gatherRowsHalf(half* y, const half* x, const int* idx, size_t rows, int C) {
+  if (!rows || !C) return;
+  if ((C & 7) == 0 && isAligned16(y) && isAligned16(x)) {
+    const int C8 = C >> 3;
+    gatherRowsHalfVec8K<<<blocks(rows * (size_t)C8), 256, 0, STREAM>>>(y, x, idx, rows, C8);
+  } else {
+    gatherRowsHalfK<<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(y, x, idx, rows, C);
+  }
+}
+#endif
 inline void gatherRows(float* y, const float* x, const int* idx, size_t rows, int C, int ldx = 0) {
-  if (rows) gatherRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, idx, rows, C, ldx ? ldx : C);
+  if (!rows) return;
+  const int sx = ldx ? ldx : C;
+#if LF_OFOLD_FUSE_ELEM
+  if (sx == C && (C & 3) == 0 && isAligned16(y) && isAligned16(x)) {
+    const int C4 = C >> 2;
+    gatherRowsVec4K<<<blocks(rows * (size_t)C4), 256, 0, STREAM>>>(y, x, idx, rows, C4);
+    return;
+  }
+#endif
+  gatherRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, idx, rows, C, sx);
 }
 // y[r] += x[idx[r]] (idx < 0: nothing)
 __global__ void addGatherK(float* y, const float* x, const int* idx, size_t rows, int C) {

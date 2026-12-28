@@ -5,6 +5,84 @@
 
 namespace ofo {
 
+#if LF_OFOLD_GRAPH
+template <class Fn>
+inline bool tryCaptureGraph(cudaGraphExec_t& outExec, Fn&& fn) {
+  const size_t liveMark = tempArena().live.size();
+  const cudaError_t beginErr = cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal);
+  if (beginErr != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  cudaGraph_t g = nullptr;
+  bool captureAborted = false;
+  try {
+    fn();
+  } catch (const ArenaCaptureMiss&) {
+    captureAborted = true;
+  } catch (...) {
+    cudaStreamEndCapture(STREAM, &g);
+    if (g) cudaGraphDestroy(g);
+    cudaGetLastError();
+    tempArena().rollbackLive(liveMark);
+    throw;
+  }
+  const cudaError_t endErr = cudaStreamEndCapture(STREAM, &g);
+  if (captureAborted || endErr != cudaSuccess || !g) {
+    if (g) cudaGraphDestroy(g);
+    cudaGetLastError();
+    tempArena().rollbackLive(liveMark);
+    return false;
+  }
+  const cudaError_t instErr = cudaGraphInstantiate(&outExec, g, 0);
+  CK(cudaGraphDestroy(g));
+  if (instErr != cudaSuccess) {
+    cudaGetLastError();
+    outExec = nullptr;
+    return false;
+  }
+  return true;
+}
+struct TrunkGraphKey {
+  const Ctx* ctx = nullptr;
+  int T = 0, Cs = 0, Cz = 0;
+  float* s = nullptr;
+  const float* sInit = nullptr;
+  void* z = nullptr;
+  const float* mask2T = nullptr;
+  bool z16 = false, exact = false;
+  uint64_t arenaEpoch = 0, memGen = 0;
+  bool operator==(const TrunkGraphKey& o) const {
+    return ctx == o.ctx && T == o.T && Cs == o.Cs && Cz == o.Cz && s == o.s && sInit == o.sInit &&
+           z == o.z && mask2T == o.mask2T && z16 == o.z16 && exact == o.exact &&
+           arenaEpoch == o.arenaEpoch && memGen == o.memGen;
+  }
+};
+struct TrunkGraphCache {
+  TrunkGraphKey key{};
+  cudaGraphExec_t exec = nullptr;
+  bool warmed = false;
+  bool refused = false;
+  bool hooked = false;
+  void destroy() {
+    if (exec) { CK(cudaGraphExecDestroy(exec)); exec = nullptr; }
+    warmed = false;
+    refused = false;
+    key = TrunkGraphKey{};
+  }
+};
+inline TrunkGraphCache& trunkGraphCache() {
+  static LF_TLS TrunkGraphCache gc;
+  if (!gc.hooked) {
+    gc.hooked = true;
+    ARENA_RELEASE_HOOKS.push_back([] { trunkGraphCache().destroy(); });
+    FORGET_HOOKS.push_back([] { trunkGraphCache().destroy(); });
+  }
+  return gc;
+}
+inline void destroyTrunkGraph() { trunkGraphCache().destroy(); }
+#endif
+
 // one recycle: pair recycle, template, MSA stack, single recycle, Pairformer
 template <class PT>
 inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
@@ -20,12 +98,48 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
   if (c.NT) templateEmbedder(c, z, t.Cz, mask2T);
   msaTrunk(c, mp, z, t.emb, t.Ce, t.Cz, mask2T);
   if (taps) (*taps)["msa_pair_" + std::to_string(cycle)] = downPair(z, t.z16, P * t.Cz);
-  float* sn = tmpf((size_t)c.T * t.Cs);
-  ln(t.s, sn, c.T, t.Cs, P_("single_recycle_norm/weight"), P_("single_recycle_norm/bias"));
-  copyD(t.s, t.sInit, (size_t)c.T * t.Cs);
-  lin(sn, P_("single_recycle_projection/weight"), t.s, c.T, t.Cs, t.Cs, nullptr, 1.f);
-  fr(sn);
-  pairformerStack("pairformer_stack/", t.s, z, c.T, c, mask2T);
+  auto runSingleAndPairformer = [&] {
+#if LF_OFOLD_FUSE_ELEM
+    const Wp srw = P_("single_recycle_projection/weight");
+    if (!EXACT && srw.h) {
+      half* snH = tmp<half>((size_t)c.T * t.Cs);
+      ln(t.s, snH, c.T, t.Cs, P_("single_recycle_norm/weight"), P_("single_recycle_norm/bias"));
+      copyD(t.s, t.sInit, (size_t)c.T * t.Cs);
+      lin(snH, srw, t.s, c.T, t.Cs, t.Cs, nullptr, 1.f);
+      fr(snH);
+    } else
+#endif
+    {
+      float* sn = tmpf((size_t)c.T * t.Cs);
+      ln(t.s, sn, c.T, t.Cs, P_("single_recycle_norm/weight"), P_("single_recycle_norm/bias"));
+      copyD(t.s, t.sInit, (size_t)c.T * t.Cs);
+      lin(sn, P_("single_recycle_projection/weight"), t.s, c.T, t.Cs, t.Cs, nullptr, 1.f);
+      fr(sn);
+    }
+    pairformerStack("pairformer_stack/", t.s, z, c.T, c, mask2T);
+  };
+#if LF_OFOLD_GRAPH
+  if (GRAPHS && !STAGES && !taps) {
+    auto& gc = trunkGraphCache();
+    TrunkGraphKey cur{&c, c.T, t.Cs, t.Cz, t.s, t.sInit, t.z, mask2T, t.z16, EXACT, tempArena().epoch, MEM_GEN};
+    if (!(cur == gc.key)) { gc.destroy(); gc.key = cur; }
+    if (!gc.warmed) {
+      runSingleAndPairformer();
+      gc.warmed = true;
+      gc.key.arenaEpoch = tempArena().epoch;
+    } else {
+      if (!gc.exec && !gc.refused) {
+        if (!tryCaptureGraph(gc.exec, runSingleAndPairformer)) gc.refused = true;
+      }
+      if (gc.exec) CK(cudaGraphLaunch(gc.exec, STREAM));
+      else runSingleAndPairformer();
+    }
+  } else {
+    runSingleAndPairformer();
+  }
+#else
+  runSingleAndPairformer();
+#endif
   if (taps) {
     (*taps)["single_" + std::to_string(cycle)] = down(t.s, (size_t)c.T * t.Cs);
     (*taps)["pair_" + std::to_string(cycle)] = downPair(z, t.z16, P * t.Cz);
@@ -242,10 +356,181 @@ __global__ void maskPosK(float* y, const float* x, const float* atomMask, size_t
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < R * 3) y[t] = atomMask[(t / 3) % AP] != 0.f ? x[t] : 0.f;
 }
+#if LF_OFOLD_GRAPH
+struct SigmaParams { float cin, cskip, cout, cnoise; };
+__global__ void setSigmaParamsK(SigmaParams* p, float cin, float cskip, float cout, float cnoise) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    p->cin = cin; p->cskip = cskip; p->cout = cout; p->cnoise = cnoise;
+  }
+}
+__global__ void noisyPosDevK(float* aq, const float* cond, const float* x, const float* Wp, size_t R, int AP, int C,
+                             const SigmaParams* sp) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= R * (size_t)C) return;
+  const float cin = sp->cin;
+  size_t r = t / C; int c = (int)(t % C);
+  const float* xr = x + r * 3;
+  aq[t] = cond[(r % AP) * C + c] + (Wp[c * 3] * (xr[0] * cin) + Wp[c * 3 + 1] * (xr[1] * cin) + Wp[c * 3 + 2] * (xr[2] * cin));
+}
+__global__ void noiseEmbDevK(float* e, const float* w, const float* b, int n, const SigmaParams* sp) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) e[t] = cosf(6.283185307179586f * (w[t] * sp->cnoise + b[t]));
+}
+__global__ void edmOutDevK(float* out, const float* x, const float* upd, const float* atomMask, size_t R, int AP,
+                           const SigmaParams* sp) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= R * 3) return;
+  const float m = atomMask[(t / 3) % AP];
+  out[t] = sp->cskip * (x[t] * m) + sp->cout * upd[t];
+}
+#endif
+#if LF_OFOLD_FUSE_ELEM
+// Fused AdaLN helpers (avoiding toHalfRowsK + xn round-trips; 0-ULP exact vs adaLN + toHalfRowsK)
+inline void adaLNToHalf(const L& p, const float* x, size_t rows, int C, const float* c, size_t cRows, int Cc, half* yH) {
+  const Wp cpw = p("conditioning_projection/weight");
+  float* ss = tmpf(cRows * (size_t)(2 * C));
+  if (!EXACT && cpw.h) {
+    half* cnH = tmp<half>(cRows * (size_t)Cc);
+    ln(c, cnH, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cnH, cpw, ss, cRows, Cc, 2 * C);
+    fr(cnH);
+  } else {
+    float* cn = tmpf(cRows * (size_t)Cc);
+    ln(c, cn, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cn, cpw, ss, cRows, Cc, 2 * C);
+    fr(cn);
+  }
+  lnAdaFinish<half, false>(yH, x, nullptr, ss, p("conditioning_scale_bias"), rows, C, cRows);
+  fr(ss);
+}
+inline void adaLNMaskedF32(const L& p, const float* x, const float* valid, size_t rows, int C, const float* cm,
+                           size_t cRows, int Cc, float* y) {
+  const Wp cpw = p("conditioning_projection/weight");
+  float* ss = tmpf(cRows * (size_t)(2 * C));
+  if (!EXACT && cpw.h) {
+    half* cnH = tmp<half>(cRows * (size_t)Cc);
+    ln(cm, cnH, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cnH, cpw, ss, cRows, Cc, 2 * C);
+    fr(cnH);
+  } else {
+    float* cn = tmpf(cRows * (size_t)Cc);
+    ln(cm, cn, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cn, cpw, ss, cRows, Cc, 2 * C);
+    fr(cn);
+  }
+  lnAdaFinish<float, true>(y, x, valid, ss, p("conditioning_scale_bias"), rows, C, cRows);
+  fr(ss);
+}
+inline void adaLNDual(const L& p, const float* x, size_t rows, int C, const float* c, size_t cRows, int Cc,
+                      float* yF, half* yH) {
+  const Wp cpw = p("conditioning_projection/weight");
+  float* ss = tmpf(cRows * (size_t)(2 * C));
+  if (!EXACT && cpw.h) {
+    half* cnH = tmp<half>(cRows * (size_t)Cc);
+    ln(c, cnH, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cnH, cpw, ss, cRows, Cc, 2 * C);
+    fr(cnH);
+  } else {
+    float* cn = tmpf(cRows * (size_t)Cc);
+    ln(c, cn, cRows, Cc, p("conditioning_norm/weight"));
+    lin(cn, cpw, ss, cRows, Cc, 2 * C);
+    fr(cn);
+  }
+  lnAdaFinishDual(yF, yH, x, ss, p("conditioning_scale_bias"), rows, C, cRows);
+  fr(ss);
+}
+// Fused MHA taking pre-converted half* qinH/kvinH and fusing mulSig(o, g) -> half* oH before output_projection
+inline void mhaFusedH(const L& a, const half* qinH, const half* kvinH, int B, int Lq, int Lk, int Cq, int Ckv, int H,
+                      AttnP ap, float* upd) {
+  const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
+  const size_t qn = (size_t)B * (size_t)Lq * (size_t)inner;
+  float* q = tmpf(qn); float* g = tmpf(qn);
+  float* k = tmpf((size_t)B * (size_t)Lk * (size_t)inner); float* v = tmpf((size_t)B * (size_t)Lk * (size_t)inner);
+  float* o = tmpf(qn);
+  lin(qinH, a("query_projection/weight"), q, (size_t)B * (size_t)Lq, Cq, inner, a.opt("query_projection/bias"));
+  lin(kvinH, a("key_projection/weight"), k, (size_t)B * (size_t)Lk, Ckv, inner);
+  lin(kvinH, a("value_projection/weight"), v, (size_t)B * (size_t)Lk, Ckv, inner);
+  lin(qinH, a("gate_projection/weight"), g, (size_t)B * (size_t)Lq, Cq, inner);
+  ap.q = q; ap.k = k; ap.v = v; ap.o = o; ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
+  ap.ldq = ap.ldk = ap.ldv = ap.ldo = inner;
+  attention(ap);
+  half* oH = tmp<half>(qn);
+  mulSigToHalf(oH, o, g, qn);
+  lin(oH, a("output_projection/weight"), upd, (size_t)B * (size_t)Lq, inner, Cout);
+  fr(oH); fr(q); fr(g); fr(k); fr(v); fr(o);
+}
+inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const float* cond, int C, int NS,
+                                    const float* bias, int H, const int* groupsNS, const float* validNS,
+                                    const int* kGatherNS) {
+  const int nb = dimP(tr.p + "blocks/output_gate_projection/bias", 0);
+  const size_t R = (size_t)NS * (size_t)c.AP;
+  const size_t KW = (size_t)NS * (size_t)c.NW * (size_t)WK;
+  half* condH = tmp<half>((size_t)c.AP * (size_t)C);
+  float* cm = tmpf((size_t)c.AP * (size_t)C);
+  half* cmH = tmp<half>((size_t)c.AP * (size_t)C);
+  prepCond(cond, validNS, condH, cm, cmH, c.AP, C);
+  float* nq = tmpf(R * (size_t)C);
+  half* nqH = tmp<half>(R * (size_t)C);
+  half* kbH = tmp<half>(R * (size_t)C);
+  half* kwH = tmp<half>(KW * (size_t)C);
+  float* upd = tmpf(R * (size_t)C);
+  float* g = tmpf((size_t)c.AP * (size_t)C);
+  for (int b = 0; b < nb; ++b) {
+    const L lp{tr.p + "blocks/", b};
+    adaLNDual(lp.sub("conditioned_norm"), h, R, C, cond, c.AP, C, nq, nqH);
+    adaLNToHalf(lp.sub("key_value_norm"), nq, R, C, cond, c.AP, C, kbH);
+    gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
+    AttnP ap = noBias();
+    ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
+    ap.bQ = (long long)WK * H; ap.bK = H;
+    ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
+    mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+    lin(condH, lp("output_gate_projection/weight"), g, c.AP, C, C);
+    mulSigPeriodBias(h, upd, g, lp("output_gate_projection/bias"), R, C, c.AP);
+    const L tp = lp.sub("transition");
+    adaLNMaskedF32(tp.sub("conditioned_norm"), h, validNS, R, C, cm, c.AP, C, nq);
+    moeSwiglu(tp.sub("feed_forward"), nq, upd, R, C, groupsNS, validNS);
+    lin(cmH, tp("conditioning_gate_projection/weight"), g, c.AP, C, C);
+    mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, C, c.AP);
+  }
+  fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd); fr(g);
+}
+#endif
 // the token encoder (24 PairBiasedConditioned blocks) on h [NS*T, Ct], conditioned on ds [T, Cs]
 inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const float* ds, int NS) {
   const L te{"coordinate_denoiser/token_refiner/token_encoder/"};
   const size_t R = (size_t)NS * c.T, P = (size_t)c.T * c.T;
+#if LF_OFOLD_FUSE_ELEM
+  if (!EXACT && !HALF.empty()) {
+    half* dsH = tmp<half>((size_t)c.T * (size_t)d.Cs);
+    float* cm = tmpf((size_t)c.T * (size_t)d.Cs);
+    half* cmH = tmp<half>((size_t)c.T * (size_t)d.Cs);
+    prepCond(ds, d.tokValidNS, dsH, cm, cmH, c.T, d.Cs);
+    half* nrmH = tmp<half>(R * (size_t)d.Ct);
+    float* nrmF = tmpf(R * (size_t)d.Ct);
+    float* upd = tmpf(R * (size_t)d.Ct);
+    float* g = tmpf((size_t)c.T * (size_t)d.Ct);
+    for (int b = 0; b < d.nTok; ++b) {
+      const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
+      adaLNToHalf(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrmH);
+      AttnP ap = noBias();
+      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
+      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
+      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+      mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+      lin(dsH, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
+      mulSigPeriodBias(h, upd, g, bp("output_gate_projection/bias"), R, d.Ct, c.T);
+      const L tp = bp.sub("transition");
+      adaLNMaskedF32(tp.sub("conditioned_norm"), h, d.tokValidNS, R, d.Ct, cm, c.T, d.Cs, nrmF);
+      moeSwiglu(tp.sub("feed_forward"), nrmF, upd, R, d.Ct, d.tokGroupsNS, d.tokValidNS);
+      lin(cmH, tp("conditioning_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
+      mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
+    }
+    fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd); fr(g);
+    (void)te;
+    return;
+  }
+#endif
   float* nrm = tmpf(R * d.Ct); float* upd = tmpf(R * d.Ct); float* g = tmpf((size_t)c.T * d.Ct);
   for (int b = 0; b < d.nTok; ++b) {
     const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
@@ -262,15 +547,245 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
   fr(nrm); fr(upd); fr(g);
   (void)te;
 }
+#if LF_OFOLD_GRAPH
+struct DenoiseGraphKey {
+  const Ctx* ctx = nullptr;
+  int T = 0, AP = 0, NW = 0, NS = 0;
+  const float* xIn = nullptr;
+  float* out = nullptr;
+  const float* single = nullptr;
+  const float* atomCond = nullptr;
+  const float* encBias = nullptr;
+  const float* decBias = nullptr;
+  const float* tokBias = nullptr;
+  const half* tokBiasH = nullptr;
+  bool exact = false;
+  uint64_t arenaEpoch = 0, memGen = 0;
+  bool operator==(const DenoiseGraphKey& o) const {
+    return ctx == o.ctx && T == o.T && AP == o.AP && NW == o.NW && NS == o.NS &&
+           xIn == o.xIn && out == o.out && single == o.single && atomCond == o.atomCond &&
+           encBias == o.encBias && decBias == o.decBias && tokBias == o.tokBias && tokBiasH == o.tokBiasH &&
+           exact == o.exact && arenaEpoch == o.arenaEpoch && memGen == o.memGen;
+  }
+};
+struct DenoiseGraphCache {
+  DenoiseGraphKey key{};
+  cudaGraphExec_t exec[2] = {nullptr, nullptr};
+  bool warmed[2] = {false, false};
+  bool refused[2] = {false, false};
+  SigmaParams* dParams = nullptr;
+  bool hooked = false;
+  void destroyGraphs() {
+    for (int i = 0; i < 2; ++i) {
+      if (exec[i]) { CK(cudaGraphExecDestroy(exec[i])); exec[i] = nullptr; }
+      warmed[i] = false;
+      refused[i] = false;
+    }
+    key = DenoiseGraphKey{};
+  }
+  void destroyAll() {
+    if ((exec[0] || exec[1] || dParams) && !capturingNow()) CK(cudaStreamSynchronize(STREAM));
+    destroyGraphs();
+    if (dParams) { CK(lfFree(dParams)); dParams = nullptr; }
+  }
+};
+inline DenoiseGraphCache& denoiseGraphCache() {
+  static LF_TLS DenoiseGraphCache gc;
+  if (!gc.hooked) {
+    gc.hooked = true;
+    ARENA_RELEASE_HOOKS.push_back([] { denoiseGraphCache().destroyGraphs(); });
+    FORGET_HOOKS.push_back([] { denoiseGraphCache().destroyAll(); });
+  }
+  return gc;
+}
+inline void destroyDenoiseGraphs() { denoiseGraphCache().destroyGraphs(); }
+inline void resetGraphAndArena() {
+  denoiseGraphCache().destroyAll();
+  trunkGraphCache().destroy();
+  tempArena().releaseAll();
+}
+inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool highNoise, const SigmaParams* dParams,
+                        float* out, int NS) {
+  const L p{"coordinate_denoiser/"};
+  const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
+  float* x = tmpf(R * 3);
+  maskPosK<<<blocks(R * 3), 256, 0, STREAM>>>(x, xIn, c.atomMask, R, c.AP);
+  const L cd = p.sub("conditioner");
+  const int Ne = cd.dim("noise_embedding/projection/bias", 0);
+  float* ds = tmpf((size_t)c.T * d.Cs);
+  {
+    float* e = tmpf(Ne); float* noise = tmpf(d.Cs);
+    noiseEmbDevK<<<blocks(Ne), 256, 0, STREAM>>>(e, cd("noise_embedding/projection/weight"), cd("noise_embedding/projection/bias"), Ne, dParams);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp npw = cd("noise_projection/weight");
+    if (!EXACT && npw.h) {
+      half* enH = tmp<half>(Ne);
+      ln(e, enH, 1, Ne, cd("noise_norm/weight"));
+      lin(enH, npw, noise, 1, Ne, d.Cs);
+      fr(enH);
+    } else
+#endif
+    {
+      float* en = tmpf(Ne);
+      ln(e, en, 1, Ne, cd("noise_norm/weight"));
+      lin(en, cd("noise_projection/weight"), noise, 1, Ne, d.Cs);
+      fr(en);
+    }
+    perm(ds, noise, c.T, 1, d.Cs, 0, 0, 1);
+    add(ds, d.single, (size_t)c.T * d.Cs);
+    const int nt = dimP("coordinate_denoiser/conditioner/transitions/input_norm/weight", 0);
+    for (int i = 0; i < nt; ++i)
+      moeTransition(L{"coordinate_denoiser/conditioner/transitions/", i}, ds, c.T, d.Cs, c.tokGroup, c.tokMask);
+    fr(e); fr(noise);
+  }
+  float* aq = tmpf(R * d.Ca);
+  noisyPosDevK<<<blocks(R * d.Ca), 256, 0, STREAM>>>(aq, d.atomCond, x, p("atom_encoder/noisy_position_projection/weight"), R, c.AP, d.Ca, dParams);
+#if LF_OFOLD_FUSE_ELEM
+  if (!EXACT && !HALF.empty())
+    localAtomAttentionFused(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
+                            d.groupsNS, d.validNS, d.kGatherNS);
+  else
+#endif
+    localAtomAttention(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
+                       d.groupsNS, d.validNS, d.kGatherNS);
+  float* ap = tmpf(R * d.Ct); float* tok = tmpf(RT * d.Ct);
+  lin(aq, p("atom_encoder/token_projection/weight"), ap, R, d.Ca, d.Ct);
+  tokenMeanK<<<blocks(RT * d.Ct), 256, 0, STREAM>>>(tok, ap, c.tokStart, c.tokList, c.atomMask, c.T, c.AP, d.Ct, NS, d.Ct);
+  fr(ap);
+  const L tr = p.sub("token_refiner");
+  float* initial = tok;
+  {
+    float* st = tmpf((size_t)c.T * d.Ct); float* stt = tmpf(RT * d.Ct);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp stw = tr("single_to_token_projection/weight");
+    if (!EXACT && stw.h) {
+      half* snH = tmp<half>((size_t)c.T * d.Cs);
+      ln(ds, snH, c.T, d.Cs, tr("single_norm/weight"));
+      lin(snH, stw, st, c.T, d.Cs, d.Ct);
+      fr(snH);
+    } else
+#endif
+    {
+      float* sn = tmpf((size_t)c.T * d.Cs);
+      ln(ds, sn, c.T, d.Cs, tr("single_norm/weight"));
+      lin(sn, tr("single_to_token_projection/weight"), st, c.T, d.Cs, d.Ct);
+      fr(sn);
+    }
+    perm(stt, st, NS, c.T, d.Ct, 0, d.Ct, 1);
+    add(initial, stt, RT * d.Ct);
+    fr(st); fr(stt);
+  }
+  float* h = tmpf(RT * d.Ct);
+  copyD(h, initial, RT * d.Ct);
+  if (highNoise) {
+    tokenEncoder(c, d, h, ds, NS);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp lpw = tr("loop_projection/weight");
+    if (!EXACT && lpw.h) {
+      half* pnH = tmp<half>(RT * d.Ct);
+      ln(h, pnH, RT, d.Ct, tr("loop_norm/weight"));
+      copyD(h, initial, RT * d.Ct);
+      lin(pnH, lpw, h, RT, d.Ct, d.Ct, nullptr, 1.f);
+      fr(pnH);
+    } else
+#endif
+    {
+      float* pn = tmpf(RT * d.Ct);
+      ln(h, pn, RT, d.Ct, tr("loop_norm/weight"));
+      copyD(h, initial, RT * d.Ct);
+      lin(pn, tr("loop_projection/weight"), h, RT, d.Ct, d.Ct, nullptr, 1.f);
+      fr(pn);
+    }
+  }
+  tokenEncoder(c, d, h, ds, NS);
+  {
+    float* y = tmpf(RT * d.Ca);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp dtw = p("atom_decoder/token_projection/weight");
+    if (!EXACT && dtw.h) {
+      half* hH = tmp<half>(RT * d.Ct);
+      ln(h, hH, RT, d.Ct, tr("token_norm/weight"));
+      lin(hH, dtw, y, RT, d.Ct, d.Ca);
+      fr(hH);
+    } else
+#endif
+    {
+      ln(h, h, RT, d.Ct, tr("token_norm/weight"));
+      lin(h, p("atom_decoder/token_projection/weight"), y, RT, d.Ct, d.Ca);
+    }
+    tokToAtomK<<<blocks(R * d.Ca), 256, 0, STREAM>>>(aq, y, c.atomTok, NS, c.AP, c.T, d.Ca);
+    fr(y);
+  }
+#if LF_OFOLD_FUSE_ELEM
+  if (!EXACT && !HALF.empty())
+    localAtomAttentionFused(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
+                            d.groupsNS, d.validNS, d.kGatherNS);
+  else
+#endif
+    localAtomAttention(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
+                       d.groupsNS, d.validNS, d.kGatherNS);
+  float* upd = tmpf(R * 3);
+#if LF_OFOLD_FUSE_ELEM
+  const Wp puw = p("atom_decoder/position_update_projection/weight");
+  if (!EXACT && puw.h) {
+    half* anH = tmp<half>(R * d.Ca);
+    ln(aq, anH, R, d.Ca, p("atom_decoder/position_norm/weight"));
+    lin(anH, puw, upd, R, d.Ca, 3);
+    fr(anH);
+  } else
+#endif
+  {
+    float* an = tmpf(R * d.Ca);
+    ln(aq, an, R, d.Ca, p("atom_decoder/position_norm/weight"));
+    lin(an, p("atom_decoder/position_update_projection/weight"), upd, R, d.Ca, 3);
+    fr(an);
+  }
+  edmOutDevK<<<blocks(R * 3), 256, 0, STREAM>>>(out, x, upd, c.atomMask, R, c.AP, dParams);
+  fr(x); fr(ds); fr(aq); fr(tok); fr(h); fr(upd);
+}
+#endif
 // D(x) for NS samples: x, out [NS*AP, 3]; passes: the token refiner's loop (2 at sigma >= 16 in eval)
 inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, float* out, int NS) {
   denoiseBatch(c, d, NS);
-  const L p{"coordinate_denoiser/"};
-  const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
   const float sd2 = SIGMA_DATA * SIGMA_DATA;
   const float cin = 1.f / sqrtf(sigma * sigma + sd2), cskip = sd2 / (sigma * sigma + sd2);
   const float cout = sigma * SIGMA_DATA / sqrtf(sigma * sigma + sd2);
   const float cnoise = (logf(sigma) - logf(SIGMA_DATA)) * 0.25f;
+#if LF_OFOLD_GRAPH
+  auto& gc = denoiseGraphCache();
+  if (!gc.dParams) {
+    if (devMalloc(&gc.dParams, sizeof(SigmaParams)) != cudaSuccess) {
+      cudaGetLastError();
+      scratchReportOOM("ofold sigma params", sizeof(SigmaParams));
+      lfFailJob("ofold: out of device memory");
+    }
+  }
+  const int hi = sigma >= 16.f ? 1 : 0;
+  setSigmaParamsK<<<1, 1, 0, STREAM>>>(gc.dParams, cin, cskip, cout, cnoise);
+  if (!GRAPHS || STAGES) {
+    denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
+    return;
+  }
+  DenoiseGraphKey cur{&c, c.T, c.AP, c.NW, NS, xIn, out, d.single, d.atomCond, d.encBias, d.decBias,
+                      d.tokBias, d.tokBiasH, EXACT, tempArena().epoch, MEM_GEN};
+  if (!(cur == gc.key)) { gc.destroyGraphs(); gc.key = cur; }
+  if (!gc.warmed[hi]) {
+    denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
+    gc.warmed[hi] = true;
+    if (hi == 1) gc.warmed[0] = true;   // high-noise allocations & cuBLAS shapes are a strict superset of low-noise
+    gc.key.arenaEpoch = tempArena().epoch;
+    return;
+  }
+  if (!gc.exec[hi] && !gc.refused[hi]) {
+    if (!tryCaptureGraph(gc.exec[hi], [&] { denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS); }))
+      gc.refused[hi] = true;
+  }
+  if (gc.exec[hi]) CK(cudaGraphLaunch(gc.exec[hi], STREAM));
+  else denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
+  return;
+#else
+  const L p{"coordinate_denoiser/"};
+  const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
   float* x = tmpf(R * 3);
   maskPosK<<<blocks(R * 3), 256, 0, STREAM>>>(x, xIn, c.atomMask, R, c.AP);
   // the noise conditioning
@@ -278,22 +793,41 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   const int Ne = cd.dim("noise_embedding/projection/bias", 0);
   float* ds = tmpf((size_t)c.T * d.Cs);
   {
-    float* e = tmpf(Ne); float* en = tmpf(Ne); float* noise = tmpf(d.Cs);
+    float* e = tmpf(Ne); float* noise = tmpf(d.Cs);
     noiseEmbK<<<blocks(Ne), 256, 0, STREAM>>>(e, cd("noise_embedding/projection/weight"), cd("noise_embedding/projection/bias"), Ne, cnoise);
-    ln(e, en, 1, Ne, cd("noise_norm/weight"));
-    lin(en, cd("noise_projection/weight"), noise, 1, Ne, d.Cs);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp npw = cd("noise_projection/weight");
+    if (!EXACT && npw.h) {
+      half* enH = tmp<half>(Ne);
+      ln(e, enH, 1, Ne, cd("noise_norm/weight"));
+      lin(enH, npw, noise, 1, Ne, d.Cs);
+      fr(enH);
+    } else
+#endif
+    {
+      float* en = tmpf(Ne);
+      ln(e, en, 1, Ne, cd("noise_norm/weight"));
+      lin(en, cd("noise_projection/weight"), noise, 1, Ne, d.Cs);
+      fr(en);
+    }
     perm(ds, noise, c.T, 1, d.Cs, 0, 0, 1);
     add(ds, d.single, (size_t)c.T * d.Cs);
     const int nt = dimP("coordinate_denoiser/conditioner/transitions/input_norm/weight", 0);
     for (int i = 0; i < nt; ++i)
       moeTransition(L{"coordinate_denoiser/conditioner/transitions/", i}, ds, c.T, d.Cs, c.tokGroup, c.tokMask);
-    fr(e); fr(en); fr(noise);
+    fr(e); fr(noise);
   }
   // the atom encoder
   float* aq = tmpf(R * d.Ca);
   noisyPosK<<<blocks(R * d.Ca), 256, 0, STREAM>>>(aq, d.atomCond, x, p("atom_encoder/noisy_position_projection/weight"), R, c.AP, d.Ca, cin);
-  localAtomAttention(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
-                     d.groupsNS, d.validNS, d.kGatherNS);
+#if LF_OFOLD_FUSE_ELEM
+  if (!EXACT && !HALF.empty())
+    localAtomAttentionFused(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
+                            d.groupsNS, d.validNS, d.kGatherNS);
+  else
+#endif
+    localAtomAttention(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
+                       d.groupsNS, d.validNS, d.kGatherNS);
   float* ap = tmpf(R * d.Ct); float* tok = tmpf(RT * d.Ct);
   lin(aq, p("atom_encoder/token_projection/weight"), ap, R, d.Ca, d.Ct);
   tokenMeanK<<<blocks(RT * d.Ct), 256, 0, STREAM>>>(tok, ap, c.tokStart, c.tokList, c.atomMask, c.T, c.AP, d.Ct, NS, d.Ct);
@@ -302,39 +836,95 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   const L tr = p.sub("token_refiner");
   float* initial = tok;
   {
-    float* sn = tmpf((size_t)c.T * d.Cs); float* st = tmpf((size_t)c.T * d.Ct); float* stt = tmpf(RT * d.Ct);
-    ln(ds, sn, c.T, d.Cs, tr("single_norm/weight"));
-    lin(sn, tr("single_to_token_projection/weight"), st, c.T, d.Cs, d.Ct);
+    float* st = tmpf((size_t)c.T * d.Ct); float* stt = tmpf(RT * d.Ct);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp stw = tr("single_to_token_projection/weight");
+    if (!EXACT && stw.h) {
+      half* snH = tmp<half>((size_t)c.T * d.Cs);
+      ln(ds, snH, c.T, d.Cs, tr("single_norm/weight"));
+      lin(snH, stw, st, c.T, d.Cs, d.Ct);
+      fr(snH);
+    } else
+#endif
+    {
+      float* sn = tmpf((size_t)c.T * d.Cs);
+      ln(ds, sn, c.T, d.Cs, tr("single_norm/weight"));
+      lin(sn, tr("single_to_token_projection/weight"), st, c.T, d.Cs, d.Ct);
+      fr(sn);
+    }
     perm(stt, st, NS, c.T, d.Ct, 0, d.Ct, 1);
     add(initial, stt, RT * d.Ct);
-    fr(sn); fr(st); fr(stt);
+    fr(st); fr(stt);
   }
   float* h = tmpf(RT * d.Ct);
   copyD(h, initial, RT * d.Ct);          // loop(prev = 0) = initial (LN_w of zeros is zero)
   if (sigma >= 16.f) {                   // the high-noise pass: prev = run(initial); then initial + loop(LN(prev))
     tokenEncoder(c, d, h, ds, NS);
-    float* pn = tmpf(RT * d.Ct);
-    ln(h, pn, RT, d.Ct, tr("loop_norm/weight"));
-    copyD(h, initial, RT * d.Ct);
-    lin(pn, tr("loop_projection/weight"), h, RT, d.Ct, d.Ct, nullptr, 1.f);
-    fr(pn);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp lpw = tr("loop_projection/weight");
+    if (!EXACT && lpw.h) {
+      half* pnH = tmp<half>(RT * d.Ct);
+      ln(h, pnH, RT, d.Ct, tr("loop_norm/weight"));
+      copyD(h, initial, RT * d.Ct);
+      lin(pnH, lpw, h, RT, d.Ct, d.Ct, nullptr, 1.f);
+      fr(pnH);
+    } else
+#endif
+    {
+      float* pn = tmpf(RT * d.Ct);
+      ln(h, pn, RT, d.Ct, tr("loop_norm/weight"));
+      copyD(h, initial, RT * d.Ct);
+      lin(pn, tr("loop_projection/weight"), h, RT, d.Ct, d.Ct, nullptr, 1.f);
+      fr(pn);
+    }
   }
   tokenEncoder(c, d, h, ds, NS);
-  ln(h, h, RT, d.Ct, tr("token_norm/weight"));
   // the atom decoder
   {
     float* y = tmpf(RT * d.Ca);
-    lin(h, p("atom_decoder/token_projection/weight"), y, RT, d.Ct, d.Ca);
+#if LF_OFOLD_FUSE_ELEM
+    const Wp dtw = p("atom_decoder/token_projection/weight");
+    if (!EXACT && dtw.h) {
+      half* hH = tmp<half>(RT * d.Ct);
+      ln(h, hH, RT, d.Ct, tr("token_norm/weight"));
+      lin(hH, dtw, y, RT, d.Ct, d.Ca);
+      fr(hH);
+    } else
+#endif
+    {
+      ln(h, h, RT, d.Ct, tr("token_norm/weight"));
+      lin(h, p("atom_decoder/token_projection/weight"), y, RT, d.Ct, d.Ca);
+    }
     tokToAtomK<<<blocks(R * d.Ca), 256, 0, STREAM>>>(aq, y, c.atomTok, NS, c.AP, c.T, d.Ca);
     fr(y);
   }
-  localAtomAttention(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
-                     d.groupsNS, d.validNS, d.kGatherNS);
-  float* an = tmpf(R * d.Ca); float* upd = tmpf(R * 3);
-  ln(aq, an, R, d.Ca, p("atom_decoder/position_norm/weight"));
-  lin(an, p("atom_decoder/position_update_projection/weight"), upd, R, d.Ca, 3);
+#if LF_OFOLD_FUSE_ELEM
+  if (!EXACT && !HALF.empty())
+    localAtomAttentionFused(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
+                            d.groupsNS, d.validNS, d.kGatherNS);
+  else
+#endif
+    localAtomAttention(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
+                       d.groupsNS, d.validNS, d.kGatherNS);
+  float* upd = tmpf(R * 3);
+#if LF_OFOLD_FUSE_ELEM
+  const Wp puw = p("atom_decoder/position_update_projection/weight");
+  if (!EXACT && puw.h) {
+    half* anH = tmp<half>(R * d.Ca);
+    ln(aq, anH, R, d.Ca, p("atom_decoder/position_norm/weight"));
+    lin(anH, puw, upd, R, d.Ca, 3);
+    fr(anH);
+  } else
+#endif
+  {
+    float* an = tmpf(R * d.Ca);
+    ln(aq, an, R, d.Ca, p("atom_decoder/position_norm/weight"));
+    lin(an, p("atom_decoder/position_update_projection/weight"), upd, R, d.Ca, 3);
+    fr(an);
+  }
   edmOutK<<<blocks(R * 3), 256, 0, STREAM>>>(out, x, upd, c.atomMask, R, c.AP, cskip, cout);
-  fr(x); fr(ds); fr(aq); fr(tok); fr(h); fr(an); fr(upd);
+  fr(x); fr(ds); fr(aq); fr(tok); fr(h); fr(upd);
+#endif
 }
 
 // ---------------------------------------------------------------- confidence and distogram
