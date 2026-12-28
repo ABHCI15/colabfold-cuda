@@ -572,23 +572,17 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* score = scratch<float>("cf.scoreRows", per); float* paeL = scratch<float>("cf.paeRows", per * pb);
     float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
-    // Both paths widen the staged host rows into xn before writing zc.
-    // On a rebuild prodR is free again after its projection, before rounding.
-    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(zc);
+    // A rebuild always reads the parked input into xn before writing zc.
+    // Only the direct fused sum needs xn for staging while it writes zc.
+    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(LF_EF2_CONF_SUM && !keepPair ? xn : zc);
     float* prodR = nullptr; B16* r16 = nullptr;
     if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = reinterpret_cast<B16*>(prodR); }
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, ql = (size_t)(i0 - lo) * T;
       const B16* rs = resid + ql * C;
       if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
-      if (keepPair) {       // (rs: the trunk's rows - the residual as it would have been stored, built again, rounded, widened)
-        buildRows(rs, n, (size_t)i0 * T, zc, xn, prodR);
-        ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, r16, n * C);
-        rs = r16;
-      }
-      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
-      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zl + ql * C, zc, n * C);
-      addK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
+      if (keepPair) buildRows(rs, n, (size_t)i0 * T, zc, xn, prodR);
+      confPairSum(zl + ql * C, rs, zc, xn, r16, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)b, 256, 0, STREAM>>>(zc, score, pooled + (size_t)i0 * C, T, C);
       if (M.has("f/confidence/paeNorm/scale")) {

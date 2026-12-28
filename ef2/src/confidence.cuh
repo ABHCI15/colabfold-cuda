@@ -13,6 +13,57 @@
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "../../cpp/structure.h"       // (cifPath)
 
+// Merge the widening passes and the final add. A rebuilt residual still
+// crosses the same bf16 rounding boundary, now in registers.
+#ifndef LF_EF2_CONF_SUM
+#define LF_EF2_CONF_SUM 0
+#endif
+
+#if LF_EF2_CONF_SUM
+template<bool Rebuild>
+__global__ void confPairSumK(const __nv_bfloat16* __restrict__ stack,
+                             const __nv_bfloat16* __restrict__ residual,
+                             float* __restrict__ zc, size_t n) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (!(n & 1) && !(((uintptr_t)stack | (uintptr_t)residual) & 3) && !((uintptr_t)zc & 7)) {
+    if (t >= n / 2) return;
+    const float2 a = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(stack)[t]);
+    __nv_bfloat162 b;
+    if constexpr (Rebuild) {
+      const float2 r = reinterpret_cast<const float2*>(zc)[t];
+      b = __floats2bfloat162_rn(r.x, r.y);
+    } else b = reinterpret_cast<const __nv_bfloat162*>(residual)[t];
+    const float2 f = __bfloat1622float2(b);
+    reinterpret_cast<float2*>(zc)[t] = make_float2(a.x + f.x, a.y + f.y);
+    return;
+  }
+  for (size_t i = t; i < n; i += (size_t)blockDim.x * gridDim.x) {
+    __nv_bfloat16 b;
+    if constexpr (Rebuild) b = __float2bfloat16(zc[i]);
+    else b = residual[i];
+    zc[i] = __bfloat162float(stack[i]) + __bfloat162float(b);
+  }
+}
+#endif
+
+// rebuilt is the rounding workspace iff the residual is already in zc.
+inline void confPairSum(const __nv_bfloat16* stack, const __nv_bfloat16* residual,
+                        float* zc, float* xn, __nv_bfloat16* rebuilt, size_t n) {
+#if LF_EF2_CONF_SUM
+  (void)xn;
+  if (rebuilt) confPairSumK<true><<<blocks(n, 512), 256, 0, STREAM>>>(stack, nullptr, zc, n);
+  else confPairSumK<false><<<blocks(n, 512), 256, 0, STREAM>>>(stack, residual, zc, n);
+#else
+  if (rebuilt) {
+    ef2ToBf16K<<<ef2Vec4Blocks(n), 256, 0, STREAM>>>(zc, rebuilt, n);
+    residual = rebuilt;
+  }
+  ef2FromBf16K<<<ef2Vec4Blocks(n), 256, 0, STREAM>>>(residual, xn, n);
+  ef2FromBf16K<<<ef2Vec4Blocks(n), 256, 0, STREAM>>>(stack, zc, n);
+  addK<<<ef2Vec4Blocks(n), 256, 0, STREAM>>>(zc, xn, n);
+#endif
+}
+
 __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
                        const float* cols, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -606,23 +657,20 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     }
     zc = scratch<float>("cf.zc", per * C); xn = scratch<float>("cf.xn", per * C);
     float* score = scratch<float>("cf.scoreRows", per);
-    // A parked residual is widened into xn before zc receives the stack.
-    B16* rh = kept || keepPair ? nullptr : reinterpret_cast<B16*>(zc);
+    // The fused sum writes zc while reading the staged residual. The
+    // separate widening pass instead writes xn, so stage in the other buffer.
+    B16* rh = kept || keepPair ? nullptr : reinterpret_cast<B16*>(LF_EF2_CONF_SUM ? xn : zc);
     float* prodR = nullptr; B16* stageR = nullptr;
     if (keepPair) { s = nullptr; singles(); prodR = scratch<float>("cf.prodc", per * C); stageR = reinterpret_cast<B16*>(prodR); }
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
-      if (keepPair) {       // (the residual as it would have been stored: built again, rounded to bf16, widened)
-        buildRows(p0, n, zc, xn, prodR, stageR);
-        ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stageR, n * C);
-        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(stageR, xn, n * C);
-      } else {
-        const B16* rs = resid + p0 * C;
+      const B16* rs = nullptr;
+      if (keepPair) buildRows(p0, n, zc, xn, prodR, stageR);
+      else {
+        rs = resid + p0 * C;
         if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
-        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
       }
-      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(stack + p0 * C, zc, n * C);
-      addK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
+      confPairSum(stack + p0 * C, rs, zc, xn, stageR, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)(n / T), 256, 0, STREAM>>>(zc, score, pooled16 + (p0 / T) * C, T, C);
       float* paeDst = streamPae ? paeChunk : paeL16 + p0 * pb;
