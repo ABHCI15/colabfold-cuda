@@ -1631,7 +1631,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--test-dropout")) return af2drop::unitTest();
 #endif
   lf::standalone::AF2_DROPOUT = true;
-  processSettings(argc, argv);      // (the process's own flags, out of argv: common.cuh)
+  processSettings(argc, argv, true, true);      // (the process's own flags, out of argv: common.cuh)
   if (argc > 1 && !strcmp(argv[1], "--multi")) return multiMain(argc, argv);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af2", argc, argv, foldMain);
   return foldMain(argc, argv);

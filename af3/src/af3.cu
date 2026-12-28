@@ -2517,7 +2517,7 @@ static int foldMain(int argc, char** argv) {
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
-  processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   // OFold has its own 16-bit and f32 paths. Keep the shared precision checks (including
   // jobPrecisionFlag on a resident server) consistent before any device caches a choice.
   bool ofold = false;
@@ -2527,7 +2527,7 @@ int main(int argc, char** argv) {
     auto& s = processSettingsHeld();
     if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
     s.noFp8 = true;
-    s.fp8Asked = false;
+    s.fp8Asked = s.hopper8 = false;
     s.approx = 0;
   }
   haccFlag() = lfmath::allowApprox();

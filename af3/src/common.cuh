@@ -219,7 +219,8 @@ inline bool copyWhole(const std::string& from, const std::string& to) {
 // defaults). Nothing changes them afterwards.
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
-  bool fp8Asked = false;         // --fp8: cf-af3's 8-bit mode on a Hopper card (fp8TriHopper), which runs 16-bit unless asked
+  bool fp8Asked = false;         // --fp8: the 8-bit mode by name (an Ampere card runs 16-bit unless asked)
+  bool hopper8 = false;          // cf-af3, cf-af2, cf-ef2: a Hopper card folds in 8-bit unless --no-fp8 (LF_HOPPER_FP8_DEFAULT)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
   int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
@@ -253,6 +254,7 @@ inline int approxFlagLevel(const char* f) {
 }
 inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
 inline bool fp8Tensor();
+inline bool fp8Asked90();
 inline int ccOf();
 // 🔴 A JOB'S --no-fp8, --fp8 AND --mem: the process's own flags, which a client (--server=) used to take out of its
 // OWN argv (processSettings) and so never sent - `cf-af3 --server=<dir> --no-fp8` folded with FP8 and said nothing
@@ -261,11 +263,11 @@ inline int ccOf();
 // it), and --mem, a whole process's report, is the server's.
 inline int jobProcessFlag(const std::string& f) {
   if (f == "--no-fp8") {
-    if (fp8Tensor() || proc().fp8Asked) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
+    if (fp8Tensor() || proc().fp8Asked || fp8Asked90()) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
     return 1;      // (the server's own --no-fp8, its --f32, or a card with no FP8 form: the fold it would be anyway)
   }
-  if (f == "--fp8") {      // (a Hopper or an Ampere card folds in 8-bit where its server was started with --fp8; the other FP8 cards unless --no-fp8)
-    if (proc().fp8Asked) return 1;
+  if (f == "--fp8") {      // (an Ampere card folds in 8-bit where its server was started with --fp8; the FP8 cards unless --no-fp8)
+    if (proc().fp8Asked || fp8Asked90()) return 1;
     if (proc().noFp8 || ccOf() == 90 || (ccOf() >= 80 && ccOf() < 89)) { fprintf(stderr, "--fp8: this server folds without the 8-bit mode - start one with --fp8 for this fold\n"); return -1; }
     return 1;
   }
@@ -323,10 +325,14 @@ inline uint8_t* v8tScratch(size_t need) {
   return need <= cap ? buf : nullptr;
 }
 }
-inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
+#ifndef LF_HOPPER_FP8_DEFAULT
+#define LF_HOPPER_FP8_DEFAULT 1    // 0: a Hopper card folds in 16-bit unless --fp8, as before
+#endif
+inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bool hopper8 = false) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
+  s.hopper8 = LF_HOPPER_FP8_DEFAULT && hopper8;
   // a client (--server=<dir>) folds nothing itself: the process's flags are its job's, left in argv to be sent to the
   // server, which takes or refuses each (jobProcessFlag)
   bool client = false;
@@ -2475,7 +2481,7 @@ inline int h90Min() { static const int m = 64; return m; }
 #endif
 inline bool DENOISER16 = false;          // (Chai-1: below)
 inline bool fp8Asked90() {               // (the process's answer, which a static may keep; fp8TriHopper()'s is the phase's)
-  static const bool on = proc().fp8Asked && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  static const bool on = (proc().fp8Asked || (proc().hopper8 && !proc().noFp8 && !proc().f32)) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
 inline bool fp8TriHopper() {

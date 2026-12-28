@@ -161,10 +161,21 @@ Every binary folds on one precision path: it stores in f16/bf16 on the tensor co
 name, still works), held to its float32 reference at about 1e-6; that is a test arm, not a mode to fold in. It takes no
 FP8 form. It is float32 arithmetic, not bit-for-bit IEEE: af3 and af2 are built with `--use_fast_math`, and ef2 keeps
 its ESM-C tower in f16; on the int8 weights it computes on the quantised values.) On a
-card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
-measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
-off; without them a fold is the one an A100 makes. On a Hopper card, and on an A100 for `cf-af3` and ESMFold2-Fast, `--fp8`
-asks for 8-bit forms (FP8 there, INT8 on the A100). What differs is the weights and that FP8 default:
+card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, H100, Blackwell) the default also takes FP8
+forms of the largest matrix products, an approximation `--no-fp8` turns off. On a Hopper card (H100, H200, GH200) that is
+`cf-af3`, `cf-af2` and `cf-ef2`. An A100 folds in 16-bit; there `--fp8` asks for INT8 forms in `cf-af3` and ESMFold2-Fast.
+
+The same flags name the same mode on every card with FP8, and on the `opus-55-opt-h100` branch:
+
+| Mode | Flags |
+|---|---|
+| 8-bit | none |
+| 16-bit | `--no-fp8` |
+| 8-bit with approximations | `--approx=2` |
+| 16-bit with approximations | `--no-fp8 --approx=2` |
+
+`--fp8` is still accepted, and on an A100 it is what asks for 8-bit. What differs between commands is the weights and that
+FP8 default:
 
 | Command | Weights (af3-any-model's, unless noted) | FP8 by default |
 |---|---|---|

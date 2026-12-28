@@ -1319,7 +1319,7 @@ static int foldMain(int argc, char** argv) {
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   if (!rescore::validRequest(argc, argv)) return 1;
-  processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
     if (world > 1)
