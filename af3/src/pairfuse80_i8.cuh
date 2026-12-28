@@ -70,6 +70,18 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_RHAD128
 #define LF_PAIRFUSE80_I8_RHAD128 0
 #endif
+// Remember explicit bridge switches before RHAD128 supplies their defaults.
+// Only switches that selected V2 before RHAD128 may change transition admission.
+#if (defined(LF_PAIRFUSE80_I8_TOUTTIN) && LF_PAIRFUSE80_I8_TOUTTIN) || \
+    (defined(LF_PAIRFUSE80_I8_TOUTGIN) && LF_PAIRFUSE80_I8_TOUTGIN) || \
+    (defined(LF_PAIRFUSE80_I8_GOUTGIN) && LF_PAIRFUSE80_I8_GOUTGIN) || \
+    (defined(LF_PAIRFUSE80_I8_TIN) && LF_PAIRFUSE80_I8_TIN) || \
+    (defined(LF_PAIRFUSE80_I8_GIN) && LF_PAIRFUSE80_I8_GIN) || \
+    (defined(LF_PAIRFUSE80_I8_GOUT_GIN) && LF_PAIRFUSE80_I8_GOUT_GIN)
+#define LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE 1
+#else
+#define LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE 0
+#endif
 #ifndef LF_PAIRFUSE80_I8_TOUTTIN
 #define LF_PAIRFUSE80_I8_TOUTTIN (LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_RHAD128)
 #endif
@@ -100,6 +112,8 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128
 #define LF_PAIRFUSE80_I8_TRANS_M128 0
 #endif
+#define LF_PAIRFUSE80_I8_TRANS_USES_V2 (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE || \
+                                       LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
 #define LF_PAIRFUSE80_I8_V2_ANY (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_TOUTTIN || LF_PAIRFUSE80_I8_TOUTGIN || LF_PAIRFUSE80_I8_GOUTGIN || LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
 #define LF_PAIRFUSE80_I8_TRANS_ON ((LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128) && LF_PAIRFUSE80_I8_TRANS)
 #define LF_PAIRFUSE80_I8_ANY (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_V2_ANY)
@@ -3437,8 +3451,8 @@ inline bool m128PairWavesOk(int np) {
   return m128PairWavesOk(np, smCount());
 }
 
-struct SlabHolder {
 #if LF_PAIRFUSE80_I8_V2_ANY
+struct SlabHolder {
   wide_ada_slab::HeldSlab slab;
   size_t   bytes = 0;
   bool     prepared = false;
@@ -3455,7 +3469,13 @@ struct SlabHolder {
     evict(/*trimAfter=*/true);
     prepared = true;
   }
+};
+#endif
+
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+using TransSlabHolder = SlabHolder;
 #else
+struct TransSlabHolder {
   uint8_t* ptr_ = nullptr;
   size_t   bytes = 0;
   bool     fromPool = false;
@@ -3479,10 +3499,8 @@ struct SlabHolder {
     fromPool = false;
     prepared = false;
   }
-#endif
 };
 
-#if !LF_PAIRFUSE80_I8_V2_ANY
 inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
   p = nullptr;
   fromPool = false;
@@ -3508,7 +3526,7 @@ struct PairPackEntry {
 };
 
 struct PackCache {
-  SlabHolder transSlab;
+  TransSlabHolder transSlab;
   std::map<std::tuple<const half*, const half*, const half*, int>, PairPackEntry> trans;
   int transPtx = 0;
 #if LF_PAIRFUSE80_I8_TRANS_M128_ON
@@ -3571,6 +3589,7 @@ inline LF_TLS PackCache CACHE;
 
 inline bool ensureTransPtx() {
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
+  if (!LF_PAIRFUSE80_I8 && !LF_PAIRFUSE80_I8_TRANS_USES_V2 && ccOf() < 89) return false;
   CACHE.ensureHook();
   if (!fitsSmem(SMEM_GOUT_TRANS_I8)) return false;
   const bool isSm89 = LF_PAIRFUSE80_I8_SM89 && (ccOf() == 89);
@@ -3621,17 +3640,17 @@ inline bool ensureTransPtx() {
 }
 
 // Upfront admission/preparation for goutTrans80I8K / goutTrans80I8M128K:
-// - When ALL new V2 switches are 0 (!LF_PAIRFUSE80_I8_V2_ANY), preserves origin/faster's exact
+// - Without LF_PAIRFUSE80_I8_TRANS_USES_V2, preserves origin/faster's exact
 //   lever("pf80.goutTransI8", extra) + warm-half + 16-bit fallback behavior untouched so a job
 //   that only just fits today never fails and default --fp8 stays bit-exact.
-// - When any V2 switch is enabled (LF_PAIRFUSE80_I8_V2_ANY), uses free-memory-independent
+// - With LF_PAIRFUSE80_I8_TRANS_USES_V2, uses free-memory-independent
 //   load-time wide_ada_slab::HeldSlab (tracking MODEL_SLAB_HELD_BYTES), pre-builds the lookup
 //   map before allocating the GPU slab, evicts stale slabs before replacement, and cleanly
 //   declines on OOM (falling back to 16-bit pairfuse80 without failing the job or server).
 inline bool prepareGoutTrans(bool forceRescan = false) {
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!ensureTransPtx()) return false;
-#if !LF_PAIRFUSE80_I8_V2_ANY
+#if !LF_PAIRFUSE80_I8_TRANS_USES_V2
   (void)forceRescan;
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
@@ -4123,9 +4142,12 @@ inline void warm() {
   CACHE.ensureHook();
 #if LF_PAIRFUSE80_I8_TRANS_ON
   (void)ensureTransPtx();
-#if LF_PAIRFUSE80_I8_V2_ANY
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
   if (fitsSmem(SMEM_GOUT_TRANS_I8)) (void)prepareGoutTrans();
 #endif
+#endif
+#if LF_PAIRFUSE80_I8_RHAD128
+  if (!lfmath::allowApprox()) return;
 #endif
 #if LF_PAIRFUSE80_I8_TIN
   if (ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
@@ -4235,7 +4257,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   if (!prepareGoutTrans()) return false;
   auto key = std::make_tuple(Wout, W1, W2, I);
   auto it = CACHE.trans.find(key);
-#if LF_PAIRFUSE80_I8_V2_ANY
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
   if (it == CACHE.trans.end() && !capturingNow() && prepareGoutTrans(/*forceRescan=*/true))
     it = CACHE.trans.find(key);
 #endif
