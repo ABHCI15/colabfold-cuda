@@ -38,6 +38,7 @@
 #pragma once
 #if LF_PHYS_GUIDE
 #include "pxproject.cuh"
+#include <algorithm>
 #include <memory>
 #if LF_FORCE_TRACE
 #include <chrono>
@@ -314,6 +315,121 @@ inline double vdwWeight(double t) {
   return (!g.vdwScheduled || !(t > 0.4)) ? g.vdwWeight : 0.0;
 }
 
+#if LF_PHYS_GUIDE
+// How much beyond its own bound a pair is still kept in the list below. Wider means a longer list
+// and more distances to measure an iteration; narrower means the list is built again more often.
+// Measured on a 3090 over 0.5, 1.0, 1.15, 2.0 and 3.0 Angstrom: 0.5 is plainly too tight (it
+// rebuilds too often, costing 9% on two chains and 12% on four), and everything from 1.0 up sits
+// within a few percent, the best of it between 1.15 and 2.0 on the larger job. This is BioEmu-2's
+// own constant, which was chosen over more cases than the two measured here, and it lies inside
+// that band. BioEmu-2 also narrows its skin where the atoms are dense (steer.h, lastAvgPerCell);
+// this one is fixed, which would be the thing to revisit on a crowded job.
+#ifndef LF_STERIC_SKIN
+#define LF_STERIC_SKIN 1.15
+#endif
+
+// The cross-chain pairs close enough to matter, held across the inner iterations.
+//
+// Which pairs are eligible at all - not the same chain, neither chain a lone ion, no covalent bond
+// joining the two - does not depend on the coordinates, and the atoms hardly move between
+// iterations. So the grid is walked once and those tests are applied once, instead of turning up
+// every neighbour twenty times a step and dropping most of them again on `ca == cb`.
+//
+// The list is built with a skin and made again once the two largest displacements since it was
+// built add up to that skin: a pair is closed by two atoms, each moving at most its own distance,
+// so until then no pair can have come within its bound unseen.
+struct StericList {
+  std::vector<int> a, b;      // dense slots, a < b, sorted: a fixed order, so a seed repeats
+  std::vector<double> ref;    // where each live atom sat when the list was built, 3 per live atom
+  size_t builds = 0;          // how often it had to be built, for the trace
+  bool valid = false;
+};
+
+// Built on the same uniform grid as the walk it replaces, its cells widened by the skin so that a
+// pair within bound + skin is always among the 27 visited. A stray atom still stretches the box,
+// and the cells still grow until there are at most eight an atom (KITE). The caller has already
+// established that the coordinates are finite.
+inline void buildStericList(StericList& L, const Vdw& vd, const ModelGuidance& G,
+                            const float* x, const double* upd, double skin) {
+  const size_t nl = vd.live.size();
+  L.a.clear();
+  L.b.clear();
+  L.ref.resize(nl * 3);
+  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+  for (size_t u = 0; u < nl; ++u) {
+    const size_t sl = (size_t)vd.live[u] * 3;
+    for (int cc = 0; cc < 3; ++cc) {
+      const double v = (double)x[sl + cc] + upd[sl + cc];
+      L.ref[u * 3 + cc] = v;
+      lo[cc] = std::min(lo[cc], v);
+      hi[cc] = std::max(hi[cc], v);
+    }
+  }
+  double cs = vd.cell + skin, want[3] = {1, 1, 1};
+  for (;;) {
+    for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
+    if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
+    cs *= 1.25;
+  }
+  const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
+  const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
+  std::vector<int> head(cells, -1), next(nl, -1);
+  auto cellOf = [&](size_t u, int* ix) {
+    for (int cc = 0; cc < 3; ++cc)
+      ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((L.ref[u * 3 + cc] - lo[cc]) / cs)));
+    return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
+  };
+  for (size_t u = 0; u < nl; ++u) {
+    int ix[3];
+    const size_t cidx = cellOf(u, ix);
+    next[u] = head[cidx];
+    head[cidx] = (int)u;
+  }
+  for (size_t u = 0; u < nl; ++u) {
+    const int sa = vd.live[u];
+    const int ca = vd.chain[(size_t)sa];
+    if (!vd.chainBig[(size_t)ca]) continue;
+    int ix[3];
+    cellOf(u, ix);
+    for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+      const int jx = ix[0] + dx, jy = ix[1] + dy, jz = ix[2] + dz;
+      if (jx < 0 || jy < 0 || jz < 0 || jx >= dim[0] || jy >= dim[1] || jz >= dim[2]) continue;
+      for (int v2 = head[((size_t)jx * dim[1] + jy) * dim[2] + jz]; v2 >= 0; v2 = next[(size_t)v2]) {
+        if ((size_t)v2 <= u) continue;                          // (each pair once)
+        const int sb = vd.live[(size_t)v2];
+        const int cb = vd.chain[(size_t)sb];
+        if (ca == cb) continue;                                 // (same chain: not Boltz's business here)
+        if (!vd.chainBig[(size_t)cb]) continue;
+        if (vd.joined[(size_t)ca * vd.chains + cb]) continue;   // (chains a bond joins)
+        const double reach =
+            ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - G.vdwBuffer) + skin;
+        double d2 = 0;
+        for (int cc = 0; cc < 3; ++cc) {
+          const double r = L.ref[u * 3 + cc] - L.ref[(size_t)v2 * 3 + cc];
+          d2 += r * r;
+        }
+        if (!(d2 < reach * reach)) continue;
+        L.a.push_back(sa);
+        L.b.push_back(sb);
+      }
+    }
+  }
+  // Sorted by slot, so that the order the walk accumulates in does not depend on where the grid
+  // happened to put the atoms, nor on which iteration the list was built at.
+  std::vector<size_t> ord(L.a.size());
+  for (size_t k = 0; k < ord.size(); ++k) ord[k] = k;
+  std::sort(ord.begin(), ord.end(), [&](size_t i, size_t j) {
+    return L.a[i] != L.a[j] ? L.a[i] < L.a[j] : L.b[i] < L.b[j];
+  });
+  std::vector<int> sa2(ord.size()), sb2(ord.size());
+  for (size_t k = 0; k < ord.size(); ++k) { sa2[k] = L.a[ord[k]]; sb2[k] = L.b[ord[k]]; }
+  L.a.swap(sa2);
+  L.b.swap(sb2);
+  L.valid = true;
+  ++L.builds;
+}
+#endif
+
 inline bool stereoActive() { return LF_PHYS_GUIDE && M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
 
 inline const Stereos& stereos() {
@@ -569,11 +685,18 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   std::vector<double> upd(n3), grad(n3), E(np), dE(np), negExp(np), soft(np), unit(np * 3), Z, F;
 #if LF_PHYS_GUIDE
   std::vector<double> projected, correction;
+  StericList steric;              // its buffers are kept across the samples, its contents are not
+#endif
+#if LF_PHYS_GUIDE && LF_STERIC_VERIFY
+  std::vector<double> gradBefore(n3);
+  double stericWorstAbs = 0, stericWorstRel = 0;
+  size_t stericChecks = 0;
 #endif
   for (int s = 0; s < ns; ++s) {
     float* x = host.data() + (size_t)s * n3;
     std::fill(upd.begin(), upd.end(), 0.0);
 #if LF_PHYS_GUIDE
+    steric.valid = false;         // (another sample's coordinates: nothing here carries over)
     // Engine order: project this sample's denoised x0, then refine it with the usual mu.
     if (G.chiralProject && !layout.slot.empty()) {
 #if LF_FORCE_TRACE
@@ -650,95 +773,177 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             for (int cc = 0; cc < 3; ++cc)
               grad[(size_t)q[v] * 3 + cc] += G.stereoWeight * dE * flip * g[v * 3 + cc];
         }
-      // steric overlap: every cross-chain pair that is too close, found on a uniform grid
+      // steric overlap: every cross-chain pair that is too close, taken from the list above. vdwActive() is false
+      // without LF_PHYS_GUIDE, so with only boltz2's forced contacts built in this term never runs and the list it
+      // needs is not declared either.
+#if LF_PHYS_GUIDE
       if (vdwIt) {
         const size_t nl = vd.live.size();
-        double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-        for (size_t u = 0; u < nl; ++u) {
+#if LF_STERIC_VERIFY
+        std::copy(grad.begin(), grad.end(), gradBefore.begin());
+#endif
+        constexpr double skin = (double)(LF_STERIC_SKIN);
+        // One pass over the live atoms: whether the coordinates are still finite, and the two largest distances any
+        // atom has moved since the list was built. Coordinates that are not finite have no cell, so the term sits that
+        // iteration out and the sampler reports them itself; the list goes with them, as it cannot span one.
+        bool allFinite = true;
+        double max1 = 0, max2 = 0;               // (squared)
+        for (size_t u = 0; u < nl && allFinite; ++u) {
           const size_t sl = (size_t)vd.live[u] * 3;
+          double p[3];
           for (int cc = 0; cc < 3; ++cc) {
-            const double v = (double)x[sl + cc] + upd[sl + cc];
-            lo[cc] = std::min(lo[cc], v); hi[cc] = std::max(hi[cc], v);
+            p[cc] = (double)x[sl + cc] + upd[sl + cc];
+            if (!std::isfinite(p[cc])) { allFinite = false; break; }
           }
-        }
-        // A stray atom stretches the box, so the cells grow until there are at most eight an atom (KITE): a wider cell
-        // still holds every candidate in its 27, with more distances to check. Coordinates that are not finite have no
-        // cell - min and max step over a NaN - so the term sits that iteration out and the sampler reports them itself.
-        double cs = vd.cell, sum = 0;
-        for (size_t u = 0; u < nl; ++u)
-          for (int cc = 0; cc < 3; ++cc) sum += (double)x[(size_t)vd.live[u] * 3 + cc] + upd[(size_t)vd.live[u] * 3 + cc];
-        const bool finite = std::isfinite(sum);
-        double want[3] = {1, 1, 1};
-        while (finite) {
-          for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
-          if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
-          cs *= 1.25;
-        }
-        const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
-        const size_t cells = finite ? (size_t)dim[0] * dim[1] * dim[2] : 0;
-        std::vector<int> head(cells, -1), next(nl, -1);
-        auto cellOf = [&](size_t u) {
-          const size_t sl = (size_t)vd.live[u] * 3;
-          int ix[3];
+          if (!allFinite || !steric.valid) continue;       // (nothing yet to measure against)
+          double d2 = 0;
           for (int cc = 0; cc < 3; ++cc) {
-            const double v = (double)x[sl + cc] + upd[sl + cc];
-            ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+            const double v = p[cc] - steric.ref[u * 3 + cc];
+            d2 += v * v;
           }
-          return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
-        };
-        for (size_t u = 0; u < nl && finite; ++u) { const size_t cidx = cellOf(u); next[u] = head[cidx]; head[cidx] = (int)u; }
-        for (size_t u = 0; u < nl && finite; ++u) {
-          const int sa = vd.live[u];
-          const int ca = vd.chain[(size_t)sa];
-          if (!vd.chainBig[(size_t)ca]) continue;
-          int ix[3];
-          {
-            const size_t sl = (size_t)sa * 3;
+          if (d2 > max2) { if (d2 > max1) { max2 = max1; max1 = d2; } else max2 = d2; }
+        }
+        if (!allFinite) {
+          steric.valid = false;
+        } else {
+          // It takes two atoms to close a pair, and they are two different atoms, so the list holds until the two
+          // largest displacements together cover the skin - not until one of them does. BioEmu-2's own Verlet lists
+          // judge theirs the same way (cpp/bioemu2/src/steer.h, VERLET_SKIN 1.15).
+          if (steric.valid && max1 > 0 && std::sqrt(max1) + std::sqrt(max2) > skin - 1e-7) steric.valid = false;
+          if (!steric.valid) buildStericList(steric, vd, G, x, upd.data(), skin);
+          for (size_t k = 0; k < steric.a.size(); ++k) {
+            const int sa = steric.a[k], sb = steric.b[k];
+            const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - G.vdwBuffer);
+            const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
+            double r3[3], len = 0;
             for (int cc = 0; cc < 3; ++cc) {
-              const double v = (double)x[sl + cc] + upd[sl + cc];
-              ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+              r3[cc] = ((double)x[ia + cc] + upd[ia + cc]) - ((double)x[ib + cc] + upd[ib + cc]);
+              len += r3[cc] * r3[cc];
+            }
+            len = std::sqrt(len);
+            if (G.vdwVina && len < 1e-8) len = 1e-8;  // Vina clamps both the distance and the unit-vector divisor.
+            if (!(len < bound) || !(len > 0)) continue;          // (beyond the threshold: not evaluated)
+            double dEdd = -1.0;                                  // (Boltz: dE/dd = -1 below the bound)
+            if (G.vdwVina) {
+              // Protenix's Vina terms on the surface distance, and their derivatives
+              const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
+              const double sd = len - sumR;
+              const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
+              const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
+              dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
+                   + -0.5 * e2 * (sd - 3.0)
+                   + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
+            }
+            for (int cc = 0; cc < 3; ++cc) {
+              const double g1 = wVdw * dEdd * r3[cc] / len;
+              grad[ia + cc] += g1;
+              grad[ib + cc] -= g1;
             }
           }
-          for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
-            const int jx = ix[0] + dx, jy = ix[1] + dy, jz = ix[2] + dz;
-            if (jx < 0 || jy < 0 || jz < 0 || jx >= dim[0] || jy >= dim[1] || jz >= dim[2]) continue;
-            for (int v2 = head[((size_t)jx * dim[1] + jy) * dim[2] + jz]; v2 >= 0; v2 = next[(size_t)v2]) {
-              if ((size_t)v2 <= u) continue;                       // (each pair once)
-              const int sb = vd.live[(size_t)v2];
-              const int cb = vd.chain[(size_t)sb];
-              if (ca == cb) continue;                              // (same chain: not Boltz's business here)
-              if (!vd.chainBig[(size_t)cb]) continue;
-              if (vd.joined[(size_t)ca * vd.chains + cb]) continue;   // (chains a bond joins)
-              const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - G.vdwBuffer);
-              const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
-              double r3[3], len = 0;
+#if LF_STERIC_VERIFY
+          // The grid walk this list replaces, kept verbatim as the reference. Built with
+          // LF_STERIC_VERIFY=1 it runs beside the list on every iteration of every real fold and
+          // stops the job on any disagreement, so a pair the list missed cannot pass unnoticed.
+          {
+            std::vector<double> gradList(grad);
+            std::copy(gradBefore.begin(), gradBefore.end(), grad.begin());
+            double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+            for (size_t u = 0; u < nl; ++u) {
+              const size_t sl = (size_t)vd.live[u] * 3;
               for (int cc = 0; cc < 3; ++cc) {
-                r3[cc] = ((double)x[ia + cc] + upd[ia + cc]) - ((double)x[ib + cc] + upd[ib + cc]);
-                len += r3[cc] * r3[cc];
-              }
-              len = std::sqrt(len);
-              if (G.vdwVina && len < 1e-8) len = 1e-8;  // Vina clamps both the distance and the unit-vector divisor.
-              if (!(len < bound) || !(len > 0)) continue;          // (beyond the threshold: not evaluated)
-              double dEdd = -1.0;                                  // (Boltz: dE/dd = -1 below the bound)
-              if (G.vdwVina) {
-                // Protenix's Vina terms on the surface distance, and their derivatives
-                const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
-                const double sd = len - sumR;
-                const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
-                const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
-                dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
-                     + -0.5 * e2 * (sd - 3.0)
-                     + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
-              }
-              for (int cc = 0; cc < 3; ++cc) {
-                const double g1 = wVdw * dEdd * r3[cc] / len;
-                grad[ia + cc] += g1;
-                grad[ib + cc] -= g1;
+                const double v = (double)x[sl + cc] + upd[sl + cc];
+                lo[cc] = std::min(lo[cc], v); hi[cc] = std::max(hi[cc], v);
               }
             }
+            double cs = vd.cell;
+            double want[3] = {1, 1, 1};
+            for (;;) {
+              for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
+              if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
+              cs *= 1.25;
+            }
+            const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
+            const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
+            std::vector<int> head(cells, -1), next(nl, -1);
+            auto cellOf = [&](size_t u) {
+              const size_t sl = (size_t)vd.live[u] * 3;
+              int ix[3];
+              for (int cc = 0; cc < 3; ++cc) {
+                const double v = (double)x[sl + cc] + upd[sl + cc];
+                ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+              }
+              return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
+            };
+            for (size_t u = 0; u < nl; ++u) { const size_t cidx = cellOf(u); next[u] = head[cidx]; head[cidx] = (int)u; }
+            for (size_t u = 0; u < nl; ++u) {
+              const int sa = vd.live[u];
+              const int ca = vd.chain[(size_t)sa];
+              if (!vd.chainBig[(size_t)ca]) continue;
+              int ix[3];
+              {
+                const size_t sl = (size_t)sa * 3;
+                for (int cc = 0; cc < 3; ++cc) {
+                  const double v = (double)x[sl + cc] + upd[sl + cc];
+                  ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+                }
+              }
+              for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+                const int jx = ix[0] + dx, jy = ix[1] + dy, jz = ix[2] + dz;
+                if (jx < 0 || jy < 0 || jz < 0 || jx >= dim[0] || jy >= dim[1] || jz >= dim[2]) continue;
+                for (int v2 = head[((size_t)jx * dim[1] + jy) * dim[2] + jz]; v2 >= 0; v2 = next[(size_t)v2]) {
+                  if ((size_t)v2 <= u) continue;
+                  const int sb = vd.live[(size_t)v2];
+                  const int cb = vd.chain[(size_t)sb];
+                  if (ca == cb) continue;
+                  if (!vd.chainBig[(size_t)cb]) continue;
+                  if (vd.joined[(size_t)ca * vd.chains + cb]) continue;
+                  const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - G.vdwBuffer);
+                  const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
+                  double r3[3], len = 0;
+                  for (int cc = 0; cc < 3; ++cc) {
+                    r3[cc] = ((double)x[ia + cc] + upd[ia + cc]) - ((double)x[ib + cc] + upd[ib + cc]);
+                    len += r3[cc] * r3[cc];
+                  }
+                  len = std::sqrt(len);
+                  if (G.vdwVina && len < 1e-8) len = 1e-8;
+                  if (!(len < bound) || !(len > 0)) continue;
+                  double dEdd = -1.0;
+                  if (G.vdwVina) {
+                    const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
+                    const double sd = len - sumR;
+                    const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
+                    const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
+                    dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
+                         + -0.5 * e2 * (sd - 3.0)
+                         + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
+                  }
+                  for (int cc = 0; cc < 3; ++cc) {
+                    const double g1 = wVdw * dEdd * r3[cc] / len;
+                    grad[ia + cc] += g1;
+                    grad[ib + cc] -= g1;
+                  }
+                }
+              }
+            }
+            double worstAbs = 0, scale = 0;
+            for (size_t i = 0; i < n3; ++i) {
+              worstAbs = std::max(worstAbs, std::fabs(gradList[i] - grad[i]));
+              scale = std::max(scale, std::fabs(grad[i]));
+            }
+            stericWorstAbs = std::max(stericWorstAbs, worstAbs);
+            stericWorstRel = std::max(stericWorstRel, scale > 0 ? worstAbs / scale : 0.0);
+            ++stericChecks;
+            if (!(worstAbs <= 1e-9 * std::max(1.0, scale)))
+              lfFailJob("steric pair list disagrees with the grid walk at step " + std::to_string(step) +
+                        " sample " + std::to_string(s) + " iteration " + std::to_string(it) +
+                        ": largest difference " + std::to_string(worstAbs) +
+                        " against a largest gradient of " + std::to_string(scale));
+            std::copy(gradList.begin(), gradList.end(), grad.begin());
           }
+#endif
         }
       }
+#endif
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= G.mu * grad[i];
         continue;
@@ -806,6 +1011,17 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     for (size_t i = 0; i < n3; ++i) x[i] = (float)((double)x[i] + upd[i]);
   }
 
+#if LF_PHYS_GUIDE
+#if LF_STERIC_VERIFY
+  if (stericChecks)
+    printf("steric verify: step %d, %zu iteration(s) checked against the grid walk, largest difference %.3e "
+           "(%.3e relative), %zu list build(s)\n",
+           step, stericChecks, stericWorstAbs, stericWorstRel, steric.builds);
+#elif LF_FORCE_TRACE
+  if (vd.any) printf("steric list: step %d, %zu build(s) over %d sample(s), %zu pair(s) held\n",
+                     step, steric.builds, ns, steric.a.size());
+#endif
+#endif
   CK(cudaMemcpyAsync(g, host.data(), all3 * 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaStreamSynchronize(STREAM));
   return g;
