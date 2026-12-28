@@ -531,9 +531,21 @@ upSwiglu3_80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __r
 #endif  // LF_DIFF16_BOLTZ_UP_SM80
 
 #if LF_DIFFGLU80_SLAB_SM80
+// Choose once from the weights' own name, before the first pack. On Ampere --fp8
+// requests INT8. Its per-job DIFF_I8_MODEL flag is only set after weights load.
+enum class SlabModel { None, OpenDDE, Boltz2 };
+inline LF_TLS SlabModel slabModel = SlabModel::None;
+inline void setSlabModel(const std::string& name) {
+  slabModel = SlabModel::None;
+  if (!DIFF_HALF || proc().f32 || int8Asked()) return;
+  if (LF_DIFF16_OPENDDE_SM80 && (name == "opendde_v2" || name == "opendde")) slabModel = SlabModel::OpenDDE;
+  if (LF_DIFF16_BOLTZ_UP_SM80 && name == "boltz2") slabModel = SlabModel::Boltz2;
+}
+
 // Static Ampere (sm_80..sm_87) readiness with static card VRAM floor (>= 12 GiB: protects 8 GB cards
 // like Protenix-2@600 without any per-fold SCRATCH_DIRECT / roomFor() free-memory dependence).
 inline bool sm80SlabOk() {
+  if (slabModel == SlabModel::None || !DIFF_HALF) return false;
   static const bool ok = [] {
     const int cc = ccOf();
     return bf16Kernels() && cc >= 80 && cc < 89 &&
@@ -1004,10 +1016,10 @@ inline bool runUpSwiglu3(const half* X, const half* W1, half* out, int rows, int
 // this build & card can launch, preflights upfront room once at load, and cleanly declines on OOM
 // (zero lfFailJob/lfExit, zero per-fold roomFor() dependence, identical across cold/--serve/capture).
 inline void prepareModel() {
+  if (!sm80SlabOk()) return;
   SLAB.ensureHook();
   if (SLAB.prepared || SLAB.declined) return;
   if (capturingNow()) return;
-  if (!sm80SlabOk()) { SLAB.decline(); return; }
 
   const std::string Tn = "diffusion.transformer";
   if (!M.has(Tn + ".channels") || !M.has(Tn + ".blocksPerSuperBlock")) {
@@ -1042,6 +1054,7 @@ inline void prepareModel() {
       const std::string f1 = B + ".ffwTransition1";
       if (!hasW(f1)) continue;
       const bool upB = hasW(B + ".ffwAToB");
+      if (upB != (slabModel == SlabModel::Boltz2)) continue;
       if (upB) {
 #if LF_DIFF16_BOLTZ_UP_SM80
         const std::string fUp = B + ".ffwAToB";
@@ -1107,7 +1120,8 @@ inline void ensurePrepared() {
 
 inline bool runUpSwiglu(const half* X, const half* W1, half* out, int rows, int C, int I) {
 #if LF_DIFF16_OPENDDE_SM80
-  if (sm80SlabOk()) {
+  if (slabModel == SlabModel::OpenDDE && sm80SlabOk()) {
+    // On a short tail or a declined pack let the caller try its usual upPlainW.
     return runUpSwigluSlab(X, W1, out, rows, C, I);
   }
 #endif

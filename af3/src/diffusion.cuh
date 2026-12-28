@@ -6082,13 +6082,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = true;
 #if LF_DIFF16_BOLTZ_UP_SM80
         } else if (!up8 && !tok && up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
+                   diffglu80::slabModel == diffglu80::SlabModel::Boltz2 && diffglu80::sm80SlabOk() &&
                    diffglu80::runUpSwiglu3(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
           upSwF16Done = true;
 #endif
         } else if (!up8 && !upI8WideDone && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
-#if LF_DIFF16_OPENDDE_SM80
-                   !diffglu80::sm80SlabOk() &&
-#endif
                    !SCRATCH_DIRECT &&      // (its weights are a second copy, 0.11 GB: Protenix-2 at 600 tokens in 8 GB ran out)
                    ccOf() == 80 && glu80::usePlain(C, I) && smHolds(2, glu80::SMEM) &&
                    (((uintptr_t)at(tn, C) & 15) == 0) && (((uintptr_t)at(gated, I) & 15) == 0)) {
