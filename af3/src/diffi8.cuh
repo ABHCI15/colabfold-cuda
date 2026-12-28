@@ -79,6 +79,15 @@
 #define LF_DIFF_I8_V2 1
 #endif
 
+// Opt-in (default OFF) zero-SMEM in-warp 256-point Walsh-Hadamard rotated INT8 diffusion quantizer
+// & weight packer (see af3/src/bean/diffi8_had256.bean). Exact orthogonal identity (X H_256)(H_256^T W) = X W
+// slashes INT8 error 1.8x-5.7x across Q/K/V/G, Out, SwiGLU Up, and Down (matching the full 768x768 random
+// orthogonal ceiling) and fuses Q,K,V,G into one INT8 IMMA GEMM (eliminating FP16 Q,K cublasGemmEx and
+// AdaLN DUAL_OUT writes). Active only when K % 256 == 0.
+#ifndef LF_DIFF_I8_HAD256
+#define LF_DIFF_I8_HAD256 0
+#endif
+
 namespace diffi8 {
 
 #define DI8_DEV __device__ __forceinline__
@@ -93,6 +102,154 @@ DI8_DEV uint32_t q4f(float a, float b, float c, float d, float s) {
   auto rb = [](float v) { return __float_as_uint(v + 12582912.f) & 255u; };
   return rb(a * s) | (rb(b * s) << 8) | (rb(c * s) << 16) | (rb(d * s) << 24);
 }
+
+#if LF_DIFF_I8_HAD256
+// Exact in-warp orthonormal 256-point Walsh-Hadamard Transform: y = (1/16) * H_256 * x (0 B SMEM, 0 barriers).
+// Layout A (lane8): lane in 0..31 holds 8 consecutive elements [lane*8 + 0..7].
+DI8_DEV void wht256_lane8(float (&v)[8], int lane) {
+  auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
+  bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
+  bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
+  bf(v[0], v[4]); bf(v[1], v[5]); bf(v[2], v[6]); bf(v[3], v[7]);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[j], mask);
+      v[j] = hi ? (o - v[j]) : (v[j] + o);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) v[j] *= 0.0625f;
+}
+
+// Layout A-H2 (lane8 half2): 2x fewer SHFL.BFLY + half2 arithmetic, scaling by 0.5 at stages 0, 1, 4, 6
+// (total 1/16, safe for normal rows; extreme |x| overflow or tiny <1e-2 rows retry in FP32 via quantRowHadF32Cold).
+DI8_DEV void wht256_lane8_h2(uint4& u, int lane) {
+  __half2 h[4] = {
+    *reinterpret_cast<__half2*>(&u.x), *reinterpret_cast<__half2*>(&u.y),
+    *reinterpret_cast<__half2*>(&u.z), *reinterpret_cast<__half2*>(&u.w)
+  };
+  const __half2 s_pm = __halves2half2(__float2half(0.5f), __float2half(-0.5f));
+  const __half2 s_hlf = __float2half2_rn(0.5f);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const __half2 sw = __hmul2(__lowhigh2highlow(h[j]), s_hlf);
+    h[j] = __hfma2(h[j], s_pm, sw);
+  }
+  auto bf2 = [](__half2& a, __half2& b) { const __half2 t = __hadd2(a, b); b = __hsub2(a, b); a = t; };
+  bf2(h[0], h[1]); bf2(h[2], h[3]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) h[j] = __hmul2(h[j], s_hlf);
+  bf2(h[0], h[2]); bf2(h[1], h[3]);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const __half2 sgn = (lane & mask) ? __float2half2_rn(-1.f) : __float2half2_rn(1.f);
+    const bool do_hlf = (mask == 2 || mask == 8);
+    const __half2 sc = do_hlf ? __hmul2(sgn, s_hlf) : sgn;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t raw = *reinterpret_cast<uint32_t*>(&h[j]);
+      const uint32_t peer_raw = __shfl_xor_sync(0xffffffffu, raw, mask);
+      const __half2 peer = *reinterpret_cast<const __half2*>(&peer_raw);
+      h[j] = __hfma2(h[j], sc, do_hlf ? __hmul2(peer, s_hlf) : peer);
+    }
+  }
+  u.x = *reinterpret_cast<uint32_t*>(&h[0]); u.y = *reinterpret_cast<uint32_t*>(&h[1]);
+  u.z = *reinterpret_cast<uint32_t*>(&h[2]); u.w = *reinterpret_cast<uint32_t*>(&h[3]);
+}
+
+// Cold FP32 Had256 fallback for extreme-magnitude (FP16 overflow), tiny (<1e-2), or non-finite rows.
+__device__ __noinline__ void quantRowHadF32Cold(const uint4* __restrict__ xr, int8_t* __restrict__ out8,
+                                                float* __restrict__ outSc, int row, int K, int lane) {
+  const int n8 = K >> 3;
+  float mx = 0.f, chk = 0.f;
+  for (int i = lane; i < n8; i += 32) {
+    const uint4 v = xr[i];
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+    float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+    wht256_lane8(fv, lane);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { chk += fv[j]; mx = fmaxf(mx, fabsf(fv[j])); }
+  }
+  const int bad = __any_sync(0xffffffffu, !isfinite(chk));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  const bool ok = (!bad && mx > 1e-30f && isfinite(mx));
+  const float qSc = ok ? (127.f / mx) : 0.f;
+  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+  uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
+  for (int i = lane; i < n8; i += 32) {
+    uint2 q = make_uint2(0u, 0u);
+    if (ok) {
+      const uint4 v = xr[i];
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+      float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+      wht256_lane8(fv, lane);
+      q.x = q4f(fv[0], fv[1], fv[2], fv[3], qSc);
+      q.y = q4f(fv[4], fv[5], fv[6], fv[7], qSc);
+    }
+    or8[i] = q;
+  }
+}
+
+// Layout B (samples4x2): lane in 0..31 holds h=0 -> [lane*4 + 0..3], h=1 -> [128 + lane*4 + 0..3].
+// Commutativity of H_2^{\otimes 8} yields the exact same (1/16) * H_256 matrix as Layout A and Layout C.
+DI8_DEV void wht256_samples4x2(float (&o)[2][4], int lane) {
+  auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    bf(o[h][0], o[h][1]); bf(o[h][2], o[h][3]);
+    bf(o[h][0], o[h][2]); bf(o[h][1], o[h][3]);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) bf(o[0][j], o[1][j]);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float p = __shfl_xor_sync(0xffffffffu, o[h][j], mask);
+        o[h][j] = hi ? (p - o[h][j]) : (o[h][j] + p);
+      }
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[h][j] *= 0.0625f;
+}
+
+// Layout C (cta256): 256 threads/CTA, tid in 0..255 holds 1 element of the 256-block; sW[256] in SMEM.
+DI8_DEV float wht256_cta256(float val, int tid, float* sW) {
+  const int lane = tid & 31;
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const float o = __shfl_xor_sync(0xffffffffu, val, mask);
+    val = (lane & mask) ? (o - val) : (val + o);
+  }
+  sW[tid] = val;
+  __syncthreads();
+#pragma unroll
+  for (int mask = 32; mask <= 128; mask <<= 1) {
+    const float o = sW[tid ^ mask];
+    __syncthreads();
+    val = (tid & mask) ? (o - val) : (val + o);
+    sW[tid] = val;
+    __syncthreads();
+  }
+  return val * 0.0625f;
+}
+#endif
 
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
 DI8_DEV void cp16(uint32_t dst, const void* src, bool valid) {
@@ -128,6 +285,45 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
   const int row = blockIdx.x * 4 + warp;
   if (row >= rows) return;
   const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)row * K);
+#if LF_DIFF_I8_HAD256
+  uint4 v[VECS];
+  __half2 mx2 = __float2half2_rn(0.f);
+  __half2 chk = __float2half2_rn(0.f);
+#pragma unroll
+  for (int i = 0; i < VECS; ++i) {
+    v[i] = xr[i * 32 + lane];
+    wht256_lane8_h2(v[i], lane);
+    const __half2 h0 = *reinterpret_cast<const __half2*>(&v[i].x);
+    const __half2 h1 = *reinterpret_cast<const __half2*>(&v[i].y);
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&v[i].z);
+    const __half2 h3 = *reinterpret_cast<const __half2*>(&v[i].w);
+    chk = __hadd2(chk, __hadd2(__hadd2(h0, h1), __hadd2(h2, h3)));
+    mx2 = __hmax2(mx2, __hmax2(__hmax2(__habs2(h0), __habs2(h1)), __hmax2(__habs2(h2), __habs2(h3))));
+  }
+  const float2 cf = __half22float2(chk);
+  float mx = fmaxf(__low2float(mx2), __high2float(mx2));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  if (__any_sync(0xffffffffu, !isfinite(cf.x + cf.y)) || (mx > 0.f && mx < 1e-2f)) {
+    quantRowHadF32Cold(xr, out8, outSc, row, K, lane);
+    return;
+  }
+  const bool ok = (mx > 1e-30f && isfinite(mx));
+  const float qSc = ok ? (127.f / mx) : 0.f;
+  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+  uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
+#pragma unroll
+  for (int i = 0; i < VECS; ++i) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].w));
+    uint2 q;
+    q.x = ok ? q4f(f0.x, f0.y, f1.x, f1.y, qSc) : 0u;
+    q.y = ok ? q4f(f2.x, f2.y, f3.x, f3.y, qSc) : 0u;
+    or8[i * 32 + lane] = q;
+  }
+#else
   uint4 v[VECS];
   __half2 mx2 = __float2half2_rn(0.f);
 #pragma unroll
@@ -157,6 +353,7 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
     q.y = ok ? q4f(f2.x, f2.y, f3.x, f3.y, qSc) : 0u;
     or8[i * 32 + lane] = q;
   }
+#endif
 #else
   (void)x; (void)out8; (void)outSc; (void)rows; __trap();
 #endif
@@ -172,6 +369,49 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
   if (row >= rows) return;
   const int n8 = K >> 3;
   const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)row * K);
+#if LF_DIFF_I8_HAD256
+  if ((K & 255) == 0) {
+    float mx = 0.f;
+    int bad = 0;
+    for (int i = lane; i < n8; i += 32) {
+      const uint4 v = xr[i];
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+      float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+      wht256_lane8(fv, lane);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (!isfinite(fv[j])) bad = 1;
+        mx = fmaxf(mx, fabsf(fv[j]));
+      }
+    }
+    bad = __any_sync(0xffffffffu, bad);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const bool ok = (!bad && mx > 1e-30f && isfinite(mx));
+    const float qSc = ok ? (127.f / mx) : 0.f;
+    if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+    uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
+    for (int i = lane; i < n8; i += 32) {
+      uint2 q = make_uint2(0u, 0u);
+      if (ok) {
+        const uint4 v = xr[i];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+        float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+        wht256_lane8(fv, lane);
+        q.x = q4f(fv[0], fv[1], fv[2], fv[3], qSc);
+        q.y = q4f(fv[4], fv[5], fv[6], fv[7], qSc);
+      }
+      or8[i] = q;
+    }
+    return;
+  }
+#endif
   __half2 mx2 = __float2half2_rn(0.f);
   for (int i = lane; i < n8; i += 32) {
     const uint4 v = xr[i];
@@ -204,6 +444,74 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
 #endif
 }
 
+// One-time weight packer helper: transforms a single column W[:, col] (stride ldW) into wq[n, :] + wSc[n].
+// When LF_DIFF_I8_HAD256 && (K % 256 == 0), applies block-diagonal orthonormal H_256 along K (2 passes, 0 B spills).
+DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst, float* __restrict__ wSc,
+                           int K, int ldW, int col, int n) {
+  const int tid = threadIdx.x;
+  __shared__ float sm[8];
+#if LF_DIFF_I8_HAD256
+  __shared__ float sW[256];
+  __shared__ int sBad;
+  if ((K & 255) == 0) {
+    if (tid == 0) sBad = 0;
+    __syncthreads();
+    float mx = 0.f;
+    int bad = 0;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      const float v = wht256_cta256(__half2float(W[(size_t)(k0 + tid) * ldW + col]), tid, sW);
+      if (!isfinite(v)) bad = 1;
+      mx = fmaxf(mx, fabsf(v));
+    }
+    if (__any_sync(0xffffffffu, bad) && (tid & 31) == 0) atomicOr(&sBad, 1);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) sm[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+      float v = (tid < 8) ? sm[tid] : 0.f;
+#pragma unroll
+      for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+      if (tid == 0) sm[0] = v;
+    }
+    __syncthreads();
+    const float rmx = sm[0];
+    const bool ok = (!sBad && rmx > 1e-30f && isfinite(rmx));
+    const float qSc = ok ? (127.f / rmx) : 0.f;
+    if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      if (ok) {
+        const float v = wht256_cta256(__half2float(W[(size_t)(k0 + tid) * ldW + col]), tid, sW);
+        dst[k0 + tid] = (int8_t)__float2int_rn(v * qSc);
+      } else {
+        dst[k0 + tid] = (int8_t)0;
+      }
+    }
+    return;
+  }
+#endif
+  float mx = 0.f;
+  for (int k = tid; k < K; k += 256) mx = fmaxf(mx, fabsf(__half2float(W[(size_t)k * ldW + col])));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  if ((tid & 31) == 0) sm[tid >> 5] = mx;
+  __syncthreads();
+  if (tid < 32) {
+    float v = (tid < 8) ? sm[tid] : 0.f;
+#pragma unroll
+    for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (tid == 0) sm[0] = v;
+  }
+  __syncthreads();
+  const float rmx = sm[0];
+  const bool ok = (rmx > 1e-30f && isfinite(rmx));
+  const float qSc = ok ? (127.f / rmx) : 0.f;
+  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+  for (int k = tid; k < K; k += 256) {
+    dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * ldW + col]) * qSc) : (int8_t)0;
+  }
+}
+
 // One-time weight packer: W [K][N] row-major half -> wq [N][K] int8 + wSc [N] float (invScale = colMax / 127).
 // When SWIGLU=true (N = 2*I), interleaves 32 columns of W1a and the matching 32 columns of W1b per 64-col warp slice.
 template <bool SWIGLU>
@@ -218,29 +526,7 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
     const int h = tile * 64 + wcol * 32 + (r & 31);
     col = (r < 32) ? h : (I + h);
   }
-  const int tid = threadIdx.x;
-  float mx = 0.f;
-  for (int k = tid; k < K; k += 256) mx = fmaxf(mx, fabsf(__half2float(W[(size_t)k * N + col])));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[8];
-  if ((tid & 31) == 0) sm[tid >> 5] = mx;
-  __syncthreads();
-  if (tid < 32) {
-    float v = (tid < 8) ? sm[tid] : 0.f;
-#pragma unroll
-    for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if (tid == 0) sm[0] = v;
-  }
-  __syncthreads();
-  const float rmx = sm[0];
-  const bool ok = (rmx > 1e-30f && isfinite(rmx));
-  const float qSc = ok ? (127.f / rmx) : 0.f;
-  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
-  int8_t* dst = wq + (size_t)n * K;
-  for (int k = tid; k < K; k += 256) {
-    dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * N + col]) * qSc) : (int8_t)0;
-  }
+  packColI8Impl(W, wq + (size_t)n * K, wSc, K, N, col, n);
 #else
   (void)W; (void)wq; (void)wSc; (void)K; (void)N; (void)I; __trap();
 #endif
@@ -257,29 +543,7 @@ packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __re
   const int tile = n / 96, r = n % 96;
   const int branch = r / 32, h = tile * 32 + (r & 31);
   const int col = branch * I + h;
-  const int tid = threadIdx.x;
-  float mx = 0.f;
-  for (int k = tid; k < K; k += 256) mx = fmaxf(mx, fabsf(__half2float(W[(size_t)k * N + col])));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[8];
-  if ((tid & 31) == 0) sm[tid >> 5] = mx;
-  __syncthreads();
-  if (tid < 32) {
-    float v = (tid < 8) ? sm[tid] : 0.f;
-#pragma unroll
-    for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if (tid == 0) sm[0] = v;
-  }
-  __syncthreads();
-  const float rmx = sm[0];
-  const bool ok = (rmx > 1e-30f && isfinite(rmx));
-  const float qSc = ok ? (127.f / rmx) : 0.f;
-  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
-  int8_t* dst = wq + (size_t)n * K;
-  for (int k = tid; k < K; k += 256) {
-    dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * N + col]) * qSc) : (int8_t)0;
-  }
+  packColI8Impl(W, wq + (size_t)n * K, wSc, K, N, col, n);
 #else
   (void)W; (void)wq; (void)wSc; (void)K; (void)N; (void)I; __trap();
 #endif
@@ -293,30 +557,7 @@ packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* _
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
-  const int col = colOff + n;
-  const int tid = threadIdx.x;
-  float mx = 0.f;
-  for (int k = tid; k < K; k += 256) mx = fmaxf(mx, fabsf(__half2float(W[(size_t)k * ldW + col])));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[8];
-  if ((tid & 31) == 0) sm[tid >> 5] = mx;
-  __syncthreads();
-  if (tid < 32) {
-    float v = (tid < 8) ? sm[tid] : 0.f;
-#pragma unroll
-    for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if (tid == 0) sm[0] = v;
-  }
-  __syncthreads();
-  const float rmx = sm[0];
-  const bool ok = (rmx > 1e-30f && isfinite(rmx));
-  const float qSc = ok ? (127.f / rmx) : 0.f;
-  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
-  int8_t* dst = wq + (size_t)n * K;
-  for (int k = tid; k < K; k += 256) {
-    dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * ldW + col]) * qSc) : (int8_t)0;
-  }
+  packColI8Impl(W, wq + (size_t)n * K, wSc, K, ldW, colOff + n, n);
 #else
   (void)W; (void)wq; (void)wSc; (void)K; (void)ldW; (void)colOff; (void)N; __trap();
 #endif
