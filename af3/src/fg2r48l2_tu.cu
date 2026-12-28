@@ -82,6 +82,16 @@ __device__ __forceinline__ uint2 e4m3Pack8(const uint4 h) {
 __device__ __forceinline__ uint32_t kv48ByteOff(int row, int c8) {
   return (uint32_t)(row * 96 + ((c8 ^ ((row >> 2) & 1)) << 4));
 }
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+__device__ __forceinline__ uint32_t e4m3x2ToF16x2(uint16_t e2) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(e2));
+  return h2;
+}
+__device__ __forceinline__ uint32_t b8ByteOff(int row, int c16) {
+  return (uint32_t)(row * 48 + (c16 << 4));
+}
+#endif
 #endif
 
 // =================================================================================================
@@ -92,19 +102,27 @@ __device__ __forceinline__ uint32_t kv48ByteOff(int row, int c8) {
 // PACK (sm_120 with fewer than 114 SMs): a block's four warps take the next four 32-query groups of the whole launch rather than of one
 // (head, sample) pair, tokpack12.cuh's packing: a block that crosses from one pair into the next stages the keys and values of both,
 // and the bias has one stage, refilled behind a barrier once the scores hold it. The same arithmetic, the same bytes.
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+template <class OT, bool A16, bool PACK = false, bool BIAS_E8 = false>
+#else
 template <class OT, bool A16, bool PACK = false>
+#endif
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         int n, int heads, float scale, const float* qBias, size_t rowsTotal, unsigned* pvOvf) {
 #if FG2R48L2_DEV
+#if !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89)
+  constexpr bool BIAS_E8 = false;
+#endif
   if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_89 only)
+  if constexpr (BIAS_E8 && !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890)) return;
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   constexpr int KV_CHUNKS = (PACK ? 2 : 1) * BK * 6;
-  constexpr int B_CHUNKS = BQ * 6;
+  constexpr int B_CHUNKS = BQ * (BIAS_E8 ? 3 : 6);
   constexpr int KV_PER = (KV_CHUNKS + NT - 1) / NT;
   constexpr int B_PER = B_CHUNKS / NT;
-  static_assert(B_CHUNKS % NT == 0, "exact 6 bias chunks/thread");
+  static_assert(B_CHUNKS % NT == 0, "exact bias chunks/thread");
 
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = su(smem);
@@ -123,7 +141,12 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const int q0 = PACK ? (int)((at + warp - own * T2) * 32) - warp * 32 + (own < units ? 0 : 1 << 28) : (int)qt * BQ;
   constexpr uint32_t ST = PACK ? (uint32_t)(4 * KV_BYTES) : (uint32_t)STAGE;
   const uint32_t kvSlot = PACK && b != u0 ? (uint32_t)(2 * KV_BYTES) : 0u;
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+  const half* biasHead = BIAS_E8 ? nullptr : bias + (size_t)h * (size_t)n * (size_t)biasStride;
+  const uint8_t* bias8Head = BIAS_E8 ? reinterpret_cast<const uint8_t*>(bias) + (size_t)h * (size_t)n * (size_t)biasStride : nullptr;
+#else
   const half* biasHead = bias + (size_t)h * (size_t)n * (size_t)biasStride;
+#endif
 
   // Precomputed running pointers (zero u/6 integer div or 64-bit mul inside tile loop)
   const half* kvCur[KV_PER]; uint32_t kvOff[KV_PER]; int kvJ[KV_PER];
@@ -145,15 +168,39 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
     kvOff[k] = valid ? kv48ByteOff(jj, c8) : 0u;
     kvCur[k] = base + (size_t)jj * W4 + Wd + c8 * 8;
   }
-  const half* bCur[B_PER]; uint32_t bOff[B_PER]; int bC[B_PER]; bool bRow[B_PER];
+  const half* bCur[B_PER];
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+  const uint8_t* bCur8[BIAS_E8 ? B_PER : 1];
+#endif
+  uint32_t bOff[B_PER]; int bC[B_PER]; bool bRow[B_PER];
 #pragma unroll
   for (int k = 0; k < B_PER; ++k) {
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    if constexpr (BIAS_E8) {
+      const int u = PACK ? warp * 96 + k * 32 + lane : k * NT + tid;
+      const int qi = u / 3, c16 = u - qi * 3, i = q0 + qi;
+      bRow[k] = i < n;
+      bC[k] = c16 * 16;
+      bOff[k] = b8ByteOff(qi, c16);
+      bCur8[k] = bias8Head + (size_t)(bRow[k] ? i : 0) * (size_t)biasStride + c16 * 16;
+      bCur[k] = nullptr;
+    } else {
+      const int u = PACK ? warp * 192 + k * 32 + lane : k * NT + tid;
+      const int qi = u / 6, c8 = u - qi * 6, i = q0 + qi;
+      bRow[k] = i < n;
+      bC[k] = c8 * 8;
+      bOff[k] = kv48ByteOff(qi, c8);
+      bCur[k] = biasHead + (size_t)(bRow[k] ? i : 0) * (size_t)biasStride + c8 * 8;
+      bCur8[0] = nullptr;
+    }
+#else
     const int u = PACK ? warp * 192 + k * 32 + lane : k * NT + tid;
     const int qi = u / 6, c8 = u - qi * 6, i = q0 + qi;
     bRow[k] = i < n;
     bC[k] = c8 * 8;
     bOff[k] = kv48ByteOff(qi, c8);
     bCur[k] = biasHead + (size_t)(bRow[k] ? i : 0) * (size_t)biasStride + c8 * 8;
+#endif
   }
   const size_t kvStep = (size_t)BK * W4;
   constexpr uint32_t B_ST_OFF = PACK ? 2 * ST : (uint32_t)(2 * KV_BYTES);      // (PACK: its one stage, from either stage's K: see bAt)
@@ -178,8 +225,18 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
       if constexpr (PART & 2) {
 #pragma unroll
       for (int k = 0; k < B_PER; ++k) {
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+        if constexpr (BIAS_E8) {
+          cpAsync16(B + bOff[k], bRow[k] ? bCur8[k] : bias8Head, bRow[k]);
+          bCur8[k] += BK;
+        } else {
+          cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
+          bCur[k] += BK;
+        }
+#else
         cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
         bCur[k] += BK;
+#endif
       }
       cpCommit();
       }
@@ -198,7 +255,15 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
       const bool ok = bRow[k] && (j0 + bC[k] < n);
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+      if constexpr (BIAS_E8) {
+        cpAsync16(B + bOff[k], ok ? bCur8[k] : bias8Head, ok);
+      } else {
+        cpAsync16(B + bOff[k], ok ? bCur[k] : biasHead, ok);
+      }
+#else
       cpAsync16(B + bOff[k], ok ? bCur[k] : biasHead, ok);
+#endif
     }
     cpCommit();
     }
@@ -249,15 +314,34 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
     }
     uint32_t sh[MT][6][2];
     auto seed = [&](uint32_t B) {
+      if constexpr (BIAS_E8) {
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
-        const int qr = warp * 16 * MT + mt * 16 + bRowL;
+        for (int mt = 0; mt < MT; ++mt) {
+          const int r0 = warp * 16 * MT + mt * 16 + g, r1 = r0 + 8;
 #pragma unroll
-        for (int nt = 0; nt < 6; nt += 2) {
-          uint32_t r4[4];
-          ldsm4(r4, B + kv48ByteOff(qr, nt + bCAdd));
-          sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1];
-          sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
+          for (int b16 = 0; b16 < 3; ++b16) {
+            uint32_t w0, w1;
+            asm volatile("ld.shared.b32 %0, [%1];" : "=r"(w0) : "r"(B + b8ByteOff(r0, b16) + (uint32_t)(tig << 2)) : "memory");
+            asm volatile("ld.shared.b32 %0, [%1];" : "=r"(w1) : "r"(B + b8ByteOff(r1, b16) + (uint32_t)(tig << 2)) : "memory");
+            sh[mt][2 * b16][0]     = e4m3x2ToF16x2((uint16_t)(w0 & 0xFFFFu));
+            sh[mt][2 * b16 + 1][0] = e4m3x2ToF16x2((uint16_t)(w0 >> 16));
+            sh[mt][2 * b16][1]     = e4m3x2ToF16x2((uint16_t)(w1 & 0xFFFFu));
+            sh[mt][2 * b16 + 1][1] = e4m3x2ToF16x2((uint16_t)(w1 >> 16));
+          }
+        }
+#endif
+      } else {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const int qr = warp * 16 * MT + mt * 16 + bRowL;
+#pragma unroll
+          for (int nt = 0; nt < 6; nt += 2) {
+            uint32_t r4[4];
+            ldsm4(r4, B + kv48ByteOff(qr, nt + bCAdd));
+            sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1];
+            sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
+          }
         }
       }
     };
@@ -582,5 +666,87 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
                 unsigned* pvOvf, cudaStream_t stream) {
   launchImpl<half>(useA16, qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf, stream);
 }
+
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+bool readyE8(int cc) {
+  if (cc != 89 || !ready(89)) return false;
+  bool ok = true;
+  auto one = [&](auto* f) {
+    cudaFuncAttributes a{};
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion == 89 &&
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
+  };
+  one(fg2r48K<uint8_t, false, false, true>); one(fg2r48K<uint8_t, true, false, true>);
+  one(fg2r48K<half, false, false, true>); one(fg2r48K<half, true, false, true>);
+  if (!ok) (void)cudaGetLastError();
+  return ok;
+}
+
+template <class OT>
+static void launchImplE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, OT* out,
+                         int n, int heads, float scale, const float* qBias, size_t rows,
+                         unsigned* pvOvf, cudaStream_t stream) {
+  if (n <= 0 || heads <= 0 || rows == 0) return;
+  const half* bias = reinterpret_cast<const half*>(biasE8);
+  const size_t Wd = (size_t)heads * D;
+  const size_t rowStride = (size_t)n * 4 * Wd;
+  const size_t outRowStride = (size_t)n * Wd;
+  const size_t per = std::max<size_t>(1, (size_t)(65535 / heads));
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(r * (size_t)heads));
+    if (useA16) {
+      fg2r48K<OT, true, false, true><<<grid, 32 * WARPS, SMEM, stream>>>(
+          qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
+          n, heads, scale, qBias, r, pvOvf);
+    } else {
+      fg2r48K<OT, false, false, true><<<grid, 32 * WARPS, SMEM, stream>>>(
+          qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
+          n, heads, scale, qBias, r, pvOvf);
+    }
+  }
+}
+
+void launchOut8E8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, uint8_t* out,
+                  int n, int heads, float scale, const float* qBias, size_t rows,
+                  unsigned* pvOvf, cudaStream_t stream) {
+  launchImplE8<uint8_t>(useA16, qkvg, biasE8, biasStride, out, n, heads, scale, qBias, rows, pvOvf, stream);
+}
+
+void launchHalfE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, half* out,
+                  int n, int heads, float scale, const float* qBias, size_t rows,
+                  unsigned* pvOvf, cudaStream_t stream) {
+  launchImplE8<half>(useA16, qkvg, biasE8, biasStride, out, n, heads, scale, qBias, rows, pvOvf, stream);
+}
+
+#if LF_TOK_PACK12
+bool readyPackE8(int cc) {
+  if (cc != 89 || !LF_TOK_PACK_SM89) return false;
+  bool ok = true;
+  auto one = [&](auto* f) {
+    cudaFuncAttributes a{};
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion == 89 &&
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
+  };
+  one(fg2r48K<uint8_t, false, true, true>); one(fg2r48K<uint8_t, true, true, true>);
+  one(fg2r48K<half, false, true, true>); one(fg2r48K<half, true, true, true>);
+  if (!ok) (void)cudaGetLastError();
+  return ok;
+}
+template <class OT>
+void launchPackE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, OT* out, int n, int heads, float scale,
+                  const float* qBias, size_t rows, unsigned* pvOvf, cudaStream_t stream) {
+  const unsigned grid = (unsigned)packBlocks(n, rows * (size_t)heads);
+  const half* bias = reinterpret_cast<const half*>(biasE8);
+  if (useA16) {
+    fg2r48K<OT, true, true, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  } else {
+    fg2r48K<OT, false, true, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  }
+}
+template void launchPackE8<uint8_t>(bool, const half*, const uint8_t*, int, uint8_t*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
+template void launchPackE8<half>(bool, const half*, const uint8_t*, int, half*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
+#endif
+#endif
 }  // namespace fg2r48l2
 #endif

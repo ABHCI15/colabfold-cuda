@@ -4516,6 +4516,33 @@ inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)perSuper; (void)nblocks; (void)Cz; return false;
 #else
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+  const bool sharedOk = LF_DIFF_BIAS_E8 && DIFF_HALF && lfmath::allowApprox() &&
+                        DIFF_BIAS_E8_ROWS5 && !ADA_RAW &&
+                        !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
+                        mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
+                        n >= 577 && heads == 16 && perSuper == 4 && nblocks == 24 && Cz == 128 &&
+                        (int)M.meta("diffusion.transformer.channels") == 768 &&
+                        (int)M.meta("diffusion.transformer.dimension") == 48;
+  const bool hopperOk = !tokw8Shape(n, heads, nblocks) && fp8Denoiser() && hopperKernels() && tri90::smCount() >= 114 && tk90::use(n, 5);
+  bool adaOk = false;
+  if (sharedOk && !hopperOk && diffE8Lt() && !DENOISER16 && ccOf() == 89 &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !flashRegStaged() && fitsSmem(fg2r48l2::SMEM) &&
+      (size_t)((n + fg2r48l2::BQ - 1) / fg2r48l2::BQ) * 5 * (size_t)heads >= (size_t)gemm16Sms()) {
+    if (FG2R48_E8_READY < 0 && !capturingNow()) {
+      const bool rdy = fg2r48l2::readyE8(89);
+      if (rdy) FG2R48_E8_OVF = fl90::pvOvfDev();
+      FG2R48_E8_READY = (rdy && FG2R48_E8_OVF != nullptr) ? 1 : 0;
+#if LF_TOK_PACK12
+      if (FG2R48_E8_READY > 0 && LF_TOK_PACK_SM89 && gemm16Sms() < 150) {
+        FG2R48_E8_PACK = fg2r48l2::readyPackE8(89) ? 1 : 0;
+      }
+#endif
+    }
+    adaOk = FG2R48_E8_READY > 0 && FG2R48_E8_OVF != nullptr;
+  }
+  return sharedOk && (hopperOk || adaOk);
+#else
   return LF_DIFF_BIAS_E8 && !tokw8Shape(n, heads, nblocks) && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() &&
          DIFF_BIAS_E8_ROWS5 && !ADA_RAW && tri90::smCount() >= 114 &&
          !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
@@ -4523,6 +4550,7 @@ inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
          n >= 577 && heads == 16 && perSuper == 4 && nblocks == 24 && Cz == 128 &&
          (int)M.meta("diffusion.transformer.channels") == 768 &&
          (int)M.meta("diffusion.transformer.dimension") == 48 && tk90::use(n, 5);
+#endif
 #endif
 }
 // E4M3 perm16 bias rows are padded to 64 bytes (matching 64-key TMA tiles and avoiding perm16 cross-row bleed at odd n>1400).
@@ -4736,7 +4764,11 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     const bool noRes = M.flag(T + ".noResidual");
     const size_t w8PerBlk =
         ((!anyUp && C == 768) ? (size_t)4 * C * C : 0) +
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && (!useBiasE8 || ccOf() == 89) && C == 768) ? (size_t)C * C : 0) +
+#else
         ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !useBiasE8 && C == 768) ? (size_t)C * C : 0) +
+#endif
         ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
         ((I == 1536) ? (size_t)I * C : 0);
     // The permuted output and down packs are Hopper-only. Ada uses the plain layout for all four.
@@ -5635,7 +5667,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #define LF_DIFF_OUT_E8 1
 #endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
+                (!tc.biasIsE8 || ccOf() == 89) && !tok && !shardedQ && MASK_ALL_ONES &&
+#else
       useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
+#endif
                 D == 48 && C == 768 && Wd == 768 && tc.stride % 8 == 0 && !FLASH_QHI && (n < 1280 || flashGrid2ROut8For(n, NS)) &&
                 krows >= 64 && NS <= (size_t)(65535 / heads) && fitsSmem(2 * faStage<48, 4, 48>()) &&
                 flashGridHalfOut8Ready() && !(NS == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108);
@@ -6108,7 +6145,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         } else
 #endif
-        flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+        {
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+          FG2R48_BIAS_E8_RAN = false;
+          flashGridHalfOut8(qkvg, biasPtr, tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"), tc.biasIsE8);
+          if (tc.biasIsE8 && !FG2R48_BIAS_E8_RAN) {
+            fprintf(stderr, "diffusion: fg2r48l2 did not consume E4M3 bias\n");
+            lfExit(1);
+          }
+#else
+          flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+#endif
+        }
       } else if (tokW8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
@@ -6194,6 +6242,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             diffattn80::CUR_BIAS8_STRIDE = tc.strideI8;
           }
 #endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+          FG2R48_BIAS_E8 = tc.biasIsE8 && ccOf() == 89;
+          FG2R48_BIAS_E8_RAN = false;
+#endif
           flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                           1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
 #if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
@@ -6203,7 +6255,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
           tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
           tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+          const bool e8Consumed = tk90::TOK90_RAN || FG2R48_BIAS_E8_RAN;
+          FG2R48_BIAS_E8 = false;
+          if (tc.biasIsE8 && !e8Consumed) {
+            fprintf(stderr, "diffusion: tok90/fg2r48l2 did not consume E4M3 bias\n");
+            lfExit(1);
+          }
+#else
           if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
+#endif
           if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
         }
       }

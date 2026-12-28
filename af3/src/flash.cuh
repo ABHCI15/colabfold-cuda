@@ -4268,18 +4268,38 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
 }
 #include "fg2r48l2.h"
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+inline LF_TLS bool FG2R48_BIAS_E8 = false;
+inline LF_TLS bool FG2R48_BIAS_E8_RAN = false;
+inline LF_TLS int FG2R48_E8_READY = -1;
+inline LF_TLS unsigned* FG2R48_E8_OVF = nullptr;
+#if LF_TOK_PACK12
+inline LF_TLS int FG2R48_E8_PACK = -1;
+#endif
+#endif
 template <class OT>
 inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
-                                   int n, int heads, size_t rows, float scale, const float* qBias) {
+                                   int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+                                   , bool biasE8 = false
+#endif
+                                   ) {
   if constexpr (!std::is_same_v<OT, uint8_t> && !std::is_same_v<OT, half>) return false;
   else {
     const int cc = ccOf();
     if ((cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    if (biasE8 && cc != 89) return false;
+#endif
     if (!qkvg || !bias || !out || n < 256 || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
     const size_t sms = (size_t)gemm16Sms();
     const size_t blks = (size_t)((n + fg2r48l2::BQ - 1) / fg2r48l2::BQ) * rows * (size_t)heads;
     if (blks < sms) return false;
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    if ((stride & (biasE8 ? 15 : 7)) != 0) return false;
+#else
     if ((stride & 7) != 0) return false;
+#endif
     if (((uintptr_t)qkvg | (uintptr_t)bias) & 15u) return false;
     if constexpr (std::is_same_v<OT, uint8_t>) {
       if ((uintptr_t)out & 7u) return false;
@@ -4288,6 +4308,46 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     }
     if (qBias && ((uintptr_t)qBias & 3u)) return false;
     if (!fitsSmem(fg2r48l2::SMEM)) return false;
+    const bool useA16 = lfmath::allowApprox() &&
+                        ((cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && sms <= 176) || LF_FG2R48_L2_SM12 == 3)) ||
+                         (LF_FG2R48_L2_SM89 && LF_HACC_SM89 && haccAllowed() && cc == 89 && sms <= 128 &&
+                          (LF_FG2R48_L2_SM12 == 1 || LF_FG2R48_L2_SM12 == 3)));
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    if (biasE8) {
+      // Unified capture-safe readiness path (never gated by per-instantiation state/ovf statics).
+      if (FG2R48_E8_READY < 0) {
+        if (capturingNow()) return false;
+        const bool rdy = fg2r48l2::readyE8(cc);
+        if (rdy) FG2R48_E8_OVF = fl90::pvOvfDev();
+        FG2R48_E8_READY = (rdy && FG2R48_E8_OVF != nullptr) ? 1 : 0;
+#if LF_TOK_PACK12
+        if (FG2R48_E8_READY > 0 && LF_TOK_PACK_SM89 && sms < 150)
+          FG2R48_E8_PACK = fg2r48l2::readyPackE8(cc) ? 1 : 0;
+#endif
+      }
+      if (FG2R48_E8_READY <= 0 || !FG2R48_E8_OVF) return false;
+      fl90::PV_HACC_USED = true;
+      const uint8_t* biasPtr8 = reinterpret_cast<const uint8_t*>(bias);
+#if LF_TOK_PACK12
+      const bool packCard = LF_TOK_PACK_SM89 && cc == 89 && sms < 150;
+      if (packCard && FG2R48_E8_PACK < 0 && !capturingNow())
+        FG2R48_E8_PACK = fg2r48l2::readyPackE8(cc) ? 1 : 0;
+      const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
+      if (packCard && FG2R48_E8_PACK > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
+        fg2r48l2::launchPackE8<OT>(useA16, qkvg, biasPtr8, stride, out, n, heads, scale, qBias, rows, FG2R48_E8_OVF, STREAM);
+        FG2R48_BIAS_E8_RAN = true;
+        return true;
+      }
+#endif
+      if constexpr (std::is_same_v<OT, uint8_t>) {
+        fg2r48l2::launchOut8E8(useA16, qkvg, biasPtr8, stride, out, n, heads, scale, qBias, rows, FG2R48_E8_OVF, STREAM);
+      } else {
+        fg2r48l2::launchHalfE8(useA16, qkvg, biasPtr8, stride, out, n, heads, scale, qBias, rows, FG2R48_E8_OVF, STREAM);
+      }
+      FG2R48_BIAS_E8_RAN = true;
+      return true;
+    }
+#endif
     static LF_TLS int state = -1;
     static LF_TLS unsigned* ovf = nullptr;
     if (state < 0) {
@@ -4300,10 +4360,6 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
       ovf = fl90::pvOvfDev();
       if (!ovf) return false;
     }
-    const bool useA16 = lfmath::allowApprox() &&
-                        ((cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && sms <= 176) || LF_FG2R48_L2_SM12 == 3)) ||
-                         (LF_FG2R48_L2_SM89 && LF_HACC_SM89 && haccAllowed() && cc == 89 && sms <= 128 &&
-                          (LF_FG2R48_L2_SM12 == 1 || LF_FG2R48_L2_SM12 == 3)));
     fl90::PV_HACC_USED = true;
 #if LF_TOK_PACK12
     static LF_TLS int pack = -1;      // (the packed form where it takes fewer waves: tokpack12.cuh; two blocks an SM, both)
@@ -4324,9 +4380,23 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
 }
 #endif
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
-                              int n, int heads, size_t rows, float scale, const float* qBias) {
+                              int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+                              , bool biasE8 = false
+#endif
+                              ) {
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
-  if (flashGrid2R48L2Sm12Try<uint8_t>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias)) return;
+  if (flashGrid2R48L2Sm12Try<uint8_t>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+                                      , biasE8
+#endif
+                                      )) return;
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+  if (biasE8) {
+    fprintf(stderr, "flashGridHalfOut8: E4M3 bias was not consumed\n");
+    lfExit(1);
+  }
 #endif
   if (flashGrid2ROut8For(n, rows)) {
     flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias);
@@ -4577,6 +4647,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     }
 #if LF_DIFF_ATTN80
     if (!mask && !FLASH_QHI && r0 == 0 && !tr &&
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+        !FG2R48_BIAS_E8 &&
+#endif
         diffattn80::tryRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
 #endif
     // from ~1,300 tokens the denoiser's 48-wide heads through flashGrid2R's arithmetic (f16 scores seeded from the bias, the
@@ -4587,7 +4660,21 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     const int tok2rMin = tok2rMinFor(rows);
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
     if (!mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
-        flashGrid2R48L2Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
+        flashGrid2R48L2Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+                                     , FG2R48_BIAS_E8
+#endif
+                                     )) return;
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+    if (FG2R48_BIAS_E8) {
+      // Never fall through to FP16 flashGrid2RRun / tokWide12 with a 1-byte E4M3 bias pointer.
+      if (!FG2R48_BIAS_E8_RAN) {
+        fprintf(stderr, "flashGridHalfLaunch<48>: FG2R48_BIAS_E8 was not consumed\n");
+        lfExit(1);
+      }
+      return;
+    }
 #endif
     if (n >= tok2rMin && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
         fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
@@ -4824,10 +4911,18 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
     // 1,000, 0.242 / 0.458 at 2,048, 0.772 / 1.720 at 4,096; 0.025 / 0.022 at 256, its 96 work items short of the SMs)
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
-    else if (D == 48 && !mask && !FLASH_QHI && r0 == 0 && !tr &&
+    else if (D == 48 &&
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+             !FG2R48_BIAS_E8 &&
+#endif
+             !mask && !FLASH_QHI && r0 == 0 && !tr &&
              tc5attn2::flashTcH48Run(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) {}
 #endif
-    else if (D == 48 && n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
+    else if (D == 48 &&
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+             !FG2R48_BIAS_E8 &&
+#endif
+             n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 16) flashGridHalfLaunch<16>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
