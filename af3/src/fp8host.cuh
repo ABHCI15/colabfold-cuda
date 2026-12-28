@@ -97,11 +97,20 @@ inline bool gridIn8(const std::string& pre, const std::string& wq, const float* 
                 b ? b->wt : nullptr, b ? b->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, nullptr, wlo, whi, STREAM));
   return true;
 }
+#ifndef LF_TRI_WHOLE_FIT_FIX
+#define LF_TRI_WHOLE_FIT_FIX 0
+#endif
+#if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
+inline bool triTiles8Ready(const std::string& pre) { return cache().count(pre + ".triIn#8") != 0; }
+#endif
 inline bool triIn8Applies(int C) { return on() && C == 128 && fitsSmem(triIn8Smem()); }
 // the triangle multiplication's input through triIn8K (a and b e4m3, t2 f16 or e4m3): false where it does not apply
 inline bool triIn8(const std::string& pre, const half* wt, const float* pair, const float* mask, F8* a, F8* b, void* t2, bool t2e4m3,
                    int n, int np, size_t cs, RectMap rm, int C) {
   if (!triIn8Applies(C)) return false;
+#if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
+  if (capturingNow() && !triTiles8Ready(pre)) return false;
+#endif
   const E4& w = triTiles8(pre + ".triIn#8", wt, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
   CK(launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
@@ -110,6 +119,25 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
 }
 // the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
 // (whole block, RTX PRO 4000: +0.9% at 208 to 224 tokens, level at 232 and 240, -0.7% at 256, -1.7% at 263, -2.4% at 400, -2.9% at 1,000)
+#if LF_TRI_WHOLE_FIT_FIX
+inline bool triOutG8Ready() {
+  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !((ccOf() == 120 && gemm16Sms() < 114) || (LF_TRIOUT_G8_SM89 && ccOf() == 89)) ||
+      !fitsSmem(triOutG8Smem())) return false;
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;          // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
+    ready = triOutG8Compiled();
+  }
+  return ready == 1;
+}
+inline bool triOutG8CanRun(const void* pair, int np, int C) {
+  return C == 128 && np >= 240 && (np % 16) == 0 && triIn8Applies(C) &&
+         (((uintptr_t)pair) & 15) == 0 && triOutG8Ready();
+}
+inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
+  return (((uintptr_t)prod) & 15) == 0 && triOutG8CanRun(pair, np, C);
+}
+#else
 inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
   if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !((ccOf() == 120 && gemm16Sms() < 114) || (LF_TRIOUT_G8_SM89 && ccOf() == 89)) || C != 128 || np < 240 || np % 16 || !triIn8Applies(C) ||
       !fitsSmem(triOutG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair) & 15)) return false;
@@ -120,6 +148,7 @@ inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
   }
   return ready == 1;
 }
+#endif
 inline void triOutG8(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np, bool tr) {
   const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
   launchTriOutG8(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),

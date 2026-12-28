@@ -77,6 +77,13 @@ size_t transition8Smem(int wm);
 cudaError_t launchGridIn8(bool pairBf16, int warps, const float* pair, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W8,
                    float alpha, half* out, int n, size_t q0, size_t rows, bool tr, const __nv_fp8_e4m3* Wb8, float alphaB, half* bias,
                    int heads, int stride, bool swap, const float* qb, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, cudaStream_t stream);
+// sm_89/sm_120: opt-in blocked triIn8(..., t2e4m3=true) in triangleBlockedTN (C=128). Default OFF.
+#ifndef LF_TRIIN8_BLOCKED
+#define LF_TRIIN8_BLOCKED 0
+#endif
+#if LF_TRIIN8_BLOCKED
+bool triIn8Ready(bool pairBf16, bool t2e4m3, bool allowInit);
+#endif
 // t2: the gate, f16 or (t2e4m3) e4m3; no biases (AF3's lineage)
 cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,

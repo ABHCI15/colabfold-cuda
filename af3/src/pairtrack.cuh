@@ -1116,6 +1116,12 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
 }
 }  // namespace widegemm80
 #include "fp8host.cuh"
+#ifndef LF_TRIIN8_BLOCKED
+#define LF_TRIIN8_BLOCKED 0
+#endif
+#ifndef LF_TRI_WHOLE_FIT_FIX
+#define LF_TRI_WHOLE_FIT_FIX 0
+#endif
 #include "triprod8h.h"
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
 #include "triprod8hhost.cuh"
@@ -1337,6 +1343,44 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
             triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
+          }
+        }
+        return;
+      }
+    }
+#endif
+#if LF_TRIIN8_BLOCKED
+    if constexpr (CC == 128) {
+      if (K > 0 && K <= C && (K % 8) == 0 && f8a::triIn8Applies(C) &&
+          f8a::triIn8Ready(PAIR16, true, !capturingNow()) &&
+          (!capturingNow() || f8a::triTiles8Ready(pre))) {
+        RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
+        if (!f8a::triIn8(pre, wt, pair, mask, nullptr, b, nullptr, true, n, np, cs, whole, C))
+          lfFailJob("triangleBlockedTN: triIn8 failed on whole b after readiness check");
+        e8Sat("trunk: triangle blocked b (triIn8)", b, cs * K, cs, (size_t)np, (size_t)n);
+        int lo, hi; mg::myShare(pair, np, 16, lo, hi);       // (multi-GPU: this rank's blocks)
+        for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
+          int w = std::min(width, hi - k0);
+          const size_t rs = (size_t)w * np;
+          const size_t liveW = (size_t)std::min(w, std::max(0, n - k0));
+          if (outgoing) {
+            RectMap rm{k0, np, 0, rs}; if (K < C) rm.ab1 = K / 8;
+            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2, true, n, np, cs, rm, C))
+              lfFailJob("triangleBlockedTN: triIn8 failed on outgoing chunk");
+            e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
+            e8Sat("trunk: triangle blocked t2 (triIn8)", t2, rs * C);
+            gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
+            triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                            Wh(pre + ".outputProjection"), reinterpret_cast<TQ*>(t2), into(pair), n, np, nullptr, rm, nullptr, true, K);
+          } else {
+            RectMap rin{k0, np, 0, rs}; rin.T = true; if (K < C) rin.ab1 = K / 8;
+            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2, true, n, np, cs, rin, C))
+              lfFailJob("triangleBlockedTN: triIn8 failed on incoming chunk");
+            e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
+            e8Sat("trunk: triangle blocked t2 (triIn8)", t2, rs * C);
+            gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
+            triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                            Wh(pre + ".outputProjection"), reinterpret_cast<TQ*>(t2), into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
         return;
@@ -1735,10 +1779,20 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
 // Called both before arming the Hopper fusion and by triangle itself. Both
 // directions use the same planes even when the input kernel runs separately.
 template <class T>
-inline bool triangleWhole(float* pair, int n, int C, int np) {
+inline bool triangleWhole(float* pair, int n, int C, int np
+#if LF_TRI_WHOLE_FIT_FIX
+                          , const std::string& pre = {}
+#endif
+                          ) {
   if (TIGHT_STACK || mg::splitting(pair)) return false;
+#if LF_TRI_WHOLE_FIT_FIX
+  const bool biased = !pre.empty() && triangleBiased(pre);
+  const bool wide = !biased && std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() &&
+                    maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
+#else
   const bool wide = std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() &&
                     maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
+#endif
   const bool hopper = wide && hopperKernels();
   if (hopper && C == 128 && PAIR16 && into(pair) == pair && n >= h90TriMin() && !SCRATCH_NS) {
     const size_t ld = trianglePlaneSize(n, C), plane = ld * ld * C;
@@ -1752,11 +1806,57 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
   }
   // Preserve the off-Hopper estimate including the f16 gate (KITE, QWEN3).
   // Count the smaller FP8 planes only at C=128.
+#if LF_TRI_WHOLE_FIT_FIX
+  const bool planesFused = wide && !hopper;
+  if (planesFused && C == 128 && fp8Tensor()) {
+    const size_t ld = trianglePlaneSize(n, C), plane = ld * ld * C;
+    const bool skipT2 = !pre.empty() && into(pair) == pair && live::planes(pre, C) == C &&
+                        f8a::triOutG8CanRun(pair, (int)ld, C) &&
+                        (!capturingNow() || f8a::triTiles8Ready(pre));
+    if (skipT2)
+      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                            {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+    return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                          {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+  }
+  if (planesFused && C == 256 && fp8Tensor()) {
+    const size_t ld = trianglePlaneSize(n, C), cs = ld * ld, plane = cs * C;
+#if LF_TRI_WIDE_ADA
+    if (ccOf() == 89) {
+      const int rChunk = std::max(128, (int)((triwa::CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
+      const size_t allocPad = ((size_t)std::min<size_t>((size_t)rChunk, cs) + 127) & ~(size_t)127;
+      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                            {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT},
+                                            {"tri.adax", allocPad * (size_t)C},
+                                            {"tri.adari", allocPad * sizeof(float)} });
+    }
+#endif
+#if LF_MXFP8_TRIIN_SM12 && !LF_MXFP8_TRIIN_1P256_SM12
+    if (ccOf() == 120 || ccOf() == 121) {
+      const int rChunk = std::max(128, (int)((mx8ti12::CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
+      const size_t allocPad = ((size_t)std::min<size_t>((size_t)rChunk, cs) + 127) & ~(size_t)127;
+      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                            {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT},
+                                            {"tri.mx8x", allocPad * (size_t)C},
+                                            {"tri.mx8sfx", (size_t)(C >> 6) * allocPad * sizeof(uint16_t)} });
+    }
+#endif
+    if (ccOf() == 100) {
+      const size_t statsBytes = (size_t)n * (size_t)n * sizeof(float2);
+      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                            {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT},
+                                            {"tri.stats", statsBytes} });
+    }
+    return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                          {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+  }
+#else
   const bool planesFused = wide && !hopper;
   if (planesFused && C == 128 && fp8Tensor()) {
     const size_t ld = trianglePlaneSize(n, C);
     return lever("tri.whole", 6 * ld * ld * C, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" });
   }
+#endif
   return lever("tri.whole", (planesFused ? 8 : 10) * (size_t)np * np * C,
                { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" });
 }
@@ -1835,8 +1935,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    if (!triangleWhole<T>(pair, n, C, np)) {
+    if (!triangleWhole<T>(pair, n, C, np
+#if LF_TRI_WHOLE_FIT_FIX
+                          , pre
+#endif
+                          )) {
+#if LF_TRI_WHOLE_FIT_FIX
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane", "tri.mxrhad64",
+                       "tri.stats", "tri.adax", "tri.adari", "tri.mx8x", "tri.mx8sfx" });
+#else
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane", "tri.mxrhad64" });
+#endif
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }
@@ -1985,7 +2094,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
         // (a small sm_120 card or sm_89: the output kernel makes the gate, no t2 is written or read)
-        const bool outG8 = into(pair) == pair && live::planes(pre, C) == C && f8a::triOutG8Takes(pb, pair, np8, C);
+        const bool outG8 = into(pair) == pair && live::planes(pre, C) == C && f8a::triOutG8Takes(pb, pair, np8, C)
+#if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
+            && (!capturingNow() || f8a::triTiles8Ready(pre))
+#endif
+            ;
         const bool skipTinG8 = !outgoing && outG8 && C == 128 && f8a::FUSE_TIN_G8.done &&
                                f8a::FUSE_TIN_G8.a8 == a8 && f8a::FUSE_TIN_G8.b8 == b8 &&
                                f8a::FUSE_TIN_G8.n == n && f8a::FUSE_TIN_G8.np == np8;
@@ -2139,7 +2252,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (f8a::FUSE_GIN_G8.h16 && f8a::FUSE_GIN_G8.pvOvf) fl90::PV_HACC_USED = true;
             f8a::toutGinP16(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8);
           } else if (outG8) {
+#if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
+            if (!in8) lfFailJob("triOutG8K wants triIn8K");
+#else
             if (!in8) { fprintf(stderr, "triOutG8K wants triIn8K\n"); lfExit(1); }
+#endif
             f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
           } else if (in8 || inAda) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K);
@@ -5010,12 +5127,20 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     const size_t pairs = (size_t)n * n;
     const int np8Tri = trianglePlaneSize(n, C);
     auto triWholeOk = [&]() {
-      if (triangleBiased(pre + ".triangleMultiplicationOutgoing")) return false;     // (helixfold3: no fused form reads its biases)
+      if (triangleBiased(pre + ".triangleMultiplicationOutgoing")
+#if LF_TRI_WHOLE_FIT_FIX
+          || triangleBiased(pre + ".triangleMultiplicationIncoming")
+#endif
+          ) return false;     // (helixfold3: no fused form reads its biases)
       if (!shortPair(pairs, C)) return true;
       // triangle checks HW == C before asking. Do the same before fusion.
       return lenW(pre + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * C * C &&
              lenW(pre + ".triangleMultiplicationIncoming.projection") == (size_t)2 * C * C &&
-             triangleWhole<T>(pair, n, C, np8Tri);
+             triangleWhole<T>(pair, n, C, np8Tri
+#if LF_TRI_WHOLE_FIT_FIX
+                              , pre + ".triangleMultiplicationOutgoing"
+#endif
+                              );
     };
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
@@ -5087,7 +5212,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         live::planes(pre + ".triangleMultiplicationOutgoing", C) == C &&
         live::planes(pre + ".triangleMultiplicationIncoming", C) == C) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
-      if (lenW(inPre + ".projection") == (size_t)2 * C * C) {
+      if (lenW(inPre + ".projection") == (size_t)2 * C * C
+#if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
+          && (!capturingNow() || f8a::triTiles8Ready(inPre))
+#endif
+          ) {
         const half* wtIn = triInTiles(Wh(inPre + ".projection"), Wh(inPre + ".gate"), Wh(inPre + ".gatingLinear"), C, 16);
         const f8a::E4& wIn = f8a::triTiles8(inPre + ".triIn#8", wtIn, C);
         f8a::FUSE_TIN_G8 = { true, false, MASK_ALL_ONES ? nullptr : mask,
