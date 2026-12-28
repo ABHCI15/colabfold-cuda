@@ -1,0 +1,105 @@
+// triin128_i8.bean - Formal CuBeans Algorithmic Specification for Ampere INT8 Triangle
+// Multiplication Input at C=128 with optional orthogonal Q_128 = diag(H_64, H_64) rotation
+// and persistent 80 KB SMEM-resident weights (all 10 BN=64 tiles loaded once per CTA).
+//
+// Mathematical identity (100% dense, untouched weights on disk):
+//   Q_128 = diag(H_64, H_64), where H_64 = (1/8) * H_2^{\otimes 6} (exact 0.125f = 2^-3 scale).
+//   Q_128^T = Q_128 and Q_128 * Q_128^T = I_128 identically, so for every live pair row r:
+//     x_ln[r, k] = LayerNorm(pair[r, :]) * sc[k] + of[k]
+//     (x_ln[r] @ Q_128) @ (Q_128 @ W) = x_ln[r] @ W
+//   Optional Had64 rotation spreads channel outliers before symmetric per-row/per-col INT8
+//   quantization (max_abs / 127; quiet NaN on non-finite, 0.0 on tiny/padding rows).
+//
+// Production CUDA kernels in af3/src/triin128_i8.cuh implement this specification with:
+//   - packTriIn128I8K<USE_HAD64>: one-time zero-copy weight rotation + per-col INT8 pack
+//   - triIn128Stream80K<PT, USE_HAD64>: 23.5 KB SMEM double-buffered BN=64 IMMA.16832.S8
+//     engine (4 warps x 2 mt = 128 rows/CTA, 4 CTAs/SM = 16 warps/SM on sm_86, 4.0 IMMA/LDSM,
+//     0 epilogue CTA barriers, 128 regs, 0 B stack/spills across sm_75/80/86)
+
+bean triin128_i8_fused(
+    Pair: bf16[M, C],
+    Sc: f32[C],
+    Of: f32[C],
+    Mask: f32[M],
+    Q128: f32[C, C],
+    WqpA: i8[C, C],
+    SwpA: f32[C],
+    WqpB: i8[C, C],
+    SwpB: f32[C],
+    WqgA: i8[C, C],
+    SwgA: f32[C],
+    WqgB: i8[C, C],
+    SwgB: f32[C],
+    Wql: i8[C, C],
+    Swl: f32[C]
+) -> (
+    A: bf16[C, M],
+    B: bf16[C, M],
+    T2: f16[M, C]
+) {
+  par r in 0..M {
+    let sum_x = tile_fold k in 0..C using Sum { f32(Pair[r, k]) }
+    let mu = sum_x / f32(C)
+    let sum_v = tile_fold k in 0..C using Sum {
+      (f32(Pair[r, k]) - mu) * (f32(Pair[r, k]) - mu)
+    }
+    let inv_std = rsqrt(sum_v / f32(C) + 1e-5)
+
+    // Orthogonal Q_128 = diag(H_64, H_64) rotation + per-row symmetric INT8 scale
+    let mx = tile_fold j in 0..C using Max {
+      abs(tile_fold k in 0..C using Sum {
+        ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+      })
+    }
+    let sx = mx / 127.0
+    let inv = 127.0 / (mx + 1e-30)
+
+    par c in 0..C {
+      let pa_raw = tile_fold j in 0..C using Sum {
+        let y = tile_fold k in 0..C using Sum {
+          ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+        }
+        let xq = clamp(y * inv, -127.0, 127.0)
+        xq * f32(WqpA[c, j])
+      }
+      let pb_raw = tile_fold j in 0..C using Sum {
+        let y = tile_fold k in 0..C using Sum {
+          ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+        }
+        let xq = clamp(y * inv, -127.0, 127.0)
+        xq * f32(WqpB[c, j])
+      }
+      let ga_raw = tile_fold j in 0..C using Sum {
+        let y = tile_fold k in 0..C using Sum {
+          ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+        }
+        let xq = clamp(y * inv, -127.0, 127.0)
+        xq * f32(WqgA[c, j])
+      }
+      let gb_raw = tile_fold j in 0..C using Sum {
+        let y = tile_fold k in 0..C using Sum {
+          ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+        }
+        let xq = clamp(y * inv, -127.0, 127.0)
+        xq * f32(WqgB[c, j])
+      }
+      let tl_raw = tile_fold j in 0..C using Sum {
+        let y = tile_fold k in 0..C using Sum {
+          ((f32(Pair[r, k]) - mu) * inv_std * Sc[k] + Of[k]) * Q128[k, j]
+        }
+        let xq = clamp(y * inv, -127.0, 127.0)
+        xq * f32(Wql[c, j])
+      }
+      let pa = pa_raw * sx * SwpA[c]
+      let pb = pb_raw * sx * SwpB[c]
+      let ga = ga_raw * sx * SwgA[c]
+      let gb = gb_raw * sx * SwgB[c]
+      let tl = tl_raw * sx * Swl[c]
+      let sa = 1.0 / (1.0 + exp(-ga))
+      let sb = 1.0 / (1.0 + exp(-gb))
+      A[c, r] := bf16(pa * sa * Mask[r])
+      B[c, r] := bf16(pb * sb * Mask[r])
+      T2[r, c] := f16(tl)
+    }
+  }
+}
