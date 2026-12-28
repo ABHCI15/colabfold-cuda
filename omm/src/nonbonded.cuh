@@ -74,6 +74,11 @@ __global__ void gatherD(int nslots, const int* slotAtom, const int4* img, const 
     const double4 p = posqD[a]; const int4 m = img[s]; double tx, ty, tz; latticeT<double>(m.x, m.y, m.z, tx, ty, tz);
     sposD[s] = make_double4(p.x - tx, p.y - ty, p.z - tz, p.w);
 }
+__global__ void widenPosq(int n, const float4* posq, const float* qSep, double4* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
+    const float4 p = posq[i];
+    out[i] = make_double4((double)p.x, (double)p.y, (double)p.z, qSep ? (double)qSep[i] : (double)p.w);
+}
 // (hs: each atom's half skin into ref.w, where a kernel checking an atom against its reference finds it beside it)
 __global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero, const float* hs = nullptr) {
     if (when && !*when) return;
@@ -275,7 +280,7 @@ struct Nonbonded {
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0; bool tileless = false;   // (tileless: the spread without tiles, spreadDirect)
     int lcap = 0;   // a group's list room (PC.lcap): setSkins
-    void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); }
+    void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); CK(cudaMemset(list, 0, m * 4)); CK(cudaMemset(lexcl, 0, m * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
     double box[3] = {0, 0, 0}, off[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0, chi0 = 0;   // off: the triclinic box's b_x, c_x, c_y
@@ -510,7 +515,7 @@ struct Nonbonded {
         CK(dmalloc(&bkey, n * 4)); CK(dmalloc(&border, n * 4));
         CK(dmalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4));
         CK(dmalloc(&exGroup, (size_t)maxSlots * EXG * sizeof(int2))); CK(dmalloc(&exBloom, (size_t)maxSlots * 8)); CK(cudaMemset(exBloom, 0, (size_t)maxSlots * 8));
-        CK(dmalloc(&shalf, maxSlots * 4)); CK(dmalloc(&brec, maxSlots * sizeof(float4)));
+        CK(dmalloc(&shalf, maxSlots * 4)); CK(cudaMemset(shalf, 0, maxSlots * 4)); CK(dmalloc(&brec, maxSlots * sizeof(float4)));
         CK(dmalloc(&gcand, (size_t)(prm.sorted ? 1 : maxGroups) * GCAP * 4)); CK(dmalloc(&gnc, maxGroups * 4)); CK(dmalloc(&zbin, (size_t)ncols * NZB * 4));
         CK(dmalloc(&slotAtom, maxSlots * 4)); CK(dmalloc(&img, maxSlots * sizeof(int4)));
         CK(dmalloc(&spos, maxSlots * sizeof(float4))); CK(dmalloc(&slj, maxSlots * sizeof(float2))); CK(dmalloc(&fslot, maxSlots * sizeof(float4)));
@@ -793,7 +798,7 @@ struct Nonbonded {
         layoutColumns<<<(ncols + 127) / 128, 128, 0, st>>>(ncols, colStart, colCount, cskey, (float)(box[2] / 65536.0), colPad, slotOff);
         tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colPad, colPadStartN, ncols, st);
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStartN, colPad, colPadEndN, maxSlots, ovf, layGood);
-        layoutCommit<<<(std::max(maxSlots, ncols) + 255) / 256, 256, 0, st>>>(ncols, maxSlots, layGood, colPadStartN, colPadEndN, colPadStart, colPadEnd, slotAtom, spos, slj, sc6, maxHz, driftBits, work);
+        layoutCommit<<<(std::max(maxSlots, ncols) + 255) / 256, 256, 0, st>>>(ncols, maxSlots, layGood, colPadStartN, colPadEndN, colPadStart, colPadEnd, slotAtom, spos, slj, sc6, shalf, maxHz, driftBits, work);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, slotOff, colPadStart, maxSlots, posq, lj, spos, slj, inv, slotAtom, layGood);
         slotHalfSkin<<<(n + 255) / 256, 256, 0, st>>>(n, inv, halfSkin, shalf, layGood);
         if (prm.ljpme) slotC6<<<(n + 255) / 256, 256, 0, st>>>(n, inv, c6, sc6, layGood);
@@ -978,8 +983,15 @@ struct Nonbonded {
     // fslot (fslotD), which the caller reads and zeroes (ommOut)
     // fo: the forces straight into a caller's fixed-point buffer (OpenMM's) rather than the slots
     void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD, FixedOut fo = FixedOut{}, const float* qSep = nullptr) {
-        if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        if (withEnergy && energy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        if (n <= 0) return;
         double* en = withEnergy ? energy : nullptr;
+        if (!prm.dbl && !posq) omm::fail("omm: forcesAllPairs: posq is null");
+        if (prm.dbl && !posqD) {
+            if (!posq) omm::fail("omm: forcesAllPairs: posqD and posq are both null");
+            widenPosq<<<(n + 255) / 256, 256, 0, st>>>(n, posq, qSep, sposD);
+            posqD = sposD;
+        }
         // (the exceptions beside the pairs, on a stream of their own: in series they added their 6.5 us to the pairs')
         if (nexc) { CK(cudaEventRecord(evFork, st)); CK(cudaStreamWaitEvent(sExc, evFork, 0)); }
         if (!prm.dbl) {

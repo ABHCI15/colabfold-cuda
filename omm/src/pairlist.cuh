@@ -115,11 +115,11 @@ __global__ void columnEnds(int ncols, const int* start, const int* padded, int* 
 // layout in place (good[1] set: the evaluation relists from it), until the host builds the engine for the new one. (Inside a graph -
 // a re-sort omm's integrator replays - nothing else could see it before the forces.)
 __global__ void layoutCommit(int ncols, int maxSlots, const int* good, const int* startN, const int* endN, int* start, int* end,
-                             int* slotAtom, float4* spos, float2* slj, float* sc6, unsigned* maxHz, unsigned* driftBits, int* work) {
+                             int* slotAtom, float4* spos, float2* slj, float* sc6, float* shalf, unsigned* maxHz, unsigned* driftBits, int* work) {
     if (!*good) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < ncols) { start[i] = startN[i]; end[i] = endN[i]; }
-    if (i < maxSlots) { slotAtom[i] = -1; spos[i] = make_float4(0.f, 0.f, 0.f, 0.f); slj[i] = make_float2(0.f, 0.f); if (sc6) sc6[i] = 0.f; }
+    if (i < maxSlots) { slotAtom[i] = -1; spos[i] = make_float4(0.f, 0.f, 0.f, 0.f); slj[i] = make_float2(0.f, 0.f); if (sc6) sc6[i] = 0.f; if (shalf) shalf[i] = 0.f; }
     if (i == 0) { *maxHz = 0; *driftBits = 0; work[0] = work[1] = 0; }
 }
 __global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* slotOff, const int* colPadStart, int maxSlots,
