@@ -265,9 +265,12 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
       if (heldBytes) CK(cudaMemcpyAsync(zl, EF2_SHARE_HOST.p, heldBytes, cudaMemcpyHostToDevice, STREAM));
     }
     if (msa) {                                         // + the alignment encoder's pair (z_init through it), from host memory
-      B16* zh = scratch<B16>("trunk.zih", chunk * C);
-      for (size_t r0 = 0; r0 < held; r0 += chunk) {
-        const size_t r = std::min(chunk, held - r0);
+      // LayerNorm overwrites xn after the last add on STREAM.
+      // Its private float buffer can stage two BF16 chunks at a time.
+      B16* zh = reinterpret_cast<B16*>(xn);
+      const size_t stage = 2 * chunk;
+      for (size_t r0 = 0; r0 < held; r0 += stage) {
+        const size_t r = std::min(stage, held - r0);
         CK(cudaMemcpyAsync(zh, (const B16*)EF2_ZI_HOST.p + r0 * C, r * C * 2, cudaMemcpyHostToDevice, STREAM));
         addBf16K<<<blocks(r * C), 256, 0, STREAM>>>(il + r0 * C, zh, r * C);
       }
@@ -306,6 +309,15 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed, const Infe
   const int rows = sh::storedRows(T, mg::RANK);
   const size_t held = (size_t)rows * T;                          // this rank's pairs, from pair lo * T
   mg::Shared& zS = mg::shared("sh.z", std::max<size_t>((size_t)sh::maxStored(T) * T * C * 2, 16));
+  if (parcaeRecycle()) {                       // (the released models' own loop: sh.z may be made anew in it)
+    // truncNormalK initializes every live element. Keep the empty rank's dummy byte.
+    if (!held) CK(cudaMemsetAsync(zS.local, 0, 1, STREAM));
+    shardedParcaeEf2(T, C, loops, seed, opts);
+    mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.bias", "sh.bg", "sh.zTc" }, mg::FREE);
+    releaseScratch(); trimPool();
+    EF2_ZS = &mg::sharedBuffers().at("sh.z");
+    return reinterpret_cast<float*>((B16*)EF2_ZS->local - (size_t)lo * T * C);
+  }
   B16* zl = (B16*)zS.local;
   B16* base = zl - (size_t)lo * T * C;                           // (indexed by the global pair)
   CK(cudaMemsetAsync(zl, 0, std::max<size_t>(held * C * 2, 1), STREAM));
@@ -315,13 +327,6 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed, const Infe
   const ZInitStream& zs = ZINIT_STREAM;
   const int bi = lmPairBlock(T, zs.P);
   const int blocksN = (int)M.meta("meta/blocks");
-  if (parcaeRecycle()) {                       // (the released models' own loop: sh.z may be made anew in it)
-    shardedParcaeEf2(T, C, loops, seed, opts);
-    mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.bias", "sh.bg", "sh.zTc" }, mg::FREE);
-    releaseScratch(); trimPool();
-    EF2_ZS = &mg::sharedBuffers().at("sh.z");
-    return reinterpret_cast<float*>((B16*)EF2_ZS->local - (size_t)lo * T * C);
-  }
   for (int loop = 0; loop < loops; ++loop) {
     // the recycle, f32 a chunk of this rank's rows at a time
     for (size_t r0 = 0; r0 < held; r0 += chunk) {
