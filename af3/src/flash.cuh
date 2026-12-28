@@ -4333,7 +4333,10 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
       if (packCard && FG2R48_E8_PACK < 0 && !capturingNow())
         FG2R48_E8_PACK = fg2r48l2::readyPackE8(cc) ? 1 : 0;
       const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
-      if (packCard && FG2R48_E8_PACK > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
+      // Keep existing A16 PACK wins on ties, but skip PACK when three ordinary E8 blocks per SM save a wave.
+      const size_t packWaves = (packed + 2 * sms - 1) / (2 * sms);
+      if (packCard && FG2R48_E8_PACK > 0 && packWaves < (blks + 2 * sms - 1) / (2 * sms) &&
+          (!useA16 || packWaves <= (blks + 3 * sms - 1) / (3 * sms))) {
         fg2r48l2::launchPackE8<OT>(useA16, qkvg, biasPtr8, stride, out, n, heads, scale, qBias, rows, FG2R48_E8_OVF, STREAM);
         FG2R48_BIAS_E8_RAN = true;
         return true;
