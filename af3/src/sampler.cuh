@@ -1270,7 +1270,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, std::max(1, dfOpt->preTomaSteps), 1);
           dtCondOffZero();
           TOMA_ACTIVE = false; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_QKVG8_WIN = true;
+          static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
+          DT_QKWIN_WARM = warmBlkOn && !tomaReady && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
+          DT_QKWIN_WARM = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
           DT_PRE_ON = svPre; DT_LAST_RES = svLast;

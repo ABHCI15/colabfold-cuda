@@ -2512,6 +2512,13 @@ inline std::pair<int, int> qkWinBlk() {
 }
 inline bool qkWinBlkIn(int b) { const auto w = qkWinBlk(); return b >= w.first && b < w.second; }
 inline bool qkWinBlkEdge(int b) { return lfmath::DIFF_QKVG8_WIN && qkWinBlkIn(b) != qkWinBlkIn(b + 1); }
+// (fable: the #1114 warm pass (sampler.cuh) exists only to make the window mode's packs, scratch and tile tables outside a
+//  capture, and its output is dropped. Only the window's blocks own such things, so the pass runs those blocks and the one
+//  before the edge (its Down takes the unfused form there) and skips the other token blocks. Only in a fold without token or
+//  atom merging: with --toma the pass runs unmerged and is also what first makes every block's full-row forms (the block-only
+//  pass there: redo and other bytes, w921). AF3_QKVG8_WIN_WARM_BLK=0: the whole pass)
+inline LF_TLS bool DT_QKWIN_WARM = false;
+inline bool qkWinWarmSkip(int b) { const auto w = qkWinBlk(); return DT_QKWIN_WARM && !(b >= w.first - 1 && b < w.second); }
 // (fable #863h, 12-24) A fixed Hadamard mix of each head's 48 dims in the token attention's Q and K weights, for the blocks whose
 // Q / K are made from e4m3 and stored e4m3 (AF3_QKVG8=6, 8-bit level 2). q' = q H and k' = k H with H = H48 / sqrt(48)
 // orthogonal, so q' . k' = q . k: the attention is the same function, only the basis of the 48 codes differs. A few dims of a
@@ -4573,6 +4580,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   for (int b = 0; b < tc.nblocks; ++b) {
+    if (!tok && tc.nblocks == 24 && qkWinWarmSkip(b)) continue;
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     std::string qBiasKey = B + ".qBias";      // (#863h: the mixed bias where the block takes the mixed Q / K weights - one set)
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
