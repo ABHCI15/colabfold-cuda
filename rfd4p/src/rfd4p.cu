@@ -274,7 +274,7 @@ int run(const Opts& o) {
   // differs is that the reference computes its attention in JS doubles with a two-pass softmax where
   // flash is f32 with an online rescale, and the decoder's softmax is NEAR-UNIFORM over every key
   // where the trunk's is sharpened by its pair bias. 4e-6 is what a 64-dim f32 dot and a 54-key
-  // average should differ by. Same shape as docs/PARITY.md's note that an f64 reference cannot agree
+  // average should differ by. Same shape as LocalFold's docs/PARITY.md note that an f64 reference cannot agree
   // with an f32 oracle past a model-dependent floor. The decoder therefore runs in f32 on BOTH arms
   // (see decoder.cuh) and takes one bound.
   auto boundFor = [&](const char* name) {
@@ -782,8 +782,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   // 🔴 A SECOND DESIGN IS THE WARM ONE, which is how PyTorch's own warm number is taken (its first
   // pays for torch.compile). Ours pays for cuBLAS's heuristic picks, the lazy f16 weight mirrors
   // and every first-touch allocation; small, but a comparison of warm against cold is not a
-  // comparison. The noise is replayed from the start each time, so every design is the same one -
-  // this measures time, not variety.
+  // comparison. Design 0 replays the exporter's stream and later designs draw fresh streams (below),
+  // so `--designs=N` both measures warm time and produces distinct designs.
   const size_t noiseStart = at;
   const size_t noiseFloats = noise.size();
   double loopMs = 0;
