@@ -9350,6 +9350,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   if (!(TOK90_BIAS_E8 && !usePvHacc) && (tok7wg600 >= 2 || (tok7wg600 == 1 && sms >= 128)) && rows == 5 && heads == 16 && QT == 10) {
     SixWgParams p7{};
     static_cast<Params&>(p7) = p;
+    p7.biasPre = (LF_TOK_7WG_PRE != 0) && TOK90_BIASPRE;
     p7.items = 128; p7.qkvg = qkvg;
     auto launch7 = [&](auto e8Tag, auto haccTag, auto apTag) {
       constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apTag)::value;
