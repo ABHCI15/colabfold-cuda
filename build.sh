@@ -200,11 +200,13 @@ includes() {
 # decompressor, and before glibc 2.34 - the wheel's manylinux_2_28 - dlopen is libdl's, not libc's), rebuilt when any of its
 # sources changed - g++, the host's only compiler need
 # (and every header those reach outside that folder: cpp/structure.h, rfd4p's cif.h)
-mapfile -t host_files < <(includes "$here"/cpp/featurise/*.cpp)
+# Walk from the translation units we compile. The same directories also hold standalone tests.
+feat_src=("$here"/cpp/featurise/{featurise,standalone}.cpp)
+mapfile -t host_files < <(includes "${feat_src[@]}")
 # (--define reaches the featurisers too - a host switch such as LF_BOLTZ2_FORCE is read in cpp/featurise - so the
 #  stamp carries the defines as the ports' does through $define_key, or a second build with other defines would keep
 #  the first one's binary)
-fstamp="$( { cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp ${host_files[@]+"${host_files[@]}"}; printf '%s\0' ${defines[@]+"${defines[@]}"}; } | sha256sum | cut -c1-16)"
+fstamp="$( { cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" ${host_files[@]+"${host_files[@]}"}; printf '%s\0' ${defines[@]+"${defines[@]}"}; } | sha256sum | cut -c1-16)"
 fbin="$here/cpp/featurise/featurise"
 if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
   ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
@@ -230,10 +232,10 @@ done
 # nothing with AF3's - a contig and a selection language rather than a job of chains - and the only
 # code the two have in common is jsmath and the JSON reader, which it includes.
 rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
-# The stamp hashes every source the featuriser is made of (globbed, so a new header cannot fall outside it). A stamp
-# says the sources have not moved, not that this binary came from them: after compiling by hand, rm <binary>.stamp.
-mapfile -t host_files < <(includes "$here"/cpp/rfd4p/featurise/*.cpp)
-rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h \
+# The stamp covers the featuriser, both probes and their headers. After compiling by hand, rm <binary>.stamp.
+rf_src=("$here"/cpp/rfd4p/featurise/{featurise,assign-probe,superpose-probe}.cpp)
+mapfile -t host_files < <(includes "${rf_src[@]}")
+rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "${rf_src[@]}" "$here"/cpp/rfd4p/featurise/*.h \
   "$here"/cpp/rfd4p/featurise/*.inc \
   "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
   "$here"/cpp/rfd4p/src/metrics_tags.h \
@@ -369,7 +371,7 @@ for port in "${ports[@]}"; do
   # and folds in one process)
   # (its own featuriser's sources are in the stamp too, since cf-rfd4p links that object)
   # (and its .h headers in cpp/rfd4p - metrics.h, oracle.h, symmetry.h - which `src/*.cu*` does not match)
-  [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
+  [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "${rf_src[@]}" \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; linkpid="$rfpid"; }
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
@@ -377,7 +379,7 @@ for port in "${ports[@]}"; do
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card; and the toolkit whose runtime is linked in, or another --cuda-home would find the old program ready)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
