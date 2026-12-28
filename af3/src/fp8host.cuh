@@ -165,6 +165,7 @@ inline bool toutTinG8Ready() {
 inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
   return LF_TRIOUT_G8 && LF_TOUT_TIN_G8 && FUSE_TIN_G8.want &&
          FUSE_TIN_G8.n == n && FUSE_TIN_G8.np == np && FUSE_TIN_G8.WtIn8 &&
+         (np & 7) == 0 && np >= ((n + 15) & ~15) &&
          !(((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15);
 }
 inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat16* prodT, float* pair, F8* a8, F8* b8, int n, int np) {

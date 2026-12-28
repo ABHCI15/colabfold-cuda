@@ -4869,7 +4869,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                  nullptr, nullptr, nullptr, n, 0, live::planes(inPre, C) / 8, 0 };
       }
     }
-    if (LF_TOUT_TIN_G8 && f8a::toutTinG8SizeOk(n) && f8a::triOutG8Takes(pair, pair, np8Tri, C) &&
+    if (LF_TOUT_TIN_G8 && f8a::toutTinG8SizeOk(n) && f8a::toutTinG8Ready() &&
+        f8a::triOutG8Takes(pair, pair, np8Tri, C) &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         !triangleBiased(pre + ".triangleMultiplicationIncoming") &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK &&
@@ -4991,6 +4992,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
     if (LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89 && LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89 &&
         LF_GRID_Q8_SM89 && LF_GRID_VT16 && f8a::toutGinP16SizeOk(n) &&
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        !pair_mla::active8(n) &&
+#endif
         ccOf() == 89 && gemm16Sms() < 150 && !tc5a::ready() && PAIR16 && !LF_PAIR_FP16 && C == 128 &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK &&
         !shortPair(pairs, C) && gridFusedFits() &&
