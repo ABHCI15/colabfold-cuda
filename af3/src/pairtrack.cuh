@@ -5155,6 +5155,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const float qs = (q8 || (!k8 && fl90::q16PreWant(n, heads, D, false))) ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
           tout90::FUSE_GIN = { true, false, k8, q8, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
+#if LF_FL_SP_SEER != 0
+          tout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str());
+#endif
           // Only Q/K/V are produced here. The gate bias is handed to gout90 by
           // gridAttention; it must not be added to these projections.
         }
@@ -5298,6 +5301,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.WqCol = Wh(colQkvg);
         gout90::FUSE_GIN.WbCol = Wh(colWb);
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
+#if LF_FL_SP_SEER != 0
+        gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str());
+        gout90::FUSE_GIN.heads = heads;
+#endif
       }
       if (pairfuse80::onAmpere() && ccOf() != 89 && ccOf() != 120 && ccOf() != 121 && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && C == 128 && heads <= 16 && heads * D == 128 &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&

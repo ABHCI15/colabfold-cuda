@@ -79,8 +79,21 @@ inline LF_TLS GateOut GATE_OUT;
 //   LF_FL_SP_ROW_TILE_PCT : per-row bias-only tile rescue threshold in percent (default 20 => rescue any tile
 //                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
 //                           max before exp2f; falls back dense on non-finite values or empty live rows).
+#ifndef LF_FL_SP_SEER
+#define LF_FL_SP_SEER 0
+#endif
+#ifndef LF_FL_SP_SEER_K
+#define LF_FL_SP_SEER_K 8
+#endif
+#ifndef LF_FL_SP_SEER_FB_TAU
+#define LF_FL_SP_SEER_FB_TAU 12
+#endif
 #ifndef LF_FL_SP_PASSES
+#if LF_FL_SP_SEER != 0
+#define LF_FL_SP_PASSES -1
+#else
 #define LF_FL_SP_PASSES 0
+#endif
 #endif
 #ifndef LF_FL_SP_TAU_X10
 #define LF_FL_SP_TAU_X10 26
@@ -92,7 +105,11 @@ inline LF_TLS GateOut GATE_OUT;
 #define LF_FL_SP_DIAG 7
 #endif
 #ifndef LF_FL_SP_MIN_N
+#if LF_FL_SP_SEER != 0
+#define LF_FL_SP_MIN_N 1153
+#else
 #define LF_FL_SP_MIN_N 769
+#endif
 #endif
 #ifndef LF_FL_SP_SKIP_B
 #define LF_FL_SP_SKIP_B 2
@@ -101,6 +118,9 @@ inline LF_TLS GateOut GATE_OUT;
 #define LF_FL_SP_ROW_TILE_PCT 20
 #endif
 inline LF_TLS bool SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+inline LF_TLS bool SEER_READY = false;
+#endif
 
 inline bool pairformerSparseEligible(const char* pre) {
   if (!pre) return false;
@@ -139,6 +159,9 @@ struct Params {
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
   uint32_t* spBuf = nullptr; // (block-sparse 8-bit pair attention tile mask / score scratch buffer)
+#if LF_FL_SP_SEER != 0
+  bool spPrebuilt = false;   // (true when seer::launchSelector already populated spBuf with buf[0]==2)
+#endif
   const float* vCorr = nullptr; // (V-Smooth: [heads*32] slice-invariant static b_V - vShift restored in writeOut4x4)
 };
 

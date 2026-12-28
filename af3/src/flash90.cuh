@@ -1,6 +1,7 @@
 #pragma once
 #include "vsmooth_wide.h"
 #include "flash90_kern.cuh"
+#include "seer_meta.cuh"
 #include "q16bytes.h"
 #include "hacc.h"
 #include "flash90_long.h"
@@ -27,8 +28,13 @@ inline unsigned* pvOvfDev() {
 #if LF_FL_SP_PASSES != 0
 inline uint32_t* spBufDev() {
   static LF_TLS uint32_t* d = nullptr;
+#if LF_FL_SP_SEER != 0
+  // Deterministic pre-capture scratch: [16 u32 header][itemMask[rg4 * heads * 32]] (1,048,640 B for N <= 2048, H <= 16).
+  if (!d) CK(cudaMalloc(&d, seer::SP_BUF_BYTES));
+#else
   // Deterministic pre-capture scratch: [16 u32 header][qtMaskG[H * 32]] (2,112 B at H=16; 64 KiB fixed).
   if (!d) CK(cudaMalloc(&d, (size_t)65536));
+#endif
   return d;
 }
 #endif
@@ -47,6 +53,9 @@ inline void resetJobPvHacc() {
   PV_HACC_OFF = PV_HACC_REFUSED;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+  SEER_READY = false;
+#endif
 }
 #endif
 // Internal linkage: approxExpAllowed()/pv8ApproxOn() read TU-local gApprox under LF_FLASH90_TU and lfmath::allow*Approx() in main TUs.
@@ -1505,6 +1514,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const bool qPacked = Q_PACKED;
   const bool qBytes = Q_BYTES;
   V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; V_CORR = nullptr; Q_PACKED = false; Q_BYTES = false;
+#if LF_FL_SP_SEER != 0
+  const bool seerReady = SEER_READY;
+  SEER_READY = false;
+#endif
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -2077,11 +2090,26 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
 #if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_SEER != 0
+                  if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.n <= seer::MAX_N && p.heads == 4 &&
+                      !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
+                    uint32_t* sp = spBufDev();
+                    seer::launchSelector(bias, p.biasT, p.n, stride, p.heads, sp, STREAM);
+                    p.spBuf = sp;
+                    p.spPrebuilt = true;
+                  } else if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.heads <= 16 &&
+                      ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
+                    p.spBuf = spBufDev();
+                  }
+#else
                   if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.heads <= 16 &&
                       ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
                     p.spBuf = spBufDev();
                   }
+#endif
 #endif
                   launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
                 } else {
@@ -2855,7 +2883,8 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
 #if LF_FL_SP_PASSES != 0
-        // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886)
+        // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886;
+        //  keep this path active when LF_FL_SP_SEER=1 too since p.spPrebuilt stays false and #886 writes buf[0]=1)
         p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                    r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
 #endif

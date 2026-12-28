@@ -12,6 +12,7 @@
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
+#include "seer_meta.cuh"
 #if !defined(LF_TOUT90_TU)
 #include "gin90.cuh"
 #endif
@@ -659,6 +660,9 @@ struct FuseGin {
   int heads = 0, stride = 0;
   float qs = 0.f;
   float vScale = 1.f;
+#if LF_FL_SP_SEER != 0
+  bool sparseOk = false;
+#endif
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -758,6 +762,11 @@ struct ParamsTG {
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
   float* scalePtr = nullptr;
+#if LF_FL_SP_SEER != 0
+  half* seerQ = nullptr;
+  uint16_t* seerK = nullptr;
+  int seerT = 0;
+#endif
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
@@ -1781,6 +1790,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                              :: "l"(gBase + (uint64_t)hh * (uint64_t)slotB), "r"(su(Ys) + (uint32_t)hh * 2048u) : "memory");
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if (p.seerK && !isEdge) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+#endif
             return;
           }
         }
@@ -1846,6 +1858,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                                 :: "l"(&p.mo8), "r"(su(Ys)), "r"(256 * blk), "r"(j0), "r"(i) : "memory");
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
+#if LF_FL_SP_SEER != 0
+        if (blk == 0 && p.seerQ && !isEdge) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+#endif
         return;
       }
       if constexpr (K8 && Q8) {
@@ -2511,6 +2526,19 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       fl90::KV16_BUF = buf; fl90::KV16_L = L; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
     }
   }
+#if LF_FL_SP_SEER != 0
+  fl90::SEER_READY = false;
+  if (fl90::SPARSE_PASS && FUSE_GIN.sparseOk && lfmath::allowApprox() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
+      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
+    auto& sm = seer::metaDev();
+    p.seerQ = sm.qMean;
+    p.seerK = sm.kBox;
+    p.seerT = (L + 63) / 64;
+    fl90::SEER_READY = true;
+  }
+#endif
   { static const int pf = 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   { static const int ef = -1;

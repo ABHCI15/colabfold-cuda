@@ -697,7 +697,7 @@ static int foldMain(int argc, char** argv) {
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
-#if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
 #endif
 #if LF_FG2R64_ADA
@@ -1264,6 +1264,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_PASSES != 0
     const int flSpLimit = (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
     fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+    // Allocate Seer scratch deterministically before graph capture, only for eligible jobs (0 B for L < MIN_N / ineligible).
+    if (fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N &&
+        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        lfmath::allowApprox() && flSpLimit > 0) {
+      (void)fl90::spBufDev();
+      (void)seer::metaDev();
+    }
+#endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
@@ -1281,7 +1290,11 @@ static int foldMain(int argc, char** argv) {
       }
 #endif
 #if LF_FL_SP_PASSES != 0
-      const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
+      const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N &&
+#if LF_FL_SP_SEER != 0
+                            t.n <= seer::MAX_N &&
+#endif
+                            !sharded(t) &&
                             recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             lfmath::allowApprox() && (pass < flSpLimit);
       if (pass == 0) {
@@ -1313,7 +1326,11 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
-          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
+          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N &&
+#if LF_FL_SP_SEER != 0
+           t.n <= seer::MAX_N && lfmath::allowApprox() &&
+#endif
+           recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
