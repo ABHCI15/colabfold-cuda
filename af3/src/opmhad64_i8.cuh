@@ -8,7 +8,7 @@
 //   - Optional orthogonal Q_Sp = diag(H_64, ..., H_64) rotation (--define=LF_OPM_HAD64_ROT=1
 //     default when enabled, 0 for raw INT8 ablation): exact 0.125f = 2^-3 scale along zero-padded
 //     Sp = ceil(S/64)*64 spreads sparse/spiky MSA row outliers across 64-lane blocks before
-//     per-column symmetric INT8 quantization (max_abs / 127; quiet NaN on non-finite, 0 on tiny).
+//     per-column symmetric INT8 quantization (staged max_abs / 127, retry on invalid range).
 //   - 100% sector-coalesced 16-col transpose + Had64 quantizer:
 //       * Sp <= 1024: 1-pass (<= 32 KB SMEM, zero intermediate HBM buffer).
 //       * Sp >  1024: 2-pass (16 KB SMEM, 6 CTAs/SM, handles any S up to 65536).
@@ -65,6 +65,16 @@ __device__ __forceinline__ uint32_t opm_pack4_s8(float a, float b, float c, floa
 
 __device__ __forceinline__ float opm_qnan() {
   return __int_as_float(0x7fc00000);
+}
+
+// Both packers read half. Rounding the FP32 absolute maximum once gives the
+// maximum of those stored halves (RN is monotone). Otherwise a subnormal
+// rounding up can turn +145 into byte -111, or a finite peak can stage as Inf.
+// Preserve exact zero padding. A nonzero column that disappeared needs a retry.
+__device__ __forceinline__ float opmStagedPeak(uint32_t uMax) {
+  const float peak = __half2float(__float2half_rn(__uint_as_float(uMax)));
+  return uMax && (__float_as_uint(peak) == 0u || __float_as_uint(peak) >= 0x7f800000u)
+      ? opm_qnan() : peak;
 }
 
 // 1-pass coalesced 16-col transpose + optional Had64 + INT8 quantizer for Sp <= 1024.
@@ -175,11 +185,10 @@ opmHad64Quant1PassK(const half* __restrict__ X, int8_t* __restrict__ Q,
     }
 #pragma unroll
     for (int m = 16; m; m >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, m));
-    const bool nonFin = (uMax >= 0x7f800000u);
-    const float mx = __uint_as_float(uMax);
-    const bool ok = (!nonFin && uMax > 0x0d800000u);
+    const float mx = opmStagedPeak(uMax);
+    const bool ok = uMax && __float_as_uint(mx) < 0x7f800000u;
     const float inv = ok ? __fdiv_rn(127.f, mx) : 0.f;
-    if (lane == 0) Sc[c0 + r] = nonFin ? opm_qnan() : (ok ? mx * (1.f / 127.f) : 0.f);
+    if (lane == 0) Sc[c0 + r] = mx * (1.f / 127.f);
     for (int i8 = lane; i8 < n8; i8 += 32) {
       if (ok) {
         const uint4 u = sRow[i8];
@@ -312,11 +321,10 @@ opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
     return;
   }
   const uint32_t uMax = uMaxArr[r];
-  const bool nonFin = (uMax >= 0x7f800000u);
-  const float mx = __uint_as_float(uMax);
-  const bool ok = (!nonFin && uMax > 0x0d800000u);
+  const float mx = opmStagedPeak(uMax);
+  const bool ok = uMax && __float_as_uint(mx) < 0x7f800000u;
   const float inv = ok ? __fdiv_rn(127.f, mx) : 0.f;
-  if (threadIdx.x == 0) Sc[r] = nonFin ? opm_qnan() : (ok ? mx * (1.f / 127.f) : 0.f);
+  if (threadIdx.x == 0) Sc[r] = mx * (1.f / 127.f);
   const uint4* hr = reinterpret_cast<const uint4*>(H + (size_t)r * (size_t)Sp);
   for (int i8 = (int)threadIdx.x; i8 < n8; i8 += blockDim.x) {
     if (ok) {
@@ -340,7 +348,7 @@ opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
 __global__ void __launch_bounds__(256)
 opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
                      const float* __restrict__ SR, half* __restrict__ P,
-                     int rows, int M, int Mp, float down) {
+                     int rows, int M, int Mp, float down, unsigned* ovf = nullptr) {
   const int r = (int)blockIdx.x;
   if (r >= rows) return;
   const float sl = SL[r] * down;
@@ -348,6 +356,7 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
   const int4* yr = reinterpret_cast<const int4*>(Pi32 + (size_t)r * (size_t)Mp);
   const float4* sr = reinterpret_cast<const float4*>(SR);
   uint2* outr = reinterpret_cast<uint2*>(P + (size_t)r * (size_t)M);
+  unsigned bad = 0;
   for (int j4 = (int)threadIdx.x; j4 < c4; j4 += blockDim.x) {
     const int4 v = yr[j4];
     const float4 s = sr[j4];
@@ -357,7 +366,11 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
     u.x = *reinterpret_cast<const uint32_t*>(&o0);
     u.y = *reinterpret_cast<const uint32_t*>(&o1);
     outr[j4] = u;
+    // Includes NaN scales from either operand and overflow rounding the result.
+    bad |= ((u.x & 0x7c007c00u) + 0x04000400u) | ((u.y & 0x7c007c00u) + 0x04000400u);
   }
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0) && !(threadIdx.x & 31))
+    atomicExch(ovf, 1u);
 }
 
 #endif  // LF_OPM_HAD64_I8 || LF_OPM_HAD64_STANDALONE
@@ -372,40 +385,57 @@ struct Plan {
   float*  SL = nullptr;
   float*  SR = nullptr;
   int32_t* Pi32 = nullptr;
+  unsigned* ovf = nullptr;
 };
-
-inline bool eligibleAmpereCard() {
-#if LF_OPM_HAD64_I8
-  static LF_TLS int ok = -1;
-  if (ok < 0) ok = (bf16Kernels() && ccOf() >= 80 && ccOf() < 89) ? 1 : 0;
-  return ok == 1;
-#else
-  return false;
-#endif
-}
 
 inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, int qhi, bool isSharded) {
   Plan p{};
 #if LF_OPM_HAD64_I8
-  if (!eligibleAmpereCard() || !int8Asked() || !lfmath::allowApprox()) return p;
   if (isSharded || qlo != 0 || qhi != n || O != 32 || S < LF_OPM_HAD64_MIN_S || n < LF_OPM_HAD64_MIN_N) return p;
-  if (S > 65536) return p;
+  // Even 65536 products of (-128)*(-128) fit in int32. Keep the padded dimensions in int too.
+  if (S <= 0 || S > 65536 || n <= 0 || n > (0x7fffffff - OPM_BISUB * O) / O) return p;
+  if (SCRATCH_NS || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !lfmath::allowApprox()) return p;
+  if (!L || !R || (((uintptr_t)L | (uintptr_t)R) & 15u)) return p;
+  if (!int8Asked() || !bf16Kernels()) return p;  // int8Asked also checks 80 <= cc < 89 and the build
   const int M = n * O;
-  if ((M & 15) != 0) return p;
-  if ((((uintptr_t)L | (uintptr_t)R) & 15u) != 0) return p;
 
   const int Sp = (S + 63) & ~63;
   const int Mp = (M + 127) & ~127;
   // Pad L rows with +nSub guard rows so rOff + nSub <= NpadL for ANY i0 < n (even non-multiple-of-32 Bi!)
   const int nSub = OPM_BISUB * O;
-  const int NpadL = ((M + 15) & ~15) + nSub;
+  const int NpadL = M + nSub;
 
+  // One private allocation: a failed optional request must leave the ordinary GEMM viable.
+  // Both quantizers finish on STREAM before the first GEMM overwrites the temporary H/U.
+  // M is a multiple of 32 and Sp of 64, so all views are at least 128-byte aligned.
+  constexpr const char* key = "opm8.work";
+  const size_t qBytes = ((size_t)NpadL + Mp) * Sp;
+  const size_t scBytes = ((size_t)NpadL + Mp) * sizeof(float);
+  const size_t hBytes = Sp > 1024 ? (size_t)M * Sp * sizeof(half) : 0;
+  const size_t tmpBytes = hBytes ? hBytes + (size_t)M * sizeof(uint32_t) : 0;
+  const size_t gemmBytes = (size_t)nSub * Mp * sizeof(int32_t);
+  const size_t workBytes = std::max(tmpBytes, gemmBytes);
+  const size_t bytes = qBytes + scBytes + workBytes;
+  if (capturingNow()) {
+    // Only a successful eager prepare holds this private key and warms pvOvfDev.
+    auto held = SCRATCH.find(key);
+    if (!fl90::PV_HACC_USED || held == SCRATCH.end() || !held->second.first || held->second.second < bytes) return p;
+  }
+  if (!leverForScratch(key, {{key, bytes}})) return p;
+  int8_t* work = scratch<int8_t>(key, bytes, false);
+  if (!work) {
+    LEVERS[key].taken = false;
+    SCRATCH_ASKED.erase(key);  // don't retry a refused allocation in sizeScratchForCapture
+    return p;
+  }
+  p.ovf = fl90::pvOvfDev();
+  fl90::PV_HACC_USED = true;
   p.n = n; p.O = O; p.S = S; p.Sp = Sp; p.M = M; p.Mp = Mp; p.NpadL = NpadL;
-  p.Lq   = scratch<int8_t>("opm8.Lq",   (size_t)NpadL * (size_t)Sp);
-  p.Rq   = scratch<int8_t>("opm8.Rq",   (size_t)Mp * (size_t)Sp);
-  p.SL   = scratch<float> ("opm8.SL",   (size_t)NpadL);
-  p.SR   = scratch<float> ("opm8.SR",   (size_t)Mp);
-  p.Pi32 = scratch<int32_t>("opm8.Pi32", (size_t)nSub * (size_t)Mp);
+  p.Lq = work;
+  p.Rq = work + (size_t)NpadL * Sp;
+  p.Pi32 = reinterpret_cast<int32_t*>(work + qBytes);
+  p.SL = reinterpret_cast<float*>(work + qBytes + workBytes);
+  p.SR = p.SL + NpadL;
 
   constexpr bool ROT = (LF_OPM_HAD64_ROT != 0);
   if (Sp <= 1024) {
@@ -413,8 +443,8 @@ inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, 
     opmHad64Quant1PassK<ROT><<<(unsigned)(NpadL / 16), 256, smem, STREAM>>>(L, p.Lq, p.SL, S, Sp, M, NpadL);
     opmHad64Quant1PassK<ROT><<<(unsigned)(Mp / 16),    256, smem, STREAM>>>(R, p.Rq, p.SR, S, Sp, M, Mp);
   } else {
-    half* tmpH = scratch<half>("opm8.H", (size_t)M * (size_t)Sp);
-    uint32_t* tmpU = scratch<uint32_t>("opm8.U", (size_t)std::max(NpadL, Mp));
+    half* tmpH = reinterpret_cast<half*>(work + qBytes);
+    uint32_t* tmpU = reinterpret_cast<uint32_t*>(work + qBytes + hBytes);
     const dim3 g1((unsigned)(M / 16), (unsigned)((Sp + 511) / 512));
     CK(cudaMemsetAsync(tmpU, 0, (size_t)M * sizeof(uint32_t), STREAM));
     opmHad64Pass1K<ROT><<<g1, 256, 0, STREAM>>>(L, tmpH, tmpU, S, Sp, M);
@@ -445,7 +475,7 @@ inline void runChunk(const Plan& p, int i0, int bi, float down, half* P) {
                     CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     opmRescaleI32ToHalfK<<<(unsigned)(sub * p.O), 256, 0, STREAM>>>(
         p.Pi32, p.SL + rOff, p.SR, P + (size_t)j0 * (size_t)p.O * (size_t)p.M,
-        sub * p.O, p.M, p.Mp, down);
+        sub * p.O, p.M, p.Mp, down, p.ovf);
   }
 #else
   (void)p; (void)i0; (void)bi; (void)down; (void)P;

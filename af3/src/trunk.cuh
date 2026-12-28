@@ -2625,7 +2625,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n,
                                                            C, after, 1.f, 0.f, keepFallback));
   }
-  if (keepFallback || keep80) opm0::kept(t, false);
+  if (keepFallback || keep80) opm0::kept(t, opmI8.active);
 }
 // chai-1's GROUPED outer product (af3-any-model modules.py): x = LN(m); L, R = x Wl, x Wr reshaped
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
