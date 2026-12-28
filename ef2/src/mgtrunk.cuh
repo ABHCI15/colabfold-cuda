@@ -125,7 +125,7 @@ inline void msaPairWeightedAveragingShare(const float* m, const __nv_bfloat16* p
   float* pc = scratch<float>("msa.pc", chunk * C); float* pln = scratch<float>("msa.pln", chunk * C);
   for (size_t r0 = 0; r0 < held; r0 += chunk) {
     size_t r = std::min(chunk, held - r0);
-    ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(pl + r0 * C, pc, r * C);
+    ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(pl + r0 * C, pc, r * C);
     layerNorm(pc, pln, r, C, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
     gemm(pln, F(Bn + "pairLogits"), flat + r0 * heads, r, C, heads);
   }
@@ -279,7 +279,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
     }
     for (size_t r0 = 0; r0 < held; r0 += chunk) {     // z = decay * z + projection(LN(injection))
       const size_t r = std::min(chunk, held - r0);
-      ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(il + r0 * C, y, r * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(il + r0 * C, y, r * C);
       layerNorm(y, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
       gemm(xn, F("recycle/projection"), y, r, C, C);
       decayUpdate16K<<<blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, y, F("recycle/decay"), r, C);
@@ -289,9 +289,9 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
   }
   for (size_t r0 = 0; r0 < held; r0 += chunk) {       // the readout, in place
     const size_t r = std::min(chunk, held - r0);
-    ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, xn, r * C);
+    ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, xn, r * C);
     gemm(xn, F("readout"), y, r, C, C);
-    ef2ToBf16K<<<blocks(r * C), 256, 0, STREAM>>>(y, zl + r0 * C, r * C);
+    ef2ToBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(y, zl + r0 * C, r * C);
   }
   mg::fence();
   shardedBlocksEf2(mg::sharedBuffers().at("sh.z"), held, T, C, "coda/blocks", 0, codaBlocks);
@@ -326,10 +326,10 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed, const Infe
     // the recycle, f32 a chunk of this rank's rows at a time
     for (size_t r0 = 0; r0 < held; r0 += chunk) {
       size_t r = std::min(chunk, held - r0);
-      ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, zc, r * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, zc, r * C);
       layerNorm(zc, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
       gemm(xn, F("recycle/projection"), zc, r, C, C);
-      ef2ToBf16K<<<blocks(r * C), 256, 0, STREAM>>>(zc, zl + r0 * C, r * C);
+      ef2ToBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(zc, zl + r0 * C, r * C);
     }
     // z_init on this rank's token rows (zInitAddStreamed's, the language model's pair made a block of rows at a time;
     // its rows asked for every pass, as the parcae loop's above: zi. shares a slot with the blocks' scratch)
@@ -481,10 +481,10 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   // the head's input rows [i0, i0 + b) into zc (f32) off the trunk's rows at src: normalised, the single and bond terms,
   // the outer product and the distance embedding
   auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* xn, float* prodc) {
-      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
       layerNorm(xn, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
       confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, C);
-      outerProductK<<<blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
+      outerProductK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
       gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
       distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
         (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
@@ -495,7 +495,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
       buildRows(zl + ql * C, n, q0, zc, xn, prodc);
-      ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, zl + ql * C, n * C);
+      ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, zl + ql * C, n * C);
     }
     releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
     if (held && !keepPair) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDefault, STREAM));
@@ -526,7 +526,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
         for (int i0 = lo; i0 < lo + rows; i0 += rb) {
           const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
           buildRows(zl + ql * C, n, q0, rzc, rxn, rprod);
-          ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
+          ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
         }
         releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
       }
@@ -576,12 +576,12 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
       if (keepPair) {       // (rs: the trunk's rows - the residual as it would have been stored, built again, rounded, widened)
         buildRows(rs, n, (size_t)i0 * T, zc, xn, prodR);
-        ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, r16, n * C);
+        ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, r16, n * C);
         rs = r16;
       }
-      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
-      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zl + ql * C, zc, n * C);
-      addK<<<blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zl + ql * C, zc, n * C);
+      addK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)b, 256, 0, STREAM>>>(zc, score, pooled + (size_t)i0 * C, T, C);
       if (M.has("f/confidence/paeNorm/scale")) {

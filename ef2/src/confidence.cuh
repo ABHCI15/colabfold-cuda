@@ -534,7 +534,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
             reinterpret_cast<const float*>(src), zc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
             relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, p0, n, T, true);
       } else {
-        ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
+        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
         layerNorm(xn, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
         confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, p0, n, T, C);
       }
@@ -548,7 +548,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
       buildRows(p0, n, zc, xn, prodc, stage);
-      ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, stack + p0 * C, n * C);
+      ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stack + p0 * C, n * C);
     }
     releaseScratch({ "cf.zc", "cf.xn", "cf.prodc", "cf.z16" });
     B16* resid = keepPair ? nullptr : kept ? dallocT<B16>(P * C) : reinterpret_cast<B16*>(PARK_HOST);
@@ -574,7 +574,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
         for (size_t p0 = 0; p0 < P; p0 += per) {
           size_t n = std::min(per, P - p0);
           buildRows(p0, n, rzc, rxn, rprod, rstage);
-          ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rzc, stack + p0 * C, n * C);
+          ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, stack + p0 * C, n * C);
         }
         releaseScratch({ "cf.zc", "cf.xn", "cf.prodc", "cf.z16" });
         mask = scratch<float>("trunk.mask", P);
@@ -611,15 +611,15 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       size_t n = std::min(per, P - p0);
       if (keepPair) {       // (the residual as it would have been stored: built again, rounded to bf16, widened)
         buildRows(p0, n, zc, xn, prodR, stageR);
-        ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, stageR, n * C);
-        ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(stageR, xn, n * C);
+        ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stageR, n * C);
+        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(stageR, xn, n * C);
       } else {
         const B16* rs = resid + p0 * C;
         if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
-        ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
+        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
       }
-      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(stack + p0 * C, zc, n * C);
-      addK<<<blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(stack + p0 * C, zc, n * C);
+      addK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)(n / T), 256, 0, STREAM>>>(zc, score, pooled16 + (p0 / T) * C, T, C);
       float* paeDst = streamPae ? paeChunk : paeL16 + p0 * pb;
@@ -721,10 +721,10 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       for (size_t p0 = 0; p0 < P; p0 += chunk) {
         size_t n = std::min(chunk, P - p0);
         CK(cudaMemcpyAsync(back, held + p0 * C, n * C * 4, cudaMemcpyHostToDevice, STREAM));
-        addK<<<blocks(n * C), 256, 0, STREAM>>>(z + p0 * C, back, n * C);
+        addK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(z + p0 * C, back, n * C);
       }
     } else {
-      addK<<<blocks(P * C), 256, 0, STREAM>>>(z, stack, P * C);
+      addK<<<ef2Vec4Blocks(P * C), 256, 0, STREAM>>>(z, stack, P * C);
     }
   }
   }

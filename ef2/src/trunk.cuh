@@ -1249,6 +1249,16 @@ inline bool parcaeRecycle() { return M.has("f/recycle/decay"); }
 // works on a bf16 copy of the pair - the triangle's input and output kernels and the transition read and write
 // half the bytes, the transition's second GEMM accumulating into it in bf16 - converted in before the run and out
 // after it (the recycle's own arithmetic on z stays f32).
+
+// These kernels handle four elements per lane when aligned. Their scalar
+// fallbacks stride over the grid, including offsets that break alignment.
+#ifndef LF_EF2_VEC4_GRID
+#define LF_EF2_VEC4_GRID 1
+#endif
+inline unsigned ef2Vec4Blocks(size_t n) {
+  return blocks(LF_EF2_VEC4_GRID && (n & 3) == 0 ? n >> 2 : n);
+}
+
 __global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)in & 15) == 0 && ((uintptr_t)out & 7) == 0) {
@@ -1453,7 +1463,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
           checkOracle(("pass " + std::to_string(loop) + " lm encoder").c_str(), inject, P * C, k + "/lmenc");
           checkOracle(("pass " + std::to_string(loop) + " msa encoder").c_str(), zInitP, P * C, k + "/msa");
         }
-        addK<<<blocks(P * C), 256, 0, STREAM>>>(inject, zInitP, P * C);
+        addK<<<ef2Vec4Blocks(P * C), 256, 0, STREAM>>>(inject, zInitP, P * C);
         if (check) checkOracle(("pass " + std::to_string(loop) + " inject").c_str(), inject, P * C, "o/loop" + std::to_string(loop) + "/inject");
       }
       size_t from = 0;
@@ -1516,10 +1526,10 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
       if (EF2_Z16) {
-        ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(z16 + r0 * C, zc, r * C);
+        ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(z16 + r0 * C, zc, r * C);
         layerNorm(zc, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
         gemm(xn, F("recycle/projection"), zc, r, C, C);
-        ef2ToBf16K<<<blocks(r * C), 256, 0, STREAM>>>(zc, z16 + r0 * C, r * C);
+        ef2ToBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(zc, z16 + r0 * C, r * C);
         continue;
       }
       if (FAST && !check) {
@@ -1532,7 +1542,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
       }
     }
     if (zInitP && EF2_Z16) { fprintf(stderr, "a bf16 trunk pair takes the streamed z_init\n"); lfExit(1); }
-    if (zInitP) addK<<<blocks(P * C), 256, 0, STREAM>>>(z, zInitP, P * C);
+    if (zInitP) addK<<<ef2Vec4Blocks(P * C), 256, 0, STREAM>>>(z, zInitP, P * C);
     else zInitAddStreamed(z, T, C);
     if (check) checkOracle(("trunk pass " + std::to_string(loop) + " in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");
     // (a CUDA graph of the 24 blocks, replayed for passes after the first, measured no faster: 453
