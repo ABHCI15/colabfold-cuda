@@ -13,7 +13,7 @@
 #include "msatr90_fp8.cuh" // (Hopper: FP8 MSA transition fused, from the emitted e4m3 LayerNorm)
 #include "colattn90.h"     // (Hopper: zero-bias resident-KV MSA column attention, LF_AF2_COLATTN90)
 #include "qkvg90.h"       // (Hopper: plain weight-resident MSA QKV+G projection, LF_AF2_QKVG90)
-#include "extra_msa90.h"   // (Hopper: BF16 Extra MSA Stack + SMEM-resident transition + extraFlashD8K, LF_AF2_EXTRA16)
+#include "extra_msa90.h"   // (Ampere+ --approx: BF16 Extra MSA Stack + SMEM-resident transition + extraFlashD8K, LF_AF2_EXTRA16)
 #include "opm90_af2.h"     // (Hopper: fused ExtraMSA opmIn64 + 3-WG --approx OPM, LF_AF2_OPM90)
 #include "msatr90_3wg.h"   // (Hopper --approx: 3-WG F16/FP8 Main MSA Transition, LF_AF2_MSATR3WG)
 #include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
@@ -44,8 +44,8 @@ struct Trunk {
 // MSA16: the main stack's MSA held in bf16 through its blocks (AlphaFold 2's own precision, global_config.bfloat16):
 // its LayerNorms read half the bytes and its three residual adds - the row and column attention's output projections
 // and the transition's second layer, bf16 GEMMs accumulating in place - read and write half; converted in before the
-// blocks and out after them (af2.cu). Set where every block's MSA path has a bf16 form: --fast, every MSA row live,
-// no template rows, 8 heads of 32 on an Ampere part
+// blocks and out after them (af2.cu). Set where every block's MSA path has a 16-bit form: --fast, not --oracle,
+// unmasked or outLn256/MSA16_HALF available (including template rows), 8 heads of 32
 // (a single sequence's column attention as its gated values alone, above this many residues)
 #ifndef AF2_COL_VG_L
 #define AF2_COL_VG_L 0
@@ -1032,7 +1032,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
       }
-      // Hopper --fp8 (non-approx, opt-in LF_AF2_COL_FP8=1): contiguous [L,N,256] xn8 -> FP32-accum E4M3 packed
+      // Hopper --fp8 (non-approx, LF_AF2_COL_FP8): contiguous [L,N,256] xn8 -> FP32-accum E4M3 packed
       // Q8/K8/V16/G8 -> 1D-TMA single-load colFlash90E8PackK -> FP32-accum E4M3 outLn90E8F32K -> F8_TR_LN.
       if (em == xn8 && xnTrans && colfp8_90::on() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
           rowsN >= colfp8_90::MIN_ROWS && rowsN <= colfp8_90::MAX_ROWS && emit && live == rows && live > 2048) {
@@ -1630,7 +1630,7 @@ __global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, 
 }
 // The operands of af3's fused outer product on a Hopper card (opmfused90.cuh): [S][L * 32] -> a row a (residue, channel), Sp MSA rows long,
 // the residues padded to Lp with zeros. The right one's rows in order; LEFT: eight residues' rows interleaved, as the kernel's
-// 8 x 8 tiles read them (inK16Tiled's lRow). A block is one residue's 32 channels by 32 MSA rows. Times s (a power of two; e4m3 alone)
+// 8 x 8 tiles read them (inK16Tiled's lRow). A block is one residue's 32 channels by 32 MSA rows. Times s (a power of two; e4m3, or half under 3-WG)
 template <class T, bool LEFT>
 __global__ void opmFusedOperandK(const half* __restrict__ in, T* __restrict__ out, int rowsN, int Sp, int L, float s) {
   __shared__ T tile[32][34];
@@ -2299,10 +2299,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     else lnGemm<64>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     if (rowsN <= OPM_SHALLOW) {
       const half* W = PH(Op + "/output_w", blk);           // [O*O][128] f16
-      // (8 more rows, the bias rows' - see below - on sm_12x with an f32 pair, and wherever the bias vector is past 2^17
-      // elements: on Colab's RTX PRO 6000 a bf16 pair's fold from 8 rows at 1,500 residues 7.48 -> 7.07 s with it. A shorter
-      // bias keeps the epilogue, which cuBLASLt fuses for a bf16 pair's f32 staging rows: there the augmented form was
-      // 0.1-0.6% slower at 600 and 1,000 residues)
+      // (8 more rows, the bias rows' - see below - on an f32 pair (!PAIR16) on sm_12x or whenever the bias vector is past
+      // 2^17 elements; a bf16 pair (PAIR16) returns below via opmUpdate1K / bf16-split / addIntoPairK without using aug or
+      // a cuBLASLt bias epilogue. Shorter f32-pair biases keep the cuBLASLt bias epilogue, avoiding the augmented-K overhead;
+      // note aug's extra fopm.T rows below are unused when PAIR16 is true)
       const bool aug = ones && ((ccMajor() == 12 && !PAIR16) || (size_t)L * 128 > ((size_t)1 << 17));
       half* T = scratch<half>("fopm.T", (size_t)O * rows * 128 + (aug ? (size_t)8 * L * 128 : 0));
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int)rows, O, &one, W, CUDA_R_16F, 128, (long long)O * 128,
@@ -2336,8 +2336,8 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
       opmLeftToICS<<<blocks(rows * O), 256, 0, STREAM>>>(lt, Lt, rowsN, L, O, inv);
       if (ones) {
         int Bi = (int)std::max<size_t>(1, std::min<size_t>(L, ((size_t)64 << 20) / ((size_t)L * 128)));
-        if (PAIR16) {   // (into an f32 block of rows for a single unaligned sequence, where an f16 product moved 6MRR
-                        // 1.898 -> 2.001 A; f16 when templates or MSA rows are present and L >= 128)
+        if (PAIR16) {   // (f16 staging for L >= 128, else f32; rowsN == 1 already returned via opmUpdate1K above,
+                        // so f32 staging here runs only for L < 128 — historically guarded 6MRR's 1.898 -> 2.001 A)
           const float* ob = P(Op + "/output_b", blk);
           if ((rowsN > 1 || M.meta("meta/templates", 0) > 0) && L >= 128) {
             half* Yb = scratch<half>("fopm.Y", (size_t)Bi * L * 128);
@@ -3111,9 +3111,9 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
 // The triangle attention on af3's fused grid kernels: LN + q/k/v/gate (+ the gate bias) + the pair
 // bias projection in one kernel reading the ending node's rows transposed where they lie, the flash
 // kernel, and the output projection (+ its bias) added into the pair - transposed in place for the ending
-// node, so no gather, no scatter and no LN'd copy of the pair. One pass where the q/k/v/gate are a 32nd of
-// the card (the bias written by the same kernel); else the bias first (LN + projection, chunked), then the
-// rows a chunk at a time.
+// node, so no gather, no scatter and no LN'd copy of the pair. One pass whenever roomFor fits q/k/v/gate,
+// output, f8 buffers and the triangle's five planes (the bias written by the same kernel); else the bias
+// first (LN + projection, chunked), then the rows a chunk at a time.
 inline int af2GridBiasStride(int n) {
   static const bool hop = hopperKernels();
   const int a = (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;

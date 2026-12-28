@@ -2,11 +2,11 @@
 //
 // Kernels (all native on sm_89; empty stubs on non-sm_89; empty TU when LF_AF2_MSA_ADA=0):
 //   1. qkvgAdaK<false>        : Row QKVG (BM=64, 2 CTA/SM, 48 KB SMEM) -> Q8, K8, G8, direct V8T (no fp8VtK).
-//   2. rowFlashAdaK<SPEC>     : RR=4 bias-sharing E4M3 Row Attention (2 CTA/SM, 48 KB SMEM) + fused G8 -> O8.
+//   2. rowFlashAdaK           : RR=4 bias-sharing E4M3 Row Attention (2 CTA/SM, 48 KB SMEM) + fused G8 -> O8.
 //   3. outLnAdaK              : E4M3 O8*Wo8 + bias + BF16 msa -> exact 2-pass LN -> xn2 (+ optional [N,L]->[L,N]).
 //   4. qkvgAdaK<true>         : Col QKVG Pack from contiguous [L,N,256] -> per-(l,h) packed [Q8, K8, V8T, G8].
 //   5. colFlashAdaK           : Resident-KV E4M3 Col Attention (N<=704, 2 CTA/SM, 1 barrier total) -> O8 [N,L,256].
-//   6. msaTransAdaK<FUSE_OUT> : BM=128, 16 warps/SM, NC=64, 3-stage 96 KB SMEM fused ColOut+Transition & standalone.
+//   6. msaTransAdaK<FUSE_COL_OUT> : BM=128, 16 warps/SM, NC=64, 3-stage 96 KB SMEM fused ColOut+Transition & standalone.
 //
 // Zero __restrict__, zero -lcuda, <= 128 regs, 0 B stack/spills, used 1 barriers, CUDA 12.4 & 12.8 compatible.
 #include "af2_msa_ada.h"

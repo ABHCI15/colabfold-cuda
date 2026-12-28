@@ -3,7 +3,7 @@
 //
 // Compile-time knob (-DLF_AF2_OPM12=<0|1>, default 0 until its output is scored: the product and the output weight are 8-bit too):
 //   0 : compiled out (0-diff pure-SASS opt-out)
-//   1 : active on sm_120a / sm_121a for deep OPM (128 < S <= 1024, O=32, C=128) in default/--fp8 mode
+//   1 : active on sm_120a / sm_121a for deep OPM (L >= 512, 128 < S <= 1024, O=32, C=128) in default/--fp8 mode
 #pragma once
 #ifndef LF_AF2_OPM12
 #define LF_AF2_OPM12 0
@@ -33,7 +33,7 @@ bool ready();
 // propagate NaN on every reuse even with zero activations (zero host sync, capture-safe).
 bool packWOut(const half* wOut, uint8_t* w8, uint32_t* sfW, PackedW& out, unsigned* ovf, cudaStream_t stream);
 
-// Single-kernel fused MXFP8 OPM (opmPackLRMx8K + af2OpmFusedMx8K<PT, GRP=8>):
+// Single-kernel fused MXFP8 OPM (opmPackLRMx8K + af2OpmFusedMx8K<PT>, GRP=8):
 // Pre-encodes tmL & tmR before launching any kernel; returns false without launching on invalid args/alignment.
 bool run(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
          const PackedW& pw, const float* bias, const float* norm, float* pair,

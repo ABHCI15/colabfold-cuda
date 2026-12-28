@@ -1,6 +1,6 @@
-// The MSA16 stack's four GEMMs on the FP8 tensor cores, where the card has them (fp8Tensor: compute capability 8.9 on):
+// The MSA16 stack's four GEMMs on the FP8 tensor cores, where the card has them (fp8Tensor: cc >= 8.9, != 9.0; Hopper under --fp8):
 // the row and column attention's q/k/v/gate projections, and the MSA transition's two layers. The LayerNorm'd rows are
-// written e4m3 as they are (an LN's output sits within e4m3's range: 2^-6 .. 448 at 3 bits of mantissa), the weights
+// written e4m3 at XN_SCALE (x16, undone by the next GEMM's alpha; e4m3's normal range is 2^-6 .. 448), the weights
 // once at a power-of-two scale that fills the range (undone by alpha), the transition's ReLU'd intermediate e4m3 at
 // MID_SCALE (the bias and alpha carry it, so no cuBLASLt output scale is relied on), and each GEMM's output what the
 // next kernel reads: f16 q/k/v/gate for the flash kernel, bf16 into the MSA for the transition's second layer (beta 1,
@@ -243,9 +243,9 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
   constexpr size_t STAGE = (size_t)NC * C + (size_t)C * NC;
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_bfloat16* x = reinterpret_cast<__nv_bfloat16*>(xf);
-  unsigned char* Xs = smem;                    // [R][C] bytes (16-byte chunks ^ row & 7), then the intermediate [2][R][NC]
+  unsigned char* Xs = smem;                    // [R][C] bytes (16-byte chunks ^ (row & 15)), then the intermediate [2][R][NC]
   unsigned char* stages = smem + XS;
-  auto W1s = [&](int s) { return stages + s * STAGE; };              // [NC n][C k], chunk ^ (n & 7)
+  auto W1s = [&](int s) { return stages + s * STAGE; };              // [NC n][C k], chunk ^ (n & 15)
   auto W2s = [&](int s) { return stages + s * STAGE + NC * C; };     // [C n][NC k], chunk ^ ((n >> 2) & 1)
   auto swX = [](int r, int c) { return r * C + ((((c >> 4) ^ r) & 15) << 4) + (c & 15); };
   auto swH = [](int r, int c) { return r * NC + ((((c >> 4) ^ (r >> 2)) & 1) << 4) + (c & 15); };

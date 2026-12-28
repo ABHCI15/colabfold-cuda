@@ -359,7 +359,7 @@ inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
 // the A100 that proved them has no FP8. A served process fixes a buffer's slot by whichever job first makes it large,
 // so after an 816-residue fold a deep alignment's rows (512 x 255, 33 MB) landed where another buffer wrote between
 // emission and use: on an L4, 5CAJ came back 20-33 A from its own cold fold and the next 816-residue job 45-54 A - a
-// different amount each run, exact under compute-sanitizer, which moves every allocation. Both names are in no family.
+// different amount each run, exact under compute-sanitizer, which moves every allocation. These names are in no family.
 inline const char* const F8_COL_LN = "f8.col.xn";      // the row attention's emitted rows, for the column attention
 inline const char* const F8_TR_LN = "f8.tr.xnfull";    // the column attention's, for the transition
 inline const char* const F8_ROW_LN = "f8.row.xn";      // outer_product_mean's emitted rows, for the row attention

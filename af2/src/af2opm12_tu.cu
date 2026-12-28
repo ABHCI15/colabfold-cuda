@@ -1,5 +1,5 @@
 // af2opm12_tu.cu - Separate TU for Blackwell (sm_120a / sm_121a) single-kernel fused MXFP8 deep OPM (O=32, C=128) in cf-af2.
-//   - Single GRP=8 template, 8 warps, 84,048 B SMEM, <=211 regs, 0 B spills, zero Pm DRAM traffic.
+//   - Fixed GRP=8 (af2OpmFusedMx8K<PT>), 8 warps, 84,048 B SMEM, <=211 regs, 0 B spills, zero Pm DRAM traffic.
 //   - 4x kind::mxf8f6f4 block-scaled MMA (native FP32 accum) on sm_120a/sm_121a; empty stub on sm_75..sm_100a & plain sm_120/121.
 //   - Zero pointer aliasing hints, zero libcuda, C++17 thread-safe TMA resolver, pre-encoded tmL/tmR before launch.
 //   - Overflow/NaN invariants: pre-fmaxf !isfinite traps, post-cast BF16 0x7f807f80u tie trap, zero-sync 0x7F/0xFF NaN poisoning in packer.

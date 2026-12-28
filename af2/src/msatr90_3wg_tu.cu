@@ -160,7 +160,7 @@ MT3_DEVI void mmaDownE8_f16(uint32_t (&d)[64], uint32_t a0, uint32_t a1, uint32_
 #endif
 
 // =================================================================================================
-// Kernel 1: msaTrans3WgF16K (NCWG=3, BM=192, NTHR=512, 229,504 B SMEM)
+// Kernel 1: msaTrans3WgF16K (NCWG=3, BM=192, NTHR=512, 227,456 B SMEM)
 // =================================================================================================
 struct LayF16 {
   static constexpr int C = 256, I = 1024, BM = 192, BH = 64, NHC = I / BH;

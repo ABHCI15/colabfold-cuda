@@ -244,10 +244,10 @@ inputs and settings on both sides. Seconds, `cf-af2` / ColabFold, and the speed-
 
 ## Checking it
 
-`python3 af2/gate.py` folds seven cases (6MRR from its sequence, and twelve copies of it as one monomer input; 5CAJ
-from its sequence, with its alignment and with its crystal as a template; 1BRS A:D from its sequences and with its
-crystal), scores them against the deposited
-structures and holds them to `gate-baseline.json`. `python3 af2/gate.py --write` re-records the baseline after a
+`python3 af2/gate.py` folds twelve cases (6MRR from its sequence, and twelve copies of it as one monomer input; 5CAJ
+from its sequence on models 1 and 3, with its alignment at default and `--defaults` depths, and with templates on
+models 1 and 2 including two slots; 1BRS A:D from its sequences and with its crystal on multimer models 1 and 5),
+scores them against the deposited structures and holds them to `gate-baseline.json`. `python3 af2/gate.py --write` re-records the baseline after a
 deliberate change. The baseline is the machine's own: a fold does not reproduce to the digit on another GPU.
 
 ---

@@ -5,14 +5,14 @@
 //                            pv8Code + prmt6420 + mmaOL_H8 (1979 TFLOP/s), Q0*K(kt+1)/P1*V(kt) overlap,
 //                            SMEM G + 3D TMA O store!
 //   3. msaColQkvgF16PackK:   4-WG BM=256 F16 QKVG with double-buffered 4 KB ping-pong bulk TMA stores
-//                            -> contiguous [col, h] 96 KB [Q16_sw64 | K16_sw64 | V16_sw64] + 32 KB [G16_lin].
+//                            -> contiguous [col, h] 96 KB [Q16_sw64 | K16_sw64 | V16_sw64] + 16 KB [G8_lin] (or 32 KB G16).
 //   4. msaColFlash90F16PackK: 2-slot single-TMA 96 KB bulk load, ZERO barWait in kt loop, ex2h2Fold192s +
-//                            mmaOL_H (989 TFLOP/s), Q0*K(kt+1)/P1*V(kt) overlap, contiguous G + BF16 out!
+//                            mmaOL_H16 (989 TFLOP/s), Q0*K(kt+1)/P1*V(kt) overlap, contiguous G + BF16 out!
 // Kept in a dedicated TU per af2/src/fp8pair.cu so nvcc register allocation on af2.cu is never perturbed.
 //
 // ----------------------------------------------------------------------------
 // "THE BEER-WARE LICENSE" (Revision 42):
-// Adapted from af3/src/{flash90_4x4_tu.cu, flash90_kern.cuh} & af2/src/msa_attn90_tu.cu
+// Adapted from af3/src/{flash90_4x4_8_tu.cu, flash90_4x4_16_tu.cu, flash90_kern.cuh} & af2/src/msa_attn90_tu.cu
 // in localfold/colabfold-challenge. As long as you retain this notice you can do
 // whatever you want with this stuff. If we meet some day, and you think this
 // stuff is worth it, you can buy the original authors a beer in return.
@@ -525,7 +525,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
 }
 
 // =================================================================================================
-// Kernel 2: msaColFlash90E8PackK<APPROX>
+// Kernel 2: msaColFlash90E8PackK<APPROX, AHEAD>
 //   3-slot single-TMA 68 KB bulk load of entire (col, h) item: [Q_sw32 | K_sw32 | VT|Ones_sw64 | G_lin].
 //   ZERO barWait in kt loop, ZERO V transpose, pv8Code + prmt6420 + mmaOL_H8 (1979 TFLOP/s),
 //   full Q0*K(kt+1) / P1*V(kt) overlap, SMEM G, 3D TMA store O!
@@ -809,7 +809,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
     }
     }
 
-    // Epilogue: check overflow, apply SMEM gate G, write to myOstg -> 3D TMA store into out8[L, N, 256]!
+    // Epilogue: check overflow, apply SMEM gate G, write to myOstg -> 3D TMA store into out8[N, L, 256]!
 #pragma unroll
     for (int i = 0; i < 8; ++i) { ovfH = habsMax2(ovfH, o0[i]); if (hasQ1) ovfH = habsMax2(ovfH, o1[i]); }
     ovfH = habsMax2(ovfH, l0[0]); ovfH = habsMax2(ovfH, l0[1]);
@@ -880,7 +880,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
 // =================================================================================================
 // Kernel 3: msaColQkvgF16PackK
 //   4-WG BM=256 (1 col x 4 kt tiles), F16 QKVG with double-buffered 4 KB ping-pong bulk TMA stores
-//   -> contiguous [col, h] 96 KB [Q16_sw64 | K16_sw64 | V16_sw64] + 32 KB [G16_lin].
+//   -> contiguous [col, h] 96 KB [Q16_sw64 | K16_sw64 | V16_sw64] + 16 KB [G8_lin] (or 32 KB G16).
 // =================================================================================================
 struct LayColQkvgF16Pack {
   static constexpr int NCWG = 4, NTHR = (NCWG + 1) * 128, NSLOT = 2;
@@ -1145,10 +1145,10 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
 }
 
 // =================================================================================================
-// Kernel 4: msaColFlash90F16PackK<APPROX> (Track A11-4)
+// Kernel 4: msaColFlash90F16PackK<APPROX, AHEAD> (Track A11-4)
 //   2-slot single-TMA 96 KB bulk load of entire (col, h) [Q16_sw64 | K16_sw64 | V16_sw64].
 //   ZERO barWait in kt loop, ex2h2Fold192s + mmaOL_H16 (989 TFLOP/s), Q0*K(kt+1)/P1*V(kt) overlap,
-//   overlapped cp.async G prefetch + tanh.approx.f16x2 + 3D TMA bulk store O!
+//   overlapped cp.async G prefetch + G8 gate (or tanh.approx.f16x2 if !G8) + 3D TMA bulk store O!
 // =================================================================================================
 struct LayColFlashF16Pack {
   static constexpr int NCWG = 4, NTHR = (NCWG + 1) * 128, NST = 2;

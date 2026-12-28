@@ -1,4 +1,4 @@
-// extra_msa90_tu.cu - Dedicated sm_90a TU for Track A3 BF16 Extra MSA Stack (E=2048, C=64) kernels.
+// extra_msa90_tu.cu - Dedicated TU (sm_90a & sm_80+) for Track A3 BF16 Extra MSA Stack (E=2048, C=64) kernels.
 // Opt-out: -DLF_AF2_EXTRA16=0.
 // Adapted from af2/src/globalattn.cuh (Beer-Ware License Rev. 42).
 #define LF_TLS thread_local
@@ -73,7 +73,7 @@ __global__ void f32ToBf16K(const float* __restrict__ src, __nv_bfloat16* __restr
     for (size_t i = t; i < n && i < t + 4; ++i) dst[i] = __float2bfloat16_rn(src[i]);
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -117,7 +117,7 @@ lnBf16_64K(const __nv_bfloat16* __restrict__ src, half* __restrict__ dst, size_t
                               (v[2 * e + 1] - mean) * inv * sS[c0 + 2 * e + 1] + sO[c0 + 2 * e + 1]);
   *reinterpret_cast<uint4*>(dst + row * 64 + c0) = out;
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -262,7 +262,7 @@ extraTransBf16K(const __nv_bfloat16* extraIn, __nv_bfloat16* extraOut, size_t ro
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -326,7 +326,7 @@ projAdd128To64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -462,7 +462,7 @@ gaInBf16K(const __nv_bfloat16* __restrict__ msa, const float* __restrict__ mask,
     msum[b0 + t] = a;
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -554,7 +554,7 @@ gaOutBf16K(const half* __restrict__ gate, const float* __restrict__ avg,
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -685,7 +685,7 @@ lnQkvg64Bf16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ lnS
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -761,7 +761,7 @@ projAdd64Bf16K(const half* __restrict__ x, const half* __restrict__ wo,
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 
@@ -966,7 +966,7 @@ extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int 
     }
   }
 #else
-  if (threadIdx.x == 0) __trap();      // (launched on Hopper alone)
+  if (threadIdx.x == 0) __trap();      // (launched on Hopper or sm_80+ when LF_AF2_EXTRAMSA_NONHOPPER=1)
 #endif
 }
 

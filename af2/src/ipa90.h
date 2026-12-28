@@ -2,7 +2,7 @@
 //   Eliminates stride-12 b2d reads (12x traffic), redundant HBM reads of ks/kp/vs/vp across
 //   queries (8x+ reuse in SMEM), and attn readback during softmax (L <= 1536 SMEM srow).
 //   100% strict IEEE FP32 math matching af2/src/structure.cuh.
-// Opt-out: -DLF_AF2_IPA90=0 (runtime A/B: CF_NO_IPA90=1).
+// Opt-out: -DLF_AF2_IPA90=0.
 // Adapted from af2/src/structure.cuh (Beer-Ware License Rev. 42).
 #pragma once
 #include <cuda_runtime.h>

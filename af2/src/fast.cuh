@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------- cuBLASLt, row-major
 // Y[rows, out] (f32 or f16) = X[rows, in] (f16) W[in, out] (f16) (+ bias[out] f32) (ReLU) (+ beta Y)
 inline LF_TLS cublasLtHandle_t LT = nullptr;
-// weights re-laid for --fast (one set a block) live for the process: carved out of 64 MiB chunks rather
+// weights re-laid for the fast path (one set a block) live for the process: carved out of 160 MiB chunks rather
 // than a cudaMalloc each - hundreds of them, each a host round trip, were most of a first pass's warm-up
 template <class T> T* wpool(size_t n) {
   static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
@@ -491,7 +491,7 @@ inline void lnGemm(const float* x, size_t rows, const float* lnS, const float* l
     if (!attr) { smemAttr((lnGemmK<C, WARPS, MT, PT>), (int)smem); attr = true; }
     lnGemmK<C, WARPS, MT, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, rows, lnS, lnO, w8, bias, N, split, out0, out1, mask);
   };
-  // two row tiles a warp, else one where 128 rows do not fit (a T4's 64 KB at 256 channels: 66 KB) - each output's sum
+  // two row tiles a warp, else one where 128 rows do not fit (a T4's 64 KB at 256 channels: 74 KiB) - each output's sum
   // the same either way
   const size_t smem2 = (size_t)16 * WARPS * 2 * (C + 8) * 2 +
                        (m8Runnable() ? 2 * (size_t)C * 16 * 2 + (size_t)WARPS * 16 * 2 * 16 * 2 : (size_t)C * 16 * 2);
@@ -567,7 +567,7 @@ __global__ void triGateTK(const half* pg, const float* mask, half* a, half* b, s
     }
   }
 }
-// ...and at 128 channels af3's FUSED triangle (fusedtriangle.cuh: triInK, triOutPK - the LayerNorm'd
+// ...and at 64/128 channels af3's FUSED triangle (fusedtriangle.cuh / fused256.cuh - the LayerNorm'd
 // rows, the 4C projection and the centred rows never written), the same computation as AlphaFold 3's with
 // biases: AF3's kernels interleave a and b (column 2ch is a's channel ch, 2ch+1 b's) where AF2 stores the
 // halves one after the other, so the weights are re-laid once, and the biases ride along (BIAS)
@@ -634,7 +634,7 @@ __global__ void onesColumnK(half* x, size_t rows, int K) {     // x [rows, K+8]:
   reinterpret_cast<half*>(&u)[0] = __float2half(1.f);
   *reinterpret_cast<uint4*>(x + r * (K + 8) + K) = u;
 }
-// a [rows, K+8] f16 buffer whose last 8 columns are (1, 0, ...), kept per (name, size)
+// bf16 weight copies (MSA16) and [rows, K+8] buffers whose last 8 columns are (1, 0, ...), kept per name below
 // a half weight's bf16 copy (MSA16), made once
 __global__ void halfToBf16K(const half* in, __nv_bfloat16* out, size_t n) {
   if ((n & 7) == 0) {

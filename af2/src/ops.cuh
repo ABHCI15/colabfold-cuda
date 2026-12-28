@@ -5,8 +5,8 @@
 #include "../../af3/src/common.cuh"
 #include "../../af3/src/flash.cuh"
 
-// --fast: TF32 GEMMs and the f16 tensor-core flash attention (af3/src/flash.cuh) where a head
-// is 16 or 32 wide; residual streams and everything else stay f32
+// Default fast path (off under --f32): TF32 GEMMs, f16/bf16/fp8 tensor-core kernels and flash
+// attention (af3/src/flash.cuh); pair and MSA streams may also be held in 16-bit (AF2_P16, MSA16)
 inline LF_TLS bool FAST = false;
 
 // ---------------------------------------------------------------- weights
@@ -20,7 +20,7 @@ inline const float* P(const std::string& name, int block = -1) {
 }
 
 // ---------------------------------------------------------------- GEMM, row-major
-// Y[rows, out] = X[rows, in] Wt[in, out] (+ beta Y); f32 accumulate, no TF32 on this path
+// Y[rows, out] = X[rows, in] Wt[in, out] (+ beta Y); f32 accumulate (TF32 under FAST, pedantic under --f32)
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, float beta = 0.f, float alpha = 1.f) {
   CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wt, out, X, in, &beta, Y, out));
 }
@@ -293,7 +293,7 @@ inline void swap01(const float* x, float* y, int A, int B, int C) {
 }
 
 // ---------------------------------------------------------------- attention
-// Gated multi-head attention over a batch of independent sequences, a warp a query, the keys split
+// Gated multi-head attention over a batch of independent sequences, M queries a warp, the keys split
 // over its lanes with an online softmax each, merged at the end:
 //   q, k, v, g: [Bt, n, H*D] (q not yet scaled; g the gate's logits, its bias added)
 //   keyMask:    [Bt, n] or null  - 1e9 * (mask - 1) on each key, AF2's `bias`
