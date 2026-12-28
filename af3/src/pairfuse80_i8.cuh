@@ -52,6 +52,10 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_SM89
 #define LF_PAIRFUSE80_I8_SM89 1
 #endif
+#ifndef LF_PAIRFUSE80_I8_TRANS_M128_SM89
+#define LF_PAIRFUSE80_I8_TRANS_M128_SM89 0
+#endif
+#define LF_PAIRFUSE80_I8_TRANS_M128_ON (LF_PAIRFUSE80_I8_TRANS_M128 || LF_PAIRFUSE80_I8_TRANS_M128_SM89)
 #ifndef LF_PAIRFUSE80_I8_ALL
 #define LF_PAIRFUSE80_I8_ALL 0
 #endif
@@ -2518,7 +2522,7 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
                    int n, size_t r0Chunk, size_t rowsChunk, int I,
                    const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
                    const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8M128K supports NH=0 or NH=16");
   constexpr int C = 128;
   constexpr uint32_t ST_OUT    = 8192u;
@@ -3134,7 +3138,7 @@ struct PackCache {
   SlabHolder transSlab;
   std::map<std::tuple<const half*, const half*, const half*, int>, PairPackEntry> trans;
   int transPtx = 0;
-#if LF_PAIRFUSE80_I8_TRANS_M128
+#if LF_PAIRFUSE80_I8_TRANS_M128_ON
   bool transM128Ok = false;
 #endif
 
@@ -3171,7 +3175,7 @@ struct PackCache {
     FORGET_HOOKS.push_back([this] {
       evictTrans();
       transPtx = 0;
-#if LF_PAIRFUSE80_I8_TRANS_M128
+#if LF_PAIRFUSE80_I8_TRANS_M128_ON
       transM128Ok = false;
 #endif
 #if LF_PAIRFUSE80_I8_TIN
@@ -3212,14 +3216,16 @@ inline bool ensureTransPtx() {
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
       smemAttr(goutTrans80I8K<16>, SMEM_GOUT_TRANS_I8);
 #endif
-#if LF_PAIRFUSE80_I8_TRANS_M128
+#if LF_PAIRFUSE80_I8_TRANS_M128_ON
       CACHE.transM128Ok = false;
-      if (!isSm89 && fitsSmem(SMEM_GOUT_TRANS_I8_M128)) {
+      const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && !isSm89) ||
+                              (LF_PAIRFUSE80_I8_TRANS_M128_SM89 && isSm89);
+      if (m128CardOk && fitsSmem(SMEM_GOUT_TRANS_I8_M128)) {
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
-        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, 80, 89) &&
-                           ptxReady(goutTrans80I8M128K<16>, 80, 89);
+        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, needPtx, maxPtx) &&
+                           ptxReady(goutTrans80I8M128K<16>, needPtx, maxPtx);
 #else
-        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, 80, 89);
+        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, needPtx, maxPtx);
 #endif
         if (ok128) {
           smemAttr(goutTrans80I8M128K<0>, SMEM_GOUT_TRANS_I8_M128);
@@ -3852,11 +3858,14 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
     it = CACHE.trans.find(key);
 #endif
   if (it == CACHE.trans.end()) return false;
-#if LF_PAIRFUSE80_I8_TRANS_M128
+#if LF_PAIRFUSE80_I8_TRANS_M128_ON
   const unsigned gx128 = (unsigned)((n + 7) / 8), gy128 = (unsigned)((rowsChunk + 15) / 16);
   const int npTrans = (n + 7) & ~7;
+  const int ccM = ccOf();
+  const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && ccM >= 80 && ccM < 89) ||
+                          (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && ccM == 89);
   // The transition can run on a short final row chunk even for a large square.
-  if (ccOf() < 89 && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
+  if (m128CardOk && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
       m128PairWavesOk(npTrans) && m128WavesOk((size_t)gx128 * gy128)) {
     const dim3 grid128(gx128, gy128, 1u);
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
