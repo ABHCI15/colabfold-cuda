@@ -159,10 +159,10 @@ __global__ void prepStaticBiasRowLseK(const half* __restrict__ bias, int biasStr
                                       half* __restrict__ bRowLse, int nkPad,
                                       int n, int heads, int nk) {
   const int kb = (int)blockIdx.x;
-  const int hq = (int)blockIdx.y;
-  const int h  = hq / n;
-  const int q  = hq - h * n;
+  const int q  = (int)blockIdx.y;
+  const int h  = (int)blockIdx.z;
   const int lane = (int)threadIdx.x;
+  (void)heads; (void)nk;
   const int k = kb * BK + lane;
   const bool ok = (k < n);
   float v = ok ? __half2float(bias[((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride + (size_t)k]) : -1e30f;
@@ -819,7 +819,7 @@ inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* p
   if (nkPad > nk) {
     cudaMemsetAsync(bRowLse, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
   }
-  prepStaticBiasRowLseK<<<dim3((unsigned)nk, (unsigned)(HEADS * n)), 32, 0, stream>>>(
+  prepStaticBiasRowLseK<<<dim3((unsigned)nk, (unsigned)n, (unsigned)HEADS), 32, 0, stream>>>(
       biasHalf, biasStride, bRowLse, nkPad, n, HEADS, nk);
   prepStaticBiasTileMaxK<<<dim3((unsigned)nk, (unsigned)(HEADS * nq)), 128, 0, stream>>>(
       biasHalf, biasStride, bMaxNat, n, HEADS, nq, nk);
