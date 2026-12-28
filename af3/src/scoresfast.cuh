@@ -8,6 +8,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "matrixjson.cuh"
+
+#ifndef LF_SCAN_POOL
+#define LF_SCAN_POOL 1
+#endif
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -357,6 +362,11 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
   if (nt <= 1 || n < 512) {
     dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, 0, n, surface.data());
   } else {
+#if LF_SCAN_POOL
+    matrixjson::forRanges(n, nt, [&](int, int lo, int hi) {
+      dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, lo, hi, surface.data());
+    });
+#else
     std::vector<std::thread> th;
     th.reserve(nt - 1);
     for (int t = 1; t < nt; ++t)
@@ -364,6 +374,7 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
                       n * t / nt, n * (t + 1) / nt, surface.data());
     dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, 0, n / nt, surface.data());
     for (auto& t : th) t.join();
+#endif
   }
   std::vector<float> acc(chain.residues.size(), 0.f);
   for (int i = 0; i < n; ++i) acc[pts[i].res] += surface[i];

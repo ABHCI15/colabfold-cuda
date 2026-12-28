@@ -164,6 +164,9 @@ static __device__ __forceinline__ void e4m3x4ToF16x2Pair(uint32_t u, uint32_t& l
 #endif
 }
 
+#ifndef LF_TOK_BIAS_HOIST
+#define LF_TOK_BIAS_HOIST 1
+#endif
 template <int KEYS, bool BIAS_E8>
 static __device__ __forceinline__ void loadBiasKeys(uint32_t bS, int brow, int bkb, uint32_t* S) {
 #if LF_FL90
@@ -199,6 +202,46 @@ static __device__ __forceinline__ void loadBiasKeys(uint32_t bS, int brow, int b
   }
 #else
   (void)bS; (void)brow; (void)bkb; (void)S;
+#endif
+}
+template <int KEYS>
+static __device__ __forceinline__ void loadBiasKeysB8T(uint32_t a0, uint32_t a1, uint32_t* S) {
+#if LF_FL90
+  {
+    uint32_t r4[4];
+    ldsm4x(r4, a0);
+    e4m3x4ToF16x2Pair(r4[0], S[0], S[2]);
+    e4m3x4ToF16x2Pair(r4[1], S[1], S[3]);
+    if constexpr (KEYS >= 32) {
+      e4m3x4ToF16x2Pair(r4[2], S[4], S[6]);
+      e4m3x4ToF16x2Pair(r4[3], S[5], S[7]);
+    }
+  }
+  if constexpr (KEYS >= 48) {
+    uint32_t r4[4];
+    ldsm4x(r4, a1);
+    e4m3x4ToF16x2Pair(r4[0], S[8],  S[10]);
+    e4m3x4ToF16x2Pair(r4[1], S[9],  S[11]);
+    if constexpr (KEYS >= 64) {
+      e4m3x4ToF16x2Pair(r4[2], S[12], S[14]);
+      e4m3x4ToF16x2Pair(r4[3], S[13], S[15]);
+    }
+  }
+#else
+  (void)a0; (void)a1; (void)S;
+#endif
+}
+template <int KEYS>
+static __device__ __forceinline__ void loadBiasKeysF16T(uint32_t bS, uint32_t bF0, uint32_t* S) {
+#if LF_FL90
+#pragma unroll
+  for (int nb = 0; nb < KEYS / 8; nb += 2) {
+    uint32_t r4[4];
+    ldsm4x(r4, bS + (bF0 ^ (uint32_t)(nb << 4)));
+    S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+  }
+#else
+  (void)bS; (void)bF0; (void)S;
 #endif
 }
 inline LF_TLS bool TOK90_ALLOW_HACC = true;
@@ -4916,11 +4959,27 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   uint32_t bFold = 0x05f405f4u;
   int cs = 0; uint32_t cph = 0, cStOff = 0, cSD = 0;
   constexpr bool PRE_B8 = (LF_TOK_7WG_B8_PRE != 0) && BIAS_E8;
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u, bF0 = 0u;
+  if constexpr (BIAS_E8) {
+    bA0 = su(smem) + bOffStage + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = su(smem) + bOffStage + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  } else {
+    bF0 = (uint32_t)(brow * 128 + ((bkb ^ (brow & 7)) << 4));
+    asm volatile("" : "+r"(bF0));
+  }
+#else
   const uint32_t bRowOff0 = PRE_B8 ? (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)) : 0u;
+#endif
   uint32_t bRaw[4];
   auto loadRaw7 = [&](int s, uint32_t ph, uint32_t stOff) __attribute__((always_inline)) {
     barWait(full + s, ph);
+#if LF_TOK_BIAS_HOIST
+    ldsm4x(bRaw, bA0 + stOff);
+#else
     ldsm4x(bRaw, su(smem) + stOff + bOffStage + bRowOff0);
+#endif
   };
 
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
@@ -4944,7 +5003,11 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       }
       if constexpr (keys >= 48) {
         uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, bA1 + cStOff);
+#else
         ldsm4x(r4, bS + brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+#endif
         e4m3x4ToF16x2Pair(r4[0], S[8],  S[10]);
         e4m3x4ToF16x2Pair(r4[1], S[9],  S[11]);
         if constexpr (keys >= 64) {
@@ -4954,7 +5017,12 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       }
     } else {
       barWait(full + cs, cph);
+#if LF_TOK_BIAS_HOIST
+      if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + cStOff, bA1 + cStOff, S);
+      else loadBiasKeysF16T<keys>(bS, bF0, S);
+#else
       loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
     }
     if constexpr (LAST_M == 1) {
       constexpr int firstMask = keys / 8 - 2;
@@ -6323,6 +6391,18 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   constexpr uint64_t D128_HI = ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
+#if LF_TOK_BIAS_HOIST
+  constexpr bool HOIST_F16 = !BIAS_E8 && APPROX;
+  uint32_t bA0 = 0u, bA1 = 0u, bF0 = 0u;
+  if constexpr (BIAS_E8) {
+    bA0 = smBase + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBase + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  } else if constexpr (HOIST_F16) {
+    bF0 = (uint32_t)(brow * 128 + ((bkb ^ (brow & 7)) << 4));
+    asm volatile("" : "+r"(bF0));
+  }
+#endif
   const int tqA = (wg == 2 || wg == 3) ? 1 : 0;
   const int tqB = (wg >= 2) ? 1 : 0;
   const int sA  = (wg == 4) ? 4 : ((wg & 1) ? 2 : 0);
@@ -6375,8 +6455,15 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   auto loadBiasSlot = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag, bool relB) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
     barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+    const uint32_t bSlotOff = (uint32_t)bs * BIAS_SLOT;
+    if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
+    else if constexpr (HOIST_F16) loadBiasKeysF16T<keys>(smBase + bSlotOff, bF0, S);
+    else loadBiasKeys<keys, false>(smBase + bSlotOff, brow, bkb, S);
+#else
     const uint32_t bS = smBase + (uint32_t)bs * BIAS_SLOT;
     loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
     if (relB) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
@@ -8144,6 +8231,17 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
   constexpr uint32_t K_D = (uint32_t)L::K_SLOT >> 4, V_D = (uint32_t)L::V_SLOT >> 4;
   constexpr uint32_t QC_D = (uint32_t)L::QCHUNK >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u, bF0 = 0u;
+  if constexpr (BIAS_E8) {
+    bA0 = smBase + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBase + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  } else {
+    bF0 = (uint32_t)(brow * 128 + ((bkb ^ (brow & 7)) << 4));
+    asm volatile("" : "+r"(bF0));
+  }
+#endif
   const int tqA = (wg == 2 || wg == 3) ? 1 : 0;
   const int tqB = (wg >= 2) ? 1 : 0;
   const int sA  = (wg == 4) ? 4 : ((wg & 1) ? 2 : 0);
@@ -8196,8 +8294,14 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
   auto loadBiasSlot = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
     barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+    const uint32_t bSlotOff = (uint32_t)bs * BIAS_B;
+    if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
+    else loadBiasKeysF16T<keys>(smBase + bSlotOff, bF0, S);
+#else
     const uint32_t bS = smBase + (uint32_t)bs * BIAS_B;
     loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
@@ -8557,6 +8661,17 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
   constexpr uint32_t K_D = (uint32_t)L::K_SLOT >> 4, V_D = (uint32_t)L::V_SLOT >> 4;
   constexpr uint32_t QC_D = (uint32_t)L::QCHUNK >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u, bF0 = 0u;
+  if constexpr (BIAS_E8) {
+    bA0 = smBase + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBase + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  } else {
+    bF0 = (uint32_t)(brow * 128 + ((bkb ^ (brow & 7)) << 4));
+    asm volatile("" : "+r"(bF0));
+  }
+#endif
   const uint32_t kd0 = (uint32_t)(((smBase + (uint32_t)(L::K_OFF + wg * L::PLANE)) >> 4) & 0x3fffu);
   const uint32_t vd0 = (uint32_t)(((smBase + (uint32_t)(L::V_OFF + wg * VT_SLAB)) >> 4) & 0x3fffu);
   const uint32_t q0BaseD = (uint32_t)(((smBase + (uint32_t)(L::Q_OFF + wg * L::PLANE)) >> 4) & 0x3fffu);
@@ -8601,8 +8716,14 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
     const int bs = (int)(cbu & 3u); const uint32_t bph = (cbu >> 2) & 1u; ++cbu;
     barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+    const uint32_t bSlotOff = (uint32_t)bs * BIAS_B;
+    if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
+    else loadBiasKeysF16T<keys>(smBase + bSlotOff, bF0, S);
+#else
     const uint32_t bS = smBase + (uint32_t)bs * BIAS_B;
     loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
