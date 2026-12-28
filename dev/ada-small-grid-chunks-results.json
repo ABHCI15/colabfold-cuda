@@ -1,0 +1,2912 @@
+{
+  "environment": {
+    "gpu": "RTX 4090",
+    "total_memory_mib": 24564,
+    "power_limit_w": 450,
+    "driver": "595.112.07",
+    "nvcc": "12.8.93",
+    "cublas": "12.8.4.1",
+    "gcc": "13.3",
+    "gpu_jobs": "sequential on one device",
+    "memory_sampling_ms": 100
+  },
+  "builds": {
+    "base": {
+      "commit": "78f2affe54ecbe1266a5fd7c2d2e3d0b7c78cdb0",
+      "source_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "5d417a1656c905993f33a8848f8dc3bf29a86867e2b7b5fd9f4309dd148b8741",
+      "seconds": 425.9551247690006
+    },
+    "patch": {
+      "commit": "78f2affe54ecbe1266a5fd7c2d2e3d0b7c78cdb0",
+      "source_diff_sha256": "9be1a43bf838814b86c2ecfe00a5cd0722857cf2af2edcd9185187aaacf898f8",
+      "binary_sha256": "4d2b1e49c5055bc1ac42d0ffb6f7044920a4feb3bc746aaeb9954e238204dc32",
+      "seconds": 424.65629529999933
+    },
+    "main": {
+      "commit": "383dc9b2c0d3e7096d3fa429bc7a2b3dea8612d9",
+      "source_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "62609e622963603c8bebe876e94d973f5c0b3b4a8f18660b5fed31ce9483b8e2",
+      "seconds": 161.5796934250002
+    },
+    "t4": {
+      "commit": "78f2affe54ecbe1266a5fd7c2d2e3d0b7c78cdb0",
+      "source_diff_sha256": "9be1a43bf838814b86c2ecfe00a5cd0722857cf2af2edcd9185187aaacf898f8",
+      "binary_sha256": "3b942799ae39c04716c5db13f34d4761067e10b95144f6a60dcf5f237061c310",
+      "seconds": 332.09909041599985
+    }
+  },
+  "inputs": {
+    "opendde-1000": {
+      "model.bin": "608b80c0df46dd70ca5fb001bfb0697cc5133d0238e481d4cd05cb58135f5ed8",
+      "model.idx": "f850bbc986fdb5b8d0c1decd770f341e588d6de192bce7c965b4e8bb772f91f5",
+      "template.pdb": "e7c35c741842f7486eb7c6d8bc4ac5174bdd6e9345026d30c60592e0e0cf317d",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "opendde-1001": {
+      "model.bin": "82a33464897994426028c9471313fa3320b7dbdd581bce5bbd74c906e956df51",
+      "model.idx": "b1b250675693eaa750493d0481ad185e46d9147d1503d937d7c8e02a76fa382e",
+      "template.pdb": "f9d01e97c31a9262534856e5c797d1c7aa8f18278fb6c57cfd8b2dd03411ab9f",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "opendde-1tim": {
+      "model.bin": "74a49d7cb8ac6aa63400affc079492490b591e16d0b58efa2e4a15671b9e3a1a",
+      "model.idx": "64ad7bddba488a7d2c3be6615f4797924df6e888388b3110ad5290a6924251a3",
+      "template.pdb": "84f7a3c9fb75e9a597248249e6686236776e5af3f7cbfb4796bad43e86a6a137",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "opendde-999": {
+      "model.bin": "3994ceeeac43c06e14fbe0b2f20c2ee75e0d47ef27ab7f6d48f9f839155a8a2a",
+      "model.idx": "71957b8cf56903a82461a5e4d5413b9e7a107de035bb91cdceb78d2c2a19f219",
+      "template.pdb": "8e95dc1c351a36f8649689fdeaa4feb0ba836beefd83bd21289616b236f5b6c4",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mol1-1000": {
+      "model.bin": "5b16a0af3b40b20e1dbd89e0c1fa685b4d2dccb20a58a1c7f0df218ded58c043",
+      "model.idx": "f86c71cf402d71803f852f729cb7bb8018fd166009c4db88fd02f0008b03c8dc",
+      "template.pdb": "e7c35c741842f7486eb7c6d8bc4ac5174bdd6e9345026d30c60592e0e0cf317d",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "protenix2-1000": {
+      "model.bin": "5b16a0af3b40b20e1dbd89e0c1fa685b4d2dccb20a58a1c7f0df218ded58c043",
+      "model.idx": "f86c71cf402d71803f852f729cb7bb8018fd166009c4db88fd02f0008b03c8dc",
+      "template.pdb": "e7c35c741842f7486eb7c6d8bc4ac5174bdd6e9345026d30c60592e0e0cf317d",
+      "components.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "runs": {
+    "base-1000-full": {
+      "settings": {
+        "label": "base-1000-full",
+        "arm": "base",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ]
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 55020.0,
+          "diffusion_ms": 5901.0,
+          "confidence_ms": 730.6,
+          "total_ms": 63718.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 55156.8,
+          "diffusion_ms": 5898.9,
+          "confidence_ms": 731.4,
+          "total_ms": 63832.2
+        },
+        {
+          "call": 3,
+          "trunk_ms": 55172.3,
+          "diffusion_ms": 5901.6,
+          "confidence_ms": 732.7,
+          "total_ms": 63860.4
+        }
+      ],
+      "peak_sampled_mib": 23844.0,
+      "wall_seconds": 192.680342441,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "675ee79181150a8d7935c576d6909139e500dd0d6dbf5396c4615704dba76fd2",
+        "cc7107155bb490316d1d4d88baaece4a93381de5277b0ee1dbb898f2a40c7016",
+        "cc7107155bb490316d1d4d88baaece4a93381de5277b0ee1dbb898f2a40c7016"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1000-mem24.0": {
+      "settings": {
+        "label": "base-1000-mem24.0",
+        "arm": "base",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "24.0",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5038.0,
+          "diffusion_ms": 5912.2,
+          "confidence_ms": 726.0,
+          "total_ms": 13733.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5018.3,
+          "diffusion_ms": 5891.3,
+          "confidence_ms": 728.6,
+          "total_ms": 13660.0
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5019.5,
+          "diffusion_ms": 5895.2,
+          "confidence_ms": 727.6,
+          "total_ms": 13660.1
+        }
+      ],
+      "peak_sampled_mib": 23522.0,
+      "wall_seconds": 42.29724281600011,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed",
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed",
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1000-mem24.8": {
+      "settings": {
+        "label": "base-1000-mem24.8",
+        "arm": "base",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "24.8",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5043.8,
+          "diffusion_ms": 5904.3,
+          "confidence_ms": 734.6,
+          "total_ms": 13759.7
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5022.9,
+          "diffusion_ms": 5892.4,
+          "confidence_ms": 729.2,
+          "total_ms": 13702.1
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5021.2,
+          "diffusion_ms": 5892.4,
+          "confidence_ms": 729.0,
+          "total_ms": 13711.9
+        }
+      ],
+      "peak_sampled_mib": 23768.0,
+      "wall_seconds": 42.444694481000624,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1000-no-fp8": {
+      "settings": {
+        "label": "base-1000-no-fp8",
+        "arm": "base",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "no-fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5204.9,
+          "diffusion_ms": 8929.3,
+          "confidence_ms": 785.5,
+          "total_ms": 17174.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5200.4,
+          "diffusion_ms": 8931.4,
+          "confidence_ms": 785.4,
+          "total_ms": 17179.3
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5207.1,
+          "diffusion_ms": 8944.2,
+          "confidence_ms": 784.4,
+          "total_ms": 17199.8
+        }
+      ],
+      "peak_sampled_mib": 24002.0,
+      "wall_seconds": 52.80759452700113,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0",
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0",
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1000-onepass": {
+      "settings": {
+        "label": "base-1000-onepass",
+        "arm": "base",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample2_summary_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_summary_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample2_summary_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_summary_confidences.json"
+        ]
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 4993.0,
+          "diffusion_ms": 5887.6,
+          "confidence_ms": 730.1,
+          "total_ms": 13667.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 4984.0,
+          "diffusion_ms": 5878.7,
+          "confidence_ms": 727.5,
+          "total_ms": 13627.0
+        },
+        {
+          "call": 3,
+          "trunk_ms": 4995.7,
+          "diffusion_ms": 5883.9,
+          "confidence_ms": 728.9,
+          "total_ms": 13657.3
+        }
+      ],
+      "peak_sampled_mib": 23698.0,
+      "wall_seconds": 42.27239659700081,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "33db4056a344c387cec9fafb1a87dd215b1440959120634c7e2a6d35664c6d0e",
+        "ed9f7224d926378255ebfef5559bfd80f4023f2469df7e028fa2b389b114d042",
+        "ed9f7224d926378255ebfef5559bfd80f4023f2469df7e028fa2b389b114d042"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1001-onepass": {
+      "settings": {
+        "label": "base-1001-onepass",
+        "arm": "base",
+        "input": "opendde-1001",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample3_summary_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_sample4_summary_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample3_summary_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_sample4_summary_confidences.json"
+        ]
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5010.5,
+          "diffusion_ms": 5812.0,
+          "confidence_ms": 732.2,
+          "total_ms": 13598.4
+        },
+        {
+          "call": 2,
+          "trunk_ms": 4993.4,
+          "diffusion_ms": 5801.1,
+          "confidence_ms": 727.6,
+          "total_ms": 13546.1
+        },
+        {
+          "call": 3,
+          "trunk_ms": 4990.5,
+          "diffusion_ms": 5801.4,
+          "confidence_ms": 728.0,
+          "total_ms": 13556.8
+        }
+      ],
+      "peak_sampled_mib": 23848.0,
+      "wall_seconds": 41.97179563500049,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "1066fe421076406cc1f55da1a86725e224bc9c788b9c8b901449bd3116ec8905",
+        "e08f73ebe071985d59913efa671315fd5d4ae45653a1b426cf8bb82cfddaf676",
+        "e08f73ebe071985d59913efa671315fd5d4ae45653a1b426cf8bb82cfddaf676"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-full-mem855": {
+      "settings": {
+        "label": "base-1tim-full-mem855",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8.55",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 12440.0,
+          "diffusion_ms": 3463.0,
+          "confidence_ms": 260.5,
+          "total_ms": 16711.5
+        },
+        {
+          "call": 2,
+          "trunk_ms": 13001.9,
+          "diffusion_ms": 3473.7,
+          "confidence_ms": 260.7,
+          "total_ms": 17249.0
+        },
+        {
+          "call": 3,
+          "trunk_ms": 13006.8,
+          "diffusion_ms": 3480.9,
+          "confidence_ms": 260.7,
+          "total_ms": 17262.8
+        }
+      ],
+      "peak_sampled_mib": 23984.0,
+      "wall_seconds": 52.382422616999975,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546",
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546",
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-mem8-probe": {
+      "settings": {
+        "label": "base-1tim-mem8-probe",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 1140.9,
+          "diffusion_ms": 3997.4,
+          "confidence_ms": 273.8,
+          "total_ms": 5970.4
+        }
+      ],
+      "peak_sampled_mib": 23742.0,
+      "wall_seconds": 6.9711598659996525,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "54aee8e0350cfabcf4e34685778584fb99352f16274729372889a81882ed0ab9"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-mem825-probe": {
+      "settings": {
+        "label": "base-1tim-mem825-probe",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8.25",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 1138.9,
+          "diffusion_ms": 3470.2,
+          "confidence_ms": 281.2,
+          "total_ms": 5437.3
+        }
+      ],
+      "peak_sampled_mib": 23822.0,
+      "wall_seconds": 6.435549901999366,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "54aee8e0350cfabcf4e34685778584fb99352f16274729372889a81882ed0ab9"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-mem835-probe": {
+      "settings": {
+        "label": "base-1tim-mem835-probe",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8.35",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 1138.0,
+          "diffusion_ms": 3464.9,
+          "confidence_ms": 263.7,
+          "total_ms": 5417.2
+        }
+      ],
+      "peak_sampled_mib": 23984.0,
+      "wall_seconds": 6.383010169999579,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "5dd4f3e2e758827c92b3a564b6da4c80f97e0e860f477d36a1693f9f683a59c7"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-mem85-probe": {
+      "settings": {
+        "label": "base-1tim-mem85-probe",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8.5",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 1135.4,
+          "diffusion_ms": 3457.6,
+          "confidence_ms": 268.7,
+          "total_ms": 5410.2
+        }
+      ],
+      "peak_sampled_mib": 23924.0,
+      "wall_seconds": 6.404354729000261,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "c3bfb62f0aad772ababe720f10756711f1efe6c2d451ecd9276402ee84a494c3"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-1tim-mem9-probe": {
+      "settings": {
+        "label": "base-1tim-mem9-probe",
+        "arm": "base",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "9",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 1140.6,
+          "diffusion_ms": 2293.9,
+          "confidence_ms": 175.6,
+          "total_ms": 4099.9
+        }
+      ],
+      "peak_sampled_mib": 24062.0,
+      "wall_seconds": 5.130461884000397,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "a18bf7c188ac01f1e01de528c908c34e9b986f8b174333d40129f178ee98e292"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-999-onepass": {
+      "settings": {
+        "label": "base-999-onepass",
+        "arm": "base",
+        "input": "opendde-999",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5027.7,
+          "diffusion_ms": 5913.2,
+          "confidence_ms": 730.8,
+          "total_ms": 13741.4
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5006.9,
+          "diffusion_ms": 5901.1,
+          "confidence_ms": 729.4,
+          "total_ms": 13685.3
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5013.2,
+          "diffusion_ms": 5905.8,
+          "confidence_ms": 728.4,
+          "total_ms": 13697.8
+        }
+      ],
+      "peak_sampled_mib": 23692.0,
+      "wall_seconds": 42.379396884000016,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2",
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2",
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-mol1-1000": {
+      "settings": {
+        "label": "base-mol1-1000",
+        "arm": "base",
+        "input": "mol1-1000",
+        "model": "mol1",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 3281.9,
+          "diffusion_ms": 4265.5,
+          "confidence_ms": 975.9,
+          "total_ms": 8718.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 3241.9,
+          "diffusion_ms": 4255.6,
+          "confidence_ms": 962.2,
+          "total_ms": 8652.1
+        },
+        {
+          "call": 3,
+          "trunk_ms": 3248.9,
+          "diffusion_ms": 4259.9,
+          "confidence_ms": 962.7,
+          "total_ms": 8663.5
+        }
+      ],
+      "peak_sampled_mib": 23038.0,
+      "wall_seconds": 28.383567538000534,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/19e02f1a7c8998dc8b76fd91bf7a01e4bc221261/mol1/mol1.int8.bin.zst",
+      "output_signature_sha256": [
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23",
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23",
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "base-protenix2-1000": {
+      "settings": {
+        "label": "base-protenix2-1000",
+        "arm": "base",
+        "input": "protenix2-1000",
+        "model": "protenix2",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 2601.4,
+          "diffusion_ms": 2737.7,
+          "confidence_ms": 352.8,
+          "total_ms": 5781.9
+        },
+        {
+          "call": 2,
+          "trunk_ms": 2588.6,
+          "diffusion_ms": 2722.6,
+          "confidence_ms": 357.0,
+          "total_ms": 5756.6
+        },
+        {
+          "call": 3,
+          "trunk_ms": 2579.8,
+          "diffusion_ms": 2722.9,
+          "confidence_ms": 355.1,
+          "total_ms": 5746.3
+        }
+      ],
+      "peak_sampled_mib": 11522.0,
+      "wall_seconds": 19.399274932999106,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/a801e597dc925ed648742ea2e5b06f3988b5c196/protenix/protenix2.int8.bin.zst",
+      "output_signature_sha256": [
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f",
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f",
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1000-onepass-f32": {
+      "settings": {
+        "label": "main-1000-onepass-f32",
+        "arm": "main",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "f32",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 36700.7,
+          "diffusion_ms": 53064.7,
+          "confidence_ms": 13902.2,
+          "total_ms": 122117.1
+        }
+      ],
+      "peak_sampled_mib": 23434.0,
+      "wall_seconds": 123.63760827999977,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "8dc4e952e013b90c8e3703804106f4308a2dc6081d29d91f501cf2d1e52df465"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1000-onepass-seed1": {
+      "settings": {
+        "label": "main-1000-onepass-seed1",
+        "arm": "main",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 7035.2,
+          "diffusion_ms": 10164.2,
+          "confidence_ms": 3122.7,
+          "total_ms": 23163.5
+        }
+      ],
+      "peak_sampled_mib": 23070.0,
+      "wall_seconds": 24.146828711000126,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "35ff3e824b8a0b432621febc93991bdd2e8d4188141805d0f60d5b98c2c0edd1"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1000-onepass-seed2": {
+      "settings": {
+        "label": "main-1000-onepass-seed2",
+        "arm": "main",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 2,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 7031.6,
+          "diffusion_ms": 10153.3,
+          "confidence_ms": 3119.9,
+          "total_ms": 23144.9
+        }
+      ],
+      "peak_sampled_mib": 23358.0,
+      "wall_seconds": 24.132491849999496,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "df0af7481c8e7bf93e50c6a66e225cc494fa9d692ef0bd2c52a872c2dbfa280c"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1000-onepass-seed3": {
+      "settings": {
+        "label": "main-1000-onepass-seed3",
+        "arm": "main",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 3,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 7031.3,
+          "diffusion_ms": 10147.4,
+          "confidence_ms": 3119.5,
+          "total_ms": 23136.7
+        }
+      ],
+      "peak_sampled_mib": 23358.0,
+      "wall_seconds": 24.123706123000375,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "8271fd88a73e09f05557f2035b9ddead07c3cdeea04c523561d94bf59f5a403e"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1tim-default-seed1": {
+      "settings": {
+        "label": "main-1tim-default-seed1",
+        "arm": "main",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 14705.2,
+          "diffusion_ms": 3941.7,
+          "confidence_ms": 564.0,
+          "total_ms": 19802.0
+        }
+      ],
+      "peak_sampled_mib": 12198.0,
+      "wall_seconds": 20.668475972000124,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "fe4c8216edfc3f12dc2333f5c167e001f7b1e977eabacf9c53fc725d11fbe7ab"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1tim-default-seed2": {
+      "settings": {
+        "label": "main-1tim-default-seed2",
+        "arm": "main",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 2,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 14723.7,
+          "diffusion_ms": 3944.5,
+          "confidence_ms": 563.7,
+          "total_ms": 19824.8
+        }
+      ],
+      "peak_sampled_mib": 12198.0,
+      "wall_seconds": 20.651253117000124,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "d6bb4ec001cf3cd10326f384039a8605ad21aaa46e67af1b31db65b37d615ba0"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1tim-default-seed3": {
+      "settings": {
+        "label": "main-1tim-default-seed3",
+        "arm": "main",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 3,
+        "memory": null,
+        "precision": "default",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 14742.9,
+          "diffusion_ms": 3959.1,
+          "confidence_ms": 564.4,
+          "total_ms": 19860.2
+        }
+      ],
+      "peak_sampled_mib": 12198.0,
+      "wall_seconds": 20.692294139000296,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "49df00230f1da7ce18889ed543b62154b12bfba904a18d2dc73fd8eb666af4ca"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "main-1tim-f32": {
+      "settings": {
+        "label": "main-1tim-f32",
+        "arm": "main",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 1,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "f32",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 19,
+      "cold_warm_mismatches": [],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 70109.1,
+          "diffusion_ms": 17554.2,
+          "confidence_ms": 2380.2,
+          "total_ms": 92426.9
+        }
+      ],
+      "peak_sampled_mib": 23150.0,
+      "wall_seconds": 93.34460701200078,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "e12f249d6d8f3bf179f6b4c2bed19e77986e90aa8a0f931360d037bc2c4c5791"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized."
+    },
+    "patch-1000-full": {
+      "settings": {
+        "label": "patch-1000-full",
+        "arm": "patch",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 55190.7,
+          "diffusion_ms": 5910.8,
+          "confidence_ms": 734.7,
+          "total_ms": 63954.2
+        },
+        {
+          "call": 2,
+          "trunk_ms": 55177.6,
+          "diffusion_ms": 5897.5,
+          "confidence_ms": 729.7,
+          "total_ms": 63898.5
+        },
+        {
+          "call": 3,
+          "trunk_ms": 55161.3,
+          "diffusion_ms": 5893.9,
+          "confidence_ms": 731.3,
+          "total_ms": 63893.7
+        }
+      ],
+      "peak_sampled_mib": 23844.0,
+      "wall_seconds": 193.01611692799997,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "42d8e1beaff45832ab34a4e0aed2d134a744a4bb5812864638957748e81fbf59",
+        "42d8e1beaff45832ab34a4e0aed2d134a744a4bb5812864638957748e81fbf59",
+        "42d8e1beaff45832ab34a4e0aed2d134a744a4bb5812864638957748e81fbf59"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ]
+      ]
+    },
+    "patch-1000-mem24.0": {
+      "settings": {
+        "label": "patch-1000-mem24.0",
+        "arm": "patch",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "24.0",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5043.1,
+          "diffusion_ms": 5914.5,
+          "confidence_ms": 726.2,
+          "total_ms": 13737.8
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5022.1,
+          "diffusion_ms": 5896.8,
+          "confidence_ms": 730.2,
+          "total_ms": 13669.8
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5020.9,
+          "diffusion_ms": 5912.5,
+          "confidence_ms": 727.1,
+          "total_ms": 13677.7
+        }
+      ],
+      "peak_sampled_mib": 23300.0,
+      "wall_seconds": 42.34728384100072,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed",
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed",
+        "64f23c0ba07fae5335f4426e5933efdb1a7d8bbc7771805edcb4093e297d39ed"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-1000-mem24.8": {
+      "settings": {
+        "label": "patch-1000-mem24.8",
+        "arm": "patch",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "24.8",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5039.2,
+          "diffusion_ms": 5910.9,
+          "confidence_ms": 733.0,
+          "total_ms": 13799.0
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5018.9,
+          "diffusion_ms": 5897.7,
+          "confidence_ms": 728.2,
+          "total_ms": 13740.1
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5018.7,
+          "diffusion_ms": 5900.6,
+          "confidence_ms": 732.5,
+          "total_ms": 13759.5
+        }
+      ],
+      "peak_sampled_mib": 23882.0,
+      "wall_seconds": 42.56418750800003,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-1000-no-fp8": {
+      "settings": {
+        "label": "patch-1000-no-fp8",
+        "arm": "patch",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "no-fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5227.3,
+          "diffusion_ms": 8949.9,
+          "confidence_ms": 784.7,
+          "total_ms": 17224.9
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5219.4,
+          "diffusion_ms": 8956.8,
+          "confidence_ms": 784.8,
+          "total_ms": 17228.8
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5221.0,
+          "diffusion_ms": 8948.5,
+          "confidence_ms": 784.7,
+          "total_ms": 17221.4
+        }
+      ],
+      "peak_sampled_mib": 24002.0,
+      "wall_seconds": 52.87902732300063,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0",
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0",
+        "f785194b27712f79ea6ea45c773dc0799714175d846d1b687f29150607eddfd0"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-1000-onepass": {
+      "settings": {
+        "label": "patch-1000-onepass",
+        "arm": "patch",
+        "input": "opendde-1000",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 4985.6,
+          "diffusion_ms": 5883.0,
+          "confidence_ms": 729.9,
+          "total_ms": 13699.7
+        },
+        {
+          "call": 2,
+          "trunk_ms": 4983.7,
+          "diffusion_ms": 5881.5,
+          "confidence_ms": 727.9,
+          "total_ms": 13677.4
+        },
+        {
+          "call": 3,
+          "trunk_ms": 4992.8,
+          "diffusion_ms": 5865.4,
+          "confidence_ms": 729.2,
+          "total_ms": 13682.5
+        }
+      ],
+      "peak_sampled_mib": 23636.0,
+      "wall_seconds": 42.33502240800044,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113",
+        "76facdaa69e09e950423d815e7a7e9874a16c11400a22ab105e4f505b69d0113"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample0_summary_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample0_summary_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample2_summary_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_summary_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample0_summary_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample2_summary_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_summary_confidences.json"
+        ]
+      ]
+    },
+    "patch-1001-onepass": {
+      "settings": {
+        "label": "patch-1001-onepass",
+        "arm": "patch",
+        "input": "opendde-1001",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5011.6,
+          "diffusion_ms": 5809.4,
+          "confidence_ms": 731.0,
+          "total_ms": 13638.9
+        },
+        {
+          "call": 2,
+          "trunk_ms": 4994.8,
+          "diffusion_ms": 5792.4,
+          "confidence_ms": 727.3,
+          "total_ms": 13584.6
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5002.3,
+          "diffusion_ms": 5796.1,
+          "confidence_ms": 729.1,
+          "total_ms": 13608.9
+        }
+      ],
+      "peak_sampled_mib": 23272.0,
+      "wall_seconds": 42.097190845000114,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "e81e8a0ab823fcc592e58d92cd7947a64664c9ac0f4b17853914e925db06a4dc",
+        "e81e8a0ab823fcc592e58d92cd7947a64664c9ac0f4b17853914e925db06a4dc",
+        "e81e8a0ab823fcc592e58d92cd7947a64664c9ac0f4b17853914e925db06a4dc"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json",
+          "fCALL_sample4_summary_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample3_summary_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ],
+        [
+          "fCALL.cif",
+          "fCALL_confidences.json",
+          "fCALL_ranking_scores.csv",
+          "fCALL_sample0.cif",
+          "fCALL_sample0_confidences.json",
+          "fCALL_sample1.cif",
+          "fCALL_sample1_confidences.json",
+          "fCALL_sample2.cif",
+          "fCALL_sample2_confidences.json",
+          "fCALL_sample3.cif",
+          "fCALL_sample3_confidences.json",
+          "fCALL_sample3_summary_confidences.json",
+          "fCALL_sample4.cif",
+          "fCALL_sample4_confidences.json"
+        ]
+      ]
+    },
+    "patch-1tim-full-mem855": {
+      "settings": {
+        "label": "patch-1tim-full-mem855",
+        "arm": "patch",
+        "input": "opendde-1tim",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 10,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": "8.55",
+        "precision": "fp8",
+        "mem": true
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 12488.3,
+          "diffusion_ms": 3491.8,
+          "confidence_ms": 262.7,
+          "total_ms": 16791.8
+        },
+        {
+          "call": 2,
+          "trunk_ms": 13054.3,
+          "diffusion_ms": 3496.4,
+          "confidence_ms": 261.2,
+          "total_ms": 17324.6
+        },
+        {
+          "call": 3,
+          "trunk_ms": 13048.4,
+          "diffusion_ms": 3500.8,
+          "confidence_ms": 261.4,
+          "total_ms": 17325.4
+        }
+      ],
+      "peak_sampled_mib": 23904.0,
+      "wall_seconds": 52.517211579000104,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546",
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546",
+        "f2dd4ad01e69137fcaae6d915aaccebde3b118c56694b0e8a317a535f2e72546"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-999-onepass": {
+      "settings": {
+        "label": "patch-999-onepass",
+        "arm": "patch",
+        "input": "opendde-999",
+        "model": "opendde",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 5032.7,
+          "diffusion_ms": 5916.6,
+          "confidence_ms": 731.2,
+          "total_ms": 13783.4
+        },
+        {
+          "call": 2,
+          "trunk_ms": 5016.7,
+          "diffusion_ms": 5903.8,
+          "confidence_ms": 728.2,
+          "total_ms": 13745.9
+        },
+        {
+          "call": 3,
+          "trunk_ms": 5008.8,
+          "diffusion_ms": 5902.1,
+          "confidence_ms": 730.0,
+          "total_ms": 13741.8
+        }
+      ],
+      "peak_sampled_mib": 23182.0,
+      "wall_seconds": 42.508906593000575,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/47c4b67e37ed606c959f91502bf260087de28a43/opendde/opendde.int8.bin.zst",
+      "output_signature_sha256": [
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2",
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2",
+        "34be695a8158993c9cd3e70e4ce7d3e543e73f0b775498a85315e2dd3b9146a2"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-mol1-1000": {
+      "settings": {
+        "label": "patch-mol1-1000",
+        "arm": "patch",
+        "input": "mol1-1000",
+        "model": "mol1",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 3266.5,
+          "diffusion_ms": 4279.8,
+          "confidence_ms": 980.4,
+          "total_ms": 8724.1
+        },
+        {
+          "call": 2,
+          "trunk_ms": 3249.4,
+          "diffusion_ms": 4267.2,
+          "confidence_ms": 977.6,
+          "total_ms": 8688.5
+        },
+        {
+          "call": 3,
+          "trunk_ms": 3243.9,
+          "diffusion_ms": 4265.9,
+          "confidence_ms": 974.8,
+          "total_ms": 8678.0
+        }
+      ],
+      "peak_sampled_mib": 23038.0,
+      "wall_seconds": 27.200760880000416,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/19e02f1a7c8998dc8b76fd91bf7a01e4bc221261/mol1/mol1.int8.bin.zst",
+      "output_signature_sha256": [
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23",
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23",
+        "894c40079d99e5c6c43507cbc6a56373ae380ac39ad569ac49b4bd9df6280a23"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    },
+    "patch-protenix2-1000": {
+      "settings": {
+        "label": "patch-protenix2-1000",
+        "arm": "patch",
+        "input": "protenix2-1000",
+        "model": "protenix2",
+        "calls": 3,
+        "recycles": 0,
+        "steps": 200,
+        "samples": 5,
+        "seed": 1,
+        "memory": null,
+        "precision": "fp8",
+        "mem": false
+      },
+      "finite_and_ranking": "passed",
+      "files_checked": 57,
+      "cold_warm_mismatches": [
+        [],
+        []
+      ],
+      "timings": [
+        {
+          "call": 1,
+          "trunk_ms": 2603.2,
+          "diffusion_ms": 2738.4,
+          "confidence_ms": 359.1,
+          "total_ms": 5796.0
+        },
+        {
+          "call": 2,
+          "trunk_ms": 2575.5,
+          "diffusion_ms": 2725.2,
+          "confidence_ms": 357.5,
+          "total_ms": 5746.6
+        },
+        {
+          "call": 3,
+          "trunk_ms": 2580.5,
+          "diffusion_ms": 2726.0,
+          "confidence_ms": 357.8,
+          "total_ms": 5753.0
+        }
+      ],
+      "peak_sampled_mib": 11522.0,
+      "wall_seconds": 18.40053405299932,
+      "weight_source": "https://huggingface.co/sokrypton/af3-any-model/resolve/a801e597dc925ed648742ea2e5b06f3988b5c196/protenix/protenix2.int8.bin.zst",
+      "output_signature_sha256": [
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f",
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f",
+        "29275fd708f944cf3c7d7cfc482a54f2cf79b4523bf8d1cebf8a87171dc93e7f"
+      ],
+      "signature_recipe": "SHA256 of JSON file-name-to-normalized-SHA256 map, sorted keys, compact separators; only mmCIF basename headers normalized.",
+      "parent_patch_changed_files": [
+        [],
+        [],
+        []
+      ]
+    }
+  },
+  "quality": {
+    "1tim": {
+      "criterion": "Each patched call/sample/chain CA RMSD to main seed-1 f32 must be <= maximum corresponding RMSD among main default seeds 1,2,3. Descriptive small-sample check, not FoldBench.",
+      "samples": [
+        {
+          "sample": 0,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.421626613995345
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.439315032875876
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.550667520824758
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.597527278511373
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.980327971925995
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 11.000678603818239
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.106465861868593
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14132341025434
+              }
+            }
+          ],
+          "envelope": {
+            "A": 10.980327971925995,
+            "B": 11.000678603818239
+          },
+          "passed": true
+        },
+        {
+          "sample": 1,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.056518451996519
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.078911047710319
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.13440758081494
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.14304569960715
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.533902666298935
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.55109175097962
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.768976098512647
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.825973052102416
+              }
+            }
+          ],
+          "envelope": {
+            "A": 9.13440758081494,
+            "B": 9.14304569960715
+          },
+          "passed": true
+        },
+        {
+          "sample": 2,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.189405402534401
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.209338437126966
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.550001505924786
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.556293427284633
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.393551833890292
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.453071082294152
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.962468423741492
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.994042809652802
+              }
+            }
+          ],
+          "envelope": {
+            "A": 10.550001505924786,
+            "B": 10.556293427284633
+          },
+          "passed": true
+        },
+        {
+          "sample": 3,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.88072506678317
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 9.870412202348225
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.761505447900454
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.793856591366069
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.751552401324734
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.763116825977143
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.829184618867428
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 10.84109917161366
+              }
+            }
+          ],
+          "envelope": {
+            "A": 10.761505447900454,
+            "B": 10.793856591366069
+          },
+          "passed": false
+        },
+        {
+          "sample": 4,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 4.766644709497163
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 4.811543985725424
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.02788452092381
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 6.13343628689244
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.393066867475518
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 8.452491059227443
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            },
+            {
+              "A": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.082909750868225
+              },
+              "B": {
+                "ca_count": 247,
+                "rmsd_angstrom": 5.141208037811854
+              }
+            }
+          ],
+          "envelope": {
+            "A": 8.393066867475518,
+            "B": 8.452491059227443
+          },
+          "passed": true
+        }
+      ],
+      "passed": false
+    },
+    "1000": {
+      "criterion": "Each patched call/sample/chain CA RMSD to main seed-1 f32 must be <= maximum corresponding RMSD among main default seeds 1,2,3. Descriptive small-sample check, not FoldBench.",
+      "samples": [
+        {
+          "sample": 0,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.08908419490353156
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 1.6785040868713448
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 4.703226454707178
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.4699490115522446
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.48178886811954985
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.48178886811954985
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5029929857499051
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5029929857499051
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5029929857499051
+              }
+            }
+          ],
+          "envelope": {
+            "A": 4.703226454707178
+          },
+          "passed": true
+        },
+        {
+          "sample": 1,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.11962494913676101
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 3.4046594261158623
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 4.745054049748826
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5475134350066102
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5541846797726088
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5541846797726088
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.551087132996124
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.551087132996124
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.551087132996124
+              }
+            }
+          ],
+          "envelope": {
+            "A": 4.745054049748826
+          },
+          "passed": true
+        },
+        {
+          "sample": 2,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.1668481741323502
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 4.209342465556641
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 4.441535119433841
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5860049621887685
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.56810513925145
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.56810513925145
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5555340903447346
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5555340903447346
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5555340903447346
+              }
+            }
+          ],
+          "envelope": {
+            "A": 4.441535119433841
+          },
+          "passed": true
+        },
+        {
+          "sample": 3,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.07282453562813038
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.7770065944828151
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 5.513889230345642
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.3635340249606403
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.3724927900612777
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.3724927900612777
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.37214942061515505
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.37214942061515505
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.37214942061515505
+              }
+            }
+          ],
+          "envelope": {
+            "A": 5.513889230345642
+          },
+          "passed": true
+        },
+        {
+          "sample": 4,
+          "main_seeds": {
+            "1": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.11511664552173272
+              }
+            },
+            "2": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 2.3344781411054534
+              }
+            },
+            "3": {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 3.880764962269583
+              }
+            }
+          },
+          "parent": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5248722949576641
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5137779698781341
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.5137779698781341
+              }
+            }
+          ],
+          "patch": [
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.525782600883637
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.525782600883637
+              }
+            },
+            {
+              "A": {
+                "ca_count": 1000,
+                "rmsd_angstrom": 0.525782600883637
+              }
+            }
+          ],
+          "envelope": {
+            "A": 3.880764962269583
+          },
+          "passed": true
+        }
+      ],
+      "passed": true
+    }
+  },
+  "gates": {
+    "base": {
+      "models": [
+        "opendde",
+        "opendde_v2",
+        "mol1",
+        "protenix2",
+        "openbind0",
+        "chai1"
+      ],
+      "cold_cases": 8,
+      "served_failures": null,
+      "batch_failures": null,
+      "note": "Selected upstream gate cases and tolerances; parent baseline recorded on this RTX 4090. No official baseline overwritten."
+    },
+    "patch": {
+      "models": [
+        "opendde",
+        "opendde_v2",
+        "mol1",
+        "protenix2",
+        "openbind0",
+        "chai1"
+      ],
+      "cold_cases": 8,
+      "served_failures": 0,
+      "batch_failures": 0,
+      "note": "Selected upstream gate cases and tolerances; parent baseline recorded on this RTX 4090. No official baseline overwritten."
+    }
+  },
+  "setup_failures": [
+    {
+      "label": "main-1tim-fp8-seed1",
+      "exit_code": 1,
+      "log": "Error: unknown flag --fp8 (--help lists every flag)\n"
+    }
+  ],
+  "gate_parent_reference": {
+    "protenix2-6mrr": {
+      "rmsd": 0.666,
+      "plddt": 87.66,
+      "ptm": "0.8817"
+    },
+    "openbind0-6mrr": {
+      "rmsd": 1.741,
+      "plddt": 83.47,
+      "ptm": "0.7886"
+    },
+    "opendde-6mrr": {
+      "rmsd": 0.818,
+      "plddt": 89.57,
+      "ptm": "0.8726"
+    },
+    "opendde_v2-6mrr": {
+      "rmsd": 1.849,
+      "plddt": 86.87,
+      "ptm": "0.8314"
+    },
+    "mol1-6mrr": {
+      "rmsd": 1.501,
+      "plddt": 88.0,
+      "ptm": "0.8958"
+    },
+    "openbind0-5caj-msa": {
+      "rmsd": 2.092,
+      "plddt": 92.01,
+      "ptm": "0.9303"
+    },
+    "protenix2-5caj-msa": {
+      "rmsd": 2.127,
+      "plddt": 94.87,
+      "ptm": "0.9614"
+    },
+    "chai1-5caj-msa": {
+      "rmsd": 1.574,
+      "plddt": 93.77,
+      "ptm": "0.9627"
+    }
+  },
+  "gate_log_lines": [
+    "(no gate baseline for this GPU (geforce-rtx-4090): held to the A100's - --write records its own)",
+    "protenix2-6mrr {\"rmsd\": 0.666, \"plddt\": 87.66, \"ptm\": \"0.8817\", \"ms\": 365.4}",
+    "openbind0-6mrr {\"rmsd\": 1.741, \"plddt\": 83.47, \"ptm\": \"0.7886\", \"ms\": 309.6}",
+    "opendde-6mrr {\"rmsd\": 0.818, \"plddt\": 89.57, \"ptm\": \"0.8726\", \"ms\": 462.2}",
+    "opendde_v2-6mrr {\"rmsd\": 1.849, \"plddt\": 86.87, \"ptm\": \"0.8314\", \"ms\": 561.0}",
+    "mol1-6mrr {\"rmsd\": 1.501, \"plddt\": 88.0, \"ptm\": \"0.8958\", \"ms\": 365.1}",
+    "openbind0-5caj-msa {\"rmsd\": 2.092, \"plddt\": 92.01, \"ptm\": \"0.9303\", \"ms\": 566.4}",
+    "protenix2-5caj-msa {\"rmsd\": 2.127, \"plddt\": 94.87, \"ptm\": \"0.9614\", \"ms\": 1211.4}",
+    "chai1-5caj-msa {\"rmsd\": 1.574, \"plddt\": 93.77, \"ptm\": \"0.9627\", \"ms\": 916.3}",
+    "PASS {\"models\": [\"opendde\", \"opendde_v2\", \"mol1\", \"protenix2\", \"openbind0\", \"chai1\"], \"cold_cases\": 8, \"reference\": \"EXPERIMENTS/repeat-fix-results/gate-base/parent-reference.json\", \"served_failures\": null, \"batch_failures\": null, \"note\": \"Selected upstream gate cases and tolerances; parent baseline recorded on this RTX 4090. No official baseline overwritten.\"}",
+    "2026-12-28T19:37:17Z validate_repeat_gate.py patch",
+    "(no gate baseline for this GPU (geforce-rtx-4090): held to the A100's - --write records its own)",
+    "protenix2-6mrr         RMSD 0.666 A  pLDDT  87.66  pTM 0.8817    365.4 ms  ok (baseline {\"rmsd\": 0.666, \"plddt\": 87.66, \"ptm\": \"0.8817\"})",
+    "openbind0-6mrr         RMSD 1.741 A  pLDDT  83.47  pTM 0.7886    309.7 ms  ok (baseline {\"rmsd\": 1.741, \"plddt\": 83.47, \"ptm\": \"0.7886\"})",
+    "opendde-6mrr           RMSD 0.818 A  pLDDT  89.57  pTM 0.8726    463.8 ms  ok (baseline {\"rmsd\": 0.818, \"plddt\": 89.57, \"ptm\": \"0.8726\"})",
+    "opendde_v2-6mrr        RMSD 1.849 A  pLDDT  86.87  pTM 0.8314    563.0 ms  ok (baseline {\"rmsd\": 1.849, \"plddt\": 86.87, \"ptm\": \"0.8314\"})",
+    "mol1-6mrr              RMSD 1.501 A  pLDDT  88.00  pTM 0.8958    365.7 ms  ok (baseline {\"rmsd\": 1.501, \"plddt\": 88.0, \"ptm\": \"0.8958\"})",
+    "openbind0-5caj-msa     RMSD 2.092 A  pLDDT  92.01  pTM 0.9303    567.7 ms  ok (baseline {\"rmsd\": 2.092, \"plddt\": 92.01, \"ptm\": \"0.9303\"})",
+    "protenix2-5caj-msa     RMSD 2.127 A  pLDDT  94.87  pTM 0.9614   1209.4 ms  ok (baseline {\"rmsd\": 2.127, \"plddt\": 94.87, \"ptm\": \"0.9614\"})",
+    "chai1-5caj-msa         RMSD 1.574 A  pLDDT  93.77  pTM 0.9627    914.9 ms  ok (baseline {\"rmsd\": 1.574, \"plddt\": 93.77, \"ptm\": \"0.9627\"})",
+    "--defaults rows        ok",
+    "served on one protenix2 server:",
+    "  served #1  protenix2-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  protenix2-5caj-msa       against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #3  protenix2-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served on one openbind0 server:",
+    "  served #1  openbind0-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  openbind0-5caj-msa       against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #3  openbind0-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served on one opendde server:",
+    "  served #1  opendde-6mrr             against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  opendde-6mrr             against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served on one opendde_v2 server:",
+    "  served #1  opendde_v2-6mrr          against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  opendde_v2-6mrr          against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served on one mol1 server:",
+    "  served #1  mol1-6mrr                against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  mol1-6mrr                against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served on one chai1 server:",
+    "  served #1  chai1-5caj-msa           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  served #2  chai1-5caj-msa           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "served                 ok",
+    "batched on one protenix2 process:",
+    "  batched protenix2-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  batched protenix2-5caj-msa       against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batched on one openbind0 process:",
+    "  batched openbind0-6mrr           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "  batched openbind0-5caj-msa       against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batched on one opendde process:",
+    "  batched opendde-6mrr             against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batched on one opendde_v2 process:",
+    "  batched opendde_v2-6mrr          against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batched on one mol1 process:",
+    "  batched mol1-6mrr                against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batched on one chai1 process:",
+    "  batched chai1-5caj-msa           against its cold fold: rms 0.0000 A  max 0.000 A  ok",
+    "batch                    ok",
+    "PASS {\"models\": [\"opendde\", \"opendde_v2\", \"mol1\", \"protenix2\", \"openbind0\", \"chai1\"], \"cold_cases\": 8, \"reference\": \"EXPERIMENTS/repeat-fix-results/gate-base/parent-reference.json\", \"served_failures\": 0, \"batch_failures\": 0, \"note\": \"Selected upstream gate cases and tolerances; parent baseline recorded on this RTX 4090. No official baseline overwritten.\"}",
+    "Post validation complete"
+  ],
+  "limitations": [
+    "Three-seed envelope is descriptive and can fail on an unchanged parent; not a statistical accuracy guarantee.",
+    "Synthetic tiled sequences are numerical regression inputs, not biological accuracy data.",
+    "A memory cap reserves device memory; NVML peak includes that reservation. This is not a physical small-card measurement.",
+    "One parent-then-patch timing sweep, two warm calls per arm; no statistically established speedup.",
+    "Only selected AF3 gate models; not the full model suite. No full FoldBench or small-card runtime check."
+  ],
+  "selected_confidence_json_check": {
+    "calls": 73,
+    "result": "All selected confidence and summary JSONs match the ranking winner."
+  }
+}
