@@ -4,7 +4,7 @@
 //   - LF_AF2_PAIR_ADA=0 (default): compiles to an empty TU (0 device kernels).
 //   - Native on sm_89 only; empty stubs on sm_75, 80, 86, 90a, 100a, 120a.
 //   - Zero __restrict__, zero -lcuda linkage, RelaxedCaptureGuard in ready().
-//   - Portable across CUDA 12.4 (mma8f QK) and CUDA 12.8+ (mma8h QK + optional --approx mma8h PV).
+//   - Portable across CUDA 12.4 (mma8f QK) and CUDA 12.8+ (mma8h QK; PV always uses FP32 mma8f).
 //   - KITE safety: pre-store non-finite traps on BF16/FP16/E4M3/LN wired to *ovf (fl90::pvOvfDev()).
 #include "af2_pair_ada.h"
 #if LF_AF2_PAIR_ADA
@@ -1484,7 +1484,7 @@ gridOutGAdaK(const half* gathered, const half* Wout, const F8* Wg8, float alphaG
 }
 
 // ============================================================================
-// 7. gridOutGTransAdaK: 2-CTA/SM 49 KB SMEM Fused Ending GridOutG + Pair Transition (I=512)
+// 6. gridOutGTransAdaK: 2-CTA/SM 48 KiB SMEM Fused Ending GridOutG + Pair Transition (I=512)
 // ============================================================================
 static __global__ void __launch_bounds__(256, 2)
 gridOutGTransAdaK(const __grid_constant__ OutTransParams p) {

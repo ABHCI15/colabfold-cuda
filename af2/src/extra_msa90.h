@@ -1,7 +1,7 @@
-// extra_msa90.h - Track A3 BF16 Extra MSA Stack (E=2048, C=64) kernels for AlphaFold 2 on Hopper (sm_90a):
+// extra_msa90.h - Track A3 BF16 Extra MSA Stack (E=2048, C=64) kernels for AlphaFold 2 (sm_90a & sm_80+):
 //   1. extraTransBf16K: SMEM-resident W1[64,256]+W2[256,64] fused LN + W1 + ReLU + W2 + BF16 residual (zero H traffic).
 //   2. gaInBf16K / gaOutBf16K: BF16 extra-MSA variants of MSAColumnGlobalAttention (halves 524 MB extra HBM traffic).
-//   3. extraF32ToBf16K / lnExtraBf16K / projAdd128To64Bf16K: BF16 conversion, LN, and RowAttn output residual.
+//   3. f32ToBf16K / lnBf16_64K / projAdd128To64Bf16K + D=8 RowAttn (lnQkvg64Bf16K / extraFlashD8K / projAdd64Bf16K).
 //
 // Opt-out: -DLF_AF2_EXTRA16=0 (also disabled under --oracle and --f32).
 // Adapted from af2/src/globalattn.cuh (Beer-Ware License Rev. 42).

@@ -1,5 +1,5 @@
 // Separate translation unit for Hopper (sm_90a) Main MSA Attention kernels (Track A2/A3 v2, af2/src/msa_attn90.h).
-//   1. msaQkvgE8K:       Full-rate 1979 TFLOP/s (.f16 accum) + double-buffered WGMMA/epilogue overlap + pvOvf.
+//   1. msaQkvgE8K:       Full-rate 1979 TFLOP/s (.f16 accum) + 4-slot TMA weight pipeline + pvOvf.
 //   2. outLn90E8K:       Full-rate 1979 TFLOP/s (.f16 accum) double-buffered E4M3 O*W + residual + LN + optional transpose.
 //   3. msaColFlash90F16K: 2-Q-tile/WG (512 rows/CTA) FA3 ping-pong F16 ColAttn (.f16 Q*K & P*V with V*2^-5 + pvOvf).
 //   4. msaColFlash90E8K:  2-Q-tile/WG (512 rows/CTA) FA3 ping-pong FP8 ColAttn (1979 TFLOP/s + 3-warp V transpose + pvOvf).
@@ -241,7 +241,7 @@ M90_DEVI void mmaO_E8_RS_h(uint32_t (&d)[8], const uint32_t (&a)[4], uint64_t db
 #endif
 
 // =================================================================================================
-// Kernel 1: msaQkvgE8K<DO_LN, ROW_LAYOUT> (v2: 1979 TFLOP/s .f16 accum + double-buffered overlap!)
+// Kernel 1: msaQkvgE8K<DO_LN, ROW_LAYOUT> (v2: 1979 TFLOP/s .f16 accum + 4-slot TMA weight pipeline)
 // =================================================================================================
 struct LayQkvgE8Fit {
   static constexpr int BM = 192, NCWG = 3, NTHR = (NCWG + 1) * 128, NSLOT = 4;
@@ -390,7 +390,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
       barWait(xFull, it & 1);
     }
 
-    // Double-buffered WGMMA/epilogue overlap with compile-time acc0/acc1 (0 stack frame, 0 C7514/C7517!):
+    // Sequential WGMMA + warp-staged epilogue per 128-col weight slab (single acc0[32], 0 stack frame):
     auto storeJ = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
 #pragma unroll
       for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
 }
 
 // =================================================================================================
-// Kernel 2: outLn90E8K<TRANSPOSE_XN> (v2: Full-rate 1979 TFLOP/s .f16 accum + double-buffered O!)
+// Kernel 2: outLn90E8K<TRANS_MODE> (v2: Full-rate 1979 TFLOP/s .f16 accum + double-buffered O!)
 // =================================================================================================
 struct LayOutLnE8 {
   static constexpr int C = 256, BM = 192, NCWG = 3, NTHR = (NCWG + 1) * 128, NSLOT = 2;

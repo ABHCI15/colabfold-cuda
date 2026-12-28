@@ -635,7 +635,7 @@ void colTc32StreamK(const __grid_constant__ CUtensorMap mapKV, const half* qkvg,
 }
 
 // =================================================================================================
-// 3. MSA Column Attention — 100%-Resident KV (NO bias, n <= 512, 192 KB KV + 24 KB Q = 222 KB)
+// 3. MSA Column Attention — 100%-Resident KV (NO bias, n <= 512, 192 KB KV + 24 KB Q + 1 KB BAR = 217 KB)
 // =================================================================================================
 template <class OT>
 __global__

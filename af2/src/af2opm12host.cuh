@@ -58,7 +58,7 @@ inline bool runHost(const std::string& key, const half* L, const half* R,
                     const half* wOut, const float* bias, const float* norm,
                     float* pair, int n, int S, int O) {
   // Active strictly on Blackwell (sm_120a / sm_121a) for deep OPM with L >= 512 and 128 < S <= 1024
-  // (small L < 512 and Extra-MSA S=5120 stay on stock cuBLASLt).
+  // (small L < 512 and Extra-MSA S=5120 fall through to af2fp8gemm12 / cuBLASLt).
   if (ccMajor() != 12 || O != 32 || n < 512 || S <= OPM_SHALLOW || S > 1024) return false;
   if (!(fp8Tensor() || fp8TriHopper()) || LF_FP8_EMULATE || !f8m::on()) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;

@@ -1,5 +1,5 @@
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
-// checkpoints, as the reference runs them), from af2/export_input.mjs's features and
+// checkpoints, as the reference runs them), from cpp/featurise/af2-featurise's features and
 // dev/tools/af2/export_weights.py's weights.
 //
 //   af2 <input dir> --weights=<dir> [--out=fold.pdb] [--recycles=N]   (af3-any-model's alphafold2/<model>*.bin.zst)
@@ -103,10 +103,10 @@ static std::vector<float> expectation(const std::vector<float>& logits, size_t r
   }
   return out;
 }
-// AF2's three per-pair reductions on the device, one thread a pair (each was a host pass over pairs x 64 logits with an exp
+// AF2's three per-pair reductions on the device, one warp a pair (each was a host pass over pairs x 64 logits with an exp
 // per bin - with the logits' two 17 MB downloads, most of the 218 ms between a 261-residue fold's last pass and its
 // result): the PAE expectation and the pair's TM term (confidence.compute_tm's, before its row means), and the distogram's
-// P(< 8 A). Double accumulation in the host's bin order; the exp is the device's.
+// P(< 8 A). Double accumulation in a warp-shuffle tree (2 bins a lane); the exp is the device's.
 __global__ void paeTmPairsK(const float* logits, size_t pairs, float d0, float* pae, double* tm) {
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -578,7 +578,7 @@ inline void paeChunked(const float* pair, int L, const std::function<void(const 
 }
 // --raw-confidences: beside the PDB, the confidences at full precision - <stem>_raw_confidences.json (pLDDT a
 // residue, the expected PAE, pTM, ipTM) and <stem>_pae_logits.f32 (the PAE head's 64 logits a pair, L x L x 64) -
-// which upstream's AF2 oracle reduces per chain and per chain pair (rfd4p/src/oracle.h)
+// which upstream's AF2 oracle reduces per chain and per chain pair (cpp/rfd4p/src/oracle.h)
 static LF_TLS bool RAW_CONFIDENCES = false;
 
 // --tolerance=<A>: the page's early stop (shared/af2/model/recycle-convergence.js, ColabFold's compute_tol) -
@@ -1426,7 +1426,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 }
 
 // --detach-output: on success the last line is "af2: done" and stdout closes, so a caller reading it to
-// its end returns while the driver releases this process's device (0.16 s of exit; af2/fold does)
+// its end returns while the driver releases this process's device (0.16 s of exit)
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
@@ -1534,7 +1534,7 @@ static int foldMain(int argc, char** argv) {
   }
   if (!serveDir.empty()) {
     // (the input argument is unused: each job names its own) - the job's flags, a fold's own settings as a cold fold
-    // takes them: --out, --recycles, --tolerance, --use-dropout, --seed, --frames, --raw-confidences, and the precision where it is the
+    // takes them: --out, --recycles, --tolerance, --use-dropout, --seed, --frames, --raw-confidences, --relax, --save-distogram, and the precision where it is the
     // server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, and a flag it did not know folded as
     // though it were not there
     const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX, distogram0 = saveDistogram;

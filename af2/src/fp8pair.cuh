@@ -1,4 +1,4 @@
-// The pair track's two input kernels on e4m3 MMAs, where the card has the FP8 tensor cores (fp8Tensor): the triangle
+// The pair track's e4m3 kernels (and pair transition below), where the card has FP8 tensor cores (fp8Tensor): the triangle
 // attention's LN + q/k/v/gate (gridInK's form) and the triangle multiplication's LN + a/b/gate projections (triIn256K's
 // form, 128 channels, AlphaFold 2's biases). As fp8msa.cuh's transition: the LayerNorm'd pair rows e4m3 at XN_SCALE in
 // shared memory, A fragments of m16n8k32 e4m3 MMAs (half the registers of the f16 ones); the weights e4m3 at a
@@ -61,10 +61,10 @@ inline const f8m::W& triTiles8(const std::string& key, const half* wt, int C) {
   r.wt = o;
   return cache[key] = r;
 }
-// triIn256K at C 128, 4 warps x 2 row tiles (128 rows a block), biases, e4m3 a and b, half t2, RectMap: its steps - 16 of
+// triIn8K at C 128, 4 warps x 2 row tiles (128 rows a block), biases, e4m3 a/b, half or e4m3 t2, RectMap: its steps - 16 of
 // a/b (two tiles a step: the projection's and the gate's 16 columns) then 4 of the gating linear (two of its tiles a step)
 
-// the triangle multiplication's input through triIn8K: AF2's call at C 128 on an FP8 card (a and b e4m3, t2 half); false
+// the triangle multiplication's input through triIn8K: AF2's call at C 128 on an FP8 card (a/b e4m3, t2 half or e4m3); false
 // where it does not apply
 inline bool triIn8Applies(int C) { return f8m::on() && !LF_FP8_EMULATE && fp8Tensor() && C == 128 && fitsSmem(triIn8Smem()); }
 // t2: half, or e4m3 (t2e4m3 - half the gate's bytes written here and read by the output kernel, fused256.cuh's T2)

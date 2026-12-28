@@ -1,4 +1,4 @@
-// The pair track's e4m3 input kernels (fp8pair.cuh), compiled in their own translation unit (fp8pair.cu): what af2.cu's
+// The pair track's e4m3 kernels (af3/src/fp8kern.cuh), compiled in their own translation unit (fp8pair.cu): what af2.cu's
 // unit calls. The host side there decides when the form applies, prepares the e4m3 weights and the shared memory.
 #pragma once
 #include <cstdint>

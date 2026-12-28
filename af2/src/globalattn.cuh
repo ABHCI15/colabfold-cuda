@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
   } sm;
   __shared__ float sS[C], sO[C], sGb[H * D];
   if (LF_M8N8K4 && M8T) {
-    // [col][k], one column's 64 k contiguous (C*LDW8 halves fit inside Ws's C*LDW)
+    // [col][k], one column's 64 k contiguous (NIN*LDW8 halves fit inside Ws's C*LDW)
     for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
       int k = t % C, c = t / C;
       const half w = c < D ? wk[k * D + c] : c < 2 * D ? wv[k * D + c - D] : wg[k * H * D + c - 2 * D];

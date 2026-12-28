@@ -2,12 +2,12 @@
 //   1. colQkvgE8F32PackK:   2-WG double-buffered FP32-accum E4M3 (m64n128k32.f32.e4m3.e4m3) reusing standard f8m::W
 //                           from transposed [L, N, 256] xn8 -> contiguous per-(col, h) item [Q8_sw32 | K8_sw32 | V16_sw64 | G8_lin]
 //                           (16-bit half V16, never byte V; 80 KB/item at N<=512).
-//   2. colFlash90E8PackK:   4-WG 2-slot single-TMA 1D bulk load of entire (col, h) item, exact online softmax
-//                           (S - peaks <= 0), E4M3 Q8*K8 (1979 TFLOP/s) + 16-bit V16 (FP32 PV accum for N<449 or
-//                           PV_HACC_OFF; pvOvf-guarded FP16 PV accum for 449<=N<=512 matching fl90::runGated8),
+//   2. colFlash90E8PackK:   4-WG 2-slot single-TMA 1D bulk load of entire (col, h) item, speculative/exact online
+//                           softmax (APPROX slack +2/+7; exact when !APPROX), E4M3 Q8*K8 + 16-bit V16 (FP32 PV for N<449 or
+//                           PV_HACC_OFF or PV_HACC_HOLD, otherwise pvOvf-guarded FP16 PV for 449<=N<=512),
 //                           SMEM G8 -> 3D TMA bulk store O8 into [N, L, 256].
 //   3. Output + residual + LN reuses rowfp8_90::outLn90E8F32K<0> (FP32-accum E4M3 -> exact 2-pass LN -> F8_TR_LN).
-// Default 0 (opt-in via --define=LF_AF2_COL_FP8=1); composable with LF_AF2_ROW_FP8=0 or 1; --fp8 (non-approx) only.
+// Default 1 (opt-out via --define=LF_AF2_COL_FP8=0); composable with LF_AF2_ROW_FP8=0 or 1; --fp8 (non-approx) only.
 #pragma once
 #include "rowfp8_90.h"
 #include <cuda.h>

@@ -197,7 +197,7 @@ af2Grid12InK(const B16* pair, const float* lnScale, const float* lnOffset,
   constexpr size_t STAGE = (size_t)NC * C; // 8192 B
   extern __shared__ __align__(16) unsigned char smem[];
   // [0..8192): W stage 0; [8192..16384): W stage 1; [16384..32768): 8 warps x 2048 B Xw
-  // LN scale/offset loaded via __ldg (broadcast L1/constant cache, 0 extra SMEM)
+  // LN scale/offset read directly from global memory in ln8Safe16 (0 extra SMEM)
   unsigned char* Wst = smem;
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* Xw = smem + 2 * STAGE + (size_t)warp * 2048;
@@ -430,7 +430,7 @@ af2Grid12InK(const B16* pair, const float* lnScale, const float* lnOffset,
 #endif
 }
 
-// ---- Kernel 2: Persistent Resident-Wout + E4M3-Gate GridOut (85 KB SMEM, 0 B spills, 0 extra DRAM) ----
+// ---- Kernel 2: Persistent Resident-Wout + E4M3-Gate GridOut (83 KB SMEM, 0 B spills, 0 extra DRAM) ----
 static __global__ void __launch_bounds__(256, 1)
 af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alphaG,
                const float* lnScale, const float* lnOffset, const float* qb, const float* ob,

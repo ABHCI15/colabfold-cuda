@@ -1,9 +1,9 @@
 // opm90_af2.h - Hopper (sm_90a) Outer Product Mean accelerators for AlphaFold 2 (Track A3+A4):
 //   1. opm8Fused3WgP8K<FUSE_BIAS>:    3-consumer-WG (24 i x 8 j) FP8 fused OPM (m64n256k32.f16 Phase-1 +
-//                                     double-buffered sP overlapped m64n128k32.f32 Phase-2 + single-pass epilogue +
+//                                     double-buffered sP overlapped m64n128k32.f16 Phase-2 + single-pass epilogue +
 //                                     optional fused msaRowAttention lnHeads H=8 pair-bias output).
 //   2. opm16Fused3WgAf2K<FUSE_BIAS>:  3-consumer-WG (24 i x 8 j) FP16 fused OPM (m64n256k16.f16 Phase-1 +
-//                                     double-buffered sP overlapped m64n128k16.f32 Phase-2 + single-pass epilogue +
+//                                     double-buffered sP overlapped m64n128k16.f16 Phase-2 + single-pass epilogue +
 //                                     optional fused msaRowAttention lnHeads H=8 pair-bias output).
 //   3. opmInAf2K:                     Fused LN(msa) + left/right projection (+ bias + mask + prescale) + transpose
 //                                     directly into Lt/Rt (used for Extra MSA C=64).

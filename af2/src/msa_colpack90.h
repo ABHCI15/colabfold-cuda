@@ -4,16 +4,16 @@
 //   2. msaColFlash90E8PackK: 3-slot 1D single-TMA bulk load (68 KB/item), ZERO barWait in kt loop,
 //                           ZERO V transpose, pv8Code + prmt6420 + mmaOL_H8 (1979 TFLOP/s),
 //                           full Q0*K(kt+1)/P1*V(kt) overlap, SMEM G, 3D TMA store O!
-//   3. msaColQkvgF16PackK:  3-WG BM=192 or 4-WG BM=256 F16 QKVG -> contiguous [col, h]
-//                           [Q16_sw64 | K16_sw64 | V16_sw64] (96 KB) + [G16_lin] (32 KB).
+//   3. msaColQkvgF16PackK:  4-WG BM=256 F16 QKVG -> contiguous [col, h]
+//                           [Q16_sw64 | K16_sw64 | V16_sw64] (96 KB) + [G8_lin] (16 KB; or 32 KB G16).
 //   4. msaColFlash90F16PackK: 2-slot 1D single-TMA bulk load (96 KB/item), ZERO barWait in kt loop,
-//                           ex2h2Fold192s + mmaOL_H (989 TFLOP/s), full Q0*K(kt+1)/P1*V(kt) overlap!
+//                           ex2h2Fold192s + mmaOL_H16 (989 TFLOP/s), full Q0*K(kt+1)/P1*V(kt) overlap!
 // All .f16 accumulators guarded by HMNMX2.NAN pvOvf with automatic FP32 fallback.
 // Opt-out: -DLF_AF2_COLPACK90=0.
 //
 // ----------------------------------------------------------------------------
 // "THE BEER-WARE LICENSE" (Revision 42):
-// Adapted from af3/src/{flash90_4x4_tu.cu, flash90_kern.cuh} & af2/src/msa_attn90_tu.cu
+// Adapted from af3/src/{flash90_4x4_8_tu.cu, flash90_4x4_16_tu.cu, flash90_kern.cuh} & af2/src/msa_attn90_tu.cu
 // in localfold/colabfold-challenge. As long as you retain this notice you can do
 // whatever you want with this stuff. If we meet some day, and you think this
 // stuff is worth it, you can buy the original authors a beer in return.
@@ -64,7 +64,7 @@ struct ColFlashE8PackParams {
   const uint8_t* colPack;  // [L * 8, itemBytes]
   unsigned* pvOvf;
   float outScale;          // E8_OUT_SCALE (= 16.f)
-  float invSG;             // 1.f / 16.f
+  float invSG;             // 1.f / 255.f (G8) or 1.f / 16.f (E4M3 when LF_AF2_COLPACK_G8=0)
   int L, N, KT, items;
   int secBytes;            // KT * 2048
   int vtSecBytes;          // KT * 2560
@@ -76,7 +76,7 @@ struct ColQkvgF16PackParams {
   CUtensorMap tm_w;        // W K-major half [1024 n][256 k]: box {64, 128, 1}, SW128B
   const float* gb;         // [256] gate bias
   uint8_t* qkvPack;        // [L * 8, 3 * KT * 4096]
-  uint8_t* gPack;          // [L * 8, KT * 4096]
+  uint8_t* gPack;          // [L * 8, gSecBytes]
   unsigned* pvOvf;
   float sQ, sV;            // sQ = scale * LOG2E, sV = 2^-5
   int L, N, KT, kGroups, totalTiles;

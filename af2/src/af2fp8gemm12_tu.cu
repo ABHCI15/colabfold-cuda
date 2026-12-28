@@ -92,7 +92,7 @@ af2Fp8Gemm12K(const uint8_t* A, const uint8_t* B, OT* C,
   const int wm = warp / WN, wn = warp % WN;
   const int batch = (int)blockIdx.z;
 
-  // L2 CTA swizzle over flattened gridIdx.x = [0, numM * numN)
+  // L2 CTA swizzle over flattened blockIdx.x = [0, numM * numN)
   const int numM = (M + BM - 1) / BM;
   const int numN = (N + BN - 1) / BN;
   const int lin = (int)blockIdx.x;

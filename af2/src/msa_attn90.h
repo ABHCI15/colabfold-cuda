@@ -1,5 +1,5 @@
 // msa_attn90.h - Hopper (sm_90a) Main MSA Attention kernels for AlphaFold 2 (Track A2/A3 v2):
-//   1. msaQkvgE8:      Full-rate 1979 TFLOP/s (.f16 accum, double-buffered WGMMA/epilogue overlap)
+//   1. msaQkvgE8:      Full-rate 1979 TFLOP/s (.f16 accum, 4-slot TMA weight pipeline)
 //                      fused LN(msa)+qkvg -> Q8/K8/V16/G8 (RowAttn --fp8) & xn8 -> Q8/K8/V8/G8 (ColAttn --fp8).
 //   2. outLn90E8:      Full-rate 1979 TFLOP/s (.f16 accum) double-buffered E4M3 O * W8 + residual + next LN
 //                      (with optional zero-cost [N,L]->[L,N] xn transpose).
@@ -37,7 +37,7 @@ constexpr float W8_HACC_TGT = 1.f;  // max(|W8|) <= 1.f (6 normal E4M3 exps) -> 
 
 struct QkvgE8Params {
   CUtensorMap tm_x;         // xn8 [rows][256] e4m3 (used when !DO_LN)
-  CUtensorMap tm_w;         // W [1024 n][256 k] e4m3 (max <= 4.f), 128B swizzle
+  CUtensorMap tm_w;         // W [1024 n][256 k] e4m3 (max <= 1.f), 128B swizzle
   const __nv_bfloat16* msa; // [rows][256] bf16 (used when DO_LN)
   const float* lnS;
   const float* lnO;
@@ -66,7 +66,7 @@ struct QkvgE8PackParams {
 
 struct OutLnE8Params {
   CUtensorMap tm_o;         // O e4m3 [rows][256], 128B swizzle
-  CUtensorMap tm_w;         // W e4m3 [256 n][256 k] (max <= 4.f), 128B swizzle
+  CUtensorMap tm_w;         // W e4m3 [256 n][256 k] (max <= 1.f), 128B swizzle
   const float* bias;
   __nv_bfloat16* msa;
   const float* lnS;
@@ -76,7 +76,7 @@ struct OutLnE8Params {
   float outScale;           // w.inv / OUT_E8_SCALE
   long long rows;
   int tiles;
-  int N, L;                 // used when TRANSPOSE_XN = true
+  int N, L;                 // used when TRANS_MODE != 0
   int full, units;          // tiles in whole rounds, 64-row units in all (set by the launcher)
 };
 
@@ -85,10 +85,10 @@ struct ColFlashParams {
   CUtensorMap mk;           // K: F16 {1024, N, L} SW64 or E8 {1024, N, L} SW32
   CUtensorMap mv;           // V: F16 {1024, N, L} SW64 or E8 {1024, N, L} NONE
   const void* qkvg;         // base pointer for direct gate loads
-  void* out;                // BF16 [N][L][256] (F16) or E8 [N][L][256] (E8)
+  void* out;                // BF16 [L][N][256] (F16) or E8 [L][N][256] (E8)
   unsigned* pvOvf;          // overflow sentinel
   float scoreScale;         // scale * LOG2E (F16) or scale * LOG2E / (COL_SQ * COL_SK) (E8)
-  float outScale;           // 1.f / vScale (F16) or OUT_E8_SCALE / (256.f * COL_SV) (E8)
+  float outScale;           // 1.f / vScale (F16) or OUT_E8_SCALE / (8.f * COL_SV) (E8)
   float invSG;              // 1.f / COL_SG (E8)
   int L, N, heads;
   int qGroups, kTiles, items;

@@ -1,4 +1,4 @@
-// The structure module and the confidence heads - af3-any-model's AF2 (alphafold3/af2/model/folding.py:
+// The structure module - af3-any-model's AF2 (alphafold3/af2/model/folding.py:
 // generate_monomer_rigids, FoldIteration, InvariantPointAttention, MultiRigidSidechain; all_atom.py),
 // float32. A rigid is 12 floats: the rotation row-major (xx xy xz yx yy yz zx zy zz), then the
 // translation.
@@ -29,7 +29,7 @@ __global__ void identityRigidK(float* r, int L) {
   for (int k = 0; k < 12; ++k) x[k] = 0;
   x[0] = x[4] = x[8] = 1;
 }
-// IPA logits -> attention weights, a warp a (query, head): logits[q, k, h] then softmax over k
+// IPA logits -> attention weights, a warp a (query, head): logits[q, h, k] then softmax over k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __global__ void __launch_bounds__(256, 3)
 #else
@@ -228,7 +228,7 @@ __global__ void ipaOutputsK(const float* attn, const float* vs, const float* vp,
     f[base + 2 * Hh * Pv + idx] = loc[2];
     f[base + 3 * Hh * Pv + idx] = sqrtf(fmaxf(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f));
   }
-  for (int c = threadIdx.x; act2d && c < C2; c += blockDim.x) {     // (no act2d: ipaPairOutputsK writes it)
+  for (int c = threadIdx.x; act2d && c < C2; c += blockDim.x) {     // (no act2d: ipaPairTermK or ipaPairOutputsK writes it)
     float s = 0;
     for (int k = 0; k < L; ++k) s += a[k] * act2d[((size_t)q * L + k) * C2 + c];
     f[Hh * Cs + 4 * Hh * Pv + h * C2 + c] = s;
