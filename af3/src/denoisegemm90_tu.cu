@@ -28,8 +28,16 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 
 #include "denoisegemm90.cuh"
 #include "zy8out90.cuh"
+#include "aggproj90.h"
 
 namespace dgemm90 {
+
+#if LF_AGG_PROJ90
+void tu_runAggProj(const half* x, const half* wPerm, half* out, int rows, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  zy8::launchQkv16<3, 256, 2, false, 128, 768>(x, wPerm, out, rows);
+}
+#endif
 
 void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, cudaStream_t stream) {
   gStream = stream;
