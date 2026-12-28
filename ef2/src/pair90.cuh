@@ -808,7 +808,7 @@ constexpr int G_OUT = 2048;                                     // a consumer wa
 constexpr int G_SMEM = 2 * 64 * CZ * 2 + BMT * CZ * 2 + G_NSLOT * G_SLOT + 8 * G_OUT + 4 * CZ * 4 + 256;   // (18 barriers: 144 bytes)
 static_assert(G_SMEM <= 232448, "gated output kernel shared memory");
 struct GParams { CUtensorMap tm_x, tm_z, tm_w, tm_o, tm_w8; const float *gi, *bi, *go, *bo; void* pair; int nr, nc, tiles_j, num_tiles; float eps, epsX;
-                 const __nv_bfloat16* dst; float invG, invP, cnScale; };   // (triin90.cuh's grid(); dst: the residual's own pair where it is not the one read - chai-1's parallel updates)
+                 const __nv_bfloat16* dst; float invG, invP, cnScale; float* amax = nullptr; };   // (triin90.cuh's grid(); dst: the residual's own pair where it is not the one read - chai-1's parallel updates)
 #if LF_TRI90
 template <int OFF, int SD = 1>
 T90_DEVI void mma32r(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -915,6 +915,22 @@ struct GResidualParams : GParams {
   CUtensorMap tm_r;
 };
 
+#if LF_TRI90
+T90_DEVI void accumBf16AbsMax(const uint32_t (&fa)[KS][4], float& mx) {
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      mx = fmaxf(mx, fmaxf(fabsf(bflo(fa[ks][m])), fabsf(bfhi(fa[ks][m]))));
+    }
+  }
+}
+T90_DEVI void reduceAmaxWarp(float mx, float* dst) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  if ((threadIdx.x & 31) == 0 && mx > 0.f) atomicMax(reinterpret_cast<int*>(dst), __float_as_int(mx));
+}
+#endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p) {
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
@@ -1018,6 +1034,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   const int rho0 = 64 * cw + 16 * wiw, rowA = rho0 + g, rowB = rowA + 8;
   uint8_t* ob0 = sO + (warp - 4) * (O_SLOTS * G_OUT);
   uint32_t w = 0;
+  float amax = 0.f;
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     int i0, j0;
@@ -1089,6 +1106,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
+      if (p.amax) accumBf16AbsMax(fxTmp, amax);
       ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps, p.cnScale);
     } else {
 #pragma unroll
@@ -1186,6 +1204,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ex[ks]);
     }
   }
+  if constexpr (E8P && !P8) { if (p.amax) reduceAmaxWarp(amax, p.amax); }
   if (lane == 0) tma_wait_all();
 #else
   if (threadIdx.x == 0) __trap();
@@ -1375,7 +1394,7 @@ inline int outputMode(int L) {
 #endif
   return 1;
 }
-inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f) {
+inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f, float* amax = nullptr) {
   if (dst == pair) dst = nullptr;
   const int e8 = outputMode(L);
   const TriOutW& tw = getTriOutW(Tn, e8 != 0);
@@ -1416,6 +1435,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   if (e8) {
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (cnScale * tw.sp); p.cnScale = cnScale;
+    if (e8 == 3) p.amax = amax;
     // 193-207 rows on H100 PCIe: pack the last 16 columns into 8x16 tiles (392 -> 319 tiles = 3 waves).
     // Above 207 the unswizzled 32B prod reads cost more than the saved wave in memory-bound triOutG90K.
     if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
@@ -2739,6 +2759,7 @@ struct FParams {
   int nr, nc, tiles_j, num_tiles;
   float eps, epsX, invG, invP, inv1, inv2, cnScale, swScale;
   int half0;                              // tileAt's (triin90.cuh)
+  float* amax = nullptr;
 };
 struct FTailParams : FParams {
   CUtensorMap tm_tx, tm_tz, tm_to;
@@ -3019,6 +3040,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   uint32_t p1c = 0, w1c = 0, w2c = 0;
   const bool idle = cw && p.half0 && nIter && (int)blockIdx.x + (nIter - 1) * (int)gridDim.x >= p.half0;      // (a last tile that is warpgroup 0's alone)
   const int mine = nIter - (idle ? 1 : 0);
+  float amax = 0.f;
   for (int t = 0; t < mine; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     bool isTail = false, isEdge = false;
@@ -3058,6 +3080,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const uint32_t offset = isEdge ? (uint32_t)(ch & 63) * 128u + col : swz128((uint32_t)(ch & 63), col);
           ldsm_x4_t(fxTmp[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
         }
+        if (p.amax) accumBf16AbsMax(fxTmp, amax);
         ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps, p.cnScale);
       } else {
 #pragma unroll
@@ -3364,6 +3387,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       }
     }
   }
+  if constexpr (E8P && !P8) { if (p.amax) reduceAmaxWarp(amax, p.amax); }
   if constexpr (WIDE64) if (idle) {
     if (mine > 0 && elect) { tma_wait_read0(); mbar_arrive(m2Done); }
 #pragma unroll 1
@@ -3390,7 +3414,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
 }
 
-inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f) {
+inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f, float* amax = nullptr) {
   const int e8 = outputMode(L);
   const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && (e8 == 1 || e8 == 3) && PAIR16 && fp8TriHopper() && use(L))) return false;
@@ -3426,6 +3450,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     p.gt = TRI90_F(TransN + "inputLayerNormScale"); p.bt = TRI90_F(TransN + "inputLayerNormOffset");
     p.nr = (int)gd.nr; p.nc = (int)gd.nc;
     p.eps = 1e-5f; p.epsX = 1e-5f; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (cnScale * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (swScale * tw.s2); p.cnScale = cnScale; p.swScale = swScale;
+    if (e8p) p.amax = amax;
   };
   if (useEdge) {
     FEdgeParams p{};

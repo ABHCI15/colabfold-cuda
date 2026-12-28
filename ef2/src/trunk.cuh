@@ -370,9 +370,8 @@ inline bool triangle8(float* pair, const float* mask, int L, int C, const std::s
   const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
   __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", plane16 * C);
   triContractTN(t.Lp, plane16, C, 1.f, x, y, prod, true);
-  if (amaxP) bf16AbsMaxK<<<256, 256, 0, STREAM>>>(prod, plane16 * C, amaxP);
-  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse, cns, sws)) return true;
-  tri90::triOutGated(prod, pair, L, t.Lp, Tn, nullptr, nullptr, cns);
+  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse, cns, sws, amaxP)) return true;
+  tri90::triOutGated(prod, pair, L, t.Lp, Tn, nullptr, nullptr, cns, amaxP);
   return false;
 }
 template <class TA, class TP>
