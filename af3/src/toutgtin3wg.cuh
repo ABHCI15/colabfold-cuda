@@ -452,7 +452,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
         uint32_t pA[4], pB[4];
         auto maskBf = [&](uint32_t u) -> uint32_t {
-          if constexpr (HACC) return p.bfMask == 0xffffffffu ? u : bytes16::roundPlaneBF16x2(u);
+          if constexpr (HACC) return p.bfMask == 0xffffffffu ? u : ((u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask);
           else return u;                      // (the rounding and the f16 sums both come with --approx)
         };
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {

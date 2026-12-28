@@ -3,27 +3,20 @@
 namespace bytes16 {
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
 
-// Round magnitudes independently. A signed packed add can turn a NaN (0x7fff)
-// into -0 or carry from 0xffff into the other lane. Preserve the original bits
-// for nonfinite inputs and for finite values that would round to infinity.
-template <int Drop, uint32_t Inf>
-__device__ __forceinline__ uint32_t roundMagnitude16x2(uint32_t u) {
-  static_assert((Inf == 0x7c00u && (Drop == 4 || Drop == 5)) || (Inf == 0x7f80u && Drop == 2));
+// Round the two FP16 magnitudes independently. Adding to signed words could round
+// 0x7fff (NaN) to -0 or carry from 0xffff into its neighbor. Keep either lane
+// unchanged if its rounded magnitude would reach infinity, including 0x7bff.
+template <int Drop>
+__device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
+  static_assert(Drop == 4 || Drop == 5);
   constexpr uint32_t one = 0x00010001u, sign = 0x80008000u;
   constexpr uint32_t bias = ((1u << (Drop - 1)) - 1u) * one;
   constexpr uint32_t mask = ~(((1u << Drop) - 1u) * one);
   const uint32_t r = (u & ~sign) + bias + ((u >> Drop) & one);
-  // Each half of r is at most 0x800f. The bias below sets bit 15 iff r >= Inf.
-  const uint32_t ok = ~(r + (0x8000u - Inf) * one) & sign;
+  // Each half of r is at most 0x800f. Adding 0x400 marks r >= 0x7c00 in bit 15.
+  const uint32_t ok = ~(r + 0x04000400u) & sign;
   const uint32_t change = ok - (ok >> 15);  // 0x7fff for a finite result, 0 otherwise
   return (u & ~change) | (r & change & mask);
-}
-template <int Drop>
-__device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
-  return roundMagnitude16x2<Drop, 0x7c00u>(u);
-}
-__device__ __forceinline__ uint32_t roundPlaneBF16x2(uint32_t u) {
-  return roundMagnitude16x2<2, 0x7f80u>(u);
 }
 }  // namespace bytes16
 
