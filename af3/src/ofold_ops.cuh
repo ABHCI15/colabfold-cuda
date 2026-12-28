@@ -521,7 +521,7 @@ inline bool gemmPreQuantI8(const int8_t* xI8, const float* xScale, const Wp& w, 
   return lin80::gemmPreQuantI8<float>(xI8, xScale, w.h, Y, rows, in, out, bias, beta, ldy);
 }
 #endif
-#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8
+#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_LIN80
 // Strided batched FP16-in / FP32-out GEMM with FP32 Tensor Core accumulation (s16816 on sm_80+, HMMA on sm_75+):
 // Row-major C[b] (m x n, ldc) = op(A[b]) * op(B[b]), where op(X) = X^T if trans else X
 inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k, int batch, long long sA, long long sB,
