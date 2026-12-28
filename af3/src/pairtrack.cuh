@@ -2559,7 +2559,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (glu90::tryFusedWide16(reinterpret_cast<const B16*>(pairRow(x, 0, C)), reinterpret_cast<B16*>(pairRow(into(x), 0, C)), rows, C, I, pre)) return;
     static const bool useDown = false;
     const bool reuse = fp8Asked90() && last16;
-    const size_t rowsPer = reuse ? lastChunk(128) : std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
+    // On short-of-room paths keep both temporary matrices within the per-buffer budget.
+    // A narrowing transition can have more columns in tr.x16 than in tr.gatedbf.
+    const int width = SCRATCH_DIRECT ? std::max(C, I) : I;
+    const size_t rowsPer = reuse ? lastChunk(128) : std::max<size_t>(128, ((size_t)1 << 29) / width / 128 * 128);
     const size_t chunk = std::min(rowsPer, rows);
     half* x16 = scratch<half>(reuse ? "tr.x8" : "tr.x16", chunk * C);
     if (useDown) {

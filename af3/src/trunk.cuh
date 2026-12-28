@@ -556,6 +556,9 @@ constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_
 // and un-uploaded input model.bin (including template.<k>.*) is added via M.pendingInputBytes().
 // Keep !stays16 (--f32), non-chunked, and unfused paths on the conservative stock constants above.
 constexpr double PROTENIX2_STAY16_FIT_TIMES = 1.22, MOL1_STAY16_FIT_TIMES = 1.25;
+// Measured with the 448-channel 16-bit pair on A100 and H100. The short-of-room Hopper
+// transition bounds both its 448-channel input and its narrower output (pairtrack.cuh).
+constexpr double MOL1_AH16_FIT_TIMES = 1.22;
 #endif
 // 🔴 ...AND THE WEIGHT CACHES THE FOLD MAKES AFTER IT IS ASKED: the modules build their half, bf16 and fused copies of
 // the weights on first use, so they are not yet held when the check measures free memory - the same bytes at every
@@ -591,7 +594,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const bool mixer = M.flag("trunk.dialect.pairMixer");      // (Mol-1 sets protenixScores too: the mixer is asked first)
   const bool protenix16 = stays16 && tmplChunked && M.flag("trunk.dialect.protenixScores") && !mixer;
   const bool mol116 = stays16 && tmplChunked && mixer && blockedFused(n, C);
+  const bool mol1AH16 = mol116 && C == 448 && (ccOf() == 80 || (hopperKernels() && !fp8Asked90()));
   const double famPair = protenix16 ? PROTENIX2_STAY16_FIT_TIMES
+                       : mol1AH16 ? MOL1_AH16_FIT_TIMES
                        : mol116 ? MOL1_STAY16_FIT_TIMES
                        : familyFitTimes();
   const double famTok = (protenix16 || mol116) ? 1.0 : famPair;
