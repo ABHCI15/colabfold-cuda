@@ -101,6 +101,7 @@ static void setSmemOnce4(K kernel, bool& ready, size_t bytes) {
 
 struct BalSched {
   int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0, kvFirst = 1;
+  uint32_t* ticket = nullptr;   // (GENIE: when set, the 8-bit 4x4 kernel claims flat items by atomic ticket)
 #if LF_FL_FASTDIV
   uint32_t mL = 0, sL = 0, mD = 0, sD = 0, mH8 = 0, sH8 = 0, mQ = 0, sQ = 0, mT = 0, sT = 0;
 #endif
