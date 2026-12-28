@@ -200,6 +200,14 @@ inline LF_TLS const uint8_t* KV16_BUF = nullptr;
 inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
 inline LF_TLS float V_SHIFT = 0.f;
+inline LF_TLS const float* V_CORR = nullptr;
+#ifndef LF_VSMOOTH_V8T
+#define LF_VSMOOTH_V8T 1
+#endif
+static inline bool vsmoothV8tOn() {
+  static const bool on = LF_VSMOOTH_V8T && (!getenv("AF3_VSMOOTH_V8T") || atoi(getenv("AF3_VSMOOTH_V8T")) != 0);
+  return on;
+}
 inline LF_TLS bool Q_PACKED = false;
 inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
@@ -233,7 +241,7 @@ static inline bool kv16PackWillConsume(int n, int heads, int D) {
 }
 static inline bool pv8tWillConsume(int n, int heads, int D) {
   if (PV8T_REFUSED) return false;
-  const bool ap = pv8ApproxOn();
+  const bool ap = pv8ApproxOn() || vsmoothV8tOn();
   if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
   const int minN = fl8_4x4_400On() ? 385 : 577;
   if (D != 32 || heads != 4 || n < minN || n > 2048) return false;
@@ -1476,9 +1484,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const uint8_t* kv16Buf = KV16_BUF; const int kv16L = KV16_L, kv16T = KV16_T;
   const bool biasT = BIAS_T;
   const float vShift = V_SHIFT;
+  const float* vCorr = V_CORR;
   const bool qPacked = Q_PACKED;
   const bool qBytes = Q_BYTES;
-  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; Q_PACKED = false; Q_BYTES = false;
+  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; V_CORR = nullptr; Q_PACKED = false; Q_BYTES = false;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -2003,6 +2012,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                       p.pv8tPack = true;
                       p.biasT = biasT;
                       p.vShift = vShift;
+                      p.vCorr = vCorr;
                     } else if (!v8tPack) {
                       p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf + at * (size_t)v8tT * 8192u,
                                      { 64, (uint64_t)v8tT * 128, (uint64_t)r }, { 64, (uint64_t)v8tT * 8192 },

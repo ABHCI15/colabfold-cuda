@@ -1091,7 +1091,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   // if one of them still wants the two-producer form this wants a gate rather than this default.
   static const int fl8_3w = 0;
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
-  const bool useV8t = useApprox && p.pv8t;
+  const bool useV8t = (useApprox || (p.vCorr != nullptr && fl192s && p.outSc >= 16.f)) && p.pv8t;
   const bool useV8tPack = useV8t && p.pv8tPack;
   if (gatherE8 && !useV8tPack) { fprintf(stderr, "flash90_4x4: gatherE8 requires V8T_M == 2\n"); exit(1); }
   const int grid = std::min(p.items, sms);
@@ -1113,7 +1113,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && (LAST == 32) && ((qt1 & 3) == 1) && qt1 >= 9 && (useV8tPack || !useApprox);
   const bool usePair8Shape = (fl8Pair8 > 0) && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && useV8tPack && (useQwg8 || p.gate8 || fl8Pair8 >= 2 || qt1 == 10 || p8Rem1);
-  const bool usePair8_8d = usePair8Shape && !useApprox && (qt1 >= 14 || p8Rem1 || ((LF_FL_PAIR8_R1 != 0) && qt1 >= 10));
+  const bool usePair8_8d = usePair8Shape && !useApprox && !useV8t && (qt1 >= 14 || p8Rem1 || ((LF_FL_PAIR8_R1 != 0) && qt1 >= 10));
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = (usePair8 || usePair8_8d) ? std::min(totalItemsP8, sms) : grid;
