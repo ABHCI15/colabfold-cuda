@@ -511,7 +511,7 @@ static_assert(sizeof(CUtensorMap) == 128 &&
 constexpr int flFz(int ef) { const int r = ef % 200; return (r == 24 || r == 26 || r == 28 || r == 30) ? ef + 100 : ef; }
 inline int flFzMode() { static const int v = getenv("AF3_FL_FZ") ? atoi(getenv("AF3_FL_FZ")) : 3; return v; }
 inline bool flFrozen16(const Params& p, bool stream) {   // (stream: 4x3 / 4x4, which also read kvf and bHint)
-  return (flFzMode() & 1) && p.use195 && !p.use246 && p.qPre && (!stream || (p.kvf == 0 && p.bHint == 1));
+  return (flFzMode() & 1) && p.use195 && !p.use246 && p.qPre && (!stream || (p.kvf == 0 && p.bHint == 1 && p.q8_16 && p.out8 && !p.qBias));
 }
 inline bool flFrozen8(const Params& p, int last) {
   return (flFzMode() & 2) && p.use195 && !p.use246 && p.kvf == 1 && p.k8t && p.kv8p && !p.bHint && p.out8 && (last <= 32 || (p.qHint == 1 && p.qOrd == 1));
@@ -4787,6 +4787,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   constexpr bool BT  = (((EXPF % 400) / 200) != 0);
   constexpr int EF_RAW = EXPF % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  // (#1230) q8_16, out8 and no qBias are literals too in a frozen instance (flFrozen16 tests them)
+  constexpr bool FZO = FZ;
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
   constexpr bool P6 = (EXP_FMA == 28);
@@ -4881,8 +4883,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-        const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
-        const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+        const uint32_t qOff = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : 0u;
+        const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
         barExpect(qFull, isPair ? (2u * qB) : (3u * qB));
         tma3(qDst + qOff,          &p.mq8, qFull, qC0, q0,      qR0);
         tma3(qDst + Q_TILE + qOff, &p.mq8, qFull, qC0, q0 + BQ, qR0);
@@ -4965,13 +4967,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float2 f = __half22float2(asH2(u4[j]));
-          if (p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
+          if (FZO ? false : p.qBias != nullptr) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
           u4[j] = asU32(__floats2half2_rn(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (p.q8_16) {
+    if ((FZO ? true : p.q8_16)) {
       auto loadQ8Row3 = [&](uint2 (&e)[2], uint32_t tileBase, int rowInTile) __attribute__((always_inline)) {
         const uint8_t* src = smem + tileBase + 8192u + (uint32_t)rowInTile * 2048u;
 #pragma unroll
@@ -5034,7 +5036,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        if (p.out8) {
+        if (FZO ? true : p.out8) {
           uint16_t b[4];
 #pragma unroll
           for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
@@ -5574,6 +5576,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   constexpr bool Q6_OPT = (EXPF >= 200);
   constexpr int EF_RAW = EXPF % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  // (#1230) q8_16, out8 and no qBias are literals too in a frozen instance (flFrozen16 tests them);
+  // not in <48, no ROW_HEADS>: there ptxas would serialise the products (C7512, 52 waits -> 161)
+  constexpr bool FZO = FZ && !(LAST == 48 && !ROW_HEADS);
 #if LF_FL90
   static_assert(!HPAIR || (ROW_HEADS && !SPLIT && (EXP_FMA == 24 || EXP_FMA == 28)), "HPAIR: the plain row-major EF24 body only");
   constexpr bool P6 = (EXP_FMA == 28 || EXP_FMA == 30);
@@ -5806,8 +5811,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         } else if (pt == 64) {
           int q0, row0, h; bool isPair;
           const uint32_t qDst = su(smem) + O_Q;
-          const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
-          const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+          const uint32_t qOff = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : 0u;
+          const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
           if constexpr (Q6) {
             auto loLoad = [&](int k, int q0, int row0, int h) {   // (tiles 0 / 1 of item k into bank k & 1)
               const int b = k & 1;
@@ -5858,8 +5863,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
-      const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
-      const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+      const uint32_t qOff = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : 0u;
+      const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -5993,13 +5998,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float2 f = __half22float2(asH2(u4[j]));
-          if (p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
+          if (FZO ? false : p.qBias != nullptr) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
           u4[j] = asU32(__floats2half2_rn(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (p.q8_16) {
+    if ((FZO ? true : p.q8_16)) {
       auto loadQ8Row4 = [&](uint2 (&e)[2], uint32_t tileBase, int rowInTile) __attribute__((always_inline)) {
         const uint8_t* src = smem + tileBase + 8192u + (uint32_t)rowInTile * 2048u;
 #pragma unroll
@@ -6090,7 +6095,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        if (p.out8) {
+        if (FZO ? true : p.out8) {
           uint16_t b[4];
 #pragma unroll
           for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
