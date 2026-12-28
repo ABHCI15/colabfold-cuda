@@ -247,7 +247,7 @@ __global__ void combineK(float* out, const float* Y, const int* posSlot, const f
 
 #if LF_OFOLD_MOE80
 // ---------------------------------------------------------------- sm_80+ Adaptive mma.sync.m16n8k16 MoE Crusher
-// Opt-in (-DLF_OFOLD_MOE80=1):
+// On by default (--define=LF_OFOLD_MOE80=0: off):
 //  1. Warp-coalesced router (route80K) + tail-zeroing scan (scan80K) + SMEM-histogram assign (assign80K):
 //     eliminates 256B-strided logits loads, double expf, 64-element register arrays, slotPos memset, and global atomic contention.
 //  2. Pre-converted FP16 activation buffer (toHalfMaskK) shared by shared_expert + groupedUp80K, plus swigluToHalfK

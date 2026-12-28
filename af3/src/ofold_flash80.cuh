@@ -16,7 +16,7 @@
 //     loads, 32-bit ballot key-mask cache when mQ == 0, warp-uniform rescale skip, branchless
 //     mSafe exp2f, overlapped V ldmatrix prefetch, exact FP32 online softmax + P*V accumulation,
 //     and strict NaN/Inf propagation.
-//   - Compile-time opt-in guard: -DLF_OFOLD_FLASH80=0 (default OFF) compiles out completely.
+//   - On by default; --define=LF_OFOLD_FLASH80=0 compiles it out completely.
 //   - sm_75 portability: all sm_80 PTX guarded by __CUDA_ARCH__ >= 800 + host ptxVersion >= 80 probe.
 #pragma once
 
