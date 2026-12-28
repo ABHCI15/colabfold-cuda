@@ -68,9 +68,10 @@ static std::vector<double> cpuRef(const std::vector<__nv_bfloat16>& x,
   return out;
 }
 
-static bool testCase(const char* name, int I, bool inPlace) {
+// Each row is held to its own limit (one bad row of 257 hides in the mean), and the 64 rows after the last must stay as they were.
+static bool testRows(const char* name, int I, bool inPlace, size_t rows) {
   constexpr int C = 256;
-  constexpr size_t rows = 257;  // non-multiple of BM=64
+  constexpr size_t GUARD = 64;
   std::mt19937 rng(inPlace ? 42 + I : 99 + I);
   std::normal_distribution<float> dist(0.f, 0.6f);
 
@@ -93,8 +94,8 @@ static bool testCase(const char* name, int I, bool inPlace) {
   uint4* sf1 = nullptr; uint32_t* sf2 = nullptr;
   unsigned* dovf = nullptr;
 
-  CK(cudaMalloc(&dx, rows * C * 2));
-  CK(cudaMalloc(&ddst, rows * C * 2));
+  CK(cudaMalloc(&dx, (rows + GUARD) * C * 2)); CK(cudaMemset(dx, 0x3c, (rows + GUARD) * C * 2));
+  CK(cudaMalloc(&ddst, (rows + GUARD) * C * 2)); CK(cudaMemset(ddst, 0x3c, (rows + GUARD) * C * 2));
   CK(cudaMalloc(&dS, C * 4)); CK(cudaMalloc(&dO, C * 4));
   CK(cudaMalloc(&dW1, (size_t)C * 2 * I * 2)); CK(cudaMalloc(&dW2, (size_t)I * C * 2));
   CK(cudaMalloc(&w1_8, mx8w12::w1Bytes1P(C, I)));
@@ -121,12 +122,29 @@ static bool testCase(const char* name, int I, bool inPlace) {
   CK(cudaMemcpy(got.data(), dstPtr, rows * C * 2, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(&ovf, dovf, sizeof(unsigned), cudaMemcpyDeviceToHost));
   const double err = relRmsBf16(got, ref);
-  const bool ok = launched && ovf == 0 && err < 0.08;
-  printf("  %-26s (I=%4d, %s): relRMS=%.4e ovf=%u  %s\n", name, I, inPlace ? "in-place " : "out-place", err, ovf, ok ? "PASS" : "FAIL");
+  double worst = 0; size_t at = 0;
+  for (size_t q = 0; q < rows; ++q) {
+    const std::vector<__nv_bfloat16> g(got.begin() + q * C, got.begin() + (q + 1) * C);
+    const decltype(ref) f(ref.begin() + q * C, ref.begin() + (q + 1) * C);
+    const double e = relRmsBf16(g, f);
+    if (!(e <= worst)) { worst = e; at = q; }
+  }
+  std::vector<unsigned char> after(GUARD * C * 2);
+  CK(cudaMemcpy(after.data(), dstPtr + rows * C, after.size(), cudaMemcpyDeviceToHost));
+  bool clean = true;
+  for (unsigned char b : after) clean = clean && b == 0x3c;
+  const bool ok = launched && ovf == 0 && err < 0.03 && worst < 0.05 && clean;
+  printf("  %-26s (I=%4d, %s): rows %zu relRMS=%.4e, worst row %zu %.4e, rows after %s, ovf=%u  %s\n", name, I, inPlace ? "in-place " : "out-place", rows, err, at, worst, clean ? "kept" : "WRITTEN", ovf, ok ? "PASS" : "FAIL");
 
   CK(cudaFree(dx)); CK(cudaFree(ddst)); CK(cudaFree(dS)); CK(cudaFree(dO));
   CK(cudaFree(dW1)); CK(cudaFree(dW2)); CK(cudaFree(w1_8)); CK(cudaFree(sf1));
   CK(cudaFree(w2_8)); CK(cudaFree(sf2)); CK(cudaFree(dovf));
+  return ok;
+}
+
+static bool testCase(const char* name, int I, bool inPlace) {
+  bool ok = true;
+  for (size_t rows : {size_t(257), size_t(320), size_t(383)}) ok = testRows(name, I, inPlace, rows) && ok;      // (last block: 1, 64 and 63 rows)
   return ok;
 }
 
