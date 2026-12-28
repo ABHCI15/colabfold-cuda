@@ -1220,14 +1220,16 @@ static int foldMain(int argc, char** argv) {
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
     // The structure frames follow the first seed. Later trunks would replace its maps under the same names.
-    const bool tapContacts = gi == 0 && !framesDir.empty() && M.has("batch.contactClasses");
-    struct ContactTapGuard {
+    const bool tapFrames = gi == 0 && !framesDir.empty();
+    const bool tapContacts = tapFrames && !loadEmbeddings && M.has("batch.contactClasses");
+    if (tapFrames) TAP().dropped = 0;
+    struct FrameTapGuard {
       bool active = false;
-      ~ContactTapGuard() noexcept {
+      ~FrameTapGuard() noexcept {
         if (!active) return;
-        try { TAP().drain(); } catch (...) {}
+        try { TAP().shrink(); } catch (...) {}
       }
-    } contactTapGuard{tapContacts};
+    } frameTapGuard{tapFrames};
     // chai-1 counts its recycles as TOTAL passes (chai-lab's num_trunk_recycles, af3-any-model's num_trunk_passes),
     // where AlphaFold 3's are passes after the first: the page's 3 is chai-lab's own default of 3 passes
     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
@@ -1740,7 +1742,7 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    if (!framesDir.empty() && c0 == 0 && gi == 0) {          // (the first seed's first batch's first sample)
+    if (tapFrames && c0 == 0) {          // (the first seed's first batch's first sample)
       TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
       frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr,
                    (size_t)t.n * dense);
@@ -2226,7 +2228,7 @@ static int foldMain(int argc, char** argv) {
       }
     }
     trunkMs += ms(f0, f1);
-    if (contactTapGuard.active) { contactTapGuard.active = false; TAP().drain(); }   // (a contact map not written is this job's error)
+    if (frameTapGuard.active) { frameTapGuard.active = false; TAP().shrink(); }   // (a failed write belongs to this job)
     if (lastGroup && !pvOverflow && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);

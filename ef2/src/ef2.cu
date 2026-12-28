@@ -618,7 +618,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   std::vector<float> contacts;
   struct ContactTapGuard {                       // (from the contact map's offer to the drain after the sampler, a failure included)
     bool active = false;
-    ~ContactTapGuard() noexcept { if (active) try { TAP().drain(); } catch (...) {} }
+    ~ContactTapGuard() noexcept { if (active) try { TAP().shrink(); } catch (...) {} }
   } contactTapGuard{!FRAMES_DIR.empty() && !warm};
   // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
   const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
@@ -818,7 +818,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (profile) samplerTrace.stop(40);
   FRAME_HOOK = nullptr;
   frameGuard.active = contactTapGuard.active = false;
-  if (!FRAMES_DIR.empty()) TAP().drain();
+  if (!FRAMES_DIR.empty() && !warm) TAP().shrink();
   mem("sampler");
   freeDenoiser(dn); dnGuard.owned = false; if (tight) releaseScratch();
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through

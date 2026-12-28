@@ -48,7 +48,7 @@ int main() {
         closeOut(f, (dir / "no_such_subdir" / "out.pdb").string());
         return 0;
       }
-      if (input == "bad-tap") {
+      if (input == "bad-tap" || input == "bad-shrink") {
         float* dev = dalloc(16);
         struct Guard { float* p; ~Guard() { cudaFree(p); } } g{dev};
         TAP().reserve(2, 64);
@@ -57,10 +57,17 @@ int main() {
           closeOut(f, (dir / "no_such_subdir" / "frame.pdb").string());
         });
         assert(ok);
-        TAP().drain();
+        if (input == "bad-shrink") TAP().shrink(0);
+        else TAP().drain();
         return 0;
       }
       if (input == "good-job") {
+        assert(TAP().slots.empty());  // the failed writer's slots were released
+        TAP().reserve(2, 64);
+        TAP().shrink(512);            // two slots rounded to 256 bytes each
+        assert(TAP().slots.size() == 2);
+        TAP().shrink(511);
+        assert(TAP().slots.empty());
         FILE* f = openOut((dir / "ok.txt").string(), "w");
         fprintf(f, "ok\n");
         closeOut(f, (dir / "ok.txt").string());
@@ -78,16 +85,19 @@ int main() {
   submitJob(dir, "02", "bad-tap\n");
   assert(waitDone(dir / "02.done") == "1");
 
-  // Job 3: normal job runs after both failures on the SAME resident server!
-  submitJob(dir, "03", "good-job\n");
-  assert(waitDone(dir / "03.done") == "0");
+  // The same failure during shrink still reaches this job, after releasing its slots.
+  submitJob(dir, "03", "bad-shrink\n");
+  assert(waitDone(dir / "03.done") == "1");
+
+  submitJob(dir, "04", "good-job\n");
+  assert(waitDone(dir / "04.done") == "0");
   assert(fs::exists(dir / "ok.txt"));
 
-  submitJob(dir, "04", "quit\n");
+  submitJob(dir, "05", "quit\n");
   srv.join();
 
-  assert(ran.size() == 3);
-  assert(ran[0] == "bad-out" && ran[1] == "bad-tap" && ran[2] == "good-job");
+  assert(ran.size() == 4);
+  assert(ran[0] == "bad-out" && ran[1] == "bad-tap" && ran[2] == "bad-shrink" && ran[3] == "good-job");
   fs::remove_all(dir, ec);
   std::printf("serve_job_failure_test: ok\n");
   return 0;

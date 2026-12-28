@@ -4043,17 +4043,22 @@ struct AsyncTap {
   // the slots given back when they hold more than `keep` bytes (after a fold, drained): a serve process must not carry
   // one large fold's taps - 0.75 GB device and pinned host after 3000 residues and 20 recycles - into every job after
   // it, and small ones are kept because pinning costs ~0.8 ms a MB to redo
-  void shrink(size_t keep) {
-    drain();
+  void shrink(size_t keep = (size_t)64 << 20) {
+    // The writer has stopped using the slots even if it failed. Release the
+    // large buffers before reporting its error to the serving thread.
+    std::exception_ptr err = waitForWrites();
     size_t held = 0; for (auto& sl : slots) held += sl.cap;
-    if (held <= keep) return;
-    for (auto& sl : slots) {
-      CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host)); CK(cudaEventDestroy(sl.ready)); CK(cudaEventDestroy(sl.copied));
+    if (held > keep) {
+      for (auto& sl : slots) {
+        CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host)); CK(cudaEventDestroy(sl.ready)); CK(cudaEventDestroy(sl.copied));
+      }
+      slots.clear();
     }
-    slots.clear();
+    propagateError(err);
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
-  void drain() {
+  void drain() { propagateError(waitForWrites()); }
+  std::exception_ptr waitForWrites() {
     std::exception_ptr err;
     {
       std::unique_lock<std::mutex> lock(mu);
@@ -4061,7 +4066,7 @@ struct AsyncTap {
       err = error;
       error = nullptr;
     }
-    propagateError(err);
+    return err;
   }
   void loop() {
     for (;;) {
