@@ -1243,6 +1243,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     return download(dX, all3);
   }
 #endif
+#if LF_PHYS_GUIDE
+  const auto pairwise = lf::force::readPairwise(atoms);
+#endif
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
@@ -1255,7 +1258,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
-#if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
+#if LF_PHYS_GUIDE
+    d = lf::force::guideContacts(d, atoms, step, steps, ns, pairwise.get());
+#elif LF_BOLTZ2_FORCE
     // (boltz2's forced contacts, where the job has any: on the estimate, before the step, as Boltz steers them)
     d = lf::force::guideContacts(d, atoms, step, steps, ns);
 #endif

@@ -38,6 +38,7 @@
 #pragma once
 #if LF_PHYS_GUIDE
 #include "pxproject.cuh"
+#include <memory>
 #if LF_FORCE_TRACE
 #include <chrono>
 #endif
@@ -462,25 +463,94 @@ inline const Conns& conns() {
   return held;
 }
 
+#if LF_PHYS_GUIDE
+inline bool pairwiseActive() {
+  return M.has("batch.pairwiseIndex") && guide().chiralProject;
+}
+
+struct Pairwise {
+  std::vector<lf::pxproject::PairBound> bounds;
+  lf::pxproject::Layout projection;
+};
+
+// Owned by one invocation of sample(). Reuse across its steps and samples, then
+// release on return or exception, including when the server keeps weights resident.
+inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
+  if (!pairwiseActive()) return {};
+  if (!vdwActive() || !M.has("batch.asymId") ||
+      M.len("batch.asymId") != (size_t)M.meta("batch.tokens"))
+    lfFailJob("pairwise distances require atom radii and chain assignments");
+  const Vdw& vd = vdw();
+  const Chirals& ch = chirals();
+  auto held = std::make_unique<Pairwise>();
+  const size_t count = M.len("batch.pairwiseIndex"), n = count / 2;
+  if (!n || count % 2) lfFailJob("pairwise distances require a [2,M] index");
+  for (const char* key : {"batch.pairwiseLower", "batch.pairwiseUpper",
+                          "batch.pairwiseIsBond", "batch.pairwiseIsAngle"})
+    if (!M.has(key) || M.len(key) != n)
+      lfFailJob(std::string("pairwise distances have missing or wrong-length ") + key);
+  const float* index = M.f("batch.pairwiseIndex");
+  const float* lo = M.f("batch.pairwiseLower");
+  const float* hi = M.f("batch.pairwiseUpper");
+  const float* bond = M.f("batch.pairwiseIsBond");
+  const float* angle = M.f("batch.pairwiseIsAngle");
+  auto slot = [&](float x) {
+    if (!(x >= 0.f && (double)x <= std::numeric_limits<int>::max()) || x != std::floor(x) ||
+        (size_t)x >= atoms || (size_t)x >= vd.radius.size() || !(vd.radius[(size_t)x] > 0.f) || !std::isfinite(vd.radius[(size_t)x]))
+      lfFailJob("pairwise distances require a live atom in each slot");
+    return (int)x;
+  };
+  held->bounds.reserve(n);
+  for (size_t k = 0; k < n; ++k) {
+    const int i = slot(index[k]), j = slot(index[n+k]);
+    if (i == j || !std::isfinite(lo[k]) || !std::isfinite(hi[k]) ||
+        (bond[k] != 0.f && bond[k] != 1.f) || (angle[k] != 0.f && angle[k] != 1.f))
+      lfFailJob("invalid pairwise distance row " + std::to_string(k));
+    // The export carries the component intervals. Protenix clamps them in the potential
+    // with an fp32 radius limit. Its three relative buffers are all zero in configs_base.
+    const float limit = 0.35f + 0.5f * (vd.radius[i] + vd.radius[j]);
+    held->bounds.push_back(lf::pxproject::pairBound(i, j, lo[k], hi[k], bond[k] != 0.f, angle[k] != 0.f, limit));
+  }
+  if (!held->projection.init(ch.q, (int)M.meta("batch.dense"), M.i("batch.asymId"),
+                            M.len("batch.asymId"), held->bounds))
+    lfFailJob("pairwise distances require a valid chain for each projected atom");
+  return held;
+}
+#endif
+
 // (whether the job has anything for guideContacts to do: the sampler's captured loop cannot stop for it)
-inline bool guided() { return active() || connActive() || chiralActive() || stereoActive() || vdwActive(); }
+inline bool guided() {
+#if LF_PHYS_GUIDE
+  if (pairwiseActive()) return true;
+#endif
+  return active() || connActive() || chiralActive() || stereoActive() || vdwActive();
+}
 
 // The denoised estimate with the forced contacts stepped toward their bound. A copy in scratch - `d` is the
 // denoiser's - or `d` itself where there is nothing to do.
+#if LF_PHYS_GUIDE
+inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns, const Pairwise* pw) {
+  const bool doPairs = pw != nullptr;
+#else
 inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns) {
+  constexpr bool doPairs = false;
+#endif
   const ModelGuidance& G = guide();
   const Pairs& p = pairs();
   const Conns& c = conns();
   const Chirals& ch = chirals();
   const Stereos& st = stereos();
   const Vdw& vd = vdw();
+#if LF_PHYS_GUIDE
+  const auto& layout = pw ? pw->projection : ch.projection;
+#endif
   if (step >= steps && !G.lastStep) return d;
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
   // the contacts fall silent over the last quarter of the schedule; the bonds and centres do not
   const bool doContacts = p.any && w > 0;
   const double wVdw = vdwWeight(t);
   const bool doVdw = vd.any && wVdw > 0;
-  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw) return d;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
@@ -505,16 +575,16 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     std::fill(upd.begin(), upd.end(), 0.0);
 #if LF_PHYS_GUIDE
     // Engine order: project this sample's denoised x0, then refine it with the usual mu.
-    if (G.chiralProject && ch.any) {
+    if (G.chiralProject && !layout.slot.empty()) {
 #if LF_FORCE_TRACE
       const auto started = std::chrono::steady_clock::now();
 #endif
-      if (!ch.projection.apply(x, ch.sign, G.chiralBuffer, projected, correction))
-        lfFailJob("chirality: singular or non-finite projection at step " + std::to_string(step) +
+      if (!layout.apply(x, ch.sign, G.chiralBuffer, projected, correction))
+        lfFailJob("singular or non-finite projection at step " + std::to_string(step) +
                   " sample " + std::to_string(s));
 #if LF_FORCE_TRACE
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-      printf("chirality: step %d sample %d, %zu named atoms, %.3f ms\n", step, s, ch.projection.slot.size(), ms);
+      printf("projection step %d sample %d, %zu named atoms, %.3f ms\n", step, s, layout.slot.size(), ms);
 #endif
     }
 #endif
@@ -524,7 +594,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool chiralIt = ch.any && !G.chiralProject && (it % G.chiralInterval) == 0;
       const bool stereoIt = st.any && (it % G.stereoInterval) == 0;
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt) continue;   // (nothing of ours)
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !doPairs) continue;
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -543,6 +613,10 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             grad[ib + q] -= g1;
           }
         }
+#if LF_PHYS_GUIDE
+      if (pw && !lf::pxproject::pairGradient(pw->bounds, x, upd.data(), grad.data(), 0.5))
+        lfFailJob("non-finite pairwise distance during refinement");
+#endif
       // the stereocentres: a flat bottom on the signed dihedral, weight applied here
       if (chiralIt)
         for (size_t k = 0; k < ch.sign.size(); ++k) {

@@ -1,14 +1,13 @@
-// protenix2's constraint projection: the half of its guidance that is not a gradient step.
-//
-// Protenix applies ChiralAtomPotential and PairwiseDistancePotential by projection rather than by
-// gradient, and the shipped preset gives chirality weight 0 with enable_projection true - so the
-// term is enforced here and nowhere else. Transcribed from protenix/tfg/potentials.py
-// (_dihedral_value_and_grad, _solve_constraint_projection) and engine.py (_project).
+// Protenix constraint projection and pairwise distance refinement.
+// The preset projects both chirality and distance bounds. During refinement
+// the chirality weight is zero and the distance weight is 0.5.
+// See protenix/tfg/potentials.py (_solve_constraint_projection,
+// PairwiseDistancePotential, ChiralAtomPotential) and engine.py (_project).
 //
 //     dx = -J^T (J J^T + eps I)^-1 v        eps 1e-8
 //
 // v is each violated constraint's signed violation, J = dv/dx its Jacobian. Protenix builds J
-// densely as [m, N*3] and calls torch.linalg.solve. Each row touches only its 4 atoms, so J J^T is
+// densely as [m, N*3] and calls torch.linalg.solve. Each row touches only two or four atoms, so J J^T is
 // assembled here from the shared atoms instead: entry (a,b) is the dot of the two rows over the
 // atoms they have in common. Same matrix, without the N*3 columns of zeros.
 //
@@ -296,14 +295,176 @@ inline int projectChiralityPasses(const double* coords, size_t atoms,
   return lastLive;
 }
 
+// Protenix tfg/potentials.py. Bit 0 marks a bond, bit 1 marks the ends of an angle.
+// Clash pairs (neither bit) participate in refinement only.
+struct PairBound {
+  int i, j, state;
+  double lower, upper;
+};
+
+inline PairBound pairBound(int i, int j, double lo, double hi, bool bond, bool angle,
+                           double vdwLimit, double bondBuffer = 0, double angleBuffer = 0,
+                           double clashBuffer = 0) {
+  const int state = (bond ? 1 : 0) | (angle ? 2 : 0);
+  const double buffer = bond && angle ? std::min(bondBuffer, angleBuffer) :
+                        bond ? bondBuffer : angle ? angleBuffer : clashBuffer;
+  lo *= 1.0 - buffer;
+  hi = state ? hi * (1.0 + buffer) : std::numeric_limits<double>::infinity();
+  if (bond) hi = std::min(hi, vdwLimit);
+  else lo = std::max(lo, vdwLimit);
+  return {i, j, state, lo, hi};
+}
+
+// All pairs, including clashes, enter the preset's weight-0.5 quadratic term. Bounds can
+// cross after the VDW clamp, in which case both terms of the derivative contribute.
+inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, const double* update,
+                         double* grad, double weight) {
+  for (const auto& p : pairs) {
+    const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
+    double r[3], n2 = 0;
+    for (int c = 0; c < 3; ++c) {
+      r[c] = (x[a+c] + update[a+c]) - (x[b+c] + update[b+c]);
+      n2 += r[c] * r[c];
+    }
+    const double len = std::max(std::sqrt(n2), 1e-8);
+    if (!std::isfinite(len)) return false;
+    const double d = std::min(0.0, len - p.lower) + std::max(0.0, len - p.upper);
+    if (d == 0.0) continue;
+    const double f = weight * d / len;
+    for (int c = 0; c < 3; ++c) {
+      grad[a+c] += f * r[c];
+      grad[b+c] -= f * r[c];
+    }
+  }
+  return true;
+}
+
+// Rows in different connected components share no atom, so their J J^T blocks are
+// independent. Group once per table and preserve input order within each block.
+struct PairGroup {
+  std::vector<int> atoms;
+  std::vector<PairBound> pairs;
+};
+using PairGroups = std::vector<PairGroup>;
+inline PairGroups pairGroups(size_t atoms, const std::vector<PairBound>& compact, int bit) {
+  std::vector<int> parent(atoms), group(atoms, -1);
+  for (size_t i = 0; i < atoms; ++i) parent[i] = (int)i;
+  auto root = [&](int i) {
+    while (i != parent[i]) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  for (const auto& p : compact) if (p.state & bit) {
+    const int i = root(p.i), j = root(p.j);
+    parent[j] = i;
+  }
+  PairGroups groups;
+  std::vector<int> local(atoms, -1);
+  for (auto p : compact) if (p.state & bit) {
+    int& id = group[root(p.i)];
+    if (id < 0) { id = (int)groups.size(); groups.emplace_back(); }
+    auto& g = groups[id];
+    auto mapAtom = [&](int a) {
+      if (local[a] < 0) {
+        local[a] = (int)g.atoms.size();
+        g.atoms.push_back(a);
+      }
+      return local[a];
+    };
+    p.i = mapAtom(p.i); p.j = mapAtom(p.j);
+    g.pairs.push_back(p);
+  }
+  return groups;
+}
+
+// Only violated pairs contribute a row. Each row has +r/|r| on i and -r/|r| on j.
+// Add the correction to step and report the active count, or -1 on a failed solve.
+inline int projectPairsMasked(const double* coords, const PairGroups& groups, double* step) {
+  struct Row { int i, j; double u[3]; };
+  std::vector<Row> rows;
+  std::vector<double> rhs, A;
+  int active = 0;
+  for (const auto& block : groups) {
+    const auto& ids = block.atoms;
+    rows.clear(); rhs.clear();
+    for (const auto& p : block.pairs) {
+      Row row{p.i, p.j, {}};
+      double n2 = 0;
+      for (int c = 0; c < 3; ++c) {
+        row.u[c] = coords[3 * (size_t)ids[p.i] + c] - coords[3 * (size_t)ids[p.j] + c];
+        n2 += row.u[c] * row.u[c];
+      }
+      const double len = std::max(std::sqrt(n2), 1e-8);
+      if (!std::isfinite(len)) return -1;
+      if (len >= p.lower && len <= p.upper) continue;
+      rhs.push_back(len - (len < p.lower ? p.lower : p.upper));
+      for (double& u : row.u) u /= len;
+      rows.push_back(row);
+    }
+    if (rows.empty()) continue;
+    if (rows.size() > (size_t)(std::numeric_limits<int>::max() - active)) return -1;
+    const int m = (int)rows.size();
+    active += m;
+    // If more rows than coordinates are active, use the equivalent coordinate solve
+    // (J^T J + eps I) dx = -J^T v. Matrix storage stays below (3*atoms)^2 doubles
+    // even when every pair in a connected component is active.
+    if (rows.size() > 3 * ids.size()) {
+      const int d = (int)(3 * ids.size());
+      A.assign((size_t)d * d, 0.0);
+      std::vector<double> dx(d, 0.0);
+      for (int a = 0; a < m; ++a) {
+        const Row& r = rows[a];
+        const int i = 3*r.i, j = 3*r.j;
+        for (int c = 0; c < 3; ++c) {
+          dx[i+c] -= r.u[c] * rhs[a]; dx[j+c] += r.u[c] * rhs[a];
+          const size_t u = (size_t)(i+c)*d, v = (size_t)(j+c)*d;
+          for (int k = 0; k < 3; ++k) {
+            const double t = r.u[c]*r.u[k];
+            A[u+i+k] += t; A[v+j+k] += t;
+            A[u+j+k] -= t; A[v+i+k] -= t;
+          }
+        }
+      }
+      for (int i = 0; i < d; ++i) A[(size_t)i*d+i] += 1e-8;
+      if (!solveDense(A, dx, d)) return -1;
+      for (size_t a = 0; a < ids.size(); ++a)
+        for (int c = 0; c < 3; ++c) step[3*(size_t)ids[a]+c] += dx[3*a+c];
+      continue;
+    }
+    A.resize((size_t)m * m);
+    for (int a = 0; a < m; ++a) {
+      const Row& r = rows[a];
+      for (int b = 0; b <= a; ++b) {
+        const Row& s = rows[b];
+        const int sign = (r.i == s.i) + (r.j == s.j) - (r.i == s.j) - (r.j == s.i);
+        const double val = sign ? sign * (r.u[0]*s.u[0] + r.u[1]*s.u[1] + r.u[2]*s.u[2]) : 0.0;
+        A[(size_t)a*m+b] = A[(size_t)b*m+a] = val;
+      }
+      A[(size_t)a*m+a] += 1e-8;
+    }
+    if (!solveDense(A, rhs, m)) return -1;
+    for (int a = 0; a < m; ++a)
+      for (int c = 0; c < 3; ++c) {
+        const double v = rows[a].u[c] * rhs[a];
+        step[3 * (size_t)ids[rows[a].i] + c] -= v;
+        step[3 * (size_t)ids[rows[a].j] + c] += v;
+      }
+  }
+  return active;
+}
+
 // One layout per input table. Keep all named atoms, even those in satisfied rows.
 // Dense-slot order preserves the original order of the per-chain reductions.
 struct Layout {
   std::vector<int> slot, quad, chain;
+  PairGroups angles, bonds;
 
-  bool init(const std::vector<int>& keys, int dense, const int* asym, size_t tokens) {
+  bool init(const std::vector<int>& keys, int dense, const int* asym, size_t tokens,
+            const std::vector<PairBound>& pairs = {}) {
     if (!asym || dense <= 0 || keys.size() % 4) return false;
     slot = keys;
+    for (const auto& p : pairs) if (p.state) {
+      slot.push_back(p.i); slot.push_back(p.j);
+    }
     std::sort(slot.begin(), slot.end());
     slot.erase(std::unique(slot.begin(), slot.end()), slot.end());
     chain.resize(slot.size());
@@ -312,9 +473,50 @@ struct Layout {
       if (slot[i] < 0 || t >= tokens || asym[t] < 0) return false;
       chain[i] = asym[t];
     }
+    auto at = [&](int i) { return (int)(std::lower_bound(slot.begin(), slot.end(), i) - slot.begin()); };
     quad.resize(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i)
-      quad[i] = (int)(std::lower_bound(slot.begin(), slot.end(), keys[i]) - slot.begin());
+    for (size_t i = 0; i < keys.size(); ++i) quad[i] = at(keys[i]);
+    std::vector<PairBound> compact;
+    for (auto p : pairs) if (p.state) {
+      p.i = at(p.i); p.j = at(p.j);
+      compact.push_back(p);
+    }
+    angles.clear(); bonds.clear();
+    if (!compact.empty()) {
+      angles = pairGroups(slot.size(), compact, 2);
+      bonds = pairGroups(slot.size(), compact, 1);
+    }
+    return true;
+  }
+
+  // engine.py _project orders terms inside each outer pass. A satisfied term
+  // may skip the rest of its inner loop. The other term can activate it again.
+  bool project(const double* coords, const std::vector<double>& sign, double buffer, double* delta,
+               int outer = 2, int inner = 10) const {
+    if (sign.size() * 4 != quad.size()) return false;
+    if (angles.empty() && bonds.empty())
+      return projectChiralityPasses(coords, slot.size(), quad.data(), sign.data(),
+                                    sign.size(), chain.data(), buffer, delta, outer, inner) >= 0;
+    const size_t size = 3 * slot.size();
+    std::vector<double> at(size), step(size);
+    for (int o = 0; o < outer; ++o) {
+      if (projectChiralityPasses(coords, slot.size(), quad.data(), sign.data(),
+                                 sign.size(), chain.data(), buffer, delta, 1, inner) < 0) return false;
+      for (int i = 0; i < inner; ++i) {
+        for (size_t k = 0; k < size; ++k) at[k] = coords[k] + delta[k];
+        std::fill(step.begin(), step.end(), 0.0);
+        const int a = projectPairsMasked(at.data(), angles, step.data());
+        if (a < 0) return false;
+        if (a) for (size_t k = 0; k < size; ++k) at[k] += step[k];
+        const int b = projectPairsMasked(at.data(), bonds, step.data());
+        if (b < 0) return false;
+        if (!a && !b) break;
+        for (size_t k = 0; k < size; ++k) {
+          delta[k] += step[k];
+          if (!std::isfinite(delta[k])) return false;
+        }
+      }
+    }
     return true;
   }
 
@@ -326,8 +528,7 @@ struct Layout {
     for (size_t i = 0; i < slot.size(); ++i)
       for (size_t c = 0; c < 3; ++c) coords[3 * i + c] = x[3 * (size_t)slot[i] + c];
     delta.assign(coords.size(), 0.0);
-    if (projectChiralityPasses(coords.data(), slot.size(), quad.data(), sign.data(),
-                               sign.size(), chain.data(), buffer, delta.data()) < 0) return false;
+    if (!project(coords.data(), sign, buffer, delta.data())) return false;
     for (size_t k = 0; k < coords.size(); ++k) {
       coords[k] += delta[k];
       if (!std::isfinite(coords[k]) || std::fabs(coords[k]) > std::numeric_limits<float>::max()) return false;
