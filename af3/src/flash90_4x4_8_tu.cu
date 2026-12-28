@@ -803,7 +803,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t spRem = 0u;
         if constexpr (SPARSE) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
-          spMeta[qs] = ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u);
+          if constexpr (LAST < 64) {
+            // Pinning the partial physical last tile keeps LAST < 64 on one dense-shaped consumer loop (eliminates
+            // branch duplication & stack spills while beating the old two-path consumer even with the extra tail tile).
+            spRem |= (1u << (tiles - 1));
+            spMeta[qs] = (uint32_t)__popc(spRem);
+          } else {
+            spMeta[qs] = ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u);
+          }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
         const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
@@ -938,25 +945,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           } \
         } while (0)
         if constexpr (SPARSE && LAST == 64) {
-          STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
+          const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+          const int spMid = (int)(spM >> 1) - 2;
+          u += (spM >> 1);
+          STEP3_8_BS1F(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-          for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 2; ++it, ++u) {
+          for (int it = 1; it < spMid; ++it) {
             STEP3_8_BS1F(it, false, 64, false, true, 64, false);
           }
-          STEP3_8_BS1F((rdSpMeta(qs) & 1u) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
-          STEP3_8_BS1F((rdSpMeta(qs) & 1u) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
+          const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+          STEP3_8_BS1F(tEnd - 1, false, 64, false, true, LAST, true);
+          STEP3_8_BS1F(tEnd,     false, LAST, true, false, LAST, true);
         } else if constexpr (SPARSE) {
-          STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
+          const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+          u += (uint32_t)spSteps;
+          STEP3_8_BS1F(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-          for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 1 - (int)(rdSpMeta(qs) & 1u); ++it, ++u) {
+          for (int it = 1; it < spSteps - 2; ++it) {
             STEP3_8_BS1F(it, false, 64, false, true, 64, false);
           }
-          if (rdSpMeta(qs) & 1u) {
-            STEP3_8_BS1F(tiles - 2, false, 64, false, true, LAST, true); ++u;
-            STEP3_8_BS1F(tiles - 1, false, LAST, true, false, LAST, true); ++u;
-          } else {
-            STEP3_8_BS1F(0, false, 64, false, false, 64, false); ++u;
-          }
+          STEP3_8_BS1F(tiles - 2, false, 64, false, true, LAST, true);
+          STEP3_8_BS1F(tiles - 1, false, LAST, true, false, LAST, true);
         } else {
           STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
@@ -1202,25 +1211,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } \
       } while (0)
       if constexpr (SPARSE && LAST == 64) {
-        STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
+        const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+        const int spMid = (int)(spM >> 1) - 2;
+        u += (spM >> 1);
+        STEP4_8_QWG(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-        for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 2; ++it, ++u) {
+        for (int it = 1; it < spMid; ++it) {
           STEP4_8_QWG(it, false, 64, false, true, 64, false);
         }
-        STEP4_8_QWG((rdSpMeta(qs) & 1u) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
-        STEP4_8_QWG((rdSpMeta(qs) & 1u) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
+        const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+        STEP4_8_QWG(tEnd - 1, false, 64, false, true, LAST, true);
+        STEP4_8_QWG(tEnd,     false, LAST, true, false, LAST, true);
       } else if constexpr (SPARSE) {
-        STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
+        const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+        u += (uint32_t)spSteps;
+        STEP4_8_QWG(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-        for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 1 - (int)(rdSpMeta(qs) & 1u); ++it, ++u) {
+        for (int it = 1; it < spSteps - 2; ++it) {
           STEP4_8_QWG(it, false, 64, false, true, 64, false);
         }
-        if (rdSpMeta(qs) & 1u) {
-          STEP4_8_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
-          STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
-        } else {
-          STEP4_8_QWG(0, false, 64, false, false, 64, false); ++u;
-        }
+        STEP4_8_QWG(tiles - 2, false, 64, false, true, LAST, true);
+        STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true);
       } else {
         STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
