@@ -11,7 +11,16 @@
 #define LF_FLASH8_ADA_BFW 1
 #endif
 #ifndef LF_FLASH8_ADA_BFW_SMS
-#define LF_FLASH8_ADA_BFW_SMS 140      // (measured on an L40, 142 SMs; an RTX 4090's 128 with 72 MB of L2 still to be timed)
+#define LF_FLASH8_ADA_BFW_SMS 128      // (RTX 4090 128 SMs / 72 MB L2 timed; <128 SMs still to be timed)
+#endif
+#ifndef LF_FLASH8_ADA_BFW_ODD_128
+#define LF_FLASH8_ADA_BFW_ODD_128 896  // FP32 odd-q64 floor on 128..139 SMs (832 regresses +0.44% vs 72 MB L2)
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_MIN_128
+#define LF_FLASH8_ADA_BFW_H16_MIN_128 1000
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_ODD_128
+#define LF_FLASH8_ADA_BFW_H16_ODD_128 1153
 #endif
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
