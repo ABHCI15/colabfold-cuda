@@ -5,7 +5,7 @@
 //   1. Full-rate sm_86 FP16 Q*K^T (mma.sync.m16n8k16.f16.f16.f16.f16) seeded via ldmatrix.x4 on Bias!
 //   2. ldmatrix.x4 on KA + ldmatrix.x4.trans on VA/VB (halves LDSM count per tile!).
 //   3. Packed half2 speculative softmax (__hmax2_nan + ex2.approx.f16x2 + HADD2 row sums; FP32 O rescale only on rise > 8)!
-//   4. Exact FP32 P*V accumulation (matches diffAttn48K precision contract, 0 overflow risk).
+//   4. FP32 P*V accumulation. The FP16 scores and outputs still need the seed retry check.
 //   5. Vectorized half2 dot product in selectTiles32K.
 //   6. 16.0 KB double-buffered SMEM, 64 threads (2 warps), 0 B stack/spills across sm_75/80/86.
 #pragma once
@@ -453,7 +453,7 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
                 const uint8_t* __restrict__ actList,
                 const uint64_t* __restrict__ actMask,
                 half* __restrict__ out,
-                int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias) {
+                int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = sptr(smem);
@@ -592,6 +592,9 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
 
   __half2 mxh = __float2half2_rn(-65504.f);
   float l0 = 0.f, l1 = 0.f;
+  // Only exponent 31 carries into a sign bit. The two half lanes cannot carry into one another.
+  auto nonfinite = [](uint32_t v) { return (v & 0x7c007c00u) + 0x04000400u; };
+  uint32_t bad0 = 0, bad1 = 0;
   float oAcc[6][4];
 #pragma unroll
   for (int d = 0; d < 6; ++d)
@@ -651,6 +654,12 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       }
     }
 
+    // Check after masking. A negative infinity can silently get zero softmax weight.
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      bad0 |= nonfinite(sh[nt][0]);
+      bad1 |= nonfinite(sh[nt][1]);
+    }
     // Prefetch first V tile under softmax!
     uint32_t va0[4], va1[4], vb0[4];
     ldsm4t(va0, sBase + vRdA0);
@@ -793,20 +802,32 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
                                : (reinterpret_cast<const half*>(smem + OFF_KB) + sw16(qr1, dt - 4) + tig * 2);
     if (gr0 < n) {
       float2 gv = __half22float2(*reinterpret_cast<const half2*>(gP0));
-      *reinterpret_cast<half2*>(outBase + (size_t)gr0 * Wd + d0) =
-          __floats2half2_rn(oAcc[dt][0] * invL0 / (1.f + expf(-gv.x)), oAcc[dt][1] * invL0 / (1.f + expf(-gv.y)));
+      const half2 y = __floats2half2_rn(oAcc[dt][0] * invL0 / (1.f + expf(-gv.x)), oAcc[dt][1] * invL0 / (1.f + expf(-gv.y)));
+      bad0 |= nonfinite(bgAsU32(y));
+      *reinterpret_cast<half2*>(outBase + (size_t)gr0 * Wd + d0) = y;
     }
     if (gr1 < n) {
       float2 gv = __half22float2(*reinterpret_cast<const half2*>(gP1));
-      *reinterpret_cast<half2*>(outBase + (size_t)gr1 * Wd + d0) =
-          __floats2half2_rn(oAcc[dt][2] * invL1 / (1.f + expf(-gv.x)), oAcc[dt][3] * invL1 / (1.f + expf(-gv.y)));
+      const half2 y = __floats2half2_rn(oAcc[dt][2] * invL1 / (1.f + expf(-gv.x)), oAcc[dt][3] * invL1 / (1.f + expf(-gv.y)));
+      bad1 |= nonfinite(bgAsU32(y));
+      *reinterpret_cast<half2*>(outBase + (size_t)gr1 * Wd + d0) = y;
     }
   }
+  const bool bad = (gr0 < n && ((bad0 & 0x80008000u) || !isfinite(l0) || !(l0 > 0.f))) ||
+                   (gr1 < n && ((bad1 & 0x80008000u) || !isfinite(l1) || !(l1 > 0.f)));
+  if (__any_sync(0xffffffffu, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)kBar; (void)vBar; (void)bRowLse;
   (void)nkPad; (void)actCnt; (void)actList; (void)actMask; (void)out;
-  (void)n; (void)heads; (void)nq; (void)nk; (void)scale; (void)qBias;
+  (void)n; (void)heads; (void)nq; (void)nk; (void)scale; (void)qBias; (void)ovf;
 #endif
+}
+
+// A physical Ampere card can also run an older PTX image whose kernel body above is empty.
+inline bool ready() {
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, diffAttn48Bg80K) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  return a.ptxVersion >= 80 && a.ptxVersion < 89;
 }
 
 inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
@@ -829,7 +850,7 @@ inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* p
 inline void run(const half* qkvg, const half* biasHalf, int biasStride,
                 const uint8_t* persistBlk, uint8_t* stepTmp,
                 half* out, int n, int rows, float scale, const float* qBias,
-                cudaStream_t stream) {
+                unsigned* ovf, cudaStream_t stream) {
   const BlockPersistLayout pl = blockPersistLayout(n);
   const StepTmpLayout tl = stepTmpLayout(rows, n);
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
@@ -855,7 +876,7 @@ inline void run(const half* qkvg, const half* biasHalf, int biasStride,
       HEADS, nq, nk, nkPad, scale, EVOLVED_CRAD, EVOLVED_MEAN_MUL, MIN_FINE);
   diffAttn48Bg80K<<<dim3((unsigned)rows, (unsigned)(nq * HEADS)), 64, SMEM_BYTES, stream>>>(
       qkvg, biasHalf, biasStride, kBar, vBar, bRowLse, nkPad,
-      actCnt, actList, actMask, out, n, HEADS, nq, nk, scale, qBias);
+      actCnt, actList, actMask, out, n, HEADS, nq, nk, scale, qBias, ovf);
 }
 
 } // namespace diffbg80
