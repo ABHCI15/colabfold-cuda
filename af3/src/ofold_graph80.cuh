@@ -351,33 +351,55 @@ __device__ __forceinline__ float warpMaxF32(float v) {
   return v;
 }
 
-// GPU distogram -> contact probability P(d < 8 A): 1 warp per (i, j) pair.
-// Matches ofold.cuh::ofoldOutputs (double accumulation over expf(l[b] - mx));
-// NaN/+Inf/all-(-Inf) logits propagate NaN into tot and contactOut.
-__global__ void __launch_bounds__(256) distContactWarpK(
-    const float* __restrict__ distLogits, const float* __restrict__ pairMask,
-    float* __restrict__ contactOut, size_t P, int B) {
-  const size_t q = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;
-  if (q >= P) return;
+// Keep the same lane-strided maximum and double sums. Round each logit sum
+// to float before the expf, as the separate transpose and add did.
+__device__ __forceinline__ float distContactWarp(const float* ij, const float* ji, int B) {
   const int lane = threadIdx.x & 31;
-  if (pairMask[q] == 0.f) {
-    if (lane == 0) contactOut[q] = 0.f;
-    return;
-  }
-  const float* l = distLogits + q * (size_t)B;
-  float mx = -INFINITY;
-  for (int b = lane; b < B; b += 32) mx = fmaxf(mx, l[b]);
-  mx = warpMaxF32(mx);
-  const double step = (21.6875 - 2.3125) / (double)B;
   double tot = 0.0, c = 0.0;
-  for (int b = lane; b < B; b += 32) {
-    const double e = (double)expf(l[b] - mx);
-    tot += e;
-    if (2.3125 + step * ((double)b + 0.5) < 8.0) c += e;
+  if (B == 64) {
+    constexpr double step = (21.6875 - 2.3125) / 64.0;
+    const float a = __fadd_rn(ji[lane], ij[lane]);
+    const float b = __fadd_rn(ji[lane + 32], ij[lane + 32]);
+    const float mx = warpMaxF32(fmaxf(fmaxf(-INFINITY, a), b));
+    const double e = (double)expf(a - mx);
+    tot = e + (double)expf(b - mx);
+    // All bins in the second half are above the cutoff.
+    if (2.3125 + step * ((double)lane + 0.5) < 8.0) c = e;
+  } else {
+    const double step = (21.6875 - 2.3125) / (double)B;
+    float mx = -INFINITY;
+    for (int b = lane; b < B; b += 32) mx = fmaxf(mx, __fadd_rn(ji[b], ij[b]));
+    mx = warpMaxF32(mx);
+    for (int b = lane; b < B; b += 32) {
+      const double e = (double)expf(__fadd_rn(ji[b], ij[b]) - mx);
+      tot += e;
+      if (2.3125 + step * ((double)b + 0.5) < 8.0) c += e;
+    }
   }
   tot = warpSumF64(tot);
   c = warpSumF64(c);
-  if (lane == 0) contactOut[q] = (float)(c / tot);
+  return (float)(c / tot);
+}
+
+// Each unordered pair has one forward offset d <= T/2. For an even T,
+// exactly opposite rows tie, so only the smaller row owns that offset.
+__global__ void __launch_bounds__(256) distContactWarpK(
+    const float* __restrict__ distLogits, const float* __restrict__ pairMask,
+    float* __restrict__ contactOut, unsigned T, int B) {
+  const unsigned d = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (d > T / 2) return;
+  for (unsigned i = blockIdx.y; i < T; i += gridDim.y) {
+    if (2 * d == T && i >= T / 2) continue;
+    const unsigned j = i + d < T ? i + d : i + d - T;
+    const size_t q = (size_t)i * T + j, qt = (size_t)j * T + i;
+    const bool live = pairMask[q] != 0.f, liveT = pairMask[qt] != 0.f;
+    float v = 0.f;
+    if (live || liveT) v = distContactWarp(distLogits + q * B, distLogits + qt * B, B);
+    if ((threadIdx.x & 31) == 0) {
+      contactOut[q] = live ? v : 0.f;
+      if (d != 0) contactOut[qt] = liveT ? v : 0.f;
+    }
+  }
 }
 
 // GPU pLDDT expectation over [0, 100]: 1 warp per atom.
@@ -1340,17 +1362,15 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
 // Avoids 256 MB D2H download and 64M host exp() calls on T=1000.
 inline std::vector<float> distogramContactV2(const Ctx& c, const Trunk& t) {
   const size_t P = (size_t)c.T * (size_t)c.T;
+  if (!P) return {};
   const int B = dimP("distogram_head/projection/weight", 0);
   float* lg = tmpf(P * (size_t)B);
-  float* lt = tmpf(P * (size_t)B);
   if (t.z16) lin(t.Z<__nv_bfloat16>(), P_("distogram_head/projection/weight"), lg, P, t.Cz, B, P_("distogram_head/projection/bias"));
   else lin(t.Z<float>(), P_("distogram_head/projection/weight"), lg, P, t.Cz, B, P_("distogram_head/projection/bias"));
-  perm(lt, lg, c.T, c.T, B, B, (long long)c.T * B, 1);
-  add(lt, lg, P * (size_t)B);
-  fr(lg);
   float* dContact = tmpf(P);
-  distContactWarpK<<<blocks(P * (size_t)32u, 256), 256, 0, STREAM>>>(lt, c.pairMask, dContact, P, B);
-  fr(lt);
+  const dim3 grid(blocks((size_t)c.T / 2 + 1, 8), (unsigned)std::min(c.T, 65535));
+  distContactWarpK<<<grid, 256, 0, STREAM>>>(lg, c.pairMask, dContact, (unsigned)c.T, B);
+  fr(lg);
   std::vector<float> contact = down(dContact, P);
   fr(dContact);
   return contact;
