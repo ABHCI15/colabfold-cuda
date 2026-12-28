@@ -152,14 +152,14 @@ inline bool flashTc16DirectRun(const half* qkvg, const half* bias, int stride, O
   }
 }
 
-// D=32 exact FP16 direct pair attention (wide D=32 models default/--no-fp8*, n >= 512, rows >= 32)
+// D=32 exact FP16 direct pair attention (wide D=32 models default/--no-fp8*, n >= LF_TC5_D32_MIN_N, rows >= 32)
 template <class OT>
 inline bool flashTc32DirectRun(const half* qkvg, const half* bias, int stride, OT* out,
                                int n, int heads, size_t rows, float scale, const float* qBias,
                                size_t outRowStride, size_t outPosStride) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
-    if (!ensureReady() || n < 512 || rows < 32 || rows > (size_t)INT_MAX || heads < 1 || heads > 16) return false;
+    if (!ensureReady() || n < LF_TC5_D32_MIN_N || rows < 32 || rows > (size_t)INT_MAX || heads < 1 || heads > 16) return false;
     if ((stride & 7) != 0 || ((outRowStride | outPosStride) & 7) != 0) return false;
     if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
     const int W = heads * 32;

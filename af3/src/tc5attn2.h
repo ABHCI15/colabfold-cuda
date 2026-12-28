@@ -3,7 +3,7 @@
 //   - flashTc64F8R3  (A3): E4M3 D=64 (--fp8 --approx, packKv8 + R=3, MN-major V8 SW64, 0 fp8VtK, KITE pvOvf)
 //   - flashTcH48F16R1(B3): exact FP16 D=48 diffusion token attn (R=1, 2 CTAs/SM, Bias*I MMA, MN-major V 3xSW32, 0 vtHK)
 //   - flashTc16D16R3 (C1): exact FP16 D=16 template/MSA attn (R=3, SB=1, TS=6, Bias*I MMA, MN-major V SW32)
-//   - flashTc32F16R3 (D1): exact FP16 D=32 direct pair attn (R=3, SB=1, TS=4, OT=half/bf16, trOut=0/1, n>=512)
+//   - flashTc32F16R3 (D1): exact FP16 D=32 direct pair attn (R=3, SB=1, TS=4, OT=half/bf16, trOut=0/1, n>=LF_TC5_D32_MIN_N)
 // Compiled in separate TU tc5attn2_tu.cu; -DLF_TC5_ATTN2=0 leaves the TU empty and keeps af3.cu SASS bit-exact.
 #pragma once
 #include <cstddef>
@@ -15,6 +15,13 @@
 
 #ifndef LF_TC5_ATTN2
 #define LF_TC5_ATTN2 1
+#endif
+
+// Minimum token length for exact FP16 D=32 direct pair attention (flashTc32F16R3K vs flashGrid2R:
+// at n <= 192 flashGrid2R runs <= 3 exact 64-query tiles vs 2 128-query tiles; from n >= 193 both pad to >= 256 queries
+// and flashTc32F16R3K wins across all tested widths H in {4, 8, 10, 12} and trOut in {0, 1} with lower relRMS).
+#ifndef LF_TC5_D32_MIN_N
+#define LF_TC5_D32_MIN_N 193
 #endif
 
 // (8-bit K and V with --fp8 --approx: off until FoldBench has scored it on Chai-1 and IntelliFold-2)
