@@ -1240,7 +1240,8 @@ static int foldMain(int argc, char** argv) {
       t.pass = pass;
 #if LF_FL_SP_PASSES != 0
       const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
-                            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox() && (pass < flSpLimit);
+                            recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            lfmath::allowApprox() && (pass < flSpLimit);
       if (pass == 0) {
         fl90::SPARSE_PASS = wantFlSp;
       } else if (wantFlSp != fl90::SPARSE_PASS) {
@@ -1270,7 +1271,7 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
-          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N) ||
+          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
