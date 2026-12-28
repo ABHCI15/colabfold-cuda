@@ -1,6 +1,7 @@
 // Optional 1D biases on the Hopper grid chain. Keep the original parameter types
 // and kernel instantiations for models without these biases (and for af2/ef2).
 #pragma once
+#include <cstddef>
 #include <type_traits>
 
 #ifndef LF_RF3_FUSE
@@ -26,7 +27,20 @@ static inline bool enabled() {
 template <class Base> struct Params : Base {
   alignas(alignof(Base)) const float* gateBias = nullptr;  // 128 elements, without the legacy qb - 384 offset
   const float* outBias = nullptr;
-  static constexpr bool oneLayout() { return sizeof(Params) == sizeof(Base) + alignof(Base) && alignof(Base) >= 16; }
+  // Asked by the host's compiler and by the kernel's, each of its own layout (a size alone does not tell the two apart).
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#ifdef __CUDACC__
+#pragma nv_diagnostic push
+#pragma nv_diag_suppress 1427
+#endif
+  static constexpr bool oneLayout() {
+    return offsetof(Params, gateBias) == sizeof(Base) && offsetof(Params, outBias) == sizeof(Base) + sizeof(void*);
+  }
+#ifdef __CUDACC__
+#pragma nv_diagnostic pop
+#endif
+#pragma GCC diagnostic pop
 };
 template <class T> inline constexpr bool biased = false;
 template <class Base> inline constexpr bool biased<Params<Base>> = true;
