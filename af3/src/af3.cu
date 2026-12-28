@@ -391,16 +391,16 @@ static int foldMain(int argc, char** argv) {
   // (an FP16 pair: the other cards' kernels read bf16, and several stages turn the 16-bit pair on for themselves)
   if (fast && ccMajor() != 8) { fprintf(stderr, "this build stores the pair in FP16 (LF_PAIR_FP16), which only an Ampere or Ada card's kernels read\n"); return 1; }
 #endif
+  bool cmdSetR = false, cmdSetS = false, cmdSetSteps = false;
+  for (int i = 2; i < argc; ++i) {
+    cmdSetR |= !strncmp(argv[i], "--recycles=", 11);
+    cmdSetS |= !strncmp(argv[i], "--samples=", 10);
+    cmdSetSteps |= !strncmp(argv[i], "--steps=", 8);
+  }
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
-    bool setR = false, setS = false, setSteps = false;
-    for (int i = 2; i < argc; ++i) {
-      setR |= !strncmp(argv[i], "--recycles=", 11);
-      setS |= !strncmp(argv[i], "--samples=", 10);
-      setSteps |= !strncmp(argv[i], "--steps=", 8);
-    }
-    if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
-    else { if (!setR) recycles = 10; if (!setS) samples = 5; }
+    if (modelDefaults) { if (!applyRunDefaults(family, cmdSetR, cmdSetS, cmdSetSteps, recycles, samples, steps)) return 1; }
+    else { if (!cmdSetR) recycles = 10; if (!cmdSetS) samples = 5; }
   }
   if (nativeSampler) {
     bool setUpdate = false, setSchedule = false, setMsaDraw = false;
@@ -2434,8 +2434,8 @@ static int foldMain(int argc, char** argv) {
         }
       }
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
-      if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
-      if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
+      if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
+      if (jobModelDefaults && !applyRunDefaults(family, setR || cmdSetR, setS || cmdSetS, setSteps || cmdSetSteps, recycles, samples, steps)) return 1;
       if (jobNativeSampler) applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (lf::unscored(confidenceMode) && !affinityChain.empty()) { fprintf(stderr, "--affinity requires confidence ranking\n"); return 1; }

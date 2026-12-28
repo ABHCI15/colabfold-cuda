@@ -1159,6 +1159,7 @@ static int foldMain(int argc, char** argv) {
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   auto tCtx = std::chrono::steady_clock::now();
+  const bool serverPasses = (passes > 0);
   passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
@@ -1264,7 +1265,7 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
-      if (jobDefaults && !jobPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
+      if (jobDefaults && !jobPasses && !serverPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
       if (!j.loadPairPath.empty() && (j.saveEmbeddings || j.embeddingsOnly)) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings or --embeddings-only\n"); return 1; }
       if (j.saveEmbeddings && (!FRAMES_DIR.empty() || outStem(j.out) == "/dev/null")) { fprintf(stderr, "embedding export requires an output prefix and no --frames\n"); return 1; }
       if (j.embeddingsOnly && j.options.confidenceMode != lf::ConfidenceMode::Full) {
