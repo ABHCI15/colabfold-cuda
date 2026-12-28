@@ -11,13 +11,13 @@
 
 namespace ofo {
 #ifndef LF_OFOLD_GRAPH
-#define LF_OFOLD_GRAPH 0
+#define LF_OFOLD_GRAPH 1
 #endif
 #ifndef LF_OFOLD_FUSE_ELEM
-#define LF_OFOLD_FUSE_ELEM 0
+#define LF_OFOLD_FUSE_ELEM 1
 #endif
 #ifndef LF_OFOLD_TRIMULT80
-#define LF_OFOLD_TRIMULT80 0
+#define LF_OFOLD_TRIMULT80 1
 #endif
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's

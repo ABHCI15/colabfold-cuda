@@ -12,7 +12,7 @@
 #include <mma.h>
 
 #ifndef LF_OFOLD_MOE80
-#define LF_OFOLD_MOE80 0
+#define LF_OFOLD_MOE80 1
 #endif
 
 namespace ofo {

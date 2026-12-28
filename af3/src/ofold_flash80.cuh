@@ -21,7 +21,7 @@
 #pragma once
 
 #ifndef LF_OFOLD_FLASH80
-#define LF_OFOLD_FLASH80 0
+#define LF_OFOLD_FLASH80 1
 #endif
 
 #if LF_OFOLD_FLASH80
