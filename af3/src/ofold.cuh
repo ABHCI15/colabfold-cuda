@@ -452,6 +452,13 @@ struct OfoldWriter {
   std::string samplePath(int s) const {
     return stem + "_sample" + std::to_string(s) + (cif ? ".cif" : ".pdb");
   }
+  // Both confidence files are independent of their name. Reuse a completed
+  // sample only after its writer has joined. A CIF embeds its own output name.
+  bool copyBestConfidences(int best) const {
+    const std::string src = stemOf(samplePath(best));
+    return copyWhole(src + "_summary_confidences.json", stem + "_summary_confidences.json") &&
+           copyWhole(src + "_confidences.json", stem + "_confidences.json");
+  }
 
   void write(const std::string& path, const float* xs, const std::vector<float>& plddt) const {
     if (!cif) return writeOfoldPdb(tmpl, path, xs, plddt, pdbCache.loaded ? &pdbCache : nullptr);
@@ -906,20 +913,17 @@ inline int foldOne(const Opts& o) {
     graph80::ConfTextCache textCache;
     if (o.out != "/dev/null") textCache.build(h, oo);
 
-    std::vector<std::string> bestPaeText;
-    matrixjson::Task<std::vector<std::string>> bgWriter;
+    // Transfer the score vectors through the writer instead of duplicating
+    // them and keeping a second, formatted PAE matrix for the best sample.
+    matrixjson::Task<OfoldScores> bgWriter;
     int bgSampleIdx = -1;
     auto drainWriter = [&] {
       if (bgWriter.valid()) {
-        std::vector<std::string> paeText = bgWriter.get();
-        if (bgSampleIdx == best) bestPaeText = std::move(paeText);
+        auto written = bgWriter.get();
+        if (bgSampleIdx == best) bestR = std::move(written);
         bgSampleIdx = -1;
       }
     };
-    struct WriterGuard {
-      matrixjson::Task<std::vector<std::string>>& t;
-      ~WriterGuard() { if (t.valid()) { try { (void)t.get(); } catch (...) {} } }
-    } writerGuard{bgWriter};
 
     for (int s = 0; s < o.samples; ++s) {
       const float* xs = x.data() + (size_t)s * c.AP * 3;
@@ -930,24 +934,23 @@ inline int foldOne(const Opts& o) {
              std::isfinite(r.iptm) ? (" ipTM " + std::to_string(r.iptm).substr(0, 5)).c_str() : "", r.ranking);
       const bool isNewBest = (r.ranking > bestScore);
       const bool writePerSample = (o.samples > 1 && o.out != "/dev/null");
+      if (writePerSample) drainWriter();
       if (isNewBest) {
-        drainWriter();
         bestScore = r.ranking;
         best = s;
-        bestR = writePerSample ? r : std::move(r);
-        bestPaeText.clear();
+        bestR = writePerSample ? OfoldScores{} : std::move(r);
       }
       if (writePerSample) {
-        drainWriter();
         ranking.push_back(r.ranking);
         const std::string outPath = writer.samplePath(s);
-        OfoldScores rMove = std::move(r);
         bgSampleIdx = s;
-        bgWriter = matrixjson::spawn([&, outPath, xs, rCopy = std::move(rMove), failThrows = lfdone::failThrows]() mutable {
+        bgWriter = matrixjson::spawn([&, outPath, xs, isNewBest, scores = std::move(r), failThrows = lfdone::failThrows]() mutable {
           struct Set { bool prev; ~Set() { lfdone::failThrows = prev; } } set{lfdone::failThrows};
           lfdone::failThrows = failThrows;
-          writer.write(outPath, xs, rCopy.plddt);
-          return graph80::writeOfoldConfidencesCached(outPath, h, oo, rCopy, textCache);
+          writer.write(outPath, xs, scores.plddt);
+          (void)graph80::writeOfoldConfidencesCached(outPath, h, oo, scores, textCache);
+          if (!isNewBest) scores = OfoldScores{};
+          return std::move(scores);
         });
       }
     }
@@ -956,8 +959,8 @@ inline int foldOne(const Opts& o) {
     if (!std::isfinite(bestScore)) lfFailJob("ofold: no sample has a finite ranking score (the fold is not finite)");
     if (o.out != "/dev/null") {
       writer.write(o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
-      (void)graph80::writeOfoldConfidencesCached(o.out, h, oo, bestR, textCache,
-                                                 bestPaeText.empty() ? nullptr : &bestPaeText);
+      if (o.samples == 1 || !writer.copyBestConfidences(best))
+        (void)graph80::writeOfoldConfidencesCached(o.out, h, oo, bestR, textCache);
     }
   }
 #else
@@ -969,18 +972,19 @@ inline int foldOne(const Opts& o) {
     OfoldScores r = ofoldScores(h, oo, cf, xs);
     printf("sample %d: pLDDT %.2f pTM %.3f%s ranking %.3f\n", s, r.meanPlddt, r.ptm,
            std::isfinite(r.iptm) ? (" ipTM " + std::to_string(r.iptm).substr(0, 5)).c_str() : "", r.ranking);
-    if (r.ranking > bestScore) { bestScore = r.ranking; best = s; bestR = r; }
     if (o.samples > 1 && o.out != "/dev/null") {
       ranking.push_back(r.ranking);
       const std::string outPath = writer.samplePath(s);
       writer.write(outPath, xs, r.plddt);
       writeOfoldConfidences(outPath, h, oo, r);
     }
+    if (r.ranking > bestScore) { bestScore = r.ranking; best = s; bestR = std::move(r); }
   }
   if (!std::isfinite(bestScore)) lfFailJob("ofold: no sample has a finite ranking score (the fold is not finite)");
   if (o.out != "/dev/null") {
     writer.write(o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
-    writeOfoldConfidences(o.out, h, oo, bestR);
+    if (o.samples == 1 || !writer.copyBestConfidences(best))
+      writeOfoldConfidences(o.out, h, oo, bestR);
   }
 #endif
   writer.writeRanking(o.seed, ranking);
