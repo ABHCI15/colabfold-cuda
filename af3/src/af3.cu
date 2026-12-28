@@ -474,6 +474,7 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
     DIFF_E8_ADA_MODEL = m == "protenix2";
+    DIFF_I8_ADA_APPROX = m == "boltz2";
   }
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (haveWeights && fast) diff_ada_fp8::prepareModel();
