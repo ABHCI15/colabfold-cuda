@@ -841,6 +841,12 @@ static int foldMain(int argc, char** argv) {
     for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask, single, pair, tf}) CK(cudaFree(p));
   }
 
+  // Reject unsupported jobs on every rank before target features, memory probes or shared trunk allocation.
+  if (mg::WORLD > 1 &&
+      (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty())) {
+    if (mg::RANK == 0) fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n");
+    return 1;
+  }
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
@@ -913,6 +919,16 @@ static int foldMain(int argc, char** argv) {
     }
   }
   if (repl) sh::ON = false;
+  if (mg::WORLD > 1 && !repl) {
+    // (no split form of a triangle with biases, helixfold3's, nor of a template stack whose triangles are wider inside than
+    // their pair, helixfold3's and protenix1's 128 hidden on 64 channels: the output projection there is not square)
+    const std::string tmplOut = "trunk.template.blocks.0.triangleMultiplicationOutgoing.outputProjection";
+    const size_t tmplLen = hasW(tmplOut) ? lenW(tmplOut) : 0, tmplSide = (size_t)std::llround(std::sqrt((double)tmplLen));
+    if (M.flag("confidence.hf3") || tmplSide * tmplSide != tmplLen) {
+      if (mg::RANK == 0) fprintf(stderr, "this model has no split trunk yet: fold it on one GPU (no --gpus)\n");
+      return 1;
+    }
+  }
   // Replication needs a whole trunk on every rank. Agree before any rank moves on.
   if (!(mg::WORLD > 1 && sh::ON) && !mg::minOverRanks(foldFits(tokens, pairCh, pairKeeps16))) return 1;
   // (an input featurised for another model has none of the structural tokens OpenDDE folds on past its trunk)
@@ -983,17 +999,6 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD > 1) {
     // several GPUs (--gpus=N, multigpu.cuh): the trunk pair in a buffer every rank can read, the pair updates'
     // work split between them; the rest of the fold on rank 0
-    if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty()) {
-      fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n"); return 1;
-    }
-    // (no split form of a triangle with biases, helixfold3's, nor of a template stack whose triangles are wider inside than
-    // their pair, helixfold3's and protenix1's 128 hidden on 64 channels: the output projection there is not square)
-    const std::string tmplOut = "trunk.template.blocks.0.triangleMultiplicationOutgoing.outputProjection";
-    const size_t tmplLen = hasW(tmplOut) ? lenW(tmplOut) : 0, tmplSide = (size_t)std::llround(std::sqrt((double)tmplLen));
-    if (!repl && (M.flag("confidence.hf3") || tmplSide * tmplSide != tmplLen)) {
-      if (mg::RANK == 0) fprintf(stderr, "this model has no split trunk yet: fold it on one GPU (no --gpus)\n");
-      return 1;
-    }
     if (repl) printf("trunk: whole on each of %d GPUs, the samples dealt\n", mg::WORLD);
     else GRAPHS = false;                                        // (a capture cannot hold a host barrier)
     if (repl) { if (!framesDir.empty()) { fprintf(stderr, "a replicated trunk: no --frames yet\n"); return 1; } }
