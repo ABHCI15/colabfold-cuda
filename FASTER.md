@@ -958,6 +958,16 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | cpp #344, #345: CPU scoring of structures | CubeJerry (CUBE); daylight-00 (DAYLIT); review CODEX | all cards, host | Chain scores and row sums in AVX2 with the scalar results (7,656 cases the same); surface-score threads are joined before a failure is passed on |
 | cpp #347: a modified position's letter is not read | andorfc (MAIZE) | all models | #341 refused a job whose modified position carries a letter outside the twenty (`U` with `SEC`). Accepted again; the same letter anywhere else is still refused. 68 real jobs: same featuriser bytes |
 | cpp #340: RFdiffusion4 input checks | kierandidi; CODEX | RFD4P, Amber relaxation | Malformed contigs, selections, symmetries and empty relaxations are refused by name |
+| `LF_TC5_D32_MIN_N` 193 (#984), on | an0308x (AKSHAY); review and test CODEX | B200, 32-channel heads (Protenix-2, Mol-1, OpenDDE) | The fast pair attention from 193 tokens instead of 512. Trunk -1 to -2% for Protenix-2 and Mol-1 at 400 tokens, level at 200. Files change below 512 tokens: a different kernel in the same or higher precision |
+| `LF_GRID_QG_PACK` (#985), on | rdk; CODEX | Ada, 8-bit | Queries and gates packed together, less memory. The same files. L40S trunk: OpenBind-0 -1 to -4% from 400 to 1,400 tokens, Boltz-2 and RosettaFold3 -4% at 600, level for the wide models |
+| `LF_FL8_VCORR_PRE` (#987), on | tlpinney (TLPINNEY); review CODEX | Hopper, 8-bit pair attention | V-Smooth's correction is read once an item, before its first store. The same files. H100, OpenBind-0 trunk: -2.0 to -2.6% with `--fp8`, -0.4 to -0.9% with `--fp8 --approx` |
+| `LF_CHAI1_CONF_FAST` (#978), on; `LF_CHAI1_PARFAST`, off | sacdallago (DUKECHRIS); KITE; CODEX | Chai-1 on Hopper | The confidence head takes the trunk's fused pair updates in 16 bits: that stage -5 to -7%, pLDDT and pTM level at 13 lengths. The same for the MSA stack and the single track stays off (+3% at 1,400 tokens in 16 bits) |
+| `LF_TRI_MX_RHAD64_I8` (#983), off | Chokyotager (CUBEANS); KITE; CODEX | Ampere, 8-bit triangle product | INT8 in blocks of 128 after a sign flip and a Hadamard step. Slower than the 16-bit product on our A100 (+16 to +21%) and A10 (+1 to +10%); the author measured -7% on a power-capped RTX 3090 |
+| #981, for `LF_FLASH8_ADA_BFW_LT128` (off) | daylight-00 (DAYLIT) | small Ada cards | A 60-SM card keeps its own kernel when the blocked attention is switched on |
+| `LF_OFOLD_FLASH80_W6`, `LF_OFOLD_MOE80_W6`: 2 = Ampere only, off | CubeJerry (CUBE); CODEX | OpenFold | Lets the W6 kernels go on for Ampere alone. Their FoldBench runs are under way |
+| OpenFold writes mmCIF | CODEX | all cards | `--out=x.cif` held PDB text. Also a ranking table for several samples. On `main` too (#988) |
+| cpp #349: OpenFold's input features | CubeJerry (CUBE); review CODEX | all cards, host | 1.7 times as fast over 150 FoldBench jobs, the same bytes |
+| cpp #346, #350 | andorfc (MAIZE); g-rexceltech (REXCELTECH) | all models, host | `--modify` checks the residue it modifies, as a job does; the featuriser's entries hold one buffer each. The same bytes on 150 jobs |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
