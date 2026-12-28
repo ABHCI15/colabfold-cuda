@@ -56,6 +56,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
+  bool sparseOk = false;   // (block-sparse 8-bit pair attention: Pairformer blocks >= LF_FL_SP_SKIP_B)
   bool wantGatherE8 = false, gatherE8 = false;   // (--approx: flash90 writes E4M3 permuted gathered tile; gout90 consumes E4M3)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool q16Pre = false;       // (producer wrote f16 queries already prescaled by qs with preserved half rounding)
@@ -65,6 +66,52 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
+
+// Compile-time switches for Hopper block-sparse 8-bit pair attention (pass via build.sh --define=NAME=VALUE).
+// Default LF_FL_SP_PASSES=0 compiles the feature completely out (100% SHA-256 bit-exact stock).
+//   LF_FL_SP_PASSES  : 0 = OFF; > 0 = first k trunk passes sparse (capped at lastPass, e.g. 8 => passes 0..7 on R10);
+//                      -1 = all trunk passes except the last (pass < lastPass, e.g. 0..9 on R10).
+//   LF_FL_SP_TAU_X10 : adaptive smooth b_lse threshold in tenths of a log2 unit (default 26 => tau = 2.6f).
+//   LF_FL_SP_MIN_K   : minimum non-diagonal tiles kept per query tile (default 3).
+//   LF_FL_SP_DIAG    : diagonal protection bitmask (default 7 = qt | (row0>>6) | qt+-1).
+//   LF_FL_SP_MIN_N   : minimum token count N to activate (default 769).
+//   LF_FL_SP_SKIP_B  : leading Pairformer blocks kept dense on every pass (default 2).
+//   LF_FL_SP_ROW_TILE_PCT : per-row bias-only tile rescue threshold in percent (default 20 => rescue any tile
+//                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
+//                           max before exp2f; falls back dense on non-finite values or empty live rows).
+#ifndef LF_FL_SP_PASSES
+#define LF_FL_SP_PASSES 0
+#endif
+#ifndef LF_FL_SP_TAU_X10
+#define LF_FL_SP_TAU_X10 26
+#endif
+#ifndef LF_FL_SP_MIN_K
+#define LF_FL_SP_MIN_K 3
+#endif
+#ifndef LF_FL_SP_DIAG
+#define LF_FL_SP_DIAG 7
+#endif
+#ifndef LF_FL_SP_MIN_N
+#define LF_FL_SP_MIN_N 769
+#endif
+#ifndef LF_FL_SP_SKIP_B
+#define LF_FL_SP_SKIP_B 2
+#endif
+#ifndef LF_FL_SP_ROW_TILE_PCT
+#define LF_FL_SP_ROW_TILE_PCT 20
+#endif
+inline LF_TLS bool SPARSE_PASS = false;
+
+inline bool pairformerSparseEligible(const char* pre) {
+  if (!pre) return false;
+  constexpr char kPref[] = "trunk.pairformerBlocks.";
+  for (int i = 0; i < 23; ++i) if (pre[i] != kPref[i]) return false;
+  const char* p = pre + 23;
+  if (*p < '0' || *p > '9') return false;
+  int idx = 0;
+  while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
+  return (*p == '\0' || *p == '.') && idx >= LF_FL_SP_SKIP_B;
+}
 
 struct Params {
   CUtensorMap mq;            // qkvg f16 [rows][n][4W]: dims {4W, n, rows}, box {32, 64, 1}, 64B swizzle
@@ -91,6 +138,7 @@ struct Params {
   // (with pv8tPack: a pair's queries and gates alone, [2 W], the gates its second half)
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
+  uint32_t* spBuf = nullptr; // (block-sparse 8-bit pair attention tile mask / score scratch buffer)
 };
 
 #define FL90_DEVI __device__ __forceinline__

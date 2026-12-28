@@ -20,6 +20,14 @@ inline unsigned* pvOvfDev() {
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
   return d;
 }
+#if LF_FL_SP_PASSES != 0
+inline uint32_t* spBufDev() {
+  static LF_TLS uint32_t* d = nullptr;
+  // Deterministic pre-capture scratch: [16 u32 header][qtMaskG[H * 32]] (2,112 B at H=16; 64 KiB fixed).
+  if (!d) CK(cudaMalloc(&d, (size_t)65536));
+  return d;
+}
+#endif
 #if !defined(LF_FLASH90_TU)
 inline bool pvOverflowed() {
   if (!PV_HACC_USED || PV_HACC_OFF) return false;
@@ -34,6 +42,7 @@ inline bool pvOverflowed() {
 inline void resetJobPvHacc() {
   PV_HACC_OFF = PV_HACC_REFUSED;
   PV_HACC_USED = false;
+  SPARSE_PASS = false;
 }
 #endif
 // Internal linkage: approxExpAllowed()/pv8ApproxOn() read TU-local gApprox under LF_FLASH90_TU and lfmath::allow*Approx() in main TUs.
@@ -2049,6 +2058,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     GATE_OUT.gatherE8 = true;
                   }
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
+#if LF_FL_SP_PASSES != 0
+                  if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.heads <= 16 &&
+                      ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
+                    p.spBuf = spBufDev();
+                  }
+#endif
                   launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
@@ -2817,6 +2833,11 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         }
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
+#if LF_FL_SP_PASSES != 0
+        // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886)
+        p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                   r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
+#endif
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }

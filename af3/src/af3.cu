@@ -690,6 +690,9 @@ static int foldMain(int argc, char** argv) {
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
+#if LF_FL_SP_PASSES != 0
+    if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
+#endif
 #if LF_FG2R64_ADA
     { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
 #endif
@@ -1225,6 +1228,10 @@ static int foldMain(int argc, char** argv) {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
+#if LF_FL_SP_PASSES != 0
+    const int flSpLimit = (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
+    fl90::SPARSE_PASS = false;
+#endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -1232,6 +1239,17 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+#if LF_FL_SP_PASSES != 0
+      const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
+                            recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            lfmath::allowApprox() && (pass < flSpLimit);
+      if (pass == 0) {
+        fl90::SPARSE_PASS = wantFlSp;
+      } else if (wantFlSp != fl90::SPARSE_PASS) {
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        fl90::SPARSE_PASS = wantFlSp;
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -1254,6 +1272,7 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
@@ -1279,6 +1298,9 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
+#if LF_FL_SP_PASSES != 0
+    fl90::SPARSE_PASS = false;
+#endif
     TRI_PROD8.end();
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
