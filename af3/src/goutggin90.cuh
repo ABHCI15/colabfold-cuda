@@ -576,10 +576,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
         for (int c = 7; c >= 0; --c) {
           const uint32_t e0 = dst0[c], e1 = dst1[c];
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(dst0[2 * c]), "=r"(dst0[2 * c + 1]) : "r"(e0));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(dst1[2 * c]), "=r"(dst1[2 * c + 1]) : "r"(e1));
+#else
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(dst0[2 * c + 1]) : "h"((uint16_t)(e0 >> 16)));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(dst0[2 * c]) : "h"((uint16_t)e0));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(dst1[2 * c + 1]) : "h"((uint16_t)(e1 >> 16)));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(dst1[2 * c]) : "h"((uint16_t)e1));
+#endif
         }
       }
     } else {
@@ -803,8 +808,18 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             for (int sub = 0; sub < 2; ++sub) {
               const int nb = 4 * st + 2 * hh + sub;
               uint32_t xa, xb;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+              if (sub) {
+                asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(xa) : "r"(eA[hh]));
+                asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(xb) : "r"(eB[hh]));
+              } else {
+                asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(xa) : "r"(eA[hh]));
+                asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(xb) : "r"(eB[hh]));
+              }
+#else
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xa) : "h"((uint16_t)(eA[hh] >> (16 * sub))));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xb) : "h"((uint16_t)(eB[hh] >> (16 * sub))));
+#endif
               const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xa));
               const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xb));
               const float sc = 2.f * p.e8hg;
@@ -848,10 +863,20 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #endif
           }
         } else if constexpr (X_E8 && !X_W) {
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+          if (nb & 1) {
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(xa) : "r"(g0[nb >> 1]));
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(xb) : "r"(g1[nb >> 1]));
+          } else {
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(xa) : "r"(g0[nb >> 1]));
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(xb) : "r"(g1[nb >> 1]));
+          }
+#else
           const uint16_t a = (uint16_t)(g0[nb >> 1] >> (16 * (nb & 1)));
           const uint16_t b = (uint16_t)(g1[nb >> 1] >> (16 * (nb & 1)));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xa) : "h"(a));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xb) : "h"(b));
+#endif
         } else { xa = g0[nb]; xb = g1[nb]; }
         const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xa));
         const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xb));
@@ -951,10 +976,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               const int nb0 = 4 * st + 2 * hh;
               const uint32_t xA = e0[2 * st + hh], xB = e1[2 * st + hh];
               uint32_t h0a, h0b, h1a, h1b, o0a, o0b, o1a, o1b;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0a), "=r"(h1a) : "r"(xA));
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0b), "=r"(h1b) : "r"(xB));
+#else
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0a) : "h"((uint16_t)xA));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0b) : "h"((uint16_t)xB));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1a) : "h"((uint16_t)(xA >> 16)));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1b) : "h"((uint16_t)(xB >> 16)));
+#endif
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0a) : "r"(h0a), "r"(th0[nb0]));
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0b) : "r"(h0b), "r"(th1[nb0]));
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o1a) : "r"(h1a), "r"(th0[nb0 + 1]));
@@ -1013,10 +1043,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0b) : "r"(g0b));
               asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1a) : "r"(g1a));
               asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1b) : "r"(g1b));
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0a), "=r"(h1a) : "r"(xA));
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0b), "=r"(h1b) : "r"(xB));
+#else
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0a) : "h"((uint16_t)xA));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0b) : "h"((uint16_t)xB));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1a) : "h"((uint16_t)(xA >> 16)));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1b) : "h"((uint16_t)(xB >> 16)));
+#endif
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0a) : "r"(h0a), "r"(t0a));
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o0b) : "r"(h0b), "r"(t0b));
               asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(o1a) : "r"(h1a), "r"(t1a));

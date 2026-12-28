@@ -494,8 +494,13 @@ __device__ __forceinline__ uint4 t2Load8(const half* t2, size_t rowOff, size_t c
 }
 __device__ __forceinline__ uint4 t2Widen8(const uint4& v) {
   uint4 o;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+  asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(o.x), "=r"(o.y) : "r"(v.x));
+  asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(o.z), "=r"(o.w) : "r"(v.y));
+#else
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.x) : "h"((uint16_t)v.x)); asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.y) : "h"((uint16_t)(v.x >> 16)));
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.z) : "h"((uint16_t)v.y)); asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.w) : "h"((uint16_t)(v.y >> 16)));
+#endif
   return o;
 }
 #endif

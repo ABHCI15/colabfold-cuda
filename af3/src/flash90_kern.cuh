@@ -1961,13 +1961,18 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
             if constexpr ((K8 && !GATED) || NO_GATE) {
               r[e4] = cv(ov.x * inv, ov.y * inv);
             } else if constexpr (PACK_G8) {
-              auto e4toF2 = [](uint32_t u16) -> float2 {
+              auto e4toF2Word = [](uint32_t w, bool hi) -> float2 {
                 uint32_t h2;
-                asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+                if (hi) asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(h2) : "r"(w));
+                else    asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(h2) : "r"(w));
+#else
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(hi ? (w >> 16) : (w & 0xFFFFu))));
+#endif
                 return __half22float2(asH2(h2));
               };
               auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
-              const float2 gv = e4toF2(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
+              const float2 gv = e4toF2Word(ga[et], side != 0);
               r[e4] = cv(ov.x * inv * sg16(gv.x), ov.y * inv * sg16(gv.y));
             } else {
               auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
@@ -2013,13 +2018,18 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           if constexpr ((K8 && !GATED) || NO_GATE) {
             *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv, ov.y * inv);
           } else if constexpr (PACK_G8) {
-            auto e4toF2 = [](uint32_t u16) -> float2 {
+            auto e4toF2Word = [](uint32_t w, bool hi) -> float2 {
               uint32_t h2;
-              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+              if (hi) asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(h2) : "r"(w));
+              else    asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(h2) : "r"(w));
+#else
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(hi ? (w >> 16) : (w & 0xFFFFu))));
+#endif
               return __half22float2(asH2(h2));
             };
             auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
-            const float2 gv = e4toF2(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
+            const float2 gv = e4toF2Word(ga[et], side != 0);
             *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv * sg16(gv.x), ov.y * inv * sg16(gv.y));
           } else {
             auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
@@ -2061,13 +2071,15 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0, ov0.y * inv0);
           *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1, ov1.y * inv1);
         } else if constexpr (PACK_G8) {
-          auto e4toF2 = [](uint32_t u16) -> float2 {
-            uint32_t h2;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
-            return __half22float2(asH2(h2));
-          };
+          uint32_t ha, hb;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(ha), "=r"(hb) : "r"(ga[et]));
+#else
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(ha) : "h"((uint16_t)(ga[et] & 0xFFFFu)));
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hb) : "h"((uint16_t)(ga[et] >> 16)));
+#endif
           auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
-          const float2 a = e4toF2(ga[et] & 0xFFFFu), b = e4toF2(ga[et] >> 16);
+          const float2 a = __half22float2(asH2(ha)), b = __half22float2(asH2(hb));
           *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0 * sg16(a.x), ov0.y * inv0 * sg16(a.y));
           *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1 * sg16(b.x), ov1.y * inv1 * sg16(b.y));
         } else {

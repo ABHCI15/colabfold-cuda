@@ -2476,10 +2476,15 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         for (int hh = 0; hh < 2; ++hh) {
           const int nb0 = 4 * st + 2 * hh;
           uint32_t h0a, h0b, h1a, h1b, g0a, g0b, g1a, g1b;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0a), "=r"(h1a) : "r"(xA[hh]));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0b), "=r"(h1b) : "r"(xB[hh]));
+#else
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0a) : "h"((uint16_t)xA[hh]));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0b) : "h"((uint16_t)xB[hh]));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1a) : "h"((uint16_t)(xA[hh] >> 16)));
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1b) : "h"((uint16_t)(xB[hh] >> 16)));
+#endif
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0a) : "r"(h0a), "r"(tA[nb0]));
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0b) : "r"(h0b), "r"(tB[nb0]));
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1a) : "r"(h1a), "r"(tA[nb0 + 1]));
@@ -3251,10 +3256,15 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
           for (int hh = 0; hh < 2; ++hh) {
             const int nb0 = 4 * st + 2 * hh;
             uint32_t h0a, h0b, h1a, h1b, g0a, g0b, g1a, g1b;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0a), "=r"(h1a) : "r"(xA[hh]));
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0b), "=r"(h1b) : "r"(xB[hh]));
+#else
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0a) : "h"((uint16_t)xA[hh]));
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0b) : "h"((uint16_t)xB[hh]));
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1a) : "h"((uint16_t)(xA[hh] >> 16)));
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1b) : "h"((uint16_t)(xB[hh] >> 16)));
+#endif
             asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0a) : "r"(h0a), "r"(tA[nb0]));
             asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0b) : "r"(h0b), "r"(tB[nb0]));
             asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1a) : "r"(h1a), "r"(tA[nb0 + 1]));
