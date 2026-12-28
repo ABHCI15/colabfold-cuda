@@ -208,20 +208,23 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
 #if LF_OFOLD_LIN80
   const Wp wV = p("value_projection/weight"), wG = p("gate_projection/weight"), wO = p("output_projection/weight");
   if (!EXACT && wV.h && wG.h && wO.h) {
-    half* xH = tmp<half>(R * (size_t)Cm);
-    float* v = tmpf(R * (size_t)inner);
+    // Finish the pair projection before allocating the MSA buffers.
     XT* zn = tmp<XT>(P * (size_t)Cz);
     float* lg = tmpf(P * (size_t)H);
-    float* w = tmpf(P * (size_t)H);
-    ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
-    lin(xH, wV, v, R, Cm, inner);
     ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
     lin(zn, p("pair_projection/weight"), lg, P, Cz, H);
     fr(zn);
+    float* w = tmpf(P * (size_t)H);
     perm(w, lg, H, T, T, 1, (long long)T * H, H);
+    fr(lg);
     softmaxRows(w, (size_t)H * (size_t)T, T, mask2, T, -1e6f);
     half* wH = tmp<half>(P * (size_t)H);
     toHalfRowsK<float><<<blocks(P * (size_t)H), 256, 0, STREAM>>>(w, wH, P, H, H);
+    fr(w);
+    half* xH = tmp<half>(R * (size_t)Cm);
+    float* v = tmpf(R * (size_t)inner);
+    ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+    lin(xH, wV, v, R, Cm, inner);
     half* vhH = tmp<half>(R * (size_t)inner);
     lin80::perm4ToHalfK<<<blocks(R * (size_t)inner), 256, 0, STREAM>>>(
         vhH, v, T, S, hs, hs, inner, (long long)T * inner, 1, R * (size_t)inner);
@@ -230,12 +233,15 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
             false, false, T, S * hs, S * hs);
     fr(wH); fr(vhH);
     perm4(v, oh, S, T, H, hs, hs, (long long)S * hs, (long long)T * S * hs, 1);
+    fr(oh);
     float* g = tmpf(R * (size_t)inner);
     lin(xH, wG, g, R, Cm, inner);
+    fr(xH);
     half* vH = tmp<half>(R * (size_t)inner);
     lin80::gateSigToHalf(vH, g, v, R * (size_t)inner);
+    fr(g); fr(v);
     lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
-    fr(xH); fr(v); fr(lg); fr(w); fr(oh); fr(g); fr(vH);
+    fr(vH);
     return;
   }
 #endif
