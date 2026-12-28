@@ -24,6 +24,9 @@
 #ifndef LF_DT_TILES12
 #define LF_DT_TILES12 1      // (mx8diff12.h) 0: launchGemm's 64 x 128 and 128 x 128 tiles alone
 #endif
+#ifndef LF_MX8DF2_DOWN96_SM12
+#define LF_MX8DF2_DOWN96_SM12 1   // 1: use 128x96 on sms >= 170 Down (1536 -> 768) when tiles128 > sms && tiles96 < 2*sms
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
