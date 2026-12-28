@@ -663,7 +663,8 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
   if (t < n) y[t] = fmaxf(x[t], 0.f);
 }
 // g = silu(h1) * h2 (two separate projections, fc1 and fc2)
-__global__ void siluMulK(const float* __restrict__ h1, const float* __restrict__ h2, float* __restrict__ g, size_t n) {
+// g may replace h1. The second projection has its own storage.
+__global__ void siluMulK(const float* h1, const float* __restrict__ h2, float* g, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)h1 | (uintptr_t)h2 | (uintptr_t)g) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -713,7 +714,8 @@ inline void gatedAdd(float* x, const float* h, const float* gate, size_t rows, i
   gatedAddK<<<blocks(nt), 256, 0, STREAM>>>(x, h, gate, rows, C, ldg, map);
 }
 // y = h * sigmoid(g), elementwise
-__global__ void sigmoidMulK(const float* __restrict__ h, const float* __restrict__ g, float* __restrict__ y, size_t n) {
+// The trunk and the float token attention both use y == h.
+__global__ void sigmoidMulK(const float* h, const float* __restrict__ g, float* y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)h | (uintptr_t)g | (uintptr_t)y) & 15) == 0) {
     size_t n4 = n >> 2;
