@@ -152,9 +152,15 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
 #if LF_MXFP8_WIDE_SM12 == 2
   if (!lfmath::allowApprox()) return false;
 #endif
+#if LF_MXFP8_WIDE256_SM12 == 2
+  if (C == 256 && !lfmath::allowApprox()) return false;
+#endif
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  // Keep confidence heads exact 16-bit (PLUMB #8074969811: 8-bit confidence shifts Chai-1/Protenix-2/OpenDDE pTM/pLDDT).
-  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
+  // Keep confidence / affinity heads exact 16-bit (PLUMB #8074969811: 8-bit confidence shifts Chai-1/Protenix-2/OpenDDE pTM/pLDDT).
+  if (pre.compare(0, 11, "confidence.") == 0 ||
+      pre.compare(0, 14, "ddeConfidence.") == 0 ||
+      pre.compare(0, 9,  "affinity.") == 0)
+    return false;
   if (!supportedC(C) || I <= 0 || (I % 64) != 0) return false;
   if (rows < (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS || !x || !dst) return false;
   if ((((uintptr_t)x | (uintptr_t)dst) & 15) != 0) return false;
