@@ -167,6 +167,13 @@ class ScorePyTest(unittest.TestCase):
             post_cif = run / "eval" / "post" / "T1_seed42_sample0.cif"
             self.assertEqual(post_cif.read_text(encoding="utf-8"), "POST:V1")
 
+            # Only the stored union still includes T1. A stale prediction
+            # outside the union has no summary and must never be read.
+            (root / "subset.txt").write_text("T2\n")
+            (run / "run.json").write_text(json.dumps({"subset": str(root / "subset.txt"), "targets": ["T1", "T2"], "seeds": "42"}))
+            extra = run / "pred/T3"
+            extra.mkdir()
+            (extra / "T3.cif").write_text("stale")
             # Overwrite prediction with newer mtime and verify eval/post is regenerated.
             pred_cif = run / "pred" / "T1" / "T1_sample0.cif"
             time.sleep(0.05)
@@ -179,6 +186,8 @@ class ScorePyTest(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertEqual(post_cif.read_text(encoding="utf-8"), "POST:V2")
+            with (run / "eval/run/prediction_reference.csv").open() as f:
+                self.assertEqual([r["pdb_id"] for r in csv.DictReader(f)], ["T1"])
 
     def test_coverage_does_not_borrow_an_interface_from_another_sample(self):
         with tempfile.TemporaryDirectory() as td:
