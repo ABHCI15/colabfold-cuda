@@ -122,7 +122,32 @@ inline int tri16Ld(int n, int np) {
 #ifndef LF_TC_BIG12_TILES
 #define LF_TC_BIG12_TILES 1
 #endif
-inline int bf16TileBig(bool nt, int m) {
+#ifndef LF_B200_BF16_1209
+#define LF_B200_BF16_1209 1
+#endif
+inline int bf16TileBig(bool nt, int m, int batch = 0) {
+  // B200 (sm_100, C<=128) cuBLASLt 12.9.x (verified at cublasLtGetVersion() == 120901, CUDA 12.9.86)
+  // zero-workspace splitk=1 overrides (5-round bidirectional median-of-5, >=3.0% faster than default).
+  if (LF_B200_BF16_1209 && ccOf() == 100 && batch > 0 && batch <= 128 && m >= 208 && m <= 1408 && m % 16 == 0) {
+    static const bool v1209 = [] { const size_t v = cublasLtGetVersion(); return v >= 120900 && v < 130000; }();
+    if (v1209) {
+      static const short TN[][2] = {
+          {208, 414}, {224, 221}, {240, 416}, {256, 20}, {288, 183}, {304, 29}, {336, 408}, {352, 409},
+          {368, 32}, {400, 331}, {448, 29}, {464, 23}, {544, 32}, {592, 29}, {624, 29}, {656, 23},
+          {688, 23}, {912, 23}, {928, 23}, {944, 23}, {1296, 32}, {1328, 32}, {1360, 416}, {1376, 23},
+          {1408, 23},
+      };
+      static const short NT[][2] = {
+          {208, 414}, {224, 414}, {240, 20}, {256, 20}, {272, 479}, {288, 479}, {304, 29}, {320, 194},
+          {336, 20}, {352, 32}, {368, 32}, {384, 31}, {400, 333}, {416, 23}, {448, 23}, {480, 23},
+          {528, 151}, {544, 151}, {560, 209}, {640, 248}, {832, 20}, {896, 32}, {912, 23}, {928, 23},
+          {944, 23}, {960, 23}, {1040, 428}, {1056, 428}, {1344, 23}, {1360, 23}, {1376, 23}, {1392, 23},
+          {1408, 23},
+      };
+      const auto find = [&](const auto& tbl) { for (const auto& e : tbl) if (e[0] == m) return (int)e[1]; return 0; };
+      if (const int t = nt ? find(NT) : find(TN)) return t;
+    }
+  }
   if (LF_TC_BIG12_TILES && ccOf() == 120 && gemm16Sms() >= 150 && m >= 200 && m <= 1408) {
     if (m < 696) return 15;
     // (an RTX 5090, 170 SMs, loses with 19 there: OpenBind-0's trunk +0.6% at 700 tokens, +2.5% at 800; -0.7% at 900, -2.0% at 1,000. R's timings)
@@ -180,7 +205,7 @@ inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int
 // next even one (584 0.37 ms, 592 0.29; 600 0.41, 608 0.29)
 inline bool triPlane16(int n) { return n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150); }
 inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = false) {
-  if (m == n && n == k) if (const int t = bf16TileBig(nt, m)) return t;
+  if (m == n && n == k) if (const int t = bf16TileBig(nt, m, batch)) return t;
   if (m == n && n == k && batch > 128) {
     if (const Tri16At* t = tri16At(m)) {
       const int tile = ld == (m + 63) / 64 * 64 ? t->padded : ld == m ? t->flat : 0;
@@ -720,7 +745,7 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   }
 #endif
   const float zero = 0.f;
-  if (bf16TileBig(!outgoing, np) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
+  if (bf16TileBig(!outgoing, np, C) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
     if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
     return;
