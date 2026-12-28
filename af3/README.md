@@ -1,7 +1,7 @@
 # AlphaFold 3 in CUDA
 
-`cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also the models built on it: Boltz-2, Chai-1, Protenix-2,
-Protenix-v1, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1, HelixFold3, Helico and Nucleo. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
+`cf-af3` runs AlphaFold 3 and OFold natively on an NVIDIA GPU. It also runs Boltz-2, Chai-1, Protenix-2,
+Protenix-v1, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1, HelixFold3, Helico and Nucleo. It accepts an AlphaFold 3 job file
 or sequences with alignments. That covers proteins, DNA, RNA, ligands (by CCD code or SMILES), ions, glycans,
 modified residues and bases, covalent bonds, templates, crosslinks, and several seeds and samples. It writes what
 AlphaFold 3 writes: the structure and its confidence scores.
@@ -43,6 +43,7 @@ search). See the [top README](../README.md#what-you-need).
 | `openfold3` | OpenFold3 preview-2 (OpenFold3 0.4.5) | 352 MB | OpenBind-0's network with its own weights; the token transformer's pair LayerNorm per block, the column attention's pair bias transposed, and an alignment's repeated rows kept |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 | `helixfold3` | HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights; **non-commercial** (NC-SA): its code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows)) | 357 MB | its own template embedder (108 channels), RoPE in the diffusion transformer and its atom attention, an atom-level confidence head that re-encodes the sampled atoms, 4,096 MSA rows, 10 passes with `--defaults`; writes an OXT only at a chain's last residue and an OP3 only at its first, and ranks by 0.8 ipTM + 0.2 pTM - has_clash. Proteins, DNA, RNA, CCD ligands, alignments and templates; a modified residue, an `X`, a SMILES ligand, a free standard residue as a ligand and chains out of its order (protein, RNA, DNA) are refused by name |
+| `ofold` | OFold (OTeam-AI4S, ofold-high; AGPL-3.0, redistributed with the OFold authors' permission) | 9.1 GB | its own network, not an AlphaFold 3 branch (`src/ofold*.cuh`): mixture-of-experts transitions throughout (64 experts and a shared one, seven chosen by a sigmoid router with per-modality routing biases), a 3-block MSA trunk, a 32-block Pairformer and a 24-block token refiner; its own input features (`cpp/featurise/ofold_features.h`); by default f16 weights on the card (4.9 GB) with float32 accumulation, a bf16 pair and float32 routing (`--f32` for float32 throughout: float32 weights, 9.2 GB); 10 passes with `--defaults`. Proteins, DNA, RNA, CCD ligands, and in an AF3 job modified residues, covalent bonds (`bondedAtomPairs`) and templates as inline mmCIF; alignments. A SMILES ligand, a CCD component without coordinates, a cyclic chain, a CIF job, `--template=` and `--modify=` are refused by name. OFold's guidance potentials and its SITE/CONTACT constraints are not ported |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
 | `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.0 GB in float32) | Protenix v1 retrained for RNA. Reads RNA and protein alignments (`unpairedMsa`), accepts [explicit RNA templates](#rna-templates-nucleo) with the corresponding weights, counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary |
 
@@ -215,7 +216,7 @@ than fetched. Folds are byte-identical either way.
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
-| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, Protenix-v1, OpenDDE, OpenDDE-v2, HelixFold3, Helico and Nucleo 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
+| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, Protenix-v1, OpenDDE, OpenDDE-v2, HelixFold3, OFold, Helico and Nucleo 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
 | `--native-sampler` | | match the model's upstream diffusion sampler and per-pass MSA draw where unset: `--update=euler --schedule=karras --msa-draw=pass` (plus `--chai-second-order` for Chai-1). Combine with `--defaults` or `--af3-defaults` for full upstream reproducibility |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
@@ -328,6 +329,7 @@ structures. The table gives the relative error of the trunk's pair output agains
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
 | HelixFold3 (against colabfold-jax) | 1.4e-3 | 1.440 Å |
+| OFold (against genuine OFold at `--f32`, each pass from the reference's input) | 2.1e-7 to 7.0e-7 (pass 0) | 3.98 Å over five seeds x five samples (genuine 4.09) |
 | Helico (against its own PyTorch modules) | 9.6e-7 | 1.109 Å |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single
@@ -390,6 +392,8 @@ compilation. `cf-af3` was measured on 2026-11-30 and the references in November 
   past its trunk on ~2 structural tokens a residue: OpenDDE-v2 takes about 1,450 residues on a 40 GB A100 (CASP17 9oef)
   and about 2,900 on a 96 GB card - CASP17 9yrb (2,224 residues, 4,184 structural tokens) folded on an RTX PRO 6000 in
   34 minutes at OpenDDE's own settings (5 seeds x 5 samples), where OpenDDE 2.0.0 runs out of memory on the same card.
+  OFold takes about 2,000 tokens on a 40 GB A100 (its f16 weights hold 4.9 GB of the card, and it has none of the
+  large-input paths); past that it runs out of memory with a sentence after the weights are up, not before.
 - For large folds, use 100 diffusion steps: at 25 the sampler is not converged past ~2,000 tokens.
 - A refusal is one line, `Error: ...`, and a nonzero exit: an unknown model or flag, a job the reader cannot take, a
   flag the input cannot use.
