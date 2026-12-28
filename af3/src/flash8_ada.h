@@ -28,9 +28,7 @@
 #ifndef LF_FLASH8_ADA_BFW_MIN_LT128
 #define LF_FLASH8_ADA_BFW_MIN_LT128 1000 // skips L=800 odd q64=13 regression (+0.86% L4 / +0.62% 66-SM def)
 #endif
-#ifndef LF_GRID_QG_PACK
-#define LF_GRID_QG_PACK 0
-#endif
+#include "grid_qg_pack.h"
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
 #include <cstdint>

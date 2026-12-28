@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "grid_qg_pack.h"
 namespace f8a {
 struct Rect { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; };
 // gridInK's form at C 128, NQ 512, NC 64 columns a stage (64 x 128 bytes), one row tile a warp
@@ -45,9 +46,6 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
 // sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0
 #ifndef LF_TOUT_GIN_P16
 #define LF_TOUT_GIN_P16 1
-#endif
-#ifndef LF_GRID_QG_PACK
-#define LF_GRID_QG_PACK 0
 #endif
 constexpr int TOUT_GIN_QSTRIDE = LF_GRID_QG_PACK ? (3 * 128 / 2) : (4 * 128);
 constexpr int TOUT_GIN_GOFF = LF_GRID_QG_PACK ? (128 / 2) : (3 * 128);
