@@ -115,11 +115,11 @@ __global__ void columnEnds(int ncols, const int* start, const int* padded, int* 
 // layout in place (good[1] set: the evaluation relists from it), until the host builds the engine for the new one. (Inside a graph -
 // a re-sort omm's integrator replays - nothing else could see it before the forces.)
 __global__ void layoutCommit(int ncols, int maxSlots, const int* good, const int* startN, const int* endN, int* start, int* end,
-                             int* slotAtom, float4* spos, float2* slj, float* sc6, unsigned* maxHz, unsigned* driftBits, int* work) {
+                             int* slotAtom, float4* spos, float2* slj, float* sc6, float* shalf, unsigned* maxHz, unsigned* driftBits, int* work) {
     if (!*good) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < ncols) { start[i] = startN[i]; end[i] = endN[i]; }
-    if (i < maxSlots) { slotAtom[i] = -1; spos[i] = make_float4(0.f, 0.f, 0.f, 0.f); slj[i] = make_float2(0.f, 0.f); if (sc6) sc6[i] = 0.f; }
+    if (i < maxSlots) { slotAtom[i] = -1; spos[i] = make_float4(0.f, 0.f, 0.f, 0.f); slj[i] = make_float2(0.f, 0.f); if (sc6) sc6[i] = 0.f; if (shalf) shalf[i] = 0.f; }
     if (i == 0) { *maxHz = 0; *driftBits = 0; work[0] = work[1] = 0; }
 }
 __global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* slotOff, const int* colPadStart, int maxSlots,
@@ -147,7 +147,7 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
     int at[GS]; float4 ps[GS]; float hs[GS];   // (every load first: with a slot's stores between them, each waited for the one before)
 #pragma unroll
-    for (int a = 0; a < GS; a++) { const int s = g * GS + a; at[a] = slotAtom[s]; ps[a] = spos[s]; hs[a] = shalf[s]; }
+    for (int a = 0; a < GS; a++) { const int s = g * GS + a; at[a] = slotAtom[s]; ps[a] = spos[s]; hs[a] = at[a] >= 0 ? shalf[s] : 0.f; }
 #pragma unroll
     for (int a = 0; a < GS; a++) {
         int s = g * GS + a; if (at[a] < 0) { brec[s] = make_float4(0.f, 0.f, 0.f, -1.f); continue; }
