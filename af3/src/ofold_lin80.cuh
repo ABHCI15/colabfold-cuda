@@ -3100,6 +3100,13 @@ struct Lin80State {
 
   void ensureHook();
 
+  // Roll back an unpublished entry. Cached pointers stay valid for captured graphs.
+  void discardHeld(void* p) {
+    auto it = std::find(heldAllocs.begin(), heldAllocs.end(), p);
+    if (it == heldAllocs.end()) return;
+    CK(cudaFreeAsync(p, STREAM));
+    heldAllocs.erase(it);
+  }
   void* allocHeld(size_t bytes) {
     ensureHook();
     void* p = nullptr;
@@ -3232,6 +3239,7 @@ inline const half* getConcat2Half(const half* w0, int o0, const half* w1, int o1
   if (cudaMemcpyAsync(dst, w0, n0 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess ||
       cudaMemcpyAsync(dst + n0, w1, n1 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess) {
     cudaGetLastError();
+    st.discardHeld(dst);
     return nullptr;
   }
   st.concatCache.emplace(key, dst);
@@ -3257,6 +3265,7 @@ inline const half* getConcat4Half(const half* w0, int o0, const half* w1, int o1
       cudaMemcpyAsync(dst + n0 + n1, w2, n2 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess ||
       cudaMemcpyAsync(dst + n0 + n1 + n2, w3, n3 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess) {
     cudaGetLastError();
+    st.discardHeld(dst);
     return nullptr;
   }
   st.concatCache.emplace(key, dst);
@@ -3271,19 +3280,19 @@ inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int 
   if (it != st.foldCache.end()) return it->second;
   if (capturingNow()) return nullptr;
   const size_t total = (size_t)nb * (size_t)outPerBlk * (size_t)in;
-  half* dst = static_cast<half*>(st.allocHeld(total * sizeof(half)));
+  // Keep the overflow flag in the same allocation. A second pool
+  // allocation could fail after we had reserved the entire weight.
+  const size_t flagOffset = (total + 1u) & ~size_t(1);  // half elements, aligned for int
+  half* dst = static_cast<half*>(st.allocHeld(flagOffset * sizeof(half) + sizeof(int)));
   if (!dst) return nullptr;
-  int* dBad = nullptr;
-  if (cudaMallocAsync(&dBad, sizeof(int), STREAM) != cudaSuccess) {
-    cudaGetLastError();
-    return nullptr;
-  }
-  cudaMemsetAsync(dBad, 0, sizeof(int), STREAM);
+  int* dBad = reinterpret_cast<int*>(dst + flagOffset);
+  CK(cudaMemsetAsync(dBad, 0, sizeof(int), STREAM));
   foldAdaWeightHalfK<<<blocks(total), 256, 0, STREAM>>>(wBase, lnBase, dst, nb, outPerBlk, in, dBad);
+  CK(cudaGetLastError());
   int hBad = 1;
-  cudaMemcpyAsync(&hBad, dBad, sizeof(int), cudaMemcpyDeviceToHost, STREAM);
-  cudaStreamSynchronize(STREAM);
-  cudaFreeAsync(dBad, STREAM);
+  CK(cudaMemcpyAsync(&hBad, dBad, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  if (hBad) st.discardHeld(dst);
   const half* res = (hBad == 0) ? dst : nullptr;
   st.foldCache.emplace(key, res);
   return res;
