@@ -226,17 +226,26 @@ inline GridSave gridForwardBf(const GridAttn& g, const Dialect& d, const real* p
   const size_t nn = (size_t)n * n;
   const int HD = g.H * g.D;
   GridSave s; s.n = n; s.bf = true;
-  bf* xn = bfGet(nn * g.C);
-  s.ln = lnForward(g.ln, pair, xn, nn);
   s.nb = ARENA.get(nn * g.H);
-  {
-    Scratch scratch;
-    real* raw = ARENA.get(nn * g.H);
-    linearFwdBf(g.bias, xn, raw, nn);
-    gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(raw, s.nb, n, g.H, g.transpose && d.swapTransposedBias, false);
+  const bool fusedBias = g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans;
+  bf *xn = nullptr, *act = nullptr;
+  if (fusedBias) {
+    act = bfGet(nn * g.C);
+    if (!g.transpose) xn = act;
+    s.ln = lnForwardPairBias(g.ln, pair, act, nn, g.bias.w, s.nb, g.H, nullptr,
+                             g.transpose && d.swapTransposedBias ? n : 0, false, g.transpose ? n : 0);
+  } else {
+    xn = bfGet(nn * g.C);
+    s.ln = lnForward(g.ln, pair, xn, nn);
+    {
+      Scratch scratch;
+      real* raw = ARENA.get(nn * g.H);
+      linearFwdBf(g.bias, xn, raw, nn);
+      gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(raw, s.nb, n, g.H, g.transpose && d.swapTransposedBias, false);
+    }
+    act = xn;
+    if (g.transpose) { act = bfGet(nn * g.C); swap01(xn, act, n, n, g.C); }
   }
-  bf* act = xn;
-  if (g.transpose) { act = bfGet(nn * g.C); swap01(xn, act, n, n, g.C); }
   const int P = 4 * HD;
   bf* W = bfGet((size_t)g.C * P);
   packQkvg(g, W, nullptr, false);
@@ -321,12 +330,17 @@ inline void gridBackwardBf(GridAttn& g, const Dialect& d, const GridSave& s, con
   // dx in bf16 (its transpose too): the LayerNorm's backward is its only reader
   bf* dact = bfGet(nn * g.C);
   mmBTBf(dqkvg, W, dact, (int)nn, g.C, P);
-  bf* dxn = dact;
-  if (g.transpose) { dxn = bfGet(nn * g.C); swap01(dact, dxn, n, n, g.C); }
-  real* draw = ARENA.zeros(nn * g.H);
-  gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(draw, dnb, n, g.H, g.transpose && d.swapTransposedBias, true);
-  linearBwdBf(g.bias, xn, toBf(draw, nn * g.H), dxn, nn, true);
-  lnBackward(g.ln, s.ln, dxn, dpair, nn, true);
+  if (g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans) {
+    lnBackwardPairBias(g.ln, s.ln, dact, dpair, nn, true, dnb, g.bias.w, g.H,
+                       g.transpose && d.swapTransposedBias ? n : 0, g.transpose ? n : 0);
+  } else {
+    bf* dxn = dact;
+    if (g.transpose) { dxn = bfGet(nn * g.C); swap01(dact, dxn, n, n, g.C); }
+    real* draw = ARENA.zeros(nn * g.H);
+    gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(draw, dnb, n, g.H, g.transpose && d.swapTransposedBias, true);
+    linearBwdBf(g.bias, xn, toBf(draw, nn * g.H), dxn, nn, true);
+    lnBackward(g.ln, s.ln, dxn, dpair, nn, true);
+  }
 }
 #endif
 // pair [n, n, C] -> out (+= when beta 1), mask / maskT [n, n]
@@ -338,17 +352,24 @@ inline GridSave gridForward(const GridAttn& g, const Dialect& d, const real* pai
   size_t nn = (size_t)n * n;
   const int HD = g.H * g.D;
   GridSave s; s.n = n;
-  s.xn = ARENA.get(nn * g.C);
-  s.ln = lnForward(g.ln, pair, s.xn, nn);
   s.nb = ARENA.get(nn * g.H);
-  {
-    Scratch scratch;
-    real* raw = ARENA.get(nn * g.H);
-    g.bias.forward(s.xn, raw, nn);
-    gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(raw, s.nb, n, g.H, g.transpose && d.swapTransposedBias, false);
+  if (g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans) {
+    s.act = ARENA.get(nn * g.C);
+    s.xn = g.transpose ? nullptr : s.act;
+    s.ln = lnForwardPairBias(g.ln, pair, s.act, nn, g.bias.w, s.nb, g.H, nullptr,
+                             g.transpose && d.swapTransposedBias ? n : 0, g.transpose ? n : 0);
+  } else {
+    s.xn = ARENA.get(nn * g.C);
+    s.ln = lnForward(g.ln, pair, s.xn, nn);
+    {
+      Scratch scratch;
+      real* raw = ARENA.get(nn * g.H);
+      g.bias.forward(s.xn, raw, nn);
+      gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(raw, s.nb, n, g.H, g.transpose && d.swapTransposedBias, false);
+    }
+    s.act = s.xn;
+    if (g.transpose) { s.act = ARENA.get(nn * g.C); swap01(s.xn, s.act, n, n, g.C); }
   }
-  s.act = s.xn;
-  if (g.transpose) { s.act = ARENA.get(nn * g.C); swap01(s.xn, s.act, n, n, g.C); }
   s.qkvg = ARENA.get(nn * 4 * HD);
   real *q = s.qkvg, *k = q + nn * HD, *v = k + nn * HD, *gt = v + nn * HD;
   g.q.forward(s.act, q, nn); g.k.forward(s.act, k, nn); g.v.forward(s.act, v, nn); g.gate.forward(s.act, gt, nn);
@@ -402,12 +423,17 @@ inline void gridBackward(GridAttn& g, const Dialect& d, const GridSave& s, const
   g.k.backward(s.act, dk, dact, nn, true);
   g.v.backward(s.act, dv, dact, nn, true);
   g.gate.backward(s.act, dg, dact, nn, true);
-  real* dxn = dact;
-  if (g.transpose) { dxn = ARENA.get(nn * g.C); swap01(dact, dxn, n, n, g.C); }
-  real* draw = ARENA.zeros(nn * g.H);
-  gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(draw, dnb, n, g.H, g.transpose && d.swapTransposedBias, true);
-  g.bias.backward(s.xn, draw, dxn, nn, true);
-  lnBackward(g.ln, s.ln, dxn, dpair, nn, true);
+  if (g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans) {
+    lnBackwardPairBias(g.ln, s.ln, dact, dpair, nn, true, dnb, g.bias.w, g.H,
+                       g.transpose && d.swapTransposedBias ? n : 0, g.transpose ? n : 0);
+  } else {
+    real* dxn = dact;
+    if (g.transpose) { dxn = ARENA.get(nn * g.C); swap01(dact, dxn, n, n, g.C); }
+    real* draw = ARENA.zeros(nn * g.H);
+    gridBiasK<<<blocks(nn * g.H), 256, 0, STREAM>>>(draw, dnb, n, g.H, g.transpose && d.swapTransposedBias, true);
+    g.bias.backward(s.xn, draw, dxn, nn, true);
+    lnBackward(g.ln, s.ln, dxn, dpair, nn, true);
+  }
 }
 
 // ---------------------------------------------------------------- the single track's attention, pair-biased
@@ -433,9 +459,9 @@ inline SingleSave singleForward(const SingleAttn& a, const real* single, const r
   size_t nn = (size_t)n * n;
   const int HD = a.H * a.D;
   SingleSave s; s.n = n;
+  s.pl = ARENA.get(nn * a.H);
   s.pn = ARENA.get(nn * a.Cz);
   s.pln = lnForward(a.pairLn, pair, s.pn, nn);
-  s.pl = ARENA.get(nn * a.H);
   {
     Scratch scratch;
     real* raw = ARENA.get(nn * a.H);

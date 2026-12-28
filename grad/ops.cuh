@@ -164,7 +164,7 @@ inline LnSave lnForward(const LayerNorm& ln, const bf* x, real* y, size_t rows, 
 // recomputes - no transpose of dnb, no rank-H GEMM writing a float [rows, C], no re-read of a saved y.
 
 
-struct LnPairBias { const real* dnb = nullptr; const real* w = nullptr; real* part = nullptr; const real* beta = nullptr; };
+struct LnPairBias { const real* dnb = nullptr; const real* w = nullptr; real* part = nullptr; const real* beta = nullptr; int swapN = 0; int swapY = 0; };
 template <int N, class X = real, class DY = real, class DX = real, int HB = 0>   // (DX bf16: a bf16 running gradient)
 __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
                           const real* __restrict__ mean, const real* __restrict__ rstd, DX* __restrict__ dx,
@@ -190,13 +190,14 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
   }
   auto row = [&](size_t r, const real* nb) {
     const X* xr = x + r * C;
+    const size_t yr = (HB > 0 && pbias.swapY) ? (r % (size_t)pbias.swapY) * (size_t)pbias.swapY + r / (size_t)pbias.swapY : r;
     const real mu = mean ? mean[r] : (real)0, rs = rstd[r];   // (mean null: x is centred, LayerNorm::saveBf)
     real xh[N], dv[N], s1 = 0, s2 = 0;
 #pragma unroll
     for (int k = 0; k < N; ++k) {
       xh[k] = (ldr(xr + lane + 32 * k) - mu) * rs;
       if constexpr (HB > 0) {
-        dv[k] = dy ? ldr(dy + r * C + lane + 32 * k) : (real)0;
+        dv[k] = dy ? ldr(dy + yr * C + lane + 32 * k) : (real)0;
         const real y = xh[k] * gg[k] + bb[k];
 #pragma unroll
         for (int h = 0; h < HB; ++h) { dv[k] += nb[h] * Ws[h][lane + 32 * k]; pw[k][h] += y * nb[h]; }
@@ -224,7 +225,9 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
       __syncthreads();
       for (int i = threadIdx.x; i < HB * TR; i += blockDim.x) {
         const int h = i / TR, j = i % TR;
-        nbS[h][j] = t0 + j < r1 ? pbias.dnb[(size_t)h * rows + t0 + j] : (real)0;
+        const size_t rr = t0 + (size_t)j;
+        const size_t src = pbias.swapN ? (rr % (size_t)pbias.swapN) * (size_t)pbias.swapN + rr / (size_t)pbias.swapN : rr;
+        nbS[h][j] = rr < r1 ? pbias.dnb[(size_t)h * rows + src] : (real)0;
       }
       __syncthreads();
       for (int j = warp; j < TR && t0 + j < r1; j += warps) {
@@ -246,16 +249,18 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
     if (db) addFx(&db[c], fb ? fb + c : nullptr, b);
   }
   if constexpr (HB > 0) {   // dw a head at a time through the same [warps][C] of shared memory
+    if (pbias.part) {
 #pragma unroll
-    for (int h = 0; h < HB; ++h) {
-      __syncthreads();
+      for (int h = 0; h < HB; ++h) {
+        __syncthreads();
 #pragma unroll
-      for (int k = 0; k < N; ++k) sh[warp * C + lane + 32 * k] = pw[k][h];
-      __syncthreads();
-      for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        real a = 0;
-        for (int w = 0; w < warps; ++w) a += sh[w * C + c];
-        pbias.part[(size_t)blockIdx.x * C * HB + c * HB + h] = a;   // (a block's partial: summed by sumColsK)
+        for (int k = 0; k < N; ++k) sh[warp * C + lane + 32 * k] = pw[k][h];
+        __syncthreads();
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+          real a = 0;
+          for (int w = 0; w < warps; ++w) a += sh[w * C + c];
+          pbias.part[(size_t)blockIdx.x * C * HB + c * HB + h] = a;   // (a block's partial: summed by sumColsK)
+        }
       }
     }
   }
@@ -332,27 +337,132 @@ __global__ void sumColsK(real* dw, const real* part, int parts, int n) {
   __syncthreads();
   if (w == 0 && c < n) { for (int k = 1; k < 8; ++k) a += sh[k][threadIdx.x]; dw[c] += a; }
 }
+// lnForward with a pair bias nb[h, dst] = sum_c y[r, c] w[c, h] (+ extra[r]) fused in one pass over x:
+// y may be null (SingleAttn's pairLn + pairProj, saving rows * C floats of arena); swapN > 0 transposes nb [swapN, swapN];
+// swapY > 0 writes y transposed [swapY, swapY, C] (GridAttn's column attention, fusing swap01).
+template <int N, int HB, class Y = real, class XC = Y, class X = real>
+__global__ void lnPairBiasFwdK(const X* __restrict__ x, const real* __restrict__ g, const real* __restrict__ b,
+                               Y* __restrict__ y, real* __restrict__ mean, real* __restrict__ rstd,
+                               const real* __restrict__ w, real* __restrict__ nb, const real* __restrict__ extra,
+                               size_t rows, real eps, XC* __restrict__ xc = nullptr, int swapN = 0, int swapY = 0) {
+  constexpr int C = 32 * N, TR = 32;
+  __shared__ real Ws[HB][C];
+  __shared__ real nbS[HB][TR + 1];
+  for (int i = threadIdx.x; i < HB * C; i += blockDim.x) Ws[i % HB][i / HB] = w[i];
+  __syncthreads();
+  const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  real gg[N], bb[N];
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    gg[k] = g ? g[lane + 32 * k] : (real)1;
+    bb[k] = b ? b[lane + 32 * k] : (real)0;
+  }
+  const size_t t0 = (size_t)blockIdx.x * TR;
+  for (int j = warp; j < TR; j += warps) {
+    const size_t r = t0 + (size_t)j;
+    if (r >= rows) continue;
+    const X* xr = x + r * C;
+    real xv[N], s = 0;
+#pragma unroll
+    for (int k = 0; k < N; ++k) { xv[k] = ldr(xr + lane + 32 * k); s += xv[k]; }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const real mu = s / C;
+    real v = 0;
+#pragma unroll
+    for (int k = 0; k < N; ++k) { const real d = xv[k] - mu; v += d * d; }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    const real rs = rsqrt(v / C + eps);
+    if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
+    const size_t yr = swapY ? (r % (size_t)swapY) * (size_t)swapY + r / (size_t)swapY : r;
+    real acc[HB];
+#pragma unroll
+    for (int h = 0; h < HB; ++h) acc[h] = 0;
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+      const int c = lane + 32 * k;
+      const real yv = (xv[k] - mu) * rs * gg[k] + bb[k];
+      if (y) y[yr * C + c] = (Y)yv;
+      if (xc) xc[r * C + c] = (XC)(xv[k] - mu);
+#pragma unroll
+      for (int h = 0; h < HB; ++h) acc[h] += yv * Ws[h][c];
+    }
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      real sum = acc[h];
+      for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+      if (lane == 0) nbS[h][j] = sum;
+    }
+  }
+  __syncthreads();
+  const size_t r = t0 + (size_t)lane;
+  if (r < rows) {
+    const size_t dst = swapN ? (r % (size_t)swapN) * (size_t)swapN + r / (size_t)swapN : r;
+    const real ex = extra ? extra[dst] : (real)0;
+    for (int h = warp; h < HB; h += warps) nb[(size_t)h * rows + dst] = nbS[h][lane] + ex;
+  }
+}
+
+inline LnSave lnForwardPairBias(const LayerNorm& ln, const real* x, real* y, size_t rows, const Param& w, real* nb,
+                                int H, const real* extra = nullptr, int swapN = 0, int swapY = 0) {
+  if (ln.C != 128 || (H != 4 && H != 8 && H != 16)) { fprintf(stderr, "lnForwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
+  LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
+  if (!rows) return s;
+  const unsigned gr = (unsigned)((rows + 31) / 32);
+#ifndef GRAD_F64
+  if (BF16 && ln.saveBf) {
+    bf* xb = bfGet(rows * ln.C);
+    if (H == 4)      lnPairBiasFwdK<4, 4,  real, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+    else if (H == 8) lnPairBiasFwdK<4, 8,  real, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+    else             lnPairBiasFwdK<4, 16, real, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+    s.xb = xb; s.x = nullptr;
+    return s;
+  }
+#endif
+  if (H == 4)      lnPairBiasFwdK<4, 4><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, (real*)nullptr, swapN, swapY);
+  else if (H == 8) lnPairBiasFwdK<4, 8><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, (real*)nullptr, swapN, swapY);
+  else             lnPairBiasFwdK<4, 16><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, (real*)nullptr, swapN, swapY);
+  return s;
+}
+#ifndef GRAD_F64
+inline LnSave lnForwardPairBias(const LayerNorm& ln, const real* x, bf* y, size_t rows, const Param& w, real* nb,
+                                int H, const real* extra = nullptr, int swapN = 0, bool saveBf = false, int swapY = 0) {
+  if (ln.C != 128 || (H != 4 && H != 8 && H != 16)) { fprintf(stderr, "lnForwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
+  LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
+  if (!rows) return s;
+  const unsigned gr = (unsigned)((rows + 31) / 32);
+  bf* xb = (BF16 && (ln.saveBf || saveBf)) ? bfGet(rows * ln.C) : nullptr;
+  if (xb) { s.xb = xb; s.x = nullptr; }
+  if (H == 4)      lnPairBiasFwdK<4, 4,  bf, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+  else if (H == 8) lnPairBiasFwdK<4, 8,  bf, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+  else             lnPairBiasFwdK<4, 16, bf, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, w.w, nb, extra, rows, ln.eps, xb, swapN, swapY);
+  return s;
+}
+#endif
+
 // lnBackward with a pair bias read off its output (LnPairBias): dnb [H, rows], w [C, H] and its gradient; dy may be
-// null (the bias the LayerNorm's only reader). C 128 and H 4 or 8 - every AF2 pair bias.
+// null (the bias the LayerNorm's only reader). C 128 and H in {4, 8, 16} - AF2 and AF3 pair biases.
 template <class DY, class DX>
 inline void lnBackwardPairBias(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx, size_t rows, bool accumulate,
-                               const real* dnb, Param& w, int H) {
-  if (ln.C != 128 || (H != 4 && H != 8)) { fprintf(stderr, "lnBackwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
+                               const real* dnb, Param& w, int H, int swapN = 0, int swapY = 0) {
+  if (ln.C != 128 || (H != 4 && H != 8 && H != 16)) { fprintf(stderr, "lnBackwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
+  if (!rows) return;
   Scratch scratch;
   const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
   const int n = ln.C * H;
-  const LnPairBias pb{dnb, w.w, ARENA.get((size_t)gr * n), ln.b.w};
+  const LnPairBias pb{dnb, w.w, w.g ? ARENA.get((size_t)gr * n) : nullptr, ln.b.w, swapN, swapY};
   const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients)
 #ifndef GRAD_F64
   if (s.xb) {   // (x - mean in bf16: a zero mean)
     const bf* xb = static_cast<const bf*>(s.xb);
-    if (H == 4) lnBwdRegK<4, bf, DY, DX, 4><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
-    else lnBwdRegK<4, bf, DY, DX, 8><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+    if (H == 4)      lnBwdRegK<4, bf, DY, DX, 4><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+    else if (H == 8) lnBwdRegK<4, bf, DY, DX, 8><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+    else             lnBwdRegK<4, bf, DY, DX, 16><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
   } else
 #endif
-  if (H == 4) lnBwdRegK<4, real, DY, DX, 4><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
-  else lnBwdRegK<4, real, DY, DX, 8><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+  if (H == 4)      lnBwdRegK<4, real, DY, DX, 4><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+  else if (H == 8) lnBwdRegK<4, real, DY, DX, 8><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+  else             lnBwdRegK<4, real, DY, DX, 16><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
   fg.finish(); fb.finish();
   if (w.g) sumColsK<<<(n + 31) / 32, 256, 0, STREAM>>>(w.g, pb.part, (int)gr, n);
 }
