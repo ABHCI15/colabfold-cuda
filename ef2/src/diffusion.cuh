@@ -1056,26 +1056,15 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     }
     d.wAda = cachedWAda;
     d.wOut = cachedWOut;
-    int Hd = (int)dimOf("f/diffusion/tokenBlocks/0/transition/outWeights", 0), Ah = d.atoms.ctx.hidden;
-    const half* xh = (const half*)d.G;
-    gemmHPre(d.snScaledH, d.wAda, d.G, T, Ct, 4 * nb * Ct, 0.f, 1.f, Ct, d.entries * Ct);
-    gemmHPre(d.snScaledH, d.wOut, d.G, T, Ct, 2 * nb * Ct, 0.f, 1.f, Ct, d.entries * Ct);
-    gemmHPre(d.snScaledH, Fh("diffusion/singleToToken"), d.single, T, Ct, Ct);
-    if (d.flashBias) { if ((Ct & 7) == 0) ltGemm(d.snScaledH, Wh("f/diffusion/tokenBlocks/0/attention/qkvg~"), d.G, true, T, Ct, 4 * Ct, nullptr, false, 0.f); else gemmHPre(d.snScaledH, Wh("f/diffusion/tokenBlocks/0/attention/qkvg~"), d.G, T, Ct, 4 * Ct); }
-    gemmHPre(d.snScaledH, Fh("diffusion/tokenBlocks/0/transition/swishWeights"), d.G, T, Ct, 2 * Hd);
-    gemmHPre(xh, Fh("diffusion/tokenBlocks/0/transition/outWeights"), d.single, T, Hd, Ct);
-    gemmHPre(xh, Fh("diffusion/sTransitions/0/outProjection"), d.single, T, Hd, Ct, 1.f);
-    gemmHPre(d.snScaledH, Fh("diffusionAtomDecoder/tokenToAtom"), d.G, T, Ct, Ca);
-    gemmHPre(xh, Wh("f/diffusionAtomEncoder/blocks/0/qkvg~"), d.G, A, Ca, 4 * Ca);
-    if (d.modHalf && (Ah & 7) == 0) {
-      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, true, A, Ca, Ca, nullptr, false, 0.f);
-      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
-      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, true, A, Ah, Ca, nullptr, false, 0.f);
-    } else {
-      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, A, Ca, Ca);
-      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
-      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, A, Ah, Ca);
-    }
+    // Every sampler runs its first step eagerly, creating the plans for its actual row counts.
+    // Keep the weight loads here so the sampler sees the same available memory. The two QKVG
+    // concatenations were already prepared above. Dummy GEMMs read unwritten inputs and the
+    // atom shapes used the same buffer for their input and output.
+    for (const char* name : {"diffusion/singleToToken", "diffusion/tokenBlocks/0/transition/swishWeights",
+                             "diffusion/tokenBlocks/0/transition/outWeights", "diffusion/sTransitions/0/outProjection",
+                             "diffusionAtomDecoder/tokenToAtom", "diffusionAtomEncoder/blocks/0/attnOut",
+                             "diffusionAtomEncoder/blocks/0/ffnUp", "diffusionAtomEncoder/blocks/0/ffnDown"})
+      (void)Fh(name);
   }
   d.level = dalloc(4);
   CK(cudaStreamSynchronize(STREAM));
