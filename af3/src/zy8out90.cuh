@@ -393,8 +393,7 @@ __global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P 
 #pragma unroll
     for (int s = 0; s < PRE; ++s) { mbar_expect(bars + s, SB); loadB(s, s); }
   }
-  // The encoder projection fills both stages once, with no refill.
-  static_assert(K == 768 || K == 1536 || (K == 128 && NW == 3 && BN == 256 && ST == 2 && !HACC), "qkv16 K");
+  static_assert(K == 768 || K == 1536, "qkv16 K");
   static_assert((NW > 1 ? 2 : 1) * ST * 8 <= 96, "qkv16 spare word");
   if (tid == 128 * NW - 1) {
     uint32_t w, t = (uint32_t)p.M;

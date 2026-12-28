@@ -3,7 +3,6 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
-#include "aggproj90.h"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
 #if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
@@ -3328,20 +3327,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
-    const std::string wAggr = E + ".projectAtomFeaturesForAggr";
-#if LF_AGG_PROJ90 && defined(LF_AF3_MAIN_TU)
-    // WARP #545a1. Only the diffusion step without taps passes snProj.
-    if (snProj && aggr16 && pdlOn() && C == 128 && o.perToken == 768 && qRows && qRows <= ((size_t)1 << 28) &&
-        !(((uintptr_t)act16 | (uintptr_t)projected) & 15) && lenW(wAggr) == (size_t)C * o.perToken) {
-      // Match linear's untrimmed Wh even with --approx. A cold eager pack must finish before preloading W.
-      const half* wPerm = ptc::kMajor<true>(Wh(wAggr), C, o.perToken, /*keepAllBits=*/true);
-      const bool usePdl = pdlUse() && capturingNow();
-      dgemm90::tu_runAggProj(act16, wPerm, projected, (int)qRows, STREAM, usePdl);
-    } else
-#endif
-    {
-      linear<half, half>(act16, projected, qRows, C, o.perToken, wAggr);
-    }
+    linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
     static const bool stepFuse = true;
