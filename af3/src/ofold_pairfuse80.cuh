@@ -2855,7 +2855,7 @@ inline bool mhaHalf80AttnOnlyPreQuantI8(const L& a, const int8_t* x8, const floa
 #endif
 #endif
 
-#if LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2
+#if LF_OFOLD_FLASH80_V2
 inline bool mhaHalf80AttnOnly(const L& a, const half* xH, int B, int Lq, int Lk, int C, int H,
                               ofoldFlash80::AttnP16 ap16, half* oH) {
   if (EXACT || !ofoldFlash80::readyV2()) return false;
@@ -2889,6 +2889,21 @@ inline bool mhaHalf80AttnOnly(const L& a, const half* xH, int B, int Lq, int Lk,
   ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = inner;
   const bool ok = ofoldFlash80::tryLaunch16(ap16);
   fr(qH); fr(kH); fr(vH); fr(gH);
+  return ok;
+}
+
+// All triangle calls here use the same tensor for Q, K and V. For
+// triAttnEnd the update may reuse x, so project only after all its reads.
+inline bool mhaTriSelfHalf80(const L& a, const half* x, int B, int T, int C, int H,
+                             ofoldFlash80::AttnP16 ap16, half* upd) {
+  const Wp ow = a("output_projection/weight");
+  const int inner = a.dim("query_projection/weight", 0);
+  if (!ow.h || a.dim("output_projection/weight", 0) != C) return false;
+  const size_t rows = (size_t)B * T;
+  half* attn = tmp<half>(rows * inner);
+  const bool ok = mhaHalf80AttnOnly(a, x, B, T, T, C, H, ap16, attn);
+  if (ok) gemmHalfOut80(attn, ow, upd, rows, inner, C);
+  fr(attn);
   return ok;
 }
 #endif
@@ -3490,8 +3505,8 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
           ap16.mask = mask2 ? mask2 + (size_t)b0 * (size_t)T : nullptr;
           ap16.mP = nb; ap16.mB = T;
           const half* xb = x + (size_t)b0 * (size_t)T * (size_t)C;
-          if (!mhaHalf80ToHalf(saAp, xb, xb, nb, T, T, C, C, H, ap16, updH)) {
-            lfFailJob("ofold: mhaHalf80ToHalf launch failed in pairUpdateCore80 triAttnStart");
+          if (!mhaTriSelfHalf80(saAp, xb, nb, T, C, H, ap16, updH)) {
+            lfFailJob("ofold: mhaTriSelfHalf80 launch failed in pairUpdateCore80 triAttnStart");
           }
 #if LF_OFOLD_PAIRFUSE80_V2
           if (fuseEaBias) {
@@ -3599,8 +3614,8 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
           ap16.mask = mask2T ? mask2T + (size_t)b0 * (size_t)T : nullptr;
           ap16.mP = nb; ap16.mB = T;
           half* xb = xEnd + (size_t)b0 * (size_t)T * (size_t)C;
-          if (!mhaHalf80ToHalf(eaAp, xb, xb, nb, T, T, C, C, H, ap16, xb)) {
-            lfFailJob("ofold: mhaHalf80ToHalf launch failed in pairUpdateCore80 triAttnEnd");
+          if (!mhaTriSelfHalf80(eaAp, xb, nb, T, C, H, ap16, xb)) {
+            lfFailJob("ofold: mhaTriSelfHalf80 launch failed in pairUpdateCore80 triAttnEnd");
           }
         }
       }
@@ -3663,8 +3678,8 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
         ap16.mask = mask2T ? mask2T + (size_t)b0 * (size_t)T : nullptr;
         ap16.mP = nb; ap16.mB = T;
         const half* xb = xEnd + (size_t)b0 * (size_t)T * (size_t)C;
-        if (!mhaHalf80ToHalf(eaAp, xb, xb, nb, T, T, C, C, H, ap16, updH)) {
-          lfFailJob("ofold: mhaHalf80ToHalf launch failed in pairUpdateCore80 triAttnEnd");
+        if (!mhaTriSelfHalf80(eaAp, xb, nb, T, C, H, ap16, updH)) {
+          lfFailJob("ofold: mhaTriSelfHalf80 launch failed in pairUpdateCore80 triAttnEnd");
         }
         if (fuseEndMaskLn) {
           addTransposedMaskLnBf16ToFloat512K<<<blocks((size_t)nb * (size_t)T * 32u, 128), 128, 0, STREAM>>>(
