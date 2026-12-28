@@ -1516,6 +1516,10 @@ static int foldMain(int argc, char** argv) {
     LEVER_FLOOR = 0;
     releaseScratch();
     DIFF_BIAS_E8_ROWS5 = (seedGroups[gi].size() * (size_t)samples == 5);
+#if LF_DIFF_BG80
+    // NS is set after preparation. diff.batchAll can only increase the first batch.
+    TCACHE.diffBg80MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+#endif
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -1614,6 +1618,9 @@ static int foldMain(int argc, char** argv) {
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
       }
+#if LF_DIFF_BG80
+      TCACHE.diffBg80MinRows = cn;
+#endif
       prepare();
     }
     auto s0 = clock();

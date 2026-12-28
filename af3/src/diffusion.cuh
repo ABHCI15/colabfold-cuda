@@ -4336,6 +4336,7 @@ struct TransformerCache {
   uint8_t* diffBg80Step = nullptr;
   unsigned* diffBg80Ovf = nullptr;
   int diffBg80MaxRows = 0;
+  size_t diffBg80MinRows = 0;
 #endif
 };
 inline LF_TLS TransformerCache TCACHE;
@@ -4725,13 +4726,14 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.diffBg80MaxRows = 0;
     if (capturingNow()) return;
     const int D = (int)M.meta(T + ".dimension");
+    const int maxRows = std::max(NS, 5);
     const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+                    tc.diffBg80MinRows <= (size_t)maxRows &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
                     sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES && (tc.stride & 7) == 0 &&
                     diffbg80::eligible(ccOf(), n, heads, D) && diffbg80::ready();
     if (!ok) { releaseScratch({ "dt.bg80." }); return; }
-    const int maxRows = std::max(NS, 5);
     const size_t persistB = diffbg80::totalPersistBytes(tc.nblocks, n);
     const size_t stepB = diffbg80::stepTmpBytes(maxRows, n);
     if (!lever("diff.bg80", persistB + stepB + ((size_t)256 << 20))) { return; }
