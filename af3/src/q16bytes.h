@@ -1,5 +1,25 @@
 #pragma once
-namespace bytes16 { inline bool MODEL = false; }      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
+#include <stdint.h>
+namespace bytes16 {
+inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
+
+// Round the two FP16 magnitudes independently. Adding to signed words could round
+// 0x7fff (NaN) to -0 or carry from 0xffff into its neighbor. Keep either lane
+// unchanged if its rounded magnitude would reach infinity, including 0x7bff.
+template <int Drop>
+__device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
+  static_assert(Drop == 4 || Drop == 5);
+  constexpr uint32_t one = 0x00010001u, sign = 0x80008000u;
+  constexpr uint32_t bias = ((1u << (Drop - 1)) - 1u) * one;
+  constexpr uint32_t mask = ~(((1u << Drop) - 1u) * one);
+  const uint32_t r = (u & ~sign) + bias + ((u >> Drop) & one);
+  // Each half of r is at most 0x800f. Adding 0x400 marks r >= 0x7c00 in bit 15.
+  const uint32_t ok = ~(r + 0x04000400u) & sign;
+  const uint32_t change = ok - (ok >> 15);  // 0x7fff for a finite result, 0 otherwise
+  return (u & ~change) | (r & change & mask);
+}
+}  // namespace bytes16
+
 // 16-bit mode, --approx: the queries, already times the score scale and log2 e, STORED as e4m3 (saturating at 448) and read back as f16;
 // every product stays 16-bit. The packed-by-head layout of the 8-bit mode's queries, in the first quarter of qkvg. The wide models'
 // (ginw90F16K256, no KV16_BUF) stay by pair: of its 8 C bytes the queries are [0, C), the gates times 16 are [6 C, 7 C), e4m3 both; keys and
