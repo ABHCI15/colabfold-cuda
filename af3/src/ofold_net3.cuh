@@ -159,6 +159,11 @@ inline void trunkPass(const Ctx& c, Trunk& t, const MsaPass& mp, const float* ma
 struct DenoiseCtx {
   float *single, *atomCond, *encBias, *decBias, *tokBias;   // tokBias [24][T*T*16] (float32 on --f32,
   half* tokBiasH = nullptr;                                 //  f16 on the default path: 1.5x the pair's bytes in float32)
+#if LF_OFOLD_FLASH80_V2
+  half* encBiasH = nullptr;
+  half* decBiasH = nullptr;
+  int tokBiasStride = 0;                                    // >0 when tokBiasH is [nTok, Htok, T, tokBiasStride] * kLog2e
+#endif
   void* pair; bool z16;                                     // (the conditioned pair: bf16 on the default path)
   int Cs, Cz, Ca, Ct, Hatom, Htok, nTok;
   int NS = 0; int *groupsNS = nullptr, *tokGroupsNS = nullptr, *kGatherNS = nullptr; float *validNS = nullptr, *tokValidNS = nullptr;
@@ -224,14 +229,34 @@ inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
   const size_t P = (size_t)c.T * c.T;
   d.nTok = te.dim("pair_norms/weight", 0); d.Htok = te.dim("bias_projections/weight", 1);
   const bool narrow = !std::is_same_v<PT, float>;
+#if LF_OFOLD_BIAS_PAGE_MIB > 0
+  const size_t perRow = sizeof(XT) * d.Cz + (narrow ? sizeof(float) * d.Htok : 0);
+  const size_t limit = perRow ? ((size_t)LF_OFOLD_BIAS_PAGE_MIB << 20) / perRow : P;
+  const bool biasPaged = (P > limit);
+#else
+  [[maybe_unused]] constexpr bool biasPaged = false;
+#endif
+#if LF_OFOLD_FLASH80_V2
+  const bool useV2Bias = narrow && !biasPaged && ofoldFlash80::readyV2() && d.Htok <= 32;
+  const int Tpad = useV2Bias ? ((c.T + 7) & ~7) : c.T;
+  d.tokBiasStride = useV2Bias ? Tpad : 0;
+  if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * (size_t)d.Htok * (size_t)c.T * (size_t)Tpad);
+  if (narrow && ofoldFlash80::readyV2() && d.encBias && d.decBias && d.Hatom > 0 && d.Hatom <= 32) {
+    const int nbAtom = dimP("coordinate_denoiser/atom_encoder_pair_bias_projection/pair_norms/weight", 0);
+    const size_t atomElems = (size_t)nbAtom * (size_t)c.NW * (size_t)d.Hatom * (size_t)WQ * (size_t)WK;
+    if (!d.encBiasH) d.encBiasH = odallocT<half>(atomElems);
+    if (!d.decBiasH) d.decBiasH = odallocT<half>(atomElems);
+    ofoldFlash80::biasTransposeScale(d.encBiasH, d.encBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
+    ofoldFlash80::biasTransposeScale(d.decBiasH, d.decBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
+  }
+#else
   if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * P * d.Htok);
+#endif
   if (!narrow && !d.tokBias) d.tokBias = odalloc((size_t)d.nTok * P * d.Htok);
 #if LF_OFOLD_BIAS_PAGE_MIB > 0
   // Limit the two temporary requests. The final biases keep their full
   // [block, pair, head] layout and are reused by every denoising step.
-  const size_t perRow = sizeof(XT) * d.Cz + (narrow ? sizeof(float) * d.Htok : 0);
-  const size_t limit = perRow ? ((size_t)LF_OFOLD_BIAS_PAGE_MIB << 20) / perRow : P;
-  if (P > limit) {
+  if (biasPaged) {
     const size_t page = limit >= 256 ? limit / 256 * 256 : std::max<size_t>(limit, 1);
     XT* zn = tmp<XT>(page * d.Cz);
     float* bf = narrow ? tmpf(page * d.Htok) : nullptr;
@@ -255,7 +280,16 @@ inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
     ln((const PT*)d.pair, zn, P, d.Cz, te("pair_norms/weight") + (size_t)b * d.Cz);
     gemm(zn, te("bias_projections/weight") + (size_t)b * d.Htok * d.Cz, narrow ? bf : d.tokBias + (size_t)b * P * d.Htok, P,
          d.Cz, d.Htok);
+#if LF_OFOLD_FLASH80_V2
+    if (useV2Bias) {
+      ofoldFlash80::biasTransposeScale(d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)c.T * (size_t)Tpad,
+                                       bf, 1, c.T, c.T, d.Htok, Tpad);
+    } else if (narrow) {
+      cvt(d.tokBiasH + (size_t)b * P * d.Htok, bf, P * d.Htok);
+    }
+#else
     if (narrow) cvt(d.tokBiasH + (size_t)b * P * d.Htok, bf, P * d.Htok);
+#endif
   }
   fr(zn); fr(bf);
 }
@@ -491,7 +525,7 @@ inline void mhaFusedH(const L& a, const half* qinH, const half* kvinH, int B, in
 }
 inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const float* cond, int C, int NS,
                                     const float* bias, int H, const int* groupsNS, const float* validNS,
-                                    const int* kGatherNS) {
+                                    const int* kGatherNS, const half* biasH = nullptr) {
   const int nb = dimP(tr.p + "blocks/output_gate_projection/bias", 0);
   const size_t R = (size_t)NS * (size_t)c.AP;
   const size_t KW = (size_t)NS * (size_t)c.NW * (size_t)WK;
@@ -510,11 +544,25 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
     adaLNDual(lp.sub("conditioned_norm"), h, R, C, cond, c.AP, C, nq, nqH);
     adaLNToHalf(lp.sub("key_value_norm"), nq, R, C, cond, c.AP, C, kbH);
     gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
-    AttnP ap = noBias();
-    ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
-    ap.bQ = (long long)WK * H; ap.bK = H;
-    ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
-    mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+    bool ranV2 = false;
+#if LF_OFOLD_FLASH80_V2
+    if (biasH) {
+      ofoldFlash80::AttnP16 ap16{};
+      ap16.biasH = biasH + (size_t)b * (size_t)c.NW * (size_t)H * WQ * WK;
+      ap16.bP = c.NW; ap16.bB = (long long)H * WQ * WK; ap16.bH = (long long)WQ * WK; ap16.bQ = WK;
+      ap16.mask = c.keyValid; ap16.mP = c.NW; ap16.mB = WK;
+      ranV2 = mhaHalf80(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap16, upd);
+    }
+#else
+    (void)biasH;
+#endif
+    if (!ranV2) {
+      AttnP ap = noBias();
+      ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
+      ap.bQ = (long long)WK * H; ap.bK = H;
+      ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
+      mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+    }
     lin(condH, lp("output_gate_projection/weight"), g, c.AP, C, C);
     mulSigPeriodBias(h, upd, g, lp("output_gate_projection/bias"), R, C, c.AP);
     const L tp = lp.sub("transition");
@@ -543,11 +591,23 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
     for (int b = 0; b < d.nTok; ++b) {
       const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
       adaLNToHalf(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrmH);
-      AttnP ap = noBias();
-      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-      mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+      bool ranV2 = false;
+#if LF_OFOLD_FLASH80_V2
+      if (d.tokBiasH && d.tokBiasStride > 0) {
+        ofoldFlash80::AttnP16 ap16{};
+        ap16.biasH = d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)c.T * (size_t)d.tokBiasStride;
+        ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)c.T * d.tokBiasStride; ap16.bQ = d.tokBiasStride;
+        ap16.mask = nullptr; ap16.mP = 1; ap16.mB = 0;
+        ranV2 = mhaHalf80(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap16, upd);
+      }
+#endif
+      if (!ranV2) {
+        AttnP ap = noBias();
+        if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
+        else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
+        ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+        mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+      }
       lin(dsH, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
       mulSigPeriodBias(h, upd, g, bp("output_gate_projection/bias"), R, d.Ct, c.T);
       const L tp = bp.sub("transition");
@@ -565,11 +625,26 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
   for (int b = 0; b < d.nTok; ++b) {
     const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
     adaLN(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrm);
-    AttnP ap = noBias();
-    if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-    else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-    ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-    mha(bp.sub("attention/projection"), nrm, nrm, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+    bool ranV2 = false;
+#if LF_OFOLD_FLASH80_V2
+    if (!EXACT && d.tokBiasH && d.tokBiasStride > 0) {
+      half* nrmH = tmp<half>(R * (size_t)d.Ct);
+      toHalfRowsK<float><<<blocks(R * (size_t)d.Ct), 256, 0, STREAM>>>(nrm, nrmH, R, d.Ct, d.Ct);
+      ofoldFlash80::AttnP16 ap16{};
+      ap16.biasH = d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)c.T * (size_t)d.tokBiasStride;
+      ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)c.T * d.tokBiasStride; ap16.bQ = d.tokBiasStride;
+      ap16.mask = nullptr; ap16.mP = 1; ap16.mB = 0;
+      ranV2 = mhaHalf80(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap16, upd);
+      fr(nrmH);
+    }
+#endif
+    if (!ranV2) {
+      AttnP ap = noBias();
+      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
+      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
+      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+      mha(bp.sub("attention/projection"), nrm, nrm, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+    }
     lin(ds, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct, bp("output_gate_projection/bias"));
     mulSigPeriodK<<<blocks(R * d.Ct), 256, 0, STREAM>>>(h, upd, g, R, d.Ct, c.T, 1);
     moeCondTransition(bp.sub("transition"), h, R, d.Ct, ds, c.T, d.Cs, d.tokGroupsNS, d.tokValidNS);
@@ -589,12 +664,20 @@ struct DenoiseGraphKey {
   const float* decBias = nullptr;
   const float* tokBias = nullptr;
   const half* tokBiasH = nullptr;
+#if LF_OFOLD_FLASH80_V2
+  const half* encBiasH = nullptr;
+  const half* decBiasH = nullptr;
+  int tokBiasStride = 0;
+#endif
   bool exact = false;
   uint64_t arenaEpoch = 0, memGen = 0;
   bool operator==(const DenoiseGraphKey& o) const {
     return ctx == o.ctx && T == o.T && AP == o.AP && NW == o.NW && NS == o.NS &&
            xIn == o.xIn && out == o.out && single == o.single && atomCond == o.atomCond &&
            encBias == o.encBias && decBias == o.decBias && tokBias == o.tokBias && tokBiasH == o.tokBiasH &&
+#if LF_OFOLD_FLASH80_V2
+           encBiasH == o.encBiasH && decBiasH == o.decBiasH && tokBiasStride == o.tokBiasStride &&
+#endif
            exact == o.exact && arenaEpoch == o.arenaEpoch && memGen == o.memGen;
   }
 };
@@ -673,7 +756,11 @@ inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool high
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty())
     localAtomAttentionFused(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
-                            d.groupsNS, d.validNS, d.kGatherNS);
+                            d.groupsNS, d.validNS, d.kGatherNS
+#if LF_OFOLD_FLASH80_V2
+                            , d.encBiasH
+#endif
+                            );
   else
 #endif
     localAtomAttention(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
@@ -749,7 +836,11 @@ inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool high
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty())
     localAtomAttentionFused(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
-                            d.groupsNS, d.validNS, d.kGatherNS);
+                            d.groupsNS, d.validNS, d.kGatherNS
+#if LF_OFOLD_FLASH80_V2
+                            , d.decBiasH
+#endif
+                            );
   else
 #endif
     localAtomAttention(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
@@ -791,7 +882,11 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
     return;
   }
   DenoiseGraphKey cur{&c, c.T, c.AP, c.NW, NS, xIn, out, d.single, d.atomCond, d.encBias, d.decBias,
-                      d.tokBias, d.tokBiasH, EXACT, tempArena().epoch, MEM_GEN};
+                      d.tokBias, d.tokBiasH,
+#if LF_OFOLD_FLASH80_V2
+                      d.encBiasH, d.decBiasH, d.tokBiasStride,
+#endif
+                      EXACT, tempArena().epoch, MEM_GEN};
   if (!(cur == gc.key)) { gc.destroyGraphs(); gc.key = cur; }
   if (!gc.warmed[hi]) {
     denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
@@ -849,7 +944,11 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty())
     localAtomAttentionFused(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
-                            d.groupsNS, d.validNS, d.kGatherNS);
+                            d.groupsNS, d.validNS, d.kGatherNS
+#if LF_OFOLD_FLASH80_V2
+                            , d.encBiasH
+#endif
+                            );
   else
 #endif
     localAtomAttention(p.sub("atom_encoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.encBias, d.Hatom,
@@ -927,7 +1026,11 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty())
     localAtomAttentionFused(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,
-                            d.groupsNS, d.validNS, d.kGatherNS);
+                            d.groupsNS, d.validNS, d.kGatherNS
+#if LF_OFOLD_FLASH80_V2
+                            , d.decBiasH
+#endif
+                            );
   else
 #endif
     localAtomAttention(p.sub("atom_decoder/atom_transformer/transformer"), c, aq, d.atomCond, d.Ca, NS, d.decBias, d.Hatom,

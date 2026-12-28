@@ -449,7 +449,7 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
   else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, &one, B, CUDA_R_32F, ldb, A, CUDA_R_32F, lda, &zero_, C,
                        CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
-#if LF_OFOLD_TRIMULT80
+#if LF_OFOLD_TRIMULT80 || LF_OFOLD_FLASH80_V2 || LF_OFOLD_FLASH80_HACC || LF_OFOLD_FLASH80_V3 || LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_SPARSE
 // FP16-in / FP16-out GEMM with FP32 Tensor Core accumulation: Y[rows, out] = X[rows, in] * W[out, in]^T
 inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in, int out,
                         int ldx = 0, int ldy = 0, int ldw = 0) {
@@ -463,6 +463,8 @@ inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in
                     &zero_, Y + r0 * ldy, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
 }
+#endif
+#if LF_OFOLD_TRIMULT80
 // Strided batched FP16-in / FP32-out GEMM with FP32 Tensor Core accumulation (s16816 on sm_80+, HMMA on sm_75+):
 // Row-major C[b] (m x n, ldc) = op(A[b]) * op(B[b]), where op(X) = X^T if trans else X
 inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k, int batch, long long sA, long long sB,
