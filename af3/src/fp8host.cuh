@@ -125,6 +125,125 @@ inline void triOutG8(const std::string& pre, const half* wt, const __nv_bfloat16
   launchTriOutG8(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
                  W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt + 4 * 128 * 128, w.inv / XN_SCALE, pair, n, np, tr, gemm16Sms(), STREAM);
 }
+// Fused outgoing triOutG8K + incoming triIn8K (sm_89 / sm_120 <114 SMs, 0 extra VRAM, bit-exact).
+struct FuseTinG8 {
+  bool want = false, done = false;
+  const float* mask = nullptr;
+  const float* inLnScale = nullptr;
+  const float* inLnOffset = nullptr;
+  const F8* WtIn8 = nullptr;
+  float alphaIn = 0.f;
+  F8* a8 = nullptr;
+  F8* b8 = nullptr;
+  int n = 0, np = 0;
+};
+inline LF_TLS FuseTinG8 FUSE_TIN_G8;
+inline int toutTinG8Mode() {
+  static const int mode = [] {
+    const char* e = getenv("AF3_TOUT_TIN_G8");
+    return e ? atoi(e) : 1;
+  }();
+  return mode;
+}
+inline size_t deviceL2Bytes() {
+  static LF_TLS size_t l2 = 0;
+  if (!l2) {
+    int dev = 0, sz = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sz, cudaDevAttrL2CacheSize, dev) == cudaSuccess && sz > 0)
+      l2 = (size_t)sz;
+    else
+      l2 = 64u << 20;
+  }
+  return l2;
+}
+inline bool toutTinG8SizeOk(int n) {
+  const int m = toutTinG8Mode();
+  if (m == 0) return false;
+  if (m >= 2) return true;
+  // Fuse once 2x pair exceeds L2 (avoids L2-resident small-L overhead where unfused triIn8K already hits L2)
+  return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
+}
+inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
+  if (!LF_TRIOUT_G8 || !LF_TOUT_TIN_G8 || !toutTinG8SizeOk(n) || !FUSE_TIN_G8.want ||
+      FUSE_TIN_G8.n != n || FUSE_TIN_G8.np != np || !FUSE_TIN_G8.WtIn8 ||
+      !fitsSmem(toutTinG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15))
+    return false;
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    ready = toutTinG8Compiled();
+  }
+  return ready == 1;
+}
+inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat16* prodT, float* pair, F8* a8, F8* b8, int n, int np) {
+  const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
+  launchToutTinG8(prodT, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
+                  W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt + 4 * 128 * 128, w.inv / XN_SCALE,
+                  pair, FUSE_TIN_G8.mask, FUSE_TIN_G8.inLnScale, FUSE_TIN_G8.inLnOffset, FUSE_TIN_G8.WtIn8, FUSE_TIN_G8.alphaIn,
+                  a8, b8, n, np, STREAM);
+  FUSE_TIN_G8.a8 = a8;
+  FUSE_TIN_G8.b8 = b8;
+  FUSE_TIN_G8.done = true;
+}
+// Fused incoming triOutG8K + row gp12::gridInP16K<true, true, H> (sm_89, bit-exact).
+struct FuseGinG8 {
+  bool want = false, done = false, h16 = false;
+  const float* gLnScale = nullptr;
+  const float* gLnOffset = nullptr;
+  const half* Wq = nullptr;
+  const half* Wb = nullptr;
+  const float* qb = nullptr;
+  half* out = nullptr;
+  uint8_t* kv8 = nullptr;
+  uint8_t* vt8 = nullptr;
+  half* bias = nullptr;
+  unsigned* pvOvf = nullptr;
+  float q8s = 0.f;
+  int n = 0, heads = 0, stride = 0;
+};
+inline LF_TLS FuseGinG8 FUSE_GIN_G8;
+inline int toutGinP16Mode() {
+  static const int mode = [] {
+    const char* e = getenv("AF3_TOUT_GIN_P16");
+    return e ? atoi(e) : 1;
+  }();
+  return mode;
+}
+inline bool toutGinP16SizeOk(int n) {
+  const int m = toutGinP16Mode();
+  if (m == 0) return false;
+  if (m >= 2) return true;
+  // Fuse once 2x pair exceeds L2 (below L2 capacity, 2-CTA/SM unfused gridInP16K hits L2 and beats 1-CTA/SM fused)
+  return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
+}
+inline bool toutGinP16Takes(const void* prod, const void* pair, int n) {
+  if (!LF_TRIOUT_G8 || !LF_TOUT_GIN_P16 || !LF_TRIOUT_G8_SM89 || !toutGinP16SizeOk(n) ||
+      ccOf() != 89 || !FUSE_GIN_G8.want || FUSE_GIN_G8.n != n || !fitsSmem(toutGinP16Smem()))
+    return false;
+  if (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)FUSE_GIN_G8.gLnScale | (uintptr_t)FUSE_GIN_G8.gLnOffset |
+       (uintptr_t)FUSE_GIN_G8.Wq | (uintptr_t)FUSE_GIN_G8.Wb | (uintptr_t)FUSE_GIN_G8.out |
+       (uintptr_t)FUSE_GIN_G8.kv8 | (uintptr_t)FUSE_GIN_G8.vt8 | (uintptr_t)FUSE_GIN_G8.bias) & 15)
+    return false;
+  if (FUSE_GIN_G8.qb && ((uintptr_t)FUSE_GIN_G8.qb & 7)) return false;
+  static LF_TLS int readyF = -1, readyH = -1;
+  int& r = FUSE_GIN_G8.h16 ? readyH : readyF;
+  if (r < 0) {
+    if (capturingNow()) return false;
+    r = toutGinP16Compiled(FUSE_GIN_G8.h16);
+  }
+  return r == 1;
+}
+inline void toutGinP16(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np) {
+  const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
+  launchToutGinP16(FUSE_GIN_G8.h16, prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                   triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
+                   W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                   w.wt + 4 * 128 * 128, w.inv / XN_SCALE, pair,
+                   FUSE_GIN_G8.gLnScale, FUSE_GIN_G8.gLnOffset, FUSE_GIN_G8.Wq, FUSE_GIN_G8.Wb, FUSE_GIN_G8.qb,
+                   FUSE_GIN_G8.out, FUSE_GIN_G8.kv8, FUSE_GIN_G8.vt8, FUSE_GIN_G8.bias,
+                   FUSE_GIN_G8.heads, FUSE_GIN_G8.stride, FUSE_GIN_G8.q8s, n, np, FUSE_GIN_G8.pvOvf, STREAM);
+  FUSE_GIN_G8.done = true;
+}
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
 inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
   constexpr int WM = 8;
