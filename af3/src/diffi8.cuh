@@ -304,7 +304,7 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  if (__any_sync(0xffffffffu, !isfinite(cf.x + cf.y)) || (mx > 0.f && mx < 1e-2f)) {
+  if (__any_sync(0xffffffffu, !isfinite(cf.x + cf.y)) || mx < 1e-2f) {
     quantRowHadF32Cold(xr, out8, outSc, row, K, lane);
     return;
   }
