@@ -147,6 +147,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
         });
     } else
 #endif
+    {
 #pragma unroll 1
     for (int base = 0; base < 16; base += 8) {
       PT w[8][4];
@@ -181,6 +182,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
               __float2half((v[k] - mean) * inv * sc[k] + of[k]);
         }
       }
+    }
     }
   }
   cpWait0();
