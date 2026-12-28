@@ -80,7 +80,7 @@ inline LF_TLS GateOut GATE_OUT;
 //                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
 //                           max before exp2f; falls back dense on non-finite values or empty live rows).
 #ifndef LF_FL_SP_SEER
-#define LF_FL_SP_SEER 0
+#define LF_FL_SP_SEER 1
 #endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
