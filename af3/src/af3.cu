@@ -956,9 +956,39 @@ static int foldMain(int argc, char** argv) {
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
-    bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
+    bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
+    lfmath::TRUNK_COARSE = false;
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     for (int pass = 0; pass <= lastPass; ++pass) {
+      {
+        const auto cr = trunkCoarseRange();
+        const int hiEff = (cr.second > cr.first) ? std::min(cr.second, std::max(0, lastPass + 1 - (11 - cr.second))) : 0;
+        const int coarseMinN = fp8TriHopper() ? 577 : rnd16Min();
+        const bool coarseEligible = (hiEff > cr.first) && fast && !trunkRedo && !pvRedo && !sharded(t) &&
+                                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && t.n >= coarseMinN;
+        const bool wantC = coarseEligible && pass >= cr.first && pass < hiEff;
+        if (pass == 0) {
+          lfmath::TRUNK_COARSE = wantC;
+        } else if (wantC != lfmath::TRUNK_COARSE) {
+          if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
+            CK(cudaDeviceSynchronize());
+            if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
+            if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+            triP8EndFold(); (void)fl90::pvTrunkOverflowed();
+            const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
+            startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
+            lfmath::TRUNK_COARSE = false; goto trunkAgain;
+          }
+          if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
+          if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          lfmath::TRUNK_COARSE = wantC;
+          if (!wantC && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+            skipLateGraph = true;
+          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
+            recycledEagerly = false;
+          }
+        }
+      }
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
       // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
@@ -1002,7 +1032,7 @@ static int foldMain(int argc, char** argv) {
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
-      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+      if (skipLateGraph || !(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
           // (fable #727, AF3_TC_I8: pass 1 measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and pass 2 -
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
@@ -1011,6 +1041,7 @@ static int foldMain(int argc, char** argv) {
         recyclePass(); recycledEagerly = true;
         // (Fable, y663 kras5 16a2: a job can hit in pass 1 too, after the safe pass 0; found here, not after the last pass)
         if (pass == 1 && pass < lastPass && earlyLook && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
+        if (rollLook && pass >= 2 && skipLateGraph) fl90::pvRollArm(pass);
         afterPass(pass); if (converged(pass)) break; continue;
       }
       bool justCaptured = false;
@@ -1052,7 +1083,7 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
-        goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; goto trunkAgain;
       }
       if (rollLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {   // (#836: a later pass overflowed)
         CK(cudaDeviceSynchronize());
@@ -1060,13 +1091,14 @@ static int foldMain(int argc, char** argv) {
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
         startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-        goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; goto trunkAgain;
       }
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       if (rollLook) fl90::pvRollArm(pass);
       afterPass(pass); if (converged(pass)) break;
     }
+    lfmath::TRUNK_COARSE = false;
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
@@ -1103,7 +1135,7 @@ static int foldMain(int argc, char** argv) {
         trunkThrownMs += ms(f0, clock()); ++pvRedone;
         zWide = true; fl90::PV_HACC_OFF = true;
         if (!pvRedo && !groupHold) trunkRedo = 2;
-        goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; goto trunkAgain;
       }
     }
     }
@@ -1398,7 +1430,7 @@ static int foldMain(int argc, char** argv) {
         trunkThrownMs += ms(f0, clock()); ++pvRedone;
         zWide = true; fl90::PV_HACC_OFF = true;
         if (!pvRedo && !groupHold) trunkRedo = 2;
-        goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; goto trunkAgain;
       }
     }
     // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so

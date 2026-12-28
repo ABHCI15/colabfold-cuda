@@ -219,7 +219,8 @@ inline bool allowApprox2() { return APPROX_MODE >= 2; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
-inline LF_TLS bool DTRIM_LATE = false;   // (#1131: the denoising step now launched or captured is past the noisy phase: dTrim16)
+inline LF_TLS bool DTRIM_LATE = false;
+inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now launched or captured is past the noisy phase: dTrim16)
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
@@ -2906,11 +2907,42 @@ inline bool pTrim16On(int n) {
 // so |product| <= 2^(E-11) becomes an exact zero (ties to even) and the triangle contraction gets zero operands, as the 8-bit
 // codes do after #1174. NaN / Inf pass; a product within C of 65504 would overflow in the add, so E stays <= 8 (C <= 384).
 // Carried as (E + 1) << 3 in the upper bits of ptrimBits (no Params change); default E = 6, negative = off.
+// (#1216) Per-pass trunk precision schedule (default 0:8 for 8a2 P [I8=4, KV8=3] & 16a2 G [PFX16=8, PT16=6]; AF3_TRUNK_COARSE_RANGE=0:0 off)
+inline std::pair<int, int> trunkCoarseRange() {
+  static const std::pair<int, int> r = []() -> std::pair<int, int> {
+    const char* e = getenv("AF3_TRUNK_COARSE_RANGE");
+    if (!e || !*e) return {0, 8};
+    int lo = 0, hi = 0;
+    if (sscanf(e, "%d:%d", &lo, &hi) == 2 && hi > lo) return {lo, hi};
+    return {0, 0};
+  }();
+  return r;
+}
+inline int trunkCoarseEnv(const char* name, int fallback, int lo, int hi) {
+  const char* e = getenv(name);
+  return (e && *e) ? std::clamp(atoi(e), lo, hi) : fallback;
+}
+inline bool trunkCoarseLateEager() {
+  static const bool on = getenv("AF3_TRUNK_COARSE_LATE_EAGER") && atoi(getenv("AF3_TRUNK_COARSE_LATE_EAGER")) != 0;
+  return on;
+}
+inline bool trunkCoarseWeightsDiffer() {
+  if (fp8TriHopper()) {
+    const char* e = getenv("AF3_TRUNK_COARSE_W8");
+    return e && *e;
+  }
+  const char* e = getenv("AF3_TRUNK_COARSE_WR16");
+  return e && *e;
+}
 inline uint8_t pTrim16Bits(int n) {
   static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 5;
   static const int e = getenv("AF3_PFX16_E") ? atoi(getenv("AF3_PFX16_E")) : 7;
-  static const uint8_t fx = (e >= 0 && e <= 8) ? (uint8_t)((e + 1) << 3) : (uint8_t)0u;
-  return pTrim16On(n) ? (uint8_t)(t | fx) : 0u;
+  static const int tc = trunkCoarseEnv("AF3_TRUNK_COARSE_PT16", 6, 3, 6);
+  static const int ec = trunkCoarseEnv("AF3_TRUNK_COARSE_PFX16", 8, -1, 8);
+  const int ut = lfmath::TRUNK_COARSE ? tc : t;
+  const int ue = lfmath::TRUNK_COARSE ? ec : e;
+  const uint8_t fx = (ue >= 0 && ue <= 8) ? (uint8_t)((ue + 1) << 3) : (uint8_t)0u;
+  return pTrim16On(n) ? (uint8_t)(ut | fx) : 0u;
 }
 // (#1181) packed f16x2 constant C = 1.5 * 2^E from the ptrimBits byte, 0 = off
 __device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
@@ -2927,7 +2959,12 @@ inline int i8TrimMode() {
     int v = e ? atoi(e) : 2;   // (2 since 12-27: T = 3 lost .002 lDDT on natural 1,400-token inputs, T = 2 half of that at +.1..2 pct of the trunk)
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
-  return m;
+  static const int mc = [] {
+    const char* e = getenv("AF3_TRUNK_COARSE_I8");
+    int v = (e && *e) ? atoi(e) : 4;
+    return (v == 2 || v == 3 || v == 4) ? v : 0;
+  }();
+  return lfmath::TRUNK_COARSE ? mc : m;
 }
 // LNTRIM16 (#1150: claude's pricing form, Fable's retest and switch; level 2, 16-bit pair stack only): the layer-norm rows and SwiGLU rows
 // that the pair kernels hand to their f16 products as the A operand keep 10 - T mantissa bits. Products and sums are unchanged f16 x f16;
@@ -3005,9 +3042,11 @@ __device__ __forceinline__ float lnS(float v) {
 // Per-row raw nonfinite check on sa/va/invA routes NaN/Inf to pvOvf so truncation cannot hide invalid inputs.
 inline uint8_t kvRnd8Mode(int n) {
   static const int mode = getenv("AF3_KVRND8") ? std::clamp(atoi(getenv("AF3_KVRND8")), 0, 6) : 4;
+  static const int modeC = trunkCoarseEnv("AF3_TRUNK_COARSE_KV8", 3, 0, 6);
   static const int minL = getenv("AF3_KVRND8_MIN") ? atoi(getenv("AF3_KVRND8_MIN")) : 577;
   static const bool pvOff = (getenv("AF3_FL_PV_HACC") && !atoi(getenv("AF3_FL_PV_HACC")));
-  return (mode > 0 && !pvOff && n >= minL && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? (uint8_t)mode : 0u;
+  const int um = lfmath::TRUNK_COARSE ? modeC : mode;
+  return (um > 0 && !pvOff && n >= minL && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? (uint8_t)um : 0u;
 }
 template <int T>
 __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
@@ -3207,8 +3246,10 @@ inline LF_TLS int COV_BLOCK = -1;      // (the pairformer block whose pair weigh
 inline int covLevel(const char* env, int on) { const char* e = getenv(env); return !covOn() ? 0 : std::clamp(e ? atoi(e) : on, 0, 3); }
 inline int w8TrimE8(int siteBit) {
   static const int v = getenv("AF3_W8_TRIM_E8") ? std::clamp(atoi(getenv("AF3_W8_TRIM_E8")), 0, 3) : covLevel("AF3_COV_TRUNK", 1);
+  static const int vc = trunkCoarseEnv("AF3_TRUNK_COARSE_W8", v, 0, 3);
   static const int m = getenv("AF3_W8_TRIM_E8_MASK") ? atoi(getenv("AF3_W8_TRIM_E8_MASK")) : 15;
-  return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (m & siteBit)) ? v : 0;
+  const int uv = lfmath::TRUNK_COARSE ? vc : v;
+  return (lfmath::allowApprox2() && fp8TriHopper() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (m & siteBit)) ? uv : 0;
 }
 inline int w8TrimDiffEarly() {
   static const int v = getenv("AF3_W8_TRIM_DIFF_EARLY") ? std::clamp(atoi(getenv("AF3_W8_TRIM_DIFF_EARLY")), 0, 3)
@@ -3229,7 +3270,9 @@ inline int w8TrimDiffPrimeLate(int tr) {
 }
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
-  static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 8; return v >= 0 && v <= 10 ? v : 0; }();   // (#1192)
+  static const int tTBase = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 8; return v >= 0 && v <= 10 ? v : 0; }();   // (#1192)
+  static const int tTCoarse = trunkCoarseEnv("AF3_TRUNK_COARSE_WR16", tTBase, 0, 10);
+  const int tT = lfmath::TRUNK_COARSE ? tTCoarse : tTBase;
   static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 31;   // (16: the trunk site, default on since C168)
   // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; opt-in since
   // C169 (amax default 0 everywhere: uniform t = 5 measured faster on H100 SXM, -1.0..-1.1% diffusion at 1,000 / 1,400 against

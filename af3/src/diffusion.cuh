@@ -855,6 +855,7 @@ tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __rest
       if (bmode == 0) return 0.5f * (b0 + b1);
       if (bmode == 2) return 0.5f * (b0 + b1) + 1.0f;
       const float hi = fmaxf(b0, b1), lo = fminf(b0, b1);
+      if (!isfinite(hi)) return hi;
       return hi + log2f(1.0f + exp2f(lo - hi));
     };
     const float out = sh1 ? 0.5f * (lseRow(sh0) + lseRow(sh1)) : lseRow(sh0);
@@ -3244,8 +3245,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     static const int gaaBcastEnv = getenv("AF3_GAA_BCAST") ? atoi(getenv("AF3_GAA_BCAST")) : -1;
                     const int smC = tri90::smCount();
                     const int gRowsC16 = (int)(((size_t)5 * period + 15) & ~(size_t)15);
+                    // On 132 SMs, 333 tokens start the 14th 128-row tile across five samples.
                     const bool gaaBcast8 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv >= 0 ? (gaaBcastEnv != 0)
-                        : (period >= (smC == 132 ? 352 : 384) && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
+                        : (period >= (smC == 132 ? 333 : 384) && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
                     static const int gaaShCond8Env = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : -1;
                     const bool gaaShCond8 = DT_ACT_F16 && gaaR72 && (gaaShCond8Env >= 0 ? (gaaShCond8Env > 0)
                         : (period > 5 * smC && period <= 8 * smC));
@@ -6934,7 +6936,8 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   const int D = (int)M.meta(Tn + ".dimension");
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
                        M.has("oracle.stages.stages.transformer.act");
-  if (!DIFF_HALF || splitTokens() || sh::DLO >= 0 || ADA_RAW || M.flag(Tn + ".noResidual") || needTap) return false;
+  if (!DIFF_HALF || splitTokens() || sh::DLO >= 0 || ADA_RAW || M.flag(Tn + ".noResidual") ||
+      M.flag("trunk.dialect.structuralTokens") || needTap) return false;
   if (C != 768 || perToken != 768 || heads != 16 || D != 48) return false;
   TransformerCache& tc = TCACHE;
   if (!tc.ready || tc.pn16 != nullptr || tc.oneBlock || tc.nblocks <= 0 || (int)tc.biasHalf.size() != tc.nblocks || !tc.biasHalf[0]) return false;
