@@ -223,8 +223,7 @@ tiny32SubspaceK(const float* __restrict__ GqkAll, float* __restrict__ TqkOut, in
     const float eps = fmaxf(1e-7f, 1e-4f * tr * (1.f / 32.f));
     for (int j = 0; j < 32; ++j) {
       if (lane > j) M[lane * 32 + j] = 0.5f * (M[lane * 32 + j] + M[j * 32 + lane]);
-      else if (lane == j) M[j * 32 + j] += eps;
-      else M[lane * 32 + j] = 0.f;
+      else if (lane == j) M[j * 32 + j] += eps;   // (the upper half stays as read: a lane still to come averages with it, and nothing below reads it)
     }
     __syncwarp();
     for (int j = 0; j < 32; ++j) {
