@@ -732,7 +732,7 @@ inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t 
 
 // 385 to 400 tokens with the e4m3 product (WARP 629c2265): whether the one-block kernel above takes the plane, and the launch.
 #ifndef LF_TC8_400_P8
-#define LF_TC8_400_P8 1      // (scored with its companion, FASTER.md: just past the accuracy limit)
+#define LF_TC8_400_P8 0      // (scored with its companion, FASTER.md: just past the accuracy limit)
 #endif
 // WARP's ping-pong FP8 contraction (2048725d, #1144) of a 208-wide plane (193 to 208 tokens): two groups of 128 threads take whole
 // 64-row blocks in turn, m64n208k32, where contractK pads the plane to 288 columns. The same products and sums, so the same bytes.

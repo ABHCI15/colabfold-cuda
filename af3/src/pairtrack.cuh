@@ -332,7 +332,7 @@ inline std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transp
 
 // From how many tokens the 128-channel triangle's product is written in e4m3 from the second pass on (Hopper, --fp8 --approx). WARP: 384.
 #ifndef LF_PROD8_MIN
-#define LF_PROD8_MIN 385
+#define LF_PROD8_MIN 529      // (385: not scored alone; 529 is as before)
 #endif
 inline bool prod8Tokens(int n) { return n > 528 || n >= LF_PROD8_MIN; }
 // Pass-0 frozen-scale E4M3 triangle product state (--approx only, AF3_TRI_PROD8: 0 off, 1 out TT8, 2 in TG, 3 both).
