@@ -1,4 +1,4 @@
-// The pair list and pair kernel: 8-atom groups against atom lists (full lists, no Newton's third law).
+// The pair list and pair kernel: 8-atom groups against atom lists (half lists, with Newton's third law).
 //
 // Layout. Atoms are binned into xy COLUMNS (col nm wide, 0.45 measured best), sorted by z inside a column, and each column is padded to a
 // multiple of 8 slots, so a GROUP (8 consecutive slots) never straddles two columns and is compact: ~0.35 nm across.
@@ -180,7 +180,7 @@ __global__ void columnZBins(int ncols, const int* colPadStart, const int* colPad
 }
 
 // one warp a group, two levels: (1) the neighbouring columns' GROUP boxes, a lane a group, against this group's box -
-// the groups in reach go to a shared-memory list; (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
+// the groups in reach go to a global-memory list (gcand); (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
 // the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
 // of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
 constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
 // Overflow atoms. The list holds every pair within the cutoff while each atom is within its half skin of where it was at
 // the build (d_i <= h_i): the pair's reach was rc + h_i + h_j. On a million atoms the fastest few pass their half skin
 // every ~3 steps and a whole rebuild followed. Instead the integrator lists the atoms past it (flags[1] of them, from
-// flags[2]; past EXCAP it raises the rebuild flag, flags[0]); for one step they are taken out of the pair kernel (the sign
+// flags[2]; past cap (ovCap <= EXCAP) it raises the rebuild flag, flags[0]); for one step they are taken out of the pair kernel (the sign
 // of their slj.x flipped: their charge and LJ read as zero there) and their pairs computed here directly, a warp an atom,
 // from the columns. Every pair without such an atom still meets the list's condition. A step that relists has none.
 constexpr int EXCAP = 4096;   // the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
@@ -614,8 +614,8 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     }
 }
 
-// exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
-// the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
+// exception partners in slot numbers (per rebuild) into exSlot, and per-slot partner summaries (exGroup, exBloom) so
+// a list build skips the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
 // ...and each slot's partners as (group, mask) pairs - the group, and which of its 8 atoms are partners - at most EXG
 // of them: a list build asks "is j excluded with any of group g's atoms" with one look at j's few pairs instead of a
 // walk over its partners (the walk was 17% of the build's instructions, in dependent loads, on ApoA1's lipids)

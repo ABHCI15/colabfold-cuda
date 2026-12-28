@@ -100,7 +100,7 @@ __global__ void applyInfluenceD(int total, const double* G, cufftDoubleComplex* 
 __device__ __forceinline__ float3 meshT(const float4& p) {
     return make_float3(p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
 }
-// window weights and their derivatives along axis k for coordinate x (wrapped into [0, L_k)): first mesh index m0
+// window weights and their derivatives along axis k for coordinate x (mesh units t from meshT): first mesh index m0
 template <int P>
 __device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, float* dw) {
     float xs = x * MC.inv_h[k];

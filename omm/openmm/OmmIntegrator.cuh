@@ -113,8 +113,8 @@ __global__ void ommMomentumBins(double4* bins, double4* mom, const long long* ct
 // the noise's step counter moved on past a run of steps (each step's own is the counter plus its place in the run)
 __global__ void ommAdvance(unsigned long long* step, long long* ctxStep, int by) { *step += by; *ctxStep += by; }
 // one LangevinMiddle step a unit (a water, a star, a lone atom) on OpenMM's arrays: positions posq + correction (mixed
-// precision; double: posq alone), velocities velm.xyz, forces in 64-bit fixed point. As omm-md's stepUnits, without its
-// list bookkeeping (the force does its own) or its momentum removal (OpenMM's CMMotionRemover does that).
+// precision; double: posq alone), velocities velm.xyz, forces in 64-bit fixed point. As omm-md's stepUnits, with
+// optional list bookkeeping (N.out) and CMMotionRemover momentum removal (cmFreq).
 template <typename P>
 __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* internal, P* posq, float4* corr, double4* velm,
                              const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins,
@@ -1047,8 +1047,8 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
-    void retune() { tune = Tune{}; }
-    bool tunePending() const { return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
+    void retune() { tune = Tune{}; }   // (the next graphs time the list again, around the settings it has)
+    bool tunePending() const { return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)
     bool nativeInfo(std::string& why) { if (nat.used) return true; if (nativeOn(&why)) why = "no graph run yet"; return false; }
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
@@ -1095,7 +1095,7 @@ private:
     // A CustomNonbondedForce whose pair energy is A / r^12 - B / r^6 for every pair of its particles' parameters (CHARMM's
     // NBFIX: a table by type), with the omm force's cutoff and switching and no interaction groups, goes into the
     // engine's own pair kernel (groupForcesT's TAB) - one pass over the list, not a second. Found by the expression's
-    // values, not its text: A and B from two distances, a third to hold them. The classes are the atoms of equal omm
+    // values, not its text: A and B from two distances, six probe distances to hold them. The classes are the atoms of equal omm
     // sigma and epsilon and equal custom parameters; the table the Lorentz-Berthelot term's A and B plus the custom
     // force's; class 0 the atoms with neither. cls: each atom's class; tab: A, B a pair of classes (nc a side)
     static bool pairLJTable(const CustomNonbondedForce& cn, ContextImpl& context, const OmmNonbondedForce& of, const OmmLink& link, std::vector<int>& cls, std::vector<float2>& tab, int& nc) {
@@ -1326,9 +1326,9 @@ private:
     // and the rebuilds' (fewer with them) balance depends on the system, the step, the hydrogens' mass and the card, and
     // the force's own choice is a table by size and step. With one omm force whose skins and overflow cap were left out
     // and no barostat, the run's first graphs are timed under candidates - the table's skins and the eight around them
-    // (x0.8, x1.25), then the other overflow caps at the best, then once more around a best that moved - and the fastest
+    // (x0.8, x1.25), then the other overflow caps at the best, then up to two rings around a best that moved - and the fastest
     // kept. Every step taken is the run's own: a candidate changes the list, not the forces. Each candidate: two direct
-    // steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.05 s (two at least).
+    // steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.12 s (four at least).
     struct Tune {
         int state = 0 /* 0 not begun, 1 timing, 2 done */, phase = 1 /* 1: the next graph untimed, 2: timed */, stage = 0, count = 0; size_t i = 0;
         std::vector<std::array<double, 3>> cand; std::array<double, 3> base{}, bestC{}, centre{}; double best = 1e30, t = 0; int rings = 0;
@@ -1395,7 +1395,7 @@ private:
         struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; double *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
         std::vector<CVForce> cvs;
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
-        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; CUfunction fnDirect = nullptr; CUfunction fnFused = nullptr, fnFusedE = nullptr; int* spRank = nullptr; int* spSlot = nullptr; int* spExStart = nullptr; int* spExAtom = nullptr; int* spExSlot = nullptr; int* aslot = nullptr; int nsp = 0, nex = 0; };   // (fnDirect: the few atoms of a sparse group's smaller sets against every slot, no list - spRank each atom's place among them or -1, spSlot their slots)   // (fold: in the engine's own pair kernel - this one for a group whose list overflowed alone)
+        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; CUfunction fnDirect = nullptr; CUfunction fnFused = nullptr, fnFusedE = nullptr; int* spRank = nullptr; int* spSlot = nullptr; int* spExStart = nullptr; int* spExAtom = nullptr; int* spExSlot = nullptr; int* aslot = nullptr; int nsp = 0, nex = 0; };   // (fnDirect: the few atoms of a sparse group's smaller sets against every slot, no list - spRank each atom's place among them or -1, spSlot their slots)   // (fold: unused/always false - folded LJ-table forces skip PairForce and run in all engine pair paths)
         float2* ljTab = nullptr; int* ljClsAtom = nullptr; int ljNc = 0; int* ljScls = nullptr; int ljSlots = 0; bool ljSaid = false;   // (the engine's table: pairLJTable; ljScls: the slots' classes)
         bool directOnExc = false; std::function<void(size_t, cudaStream_t, bool)> directLaunch; std::function<void(size_t, cudaStream_t, bool)> listLaunch; cudaStream_t sPair = nullptr; cudaEvent_t evP0 = nullptr, evP1 = nullptr; bool listBeside = false; int fuseAt = -1; bool fusedRan = false, fuseSaid = false;   // (fuseAt: the force whose expression rides in the engine's own pair kernel, ommPairFused - fusedRan: this evaluation's engine pairs ran it)   // (listBeside: the list kernels forked beside the engine's pair kernel, on sPair - afterPairs joins them)   // (directOnExc: the step's own evaluation runs the direct passes on the exceptions' stream)
         struct PairSlots { void* sprm = nullptr; unsigned long long* sgrp = nullptr; int* rankS = nullptr; size_t bytes = 0; int slots = 0; };   // (rankS: a slot's place among a direct pass's few, -1 none, -2 no atom)   // (a pair force's parameters in slot order: ommSlotParams)
@@ -2727,10 +2727,10 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         // with a periodic one the steps are taken one at a time: executeIn)
         if (dynamic_cast<const CustomExternalForce*>(&f)) { externalForce = true; if (f.usesPeriodicBoundaryConditions()) periodicExt = true; }
         // (a CustomCentroidBondForce: a kernel of omm-md's loop's; OpenMM's own is not known to run in a graph - outside the loop the steps are taken one at a time)
-        else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) || cvNative(f)) { needLoop = true; continue; }
+        else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) || cvNative(f)) { needLoop = true; continue; }   // (cvNative: a CustomCVForce of the loop's kinds - OpenMM evaluates its expression on the host)
         // (a CustomNonbondedForce the loop takes: OpenMM's own keeps a list of its utilities' - the host between steps)
         else if (pairNative(f, system)) { needLoop = true; pairForces = true; continue; }
-        else if ((dynamic_cast<const CustomGBForce*>(&f) || dynamic_cast<const GBSAOBCForce*>(&f)) && shared->deviceForces.count(&f)) continue;   // (a CustomGBForce or GBSAOBCForce in omm's own kernels: OmmGB.cuh - on the device alone)   // (a CustomCVForce of the loop's kinds: OpenMM evaluates its expression on the host)
+        else if ((dynamic_cast<const CustomGBForce*>(&f) || dynamic_cast<const GBSAOBCForce*>(&f)) && shared->deviceForces.count(&f)) continue;   // (a CustomGBForce or GBSAOBCForce in omm's own kernels: OmmGB.cuh - on the device alone)
         else if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) || dynamic_cast<const PeriodicTorsionForce*>(&f) ||
             dynamic_cast<const RBTorsionForce*>(&f) || dynamic_cast<const CMAPTorsionForce*>(&f) || dynamic_cast<const CustomBondForce*>(&f) ||
@@ -2839,7 +2839,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     // graph the CMMotionRemover's removal on the device
     // (the barostat's moves on the device: OpenMM's barostat is not called - the other forces' updates as ContextImpl makes them)
     // omm's force, when it is the context's one and every atom is a unit's, with nothing moving atoms or forces behind the
-    // step kernel (single or mixed precision; no virtual sites): its forces are read by the step kernel from the engine's
+    // step kernel (mixed precision; no virtual sites): its forces are read by the step kernel from the engine's
     // slots - no ommOut - and, when a step follows in the graph (next; 2: a barostat's move), that step's positions go to
     // the engine from the step kernel - no ommIn (OmmForce.cu: OmmSlotForces, OmmNextIn). Both kernels were passes over
     // every atom alone on the device, 39 and 19 us of Cellulose's step

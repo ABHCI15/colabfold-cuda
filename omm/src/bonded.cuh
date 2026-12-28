@@ -73,7 +73,7 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
 
 // The bonded terms and the exceptions without atomics, in two passes. termForces: a thread a term (bonds, then angles,
 // torsions, exceptions - contiguous ranges, so a warp rarely mixes kinds) writes the force on each of its atoms into a
-// slot of its own. sumSlots: a thread an atom adds its slots and stores the atom's force. (A thread a term adding into its atoms was ~1.8M float atomics a
+// slot of its own. sumSlotsChunk: a warp sums a chunk of SCH slots into f atomically. (A thread a term adding into its atoms was ~1.8M float atomics a
 // step on ApoA1: bonded 57 us and exceptions 41. A thread an atom computing every term it is in was 180 us on DHFR:
 // a few protein atoms carry ~100 terms and their warps ran long after the rest.) Exceptions here are the nonbonded
 // force's: their own Coulomb and LJ at full range, minus the mesh's share qi qj g(s)/r (PC holds the split).
@@ -262,8 +262,8 @@ __global__ void rbForces(int nterms, const RBTerm* terms, const float4* x, float
     cmapApply(-d * sp, v0, v1, v2, c0, c1, T.a, f);
 }
 
-// the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
-// of their own, numbered atom by atom, and every slot's atom
+// the bonded terms and the exceptions in two passes (termForces, then sumSlotsChunk): each term's per-atom forces in slots
+// of their own, numbered kind by kind and atom by atom within a kind (atom id stored in slot.w)
 struct TermSet {
     TermBases TB{}; int nTerms = 0, nSlots = 0;
     int* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
