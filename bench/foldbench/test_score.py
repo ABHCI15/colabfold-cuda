@@ -27,6 +27,10 @@ class _Arr:
         return list(self._vals)
     def __len__(self):
         return len(self._vals)
+    def __eq__(self, other):
+        return _Arr(x == other for x in self._vals)
+    def any(self):
+        return any(self._vals)
 
 class CIFData:
     def __init__(self, vals):
@@ -50,6 +54,7 @@ class CIFFile:
             "atom_site": {
                 "group_PDB": CIFColumn(CIFData(["ATOM"])),
                 "label_entity_id": CIFColumn(CIFData(["1"])),
+                "label_comp_id": CIFColumn(CIFData(["ALA"])),
             }
         }
     @classmethod
@@ -137,8 +142,8 @@ class ScorePyTest(unittest.TestCase):
                 "raw.mkdir(parents=True, exist_ok=True)\n"
                 "if 'monomer_protein' in args.targets:\n"
                 "    with (raw / 'monomer_protein_ost.csv').open('w', newline='') as f:\n"
-                "        w = csv.DictWriter(f, fieldnames=['pdb_id', 'chain_id', 'lddt'])\n"
-                "        w.writeheader(); w.writerow({'pdb_id': 'T1', 'chain_id': 'A', 'lddt': '0.85'})\n"
+                "        w = csv.DictWriter(f, fieldnames=['pdb_id', 'chain_id', 'seed', 'sample', 'lddt'])\n"
+                "        w.writeheader(); w.writerow({'pdb_id': 'T1', 'chain_id': 'A', 'seed': 42, 'sample': 0, 'lddt': '0.85'})\n"
             )
             stub, fb, truth, run = self._build_layout(
                 root, eval_body,
@@ -175,6 +180,46 @@ class ScorePyTest(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertEqual(post_cif.read_text(encoding="utf-8"), "POST:V2")
 
+    def test_coverage_does_not_borrow_an_interface_from_another_sample(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            if _make_ost_python(root / "bin") is None:
+                self.skipTest("requires an executable wrapper")
+            task = "interface_protein_protein"
+            body = """
+import csv, pathlib, sys
+ev = pathlib.Path(sys.argv[sys.argv.index("--evaluation_dir") + 1])
+raw = ev / "run" / "raw"
+raw.mkdir(parents=True)
+with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["pdb_id", "interface_chain_id_1", "interface_chain_id_2", "seed", "sample", "dockq_score"])
+    if ev.name == "eval-self":
+        writer.writerow(["T1", "A", "C", 0, 0, 1])
+    else:
+        writer.writerow(["T1", "A", "B", 42, 0, 0.25])
+        writer.writerow(["T1", "A", "C", 42, 0, ""])
+        writer.writerow(["T1", "A", "C", 42, 1, 0.95])
+"""
+            targets = [{"pdb_id": "T1", "interface_chain_id_1": "A", "interface_chain_id_2": c} for c in "BC"]
+            stub, fb, truth, run = self._build_layout(root, body, {task: targets})
+            (truth / "T1.cif").write_text("crystal")
+            pred = run / "pred" / "T1"
+            (pred / "T1_sample1.cif").write_text("second")
+            with (pred / "T1_ranking_scores.csv").open("a", newline="") as f:
+                csv.writer(f).writerow([42, 1, 0.8])
+            r = subprocess.run(
+                [sys.executable, SCORE_PY, "--run", run, "--foldbench", fb, "--truth", truth, "--ost", root / "bin"],
+                env={**os.environ, "PYTHONPATH": str(stub)}, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with (run / "coverage.csv").open() as f:
+                row, = csv.DictReader(f)
+            self.assertEqual((row["asked"], row["scored"], row["unscorable"]), ("2", "1", "0"))
+            with (run / "eval-self" / "targets" / (task + ".csv")).open() as f:
+                self.assertEqual(list(csv.DictReader(f)), targets[1:])
+            self.assertIn("reference pair", (run / "eval" / "lookup.txt").read_text())
+
     def test_dockq_task_requires_finite_ost_lddt(self):
         if os.name == "nt":
             self.skipTest("POSIX sh wrapper required for --ost/python")
@@ -191,11 +236,11 @@ class ScorePyTest(unittest.TestCase):
                 "raw = pathlib.Path(args.evaluation_dir) / args.algorithm_name / 'raw'\n"
                 "raw.mkdir(parents=True, exist_ok=True)\n"
                 "with (raw / 'interface_protein_dna_dockqv2.csv').open('w', newline='') as f:\n"
-                "    w = csv.DictWriter(f, fieldnames=['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2', 'dockq_score'])\n"
-                "    w.writeheader(); w.writerow({'pdb_id': 'T1', 'interface_chain_id_1': 'A', 'interface_chain_id_2': 'B', 'dockq_score': '0.5'})\n"
+                "    w = csv.DictWriter(f, fieldnames=['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2', 'seed', 'sample', 'dockq_score'])\n"
+                "    w.writeheader(); w.writerow({'pdb_id': 'T1', 'interface_chain_id_1': 'A', 'interface_chain_id_2': 'B', 'seed': 42, 'sample': 0, 'dockq_score': '0.5'})\n"
                 "with (raw / 'interface_protein_dna_ost.csv').open('w', newline='') as f:\n"
-                "    w = csv.DictWriter(f, fieldnames=['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2', 'lddt'])\n"
-                "    w.writeheader(); w.writerow({'pdb_id': 'T1', 'interface_chain_id_1': 'A', 'interface_chain_id_2': 'B', 'lddt': 'nan'})\n"
+                "    w = csv.DictWriter(f, fieldnames=['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2', 'seed', 'sample', 'lddt'])\n"
+                "    w.writeheader(); w.writerow({'pdb_id': 'T1', 'interface_chain_id_1': 'A', 'interface_chain_id_2': 'B', 'seed': 42, 'sample': 0, 'lddt': 'nan'})\n"
             )
             stub, fb, truth, run = self._build_layout(
                 root, eval_body,
@@ -209,6 +254,7 @@ class ScorePyTest(unittest.TestCase):
             )
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("no task has a scored target", r.stderr)
+            self.assertEqual((run / "eval" / "lookup.txt").read_text().strip(), "scoring in progress")
 
 
 if __name__ == "__main__":

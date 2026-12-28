@@ -83,7 +83,7 @@ class RunFiles(unittest.TestCase):
             "import pathlib, sys\n"
             "raw = pathlib.Path(sys.argv[sys.argv.index('--evaluation_dir')+1]) / 'run' / 'raw'\n"
             "raw.mkdir(parents=True)\n"
-            "(raw / 'monomer_protein_ost.csv').write_text('pdb_id,chain_id,lddt\\nT1,A,0.8\\n')\n"
+            "(raw / 'monomer_protein_ost.csv').write_text('pdb_id,chain_id,seed,sample,lddt\\nT1,A,42,0,0.8\\n')\n"
         )
         stub, fb, truth, directory = test_score.ScorePyTest()._build_layout(
             self.root, evaluate, {"monomer_protein": [{"pdb_id": "T1", "chain_id": "A"}]},
