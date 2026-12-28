@@ -31,13 +31,7 @@ inline std::map<std::string, W8>& packs() {
   return c;
 }
 // the power of two that brings the largest weight to at most `most`; NaN where one is infinite (E4M3 would clamp it)
-inline float scaleFor(std::initializer_list<std::pair<const half*, size_t>> ws, float most, float& inv) {
-  unsigned* d = scratch<unsigned>("ada384.top", 1);
-  CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
-  for (auto& w : ws) absMax(w.first, w.second, d, STREAM);
-  float top;
-  CK(cudaMemcpyAsync(&top, d, sizeof top, cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaStreamSynchronize(STREAM));
+inline float scaleFor(float top, float most, float& inv) {
   inv = 1.f;
   if (!std::isfinite(top)) return NAN;
   if (!(top > 0.f)) return 1.f;
@@ -57,19 +51,72 @@ inline const W8& packed(const std::string& key, size_t bytes, F&& make) {
   make(o, r);
   return c[key] = r;
 }
-inline const W8& linearW(const std::string& w, int K, int N) {
-  return packed(w + "~ada384", (size_t)K * N, [&](F8* o, W8& r) {
-    const half* h = Wh(w); const float s = scaleFor({ { h, (size_t)K * N } }, 32.f, r.inv);
-    packTN(h, o, K, N, s, STREAM);
-  });
-}
-inline const W8& triInW(const std::string& pre) {
-  return packed(pre + "~ada384", (size_t)5 * C * C, [&](F8* o, W8& r) {
-    const half *p = Wh(pre + ".projection"), *g = Wh(pre + ".gate"), *l = Wh(pre + ".gatingLinear");
-    const float s = scaleFor({ { p, (size_t)2 * C * C }, { g, (size_t)2 * C * C }, { l, (size_t)C * C } }, 32.f, r.inv);
-    packTriIn(p, g, l, o, s, STREAM);
-  });
-}
+// Each cold pack needs one maximum on the host. Fetch the block's maxima
+// together. References to cached and pending results stay valid across
+// insertions into their respective maps until the end of block().
+struct BlockPacks {
+  enum Kind { Linear, Triangle, Up, Down };
+  struct Request {
+    std::string name;
+    Kind kind;
+    int width;
+    const half *a = nullptr, *gate = nullptr, *last = nullptr;
+    W8 result{};
+    size_t elements() const {
+      if (kind == Triangle) return (size_t)5 * C * C;
+      return (size_t)C * width * (kind == Up ? 2 : 1);
+    }
+  };
+  std::map<std::string, W8>& cache = packs();
+  std::map<std::string, Request> todo;
+
+  const W8& get(const std::string& name, Kind kind = Linear, int width = C) {
+    const std::string key = name + "~ada384";
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    return todo.emplace(key, Request{name, kind, width}).first->second.result;
+  }
+
+  void finish() {
+    if (todo.empty()) return;
+    std::vector<float> maxima(todo.size());
+    unsigned* deviceMax = scratch<unsigned>("ada384.top", todo.size());
+    CK(cudaMemsetAsync(deviceMax, 0, todo.size() * sizeof(unsigned), STREAM));
+    unsigned* d = deviceMax;
+    for (auto& entry : todo) {
+      auto& r = entry.second;
+      if (r.kind == Triangle) {
+        r.a = Wh(r.name + ".projection");
+        r.gate = Wh(r.name + ".gate");
+        r.last = Wh(r.name + ".gatingLinear");
+        absMax(r.a, (size_t)2 * C * C, d, STREAM);
+        absMax(r.gate, (size_t)2 * C * C, d, STREAM);
+        absMax(r.last, (size_t)C * C, d, STREAM);
+      } else {
+        r.a = Wh(r.name);
+        absMax(r.a, r.elements(), d, STREAM);
+      }
+      ++d;
+    }
+    CK(cudaMemcpyAsync(maxima.data(), deviceMax, maxima.size() * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    size_t i = 0;
+    for (auto& entry : todo) {
+      auto& r = entry.second;
+      const float top = maxima[i++];
+      r.result = packed(entry.first, r.elements(), [&](F8* o, W8& w) {
+        const float s = scaleFor(top, r.kind == Down ? 16.f : 32.f, w.inv);
+        switch (r.kind) {
+          case Linear: packTN(r.a, o, C, r.width, s, STREAM); break;
+          case Triangle: packTriIn(r.a, r.gate, r.last, o, s, STREAM); break;
+          case Up: packW1(r.a, o, r.width, s, STREAM); break;
+          case Down: packW2(r.a, o, r.width, s, STREAM); break;
+        }
+      });
+    }
+  }
+};
+
 inline const W8& biasW(const std::string& w) {      // (16 columns)
   return packed(w + "~ada384b", (size_t)C * 16, [&](F8* o, W8& r) {
     float* inv = poolAllocT<float>(16);
@@ -77,19 +124,6 @@ inline const W8& biasW(const std::string& w) {      // (16 columns)
     r.invs = inv;
   });
 }
-inline const W8& trans1W(const std::string& pre, int I) {
-  return packed(pre + ".transition1~ada384", (size_t)C * 2 * I, [&](F8* o, W8& r) {
-    const half* h = Wh(pre + ".transition1"); const float s = scaleFor({ { h, (size_t)C * 2 * I } }, 32.f, r.inv);
-    packW1(h, o, I, s, STREAM);
-  });
-}
-inline const W8& trans2W(const std::string& pre, int I) {
-  return packed(pre + ".transition2~ada384", (size_t)C * I, [&](F8* o, W8& r) {
-    const half* h = Wh(pre + ".transition2"); const float s = scaleFor({ { h, (size_t)C * I } }, 16.f, r.inv);
-    packW2(h, o, I, s, STREAM);
-  });
-}
-
 // the block's own answer: the model, the shape and the card - and, after a job whose FP16 sums overflowed, no
 // (as lastTrunkTransition: what the denoiser reads next is written in 16-bit)
 inline bool refinerIn16(const std::string& pre) {
@@ -143,6 +177,23 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   const std::string nextB = NEXT_B, readyB = READY_B;
   loopStart();
   if (!on(pair, mask, n, c, swap) || !blockOn(pre)) return false;
+  const std::string out = pre + ".triangleMultiplicationOutgoing", in = pre + ".triangleMultiplicationIncoming", row = pre + ".pairAttention1",
+                    col = pre + ".pairAttention2", tr = pre + ".pairTransition";
+  const int I = (int)(lenW(tr + ".transition1") / ((size_t)2 * C));
+  BlockPacks batch;
+  const W8& oW = batch.get(out + ".outputProjection");
+  const W8& iW = batch.get(in + ".outputProjection");
+  const W8& inW = batch.get(in, BlockPacks::Triangle);
+  const W8& q1 = batch.get(qkvgWeight(row, C, C, true), BlockPacks::Linear, 4 * C);
+  const W8& q2 = batch.get(qkvgWeight(col, C, C, true), BlockPacks::Linear, 4 * C);
+  const W8& o1 = batch.get(row + ".outputProjection");
+  const W8& o2 = batch.get(col + ".outputProjection");
+  const W8& w1 = batch.get(tr + ".transition1", BlockPacks::Up, I);
+  const W8& w2 = batch.get(tr + ".transition2", BlockPacks::Down, I);
+  const W8* ow = readyB == pre ? nullptr : &batch.get(out, BlockPacks::Triangle);
+  const std::string no = !nextB.empty() && blockOn(nextB) ? nextB + ".triangleMultiplicationOutgoing" : "";
+  const W8* nw = no.empty() ? nullptr : &batch.get(no, BlockPacks::Triangle);
+  if (!batch.todo.empty() && capturingNow()) return false;
   // (`lean`, a pair short of room, is an answer of the free memory: it gives back what the other updates held, and changes nothing else.
   // The buffer is one and a half FP32 pairs, where that answer turns at 18)
   if (lean) releaseScratch({ "tri.", "trib.", "grid.", "tr." });
@@ -158,22 +209,15 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   const Attn at{ A, B, T1, X, s + 6 * plane, NK, NQ };
   float* scale = reinterpret_cast<float*>(s + 6 * plane + rm.bias);
   if (NQ > n) CK(cudaMemset2DAsync(at.bias + (size_t)n * NK, (size_t)NQ * NK, 0, (size_t)(NQ - n) * NK, HEADS, STREAM));      // (queries past the end)
-  const std::string out = pre + ".triangleMultiplicationOutgoing", in = pre + ".triangleMultiplicationIncoming", row = pre + ".pairAttention1",
-                    col = pre + ".pairAttention2", tr = pre + ".pairTransition";
-  // (the product is not divided by the rows: the centre normalisation's epsilon follows it)
+  batch.finish();
   const float ratio = divide ? (float)n : 1.f, eps = 1e-5f * ratio * ratio, qScale = (1.f / sqrtf(32.f)) * 1.4426950408889634f;
   const float* m = MASK_ALL_ONES ? nullptr : mask;
   auto g = [](const std::string& w) { return W(w); };
-  const W8 oW = linearW(out + ".outputProjection", C, C), iW = linearW(in + ".outputProjection", C, C), inW = triInW(in);
   const std::string wb1 = paddedColumns(row + ".pairBiasProjection", C, HEADS, 16), wb2 = paddedColumns(col + ".pairBiasProjection", C, HEADS, 16);
-  const W8 q1 = linearW(qkvgWeight(row, C, C, true), C, 4 * C), q2 = linearW(qkvgWeight(col, C, C, true), C, 4 * C), b1 = biasW(wb1), b2 = biasW(wb2);
-  const W8 o1 = linearW(row + ".outputProjection", C, C), o2 = linearW(col + ".outputProjection", C, C);
-  const int I = (int)(lenW(tr + ".transition1") / ((size_t)2 * C));
-  const W8 w1 = trans1W(tr, I), w2 = trans2W(tr, I);
+  const W8 b1 = biasW(wb1), b2 = biasW(wb2);
 
-  if (readyB != pre) {
-    const W8 ow = triInW(out);
-    triIn(pair, m, g(out + ".leftNormInputScale"), g(out + ".leftNormInputOffset"), ow.w, A, B, T1, n, np, ow.inv / XN, ovf, STREAM);
+  if (ow) {
+    triIn(pair, m, g(out + ".leftNormInputScale"), g(out + ".leftNormInputOffset"), ow->w, A, B, T1, n, np, ow->inv / XN, ovf, STREAM);
   }
   product(A, B, P, scale, np, ovf, STREAM);
   triOutIn(P, scale, g(out + ".centerNormScale"), g(out + ".centerNormOffset"), oW.w, T1, pair, m, g(in + ".leftNormInputScale"), g(in + ".leftNormInputOffset"), inW.w,
@@ -193,10 +237,8 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
     h = Heads{ TRANS_HEADS.scale, TRANS_HEADS.offset, hw.w, hw.invs, TRANS_HEADS.out };
   }
   Next x{};
-  if (!nextB.empty() && blockOn(nextB)) {
-    const std::string no = nextB + ".triangleMultiplicationOutgoing";
-    const W8 nw = triInW(no);
-    x = Next{ m, g(no + ".leftNormInputScale"), g(no + ".leftNormInputOffset"), nw.w, nw.inv / XN, A, B, T1 };
+  if (nw) {
+    x = Next{ m, g(no + ".leftNormInputScale"), g(no + ".leftNormInputOffset"), nw->w, nw->inv / XN, A, B, T1 };
     READY_B = nextB;
   }
   colOutTrans(P, o2.w, o2.inv, pair, g(tr + ".inputLayerNormScale"), g(tr + ".inputLayerNormOffset"), w1.w, w2.w, n, np, I, w1.inv / XN, w2.inv, h, x, ovf, STREAM);

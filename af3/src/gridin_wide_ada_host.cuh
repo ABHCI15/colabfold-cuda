@@ -42,6 +42,9 @@ struct State {
   bool prepared = false;
   unsigned* ovf = nullptr;
   bool hooked = false;
+  // On a cold load all layers can share one allocation. Per-layer owners
+  // are used only if that single allocation is unavailable.
+  wide_ada_slab::HeldSlab packed{};
   std::map<std::string, PackedQkvg> cache;
 };
 
@@ -54,6 +57,7 @@ inline void clearCache(bool trimPoolAfter = false) {
   State& s = state();
   s.prepared = s.declined = false;
   wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    fn(s.packed);
     for (auto& kv : s.cache) fn(kv.second.slab);
   }, trimPoolAfter);
   s.cache.clear();
@@ -91,6 +95,8 @@ inline void prepareModel() {
   struct Target {
     std::string pre;
     int C;
+    size_t wBytes() const { return wide_ada_slab::alignUp256((size_t)4 * C * C); }
+    size_t bytes() const { return wBytes() + wide_ada_slab::alignUp256((size_t)4 * C * sizeof(float)); }
   };
   std::vector<Target> targets;
   const std::string suffix = ".pairBiasProjection";
@@ -120,13 +126,11 @@ inline void prepareModel() {
     targets.push_back({pre, C});
   }
 
-  size_t needBytes = 0;
+  size_t packedBytes = 0;
   std::vector<std::string> cold;
   for (const Target& t : targets) {
-    const int C = t.C;
     if (s.cache.find(t.pre) == s.cache.end()) {
-      needBytes += wide_ada_slab::alignUp256((size_t)4 * (size_t)C * (size_t)C)
-                 + wide_ada_slab::alignUp256((size_t)4 * (size_t)C * sizeof(float));
+      packedBytes += t.bytes();
       cold.push_back(t.pre + ".qProjection");
       cold.push_back(t.pre + ".kProjection");
       cold.push_back(t.pre + ".vProjection");
@@ -134,7 +138,7 @@ inline void prepareModel() {
       cold.push_back(t.pre + ".pairBiasProjection");
     }
   }
-  needBytes += coldHalfBytes(cold);
+  const size_t needBytes = packedBytes + coldHalfBytes(cold);
   if (needBytes > 0 && !roomFor(needBytes)) {
     decline();
     return;
@@ -145,6 +149,12 @@ inline void prepareModel() {
     ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
   } rb;
 
+  // allocHeldSlab synchronizes STREAM to measure held-pool growth. Do
+  // that once before queuing the packs, retaining the small allocations
+  // as a fallback on fragmented cards. Rollback covers either owner.
+  const bool together = s.cache.empty() && targets.size() > 1 &&
+                        wide_ada_slab::allocHeldSlab(s.packed, packedBytes);
+  size_t offset = 0;
   bool packedAny = false;
   for (const Target& t : targets) {
     const int C = t.C;
@@ -166,24 +176,23 @@ inline void prepareModel() {
         s.cache.erase(it);
         wide_ada_slab::freeHeldSlabOne(old, false);
       }
-      const size_t wBytes = wide_ada_slab::alignUp256((size_t)4 * (size_t)C * (size_t)C);
-      const size_t scBytes = wide_ada_slab::alignUp256((size_t)4 * (size_t)C * sizeof(float));
       wide_ada_slab::HeldSlabGuard guard;
-      if (!wide_ada_slab::allocHeldSlab(guard.slab, wBytes + scBytes)) {
+      if (!together && !wide_ada_slab::allocHeldSlab(guard.slab, t.bytes())) {
         rb.committed = true;
         decline();
         return;
       }
       PackedQkvg p{};
       p.wq = Wq; p.wk = Wk; p.wv = Wv; p.wg = Wg; p.C = C;
-      p.w8 = guard.slab.ptr;
-      p.colInv = reinterpret_cast<float*>(guard.slab.ptr + wBytes);
+      p.w8 = together ? s.packed.ptr + offset : guard.slab.ptr;
+      p.colInv = reinterpret_cast<float*>(p.w8 + t.wBytes());
+      if (together) offset += t.bytes();
       // ovf=nullptr at load time: nonfinite weights poison colInv=NaN & w8=0x7F so any fold reading
       // this block trips ovf via badH2/NaN propagation without poisoning unrelated jobs at load.
       packQkvgDirect(C, Wq, Wk, Wv, Wg, p.w8, p.colInv, nullptr, STREAM);
       CK(cudaGetLastError());
       auto inserted = s.cache.emplace(t.pre, p);
-      if (inserted.second) inserted.first->second.slab = guard.release();
+      if (inserted.second && !together) inserted.first->second.slab = guard.release();
       packedAny = true;
     }
   }
