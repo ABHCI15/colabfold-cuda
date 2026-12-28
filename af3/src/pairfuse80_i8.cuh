@@ -55,6 +55,11 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128_SM89
 #define LF_PAIRFUSE80_I8_TRANS_M128_SM89 1
 #endif
+// (an L4, 58 SMs at 72 W, keeps the transition's smaller tiles: its trunk took 0.5 and 1.3% longer with these at 600 and 800 tokens,
+//  RDK's timings; 1 = there as well)
+#ifndef LF_PAIRFUSE80_I8_TRANS_M128_L4
+#define LF_PAIRFUSE80_I8_TRANS_M128_L4 0
+#endif
 #define LF_PAIRFUSE80_I8_TRANS_M128_ON (LF_PAIRFUSE80_I8_TRANS_M128 || LF_PAIRFUSE80_I8_TRANS_M128_SM89)
 #ifndef LF_PAIRFUSE80_I8_ALL
 #define LF_PAIRFUSE80_I8_ALL 0
@@ -3064,6 +3069,8 @@ inline bool ptxReady(Kern k, int minPtx = 80, int maxPtx = 89) {
   return a.ptxVersion >= minPtx && a.ptxVersion < maxPtx;
 }
 
+inline int smCount();
+inline bool m128TransSm89() { return LF_PAIRFUSE80_I8_TRANS_M128_SM89 && (LF_PAIRFUSE80_I8_TRANS_M128_L4 || smCount() != 58); }
 inline int smCount() {
   static LF_TLS int s = 0;
   if (s == 0 && !capturingNow()) {
@@ -3265,7 +3272,7 @@ inline bool ensureTransPtx() {
 #if LF_PAIRFUSE80_I8_TRANS_M128_ON
       CACHE.transM128Ok = false;
       const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && !isSm89) ||
-                              (LF_PAIRFUSE80_I8_TRANS_M128_SM89 && isSm89);
+                              (isSm89 && m128TransSm89());
       if (m128CardOk && fitsSmem(SMEM_GOUT_TRANS_I8_M128)) {
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
         const bool ok128 = ptxReady(goutTrans80I8M128K<0>, needPtx, maxPtx) &&
@@ -3909,7 +3916,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   const int npTrans = (n + 7) & ~7;
   const int ccM = ccOf();
   const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && ccM >= 80 && ccM < 89) ||
-                          (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && ccM == 89);
+                          (LF_PAIRFUSE80_I8_SM89 && ccM == 89 && m128TransSm89());
   // The transition can run on a short final row chunk even for a large square.
   if (m128CardOk && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
       m128PairWavesOk(npTrans) && m128WavesOk((size_t)gx128 * gy128)) {
