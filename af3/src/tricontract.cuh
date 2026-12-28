@@ -149,6 +149,28 @@ inline int bf16TileBig(bool nt, int m, int batch = 0) {
       if (const int t = nt ? find(NT) : find(TN)) return t;
     }
   }
+#ifndef LF_B200_BF16_C256_1209
+#define LF_B200_BF16_C256_1209 1
+#endif
+  // B200 (sm_100, C=256) cuBLASLt 12.9.x (measured 120901, CUDA 12.9.86) zero-workspace splitk=1 overrides:
+  // 5-round bidirectional median-of-5 sweep, >=2.0% faster than default offer 0 (NO_OFFER=0).
+  // TN: 24/76 wins (24.456 -> 23.747 ms, -2.90%); NT: 14/76 wins (24.622 -> 24.157 ms, -1.89%).
+  if (LF_B200_BF16_C256_1209 && ccOf() == 100 && batch >= 256 && m >= 208 && m <= 1408 && m % 16 == 0) {
+    static const bool v1209 = [] { const size_t v = cublasLtGetVersion(); return v >= 120900 && v < 130000; }();
+    if (v1209) {
+      static const short TN256[][2] = {
+          {224, 414}, {336, 408}, {400, 331}, {432, 23}, {464, 23}, {560, 151}, {576, 535}, {592, 29},
+          {624, 29}, {656, 23}, {688, 23}, {784, 433}, {800, 194}, {912, 23}, {928, 23}, {944, 23},
+          {1168, 416}, {1200, 416}, {1296, 32}, {1328, 32}, {1344, 32}, {1360, 419}, {1376, 201}, {1408, 201},
+      };
+      static const short NT256[][2] = {
+          {272, 340}, {288, 340}, {528, 209}, {544, 32}, {640, 20}, {784, 465}, {832, 20}, {896, 32},
+          {912, 23}, {928, 23}, {944, 23}, {960, 23}, {1040, 428}, {1056, 428},
+      };
+      const auto find = [&](const auto& tbl) { for (const auto& e : tbl) if (e[0] == m) return (int)e[1]; return 0; };
+      if (const int t = nt ? find(NT256) : find(TN256)) return t;
+    }
+  }
   if (LF_TC_BIG12_TILES && ccOf() == 120 && gemm16Sms() >= 150 && m >= 200 && m <= 1408) {
     if (m < 696) return 15;
     // (an RTX 5090, 170 SMs, loses with 19 there: OpenBind-0's trunk +0.6% at 700 tokens, +2.5% at 800; -0.7% at 900, -2.0% at 1,000. R's timings)
