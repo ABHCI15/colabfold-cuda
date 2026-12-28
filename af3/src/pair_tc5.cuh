@@ -46,9 +46,9 @@ inline int f16WeightDropBits(int catBit) {
   const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;
   if (wb <= 0 || wb >= 10 || !(wmask & (1 << catBit))) return 0;
   if (!lfmath::allowApprox() || fp8TriHopper() || fp8Tensor() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0;
-  // (the denoiser's weights keep all their bits off Hopper: the faster kernels of the other cards refuse trimmed ones - dtf16_12, glu80 -
-  //  and --approx cost an RTX PRO 6000's 16-bit denoiser up to 15%; AKSHAY's timings, WARP's trace)
-  if (LF_DROP_HOPPER_ONLY && catBit == 3 && !hopperKernels()) return 0;
+  // The trunk's weight bits (0, 2) were tuned on Hopper. Elsewhere keep the full weights there and
+  // in the denoiser (3), where trimmed weights also preclude dtf16_12 and glu80. Category 1 is independent.
+  if (LF_DROP_HOPPER_ONLY && catBit != 1 && !hopperKernels()) return 0;
   return 10 - wb;
 #else
   (void)catBit;

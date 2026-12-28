@@ -4742,10 +4742,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         const __half2 g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&accH[4 * u + 1]), h1);
         const __half2 g2 = __hfma2(h2, *reinterpret_cast<const __half2*>(&accH[4 * u + 2]), h2);
         const __half2 g3 = __hfma2(h3, *reinterpret_cast<const __half2*>(&accH[4 * u + 3]), h3);
-        af[u][0] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g0));
-        af[u][1] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g1));
-        af[u][2] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g2));
-        af[u][3] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g3));
+        af[u][0] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g0), *reinterpret_cast<const uint32_t*>(&h0));
+        af[u][1] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g1), *reinterpret_cast<const uint32_t*>(&h1));
+        af[u][2] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g2), *reinterpret_cast<const uint32_t*>(&h2));
+        af[u][3] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g3), *reinterpret_cast<const uint32_t*>(&h3));
       }
     } else {
     barWait(xFull + cw, it & 1);
@@ -5214,8 +5214,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
     p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
     p.pk = pkOn;
-    static const bool haccOn = haccAllowed();   // (opt-in: a sum held in f16 - awaiting the user's call)
-    p.hacc = haccOn;
+    p.hacc = (e8 || e8Relu) ? haccAllowed() : fl90::trunkHacc16();
     p.three = gt3Always(p.tiles, sms);
     static const bool prePairOn = true;
     p.prePair = prePairOn;

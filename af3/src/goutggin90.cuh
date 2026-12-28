@@ -2045,8 +2045,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   // LN folding is algebraic, as on the unbiased path. HACC/GO_E8 stay opt-in;
   // the biased specialization keeps gate, output and pair-bias sums in FP32.
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
-  static const int ggHaccEnv = haccAllowed() ? 1 : 0;
-  const bool ggHaccBase = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
+  const bool ggHaccBase = n >= 256 && (k8 ? haccAllowed() : fl90::trunkHacc16());
   const bool canPackCol = (ggFold && (ggHaccBase || (k8 && fl90::vsmoothV8tOn()))) || biased;
   const int pv8 = fl90::pv8Level();
   // A biased column can pack without ggFold, but only ggFold can supply the V-Smooth correction.
@@ -2061,7 +2060,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const int wavesEdge  = (n * (n / 64) + (n + er - 1) / er + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const bool useEdge = !wantColV8t && !wantColKv816Pack && !wantColKv16Pack && (tail >= 1 && (tail <= 16 || (ggE32 && tail <= 32)) && n >= 64 && wavesEdge < wavesPlain);
-  const bool ggHacc = ggHaccBase || (LF_GG3_QKV8_EDGE && useEdge && k8 && q8 && ggHaccEnv == 1 && n >= 192);
+  const bool ggHacc = ggHaccBase || (LF_GG3_QKV8_EDGE && useEdge && k8 && q8 && haccAllowed() && n >= 192);
   static const int ggE8Env = 1;
   static const int ggQkvE8Env = 1;
   const bool wantGoE8 = k8 && q8 && ggFold && ggHacc && (ggE8Env != 0);
@@ -2391,9 +2390,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #else
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
   if (k8 && q8) {
-    static const int ggHaccEnv2 = haccAllowed() ? 1 : 0;
-    const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
-    if (ggFold && ggHacc2) {
+    if (ggFold && ggHacc) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1,S,F,H>"); attr = true; }
       trunkPdlLaunch<4>(goutgGin90K<true, true, ParamsGG, true, true, false, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
@@ -2415,9 +2412,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGG, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0>"); attr = true; }
     trunkPdlLaunch<4>(goutgGin90K<true, false, ParamsGG, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   } else {
-    static const int ggHaccEnv2 = haccAllowed() ? 1 : 0;
-    const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
-    if (ggFold && ggHacc2) {
+    if (ggFold && ggHacc) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0,S,F,H>"); attr = true; }
       trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGG, true, true, false, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);

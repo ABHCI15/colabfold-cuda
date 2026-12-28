@@ -2296,7 +2296,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #endif
 }
 #else
-void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
+void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -2340,7 +2340,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   static const int tgE8Env = 1;
   static const int tgQkvE8Env = 1;
-  static const bool tgHaccHost = haccAllowed();
+  const bool tgHaccHost = FUSE_GIN.k8 && FUSE_GIN.q8 ? haccAllowed() : fl90::trunkHacc16();
   bool goE8 = false, qkvE8 = false;
   if (FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && tgHaccHost && tgE8Env != 0) {
     auto wo8 = gout90::packGoE8(fo.w);
@@ -2496,7 +2496,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);
   }
-  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, tgK136, goE8, qkvE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), prodE8);
+  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, tgHaccHost, lm, tgK136, goE8, qkvE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), prodE8);
 #else
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     if (tgK136) {
@@ -3355,7 +3355,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 }
 #else
 void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
-void tu_launchToutTin16_3(const ParamsTT16_3& p, unsigned grid, cudaStream_t stream, bool usePdl);
+void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl);
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -3397,7 +3397,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
     p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
     p.bfMask = lfmath::allowApprox() ? 0xfffcfffcu : 0xffffffffu;
     static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-    tu_launchToutTin16_3(p, (unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms), STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
+    tu_launchToutTin16_3(p, fl90::trunkHacc16(), (unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms), STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
     FUSE_TIN16.done = true;
     return true;
   }

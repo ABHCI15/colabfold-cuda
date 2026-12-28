@@ -1,6 +1,7 @@
 #pragma once
 #include "flash90_kern.cuh"
 #include "q16bytes.h"
+#include "hacc.h"
 #include "flash90_long.h"
 
 namespace fl90 {
@@ -9,6 +10,8 @@ namespace fl90 {
 // Uses a 4-byte device allocation (works identically in split-TU and single-unit builds, zero symbol pinning).
 inline LF_TLS bool PV_HACC_OFF = false;
 inline LF_TLS bool PV_HACC_HOLD = false;
+// The 16-bit trunk selects both its packed inputs and its kernels per pass. OFF can change on a retry.
+inline bool trunkHacc16() { return haccAllowed() && !PV_HACC_OFF && !PV_HACC_HOLD; }
 inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.

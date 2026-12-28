@@ -122,8 +122,7 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
 #ifndef LF_TOUT_R3
 #define LF_TOUT_R3 1
 #endif
-void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
-  static const bool tgHacc = haccAllowed();
+void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
   const int pm = (p.kvPack && p.edgeTiles == 0) ? 2 : (p.edgeTiles == 0 ? 1 : 0);
   const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);
   auto go = [&](auto kern, bool& a, const char* nm) {
@@ -288,13 +287,12 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
   }
 }
 
-void tu_launchToutTin16_3(const ParamsTT16_3& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl) {
   using LY = LayTT16_3;
   auto go = [&](auto kern, bool& a, const char* name) {
     lf_tu::setSmemOnce(kern, a, (size_t)LY::SMEM, name);
     lf_tu::launchPdl(kern, dim3(grid), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
   };
-  static const bool hacc = haccAllowed();
   if (hacc) { static LF_TLS bool a = false; go(toutgTin90K16_3WG<true>, a, "tout90::toutgTin90K16_3WG<H>"); }
   else      { static LF_TLS bool a = false; go(toutgTin90K16_3WG<false>, a, "tout90::toutgTin90K16_3WG"); }
 }
