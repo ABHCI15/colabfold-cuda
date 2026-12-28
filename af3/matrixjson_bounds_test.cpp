@@ -1,5 +1,6 @@
-// Standalone CPU regression for empty-row bounds and zero-grain guards in matrixjson.cuh.
+// Standalone CPU regression for matrixjson.cuh. Run with both -DLF_HOST_TAIL=0 and =1.
 #include "src/matrixjson.cuh"
+#include <atomic>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -90,6 +91,22 @@ int main() {
     std::string joined;
     for (const auto& p : parts) joined += p;
     failures += expectEq("renderParts positive parity", joined, full);
+  }
+
+  // Without the pool, range 0 runs on the caller and range 1 on a worker.
+  for (int fail : {0, 1}) {
+    std::atomic<int> done{0};
+    int caught = -1;
+    try {
+      matrixjson::forRanges(7, 3, [&](int k, int, int) {
+        if (k == fail) throw k;
+        ++done;
+      });
+    } catch (int k) { caught = k; }
+    if (caught != fail || done != 2) {
+      std::fprintf(stderr, "FAIL forRanges exception in range %d\n", fail);
+      ++failures;
+    }
   }
 
   if (failures) return 1;
