@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <map>
@@ -205,6 +206,7 @@ struct ResidueWorkerTeam {
   std::atomic<int> doneCnt{0};
   const std::function<void(int, int)>* fnPtr = nullptr;
   std::vector<std::thread> workers;
+  std::vector<std::exception_ptr> errors;
 
   static inline void cpuPause() noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -218,9 +220,10 @@ struct ResidueWorkerTeam {
     const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
     T = std::max(1, capToHw ? std::min(maxThreads, hw) : maxThreads);
     if (T <= 1) return;
+    errors.resize((size_t)T);
     workers.reserve((size_t)(T - 1));
     for (int t = 1; t < T; ++t) {
-      workers.emplace_back([this, t] {
+      auto worker = [this, t] {
         uint64_t seenGen = 0;
         while (true) {
           uint64_t s = state.load(std::memory_order_acquire);
@@ -238,7 +241,9 @@ struct ResidueWorkerTeam {
           }
           doneCnt.fetch_add(1, std::memory_order_acq_rel);
         }
-      });
+      };
+      try { workers.emplace_back(worker); }
+      catch (...) { T = t; break; }  // the caller plus the helpers that started
     }
   }
 
@@ -256,16 +261,27 @@ struct ResidueWorkerTeam {
       f(0, 1);
       return;
     }
-    std::function<void(int, int)> wrap = [&](int tid, int tot) { f(tid, tot); };
+    // A worker cannot throw through std::thread. The caller must also
+    // keep wrap and the batch alive until every helper has acknowledged it.
+    std::function<void(int, int)> wrap = [&](int tid, int tot) noexcept {
+      try { f(tid, tot); }
+      catch (...) { errors[(size_t)tid] = std::current_exception(); }
+    };
     fnPtr = &wrap;
     doneCnt.store(0, std::memory_order_relaxed);
     ++curGen;
     state.store((curGen << 16) | (uint64_t)(useT & 0xffff), std::memory_order_release);
-    f(0, useT);
+    wrap(0, useT);
     int spins = 0;
     while (doneCnt.load(std::memory_order_acquire) < T - 1) {
       if (++spins < 4096) cpuPause();
       else std::this_thread::yield();
+    }
+    fnPtr = nullptr;
+    for (int t = 0; t < useT; ++t) if (errors[(size_t)t]) {
+      auto error = errors[(size_t)t];
+      std::fill(errors.begin(), errors.end(), std::exception_ptr{});
+      std::rethrow_exception(error);
     }
   }
 };

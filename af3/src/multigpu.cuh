@@ -306,23 +306,29 @@ inline Shared& shared(const std::string& name, size_t bytes) {
     return it->second;
   }
   auto& sg = segments();
+  // The first fence during pushRate can create mg.flags. Give the probe and
+  // those flags separate IPC allocations so releasing the probe frees its bytes
+  // even though the 64 bytes of flags stay live through later graph replays.
+  const bool probeAlloc = name == "mg.probe" || (name == "mg.flags" && m.count("mg.probe"));
   // one given back and kept: the smallest that holds `bytes` and is not much larger
   auto& pl = sharedPool();
   int best = -1;
-  for (int i = 0; i < (int)pl.size(); ++i)
+  for (int i = 0; !probeAlloc && i < (int)pl.size(); ++i)
     if (pl[i].bytes >= bytes && pl[i].bytes <= bytes + bytes / 4 + (16u << 20) && (best < 0 || pl[i].bytes < pl[best].bytes)) best = i;
   Shared s;
   if (best >= 0) { s = pl[best]; pl.erase(pl.begin() + best); }
   else {
     // (a large buffer to 64 MiB: the template stack's 64-channel slabs and the triangle's 128-channel planes, 4,709.5
     // and 4,713.0 MB at 12,103 tokens on 8, then fall in one size and each takes the other's from the pool)
-    const size_t align = bytes > SEGMENT / 2 ? (size_t)64 << 20 : SEGMENT_ALIGN;
+    const size_t align = probeAlloc ? (size_t)2 << 20 :
+                         bytes > SEGMENT / 2 ? (size_t)64 << 20 : SEGMENT_ALIGN;
     const size_t want = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
     int k = -1;
-    if (want <= SEGMENT / 2)          // (the tail of a shared segment; a large buffer a segment of its own)
+    const bool pooled = !probeAlloc && want <= SEGMENT / 2;
+    if (pooled)                       // (the tail of a shared segment; a large buffer a segment of its own)
       for (int i = 0; i < (int)sg.size() && k < 0; ++i) if (!sg[i].dead && sg[i].size == SEGMENT && sg[i].size - sg[i].used >= want) k = i;
     if (k < 0) {
-      const size_t size = want <= SEGMENT / 2 ? SEGMENT : want;
+      const size_t size = pooled ? SEGMENT : want;
       // (what the pool keeps is given back first where any rank is short of room for the new segment: a 10,127-token
       // fold's confidence slabs did not fit beside the diffusion's 6.6 GB encoder pair, kept)
       bool idle = false; for (auto& g : sg) idle = idle || (!g.dead && !g.live);

@@ -1992,20 +1992,28 @@ struct Model {
       int b = (int)(i % NB);
       if (i >= (size_t)NB && cudaEventSynchronize(ev[b]) != cudaSuccess) return false;
       size_t n = std::min(CH, s.bytes - off), per = (n + THREADS - 1) / THREADS;
-      std::vector<std::thread> pool;
-      for (int t = 0; t < THREADS; ++t) {
-        size_t lo = t * per; if (lo >= n) break;
-        size_t len = std::min(per, n - lo);
-        if (src) pool.emplace_back([len, at = stage[b] + lo, from = src + off + lo] { memcpy(at, from, len); });
-        else pool.emplace_back([fd, len, at = stage[b] + lo, from = off + lo, &readOk] {
-          for (size_t got = 0; got < len;) {
-            ssize_t r = pread(fd, at + got, len - got, (off_t)(from + got));
-            if (r <= 0) { readOk = false; return; }
-            got += (size_t)r;
-          }
-        });
+      auto readPart = [src, fd, base = stage[b], off, per, n, &readOk](int t) noexcept {
+        const size_t lo = t * per;
+        if (lo >= n) return;
+        const size_t len = std::min(per, n - lo);
+        if (src) { memcpy(base + lo, src + off + lo, len); return; }
+        for (size_t got = 0; got < len;) {
+          ssize_t r = pread(fd, base + lo + got, len - got, (off_t)(off + lo + got));
+          if (r < 0 && errno == EINTR) continue;
+          if (r <= 0) { readOk = false; return; }
+          got += (size_t)r;
+        }
+      };
+      // The caller fills part 0 and any part whose reader could not start.
+      std::thread readers[THREADS - 1];
+      int next = 1;
+      for (; next < THREADS && next * per < n; ++next) {
+        try { readers[next - 1] = std::thread(readPart, next); }
+        catch (...) { break; }
       }
-      for (auto& th : pool) th.join();
+      readPart(0);
+      for (; next < THREADS; ++next) readPart(next);
+      for (auto& th : readers) if (th.joinable()) th.join();
       if (!readOk) return false;
       // every run's part inside this piece, to where it lands
       while (run < s.runs.size() && s.runs[run].src + s.runs[run].bytes <= off) ++run;
