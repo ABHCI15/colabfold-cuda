@@ -158,7 +158,7 @@ __device__ __forceinline__ uint32_t packH2(float a, float b) {
 //    Factorizes tile log2-sum-exp as 2^(bRowMax + 5) * bRowW32 where
 //    bRowMax = max_{k in tile} B[q, k] and bRowW32 = (1/32) * sum_{k in tile} 2^(B[q, k] - bRowMax) in [1/32, 1].
 //    This keeps the +5 block multiplicity out of the absolute FP16 bias (preventing half(-32768 + 5) == -32768
-//    and half(+65504 + 5) == +inf) while allowing exp2(delta + 5) * bRowW32 after subtracting the running max
+//    and half(+65504 + 5) == +65504) while allowing exp2(delta + 5) * bRowW32 after subtracting the running max
 //    so subnormal tail tiles (e.g. delta = -26, W = 32 -> 2^-21) do not underflow before W acts.
 // ----------------------------------------------------------------------------
 __global__ void prepStaticBiasRowMaxWK(const half* __restrict__ bias, int biasStride,
@@ -891,6 +891,7 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
       float score = __half2float(bias[((size_t)h * n + i) * stride + j0 + j]);
 #pragma unroll
       for (int d = 0; d < D; ++d) score = fmaf(q[d], K[j][d], score);
+      if (score == -INFINITY) continue;    // no weight; as the first key it would make both exponents NaN
       const float next = fmaxf(m, score), prior = exp2f(m - next), p = exp2f(score - next);
       sum = sum * prior + p;
 #pragma unroll
@@ -902,7 +903,7 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
   const half* gate = base + (size_t)i * W4 + 3 * Wd;
 #pragma unroll
   for (int d = 0; d < D; ++d)
-    out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] / sum) / (1.f + expf(-__half2float(gate[d]))));
+    out[(sample + i) * Wd + h * D + d] = __float2half((sum == 0.f ? 0.f : acc[d] / sum) / (1.f + expf(-__half2float(gate[d]))));
 }
 
 inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
