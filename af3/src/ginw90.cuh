@@ -1,5 +1,5 @@
-// ginw90.cuh - Hopper (sm_90a) wide-pair grid-attention input projection (C = 384, 512; NQ = 4*C):
-// OpenDDE (C=384, heads=12, D=32), OpenDDE-v2 (C=512, heads=8, D=64), IntelliFold-2 (C=512, heads=8, D=64).
+// ginw90.cuh - Hopper (sm_90a) wide-pair grid-attention input projection (NQ = 4*C).
+// Pair widths include OpenDDE (384), OpenDDE-v2 and IntelliFold-2 (512). The caller supplies the head count.
 // Fuses bf16 LayerNorm (row or transposed column) + e4m3 wgmma Q/K/V/G projection + gate bias + pair bias layout
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
