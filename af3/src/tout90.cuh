@@ -2375,10 +2375,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const float vShift16 = (wantRowKv16Pack && lm == 3) ? gout90::pairVShift(L, FUSE_GIN.heads, 32) : 0.f;
   const float vShift8  = wantRowV8tPack ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
   const bool deferV8 = wantRowV8tPack && fl90::vsmoothV8tOn();
+  const bool deferK8 = (LF_KSMOOTH != 0) && FUSE_GIN.k8 && FUSE_GIN.q8;
   const float* vCorr8 = nullptr;
   if (lm == 3) {
     if (goE8 && (tgQkvE8Env > 0 ? (tgQkvE8Env >= 2 || L >= 384) : false)) {
-      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift8, deferV8);
+      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift8, deferV8, deferK8);
       if (deferV8) vCorr8 = qkv8.vCorr;
       auto wb8  = gout90::packQkvE8Pr(FUSE_GIN.Wb, 16, 0, 4, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       if (qkv8.w && wb8.w) {
@@ -2391,7 +2392,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       }
     }
     if (!qkvE8) {
-      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, FUSE_GIN.k8 ? gout90::pairKShift() : gout90::pairKShift16(L), FUSE_GIN.k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr);
+      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, FUSE_GIN.k8 ? gout90::pairKShift() : gout90::pairKShift16(L), FUSE_GIN.k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr, deferK8);
       p.wbKm = gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                            { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

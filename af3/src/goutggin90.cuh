@@ -2078,6 +2078,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const float vShift16 = (wantColKv16Pack && ggFold) ? pairVShift(n, 4, 32) : 0.f;
   const float vShift8  = (wantColV8t && pv8 >= 6 && ggFold) ? pairVShift8(n, 4, 32) : 0.f;
   const bool deferV8 = wantColV8t && (pv8 >= 6) && ggFold && fl90::vsmoothV8tOn();
+  const bool deferK8 = (LF_KSMOOTH != 0) && k8 && q8 && ggFold;
   const float* vCorr8 = nullptr;
   bool goE8 = false, qkvE8 = false;
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
@@ -2108,7 +2109,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           p.e8io = 1.f / (2.f * wo8.second);
           goE8 = true;
           if (wantQkvE8) {
-            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift8, deferV8);
+            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift8, deferV8, deferK8);
             if (deferV8) vCorr8 = qkv8.vCorr;
             auto wb8  = packQkvE8Pr(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
             if (qkv8.w && wb8.w) {
@@ -2127,7 +2128,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                            { (uint64_t)C, 128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       }
       if (!qkvE8) {
-        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, k8 ? pairKShift() : pairKShift16(n), k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr);
+        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, k8 ? pairKShift() : pairKShift16(n), k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr, deferK8);
         const half* wbF = foldZeroSumRows(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
         p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                              { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
