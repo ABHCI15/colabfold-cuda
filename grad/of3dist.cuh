@@ -55,9 +55,11 @@ struct NcclComm : Comm {
     NK(ncclCommInitRank(&comm, world, id, rank));
   }
   void sumReals(real* dev, size_t n) override {
+    if (n == 0) return;
     NK(ncclAllReduce(dev, dev, n, sizeof(real) == 8 ? ncclDouble : ncclFloat, ncclSum, comm, STREAM));
   }
   void sumInts(std::vector<int>& h) override {
+    if (h.empty()) return;
     if (h.size() > intCap) { if (ints) GK(cudaFree(ints)); intCap = h.size(); GK(cudaMalloc(&ints, intCap * sizeof(int))); }
     GK(cudaMemcpyAsync(ints, h.data(), h.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
     NK(ncclAllReduce(ints, ints, h.size(), ncclInt32, ncclSum, comm, STREAM));
@@ -95,14 +97,17 @@ struct FileComm : Comm {
     return all;
   }
   void sumReals(real* dev, size_t n) override {
+    if (n == 0) return;
     std::vector<real> h(n);
     GK(cudaMemcpyAsync(h.data(), dev, n * sizeof(real), cudaMemcpyDeviceToHost, STREAM));
     GK(cudaStreamSynchronize(STREAM));
     auto all = exchange(h);
     for (size_t i = 0; i < n; ++i) { real s = 0; for (int r = 0; r < world; ++r) s += all[r][i]; h[i] = s; }
-    GK(cudaMemcpy(dev, h.data(), n * sizeof(real), cudaMemcpyHostToDevice));
+    GK(cudaMemcpyAsync(dev, h.data(), n * sizeof(real), cudaMemcpyHostToDevice, STREAM));
+    GK(cudaStreamSynchronize(STREAM));
   }
   void sumInts(std::vector<int>& h) override {
+    if (h.empty()) return;
     auto all = exchange(h);
     for (size_t i = 0; i < h.size(); ++i) { int s = 0; for (int r = 0; r < world; ++r) s += all[r][i]; h[i] = s; }
   }

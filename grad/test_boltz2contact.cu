@@ -186,15 +186,89 @@ static int replayModule(const std::string& dir) {
   return failed ? 1 : 0;
 }
 
+static int gradcheckModule() {
+  namespace g = grad;
+  g::STREAM = STREAM; g::init();
+  g::ContactConditioning m;
+  g::alloc(m, "contact_conditioning.");
+  std::mt19937_64 wrng(7);
+  std::normal_distribution<double> N(0, 0.25);
+  g::forEachParam(m, "contact_conditioning.", [&](const std::string&, g::Param& p, size_t n, bool) {
+    std::vector<g::real> r(n);
+    for (auto& v : r) v = (g::real)N(wrng);
+    GK(cudaMemcpy(p.w, r.data(), n * sizeof(g::real), cudaMemcpyHostToDevice));
+  });
+  // Synthetic conditioning covering every class (UNSPECIFIED=0, UNSELECTED=1, POCKET=2, CONTACT=3, COVALENT=4, plus padded=-1)
+  // so every trainable parameter (unspecified, unselected, W, b) carries a non-zero gradient.
+  b2contact::Conditioning base;
+  base.n = 8;
+  const size_t nn0 = (size_t)base.n * base.n;
+  base.cls.assign(nn0, b2contact::UNSELECTED);
+  base.thr.assign(nn0, 0.f);
+  const float thrs[] = {6.f, 8.5f, 12.f, 15.f, 18.5f};
+  for (int i = 0; i < base.n; ++i) {
+    for (int j = 0; j < base.n; ++j) {
+      const size_t idx = (size_t)i * base.n + j;
+      if (i < 2) { base.cls[idx] = b2contact::UNSPECIFIED; continue; }
+      const int k = (i * 3 + j * 5) % 7;
+      if (k < 3) { base.cls[idx] = 2 + k; base.thr[idx] = thrs[(i + j) % 5]; }
+    }
+  }
+  g::ContactInput in;
+  int failed = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    b2contact::Conditioning c = base;
+    if (pass == 1) {
+      const int n0 = c.n, n1 = n0 + 3; c.n = n1;
+      c.cls.assign((size_t)n1 * n1, -1); c.thr.assign((size_t)n1 * n1, 0.f);
+      for (int i = 0; i < n0; ++i) for (int j = 0; j < n0; ++j) {
+        c.cls[(size_t)i * n1 + j] = base.cls[(size_t)i * n0 + j];
+        c.thr[(size_t)i * n1 + j] = base.thr[(size_t)i * n0 + j];
+      }
+      for (int i = 0; i < 3; ++i) for (int j = 0; j < n0; ++j) c.cls[(size_t)i * n1 + j] = b2contact::UNSPECIFIED;
+    }
+    in.upload(c);
+    const size_t nn = (size_t)c.n * c.n, P = nn * m.C;
+    std::mt19937_64 rng(11 + pass); std::normal_distribution<double> Nct(0, 1);
+    std::vector<double> cth(P); for (auto& v : cth) v = Nct(rng);
+    g::real* ct = devReal(cth);
+    g::real* pair; GK(cudaMalloc(&pair, P * sizeof(g::real)));
+    for (g::Param* p : {&m.unspecified, &m.unselected, &m.W, &m.b}) GK(cudaMemset(p->g, 0, p->n * sizeof(g::real)));
+    g::contactBackward(m, in, ct);
+    g::GradCheck gc;
+    gc.add(m.unspecified); gc.add(m.unselected); gc.add(m.W); gc.add(m.b);
+    gc.output(pair, ct, P);
+    printf("gradcheck (%d tokens, %d encoded pairs%s):\n", c.n, in.m, pass ? ", 3 padded, 3 rows unspecified" : "");
+    failed += gc.run([&] { GK(cudaMemsetAsync(pair, 0, P * sizeof(g::real), g::STREAM)); g::contactForward(m, in, pair); });
+    GK(cudaFree(ct)); GK(cudaFree(pair));
+  }
+  for (void* p : {(void*)in.cls, (void*)in.sel, (void*)in.thr, (void*)in.mask0, (void*)in.mask1, (void*)in.ones})
+    if (p) GK(cudaFree(p));
+  g::forEachParam(m, "contact_conditioning.", [&](const std::string&, g::Param& p, size_t, bool) {
+    if (p.w) GK(cudaFree(p.w));
+    if (p.g) GK(cudaFree(p.g));
+  });
+  printf("module gradcheck: %s\n", failed ? "FAIL" : "PASS");
+  return failed ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   std::string input, out, rp;
+  bool doGradcheck = false;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--replay=", 9)) rp = argv[i] + 9;
+    else if (!strcmp(argv[i], "--gradcheck")) doGradcheck = true;
+    else { fprintf(stderr, "unknown argument: %s\n", argv[i]); return 1; }
   }
-  if (!rp.empty()) { const int a = replaySampler(rp); const int b = replayModule(rp); return a || b; }
-  if (input.empty() || out.empty()) { fprintf(stderr, "--input= and --out=, or --replay=\n"); return 1; }
+  if (!rp.empty()) {
+    int rc = replaySampler(rp) || replayModule(rp);
+    if (doGradcheck) rc |= gradcheckModule();
+    return rc ? 1 : 0;
+  }
+  if (doGradcheck && input.empty() && out.empty()) return gradcheckModule();
+  if (input.empty() || out.empty()) { fprintf(stderr, "--input= and --out=, --replay=, or --gradcheck\n"); return 1; }
   M.load(input);
   const int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
   const size_t A = (size_t)n * dense;
@@ -244,5 +318,6 @@ int main(int argc, char** argv) {
   }
   put(out + "/tokens.bin", tk); put(out + "/atoms.bin", at);
   printf("%d tokens (%d resolved, %d ligand) in %d chains, %zu atoms\n", n, resolved, ligand, chainIdx[n - 1] + 1, at.size() / 4);
+  if (doGradcheck) return gradcheckModule();
   return 0;
 }

@@ -807,6 +807,14 @@ static std::vector<int> chainCrop(const Example& e, const of3::Layout& L, std::m
   auto centre = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
   std::vector<int> centres;
   for (int t = 0; t < e.n; ++t) { const int a = centre(t); if (a >= 0 && e.gm[a] > 0) centres.push_back(t); }
+  if (centres.empty()) {
+    std::set<int> keepChains;
+    for (int c : poly) { if ((int)keepChains.size() >= nChains) break; keepChains.insert(c); }
+    for (int c : e.preferred) keepChains.insert(c);
+    std::vector<int> out;
+    for (int t = 0; t < e.n; ++t) if (keepChains.count(e.asym[t])) out.push_back(t);
+    return out.empty() ? all : out;
+  }
   auto d2 = [&](int s, int t) { double v = 0; for (int q = 0; q < 3; ++q) { double x = e.xt[centre(s) * 3 + q] - e.xt[centre(t) * 3 + q]; v += x * x; } return v; };
   std::vector<int> pref;
   for (int t : centres) if (e.preferred.empty() || std::count(e.preferred.begin(), e.preferred.end(), e.asym[t])) pref.push_back(t);

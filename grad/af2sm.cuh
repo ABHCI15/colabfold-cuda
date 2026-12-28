@@ -258,12 +258,20 @@ __global__ void ipaFinalBwdK(const real* O, const real* rig, const real* dfin, r
   for (int c = 0; c < C2; ++c) do2d[((size_t)q * H + h) * C2 + c] = f[H * Cs + 4 * H * P + h * C2 + c];
 }
 __global__ void softplusScaleK(const real* raw, real* out, int H, real base) {
-  int h = threadIdx.x;
-  if (h < H) out[h] = base * log1p(exp(raw[h]));
+  const int h = blockIdx.x * blockDim.x + threadIdx.x;
+  if (h < H) {
+    const real x = raw[h];
+    constexpr real LIM = sizeof(real) == 8 ? (real)40 : (real)20;
+    out[h] = base * (x > LIM ? x : log1p(exp(x)));
+  }
 }
 __global__ void softplusScaleBwdK(const real* raw, const real* dw, real* draw, int H, real base) {
-  int h = threadIdx.x;
-  if (h < H) draw[h] += dw[h] * base / (1 + exp(-raw[h]));
+  const int h = blockIdx.x * blockDim.x + threadIdx.x;
+  if (h < H) {
+    const real x = raw[h];
+    const real sig = x >= (real)0 ? (real)1 / ((real)1 + exp(-x)) : exp(x) / ((real)1 + exp(x));
+    draw[h] += dw[h] * base * sig;
+  }
 }
 // the backbone update: (1, x, y, z) normalised -> rotation, (tx, ty, tz); rig' = rig @ update
 __device__ inline void quatRigid(const real* u, real* U, real* qn) {
@@ -675,7 +683,7 @@ inline void smForward(StructureModule& m, SmRun& r, const real* single, const re
   r.act2d = ARENA.get(pairs * m.C2); r.lp = lnForward(m.pairLn, pair, r.act2d, pairs);
   r.b2d = ARENA.get(pairs * m.H); m.b2d.forward(r.act2d, r.b2d, pairs);
   r.w = ARENA.get(m.H);
-  softplusScaleK<<<1, 32, 0, STREAM>>>(m.pointWeights.w, r.w, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
+  softplusScaleK<<<blocks(m.H, 32), 32, 0, STREAM>>>(m.pointWeights.w, r.w, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
   r.ri = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r.ri, r.initial, (size_t)L * C);
   r.acts.assign(N + 1, nullptr); r.rigs.assign(N + 1, nullptr);
   for (int k = 0; k <= N; ++k) { r.acts[k] = ARENA.get((size_t)L * C); r.rigs[k] = ARENA.get((size_t)L * 12); }
@@ -734,7 +742,7 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
     if (m.stopRotGradient) zeroRotationK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(drig, L);
   }
   // (the identity rigid at the start has no parameters: drig ends here)
-  softplusScaleBwdK<<<1, 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
+  softplusScaleBwdK<<<blocks(m.H, 32), 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
   m.b2d.backward(r.act2d, db2d, dact2d, pairs, true);
   if (dpair) lnBackward(m.pairLn, r.lp, dact2d, dpair, pairs, true);
   else { real* t = ARENA.get(pairs * m.C2); lnBackward(m.pairLn, r.lp, dact2d, t, pairs, false); }

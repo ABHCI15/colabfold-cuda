@@ -156,26 +156,25 @@ __global__ void attnFK(AttnShape a, const real* qkv, const real* qb, const real*
   real mx = -INFINITY;
   for (int j = 0; j < a.K; ++j) {
     int k = keyOf(a, q, j);
-    real l;
-    if (k < 0) l = (real)-1e6;
-    else {
+    real l = -INFINITY;
+    if (k >= 0 && a.live[k]) {
       real s = 0;
       for (int d = 0; d < a.HD; ++d) s += (qkv[(size_t)q * 3 * D + h * a.HD + d] + qb[h * a.HD + d]) * qkv[(size_t)k * 3 * D + D + h * a.HD + d];
       l = s * sc + bias[biasAt(a, q, h, j)];
-      if (!a.live[k]) l = (real)-1e6;
     }
     p[j] = l; mx = fmax(mx, l);
   }
   real sum = 0;
-  for (int j = 0; j < a.K; ++j) { p[j] = exp(p[j] - mx); sum += p[j]; }
-  for (int j = 0; j < a.K; ++j) p[j] /= sum;
+  for (int j = 0; j < a.K; ++j) { p[j] = p[j] == -INFINITY ? (real)0 : exp(p[j] - mx); sum += p[j]; }
+  const real inv = sum > (real)0 ? (real)1 / sum : (real)0;
+  for (int j = 0; j < a.K; ++j) p[j] *= inv;
   for (int d = 0; d < a.HD; ++d) {
     real s = 0;
-    for (int j = 0; j < a.K; ++j) { int k = keyOf(a, q, j); if (k >= 0) s += p[j] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + d]; }
+    for (int j = 0; j < a.K; ++j) { int k = keyOf(a, q, j); if (k >= 0 && a.live[k]) s += p[j] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + d]; }
     o[(size_t)q * D + h * a.HD + d] = s;
   }
 }
-// dl [R, H, K] = P (dP - P.dP), the live keys' (a -1e6 logit carries no gradient); the query's gradient and the bias's
+// dl [R, H, K] = P (dP - P.dP), the live keys' (a dead key carries no gradient); the query's gradient and the bias's
 __global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real* go, real* dl, real* gqkv, real* gqb, real* gbias,
                         unsigned long long* fxBias = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -189,7 +188,7 @@ __global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real*
   for (int j = 0; j < a.K; ++j) {
     int k = keyOf(a, q, j);
     real dp = 0;
-    if (k >= 0) for (int e = 0; e < a.HD; ++e) dp += go[(size_t)q * D + h * a.HD + e] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + e];
+    if (k >= 0 && a.live[k]) for (int e = 0; e < a.HD; ++e) dp += go[(size_t)q * D + h * a.HD + e] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + e];
     d[j] = dp; dot += p[j] * dp;
   }
   for (int j = 0; j < a.K; ++j) {
@@ -199,7 +198,7 @@ __global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real*
   }
   for (int e = 0; e < a.HD; ++e) {
     real s = 0;
-    for (int j = 0; j < a.K; ++j) { int k = keyOf(a, q, j); if (k >= 0) s += d[j] * qkv[(size_t)k * 3 * D + D + h * a.HD + e]; }
+    for (int j = 0; j < a.K; ++j) { int k = keyOf(a, q, j); if (k >= 0 && a.live[k]) s += d[j] * qkv[(size_t)k * 3 * D + D + h * a.HD + e]; }
     gqkv[(size_t)q * 3 * D + h * a.HD + e] += s * sc;
     if (gqb) addFxT(&gqb[h * a.HD + e], s * sc);
   }
@@ -209,6 +208,7 @@ __global__ void attnBKV(AttnShape a, const real* qkv, const real* qb, const real
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)a.R * a.H) return;
   int k = t / a.H, h = t % a.H;
+  if (!a.live[k]) return;
   const int D = a.H * a.HD;
   const real sc = 1 / sqrt((real)a.HD);
   int q0 = 0, q1 = a.R;
