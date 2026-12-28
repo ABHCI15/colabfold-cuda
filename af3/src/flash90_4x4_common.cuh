@@ -1158,6 +1158,9 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
 #ifndef LF_FL8_GPRE
 #define LF_FL8_GPRE 1
 #endif
+#ifndef LF_FL8_VCORR_PRE
+#define LF_FL8_VCORR_PRE 1
+#endif
 // The gate words of one writeOut4x4 call (GATED == 1), loaded ahead so an item's loads are all in flight before its first
 // store: p.out and p.gate8 may alias as far as the compiler knows, so otherwise every load waits behind the previous store.
 struct GPre4x4 { uint2 w[2]; };
@@ -1176,10 +1179,27 @@ FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff,
   }
   return r;
 }
+// V-Smooth p.vCorr is a read-only [heads, 32] vector invariant across both sides and all 3-4 writeOut4x4 calls of an
+// item; loading it once via __ldg avoids 24-32 redundant LDG.64s serialized behind p.out stores.
+struct VCorr4x4 { float2 v[4]; };
+template <bool VSUB>
+FL90_DEVI VCorr4x4 vcorrPre4x4(const Params& p, int h, int tig) {
+  VCorr4x4 r{};
+  if constexpr (VSUB && LF_FL8_VCORR_PRE) {
+    if (p.vCorr) {
+      const float* vc = p.vCorr + h * 32 + 2 * tig;
+#pragma unroll
+      for (int et = 0; et < 4; ++et) {
+        r.v[et] = __ldg(reinterpret_cast<const float2*>(vc + 8 * et));
+      }
+    }
+  }
+  return r;
+}
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
-                           const float* gateLut = nullptr, const GPre4x4* gp = nullptr) {
+                           const float* gateLut = nullptr, const GPre4x4* gp = nullptr, const VCorr4x4* vcPre = nullptr) {
   const bool live = row0 + wg < p.rows;
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
@@ -1275,7 +1295,11 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         float ox = fv.x * num, oy = fv.y * num;
         if constexpr (VSUB) {
           if (p.vCorr) {
-            const float2 vc = *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig);
+            const float2 vc = (LF_FL8_VCORR_PRE && vcPre)
+                ? vcPre->v[et]
+                : (LF_FL8_VCORR_PRE
+                    ? __ldg(reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig))
+                    : *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig));
             ox = fmaf(vc.x * cm, p.e8Sc, ox);
             oy = fmaf(vc.y * cm, p.e8Sc, oy);
           }
@@ -1306,14 +1330,18 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         if (p.vCorr) {
           const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
           const float* vc = p.vCorr + h * 32 + 2 * tig;
-          auto loadVc = [&](int off) -> float2 {
-            const float2 v = *reinterpret_cast<const float2*>(vc + off);
+          auto loadVc = [&](int et) -> float2 {
+            const float2 v = (LF_FL8_VCORR_PRE && vcPre)
+                ? vcPre->v[et]
+                : (LF_FL8_VCORR_PRE
+                    ? __ldg(reinterpret_cast<const float2*>(vc + 8 * et))
+                    : *reinterpret_cast<const float2*>(vc + 8 * et));
             return make_float2(v.x * cm, v.y * cm);
           };
           e0 = acc.packOutAddE8(0, side, inv, loadVc(0));
-          e1 = acc.packOutAddE8(1, side, inv, loadVc(8));
-          e2 = acc.packOutAddE8(2, side, inv, loadVc(16));
-          e3 = acc.packOutAddE8(3, side, inv, loadVc(24));
+          e1 = acc.packOutAddE8(1, side, inv, loadVc(1));
+          e2 = acc.packOutAddE8(2, side, inv, loadVc(2));
+          e3 = acc.packOutAddE8(3, side, inv, loadVc(3));
         } else {
           e0 = acc.packOutSubE8(0, side, inv, p.vShift);
           e1 = acc.packOutSubE8(1, side, inv, p.vShift);
@@ -1377,7 +1405,11 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         if constexpr (VSUB) {
           if (p.vCorr) {
             const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
-            const float2 v = *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig);
+            const float2 v = (LF_FL8_VCORR_PRE && vcPre)
+                ? vcPre->v[et]
+                : (LF_FL8_VCORR_PRE
+                    ? __ldg(reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig))
+                    : *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig));
             r[et] = acc.packOutAdd(et, side, inv, make_float2(v.x * cm, v.y * cm));
           } else {
             r[et] = acc.packOutSub(et, side, inv, p.vShift);
