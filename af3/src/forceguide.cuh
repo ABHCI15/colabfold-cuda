@@ -36,6 +36,12 @@
 //   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
+#if LF_PHYS_GUIDE
+#include "pxproject.cuh"
+#if LF_FORCE_TRACE
+#include <chrono>
+#endif
+#endif
 
 namespace lf::force {
 
@@ -133,18 +139,26 @@ struct ModelGuidance {
   bool lastStep;       // guides the last step as well (Protenix; Boltz: step_idx < num_sampling_steps - 1)
   bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
   bool stereoAtan2;    // Protenix uses a signed atan2 and regularised derivatives
+  bool chiralProject;  // project x0 before the gradient updates
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
-    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false};
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
-    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true};
+    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true};
+static_assert(!BOLTZ2_GUIDANCE.chiralProject && !BOLTZ2_GUIDANCE.vdwVina && BOLTZ2_GUIDANCE.vdwScheduled &&
+              !BOLTZ2_GUIDANCE.lastStep && !BOLTZ2_GUIDANCE.stereoAtan2 && BOLTZ2_GUIDANCE.mu == 1.0);
+static_assert(PROTENIX2_GUIDANCE.chiralProject && PROTENIX2_GUIDANCE.vdwVina && !PROTENIX2_GUIDANCE.vdwScheduled &&
+              PROTENIX2_GUIDANCE.lastStep && PROTENIX2_GUIDANCE.stereoAtan2 &&
+              PROTENIX2_GUIDANCE.chiralWeight == 0.0 && PROTENIX2_GUIDANCE.mu == 0.1);
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
 inline const ModelGuidance& guide() {
+#if LF_PHYS_GUIDE
   if (M.has("batch.guidanceModel") && M.len("batch.guidanceModel") >= 1 && M.f("batch.guidanceModel")[0] >= 0.5f)
     return PROTENIX2_GUIDANCE;
+#endif
   return BOLTZ2_GUIDANCE;
 }
 
@@ -170,9 +184,16 @@ struct Conns { std::vector<int> a, b; bool any = false; };
 // The featuriser measures the sign on refPos with the same quadruple ordering used here, so the
 // constraint means "keep the reference handedness" whatever the ordering convention. Boltz indexes
 // from RDKit's chiral tags instead, so this is an equivalent constraint, not the same table.
-// Protenix gives this term no gradient and enforces it by projection, which is not here yet: its jobs carry no table.
+// Protenix projects its own centre-last quadruples before refinement, with zero gradient weight.
 
-struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; };
+struct Chirals {
+  std::vector<int> q;
+  std::vector<double> sign;
+  bool any = false;
+#if LF_PHYS_GUIDE
+  lf::pxproject::Layout projection;
+#endif
+};
 
 // ---------------------------------------------------------------- stereo double bonds
 // boltz/model/potentials/potentials.py StereoBondPotential and protenix/tfg/potentials.py's of the
@@ -358,15 +379,32 @@ inline const Chirals& chirals() {
     held.sign.push_back(sg[k] >= 0 ? 1.f : -1.f);
   }
   held.any = !held.sign.empty();
+  const ModelGuidance& G = guide();
+#if LF_PHYS_GUIDE
+  if (held.any && G.chiralProject) {
+    if (!M.has("batch.asymId") || !held.projection.init(held.q, (int)M.meta("batch.dense"),
+                                                      M.i("batch.asymId"), M.len("batch.asymId")))
+      lfFailJob("chirality: missing chain assignment for a projected atom");
+  }
+#endif
   seen = id;
-  printf("chirality: %zu stereocentre(s) held to their reference handedness (buffer %.5f rad, weight %.2f)\n",
-         held.sign.size(), guide().chiralBuffer, guide().chiralWeight);
+  printf("chirality: %zu quadruple(s), buffer %.5f rad, weight %.2f%s\n", held.sign.size(),
+         G.chiralBuffer, G.chiralWeight, G.chiralProject ? ", projection" : "");
   return held;
 }
 
 // phi and dphi/dx for one quadruple, as DihedralPotential has them. g is four xyz triples.
 inline double dihedral(const double* xi, const double* xj, const double* xk, const double* xl, double* g,
                        bool stereoAtan2 = false) {
+#if LF_PHYS_GUIDE
+  if (stereoAtan2) {
+    const auto d = lf::pxproject::dihedralPx(xi, xj, xk, xl);
+    for (int a = 0; a < 4; ++a) for (int c = 0; c < 3; ++c) g[3 * a + c] = d.g[a][c];
+    return d.phi;
+  }
+#else
+  (void)stereoAtan2;
+#endif
   double rij[3], rkj[3], rkl[3];
   for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
   auto cross = [](const double* a, const double* b, double* o) {
@@ -375,22 +413,6 @@ inline double dihedral(const double* xi, const double* xj, const double* xk, con
   auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
   double nijk[3], njkl[3], cr[3];
   cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
-  if (stereoAtan2) {
-    // protenix/tfg/potentials.py, _dihedral_value_and_grad. Our three differences have the
-    // opposite sign, so both normals agree and -sign(r_ij . n) becomes sign(rij . njkl).
-    // sign(0) is zero even for antiparallel normals. The Jacobian is evaluated there too.
-    constexpr double eps = 1e-8;
-    const double ip = dot(rij, njkl);
-    const double phi = std::atan2(std::sqrt(dot(cr, cr)), dot(nijk, njkl) + eps);
-    const double k2 = dot(rkj, rkj), inv = 1.0 / std::sqrt(k2 + eps);
-    const double a = dot(rij, rkj) * (inv * inv), b = dot(rkl, rkj) * (inv * inv);
-    const double mi = k2 * inv / (dot(nijk, nijk) + eps), ml = -k2 * inv / (dot(njkl, njkl) + eps);
-    for (int c = 0; c < 3; ++c) {
-      const double gi = mi * nijk[c], gl = ml * njkl[c], s = a * gi - b * gl;
-      g[c] = gi; g[3 + c] = s - gi; g[6 + c] = -gl - s; g[9 + c] = gl;
-    }
-    return ip > 0 ? phi : (ip < 0 ? -phi : 0.0);
-  }
   const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
   if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
   double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
@@ -475,13 +497,31 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   CK(cudaStreamSynchronize(STREAM));
 
   std::vector<double> upd(n3), grad(n3), E(np), dE(np), negExp(np), soft(np), unit(np * 3), Z, F;
+#if LF_PHYS_GUIDE
+  std::vector<double> projected, correction;
+#endif
   for (int s = 0; s < ns; ++s) {
     float* x = host.data() + (size_t)s * n3;
     std::fill(upd.begin(), upd.end(), 0.0);
+#if LF_PHYS_GUIDE
+    // Engine order: project this sample's denoised x0, then refine it with the usual mu.
+    if (G.chiralProject && ch.any) {
+#if LF_FORCE_TRACE
+      const auto started = std::chrono::steady_clock::now();
+#endif
+      if (!ch.projection.apply(x, ch.sign, G.chiralBuffer, projected, correction))
+        lfFailJob("chirality: singular or non-finite projection at step " + std::to_string(step) +
+                  " sample " + std::to_string(s));
+#if LF_FORCE_TRACE
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+      printf("chirality: step %d sample %d, %zu named atoms, %.3f ms\n", step, s, ch.projection.slot.size(), ms);
+#endif
+    }
+#endif
     for (int it = 0; it < GD_STEPS; ++it) {
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
       const bool connIt = c.any && (it % G.connInterval) == 0;
-      const bool chiralIt = ch.any && (it % G.chiralInterval) == 0;
+      const bool chiralIt = ch.any && !G.chiralProject && (it % G.chiralInterval) == 0;
       const bool stereoIt = st.any && (it % G.stereoInterval) == 0;
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
       if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt) continue;   // (nothing of ours)
