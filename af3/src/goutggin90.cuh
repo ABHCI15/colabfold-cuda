@@ -1570,7 +1570,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
 #if LF_FL_SP_SEER != 0
-            if constexpr (!EDGE) {
+            // (not in the biased kernel: only OpenBind-0 reads these, and code never run there still changed RoseTTAFold-3's sums)
+            if constexpr (!EDGE && !gridbias90::biased<PT>) {
               if (p.seerK && p.tt) seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
             }
 #endif
@@ -1654,7 +1655,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
 #if LF_FL_SP_SEER != 0
-        if constexpr (!EDGE) {
+        if constexpr (!EDGE && !gridbias90::biased<PT>) {
           if (blk == 0 && p.seerQ && p.tt) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
         }
 #endif
