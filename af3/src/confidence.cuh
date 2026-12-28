@@ -1030,9 +1030,16 @@ struct ConfDeferred {
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
   std::vector<float> seqBuf; const float* hostSeq = nullptr;
   bool hasPde = true;
+#ifndef LF_CHAI1_CONF_DEFER
+#define LF_CHAI1_CONF_DEFER 0
+#endif
 #if LF_CONF_TM_GPU
   bool gpuTm = false;
   size_t tmMeanOff = 0, tmHasOff = 0;   // offsets in float units inside pin[] (tmMeanOff is 8-byte aligned)
+#if LF_CHAI1_CONF_DEFER
+  bool hasTmOthers = false;
+  size_t tmOthersMeanOff = 0, tmOthersHasOff = 0;
+#endif
 #endif
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
@@ -1550,7 +1557,11 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
+#if LF_CHAI1_CONF_DEFER && LF_CONF_TM_GPU
+  if (CONF_DEFER && ((tmOthers && (n <= 0 || n > 16384)) || tmRna || hf3)) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term (>16384), nucleo's ptm_rna, or helixfold3's head\n"); lfExit(1); }
+#else
   if (CONF_DEFER && (tmOthers || tmRna || hf3)) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term, nucleo's ptm_rna, or helixfold3's head\n"); lfExit(1); }
+#endif
   if (hf3) hf3ConfidencePlddt(out, single, hf3Enc, n, Cs);
   else confidencePlddt(out, single, n, Cs, headNorm);
   if (CONF_DEFER) {
@@ -1565,7 +1576,19 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       const size_t nMat = needPde ? 3 : 2;
       const size_t tmMeanOff = (nMat * pairs + pd + 1) & ~size_t(1);   // 8-byte aligned in float units
       const size_t tmHasOff = tmMeanOff + (size_t)n * 4;               // 2*n doubles = 4*n floats
-      const size_t need = tmHasOff + ((size_t)n * 2 + 3) / 4;
+      size_t need = tmHasOff + ((size_t)n * 2 + 3) / 4;
+#if LF_CHAI1_CONF_DEFER
+      double* dTmOMean = nullptr; uint8_t* dTmOHas = nullptr;
+      size_t tmOMeanOff = 0, tmOHasOff = 0;
+      if (tmOthers) {
+        dTmOMean = scratch<double>("conf.tmOMean", (size_t)n * 2);
+        dTmOHas = scratch<uint8_t>("conf.tmOHas", (size_t)n * 2);
+        tmReduceRowsExactK<<<(unsigned)n, 256, 0, STREAM>>>(tmOthers, seqMask, asymDev, frameMaskDevice(n), n, dTmOMean, dTmOHas);
+        tmOMeanOff = (need + 1) & ~size_t(1);
+        tmOHasOff = tmOMeanOff + (size_t)n * 4;
+        need = tmOHasOff + ((size_t)n * 2 + 3) / 4;
+      }
+#endif
       if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
       if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
       CK(cudaMemcpyAsync(d.pin, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
@@ -1574,6 +1597,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
       CK(cudaMemcpyAsync(d.pin + tmMeanOff, dTmMean, (size_t)n * 2 * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
       CK(cudaMemcpyAsync(d.pin + tmHasOff, dTmHas, (size_t)n * 2 * sizeof(uint8_t), cudaMemcpyDeviceToHost, STREAM));
+#if LF_CHAI1_CONF_DEFER
+      if (tmOthers) {
+        CK(cudaMemcpyAsync(d.pin + tmOMeanOff, dTmOMean, (size_t)n * 2 * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaMemcpyAsync(d.pin + tmOHasOff, dTmOHas, (size_t)n * 2 * sizeof(uint8_t), cudaMemcpyDeviceToHost, STREAM));
+      }
+      d.hasTmOthers = (tmOthers != nullptr); d.tmOthersMeanOff = tmOMeanOff; d.tmOthersHasOff = tmOHasOff;
+#endif
       CK(cudaEventRecord(d.ev, STREAM));
       d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = tmSeqMask; d.hasPde = needPde;
       d.gpuTm = true; d.tmMeanOff = tmMeanOff; d.tmHasOff = tmHasOff;
@@ -1695,6 +1725,14 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
       planes();
       confidenceTmFromRows(out, meanP, hasP, chain(), d.n);
     }
+#if LF_CHAI1_CONF_DEFER
+    if (d.hasTmOthers) {
+      ConfidenceOut own;
+      confidenceTmFromRows(own, reinterpret_cast<const double*>(d.pin + d.tmOthersMeanOff),
+                           reinterpret_cast<const uint8_t*>(d.pin + d.tmOthersHasOff), {}, d.n);
+      out.iptm = own.iptm;
+    }
+#endif
     return;
   }
 #endif
