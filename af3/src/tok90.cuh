@@ -438,7 +438,7 @@ template <bool PV_HACC, bool MAT_L = false> struct TokPvAcc {
   }
   FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO(o0, z, dv64); mmaO16(o1, z, dv32); }
   FL90_DEVI void mma128(const uint32_t* z, uint64_t dv128) { mmaO48_F(o0, o1, z, dv128); }
-  template <bool APPROX = false> FL90_DEVI void checkOvf(unsigned*) const {}
+  template <bool APPROX = false> FL90_DEVI void checkOvf(unsigned*, int, int) const {}
   FL90_DEVI void extractL(float&, float&) const {}
   FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
     const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
@@ -483,7 +483,7 @@ template <bool MAT_L> struct TokPvAcc<true, MAT_L> {
     else                 mmaO48_H(o0, o1, z, dv128);
   }
   template <bool APPROX = false>
-  FL90_DEVI void checkOvf(unsigned* pvOvf) const {
+  FL90_DEVI void checkOvf(unsigned* pvOvf, int i0, int n) const {
     // 3-chain 4+4+4 HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc (7 ops vs 36, bit-identical).
     auto leaf = [](uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))); };
     auto step = [](__half2 acc, uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))), acc); };
@@ -492,7 +492,17 @@ template <bool MAT_L> struct TokPvAcc<true, MAT_L> {
     const __half2 m2 = step(leaf(o1[0], o1[1]), o1[2], o1[3]);
     __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
     if constexpr (MAT_L) fin = step(fin, l[0], l[1]);
-    if ((tokExpCarry2(asU32(fin)) & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
+    if ((tokExpCarry2(asU32(fin)) & 0x80008000u) && pvOvf && i0 < n) {
+      // Each half2 holds two channels of one row. Only recheck the even
+      // entries (row i0) if the flagged pair includes padding (row i0+8).
+      if (i0 + 8 >= n) {
+        __half2 live = step(leaf(o0[0], o0[2]), o0[4], o0[6]);
+        live = step(live, o1[0], o1[2]);
+        if constexpr (MAT_L) live = __hmax2_nan(live, __habs2(asH2(l[0])));
+        if (!(tokExpCarry2(asU32(live)) & 0x80008000u)) return;
+      }
+      atomicExch(pvOvf, 1u);
+    }
   }
   FL90_DEVI void extractL(float& l0, float& l1) const {
     l0 = __low2float(asH2(l[0]));
@@ -2769,7 +2779,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   }
   wgWait0();
   acc.fence();
-  acc.template checkOvf<APPROX>(p.pvOvf);
+  acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
   if constexpr (MAT_L) acc.extractL(l0, l1);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
@@ -3130,7 +3140,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
   }
   wgWait0();
   acc.fence();
-  acc.template checkOvf<APPROX>(p.pvOvf);
+  acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
   if constexpr (MAT_L) acc.extractL(l0, l1);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
@@ -3903,7 +3913,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
     }
 
-    acc.template checkOvf<APPROX>(p.pvOvf);
+    acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
@@ -4207,7 +4217,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
     for (int t = 1; t < tiles - 1; ++t) doStep(t, std::integral_constant<int, BK>{}, F0, L0);
     doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
 
-    acc.template checkOvf<APPROX>(p.pvOvf);
+    acc.template checkOvf<APPROX>(p.pvOvf, q0 + ql, n);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
@@ -4684,7 +4694,6 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
     }
 
-    acc.template checkOvf<APPROX>(p.pvOvf);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
@@ -4692,6 +4701,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
     const int i0 = q0 + ql, i1 = q0 + ql + 8;
+    acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
     const float inv0 = outSc / l0, inv1 = outSc / l1;
@@ -5107,7 +5117,6 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
   doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
 
-  acc.template checkOvf<APPROX>(p.pvOvf);
   if constexpr (MAT_L) {
     acc.extractL(l0, l1);
   } else {
@@ -5115,6 +5124,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   }
   const int q0 = rl.qt * BQ, i0 = q0 + ql, i1 = q0 + ql + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
   const float inv0 = outSc / l0, inv1 = outSc / l1;
@@ -5518,7 +5528,6 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
     doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
   }
 
-  acc.template checkOvf<APPROX>(p.pvOvf);
   if constexpr (MAT_L) {
     acc.extractL(l0, l1);
   } else {
@@ -5527,6 +5536,7 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
   }
   const int hh = (int)((tmaPack >> 13) & 31u), qt = (int)((tmaPack >> 18) & 63u), rw = (int)((tmaPack >> 24) & 7u);
   const int ql = warp * 16 + g, q0 = qt * BQ, i0 = q0 + ql, i1 = q0 + ql + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
   const float inv0 = outSc / l0, inv1 = outSc / l1;
@@ -5837,7 +5847,6 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
   barWait(gFull, 0);
   const half* Gs = reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs * L::KV_SLOT + wg * KV_B);
   const int qOff = qt * BQ;
-  acc.template checkOvf<APPROX>(p.pvOvf);
   if constexpr (MAT_L) {
     acc.extractL(l0, l1);
   } else {
@@ -5845,6 +5854,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   }
   const int i0 = qOff + ql, i1 = i0 + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float invNum = E8 ? p.e8 : 1.f;
   const float inv0 = invNum / l0, inv1 = invNum / l1;
@@ -6208,7 +6218,6 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
   barWait(gFull, 0);
   const half* Gs = reinterpret_cast<const half*>(smem + L::G_OFF + wg * KV_B);
   const int qOff = myQt * BQ;
-  acc.template checkOvf<APPROX>(p.pvOvf);
   if constexpr (MAT_L) {
     acc.extractL(l0, l1);
   } else {
@@ -6216,6 +6225,7 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   }
   const int i0 = qOff + ql, i1 = i0 + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float invNum = E8 ? p.e8 : 1.f;
   const float inv0 = invNum / l0, inv1 = invNum / l1;
@@ -6619,7 +6629,6 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
   half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + wg * L::PLANE128 + warp * 1536);
   auto writeOut = [&](int outRow, int qOff, const half* Gs, TokPvAcc<PV_HACC, MAT_L>& acc, __half2 peaks, float l0, float l1) __attribute__((always_inline)) {
-    acc.template checkOvf<APPROX>(p.pvOvf);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
@@ -6627,6 +6636,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
     const int i0 = qOff + ql, i1 = i0 + 8;
+    acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
@@ -7060,7 +7070,6 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   const int row = wg, ql = warp * 16 + g;
   half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + warp * L::QCHUNK + wg * 2048);
   auto writeOut = [&](int qOff, const half* Gs, TokPvAcc<PV_HACC, MAT_L>& acc, __half2 peaks, float l0, float l1) __attribute__((always_inline)) {
-    acc.template checkOvf<APPROX>(p.pvOvf);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
@@ -7068,6 +7077,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
     const int i0 = qOff + ql, i1 = i0 + 8;
+    acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
