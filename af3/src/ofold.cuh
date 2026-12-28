@@ -294,20 +294,106 @@ inline std::vector<float> plddtOf(const std::vector<float>& logits, int A, int b
   }
   return out;
 }
-inline void writeOfoldPdb(const std::string& tmpl, const std::string& out, const float* x, const std::vector<float>& plddt) {
+struct OfoldPdbTemplate {
+  struct Slot { size_t offset; int atom; };
+  std::string text;
+  std::vector<Slot> slots;
+  bool loaded = false;
+};
+inline OfoldPdbTemplate loadOfoldPdbTemplate(const std::string& tmpl) {
   std::ifstream in(tmpl);
   if (!in) lfFailJob("no " + tmpl + " (cpp/featurise writes it with the OFold input)");
-  FILE* f = openOut(out, "w");
+  OfoldPdbTemplate t;
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       const int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      char buf[96];
-      snprintf(buf, sizeof buf, "%8.3f%8.3f%8.3f%6.2f%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2], 1.0, plddt[atom]);
-      line = line.substr(0, 30) + buf + line.substr(66);
+      t.slots.push_back({t.text.size() + 30, atom});
     }
-    fprintf(f, "%s\n", line.c_str());
+    t.text.append(line);
+    t.text.push_back('\n');
   }
+  t.loaded = true;
+  return t;
+}
+// Fast printf-exact fixed-width formatter (%8.3f or %6.2f): falls back to snprintf near half-way ties,
+// for non-finite values, or when the formatted width exceeds `width`.
+inline bool formatOfoldFixedInPlace(char* dst, double v, int width, int digits, double scale, double maxAbs) noexcept {
+  if (!std::isfinite(v)) return false;
+  const bool neg = std::signbit(v);
+  const double a = std::fabs(v);
+  if (a >= maxAbs) return false;
+  const double scaled = a * scale;
+  const double fl = std::floor(scaled);
+  const double rem = scaled - fl;
+  if (std::fabs(rem - 0.5) <= 1e-5) return false;
+  int64_t val = (int64_t)fl + (rem >= 0.5 ? 1 : 0);
+  char tmp[16];
+  int n = 0;
+  for (int d = 0; d < digits; ++d) {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  }
+  tmp[n++] = '.';
+  do {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  } while (val > 0);
+  if (neg) tmp[n++] = '-';
+  if (n > width) return false;
+  const int pad = width - n;
+  for (int i = 0; i < pad; ++i) dst[i] = ' ';
+  for (int i = 0; i < n; ++i) dst[pad + i] = tmp[n - 1 - i];
+  return true;
+}
+inline void writeOfoldPdb(const std::string& tmpl, const std::string& out, const float* x, const std::vector<float>& plddt,
+                          const OfoldPdbTemplate* cached = nullptr) {
+  OfoldPdbTemplate owned;
+  const OfoldPdbTemplate& tpl = cached ? *cached : (owned = loadOfoldPdbTemplate(tmpl));
+  std::string body = tpl.text;
+  char* base = body.data();
+  bool needWide = false;
+  for (const auto& s : tpl.slots) {
+    char* p = base + s.offset;
+    const int atom = s.atom;
+    const double x0 = x[atom * 3], x1 = x[atom * 3 + 1], x2 = x[atom * 3 + 2], pl = plddt[atom];
+    if (formatOfoldFixedInPlace(p,      x0, 8, 3, 1000.0, 9999.0) &&
+        formatOfoldFixedInPlace(p + 8,  x1, 8, 3, 1000.0, 9999.0) &&
+        formatOfoldFixedInPlace(p + 16, x2, 8, 3, 1000.0, 9999.0) &&
+        formatOfoldFixedInPlace(p + 30, pl, 6, 2,  100.0,  999.0)) {
+      std::memcpy(p + 24, "  1.00", 6);
+    } else {
+      char buf[256];
+      const int n = snprintf(buf, sizeof buf, "%8.3f%8.3f%8.3f%6.2f%6.2f", x0, x1, x2, 1.0, pl);
+      if (n < 0 || static_cast<size_t>(n) >= sizeof buf)
+        lfFailJob("ofold: PDB coordinate formatting failed");
+      if (n == 36) {
+        std::memcpy(p, buf, 36);
+      } else {
+        needWide = true;
+        break;
+      }
+    }
+  }
+  if (needWide) {
+    body.clear();
+    body.reserve(tpl.text.size() + 256);
+    size_t pos = 0;
+    for (const auto& s : tpl.slots) {
+      body.append(tpl.text, pos, s.offset - pos);
+      const int atom = s.atom;
+      char buf[256];
+      const int n = snprintf(buf, sizeof buf, "%8.3f%8.3f%8.3f%6.2f%6.2f",
+                             x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2], 1.0, plddt[atom]);
+      if (n < 0 || static_cast<size_t>(n) >= sizeof buf)
+        lfFailJob("ofold: PDB coordinate formatting failed");
+      body.append(buf, static_cast<size_t>(n));
+      pos = s.offset + 36;
+    }
+    body.append(tpl.text, pos, tpl.text.size() - pos);
+  }
+  FILE* f = openOut(out, "w");
+  if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
   closeOut(f, out);
 }
 
@@ -331,12 +417,16 @@ struct OfoldOut {
 struct OfoldWriter {
   std::string stem, tmpl;
   bool cif;
+  OfoldPdbTemplate pdbCache;
   const std::vector<ScoreAtom>& atoms;
   std::vector<std::pair<size_t, size_t>> links;
 
   OfoldWriter(const Opts& o, OfoldOut& oo)
       : stem(stemOf(o.out)), tmpl(o.dir + "/pdb.template"), cif(cifPath(o.out)), atoms(oo.atoms) {
-    if (!cif) return;
+    if (!cif) {
+      if (o.out != "/dev/null") pdbCache = loadOfoldPdbTemplate(tmpl);
+      return;
+    }
     // The exporter left-pads nucleotide names for PDB. Keep res (used
     // for scoring) intact. Only comp goes into the CIF categories.
     for (auto& a : oo.atoms) {
@@ -364,7 +454,7 @@ struct OfoldWriter {
   }
 
   void write(const std::string& path, const float* xs, const std::vector<float>& plddt) const {
-    if (!cif) return writeOfoldPdb(tmpl, path, xs, plddt);
+    if (!cif) return writeOfoldPdb(tmpl, path, xs, plddt, pdbCache.loaded ? &pdbCache : nullptr);
     try {
       // xs points into one padded sample. Only the real atom slots are needed.
       writeCif(path, std::vector<float>(xs, xs + 3 * atoms.size()), plddt.data(), atoms, links);
