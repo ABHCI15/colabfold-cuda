@@ -3106,6 +3106,8 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
   size_t group = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 2;
   int a = threadIdx.x & 3;
   if (group >= activeCount * ns) return;
+  // Each group of four shares its entry range and skips zero angles together.
+  const unsigned m4 = 0xfu << (threadIdx.x & 28);
   size_t k = group / activeCount, atom = (size_t)active[group % activeCount];
   int e0 = offsets[atom], e1 = offsets[atom + 1];
   const float* x = positions + k * atoms * 3;
@@ -3128,7 +3130,7 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
       b0[j] = q0 - q1; b1[j] = q2 - q1; b2[j] = q3 - q2;
     }
     double val = improperDihedralB(b0, b1, b2) - ideal;
-    double mid = __shfl_sync(~0u, val, 3, 4);
+    double mid = __shfl_sync(m4, val, 3, 4);
     if (a < 3) {
       // (the angle's change taken the short way round: atan2 jumps by 2 pi at 180 degrees)
       double derivative = 2 * mid * remainder(val - mid, 6.283185307179586) * invStep;

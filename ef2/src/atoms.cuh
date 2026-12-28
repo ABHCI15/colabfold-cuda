@@ -59,40 +59,6 @@ __global__ void ropeTableK(const float* pos, const int* uid, float* cosT, float*
   cosT[t] = bf16Round(c);
   sinT[t] = bf16Round(s);
 }
-__global__ void rankK(const float* __restrict__ mask, int* __restrict__ rank, int A) {      // inclusive scan, 256 threads
-  if (blockIdx.x) return;
-  __shared__ int warpSums[8];
-  __shared__ int base;
-  int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  if (tid == 0) base = 0;
-  __syncthreads();
-  for (int a0 = 0; a0 < A; a0 += 256) {
-    int a = a0 + tid;
-    int v = (a < A && mask[a] != 0.f) ? 1 : 0;
-    int s = v;
-    #pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      int n = __shfl_up_sync(~0u, s, o);
-      if (lane >= o) s += n;
-    }
-    if (lane == 31) warpSums[warp] = s;
-    __syncthreads();
-    if (warp == 0) {
-      int ws = (lane < 8) ? warpSums[lane] : 0;
-      #pragma unroll
-      for (int o = 1; o < 8; o <<= 1) {
-        int n = __shfl_up_sync(~0u, ws, o);
-        if (lane >= o) ws += n;
-      }
-      if (lane < 8) warpSums[lane] = ws;
-    }
-    __syncthreads();
-    int prefix = base + (warp > 0 ? warpSums[warp - 1] : 0) + s;
-    if (a < A) rank[a] = prefix - 1;
-    if (tid == 255) base += warpSums[7];
-    __syncthreads();
-  }
-}
 template <class TY = float>
 __global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -790,7 +756,7 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
   }
 }
 
-struct AtomCtx { int A, C, heads, hidden; const float* mask; const int* rank; const float* cosT; const float* sinT;
+struct AtomCtx { int A, C, heads, hidden; const float* mask; const float* cosT; const float* sinT;
                  const int* valid; int nValid;                  // the valid atoms in order (rank -> atom)
                  const int* tokenStart; const int* tokenAtoms;  // each token's valid atoms (CSR)
                };
@@ -1083,7 +1049,6 @@ inline Atoms prepareAtoms(int A, const std::string& prefix) {
   at.ctx.A = A; at.ctx.C = C; at.ctx.heads = (int)M.meta("meta/atomHeads");
   at.ctx.hidden = (int)dimOf("f/" + prefix + "/blocks/0/ffnDown", 0);
   at.ctx.mask = W("atom_mask");
-  int* rank = dallocT<int>(A); rankK<<<1, 256, 0, STREAM>>>(at.ctx.mask, rank, A); at.ctx.rank = rank;
   {   // the valid atoms in order, and each token's (for the windowed attention and the pooling)
     std::vector<float> mask = download(at.ctx.mask, A);
     std::vector<int> toToken(A), valid;
@@ -1112,7 +1077,7 @@ inline Atoms prepareAtoms(int A, const std::string& prefix) {
 
 inline void freeAtoms(Atoms& at) {
   CK(cudaStreamSynchronize(STREAM));
-  for (const void* p : {(const void*)at.c0, (const void*)at.ctx.rank, (const void*)at.ctx.cosT, (const void*)at.ctx.sinT,
+  for (const void* p : {(const void*)at.c0, (const void*)at.ctx.cosT, (const void*)at.ctx.sinT,
                         (const void*)at.ctx.valid, (const void*)at.ctx.tokenStart, (const void*)at.ctx.tokenAtoms})
     CK(cudaFree((void*)p));
   at = Atoms{};
