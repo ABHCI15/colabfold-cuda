@@ -435,6 +435,9 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
     }
   }
 }
+}  // namespace ofo
+#include "ofold_flash80.cuh"
+namespace ofo {
 inline void attention(const AttnP& p) {
   if (p.D > 64) { fprintf(stderr, "ofold attention: head width %d > 64\n", p.D); lfExit(1); }
   if (!p.B || !p.Lq || !p.H) return;
@@ -443,6 +446,9 @@ inline void attention(const AttnP& p) {
     attnK<<<blocks(warps * 32, 128), 128, 0, STREAM>>>(p);
     return;
   }
+#if LF_OFOLD_FLASH80
+  if (!EXACT && ofoldFlash80::tryLaunch(p)) return;
+#endif
   dim3 grid((p.Lq + AQ - 1) / AQ, p.H, p.B);
   if (p.D <= 32) attnTileK<32><<<grid, 256, 0, STREAM>>>(p);
   else attnTileK<64><<<grid, 256, 0, STREAM>>>(p);
