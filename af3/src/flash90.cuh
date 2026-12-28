@@ -2058,7 +2058,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;
                   static const int fl8_1f_g = 1;
-                  const bool doGatherE8 = GATE_OUT.wantGatherE8 && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                  const bool doGatherE8 = GATE_OUT.wantGatherE8 && (p.approx || vsmoothV8tOn()) && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                                           (rows == (size_t)n) && (fl8_1f_g != 0) &&
                                           (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8);
                   if (doGatherE8) {

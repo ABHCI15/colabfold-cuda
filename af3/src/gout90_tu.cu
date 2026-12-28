@@ -87,7 +87,12 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
             lf_tu::setSmemOnce((goutTrans3K<PT, true, true, true, true>), ahew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R>");
             lf_tu::launchPdl((goutTrans3K<PT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
           } else {
-            if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires w1h\n"); std::exit(1); }
+            if (gatherE8) {
+              static LF_TLS bool aewx = false;
+              lf_tu::setSmemOnce((goutTrans3K<PT, true, false, true, true, true>), aewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R,XE8>");
+              lf_tu::launchPdl((goutTrans3K<PT, true, false, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+              return;
+            }
             static LF_TLS bool aew = false;
             lf_tu::setSmemOnce((goutTrans3K<PT, true, false, true, true>), aew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R>");
             lf_tu::launchPdl((goutTrans3K<PT, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
@@ -308,7 +313,7 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   }
 #endif
   if (k8 && q8) {
-    if (goE8 && ggFold && ggHacc) {
+    if (goE8 && ggFold && (ggHacc || qkvE8)) {
       if (qkvE8) {
 #if LF_GG3_QKV8
         const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);

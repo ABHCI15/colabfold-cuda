@@ -2064,7 +2064,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggHacc = ggHaccBase || (LF_GG3_QKV8_EDGE && useEdge && k8 && q8 && ggHaccEnv == 1 && n >= 192);
   static const int ggE8Env = 1;
   static const int ggQkvE8Env = 1;
-  const bool wantGoE8 = k8 && q8 && ggFold && ggHacc && (ggE8Env != 0);
+  const bool ggE8F32 = !useEdge && !biased && n >= 384 && ggE8F32On();
+  const bool wantGoE8 = k8 && q8 && ggFold && (ggHacc || ggE8F32) && (ggE8Env != 0);
   const bool wantQkvE8 = wantGoE8 && (ggQkvE8Env > 0 ? (ggQkvE8Env >= 2 || (!useEdge ? (n >= 384) : (LF_GG3_QKV8_EDGE && n >= 192))) : false);
   const float vShift16 = (wantColKv16Pack && ggFold) ? pairVShift(n, 4, 32) : 0.f;
   const float vShift8  = (wantColV8t && pv8 >= 6 && ggFold) ? pairVShift8(n, 4, 32) : 0.f;
@@ -2377,7 +2378,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const int gg3wgEnv = 0;
   const bool gg3wg = goE8 && !qkvE8 && ggHacc && (gg3wgEnv > 0);
   const unsigned grid = (unsigned)std::min((p.tiles + (gg3wg ? 3 : LayGG::RW) - 1) / (gg3wg ? 3 : LayGG::RW), sms);
-  if (go.gatherE8 && !(k8 && q8 && goE8 && ggFold && ggHacc && qkvE8 && p.kvPack != nullptr) &&
+  if (go.gatherE8 && !(k8 && q8 && goE8 && ggFold && (ggHacc || ggE8F32) && qkvE8 && p.kvPack != nullptr) &&
       !(LF_O16_BYTES && !k8 && !q8 && wantColKv16Pack && ggFold && ggHacc && ggK136_2 && !biased && p.kvPack != nullptr)) {
     fprintf(stderr, "runGateGin: unconsumed gatherE8 (k8=%d q8=%d goE8=%d fold=%d hacc=%d qkvE8=%d pk=%d)\n",
             (int)k8, (int)q8, (int)goE8, (int)ggFold, (int)ggHacc, (int)qkvE8, (int)(p.kvPack != nullptr));
