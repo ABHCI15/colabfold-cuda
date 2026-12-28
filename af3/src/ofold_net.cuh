@@ -1045,9 +1045,11 @@ inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
   const L p{"template_embedder/"};
   const int Ct = p.dim("pair_projection/weight", 0);
   const size_t P = (size_t)c.T * c.T;
-  XT* zn = tmp<XT>(P * Cz); float* proj = tmpf(P * Ct); float* tp = tmpf(P * Ct); float* upd = tmpf(P * Ct); float* hn = tmpf(P * Ct);
+  XT* zn = tmp<XT>(P * Cz); float* proj = tmpf(P * Ct);
   ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(zn, p("pair_projection/weight"), proj, P, Cz, Ct);
+  fr(zn);
+  float* tp = tmpf(P * Ct); float* upd = tmpf(P * Ct);
   zero(upd, P * Ct * 4);
   const int nb = dimP("template_embedder/pair_update_stack/blocks/transition/input_norm/weight", 0);
   for (int i = 0; i < c.NT; ++i) {
@@ -1056,14 +1058,16 @@ inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
                                                    c.pairMask, c.T, Ct);
     for (int b = 0; b < nb; ++b)
       pairUpdate(L{"template_embedder/pair_update_stack/blocks/", b}, tp, c.T, Ct, c.pairMask, mask2T, c.pairGroup, c.pairMask);
-    ln(tp, hn, P, Ct, p("hidden_norm/weight"), p("hidden_norm/bias"));
-    add(upd, hn, P * Ct);
+    // The next slot overwrites every entry of tp.
+    ln(tp, tp, P, Ct, p("hidden_norm/weight"), p("hidden_norm/bias"));
+    add(upd, tp, P * Ct);
   }
+  fr(proj); fr(tp);
   // relu(update / slots) -> output projection, onto z
   addK<<<blocks(P * Ct), 256, 0, STREAM>>>(upd, upd, P * Ct, 1.f / (float)c.NT - 1.f);   // upd /= slots
   relu(upd, upd, P * Ct);
   linInto(upd, p("output_projection/weight"), z, P, Ct, Cz);
-  fr(zn); fr(proj); fr(tp); fr(upd); fr(hn);
+  fr(upd);
 }
 
 }  // namespace ofo

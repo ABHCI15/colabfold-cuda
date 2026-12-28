@@ -984,7 +984,8 @@ inline int ofoldMain(int argc, char** argv) {
     std::string err;
     if (!M.tryLoad(job.dir, err)) lfFailJob(err);
     if (!job.oracle.empty() && !M.tryLoad(job.oracle, err)) lfFailJob(err);
-    for (int s = seg; s < (int)M.segs.size(); ++s) M.upload(s);
+    // readInput and the oracle read host tensors. buildCtx and MSA staging upload
+    // the device inputs they use. A second copy of model.bin can cost several GB.
     int code;
     if (!M.flag("ofold")) { fprintf(stderr, "%s is not an OFold input (featurise it with --model=ofold)\n", job.dir.c_str()); code = 1; }
     else {
