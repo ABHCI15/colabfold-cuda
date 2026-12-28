@@ -4977,13 +4977,206 @@ inline const int* contactBinsDevice(int n, int bins) {
   contactBinsK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(Idev("batch.contactClasses"), tableDev, out, n);
   return out;
 }
-inline std::vector<float> contactProbabilities(Trunk& t) {
-  if (!M.has("batch.contactClasses")) return {};
+// Suggested by AHMED (Ahmed Selim Üzüm), adapted from WARP's opus-55-opt-h100 at 3dd787d6.
+// Only for the output contact map. Symmetrising before the TF32 projection changes rounding.
+// Recycle convergence, saved distograms and frames still compute the full logits.
+#ifndef LF_DISTO_CONTACT_FUSED
+#define LF_DISTO_CONTACT_FUSED 0
+#endif
+#if LF_DISTO_CONTACT_FUSED
+template <class PT>
+__global__ void __launch_bounds__(128, 2)
+distogramContactFused64K(const float* __restrict__ pair,
+                         const float* __restrict__ W,        // [128, 64] row-major FP32
+                         const float* __restrict__ bias,     // [64] or nullptr
+                         float symScale,
+                         const int* __restrict__ contactBins,
+                         const float* __restrict__ pairMask,
+                         float* __restrict__ out,
+                         int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int W_STRIDE = 132;
+  constexpr int X_STRIDE = 36;
+  __shared__ uint32_t sW[64][W_STRIDE];
+  __shared__ uint32_t sX[4][16][X_STRIDE];
+  __shared__ float sBias[64];
+
+  auto cvtTf32 = [](float v) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+    return r;
+  };
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int groupID = lane >> 2;
+  const int tig = lane & 3;
+
+  if (tid < 64) sBias[tid] = bias ? (2.f * bias[tid]) : 0.f;
+  for (int idx = tid; idx < 128 * 64; idx += 128) {
+    sW[idx & 63][idx >> 6] = cvtTf32(W[idx]);
+  }
+  __syncthreads();
+
+  const int nb = (n + 15) >> 4;
+  const int totalBlks = (nb * (nb + 1)) >> 1;
+
+  for (int blk = (int)blockIdx.x; blk < totalBlks; blk += (int)gridDim.x) {
+    const int rev = totalBlks - 1 - blk;
+    int t = (int)(0.5f * (sqrtf(8.f * (float)rev + 1.f) - 1.f));
+    while (((t + 1) * (t + 2)) / 2 <= rev) ++t;
+    while ((t * (t + 1)) / 2 > rev) --t;
+    const int bi = nb - 1 - t;
+    const int bj = nb - 1 - (rev - ((t * (t + 1)) >> 1));
+    const int iBase = bi << 4;
+    const int jBase = bj << 4;
+
+    for (int rr = warp; rr < 16; rr += 4) {
+      const int i = iBase + rr;
+      if (i >= n) continue;
+
+      float d[8][4];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) { d[nt][0] = 0.f; d[nt][1] = 0.f; d[nt][2] = 0.f; d[nt][3] = 0.f; }
+
+      for (int kBase = 0; kBase < 128; kBase += 32) {
+        // Each group of four lanes fills two rows of 32 channels. pairLd4 indexes
+        // elements of PT and supports both 16-bit residuals and float storage.
+#pragma unroll
+        for (int step = 0; step < 2; ++step) {
+          const int c = (step << 3) + groupID;
+          const int j = jBase + c;
+#pragma unroll
+          for (int k = 0; k < 32; k += 16) {
+            const int off = k + (tig << 2);
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
+            if (j < n) {
+              a = pairLd4<PT>(pair, ((size_t)i * n + j) * 128 + kBase + off);
+              b = pairLd4<PT>(pair, ((size_t)j * n + i) * 128 + kBase + off);
+            }
+            sX[warp][c][off    ] = cvtTf32(a.x + b.x);
+            sX[warp][c][off + 1] = cvtTf32(a.y + b.y);
+            sX[warp][c][off + 2] = cvtTf32(a.z + b.z);
+            sX[warp][c][off + 3] = cvtTf32(a.w + b.w);
+          }
+        }
+        __syncwarp();
+
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+          const uint32_t a0 = sX[warp][groupID    ][kk + tig];
+          const uint32_t a1 = sX[warp][groupID + 8][kk + tig];
+          const uint32_t a2 = sX[warp][groupID    ][kk + tig + 4];
+          const uint32_t a3 = sX[warp][groupID + 8][kk + tig + 4];
+          const int kg = kBase + kk;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int nIdx = (nt << 3) + groupID;
+            const uint32_t b0 = sW[nIdx][kg + tig];
+            const uint32_t b1 = sW[nIdx][kg + tig + 4];
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(d[nt][0]), "+f"(d[nt][1]), "+f"(d[nt][2]), "+f"(d[nt][3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+          }
+        }
+        __syncwarp();  // Finish reading this tile before any lane refills sX.
+      }
+
+      auto finishPair = [&](int c, int hi) {
+        const int j = jBase + c;
+        const bool valid = (j < n && j >= i);
+        float mx = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int col0 = (nt << 3) + (tig << 1);
+          float v0 = (d[nt][hi]     + sBias[col0])     * symScale;
+          float v1 = (d[nt][hi + 1] + sBias[col0 + 1]) * symScale;
+          d[nt][hi]     = v0;
+          d[nt][hi + 1] = v1;
+          mx = fmaxf(mx, v0);
+          mx = fmaxf(mx, v1);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+
+        const size_t ij = valid ? ((size_t)i * n + j) : 0;
+        const size_t ji = valid ? ((size_t)j * n + i) : 0;
+        const int cbIJ = valid ? contactBins[ij] : 0;
+        const int cbJI = valid ? ((i == j) ? cbIJ : contactBins[ji]) : 0;
+        float total = 0.f, cIJ = 0.f, cJI = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int col0 = (nt << 3) + (tig << 1);
+          const float p0 = expf(d[nt][hi]     - mx);
+          const float p1 = expf(d[nt][hi + 1] - mx);
+          total += p0 + p1;
+          if (col0     < cbIJ) cIJ += p0;
+          if (col0 + 1 < cbIJ) cIJ += p1;
+          if (col0     < cbJI) cJI += p0;
+          if (col0 + 1 < cbJI) cJI += p1;
+        }
+        total += __shfl_xor_sync(0xffffffffu, total, 1); total += __shfl_xor_sync(0xffffffffu, total, 2);
+        cIJ   += __shfl_xor_sync(0xffffffffu, cIJ,   1); cIJ   += __shfl_xor_sync(0xffffffffu, cIJ,   2);
+        cJI   += __shfl_xor_sync(0xffffffffu, cJI,   1); cJI   += __shfl_xor_sync(0xffffffffu, cJI,   2);
+        if (valid && tig == 0) {
+          const float inv = 1.f / total;
+          out[ij] = pairMask[ij] * cIJ * inv;
+          if (i != j) out[ji] = pairMask[ji] * cJI * inv;
+        }
+      };
+      finishPair(groupID,     0);
+      finishPair(groupID + 8, 2);
+    }
+  }
+#else
+  (void)pair; (void)W; (void)bias; (void)symScale; (void)contactBins; (void)pairMask; (void)out; (void)n;
+#endif
+}
+template <class PT>
+inline bool launchContact64(const Trunk& t, const float* w, const float* bias, const int* contactBins,
+                            float* out, int tiles) {
+  // The program selects a device before each rank starts. No device allocations or attributes
+  // are set during capture. Each resident block reuses its weight tile for several pair tiles.
+  static const int gridCap = [] {
+    int perSm = 0;
+    CK(cudaFuncSetAttribute(distogramContactFused64K<PT>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                            cudaSharedmemCarveoutMaxShared));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, distogramContactFused64K<PT>, 128, 0));
+    return gemm16Sms() * std::min(perSm, 4);
+  }();
+  if (gridCap <= 0) return false;
+  distogramContactFused64K<PT><<<std::min(tiles, gridCap), 128, 0, STREAM>>>(
+      t.pair, w, bias, distogramSymScale(), contactBins, t.pairMask, out, t.n);
+  return true;
+}
+inline bool launchDistogramContactFused64(const Trunk& t, const int* contactBins, float* out, int bins) {
+  if (t.n <= 0 || t.C != 128 || bins != 64 || sharded(t) || !F32_TF32 || capturingNow() ||
+      !t.pair || ((uintptr_t)t.pair & 15) || ccOf() < 80 || loadedArch() < 80) return false;
+  const std::string D = "trunk.distogram.";
+  if (hasW(D + "hidden") || lenW(D + "halfLogits") != 128u * 64u) return false;
+  const bool hasBias = hasW(D + "halfLogitsBias");
+  if (hasBias && lenW(D + "halfLogitsBias") != 64) return false;
+  const size_t nb = ((size_t)t.n + 15) / 16;
+  if ((nb + 1) * (nb + 2) > INT_MAX) return false;  // signed triangular indexing in the kernel
+  const int tiles = (int)(nb * (nb + 1) / 2);
+  const float* w = W(D + "halfLogits");
+  const float* bias = hasBias ? W(D + "halfLogitsBias") : nullptr;
+  return t.p16 ? launchContact64<P16>(t, w, bias, contactBins, out, tiles)
+               : launchContact64<float>(t, w, bias, contactBins, out, tiles);
+}
+#endif
+// Shared by immediate download and the pinned, event-backed copy.
+inline float* contactProbabilitiesDevice(Trunk& t, size_t pairs) {
   int bins = (int)M.meta("trunk.distogram.bins");
   const int* contactBins = contactBinsDevice(t.n, bins);
-  size_t pairs = (size_t)t.n * t.n;
   float* out = scratch<float>("disto.contact", pairs);
-  if (shortPair(pairs, t.C)) {
+  const bool chunked = shortPair(pairs, t.C);
+#if LF_DISTO_CONTACT_FUSED
+  if (launchDistogramContactFused64(t, contactBins, out, bins)) return out;
+#endif
+  if (chunked) {
     // on a card short of room in blocks of rows: a row's symmetrised logit is its own half-logit plus the
     // transposed pair's, so each block projects its rows and the column entries gathered from the pair -
     // never the [pairs, bins] logits whole (9.2 GB at 6000 tokens, twice)
@@ -5004,14 +5197,19 @@ inline std::vector<float> contactProbabilities(Trunk& t) {
       contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + r0 * n, t.pairMask + r0 * n,
                                                       out + r0 * n, rows, bins);
     }
-    return download(out, pairs);
+    return out;
   }
   float* logits = scratch<float>("disto.logits", pairs * bins);
   distogram(t, logits);
   contactProbsK<<<blocks(pairs), 256, 0, STREAM>>>(logits, contactBins, t.pairMask, out, pairs, bins);
-  return download(out, pairs);
+  return out;
 }
-// Async contact probabilities: enqueues the distogram + contactProbsK + pinned D2H + event without
+inline std::vector<float> contactProbabilities(Trunk& t) {
+  if (!M.has("batch.contactClasses")) return {};
+  const size_t pairs = (size_t)t.n * t.n;
+  return download(contactProbabilitiesDevice(t, pairs), pairs);
+}
+// Async contact probabilities: enqueue the device result, pinned D2H and event without
 // blocking the host thread so prepareDiffusion can start immediately and host JSON rendering runs behind diffusion.
 struct ContactAsyncBuf {
   float* pin = nullptr;
@@ -5022,33 +5220,8 @@ struct ContactAsyncBuf {
 inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& outPairs) {
   outPairs = 0;
   if (!M.has("batch.contactClasses")) return false;
-  int bins = (int)M.meta("trunk.distogram.bins");
-  const int* contactBins = contactBinsDevice(t.n, bins);
-  size_t pairs = (size_t)t.n * t.n;
-  float* out = scratch<float>("disto.contact", pairs);
-  if (shortPair(pairs, t.C)) {
-    int n = t.n, C = t.C;
-    size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, bins))));
-    float* rowsT = scratch<float>("disto.rowsT", (R * n * C * (t.p16 ? 2 : 4) + 3) / 4);
-    float* a = scratch<float>("disto.half", R * n * bins); float* b = scratch<float>("disto.halfT", R * n * bins);
-    for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
-      size_t r = std::min(R, (size_t)n - r0), rows = r * n;
-      const int e = t.p16 ? 2 : 4;
-      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C)
-                               : t.pair + r0 * n * C;
-      distogramHalfP(own, t.p16, a, rows, C, bins);
-      gatherTransposedK<<<blocks(rows * C * e / 16), 256, 0, STREAM>>>(t.pair, rowsT, n, C, r0, r, e);
-      distogramHalfP(rowsT, t.p16, b, rows, C, bins);
-      addK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, b, rows * bins);
-      if (distogramSymScale() != 1.f) scaleK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, distogramSymScale(), rows * bins);
-      contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + r0 * n, t.pairMask + r0 * n,
-                                                      out + r0 * n, rows, bins);
-    }
-  } else {
-    float* logits = scratch<float>("disto.logits", pairs * bins);
-    distogram(t, logits);
-    contactProbsK<<<blocks(pairs), 256, 0, STREAM>>>(logits, contactBins, t.pairMask, out, pairs, bins);
-  }
+  const size_t pairs = (size_t)t.n * t.n;
+  float* out = contactProbabilitiesDevice(t, pairs);
   if (buf.recorded && buf.ev) CK(cudaEventSynchronize(buf.ev));
   if (buf.cap < pairs) {
     if (buf.pin) CK(cudaFreeHost(buf.pin));
