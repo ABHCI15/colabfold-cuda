@@ -126,6 +126,106 @@ constexpr int CONN_INTERVAL = 1;
 
 struct Conns { std::vector<int> a, b; bool any = false; };
 
+// ---------------------------------------------------------------- stereocentres
+// boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
+// the same name. Four atoms a centre and the sign its reference conformer takes; the dihedral is
+// held on the side of that sign, no nearer zero than the buffer.
+//
+//   boltz2    0.52360 rad (30 deg), weight 0.10, interval 1
+//   protenix2 0.34906 rad (20 deg)
+//
+// The featuriser measures the sign on refPos with the same quadruple ordering used here, so the
+// constraint means "keep the reference handedness" whatever the ordering convention. Boltz indexes
+// from RDKit's chiral tags instead, so this is an equivalent constraint, not the same table.
+constexpr double CHIRAL_BUFFER_BOLTZ2 = 0.52360;
+constexpr double CHIRAL_BUFFER_PROTENIX2 = 0.34906;
+// The batch does not name its family, so the buffer is Boltz-2's; --define=LF_CHIRAL_BUFFER=<rad>
+// takes Protenix-2's 0.34906 for a protenix2 build. Both models' own values are above.
+#ifndef LF_CHIRAL_BUFFER
+#define LF_CHIRAL_BUFFER CHIRAL_BUFFER_BOLTZ2
+#endif
+constexpr double CHIRAL_BUFFER = LF_CHIRAL_BUFFER;
+constexpr double CHIRAL_WEIGHT = 0.10;
+constexpr int CHIRAL_INTERVAL = 1;
+
+struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; double buffer = CHIRAL_BUFFER_BOLTZ2; };
+
+// Boltz runs the chirality term only under its `physical_guidance_update` steering argument, and
+// unlike `force` no job flag selects it: left always on, a build would steer every fold that has a
+// stereocentre in it. AF3_PHYSICAL_GUIDANCE=1 is that switch, off unless asked for.
+inline bool physicalGuidanceAsked() {
+  static const bool on = [] {
+    const char* v = getenv("AF3_PHYSICAL_GUIDANCE");
+    return v && *v && !(v[0] == '0' && v[1] == 0);
+  }();
+  return on;
+}
+inline bool chiralActive() {
+  return physicalGuidanceAsked() && M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4;
+}
+
+inline const Chirals& chirals() {
+  static const Chirals NONE;
+  if (!chiralActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Chirals held;
+  const long id = M.segs[M.at("batch.chiralIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Chirals{};
+
+  const float* ix = M.f("batch.chiralIndex");
+  const float* sg = M.f("batch.chiralOrient");
+  const size_t n = M.len("batch.chiralOrient");
+  if (M.len("batch.chiralIndex") != 4 * n) lfFailJob("chirality: the index and the signs disagree on their length");
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    for (int c = 0; c < 4; ++c) {
+      const long long a = (long long)ix[4 * k + c];
+      if (a < 0 || (size_t)a >= slots)
+        lfFailJob("chirality: centre " + std::to_string(k) + " names atom slot " + std::to_string(a) +
+                  " of " + std::to_string(slots));
+      held.q.push_back((int)a);
+    }
+    held.sign.push_back(sg[k] >= 0 ? 1.f : -1.f);
+  }
+  held.any = !held.sign.empty();
+  // the family's own tolerance; the batch names it, so a served job cannot take the other's
+  held.buffer = CHIRAL_BUFFER;
+  seen = id;
+  printf("chirality: %zu stereocentre(s) held to their reference handedness (buffer %.5f rad, weight %.2f)\n",
+         held.sign.size(), held.buffer, CHIRAL_WEIGHT);
+  return held;
+}
+
+// phi and dphi/dx for one quadruple, as DihedralPotential has them. g is four xyz triples.
+inline double dihedral(const double* xi, const double* xj, const double* xk, const double* xl, double* g) {
+  double rij[3], rkj[3], rkl[3];
+  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
+  auto cross = [](const double* a, const double* b, double* o) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+  };
+  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+  double nijk[3], njkl[3], cr[3];
+  cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
+  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
+  double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
+  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+  const double phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
+
+  const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
+  double gi[3], gl[3];
+  for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
+  for (int c = 0; c < 3; ++c) {
+    g[c] = gi[c];                                   // i
+    g[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
+    g[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
+    g[9 + c] = gl[c];                               // l
+  }
+  return phi;
+}
+
 inline bool connActive() { return M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
 
 // Built once a job, known by its segment's own id, as pairs() above is.
@@ -162,11 +262,14 @@ inline const Conns& conns() {
 inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns) {
   const Pairs& p = pairs();
   const Conns& c = conns();
+  const Chirals& ch = chirals();
   if (step >= steps) return d;                    // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
-  // the contacts fall silent over the last quarter of the schedule; the bonds do not
+  // the contacts fall silent over the last quarter of the schedule; the bonds and centres do not
   const bool doContacts = p.any && w > 0;
-  if (!doContacts && !c.any) return d;
+  if (!doContacts && !c.any && !ch.any) return d;
+  for (size_t k = 0; k < ch.q.size(); ++k)
+    if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
   for (size_t k = 0; k < c.a.size(); ++k)
@@ -185,7 +288,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     for (int it = 0; it < GD_STEPS; ++it) {
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
       const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
-      if (!contactIt && !connIt) continue;        // (no term of ours on the other iterations)
+      const bool chiralIt = ch.any && (it % CHIRAL_INTERVAL) == 0;
+      if (!contactIt && !connIt && !chiralIt) continue;   // (no term of ours on the other iterations)
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -203,6 +307,21 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             grad[ia + q] += g1;
             grad[ib + q] -= g1;
           }
+        }
+      // the stereocentres: a flat bottom on the signed dihedral, weight applied here
+      if (chiralIt)
+        for (size_t k = 0; k < ch.sign.size(); ++k) {
+          const int* q = &ch.q[k * 4];
+          double xs[4][3], g[12];
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
+          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
+          const double lo = ch.sign[k] > 0 ? ch.buffer : -INFINITY;
+          const double hi = ch.sign[k] > 0 ? INFINITY : -ch.buffer;
+          const double dE = phi < lo ? -1.0 : (phi > hi ? 1.0 : 0.0);
+          if (dE == 0.0) continue;
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) grad[(size_t)q[v] * 3 + cc] += CHIRAL_WEIGHT * dE * g[v * 3 + cc];
         }
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
