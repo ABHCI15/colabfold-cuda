@@ -513,6 +513,9 @@ inline int foldOne(const Opts& o) {
   lin80::ready80();
   lin80::state().ensureLt();
 #endif
+#if LF_OFOLD_PAIRFUSE80_V3
+  pairfuse80::ready80();
+#endif
   Trunk& t = storage.t;
   trunkInit(c, t);
   if (oracle) {
