@@ -456,6 +456,10 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
   return out;
 }
 
+#ifndef LF_EF2_SHARD_NORM
+#define LF_EF2_SHARD_NORM 0    // use the one-device confidence kernel on a rank's contiguous pair rows
+#endif
+
 // The confidence head across the ranks (confidence.cuh's, its EF2_Z16 form sharded): each rank builds the head's pair
 // on its rows of the trunk's - in place, a chunk of token rows at a time, the result kept as the residual (bf16, where the
 // trunk's share waited through the sampler) - the head's blocks run as the trunk's do (the sharded triangle, the transition on own rows), and the
@@ -498,15 +502,22 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   if (keepPair && shareKept && held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   // the head's input rows [i0, i0 + b) into zc (f32) off the trunk's rows at src: normalised, the single and bond terms,
   // the outer product and the distance embedding
-  // The norm finishes reading prodc on STREAM before the outer product fills it.
+  // The ordinary norm finishes reading prodc on STREAM before the outer product fills it.
+  const bool fuseNorm = LF_EF2_SHARD_NORM && C == 256;
   auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
+    if (fuseNorm) {
+      confZNorm256K<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
+          reinterpret_cast<const float*>(src), zc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
+          relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, true);
+    } else {
       ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, prodc, n * C);
       layerNorm(prodc, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
       confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, C);
-      outerProductK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
-      gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
-      distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
-        (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
+    }
+    outerProductK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
+    gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
+    distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
+      (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
   };
   {
     float* zc = scratch<float>("cf.zc", per * C);
@@ -586,9 +597,10 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* score = scratch<float>("cf.scoreRows", per); float* paeL = scratch<float>("cf.paeRows", per * pb);
     float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
-    // A rebuild widens the parked input into prodR before writing zc.
-    // Only the direct fused sum needs xn for staging while it writes zc.
-    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(LF_EF2_CONF_SUM && !keepPair ? xn : zc);
+    // Stage in xn whenever the first reader writes zc directly. On a fused rebuild xn stays
+    // idle through buildRows, then confPairSum reads the rebuilt result rather than this input.
+    const bool stageInXn = keepPair ? fuseNorm : LF_EF2_CONF_SUM;
+    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(stageInXn ? xn : zc);
     float* prodR = nullptr; B16* r16 = nullptr;
     if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = reinterpret_cast<B16*>(prodR); }
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
