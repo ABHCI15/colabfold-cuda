@@ -23,6 +23,9 @@
 #ifndef LF_OFOLD_FLASH80
 #define LF_OFOLD_FLASH80 1
 #endif
+#ifndef LF_OFOLD_FLASH80_SMS
+#define LF_OFOLD_FLASH80_SMS 0  // lower the long-query cutoffs on smaller GPUs and partitions
+#endif
 
 #if LF_OFOLD_FLASH80
 
@@ -631,6 +634,7 @@ inline bool ready() {
     return false;
   }
   state = (a.ptxVersion >= 80) ? 1 : 0;
+  if (LF_OFOLD_FLASH80_SMS && state) (void)gemm16Sms();  // cache before graph capture
   return state == 1;
 }
 
@@ -644,8 +648,12 @@ inline void launchDP(const ofo::AttnP& p) {
   } else {
     const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
     const size_t n2 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 31) / 32);
-    if (n4 >= 320) warps = 4;
-    else if (n2 >= 290) warps = 2;
+    // Scale down from the A100's blocks per SM. Keep its choice on
+    // larger cards, where splitting a tile can double K/V reads.
+    constexpr unsigned ref = 108;
+    const unsigned sms = LF_OFOLD_FLASH80_SMS ? std::min(ref, (unsigned)gemm16Sms()) : ref;
+    if (n4 >= (320ull * sms + ref - 1) / ref) warps = 4;
+    else if (n2 >= (290ull * sms + ref - 1) / ref) warps = 2;
     else warps = 1;
   }
   if (warps == 4) {
