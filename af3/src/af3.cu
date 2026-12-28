@@ -1107,6 +1107,9 @@ static int foldMain(int argc, char** argv) {
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
   fl90::resetJobPvHacc();
+#if LF_DIFF_BG80
+  TCACHE.diffBg80Used = false;
+#endif
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;

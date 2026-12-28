@@ -4331,6 +4331,7 @@ struct TransformerCache {
 #endif
 #if LF_DIFF_BG80
   bool diffBg80On = false;
+  bool diffBg80Used = false;  // retained across the retry, reset at job start
   uint8_t* diffBg80Persist = nullptr;
   uint8_t* diffBg80Step = nullptr;
   unsigned* diffBg80Ovf = nullptr;
@@ -6257,6 +6258,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
 #if LF_DIFF_BG80
+        if (!dcDone && tc.diffBg80Used && fl90::PV_HACC_OFF && !tc.biasIsE8 && !tok && !shardedQ &&
+            MASK_ALL_ONES && !vtBlk && biasPtr && NS > 0 && NS <= 65535 && diffbg80::eligible(ccOf(), n, heads, D)) {
+          diffbg80::denseRetryK<<<dim3((n + 63) / 64, heads, NS), 64, 0, STREAM>>>(
+              qkvg, biasPtr, tc.stride, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"));
+          dcDone = true;
+        }
         if (!dcDone && tc.diffBg80On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tc.diffBg80Ovf &&
             MASK_ALL_ONES && !vtBlk && tc.diffBg80Persist && tc.diffBg80Step && biasPtr &&
@@ -6264,6 +6271,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             (((uintptr_t)qkvg | (uintptr_t)biasPtr | (uintptr_t)o) & 15u) == 0 &&
             diffbg80::eligible(ccOf(), n, heads, D)) {
           fl90::PV_HACC_USED = true;
+          tc.diffBg80Used = true;
           diffbg80::run(qkvg, biasPtr, tc.stride,
                         tc.diffBg80Persist + (size_t)b * diffbg80::blockPersistBytes(n),
                         tc.diffBg80Step, o, n, (int)NS, 1.f / sqrtf((float)D),

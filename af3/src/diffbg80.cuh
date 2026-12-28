@@ -830,6 +830,52 @@ inline bool ready() {
   return a.ptxVersion >= 80 && a.ptxVersion < 89;
 }
 
+// Dense retry for the same half inputs and base-2 bias as the BG kernel. The usual
+// Ampere dense kernel still rounds Q*K to half before its FP32 P*V accumulation.
+// As in flashGridF32, one thread owns a query, including its running normalizer.
+__global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half* out, int n,
+                            float scale, const float* qBias) {
+  constexpr int D = D_HEAD, Wd = HEADS * D, W4 = 4 * Wd, Q = 64;
+  __shared__ float K[BK][D + 1], V[BK][D + 1];
+  const int i = blockIdx.x * Q + threadIdx.x, h = blockIdx.y;
+  const size_t sample = (size_t)blockIdx.z * n;
+  const half* base = qkvg + sample * W4 + h * D;
+  const bool live = i < n;
+  float q[D], acc[D] = {};
+#pragma unroll
+  for (int d = 0; d < D; ++d) {
+    const float x = live ? __half2float(base[(size_t)i * W4 + d]) : 0.f;
+    q[d] = (x + (qBias ? qBias[h * D + d] : 0.f)) * (scale * BG_LOG2E);
+  }
+  float m = -INFINITY, sum = 0.f;
+  for (int j0 = 0; j0 < n; j0 += BK) {
+    __syncthreads();
+    const int count = min(BK, n - j0);
+    for (int t = threadIdx.x; t < count * D; t += Q) {
+      const int j = t / D, d = t % D;
+      const half* kv = base + (size_t)(j0 + j) * W4 + Wd;
+      K[j][d] = __half2float(kv[d]);
+      V[j][d] = __half2float(kv[Wd + d]);
+    }
+    __syncthreads();
+    if (live) for (int j = 0; j < count; ++j) {
+      float score = __half2float(bias[((size_t)h * n + i) * stride + j0 + j]);
+#pragma unroll
+      for (int d = 0; d < D; ++d) score = fmaf(q[d], K[j][d], score);
+      const float next = fmaxf(m, score), prior = exp2f(m - next), p = exp2f(score - next);
+      sum = sum * prior + p;
+#pragma unroll
+      for (int d = 0; d < D; ++d) acc[d] = acc[d] * prior + p * V[j][d];
+      m = next;
+    }
+  }
+  if (!live) return;
+  const half* gate = base + (size_t)i * W4 + 3 * Wd;
+#pragma unroll
+  for (int d = 0; d < D; ++d)
+    out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] / sum) / (1.f + expf(-__half2float(gate[d]))));
+}
+
 inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
   const BlockPersistLayout l = blockPersistLayout(n);
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
