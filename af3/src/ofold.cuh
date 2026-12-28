@@ -475,7 +475,15 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
   closeOut(f, stem + "_summary_confidences.json");
 }
 
+}  // namespace ofo
+#include "ofold_graph80.cuh"
+namespace ofo {
+
 inline int foldOne(const Opts& o) {
+#if LF_OFOLD_GRAPH_V2
+  graph80::FoldGuardV2 graphGuardV2;
+  const bool allowGraphV2 = GRAPHS && !STAGES && !::prof::on;
+#endif
 #if LF_OFOLD_GRAPH
   struct OfoldGraphGuard {
     ~OfoldGraphGuard() { resetGraphAndArena(); }
@@ -516,6 +524,9 @@ inline int foldOne(const Opts& o) {
 #if LF_OFOLD_PAIRFUSE80_V3
   pairfuse80::ready80();
 #endif
+#if LF_OFOLD_GRAPH_V2
+  graph80::primeAllReady();
+#endif
   Trunk& t = storage.t;
   trunkInit(c, t);
   if (oracle) {
@@ -528,6 +539,22 @@ inline int foldOne(const Opts& o) {
     rows.push_back(std::vector<int>(M.i(key), M.i(key) + M.len(key)));
   } else rows = drawRows(c.S, o.recycles + 1, o.seed);
   std::map<std::string, std::vector<float>> taps;
+#if LF_OFOLD_GRAPH_V2
+  if (!oracle) {
+    graph80::MsaStagingV2 msaStage;
+    msaStage.init(c, h, rows);
+    graph80::MsaWorkV2 msaWork;
+    const int msaCm = dimP("msa_trunk/msa_projection/weight", 0);
+    msaWork.init(c.T, msaStage.maxS, msaCm);
+    for (size_t p = 0; p < rows.size(); ++p) {
+      MsaPass mp = msaStage.preparePass(p, h, rows[p]);
+      graph80::trunkPassV2(c, t, mp, c.pairMask, msaWork, allowGraphV2, nullptr, (int)p, p + 1 < rows.size());
+      msaStage.markPassQueued(p);
+    }
+    msaStage.release();
+    msaWork.release();
+  } else
+#endif
   for (size_t p = 0; p < rows.size(); ++p) {
     auto& passOwned = storage.pass;
     MsaPass mp = msaPass(c, h, rows[p], passOwned);
@@ -553,6 +580,9 @@ inline int foldOne(const Opts& o) {
     taps.clear();
   }
   CK(cudaStreamSynchronize(STREAM));
+#if LF_OFOLD_GRAPH_V2
+  graph80::state().destroyTrunkGraphs();
+#endif
 #if LF_OFOLD_GRAPH
   destroyTrunkGraph();
   tempArena().releaseIdle();
@@ -565,7 +595,14 @@ inline int foldOne(const Opts& o) {
   }
   // The last recycle has read zInit. The heads and denoiser read t.z.
   freeOwned(t.zInit); t.zInit = nullptr;
+#if LF_OFOLD_GRAPH_V2
+  std::vector<float> dist;
+  std::vector<float> gpuContact;
+  if (oracle) dist = distogram(c, t);
+  else gpuContact = graph80::distogramContactV2(c, t);
+#else
   std::vector<float> dist = distogram(c, t);
+#endif
   if (oracle) seam("distogram", dist, "conf/distogram_logits");
   auto t1 = std::chrono::steady_clock::now();
   if (oracle) {   // the heads and the denoiser's context on the oracle's final trunk state
@@ -647,11 +684,18 @@ inline int foldOne(const Opts& o) {
   std::vector<uint64_t> seeds;
   for (int k = 0; k < o.samples; ++k) seeds.push_back(sampleSeed(o.seed, k));
   float* den = odalloc((size_t)o.samples * c.AP * 3);
+#if LF_OFOLD_GRAPH_V2
+  std::vector<float> x = graph80::sampleOfoldV2(c, d, den, o.steps, seeds, mask, o.diff, allowGraphV2);
+#else
   std::vector<float> x = sample(o.steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
     denoise(c, d, noisy, tHat, den, o.samples);
     return den;
   }, 0.8, 1.0, 1.003, 1.5, {}, o.diff);
+#endif
   CK(cudaStreamSynchronize(STREAM));
+#if LF_OFOLD_GRAPH_V2
+  graph80::state().destroyDiffGraphs();
+#endif
 #if LF_OFOLD_GRAPH
   destroyDenoiseGraphs();
   tempArena().releaseIdle();
@@ -659,7 +703,17 @@ inline int foldOne(const Opts& o) {
   const double sampleS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
   printf("diffusion: %d samples x %d steps in %.2f s\n", o.samples, o.steps, sampleS);
   // Release the denoiser biases before the confidence head.
+#if LF_OFOLD_GRAPH_V2
+#if defined(LF_OFOLD_FLASH80_V2) && LF_OFOLD_FLASH80_V2
+  graph80::freeOwnedBatch({(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias,
+                           (void*)d.encBiasH, (void*)d.decBiasH});
+  d.encBiasH = d.decBiasH = nullptr;
+#else
+  graph80::freeOwnedBatch({(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias});
+#endif
+#else
   for (void* q : {(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias}) freeOwned(q);
+#endif
   d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr;
 #if LF_OFOLD_FLASH80_V2
   for (void* q : {(void*)d.encBiasH, (void*)d.decBiasH}) freeOwned(q);
@@ -668,6 +722,73 @@ inline int foldOne(const Opts& o) {
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
   const std::string stem = stemOf(o.out);
   const std::string tmpl = o.dir + "/pdb.template";
+#if LF_OFOLD_GRAPH_V2
+  const OfoldOut oo = graph80::ofoldOutputsFromContact(h, o.dir, std::move(gpuContact));
+  int best = 0; double bestScore = -INFINITY; OfoldScores bestR;
+  {
+    int liveTok = 0;
+    for (int ti = 0; ti < h.T; ++ti) liveTok += h.tokMask[ti] != 0;
+    graph80::ConfV2Workspace confWs;
+    confWs.init(c, oo.L, liveTok);
+    graph80::ConfTextCache textCache;
+    if (o.out != "/dev/null") textCache.build(h, oo);
+
+    std::vector<std::string> bestPaeText;
+    matrixjson::Task<std::vector<std::string>> bgWriter;
+    int bgSampleIdx = -1;
+    auto drainWriter = [&] {
+      if (bgWriter.valid()) {
+        std::vector<std::string> paeText = bgWriter.get();
+        if (bgSampleIdx == best) bestPaeText = std::move(paeText);
+        bgSampleIdx = -1;
+      }
+    };
+    struct WriterGuard {
+      matrixjson::Task<std::vector<std::string>>& t;
+      ~WriterGuard() { if (t.valid()) { try { (void)t.get(); } catch (...) {} } }
+    } writerGuard{bgWriter};
+
+    for (int s = 0; s < o.samples; ++s) {
+      const float* xs = x.data() + (size_t)s * c.AP * 3;
+      graph80::ConfSampleGpuOut gpuOut = graph80::runConfidenceSampleV2(
+          c, t, xs, c.pairMask, confWs, allowGraphV2, s + 1 < o.samples);
+      OfoldScores r = graph80::ofoldScoresFromGpu(h, oo, std::move(gpuOut), xs);
+      printf("sample %d: pLDDT %.2f pTM %.3f%s ranking %.3f\n", s, r.meanPlddt, r.ptm,
+             std::isfinite(r.iptm) ? (" ipTM " + std::to_string(r.iptm).substr(0, 5)).c_str() : "", r.ranking);
+      const bool isNewBest = (r.ranking > bestScore);
+      const bool writePerSample = (o.samples > 1 && o.out != "/dev/null");
+      if (isNewBest) {
+        drainWriter();
+        bestScore = r.ranking;
+        best = s;
+        bestR = writePerSample ? r : std::move(r);
+        bestPaeText.clear();
+      }
+      if (writePerSample) {
+        drainWriter();
+        char name[64];
+        snprintf(name, sizeof name, "_sample%d.pdb", s);
+        const std::string outPath = stem + name;
+        OfoldScores rMove = std::move(r);
+        bgSampleIdx = s;
+        bgWriter = matrixjson::spawn([&, outPath, xs, rCopy = std::move(rMove), failThrows = lfdone::failThrows]() mutable {
+          struct Set { bool prev; ~Set() { lfdone::failThrows = prev; } } set{lfdone::failThrows};
+          lfdone::failThrows = failThrows;
+          writeOfoldPdb(tmpl, outPath, xs, rCopy.plddt);
+          return graph80::writeOfoldConfidencesCached(outPath, h, oo, rCopy, textCache);
+        });
+      }
+    }
+    drainWriter();
+    confWs.release();
+    if (!std::isfinite(bestScore)) lfFailJob("ofold: no sample has a finite ranking score (the fold is not finite)");
+    if (o.out != "/dev/null") {
+      writeOfoldPdb(tmpl, o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
+      (void)graph80::writeOfoldConfidencesCached(o.out, h, oo, bestR, textCache,
+                                                 bestPaeText.empty() ? nullptr : &bestPaeText);
+    }
+  }
+#else
   const OfoldOut oo = ofoldOutputs(h, o.dir, dist);
   int best = 0; double bestScore = -INFINITY; OfoldScores bestR;
   for (int s = 0; s < o.samples; ++s) {
@@ -690,6 +811,7 @@ inline int foldOne(const Opts& o) {
     writeOfoldPdb(tmpl, o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
     writeOfoldConfidences(o.out, h, oo, bestR);
   }
+#endif
   {
     char ip[32] = ""; if (std::isfinite(bestR.iptm)) snprintf(ip, sizeof ip, "  ipTM %.4f", bestR.iptm);
     if (o.samples > 1) printf("  best: sample %d\n", best);
