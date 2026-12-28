@@ -3,6 +3,9 @@
 // FP16 sums. WARP's tok90_{7wg600,5s3q,6wg2q}_pv8tK (opus-55-opt-h100, 9c4de55c) with its launch rules; its unit is tokw8_tu.cu.
 // Hopper, 128 SMs or more, --fp8 --approx: LF_TOKW8, diffusion.cuh. Five samples, sixteen heads of 48.
 #pragma once
+#ifndef LF_TOK_BIAS_HOIST
+#define LF_TOK_BIAS_HOIST 1
+#endif
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -389,6 +392,14 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   const uint32_t qBaseU = __shfl_sync(~0u, su(smem) + L::QGS + wg * KV_B, 0);
   const uint64_t dq0 = desc64(qBaseU), dq1 = desc64(qBaseU) + 2ull, dq2 = desc32(qBaseU + PL32);
   const uint32_t bOffStage = (uint32_t)rl.bIdx * B_STR;
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u;
+  if constexpr (B8) {
+    bA0 = su(smem) + bOffStage + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = su(smem) + bOffStage + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  }
+#endif
   const uint32_t k0Base = __shfl_sync(~0u, su(smem) + kvBaseOff + (uint32_t)rl.sIdx * KV_B, 0);
   const uint32_t kd64_0 = (uint32_t)desc64(k0Base), kd32_0 = (uint32_t)desc32(k0Base + PL32);
   const uint32_t vd0 = __shfl_sync(~0u, ((su(smem) + L::FRONT + (uint32_t)rl.sIdx * VT_SLAB) >> 4) & 0x3fffu, 0);
@@ -415,7 +426,11 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + cStOff);
+#else
         ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
+#endif
         S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
         S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
         if (nb0 + 2 < keys / 8) {
@@ -934,6 +949,14 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   constexpr uint64_t DVT_HI = (8ull << 16) | (32ull << 32);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBaseV = __shfl_sync(~0u, su(smem), 0);
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u;
+  if constexpr (B8) {
+    bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBaseV + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  }
+#endif
   const int ql = warp * 16 + g;
   half* qp0_32 = reinterpret_cast<half*>(smem + L::Q_OFF + (3 * wg + 0) * Q_B);
   half* Ys = qp0_32 + (size_t)warp * 16 * D;
@@ -1007,7 +1030,11 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+#else
         ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
+#endif
         S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
         S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
         if (nb0 + 2 < keys / 8) {
@@ -1572,6 +1599,14 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   constexpr uint64_t DVT_HI = (8ull << 16) | (32ull << 32);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBaseV = __shfl_sync(~0u, su(smem), 0);
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u;
+  if constexpr (B8) {
+    bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBaseV + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  }
+#endif
   const int h = isSpill ? (baseH + wg) : hReg;
   const int qA = isSpill ? 18 : ((wg < 2 || wg == 5) ? qt0 : ((wg < 4) ? qt1 : qt2));
   const int qB = isSpill ? 18 : ((wg < 2) ? qt0 : ((wg < 4 || wg == 5) ? qt1 : qt2));
@@ -1605,7 +1640,11 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
       };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+#else
         ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
+#endif
         S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
         S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
         if (nb0 + 2 < keys / 8) {
