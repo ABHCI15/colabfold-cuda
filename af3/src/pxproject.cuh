@@ -16,6 +16,7 @@
 // our forceguide.cuh dihedral) takes x_i - x_j. That flips sign(ipr) and so the sign of phi. Do not
 // reuse one for the other; the orientations are derived under each model's own convention.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -177,6 +178,98 @@ inline int projectChirality(const double* coords, size_t atoms,
     }
   }
   return m;
+}
+
+
+// ChiralAtomPotential._project's tail (scale_x, default true): after the solve, each chain's
+// affected atoms are put back on their ORIGINAL centre and radius of gyration, so a correction
+// cannot quietly inflate or shrink a chain. It runs inside every pass, not once at the end, and it
+// covers every centre's atoms - including centres that were not violated, which therefore move.
+inline void rescaleChains(const double* coords, size_t atoms, const int* quad, size_t centres,
+                          const int* chainOf, double* delta) {
+  std::vector<char> touched(atoms, 0);
+  int chains = 0;
+  for (size_t c = 0; c < centres * 4; ++c) {
+    const int a = quad[c];
+    if (a < 0 || (size_t)a >= atoms) continue;
+    touched[(size_t)a] = 1;
+    chains = std::max(chains, chainOf[(size_t)a] + 1);
+  }
+  if (chains <= 0) return;
+
+  std::vector<double> count((size_t)chains, 0.0);
+  std::vector<double> csum((size_t)chains * 3, 0.0), nsum((size_t)chains * 3, 0.0);
+  for (size_t a = 0; a < atoms; ++a) {
+    if (!touched[a]) continue;
+    const size_t ch = (size_t)chainOf[a];
+    count[ch] += 1.0;
+    for (int c = 0; c < 3; ++c) {
+      csum[ch * 3 + c] += coords[a * 3 + c];
+      nsum[ch * 3 + c] += coords[a * 3 + c] + delta[a * 3 + c];
+    }
+  }
+  std::vector<double> centre((size_t)chains * 3), nCentre((size_t)chains * 3);
+  for (int ch = 0; ch < chains; ++ch) {
+    const double n = std::max(count[(size_t)ch], 1.0);
+    for (int c = 0; c < 3; ++c) {
+      centre[(size_t)ch * 3 + c] = csum[(size_t)ch * 3 + c] / n;
+      nCentre[(size_t)ch * 3 + c] = nsum[(size_t)ch * 3 + c] / n;
+    }
+  }
+
+  std::vector<double> rg((size_t)chains, 0.0), nRg((size_t)chains, 0.0);
+  for (size_t a = 0; a < atoms; ++a) {
+    if (!touched[a]) continue;
+    const size_t ch = (size_t)chainOf[a];
+    double d0 = 0.0, d1 = 0.0;
+    for (int c = 0; c < 3; ++c) {
+      const double u = coords[a * 3 + c] - centre[ch * 3 + c];
+      const double v = coords[a * 3 + c] + delta[a * 3 + c] - nCentre[ch * 3 + c];
+      d0 += u * u;
+      d1 += v * v;
+    }
+    rg[ch] += d0;
+    nRg[ch] += d1;
+  }
+  for (int ch = 0; ch < chains; ++ch) {
+    const double n = std::max(count[(size_t)ch], 1.0);
+    rg[(size_t)ch] /= n;
+    nRg[(size_t)ch] = std::fmax(nRg[(size_t)ch] / n, 1e-12);   // clamp_min(1e-12)
+  }
+
+  for (size_t a = 0; a < atoms; ++a) {
+    if (!touched[a]) continue;
+    const size_t ch = (size_t)chainOf[a];
+    const double scale = std::sqrt(rg[ch] / nRg[ch]);
+    for (int c = 0; c < 3; ++c) {
+      const double nx = (coords[a * 3 + c] + delta[a * 3 + c] - nCentre[ch * 3 + c]) * scale
+                      + centre[ch * 3 + c];
+      delta[a * 3 + c] = nx - coords[a * 3 + c];
+    }
+  }
+}
+
+// engine.py _project: outer x inner passes, each re-derived at coords + delta, the correction
+// accumulated. Protenix ships 2 x 10. The passes are not one step repeated - every call re-reads
+// the dihedrals at the moved coordinates, which is why they converge rather than overshoot.
+inline int projectChiralityPasses(const double* coords, size_t atoms,
+                                  const int* quad, const double* orient, size_t centres,
+                                  const int* chainOf, double buffer, double* delta,
+                                  int outer = 2, int inner = 10, bool scaleX = true) {
+  if (outer <= 0 || inner <= 0 || centres == 0) return 0;
+  std::vector<double> at(atoms * 3), step(atoms * 3);
+  int lastLive = 0;
+  for (int o = 0; o < outer; ++o) {
+    for (int i = 0; i < inner; ++i) {
+      for (size_t k = 0; k < atoms * 3; ++k) at[k] = coords[k] + delta[k];
+      std::fill(step.begin(), step.end(), 0.0);
+      lastLive = projectChirality(at.data(), atoms, quad, orient, centres, buffer, step.data());
+      if (lastLive == 0) continue;                 // nothing violated at this position
+      if (scaleX && chainOf) rescaleChains(at.data(), atoms, quad, centres, chainOf, step.data());
+      for (size_t k = 0; k < atoms * 3; ++k) delta[k] += step[k];
+    }
+  }
+  return lastLive;
 }
 
 }  // namespace pxproject
