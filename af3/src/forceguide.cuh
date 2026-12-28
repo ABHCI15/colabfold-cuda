@@ -106,15 +106,71 @@ inline double unionLambda(double t) {
 }
 inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) / (double)steps; }
 
+// ---------------------------------------------------------------- inter-chain covalent bonds
+// boltz/model/potentials/potentials.py ConnectionsPotential and protenix/tfg/potentials.py
+// InterchainBondPotential, which agree:
+//
+//   E = k * max(0, d - BUFFER),  k = 1,  BUFFER = 2.0 A,  weight 0.15, every iteration
+//
+// No union grouping and no negation, so a pair's gradient is its own: unit vector along the
+// pair, scaled by 1 where it is too far apart and 0 where it is not. Boltz keeps only bonds
+// across two chains (the featuriser applies that filter; constraints.h interchainBondPairs).
+// 2.0 A is both models' own buffer; --define=LF_PHYS_GUIDE_BUFFER=<A> moves it, for a test that
+// needs the term to actually bite on a pair the network already places correctly.
+#ifndef LF_PHYS_GUIDE_BUFFER
+#define LF_PHYS_GUIDE_BUFFER 2.0
+#endif
+constexpr double CONN_BUFFER = LF_PHYS_GUIDE_BUFFER;
+constexpr double CONN_WEIGHT = 0.15;
+constexpr int CONN_INTERVAL = 1;
+
+struct Conns { std::vector<int> a, b; bool any = false; };
+
+inline bool connActive() { return M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
+
+// Built once a job, known by its segment's own id, as pairs() above is.
+inline const Conns& conns() {
+  static const Conns NONE;
+  if (!connActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Conns held;
+  const long id = M.segs[M.at("batch.connectedPairs").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Conns{};
+
+  const float* pr = M.f("batch.connectedPairs");
+  const size_t n = M.len("batch.connectedPairs") / 2;
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    const long long ia = (long long)pr[2 * k], ib = (long long)pr[2 * k + 1];
+    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots)
+      lfFailJob("physical guidance: bond " + std::to_string(k) + " names atom slots " + std::to_string(ia) +
+                " and " + std::to_string(ib) + " of " + std::to_string(slots));
+    held.a.push_back((int)ia);
+    held.b.push_back((int)ib);
+  }
+  held.any = !held.a.empty();
+  seen = id;
+  printf("physical guidance: %zu inter-chain bond(s) held under %.1f A while sampling (weight %.2f, every iteration)\n",
+         held.a.size(), CONN_BUFFER, CONN_WEIGHT);
+  return held;
+}
+
 // The denoised estimate with the forced contacts stepped toward their bound. A copy in scratch - `d` is the
 // denoiser's - or `d` itself where there is nothing to do.
 inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns) {
   const Pairs& p = pairs();
-  if (!p.any || step >= steps) return d;          // (Boltz: step_idx < num_sampling_steps - 1)
+  const Conns& c = conns();
+  if (step >= steps) return d;                    // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
-  if (!(w > 0)) return d;
+  // the contacts fall silent over the last quarter of the schedule; the bonds do not
+  const bool doContacts = p.any && w > 0;
+  if (!doContacts && !c.any) return d;
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
+  for (size_t k = 0; k < c.a.size(); ++k)
+    if ((size_t)c.a[k] >= atoms || (size_t)c.b[k] >= atoms) lfFailJob("physical guidance: a bond lies outside the sampler's atoms");
 
   const size_t n3 = atoms * 3, all3 = n3 * (size_t)ns, np = p.a.size();
   float* g = scratch<float>("sample.guided", all3);
@@ -127,7 +183,31 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     float* x = host.data() + (size_t)s * n3;
     std::fill(upd.begin(), upd.end(), 0.0);
     for (int it = 0; it < GD_STEPS; ++it) {
-      if (it % GUIDANCE_INTERVAL) continue;       // (no term of ours on the other iterations)
+      const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
+      const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
+      if (!contactIt && !connIt) continue;        // (no term of ours on the other iterations)
+      std::fill(grad.begin(), grad.end(), 0.0);
+      // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
+      if (connIt)
+        for (size_t k = 0; k < c.a.size(); ++k) {
+          const size_t ia = (size_t)c.a[k] * 3, ib = (size_t)c.b[k] * 3;
+          double r[3], len = 0;
+          for (int q = 0; q < 3; ++q) {
+            r[q] = ((double)x[ia + q] + upd[ia + q]) - ((double)x[ib + q] + upd[ib + q]);
+            len += r[q] * r[q];
+          }
+          len = std::sqrt(len);
+          if (!(len > CONN_BUFFER) || len <= 0) continue;    // (inside the bound: no energy, no gradient)
+          for (int q = 0; q < 3; ++q) {
+            const double g1 = CONN_WEIGHT * r[q] / len;      // dE/dd = 1 above the bound
+            grad[ia + q] += g1;
+            grad[ib + q] -= g1;
+          }
+        }
+      if (!contactIt) {
+        for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
+        continue;
+      }
       // FlatBottomPotential on each pair's distance, measured at the estimate plus the update so far
       for (size_t k = 0; k < np; ++k) {
         const size_t ia = (size_t)p.a[k] * 3, ib = (size_t)p.b[k] * 3;
@@ -156,9 +236,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
         soft[k] = z == 0.0 ? 0.0 : negExp[k] / z;     // (Boltz zeroes the group where Z underflows to 0)
         F[(size_t)p.group[k]] += E[k] * soft[k];
       }
-      std::fill(grad.begin(), grad.end(), 0.0);
       for (size_t k = 0; k < np; ++k) {
-        const double dSoftmax = dE[k] * soft[k] * (1.0 + lambda * (E[k] - F[(size_t)p.group[k]]));
+        const double dSoftmax = w * dE[k] * soft[k] * (1.0 + lambda * (E[k] - F[(size_t)p.group[k]]));
         if (dSoftmax == 0.0) continue;
         const size_t ia = (size_t)p.a[k] * 3, ib = (size_t)p.b[k] * 3;
         for (int c = 0; c < 3; ++c) {
@@ -166,7 +245,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           grad[ib + c] -= dSoftmax * unit[k * 3 + c];
         }
       }
-      for (size_t i = 0; i < n3; ++i) upd[i] -= w * grad[i];   // (energy_gradient weighted, then update -= it)
+      for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];   // (each term already weighted above)
     }
 #if LF_FORCE_TRACE
     // (--define=LF_FORCE_TRACE=1: the closest pair of each group before and after this step's update, first sample)

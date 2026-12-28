@@ -1072,7 +1072,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_BOLTZ2_FORCE
                         // (the forced contacts step on the host between the denoiser and the update, which a
                         //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
-                        !lf::force::active() &&
+                        !lf::force::active() && !lf::force::connActive() &&
 #endif
                         !realign && !opt.multistep && steps >= 2;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
