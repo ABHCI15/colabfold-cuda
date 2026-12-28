@@ -55,6 +55,14 @@ echo '// edited' > "$SB1/cpp/tail.h"
 PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
 [ "$(cat "$stamp")" != "$before" ] || { echo "FAIL: missed final include without a newline" >&2; exit 1; }
 
+# A valid featuriser stamp can outlive either probe.
+for probe in assign-probe superpose-probe; do
+  exe="$SB1/cpp/rfd4p/featurise/$probe"
+  rm "$exe"
+  PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
+  [ -x "$exe" ] || { echo "FAIL: did not restore $probe" >&2; exit 1; }
+done
+
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
 SB2="$TMP/sb2"
 make_sandbox "$SB2"
