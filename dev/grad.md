@@ -861,11 +861,65 @@ Each trial starts a new process. Wall time also includes imports, input preparat
 | model | batch | blocks trained | train-plm | Transformers |
 |---|---:|---|---:|---:|
 | ESM-C 300M | 8 | all | 28,427 | 13,156 |
-| ESM-C 300M | 32 | all | 39,507 | 28,089 |
+| ESM-C 300M | 32 | all | 40,433 | 28,474 |
 | ESM-C 300M | 8 | last two | 85,264 | 31,321 |
 | ESM2 650M | 8 | all | 17,995 | 10,441 |
-| ESM2 650M | 32 | all | 25,128 | 18,565 |
+| ESM2 650M | 32 | all | 25,174 | 18,480 |
 | ESM2 650M | 8 | last two | 53,697 | 28,025 |
+
+### LoRA on ESM-C and ESM2
+
+[`train-plm --lora-rank=R`](../grad/README.md#lora) freezes all base parameters. For a projection
+`Y = X W^T`, add `(alpha / R) (X A^T) B^T`. A starts uniform in ±1/sqrt(input width) and B starts at zero.
+[`plmlora.cuh`](../grad/plmlora.cuh) packs the selected A matrices on a shared input into one product,
+then writes the B products directly into their columns of QKV or gate/up. With dropout each projection
+gets a separate mask, drawn again from the same microbatch and projection indices for replay and backward.
+The backward adds the adapter's input gradient to the frozen linear's and skips the base weight gradients.
+The restart stores the factors, their AdamW moments, the step and settings. A fingerprint of the base covers
+float32 values in tensor-name order, so moving the files or changing the shard layout leaves it unchanged.
+
+`test-plm` with `-DGRAD_F64` checks nonzero A and B by central differences, with fixed dropout on the MLP.
+For an independent check add `--peft` to the Transformers command above. Load the native adapter with PEFT,
+give B nonzero values, save it with PEFT and read it back into the trainer. This exercises all the projections
+in the last two blocks with rank 4 and alpha 7. Comparing every factor's gradient as above against PEFT 0.22.0
+gave the following errors on the A100.
+
+| model | products | absolute loss difference | relative gradient error |
+|---|---|---:|---:|
+| ESM-C 300M | float32 | 3.1e-7 | 3.8e-6 |
+| ESM-C 300M | BF16 | 1.9e-4 | 1.9e-2 |
+| ESM2 8M | float32 | 1.3e-7 | 2.8e-6 |
+| ESM2 8M | BF16 | 7.1e-4 | 2.2e-2 |
+
+On the same 1,024 sequences as above, both trainers loaded the same starting factors, rank 8, alpha 16,
+in every block. No dropout, `--lr=3e-4`, clipping at 1. The table gives median training residues/s over three
+runs on the A100, including the first update. PEFT used Transformers with BF16 autocast, SDPA and fused AdamW.
+Add `--lora-targets=q,v` or `--lora-targets=all` to the `bench_plm.py` command above. It writes one initial
+adapter in a temporary directory for both trainers to read on every run.
+
+| model | targets | batch | trainable parameters | train-plm | PEFT |
+|---|---|---:|---:|---:|---:|
+| ESM-C 300M | q,v | 8 | 921,600 | 41,916 | 12,849 |
+| ESM-C 300M | q,v | 32 | 921,600 | 50,078 | 31,795 |
+| ESM-C 300M | all | 8 | 4,377,600 | 32,173 | 7,788 |
+| ESM2 650M | q,v | 8 | 1,351,680 | 28,999 | 11,897 |
+| ESM2 650M | q,v | 32 | 1,351,680 | 32,691 | 21,507 |
+| ESM2 650M | all | 8 | 6,082,560 | 23,173 | 7,542 |
+
+In a separate pass with query and value at batch 32, `--remat` cut peak device memory from 15.9 to 4.2 GiB
+for ESM-C 300M and from 19.4 to 6.4 GiB for ESM2 650M. Throughput fell from 50,560 to 36,231 residues/s
+and from 32,716 to 22,389 residues/s respectively. Memory is the peak reported by `nvidia-smi` every 100 ms.
+
+All nine sizes ran eight updates on the same card with `--lora-rank=8 --lora-alpha=16` on query and value.
+ESM-C 6B used all 80 blocks at batch 8, crop 256. ESM2 15B used all 48 at batch 4, crop 128. Both resumed
+with the same validation loss at step 8. Their adapter weights occupied 25 and 30 MiB respectively.
+
+For a longer restart check, one pass over 50,000 sequences at batch 32 and crop 256 gave 1,563 updates.
+With the same query and value adapters and a 100-step warmup, ESM-C 300M took 179 s and ESM2 650M took
+280 s, including validation, stopping at step 781, resuming and exporting the adapter and merged weights.
+Both recovered the same loss on 3,488 fixed targets from 128 held-out sequences at the restart. At the end,
+loading the adapters with PEFT gave float32 losses within 2.3e-7 of the native ones. The merged float32
+parameters matched PEFT's `merge_and_unload()` exactly for both runs.
 
 ## The reference-free gate (`gradcheck.cuh`)
 

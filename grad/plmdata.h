@@ -16,6 +16,7 @@ struct Fasta {
   std::vector<std::string> tokens;
   uint64_t fingerprint = 14695981039346656037ULL;
 
+  Fasta() = default;   // merging an adapter needs no examples
   explicit Fasta(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot read " + path);

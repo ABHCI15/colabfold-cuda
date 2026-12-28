@@ -36,7 +36,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 | `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
 | `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
 | `./cf-mfold` | MarinFold: residue contacts from the sequence alone, no alignment (a 1.5B Qwen3 decoder) | [`mfold/`](mfold/README.md) |
-| `grad/train-plm`* | Training and fine-tuning ESM-C and ESM2 on FASTA sequences (experimental) | [`grad/`](grad/README.md#training-esm-c-and-esm2) |
+| `grad/train-plm`* | Training ESM-C and ESM2 on FASTA sequences, including LoRA fine-tuning (experimental) | [`grad/`](grad/README.md#training-esm-c-and-esm2) |
 | `grad/train-of3`* | Training (experimental): the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |

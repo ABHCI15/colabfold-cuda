@@ -87,6 +87,39 @@ static int gradcheckTower(g::plm::Tower& t, int R, const std::vector<int>& ids, 
   return gc.run(forward);
 }
 
+#ifdef GRAD_F64
+// Differentiate nonzero factors on both sides of the attention and MLP backward.
+// Keep the dropout draws fixed across the numerical differences and the replay.
+static void adapters(g::plm::Tower& t) {
+  g::freezeParams(t.params);
+  t.params.all.clear();
+  if (t.cfg.tied) t.head.out.w = t.embed;
+  t.cfg.loraSeed = 17;
+  for (int i = 0; i < t.cfg.layers; ++i) {
+    auto& b = t.blocks[i];
+    auto& qv = b.qkv.lora;
+    qv.rank = 3; qv.scale = 2; qv.id = 8 * i;
+    qv.add("q", 0, t.cfg.C, t.cfg.C);
+    qv.add("v", 2 * t.cfg.C, t.cfg.C, t.cfg.C);
+    auto& up = b.fc1.lora;
+    up.rank = 4; up.dropout = 0.2f; up.id = 8 * i + 3;
+    if (t.cfg.swiglu) up.add("gate", 0, t.cfg.F, t.cfg.C);
+    up.add("up", b.fc1.N - t.cfg.F, t.cfg.F, t.cfg.C);
+    for (auto* linear : {&b.out, &b.fc2}) {
+      auto& l = linear->lora;
+      l.rank = 3; l.id = 8 * i + (linear == &b.out ? 5 : 6);
+      l.add(linear == &b.out ? "out" : "down", 0, linear->N, linear->K);
+    }
+  }
+  g::plm::forEachLora(t, [&](auto&, auto& l) {
+    std::string prefix = "blocks/" + std::to_string(l.id / 8) + "/" + l.names.front();
+    g::allocParam(l.a, prefix + "/A", l.a.n); t.params.add(l.a);
+    g::allocParam(l.b, prefix + "/B", l.b.n); t.params.add(l.b);
+  });
+  randomise(t.params, 3, 0.05);
+}
+#endif
+
 int main(int argc, char** argv) {
   std::string bundle = "model-esmc-600m-f32";
   int R = 67;
@@ -146,6 +179,8 @@ int main(int argc, char** argv) {
     randomise(t.params, 1, 0.08);
     for (auto& x : ids) x %= t.cfg.vocab;
     failed += gradcheckTower(t, R, ids, seq, "ESM-C-shaped (swiglu, q/k norms, no biases)");
+    adapters(t);
+    failed += gradcheckTower(t, R, ids, seq, "ESM-C LoRA (Q/V and MLP, dropout)");
   }
   {
     g::plm::Tower t;
@@ -156,6 +191,8 @@ int main(int argc, char** argv) {
     g::plm::allocTower(t);
     randomise(t.params, 2, 0.08);
     failed += gradcheckTower(t, R, ids, seq, "ESM2-shaped (gelu, biases, tied decoder)");
+    adapters(t);
+    failed += gradcheckTower(t, R, ids, seq, "ESM2 LoRA (Q/V and MLP, dropout)");
   }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

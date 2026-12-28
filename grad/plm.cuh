@@ -12,6 +12,7 @@
 // forward replayed before its backward.
 #pragma once
 #include "ops.cuh"
+#include "plmlora.cuh"
 
 namespace grad {
 namespace plm {
@@ -24,9 +25,12 @@ struct Config {
   real embedScale = 1;    // ESM2: 1 - 0.15 * 0.8
   double ropeBase = 10000;
   const real* angles = nullptr;
+  unsigned long long loraSeed = 0;   // per microbatch, reused on replay, zero in evaluation
 };
 
 struct BlockLinear : Linear {
+  Lora lora;
+  bool needsInput() const { return w.g || lora.count; }
 #ifndef GRAD_F64
   const bf* frozen = nullptr;   // optional rounded copy of a frozen weight
 #endif
@@ -49,7 +53,14 @@ struct Tower {
   Params params;
 };
 
-// every parameter, by the bundle's name (plm's), with its size
+template<class F>
+inline void forEachLora(Tower& t, F f) {
+  for (auto& b : t.blocks)
+    for (auto* l : {&b.qkv, &b.out, &b.fc1, &b.fc2})
+      if (l->lora.count) f(*l, l->lora);
+}
+
+// every base parameter, by the bundle's name (plm's), with its size
 inline void forEachParam(Tower& t, const std::function<void(const std::string&, Param&, size_t)>& f) {
   const Config& c = t.cfg;
   auto ln = [&](const std::string& n, LayerNorm& l, int C, bool offset) {
@@ -125,6 +136,7 @@ __global__ void scaledK(real* y, const real* x, real a, size_t n) {
 // keeping the rounded inputs for the two backward products. The results, including
 // all accumulated weight gradients, stay float32.
 struct Projection {
+  LoraSave lora;
   real* input = nullptr;
 #ifndef GRAD_F64
   bf* x = nullptr;
@@ -132,9 +144,13 @@ struct Projection {
 #endif
   // Write the input in the type the GEMM will read, also kept for its weight gradient.
   void prepare(const BlockLinear& l, size_t rows, real* src = nullptr) {
+    // Keep the low-rank intermediate for backward, even for a frozen base.
+    if (l.lora.count) lora.z = ARENA.get(rows * l.lora.rank * l.lora.count);
 #ifndef GRAD_F64
     if (BF16 && l.trans) {
-      w = l.frozen ? l.frozen : toBf(l.w.w, l.w.n);
+      // A large frozen tower may not fit a second full set of weights.
+      // In that case round one projection at a time on the two passes.
+      w = l.w.g ? toBf(l.w.w, l.w.n) : l.frozen;
       x = src ? toBf(src, rows * l.K) : bfGet(rows * l.K);
       return;
     }
@@ -160,35 +176,37 @@ struct Projection {
     run(input);
   }
 #ifndef GRAD_F64
-  static void product(cublasOperation_t a, cublasOperation_t b, int M, int N, int K,
-                      const bf* x, int ldx, const bf* y, int ldy, real* out, float beta = 0) {
-    const float one = 1;
-    GB(cublasGemmEx(BLAS, a, b, M, N, K, &one, x, CUDA_R_16BF, ldx, y, CUDA_R_16BF, ldy,
-                     &beta, out, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  void inputGrad(const BlockLinear& l, const bf* d, real* dx, int rows) const {
+    product(CUBLAS_OP_N, CUBLAS_OP_N, l.K, rows, l.N, w ? w : toBf(l.w.w, l.w.n), l.K, d, l.N, dx);
   }
 #endif
-  void forward(const Linear& l, real* out, int rows) const {
+  void forward(const BlockLinear& l, real* out, int rows, unsigned long long seed) {
 #ifndef GRAD_F64
-    if (w) {
-      product(CUBLAS_OP_T, CUBLAS_OP_N, l.N, rows, l.K, w, l.K, x, l.K, out);
+    if (BF16 && l.trans) {
+      Scratch scratch;
+      product(CUBLAS_OP_T, CUBLAS_OP_N, l.N, rows, l.K, w ? w : toBf(l.w.w, l.w.n), l.K, x, l.K, out);
       if (l.hasBias) biasK<<<blocks((size_t)rows * l.N), 256, 0, STREAM>>>(out, l.b.w, rows, l.N);
+      if (l.lora.count) lora.forward(l.lora, x, out, rows, l.K, l.N, seed);
       return;
     }
 #endif
     l.forward(input, out, rows);
+    if (l.lora.count) lora.forward(l.lora, input, out, rows, l.K, l.N, seed);
   }
-  void backward(Linear& l, const real* dy, real* dx, int rows) const {
+  void backward(BlockLinear& l, const real* dy, real* dx, int rows) const {
 #ifndef GRAD_F64
-    if (w) {
+    if (BF16 && l.trans) {
       Scratch scratch;
       const bf* d = toBf(dy, (size_t)rows * l.N);
       if (l.w.g) product(CUBLAS_OP_N, CUBLAS_OP_T, l.K, l.N, rows, x, l.K, d, l.N, l.w.g, 1);
       if (l.hasBias) colSum(l.b.g, dy, rows, l.N);
-      product(CUBLAS_OP_N, CUBLAS_OP_N, l.K, rows, l.N, w, l.K, d, l.N, dx);
+      inputGrad(l, d, dx, rows);
+      if (l.lora.count) lora.backward(l.lora, x, dy, dx, rows, l.K, l.N);
       return;
     }
 #endif
     l.backward(input, dy, dx, rows);
+    if (l.lora.count) lora.backward(l.lora, input, dy, dx, rows, l.K, l.N);
   }
 };
 
@@ -214,7 +232,7 @@ inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x
   s.x0 = x0;
   s.l1 = s.qkvProj.normalize(b.qkv, b.ln1, x0, R);
   s.qkv = ARENA.get(R * 3 * C);
-  s.qkvProj.forward(b.qkv, s.qkv, R);
+  s.qkvProj.forward(b.qkv, s.qkv, R, c.loraSeed);
   const int ld = c.qkNorm ? C : 3 * C;
   if (c.qkNorm) {
     s.q = ARENA.get(R * C); s.k = ARENA.get(R * C);
@@ -228,21 +246,23 @@ inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x
   s.lse = ARENA.get((size_t)2 * sd.B * sd.H * sd.Q);
   sdpaForward(sd, s.q, ld, s.k, ld, s.qkv + 2 * C, 3 * C, s.ctx, C, s.lse);
   s.x1 = ARENA.get(R * C);
-  s.outProj.prepare(b.out, R, s.ctx);
   {
-    Scratch scratch;
+    auto mark = ARENA.mark();
+    s.outProj.prepare(b.out, R, s.ctx);
+    Scratch scratch{b.out.needsInput() ? ARENA.mark() : mark};
     real* u = ARENA.get(R * C);
-    s.outProj.forward(b.out, u, R);
+    s.outProj.forward(b.out, u, R, c.loraSeed);
     addScaledK<<<blocks(R * C), 256, 0, STREAM>>>(s.x1, x0, u, c.residual, R * C);
   }
   s.l2 = s.up.normalize(b.fc1, b.ln2, s.x1, R);
   s.h = ARENA.get(R * F1);
-  s.up.forward(b.fc1, s.h, R);
-  s.down.activate(b.fc2, s.h, R, c.swiglu);
+  s.up.forward(b.fc1, s.h, R, c.loraSeed);
   {
-    Scratch scratch;
+    auto mark = ARENA.mark();
+    s.down.activate(b.fc2, s.h, R, c.swiglu);
+    Scratch scratch{b.fc2.needsInput() ? ARENA.mark() : mark};
     real* u = ARENA.get(R * C);
-    s.down.forward(b.fc2, u, R);
+    s.down.forward(b.fc2, u, R, c.loraSeed);
     addScaledK<<<blocks(R * C), 256, 0, STREAM>>>(x2, s.x1, u, c.residual, R * C);
   }
   return s;
@@ -260,11 +280,22 @@ inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const r
     Scratch ff;
     real* dg = ARENA.get(R * F);
     s.down.backward(b.fc2, du, dg, R);
-    real* dh = c.swiglu ? ARENA.get(R * F1) : dg;
-    if (c.swiglu) swigluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, dg, dh, R, F);
-    else geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dh, s.h, R * F);
     real* dxn2 = ARENA.get(R * C);
-    s.up.backward(b.fc1, dh, dxn2, R);
+#ifndef GRAD_F64
+    // With no MLP weight gradients the only reader of dh is the BF16 input-gradient GEMM.
+    if (BF16 && b.fc1.trans && !b.fc1.needsInput()) {
+      bf* dh = bfGet(R * F1);
+      if (c.swiglu) swigluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, dg, dh, R, F);
+      else geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dg, s.h, R * F, dh);
+      s.up.inputGrad(b.fc1, dh, dxn2, R);
+    } else
+#endif
+    {
+      real* dh = c.swiglu ? ARENA.get(R * F1) : dg;
+      if (c.swiglu) swigluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, dg, dh, R, F);
+      else geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dh, s.h, R * F);
+      s.up.backward(b.fc1, dh, dxn2, R);
+    }
     lnBackward(b.ln2, s.l2, dxn2, dx0, R, true);
   }
   if (du != dx0) scaledK<<<blocks(R * C), 256, 0, STREAM>>>(du, dx0, c.residual, R * C);

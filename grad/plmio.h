@@ -58,7 +58,7 @@ struct PlmAdam : AdamW {
   Params packed;
   int first = 0;
   bool inBackward = false;
-  void init(Tower& t, int layers, bool perBlock);
+  void init(Tower& t, int layers, bool perBlock, bool lora);
   void begin() {
     if (!inBackward) { packed.zeroGrad(); return; }
     beginStep(packed);
@@ -87,6 +87,16 @@ struct Esm2Buffers {
   std::vector<float> frequency, contact, bias;
 };
 
+// Bind a compact restart to the contents of the base, independent of path and
+// sharding. The position is in named-tensor order. Only one word comes back to the host.
+__global__ void plmFingerprintK(const float* x, size_t n, size_t offset, unsigned long long* out) {
+  unsigned long long v = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)blockDim.x * gridDim.x)
+    v ^= dropMix(dropMix(offset + i) ^ __float_as_uint(x[i]));
+  for (int d = 16; d; d >>= 1) v ^= __shfl_xor_sync(~0u, v, d);
+  if (!(threadIdx.x & 31)) atomicXor(out, v);
+}
+
 struct Weights {
   struct Slice {
     float* data;
@@ -97,10 +107,10 @@ struct Weights {
   std::map<string, Slice> byName;
   bool esm2;
   PlmAdam* opt;
-  string settings;
+  string settings, base;
 
-  Weights(Tower& t, Esm2Buffers& buffers, PlmAdam* adam = nullptr, const string& settings = "")
-      : esm2(t.cfg.tied), opt(adam), settings(settings) {
+  Weights(Tower& t, Esm2Buffers& buffers, PlmAdam* adam = nullptr, const string& settings = "", const string& base = "")
+      : esm2(t.cfg.tied && base.empty()), opt(adam), settings(settings), base(base) {
     auto add = [&](const string& key, Param& p, int rows, int cols = 0, int part = 0) {
       size_t n = (size_t)rows * (cols ? cols : 1), off = part * n;
       require(off + n <= p.n, "wrong parameter size for " + key);
@@ -111,6 +121,16 @@ struct Weights {
         byName["adam.v." + key] = {mm.v + off, rows, cols};
       }
     };
+    if (!base.empty()) {   // PEFT names, separate matrices even for the packed projections
+      forEachLora(t, [&](BlockLinear& linear, Lora& l) {
+        for (int i = 0; i < l.count; ++i) {
+          string key = "base_model.model." + l.names[i];
+          add(key + ".lora_A.weight", l.a, l.rank, linear.K, i);
+          add(key + ".lora_B.weight", l.b, l.width, l.rank, i);
+        }
+      });
+      return;
+    }
     auto ln = [&](const string& name, LayerNorm& l) {
       add(name + ".weight", l.g, l.C);
       if (l.b.w) add(name + ".bias", l.b, l.C);
@@ -152,6 +172,26 @@ struct Weights {
     } else lin("lm_head.decoder", t.head.out);
   }
 
+  string fingerprint() const {
+    Scratch scratch;
+    auto* digest = reinterpret_cast<unsigned long long*>(ARENA.zeros(2));
+    size_t offset = 0;
+    unsigned long long host = 0, device;
+    for (auto& [name, s] : byName) {
+      if (s.host) {
+        for (float x : *s.host) {
+          unsigned bits; memcpy(&bits, &x, sizeof(bits));
+          host ^= dropMix(dropMix(offset++) ^ bits);
+        }
+      } else {
+        plmFingerprintK<<<std::min<size_t>(1024, blocks(s.size())), 256, 0, STREAM>>>(s.data, s.size(), offset, digest);
+        offset += s.size();
+      }
+    }
+    GK(cudaMemcpy(&device, digest, sizeof(device), cudaMemcpyDeviceToHost));
+    return to_string(host ^ device);
+  }
+
   void check() const {
     Scratch scratch;
     int* bad = (int*)ARENA.zeros(1);
@@ -169,6 +209,14 @@ struct Weights {
     auto v = lf::JsonReader(bytes, true).parse();
     require(v.isObject(), "invalid JSON object in " + path);
     return v;
+  }
+  static lf::Json header(std::ifstream& in, const string& file) {
+    require(bool(in), "cannot read " + file);
+    std::streamoff end = in.tellg();
+    in.seekg(0);
+    uint64_t length;
+    require(end >= 8 && in.read((char*)&length, 8) && length <= (uint64_t)end - 8, "bad safetensors file " + file);
+    return json(in, length, file);
   }
   static const lf::Json& field(const lf::Json& v, const string& key) {
     const auto* x = v.get(key);
@@ -232,13 +280,14 @@ struct Weights {
     std::vector<float> buf(chunk);
     for (const auto& file : files) {
       std::ifstream in(file, std::ios::binary | std::ios::ate);
-      require(bool(in), "cannot read " + file);
       std::streamoff end = in.tellg();
-      in.seekg(0);
-      uint64_t length;
-      require(end >= 8 && in.read((char*)&length, 8) && length <= (uint64_t)end - 8, "bad safetensors file " + file);
-      auto header = json(in, length, file);
-      uint64_t base = 8 + length, bytes = end - base;
+      auto header = Weights::header(in, file);
+      if (!base.empty()) {
+        auto* meta = header.get("__metadata__");
+        auto* fp = meta ? meta->get("base_fingerprint") : nullptr;
+        if (opt || fp) require(fp && fp->s == base, "LoRA base weights differ");
+      }
+      uint64_t start = in.tellg(), bytes = end - start;
       if (opt) {
         const auto& meta = field(header, "__metadata__");
         require(field(meta, "settings").s == settings, "checkpoint model, data or training settings differ");
@@ -269,7 +318,7 @@ struct Weights {
         require(field(v, "dtype").s == "F32" && shape.isArray() && shape.a.size() == (s.cols ? 2 : 1) &&
                 shape.a[0].n == s.rows && (!s.cols || shape.a[1].n == s.cols) && hi - lo == s.size() * sizeof(float),
                 "wrong shape or dtype (expected F32) for " + name);
-        in.seekg(base + lo);
+        in.seekg(start + lo);
         if (s.host) {
           std::vector<float> h(s.size());
           require(bool(in.read((char*)h.data(), hi - lo)), "truncated tensor " + name);
@@ -302,6 +351,7 @@ struct Weights {
   void save(const string& path) const {
     check();
     string h = "{\"__metadata__\":{\"format\":\"pt\"";
+    if (!base.empty()) h += ",\"base_fingerprint\":\"" + base + "\"";
     if (opt) h += ",\"settings\":\"" + settings + "\",\"step\":\"" + to_string(opt->step) + "\"";
     h += "}";
     size_t offset = 0;

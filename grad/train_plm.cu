@@ -1,6 +1,6 @@
 // grad/train-plm: masked language modelling from FASTA, from scratch or a published checkpoint.
 // nvcc -O2 -std=c++17 -arch=sm_80 -o grad/train-plm grad/train_plm.cu -lcublas -lcublasLt -ldl -lcurand
-#include "plmio.h"
+#include "plmadapter.h"
 #include "plmdata.h"
 #include "cli.h"
 #include <chrono>
@@ -13,15 +13,22 @@ using namespace grad::plm;
 
 static const char* usage =
     "grad/train-plm --model=NAME --fasta=FILE (--init=random | --weights=PATH | --resume=FILE)\n"
+    "grad/train-plm --model=NAME --weights=PATH (--lora-rank=R | --adapter=DIR | --resume=FILE) --fasta=FILE\n"
     "  NAME: esmc-300m, esmc-600m, esmc-6b, esm2-8m, esm2-35m, esm2-150m, esm2-650m, esm2-3b, esm2-15b\n"
     "  --weights=PATH    float32 masked-LM safetensors file or Hugging Face directory\n"
-    "  --train-layers=N  update the last N blocks, final norm and head (default: whole model)\n"
+    "  --train-layers=N  last N blocks (default: all), plus final norm and head unless using LoRA\n"
+    "  --lora-rank=R     freeze --weights and train LoRA in the selected blocks\n"
+    "  --lora-alpha=A    scale by A / R (default A=R). --lora-dropout=P (default 0)\n"
+    "  --lora-targets=q,v   q,k,v,o,gate,up,down or all (gate only on ESM-C)\n"
+    "  --adapter=DIR     load a PEFT LoRA adapter on --weights instead of initialising one\n"
+    "  --adapter-out=DIR write PEFT adapter weights and config to a new directory\n"
+    "  --weights=PATH --resume=FILE  resume LoRA with the same base, adapter settings restored\n"
     "  --steps=30 --batch=4 --accumulate=1 --max-length=N --mask-rate=0.15 --seed=1\n"
     "  --lr=1e-4 --warmup=0 --weight-decay=0.01 --clip=1 --bf16|--fp32\n"
     "  --remat           replay each block in backward. With --clip=0 and --accumulate=1,\n"
-    "                    also step each block as soon as its gradients are ready.\n"
+    "                    also step each block as soon as its gradients are ready (except LoRA).\n"
     "  --val=FILE [--eval-every=N] --log-every=1\n"
-    "  --out=FILE        write masked-LM weights as safetensors\n"
+    "  --out=FILE        write masked-LM weights. --adapter=DIR --steps=0 --out=FILE merges without FASTA\n"
     "  --save=FILE [--save-every=N]  write a restart with AdamW state\n";
 
 struct Options {
@@ -31,7 +38,9 @@ struct Options {
   int every = 0, eval = 0, log = 1;
   float lr = 1e-4f, decay = 0.01f, clip = 1, rate = 0.15f;
   Config cfg;
-  bool stepInBackward() const { return remat && !clip && accumulate == 1 && layers > 0; }
+  Adapter adapter;
+  bool lora() const { return adapter.rank > 0; }
+  bool stepInBackward() const { return remat && !clip && accumulate == 1 && layers > 0 && !lora(); }
   Options(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
       const char* a = argv[i], *v;
@@ -45,7 +54,17 @@ struct Options {
       else if ((v = cli::value(a, "--val"))) val = cli::path(a, v);
       else if ((v = cli::value(a, "--weights"))) weights = cli::path(a, v);
       else if ((v = cli::value(a, "--resume"))) resume = cli::path(a, v);
-      else if ((v = cli::value(a, "--out"))) out = cli::path(a, v);
+      else if ((v = cli::value(a, "--adapter"))) adapter.input = cli::path(a, v);
+      else if ((v = cli::value(a, "--adapter-out"))) adapter.out = cli::path(a, v);
+      else if ((v = cli::value(a, "--lora-rank"))) adapter.rank = cli::count(a, v);
+      else if ((v = cli::value(a, "--lora-targets"))) adapter.list = cli::path(a, v);
+      else if ((v = cli::value(a, "--lora-alpha"))) {
+        adapter.alpha = cli::number(a, v);
+        require(adapter.alpha > 0, "--lora-alpha must be positive");
+      } else if ((v = cli::value(a, "--lora-dropout"))) {
+        adapter.dropout = cli::number(a, v);
+        require(adapter.dropout >= 0 && adapter.dropout < 1, "--lora-dropout must be in [0,1)");
+      } else if ((v = cli::value(a, "--out"))) out = cli::path(a, v);
       else if ((v = cli::value(a, "--save"))) save = cli::path(a, v);
       else if ((v = cli::value(a, "--save-every"))) every = cli::count(a, v);
       else if ((v = cli::value(a, "--log-every"))) log = cli::count(a, v);
@@ -63,12 +82,15 @@ struct Options {
       else if ((v = cli::value(a, "--mask-rate"))) rate = cli::number(a, v);
       else cli::unknown(a);
     }
-    require(!fasta.empty() && !model.empty(), usage);
+    require(!model.empty(), usage);
     cfg = config(model);
     int context = cfg.tied ? 1024 : 2046;
     if (limit < 0) limit = context;
-    if (layers < 0) layers = cfg.layers;
-    require(random + !weights.empty() + !resume.empty() == 1, "give one of --init=random, --weights or --resume");
+    if (!weights.empty() && !resume.empty()) adapter.restore(resume, layers);
+    adapter.configure(cfg, layers);
+    if (lora()) require(!random && !weights.empty(), "LoRA requires --weights");
+    else require(random + !weights.empty() + !resume.empty() == 1, "give one of --init=random, --weights or --resume");
+    require(!fasta.empty() || (lora() && !steps && save.empty() && resume.empty() && val.empty()), usage);
     require(layers <= cfg.layers && (!random || layers == cfg.layers), "invalid --train-layers for model or initialization");
     require(limit && limit <= context, "--max-length must be 1.." + to_string(context) + " residues");
     require(batch && accumulate && (size_t)batch * ((limit + 9) / 8 * 8) <= INT_MAX / (2 * cfg.F) &&
@@ -79,8 +101,18 @@ struct Options {
     require(!every || !save.empty(), "--save-every requires --save");
     require(!eval || !val.empty(), "--eval-every requires --val");
     require(log > 0, "--log-every must be positive");
-    require(steps || !val.empty() || !out.empty() || !save.empty(), "--steps=0 needs --val, --out or --save");
-    for (const string& path : {out, save}) {
+    require(steps || !val.empty() || !out.empty() || !save.empty() || !adapter.out.empty(),
+            "--steps=0 needs --val, --out, --adapter-out or --save");
+    if (!adapter.out.empty()) {
+      auto path = fs::absolute(adapter.out).lexically_normal();
+      if (!path.has_filename()) path = path.parent_path();
+      adapter.out = path.string();
+      require(!fs::exists(path), "--adapter-out already exists");
+      for (const string& file : {out, save})
+        require(file.empty() || fs::weakly_canonical(fs::absolute(file)) != fs::weakly_canonical(path),
+                "--adapter-out must differ from --save and --out");
+    }
+    for (const string& path : {out, save, adapter.out}) {
       if (path.empty()) continue;
       require(fs::path(path).has_filename() && fs::is_directory(fs::absolute(path).parent_path()),
               "missing output directory for " + path);
@@ -113,7 +145,7 @@ static void prepareAngles(Tower& t, const Options& o, Esm2Buffers& buffers) {
 // A frozen prefix needs only its weights. Pack the other tensors in parameter
 // order and keep views for named checkpoint I/O. Only the last tensor (the
 // decoder bias) may have an odd size, so every matrix stays aligned.
-void grad::plm::PlmAdam::init(Tower& t, int layers, bool perBlock) {
+void grad::plm::PlmAdam::init(Tower& t, int layers, bool perBlock, bool lora) {
   first = t.cfg.layers - layers;
   inBackward = perBlock;
   groups.resize(perBlock ? layers + 1 : 1);
@@ -123,12 +155,21 @@ void grad::plm::PlmAdam::init(Tower& t, int layers, bool perBlock) {
     p.name = name; p.n = n;
     int layer = name.compare(0, 7, "blocks/") ? -1 : std::stoi(name.substr(7));
     bool frozen = layer >= 0 ? layer < first : name == "embed/weights" && first;
-    if (frozen) { bytes += n * sizeof(float); return; }
+    if (lora || frozen) { bytes += n * sizeof(float); return; }
     int i = perBlock && layer >= 0 ? 1 + layer - first : 0;
     groups[i].n += n;
     members[i].add(p);
     t.params.add(p);
     bytes += n * (i ? 12 : 16);
+  });
+  if (lora) forEachLora(t, [&](BlockLinear&, Lora& l) {
+    for (Param* p : {&l.a, &l.b}) {
+      p->name = l.names.front() + (p == &l.a ? ".lora_A" : ".lora_B");
+      members[0].add(*p);
+      t.params.add(*p);
+      groups[0].n += p->n;
+      bytes += p->n * 16;
+    }
   });
   for (size_t i = 1; i < groups.size(); ++i) maxBlock = std::max(maxBlock, groups[i].n);
   bytes += maxBlock * sizeof(float);
@@ -182,6 +223,19 @@ static void cacheFrozen(Tower& t, int first) {
     toBf(l->w.w, dst, l->w.n);
     dst += l->w.n;
   }
+}
+
+// As in torch.nn.Linear.reset_parameters, uniform in [-1/sqrt(K), 1/sqrt(K)].
+// Starting B at zero gives exactly the unadapted model on the first forward.
+__global__ void initLoraK(float* a, size_t n, int K, unsigned long long seed) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) a[i] = (float(dropMix(seed + i) >> 40) * (2.f / 16777216.f) - 1) * rsqrtf(float(K));
+}
+static void initializeLora(Tower& t, int seed) {
+  forEachLora(t, [&](BlockLinear& linear, Lora& l) {
+    initLoraK<<<blocks(l.a.n), 256, 0, STREAM>>>(l.a.w, l.a.n, linear.K, dropMix((uint64_t(seed) << 32) + l.id));
+    GK(cudaMemsetAsync(l.b.w, 0, l.b.n * sizeof(float), STREAM));
+  });
 }
 
 static void initialize(Tower& t, int seed) {
@@ -285,6 +339,7 @@ static double seconds() {
 }
 
 static void evaluate(Tower& t, const Fasta& data, const Options& o, long step) {
+  t.cfg.loraSeed = 0;
   double start = seconds(), loss = 0;
   size_t targets = 0;
   // Keep the validation masks and crops fixed across steps and restarts.
@@ -301,7 +356,7 @@ static void evaluate(Tower& t, const Fasta& data, const Options& o, long step) {
 static void train(const Options& o) {
   double start = seconds();
   if (!o.weights.empty()) Weights::checkConfig(o.weights, o.cfg);
-  Fasta data(o.fasta);
+  Fasta data = o.fasta.empty() ? Fasta() : Fasta(o.fasta);
   std::unique_ptr<Fasta> val;
   if (!o.val.empty()) val = std::make_unique<Fasta>(o.val);
   init();
@@ -317,11 +372,19 @@ static void train(const Options& o) {
   Esm2Buffers buffers;
   PlmAdam opt;
   opt.wd = o.decay; opt.clip = o.clip;
-  if (o.steps || !o.resume.empty() || !o.save.empty()) opt.init(t, o.layers, o.stepInBackward());
+  if (o.lora()) {
+    forEachParam(t, [](const string&, Param&, size_t) {});   // dimensions before allocating the factors
+    o.adapter.attach(t, o.layers);
+  }
+  if (o.steps || !o.resume.empty() || !o.save.empty()) opt.init(t, o.layers, o.stepInBackward(), o.lora());
   else {   // validation or weight export only, including when AdamW would not fit
     forEachParam(t, [&](const string& name, Param& p, size_t n) {
       allocParamFrozen(p, name, n);
       if (o.random) t.params.add(p);
+    });
+    forEachLora(t, [](BlockLinear&, Lora& l) {
+      allocParamFrozen(l.a, "lora_A", l.a.n);
+      allocParamFrozen(l.b, "lora_B", l.b.n);
     });
   }
   std::ostringstream settings;
@@ -329,20 +392,35 @@ static void train(const Options& o) {
            << " batch=" << o.batch << " accumulate=" << o.accumulate << " limit=" << o.limit
            << " warmup=" << o.warmup << " bf16=" << BF16 << std::hexfloat << " mask=" << o.rate
            << " lr=" << o.lr << " wd=" << o.decay << " clip=" << o.clip;
-  Weights checkpoint(t, buffers, &opt, settings.str());
+  string base;
+  if (o.lora()) {
+    Weights original(t, buffers);
+    original.load(o.weights);
+    prepareAngles(t, o, buffers);
+    base = original.fingerprint();
+    settings << " lora=" << o.adapter.spec(o.layers);
+  }
+  Weights checkpoint(t, buffers, &opt, settings.str(), base);
   if (!o.resume.empty()) checkpoint.load(o.resume);
-  else if (!o.weights.empty()) Weights(t, buffers).load(o.weights);
+  else if (o.lora()) {
+    if (o.adapter.input.empty()) initializeLora(t, o.seed);
+    else Weights(t, buffers, nullptr, "", base).load(o.adapter.input + "/adapter_model.safetensors");
+  } else if (!o.weights.empty()) Weights(t, buffers).load(o.weights);
   else initialize(t, o.seed);
-  prepareAngles(t, o, buffers);
-  if (o.steps) cacheFrozen(t, t.cfg.layers - o.layers);
+  if (!o.lora()) prepareAngles(t, o, buffers);
+  if (o.steps) cacheFrozen(t, o.lora() ? t.cfg.layers : t.cfg.layers - o.layers);
   GK(cudaStreamSynchronize(STREAM));
   printf("%s  %s  %zu sequences  %zu trainable parameters  %d/%d blocks  step %ld  setup %.3f s\n",
          o.model.c_str(), BF16 ? "bf16" : "fp32", data.tokens.size(), o.steps ? t.params.count() : 0,
          o.steps ? o.layers : 0, t.cfg.layers, opt.step, seconds() - start);
+  if (o.lora()) {
+    const auto& a = o.adapter;
+    printf("LoRA  rank %d  alpha %g  dropout %g  targets %s\n", a.rank, a.alpha, a.dropout, a.tags().c_str());
+  }
   if (val) evaluate(t, *val, o, opt.step);
 
-  size_t batches = 1 + (data.tokens.size() - 1) / o.batch;
-  size_t stepsPerEpoch = 1 + (batches - 1) / o.accumulate;
+  size_t batches = (data.tokens.size() + o.batch - 1) / o.batch;
+  size_t stepsPerEpoch = (batches + o.accumulate - 1) / o.accumulate;
   std::unique_ptr<Batches> order;
   size_t total = 0;
   double elapsed = 0;
@@ -362,7 +440,10 @@ static void train(const Options& o) {
     opt.lr = opt.step < o.warmup ? o.lr * (opt.step + 1) / o.warmup : o.lr;
     opt.begin();
     double loss = 0;
-    for (const auto& b : step) loss += pass(t, b, targets, opt.first, o.remat, true, opt.inBackward ? &opt : nullptr);
+    for (size_t j = 0; j < step.size(); ++j) {
+      if (o.lora()) t.cfg.loraSeed = dropMix(dropMix(o.seed) ^ (epoch * batches + at + j)) | 1ULL;
+      loss += pass(t, step[j], targets, opt.first, o.remat, true, opt.inBackward ? &opt : nullptr);
+    }
     opt.finish();
     require(std::isfinite(opt.lastNorm), "nonfinite gradient norm");
     GK(cudaStreamSynchronize(STREAM));
@@ -377,7 +458,14 @@ static void train(const Options& o) {
   if (total) printf("trained %zu residues in %.3f s, %.0f residues/s, arena %.0f MiB\n",
                     total, elapsed, total / elapsed, ARENA.high / 1048576.);
   if (!o.save.empty()) checkpoint.save(o.save);
-  if (!o.out.empty()) Weights(t, buffers).save(o.out);
+  if (!o.adapter.out.empty()) o.adapter.write(t, Weights(t, buffers, nullptr, "", base));
+  if (!o.out.empty()) {
+    if (o.lora()) {
+      setBf16(false);   // export the full-precision sum without altering the base file
+      forEachLora(t, [](BlockLinear& linear, Lora& l) { l.merge(linear); });
+    }
+    Weights(t, buffers).save(o.out);
+  }
   printf("done at step %ld in %.3f s\n", opt.step, seconds() - start);
 }
 

@@ -1,5 +1,6 @@
 """Small masked-LM training checks. Optionally compare one update with local Transformers models."""
 import argparse
+import filecmp
 import json
 import math
 import os
@@ -39,6 +40,71 @@ def read_tensor(path, key):
 
 def field(log, name, step=r"\d+"):
     return float(re.search(rf"^step {step} .*?\b{name} (\S+)", log, re.M)[1])
+
+
+def adapters(d, common, base, other, fasta):
+    args = [*common, f"--weights={base}", "--lora-rank=5", "--lora-alpha=10",
+            "--train-layers=2", "--lora-dropout=0.2"]
+    adapter, state = d / "adapter", d / "lora-resume"
+    merged, again = d / "merged", d / "merged-again"
+    log = run(*args, "--steps=2", f"--val={fasta}", "--save-every=1", f"--save={state}",
+              f"--adapter-out={adapter}", f"--out={merged}")
+    assert "12800 trainable parameters" in log
+    weights = adapter / "adapter_model.safetensors"
+    names = read_header(weights)[0].keys() - {"__metadata__"}
+    expected = {f"base_model.model.esm.encoder.layer.{i}.attention.self.{q}.lora_{p}.weight"
+                for i in (4, 5) for q in ("query", "value") for p in ("A", "B")}
+    assert names == expected
+    assert read_header(state)[0].keys() - {"__metadata__"} == {p + k for p in ("", "adam.m.", "adam.v.") for k in names}
+    assert not any("adam" in k for k in read_header(merged)[0])
+    for key in read_header(base)[0].keys() - {"__metadata__"}:
+        changed = read_tensor(base, key) != read_tensor(merged, key)
+        assert changed == ("base_model.model." + key.replace(".weight", ".lora_A.weight") in names), key
+
+    # No FASTA or optimizer needed for merging. Only the factors change the export.
+    run("--model=esm2-8m", f"--weights={base}", f"--adapter={adapter}", "--steps=0", f"--out={again}")
+    assert filecmp.cmp(merged, again, shallow=False)
+    # Validation turns off dropout, including after training with a nonzero rate.
+    loss = r"^val step \d+ .*?loss (\S+)"
+    final = float(re.findall(loss, log, re.M)[-1])
+    for source in ([f"--weights={base}", f"--adapter={adapter}"], [f"--weights={merged}"]):
+        val = run(*common, *source, "--steps=0", f"--val={fasta}")
+        assert math.isclose(float(re.search(loss, val, re.M)[1]), final, rel_tol=2e-5)
+
+    # The restart supplies the rank, scale, dropout, target list and block count.
+    resumed = run(*common, f"--weights={base}", f"--resume={state}", "--steps=1")
+    assert "LoRA  rank 5  alpha 10  dropout 0.2  targets q,v" in resumed
+    uninterrupted = run(*args, "--steps=3", "--remat", "--lora-targets=v,q", f"--val={fasta}", "--eval-every=1")
+    for name in ("loss", "grad"):
+        assert math.isclose(field(resumed, name), field(uninterrupted, name, 3), rel_tol=3e-4)
+    plain = run(*common, f"--weights={base}", "--steps=1")
+    assert field(plain, "loss") == field(log, "loss")  # B starts at zero
+    no_drop = run(*args, "--steps=1", "--lora-dropout=0")
+    assert field(log, "grad") > 0 and not math.isclose(field(log, "grad"), field(no_drop, "grad"), rel_tol=1e-3)
+    run(*args, f"--resume={state}", "--lora-alpha=9", fail="settings")
+    run(*args, f"--resume={state}", f"--adapter={adapter}", fail="one of")
+    run(*common, f"--weights={base}", f"--resume={d / 'resume.safetensors'}", fail="LoRA restart")
+    run(*args, f"--weights={other}", f"--resume={state}", fail="base weights")
+    run(*common, f"--weights={other}", f"--adapter={adapter}", fail="base weights")
+    run(*common, f"--weights={base}", f"--adapter={adapter}", "--train-layers=1", fail="train-layers")
+    run(*common, "--init=random", "--lora-rank=2", fail="LoRA requires")
+    run(*args, "--lora-targets=gate", fail="lora-targets")
+    run(*args, "--lora-targets=q,q", fail="lora-targets")
+    run(*args, "--lora-rank=0", fail="LoRA rank")
+    run(*args, "--lora-dropout=1", fail="lora-dropout")
+    run(*args, "--train-layers=0", fail="train-layers")
+    run(*args, f"--adapter-out={adapter}", fail="already exists")
+    cfg = adapter / "adapter_config.json"
+    settings = json.loads(cfg.read_text())
+    # PEFT can name suffixes and list layer indices rather than use full module names.
+    cfg.write_text(json.dumps(dict(settings, target_modules=["query", "value"], layers_to_transform=[4, 5])))
+    cont = run(*common, f"--weights={base}", f"--adapter={adapter}", "--steps=1")
+    assert "12800 trainable parameters" in cont and field(cont, "grad") > 0
+    cfg.write_text(json.dumps(dict(settings, target_modules=["query"], layers_to_transform=[3, 5])))
+    run(*common, f"--weights={base}", f"--adapter={adapter}", fail="same targets")
+    cfg.write_text(json.dumps(dict(settings, use_dora=True)))
+    run(*common, f"--weights={base}", f"--adapter={adapter}", fail="use_dora")
+    print("PASS  LoRA, frozen base, dropout replay, adapter export, merge, compact restart and refusals")
 
 
 def smoke(d, fasta):
@@ -166,10 +232,11 @@ def smoke(d, fasta):
     run(*common, "--init=random", f"--out={d}/missing/model.safetensors", fail="output directory")
     run(*common, "--init=random", f"--out={d}/new", f"--save={d}/new", fail="different files")
     print("PASS  ESM2 training, replay, frozen prefix, sharded weights, save/resume and refusals")
+    adapters(d, common, trained, initial, fasta)
 
 
-def reference(d, fasta, model, weights, bf16=False):
-    """Use the first Adam moment to compare gradients of every masked-LM tensor."""
+def reference(d, fasta, model, weights, bf16=False, lora=False):
+    """Use the first Adam moment to compare gradients of every trained tensor."""
     # Keep an optional Transformers kernels installation from consulting the Hub.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["DISABLE_KERNEL_MAPPING"] = "1"
@@ -185,7 +252,29 @@ def reference(d, fasta, model, weights, bf16=False):
     rate, seed, limit = 0.35, 11, 257
     precision = "bf16" if bf16 else "fp32"
     ckpt = d / f"{model}-{precision}.safetensors"
-    log = run(f"--model={model}", f"--fasta={fasta}", f"--weights={weights}", "--steps=1",
+
+    def load():
+        return AutoModelForMaskedLM.from_pretrained(weights, local_files_only=True, attn_implementation="eager",
+                                                    dtype=torch.float32)
+
+    extra = []
+    if lora:
+        from peft import PeftModel
+        # Exercise both directions of the PEFT interchange. Start B away from zero
+        # to make the first gradients of A, including those of the earlier block, observable.
+        adapter = d / f"{model}-{precision}"
+        run(f"--model={model}", f"--weights={weights}", "--steps=0", "--train-layers=2", "--lora-rank=4",
+            "--lora-alpha=7", "--lora-targets=all", f"--adapter-out={adapter}")
+        net = PeftModel.from_pretrained(load(), adapter, is_trainable=True)
+        torch.manual_seed(7)
+        with torch.no_grad():
+            for name, p in net.named_parameters():
+                if "lora_B" in name:
+                    assert torch.count_nonzero(p) == 0
+                    p.normal_(std=0.02)
+        net.save_pretrained(str(adapter) + "-peft", save_embedding_layers=False)
+        extra = [f"--adapter={adapter}-peft"]
+    log = run(f"--model={model}", f"--fasta={fasta}", f"--weights={weights}", "--steps=1", *extra,
               f"--max-length={limit}", f"--batch={len(SEQ)}", f"--{precision}", f"--seed={seed}",
               f"--mask-rate={rate}", "--clip=0", "--lr=1e-5", f"--save={ckpt}")
     tokens = torch.ones((len(SEQ), limit + 2), dtype=torch.long, device="cuda")
@@ -214,15 +303,14 @@ def reference(d, fasta, model, weights, bf16=False):
         tokens[i, :len(ids)] = torch.tensor(ids, device="cuda")
     assert field(log, "targets") == (labels != -100).sum().item()
     torch.backends.cuda.matmul.allow_tf32 = False
-    net = AutoModelForMaskedLM.from_pretrained(weights, local_files_only=True, attn_implementation="eager",
-                                               dtype=torch.float32).cuda().train()
+    net = (net if lora else load()).cuda().train()
     loss = net(tokens, attention_mask=tokens.ne(1).long(), labels=labels).loss
     loss.backward()
     error = abs(loss.item() - field(log, "loss"))
     grad2, diff2 = 0, 0
     update_error = torch.zeros((), device="cuda")
     with safe_open(ckpt, framework="pt") as f:
-        if model.startswith("esm2-"):
+        if model.startswith("esm2-") and not lora:
             assert "esm.rotary_emb.inv_freq" in f.keys()
             for key in ("weight", "bias"):
                 name = "esm.contact_head.regression." + key
@@ -231,6 +319,9 @@ def reference(d, fasta, model, weights, bf16=False):
         for name, p in net.named_parameters():
             if p.grad is None:
                 continue
+            if lora:
+                assert "lora_" in name
+                name = name.replace(".default.weight", ".weight")
             written.remove(name)
             g = f.get_tensor("adam.m." + name).cuda() / (1 - np.float32(0.9).item())
             grad2 += p.grad.square().sum()
@@ -242,7 +333,9 @@ def reference(d, fasta, model, weights, bf16=False):
                 update_error = torch.maximum(update_error, (f.get_tensor(name).cuda() - expected).abs().max())
         assert not written, written
     rel = (diff2 / grad2).sqrt().item()
-    print(f"{model} {precision} against FP32 Transformers  loss {loss.item():.8g}  delta {error:.3g}  "
+    what = model + (" LoRA" if lora else "")
+    ref = "PEFT" if lora else "Transformers"
+    print(f"{what} {precision} against FP32 {ref}  loss {loss.item():.8g}  delta {error:.3g}  "
           f"gradient relative RMS {rel:.3g}  AdamW max error {update_error.item():.3g}")
     assert update_error.item() < 3e-6, log
     assert error < (0.03 if bf16 else 2e-4) and rel < (0.08 if bf16 else 0.003), log
@@ -256,7 +349,10 @@ if __name__ == "__main__":
     p.add_argument("--esmc", type=Path, help="local biohub/ESMC-300M directory")
     p.add_argument("--esm2", type=Path, help="local biohub/esm2_t6_8M_UR50D directory")
     p.add_argument("--bf16", action="store_true", help="also compare BF16 training with the FP32 reference")
+    p.add_argument("--peft", action="store_true", help="also compare LoRA adapters with PEFT on the supplied models")
     args = p.parse_args()
+    if args.peft and not (args.esm2 or args.esmc):
+        p.error("--peft needs --esm2 or --esmc")
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -265,6 +361,7 @@ if __name__ == "__main__":
         smoke(d, fasta)
         for model, weights in (("esm2-8m", args.esm2), ("esmc-300m", args.esmc)):
             if weights:
-                reference(d, fasta, model, weights)
-                if args.bf16:
-                    reference(d, fasta, model, weights, bf16=True)
+                for lora in ([False, True] if args.peft else [False]):
+                    reference(d, fasta, model, weights, lora=lora)
+                    if args.bf16:
+                        reference(d, fasta, model, weights, bf16=True, lora=lora)

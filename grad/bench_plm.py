@@ -1,4 +1,4 @@
-"""Time train-plm and Transformers on identical batches. See dev/grad.md for the A100 settings."""
+"""Time train-plm and Transformers or PEFT on identical batches. See dev/grad.md for the A100 settings."""
 import argparse
 import math
 import os
@@ -41,7 +41,11 @@ def reference(args):
         embedding, blocks = net.esm.embeddings, net.esm.encoder.layer
     else:
         embedding, blocks = net.esmc.embed_tokens, net.esmc.layers
-    if args.train_layers is not None and args.train_layers < len(blocks):
+    if args.lora_targets:
+        from peft import PeftModel
+        net = PeftModel.from_pretrained(net, Path(args.batches).with_name("adapter"),
+                                        is_trainable=True, local_files_only=True)
+    elif args.train_layers is not None and args.train_layers < len(blocks):
         embedding.requires_grad_(False)
         for block in blocks[:len(blocks) - args.train_layers]:
             block.requires_grad_(False)
@@ -84,11 +88,18 @@ def benchmark(args, tmp):
     subprocess.run(["c++", "-O2", "-std=c++17", Path(__file__).with_name("bench_plm_batches.cpp"),
                     "-o", batches], check=True)
     native = [args.binary.resolve(), "--bf16", f"--model={args.model}", f"--weights={args.weights}", f"--fasta={args.fasta}",
-              f"--batch={args.batch}", f"--max-length={args.max_length}", f"--steps={args.steps}", f"--lr={args.lr}"]
+              f"--batch={args.batch}", f"--max-length={args.max_length}", f"--lr={args.lr}"]
     if args.train_layers is not None:
         native.append(f"--train-layers={args.train_layers}")
+    if args.lora_targets:
+        # Initialise once so both implementations start from the same factors on every repeat.
+        adapter = Path(tmp) / "adapter"
+        subprocess.run([*native, "--steps=0", "--lora-rank=8", "--lora-alpha=16",
+                        f"--lora-targets={args.lora_targets}", f"--adapter-out={adapter}"], check=True)
+        native.append(f"--adapter={adapter}")
+    native.append(f"--steps={args.steps}")
     other = [sys.executable, __file__, *sys.argv[1:], f"--batches={batches}"]
-    commands = [("train-plm", native), ("Transformers", other)]
+    commands = [("train-plm", native), ("PEFT" if args.lora_targets else "Transformers", other)]
     runs = {name: [] for name, _ in commands}
     for i in range(args.repeats):
         # Fresh processes. Alternate which runs first.
@@ -116,13 +127,16 @@ if __name__ == "__main__":
     p.add_argument("--weights", required=True, type=Path, help="local Transformers model directory")
     p.add_argument("--fasta", required=True, type=Path)
     p.add_argument("--train-layers", type=int)
+    p.add_argument("--lora-targets", help="compare rank 8, alpha 16 adapters, e.g. q,v or all")
     p.add_argument("--max-length", type=int, default=256)
-    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--lr", type=float, help="default 3e-4 for LoRA, 1e-5 otherwise")
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--steps", type=int, default=32)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--batches", help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.lr is None:
+        args.lr = 3e-4 if args.lora_targets else 1e-5
     if min(args.batch, args.max_length, args.steps, args.repeats) < 1:
         p.error("batch, max-length, steps and repeats must be positive")
     if args.train_layers is not None and args.train_layers < 0:
