@@ -566,6 +566,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
 inline int clampBin(double v, int K) {
+  if (K <= 0) return -1;
   if (!(v >= 0.0)) return 0;
   const double f = std::floor(v);
   return f >= K - 1 ? K - 1 : (int)f;

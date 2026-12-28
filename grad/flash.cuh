@@ -10,7 +10,9 @@
 // product is three of them - the operands split into a tf32 head and a tf32 tail, hi*hi + hi*lo + lo*hi - which is
 // float32's accuracy (the dropped lo*lo is 2^-22 of the product) at well past the SIMT throughput.
 #pragma once
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace grad {
@@ -1649,16 +1651,34 @@ namespace flash {
 // tc: on a B200 (a binary with sm_100a code) gridFwdTc's tcgen05 form instead, at head dim 32 - off by default until it
 // is the faster: 1.82 ms a call at 768 tokens against gridFwdBf's 1.50 (its tile's chain - S, its softmax, P, O - runs
 // in turn; the overlap is what is left), the same outputs to a bf16 rounding (test_tc5_attn)
-// whether the running device is sm_80+ (Ampere or newer, required for mma.sync tf32/bf16 and cp.async)
+// whether this binary carries sm_80+ code for the current device: graph-safe metadata check (no stream-0 work)
+__global__ void sm80ProbeK(int* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ uint32_t s[4];
+  s[threadIdx.x & 3] = threadIdx.x;
+  __syncthreads();
+  if (out) *out = (int)s[(threadIdx.x + 1) & 3];
+#else
+  (void)out;
+#endif
+}
+// whether both the running device and compiled binary support sm_80+ (Ampere or newer, required for mma.sync tf32/bf16 and cp.async)
 inline bool sm80() {
-  static int cc[64] = {};
-  int d = 0;
-  GK(cudaGetDevice(&d));
-  if (d >= 0 && d < 64 && cc[d]) return cc[d] >= 8;
-  int m = 0;
-  GK(cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d));
-  if (d >= 0 && d < 64) cc[d] = m;
-  return m >= 8;
+  static std::mutex mu;
+  static std::array<int8_t, 64> cache{};   // 0: uninit, 1: ok, -1: unavailable
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return false; }
+  std::lock_guard<std::mutex> hold(mu);
+  if (dev < (int)cache.size() && cache[dev] != 0) return cache[dev] > 0;
+  int major = 0;
+  cudaFuncAttributes fa{};
+  const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  major >= 8 &&
+                  cudaFuncGetAttributes(&fa, sm80ProbeK) == cudaSuccess &&
+                  fa.binaryVersion >= 80 && fa.sharedSizeBytes > 0;
+  if (!ok) cudaGetLastError();
+  if (dev < (int)cache.size()) cache[dev] = ok ? 1 : -1;
+  return ok;
 }
 inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const __nv_bfloat16* k, int ldk,
                           const __nv_bfloat16* v, int ldv, __nv_bfloat16* o, int ldo, float* lse,

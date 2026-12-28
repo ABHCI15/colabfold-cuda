@@ -875,7 +875,7 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
   Sdpa ad = a;
   size_t bext[2] = {0, 0};
 #ifndef GRAD_F64
-  if (DETERMINISTIC)
+  if (DETERMINISTIC || a.deterministic)
     for (int j = 0; j < 2; ++j)
       if (a.bias[j].grad) {
         bext[j] = flash::biasExtent(a, j);
