@@ -2468,6 +2468,14 @@ static int foldMain(int argc, char** argv) {
         GRID_JOIN = {};
         GRID_Q8 = {};
         fl90::GATE_OUT = {};
+        // Packed attention inputs normally live from their writer to the next reader.
+        // A failed job can skip that reader, then unload its weights and buffers.
+        fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr;
+        fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr;
+        fl90::Q_PACKED = false; fl90::Q_BYTES = false;
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        pair_mla::endBlock();  // Templates and MSA can run before the next beginBlock.
+#endif
 #if LF_GATE_OUT_SM12
         go12::GATE_OUT12 = {};
 #endif

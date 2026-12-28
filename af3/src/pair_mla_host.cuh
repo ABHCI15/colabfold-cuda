@@ -107,6 +107,8 @@ inline bool canRun(bool pair16, int n, int C, bool hasMask, bool hasRawBias, boo
   if (!pair16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded) return false;
   if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (!MODEL_ON || ccOf() != 89 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return false;
+  // fp8Attn() can be false in a mixed 8-bit run (CUDA before 12.8 or LF_FP8_ATTN=0).
+  if (!LF_PAIR_MLA_FP8 && !proc().noFp8) return false;
   const bool f8 = fp8Attn();
   if (f8) {
     if (!LF_PAIR_MLA_FP8 || !LF_GRID_VT16 || n < MIN_L8) return false;
