@@ -85,6 +85,11 @@ def main(argv=None):
         "subset": os.path.abspath(args.subset),
     }
     run_json = os.path.join(args.run, "run.json")
+    with open(args.subset) as f:      # (every target asked for, folded or not: the FoldBench kit's compare.py needs it)
+        run_meta["targets"] = list(dict.fromkeys(f.read().split()))
+    if os.path.exists(run_json):      # (the smoke list first, then all)
+        with open(run_json, encoding="utf-8") as f:
+            run_meta["targets"] = list(dict.fromkeys(json.load(f).get("targets", []) + run_meta["targets"]))
     with open(run_json + ".part", "w", encoding="utf-8") as f:
         json.dump(run_meta, f, indent=1)
     os.replace(run_json + ".part", run_json)
