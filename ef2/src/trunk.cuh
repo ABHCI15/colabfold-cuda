@@ -1198,10 +1198,12 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
     }
     return;
   }
-  if (t >= rows * C) return;
-  float v = a[t % C] * z[t] + y[t];
-  z[t] = v;
-  if (z16Out) z16Out[t] = __float2bfloat16(v);
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    float v = a[i % (size_t)C] * z[i] + y[i];
+    z[i] = v;
+    if (z16Out) z16Out[i] = __float2bfloat16(v);
+  }
 }
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
 template <class TI>
@@ -1259,7 +1261,8 @@ __global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restri
     }
     return;
   }
-  if (i < n) out[i] = __float2bfloat16(in[i]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = i; idx < n; idx += stride) out[idx] = __float2bfloat16(in[idx]);
 }
 __global__ void ef2FromBf16K(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1273,7 +1276,8 @@ __global__ void ef2FromBf16K(const __nv_bfloat16* __restrict__ in, float* __rest
     }
     return;
   }
-  if (i < n) out[i] = __bfloat162float(in[i]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = i; idx < n; idx += stride) out[idx] = __bfloat162float(in[idx]);
 }
 __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restrict__ x, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1288,7 +1292,8 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
     }
     return;
   }
-  if (i < n) y[i] += __bfloat162float(x[i]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = i; idx < n; idx += stride) y[idx] += __bfloat162float(x[idx]);
 }
 // Whether the room takes the f32 pair `times` over (shortPair's own measure of the room, at another multiple)
 inline bool pairFitsTimes(size_t pairs, int C, double times) {

@@ -177,7 +177,8 @@ __global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, 
     }
     return;
   }
-  if (t < rows * C) x[t] *= m[(t / C) % period];
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) x[i] *= m[(i / (size_t)C) % period];
 }
 __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -189,7 +190,8 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
     }
     return;
   }
-  if (i < n) y[i] = x[i] > 0 ? x[i] : 0;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = i; idx < n; idx += stride) y[idx] = x[idx] > 0 ? x[idx] : 0;
 }
 template <bool SIGM = false>
 __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
@@ -207,10 +209,11 @@ __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b,
     }
     return;
   }
-  if (i < rows * C) {
-    float r = y[i] + __ldg(b + i % C);
-    if constexpr (SIGM) r = sigm(r);
-    y[i] = r;
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = i; idx < n; idx += stride) {
+    float r = y[idx] + __ldg(b + idx % (size_t)C);
+    if constexpr (SIGM) { r = sigm(r); }
+    y[idx] = r;
   }
 }
 

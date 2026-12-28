@@ -17,9 +17,11 @@ __global__ void scatterRowsK(const float* __restrict__ rows, const int* __restri
                                               : __ldg(reinterpret_cast<const float4*>(rows + (size_t)r * C) + c);
     return;
   }
-  if (t >= (size_t)T * C) return;
-  int token = (int)(t / C), c = (int)(t % C), r = tokenToRow[token];
-  out[t] = r < 0 ? zero[c] : rows[(size_t)r * C + c];
+  const size_t n = (size_t)T * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    int token = (int)(i / (size_t)C), c = (int)(i % (size_t)C), r = tokenToRow[token];
+    out[i] = r < 0 ? zero[c] : rows[(size_t)r * C + c];
+  }
 }
 __global__ void pairJoinK(const float* __restrict__ s, float* __restrict__ out, int T, int i0, int bi, int C) {   // [bi*T, 2C]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -46,11 +48,13 @@ __global__ void pairJoinK(const float* __restrict__ s, float* __restrict__ out, 
     dst[c4 + c] = make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
     return;
   }
-  if (t >= (size_t)bi * T * C) return;
-  int c = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / T), j = (int)(ij % T);
-  float a = s[(size_t)i * C + c], b = s[(size_t)j * C + c];
-  out[ij * 2 * C + c] = a * b;
-  out[ij * 2 * C + C + c] = a - b;
+  const size_t n = (size_t)bi * T * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = t; idx < n; idx += stride) {
+    int c = (int)(idx % (size_t)C); size_t ij = idx / (size_t)C; int i = i0 + (int)(ij / (size_t)T), j = (int)(ij % (size_t)T);
+    float a = s[(size_t)i * C + c], b = s[(size_t)j * C + c];
+    out[ij * 2 * C + c] = a * b;
+    out[ij * 2 * C + C + c] = a - b;
+  }
 }
 __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -64,7 +68,8 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
     reinterpret_cast<float4*>(y)[t] = make_float4(geluF(yv.x + bv.x), geluF(yv.y + bv.y), geluF(yv.z + bv.z), geluF(yv.w + bv.w));
     return;
   }
-  if (t < rows * C) y[t] = geluF(y[t] + b[t % C]);
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) y[i] = geluF(y[i] + b[i % (size_t)C]);
 }
 
 // the language model's pair term for pair rows [i0, i0 + b) (i of [T, T, pair]), from the per-token states
