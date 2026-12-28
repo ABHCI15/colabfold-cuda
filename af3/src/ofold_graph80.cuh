@@ -709,8 +709,8 @@ struct FoldGuardV2 {
 
 // ---------------------------------------------------------------- 4. Zero-Sync MSA Pre-Staging & Dedicated MsaWork
 
-// Pre-stages all recycle passes' MSA rows into a single contiguous device slab (or a 2-slot ring
-// when total bytes exceed 256 MB). Eliminates per-recycle D2H tokGroup copy, cudaMalloc,
+// Pre-stage all passes when they fit, otherwise use two slots or one on a tight device.
+// This eliminates the per-recycle D2H tokGroup copy, cudaMalloc,
 // synchronous H2D copies, cudaStreamSynchronize, and cudaFree between trunk passes.
 struct MsaStagingV2 {
   static constexpr size_t PRELOAD_CAP_BYTES = (size_t)256 << 20;
@@ -730,6 +730,7 @@ struct MsaStagingV2 {
   std::vector<float> ringVal[2];
   MsaPass ringPass[2] = {};
   cudaEvent_t ringDone[2] = {nullptr, nullptr};
+  size_t ringSlots = 1;
 
   static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -763,14 +764,17 @@ struct MsaStagingV2 {
     const size_t bVal = align256(totalElems * sizeof(float));
     const size_t totalBytes = bTok + bDel + bGrp + bVal;
 
-    if (totalBytes <= PRELOAD_CAP_BYTES) {
+    const size_t sb = align256((size_t)maxS * (size_t)T * sizeof(int));
+    const size_t slotBytes = sb * 4;
+    if (totalBytes <= PRELOAD_CAP_BYTES)
+      devSlab = allocDevV2<uint8_t>(totalBytes, "ofold msa staging", totalBytes > slotBytes);
+    if (devSlab) {
       preloadedAll = true;
       hTok.resize(totalElems);
       hDel.resize(totalElems);
       hGrp.resize(totalElems);
       hVal.resize(totalElems);
       passes.resize(rows.size());
-      devSlab = allocDevV2<uint8_t>(totalBytes, "ofold msa staging");
       uint8_t* base = static_cast<uint8_t*>(devSlab);
       int* dTok = reinterpret_cast<int*>(base);
       int* dDel = reinterpret_cast<int*>(base + bTok);
@@ -801,12 +805,12 @@ struct MsaStagingV2 {
       CK(cudaMemcpyAsync(dVal, hVal.data(), totalElems * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     } else {
       preloadedAll = false;
-      const size_t slotElems = (size_t)maxS * (size_t)T;
-      const size_t sb = align256(slotElems * sizeof(int));
-      const size_t slotBytes = sb * 4;
-      devSlab = allocDevV2<uint8_t>(slotBytes * 2, "ofold msa ring");
+      if (rows.size() > 1 && (totalBytes > PRELOAD_CAP_BYTES || totalBytes > slotBytes * 2))
+        devSlab = allocDevV2<uint8_t>(slotBytes * 2, "ofold msa ring", true);
+      ringSlots = devSlab ? 2u : 1u;
+      if (!devSlab) devSlab = allocDevV2<uint8_t>(slotBytes, "ofold msa slot");
       uint8_t* base = static_cast<uint8_t*>(devSlab);
-      for (int k = 0; k < 2; ++k) {
+      for (size_t k = 0; k < ringSlots; ++k) {
         uint8_t* sbBase = base + (size_t)k * slotBytes;
         ringPass[k].tok = reinterpret_cast<int*>(sbBase);
         ringPass[k].del = reinterpret_cast<int*>(sbBase + sb);
@@ -820,8 +824,8 @@ struct MsaStagingV2 {
   template <class HostT>
   MsaPass preparePass(size_t p, const HostT& h, const std::vector<int>& passRows) {
     if (preloadedAll) return passes[p];
-    const int slot = (int)(p & 1u);
-    if (p >= 2) CK(cudaEventSynchronize(ringDone[slot]));
+    const size_t slot = p % ringSlots;
+    if (p >= ringSlots) CK(cudaEventSynchronize(ringDone[slot]));
     const int S = (int)passRows.size();
     const size_t n = (size_t)S * (size_t)T;
     ringTok[slot].resize(n);
@@ -845,7 +849,7 @@ struct MsaStagingV2 {
   }
 
   void markPassQueued(size_t p) {
-    if (!preloadedAll) CK(cudaEventRecord(ringDone[p & 1u], STREAM));
+    if (!preloadedAll) CK(cudaEventRecord(ringDone[p % ringSlots], STREAM));
   }
 
   void release(bool quiet = false) {
