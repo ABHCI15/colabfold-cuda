@@ -104,6 +104,11 @@ template <class PT> __device__ __forceinline__ float4 pairLd4(const float* p, si
     return make_float4(a.x, a.y, b.x, b.y);
   }
 }
+// The larger magnitude by its bits: the same as fmaxf for numbers, and a NaN stays (fmaxf drops it).
+__device__ __forceinline__ float absMax(float a, float b) {
+  const uint32_t x = __float_as_uint(a) & 0x7fffffffu, y = __float_as_uint(b) & 0x7fffffffu;
+  return __uint_as_float(x > y ? x : y);
+}
 // Add one exponent unit in each halfword. Only an all-ones exponent
 // reaches the sign bit, and neither sum can carry into the other half.
 __device__ __forceinline__ bool packedBad(uint2 v) {
@@ -162,11 +167,11 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
         const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
         const float y0 = d0 * rstd * sc[0] + of[0], y1 = d1 * rstd * sc[1] + of[1];
         const float y2 = d2 * rstd * sc[2] + of[2], y3 = d3 * rstd * sc[3] + of[3];
-        badLn |= !(isfinite(y0) && isfinite(y1) && isfinite(y2) && isfinite(y3));
-        float m = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-        m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
-        m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
-        m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
+        float m = absMax(absMax(y0, y1), absMax(y2, y3));
+        m = absMax(m, __shfl_xor_sync(~0u, m, 1));
+        m = absMax(m, __shfl_xor_sync(~0u, m, 2));
+        m = absMax(m, __shfl_xor_sync(~0u, m, 4));
+        badLn |= !isfinite(m);
         code = ue8m0Of(m);
         const float inv = ue8m0Inv(code);
         q = e4x4(y0 * inv, y1 * inv, y2 * inv, y3 * inv);
@@ -210,7 +215,6 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
     const uint32_t* s1a = reinterpret_cast<const uint32_t*>(Sp + OFF_S1A) + g * 4;
     const uint32_t* s1b = reinterpret_cast<const uint32_t*>(Sp + OFF_S1B) + g * 4;
     float hh[4][4];
-    bool badLo = false, badHi = false;
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       float ha[4] = {0.f, 0.f, 0.f, 0.f}, hb[4] = {0.f, 0.f, 0.f, 0.f};
@@ -230,19 +234,16 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
       }
 #pragma unroll
       for (int e = 0; e < 4; ++e) { const float v = ha[e]; hh[nt][e] = v * sigmT(v) * hb[e]; }
-      badLo |= !(isfinite(hh[nt][0]) && isfinite(hh[nt][1]));
-      badHi |= !(isfinite(hh[nt][2]) && isfinite(hh[nt][3]));
     }
-    const bool badH = (row0 + g < rows && badLo) || (row0 + g + 8 < rows && badHi);
-    if (__any_sync(~0u, badH) && lane == 0 && ovf) atomicExch(ovf, 1u);
     float mlo = 0.f, mhi = 0.f;
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
-      mlo = fmaxf(mlo, fmaxf(fabsf(hh[nt][0]), fabsf(hh[nt][1])));
-      mhi = fmaxf(mhi, fmaxf(fabsf(hh[nt][2]), fabsf(hh[nt][3])));
+      mlo = absMax(mlo, absMax(hh[nt][0], hh[nt][1]));
+      mhi = absMax(mhi, absMax(hh[nt][2], hh[nt][3]));
     }
-    mlo = fmaxf(mlo, __shfl_xor_sync(~0u, mlo, 1)); mlo = fmaxf(mlo, __shfl_xor_sync(~0u, mlo, 2));
-    mhi = fmaxf(mhi, __shfl_xor_sync(~0u, mhi, 1)); mhi = fmaxf(mhi, __shfl_xor_sync(~0u, mhi, 2));
+    mlo = absMax(mlo, __shfl_xor_sync(~0u, mlo, 1)); mlo = absMax(mlo, __shfl_xor_sync(~0u, mlo, 2));
+    mhi = absMax(mhi, __shfl_xor_sync(~0u, mhi, 1)); mhi = absMax(mhi, __shfl_xor_sync(~0u, mhi, 2));
+    if (__any_sync(~0u, !(isfinite(mlo) && isfinite(mhi))) && lane == 0 && ovf) atomicExch(ovf, 1u);
     const uint32_t clo = ue8m0Of(mlo), chi = ue8m0Of(mhi);
     const float ilo = ue8m0Inv(clo), ihi = ue8m0Inv(chi);
     uint32_t pa[4];
