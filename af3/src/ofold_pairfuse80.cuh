@@ -1797,12 +1797,13 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
     } else {
       if (r >= rows) break;
     }
-    const uint4* __restrict__ zr = reinterpret_cast<const uint4*>(z + r * 512u);
+    // The CTA updated z before the barrier. Use a regular load for these rows.
+    uint4* zr = reinterpret_cast<uint4*>(z + r * 512u);
     float v[16];
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-      unpackBf16x8(__ldg(zr + k * 32 + lane), v + k * 8);
+      unpackBf16x8(zr[k * 32 + lane], v + k * 8);
       const float* vs = v + k * 8;
       sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
     }
@@ -2013,12 +2014,13 @@ triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* _
     const int i = b0 + da;
     const size_t xEndRow = (size_t)j * (size_t)T + (size_t)i;
 
-    const uint4* __restrict__ zr = reinterpret_cast<const uint4*>(z + (zRowBase + q) * 512u);
+    // The CTA updated z before the barrier. Use a regular load for these rows.
+    uint4* zr = reinterpret_cast<uint4*>(z + (zRowBase + q) * 512u);
     float v[16];
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-      unpackBf16x8(__ldg(zr + k * 32 + lane), v + k * 8);
+      unpackBf16x8(zr[k * 32 + lane], v + k * 8);
       const float* vs = v + k * 8;
       sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
     }
@@ -2266,12 +2268,13 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
         continue;
       }
     }
-    const uint4* __restrict__ zr = reinterpret_cast<const uint4*>(z + rowIdx * 512u);
+    // The CTA updated z before the barrier. Use a regular load for these rows.
+    uint4* zr = reinterpret_cast<uint4*>(z + rowIdx * 512u);
     float v[16];
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-      unpackBf16x8(__ldg(zr + k * 32 + lane), v + k * 8);
+      unpackBf16x8(zr[k * 32 + lane], v + k * 8);
       const float* vs = v + k * 8;
       sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
     }
