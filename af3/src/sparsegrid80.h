@@ -52,6 +52,15 @@
 #ifndef LF_SPARSE_GRID80_ANISO
 #define LF_SPARSE_GRID80_ANISO 0
 #endif
+#ifndef LF_SPARSE_GRID80_QB16
+#define LF_SPARSE_GRID80_QB16 0
+#endif
+#ifndef LF_SPARSE_GRID80_QB16_RB
+#define LF_SPARSE_GRID80_QB16_RB 4
+#endif
+#ifndef LF_SPARSE_GRID80_QB16_K
+#define LF_SPARSE_GRID80_QB16_K 64
+#endif
 #ifndef LF_SPARSE_GRID80_ANISO_STRIDE
 #define LF_SPARSE_GRID80_ANISO_STRIDE 1
 #endif
@@ -110,6 +119,17 @@
 #include <cuda_runtime.h>
 
 namespace sparsegrid80 {
+#if LF_SPARSE_GRID80_QB16
+constexpr int QB = 16;
+constexpr int BK = 8;
+constexpr int RB = LF_SPARSE_GRID80_QB16_RB;
+constexpr int HEADS = 4;
+constexpr int D_HEAD = 32;
+constexpr int MAX_NK_BLK = 512;  // supports up to N = 4096 tokens
+constexpr int K_KEEP = LF_SPARSE_GRID80_QB16_K;
+constexpr int NK_KEEP = K_KEEP / BK;
+constexpr size_t SMEM_BYTES = 8192;
+#else
 constexpr int QB = 32;
 constexpr int BK = 8;
 constexpr int RB = 8;
@@ -119,6 +139,7 @@ constexpr int MAX_NK_BLK = 512;  // supports up to N = 4096 tokens
 constexpr int K_KEEP = LF_SPARSE_GRID80_K;
 constexpr int NK_KEEP = K_KEEP / BK;
 constexpr size_t SMEM_BYTES = 8192;
+#endif
 constexpr int WIDE_K_KEEP = LF_SPARSE_GRID80_WIDE_K;
 constexpr int WIDE_NK_KEEP = WIDE_K_KEEP / BK;
 constexpr int WIDE_K_LONG = LF_SPARSE_GRID80_WIDE_K_LONG;
@@ -207,7 +228,17 @@ inline MetaLayout layout(int n, size_t rows) {
   const size_t nkBlk = (size_t)(n + BK - 1) / BK;
   MetaLayout m{};
   size_t cur = 0;
-#if LF_SPARSE_GRID80_ANISO
+#if LF_SPARSE_GRID80_QB16
+  // Evolved QB=16, BK=8 direct-bias path: FP16 32-dim Q/K means + float max-radii + b_lse only (0 PairBias_sel!).
+  m.offQblk  = cur; cur = align16(cur + G * HEADS * nqBlk * D_HEAD * sizeof(half));
+  m.offQrad  = cur; cur = align16(cur + G * HEADS * nqBlk * sizeof(float));
+  m.offKblk  = cur; cur = align16(cur + G * HEADS * nkBlk * D_HEAD * sizeof(half));
+  m.offKrad  = cur; cur = align16(cur + G * HEADS * nkBlk * sizeof(float));
+  m.offBlse  = cur; cur = align16(cur + (size_t)HEADS * nqBlk * nkBlk * sizeof(float));
+  m.offBmean = cur;
+  m.offBpm   = cur;
+  m.offBidx  = cur; cur = align16(cur + G * HEADS * nqBlk * NK_KEEP * sizeof(int32_t));
+#elif LF_SPARSE_GRID80_ANISO
   // FP16-packed 64-dim [mean[32], std[32]] = 128 B/blk (same footprint as 32 floats; drops q_rad, k_rad, b_pm!)
   m.offQblk  = cur; cur = align16(cur + G * HEADS * nqBlk * (2 * D_HEAD) * sizeof(half));
   m.offQrad  = cur;
@@ -256,7 +287,7 @@ inline MetaLayout layoutWide(int n, size_t rows, int heads) { return layoutWideF
 inline size_t metaBytesWide(int n, size_t rows, int heads) { return layoutWide(n, rows, heads).totalBytes; }
 
 inline size_t biasSelElements(int n, size_t rows) {
-#if LF_SPARSE_GRID80_ANISO
+#if LF_SPARSE_GRID80_ANISO || LF_SPARSE_GRID80_QB16
   (void)n; (void)rows;
   return 0;
 #else
