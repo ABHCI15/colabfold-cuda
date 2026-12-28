@@ -4119,6 +4119,10 @@ inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 #endif
 // ...its Q and K weights rotated head by head by a fixed orthogonal matrix, so every code of a row carries a 48th of every channel: the
 // products q . k are the same, their rounding errors average (WARP #863h). 0: as the model has them
+// (...and its operands straight from one projection that writes bytes, the gate among them: qkvw8.cuh. =0: qkvAllE8's, an f16 gate)
+#ifndef LF_TOKW8_QKV
+#define LF_TOKW8_QKV 1
+#endif
 #ifndef LF_TOKW8_HAD
 #define LF_TOKW8_HAD 1
 #endif
@@ -5517,6 +5521,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool useTokQk8 = tokW8 || std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
     uint8_t* vtBlk = nullptr;
     uint8_t* qk8Buf = nullptr;
+    uint8_t* g8Buf = nullptr;
     const float vtBlkScale = useTokPv8t ? exp2f(8.f - (float)vt8K) : 0.f;
     if (qkvAllE8) {
       if constexpr (std::is_same_v<T, half>) {
@@ -5524,7 +5529,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                                                   {B + ".vProjection", Wd, false}})
                                  : tokW8 && LF_TOKW8_HAD ? qkvgWeightHad(B, C, Wd) : qkvgWeight(B, C, Wd, false);
         const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
-        struct QkvAllE8Entry { uint8_t *w8 = nullptr, *w8p = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; float* scVtQk8 = nullptr; float* qBiasSc = nullptr; };
+        struct QkvAllE8Entry { uint8_t *w8 = nullptr, *w8p = nullptr, *w8m = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; float* scVtQk8 = nullptr; float* qBiasSc = nullptr; };
         static LF_TLS std::map<const half*, QkvAllE8Entry> qkvAllW8;
         static LF_TLS const bool hookA = (FORGET_HOOKS.push_back([] {
           for (auto& [k, v] : qkvAllW8) {
@@ -5541,7 +5546,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const half* km = ptc::kMajor(wPtr, C, NQ);
         auto& w8 = qkvAllW8[wPtr];
         const bool zy8q = !vtBlk && !useTokPv8t && dgemm90::zy8QkvTakes((int)grows, C, NQ, at(qkvg, NQ));
-        if (zy8q ? !w8.w8p : !w8.w8) {
+        // (tokw8's projection reads Q's, K's and the gate's rows in zy8's order, V's as they are)
+        const bool bytesQ = tokW8 && LF_TOKW8_QKV && NQ == 3072 && C == 768 && Wd == 768 && heads == 16;
+        if (bytesQ && !w8.w8m) {
+          w8.w8m = tri90_wpool8((size_t)NQ * C);
+          if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
+          uint8_t* plain = scratch<uint8_t>("dt.qkvW8", (size_t)NQ * C);
+          dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C);
+          rowsPerm8K<<<(unsigned)(((size_t)2 * Wd * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain, w8.w8m, C, 2 * Wd);
+          CK(cudaMemcpyAsync(w8.w8m + (size_t)2 * Wd * C, plain + (size_t)2 * Wd * C, (size_t)Wd * C, cudaMemcpyDeviceToDevice, STREAM));
+          rowsPerm8K<<<(unsigned)(((size_t)Wd * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain + (size_t)3 * Wd * C, w8.w8m + (size_t)3 * Wd * C, C, Wd);
+          pdlMarkPack();
+        }
+        if (!bytesQ && (zy8q ? !w8.w8p : !w8.w8)) {
           uint8_t*& to = zy8q ? w8.w8p : w8.w8;
           to = tri90_wpool8((size_t)NQ * C);
           if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
@@ -5592,6 +5609,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dualDone && !x16) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
         e8Sat(x16 ? "denoiser: QKV All-E8 AdaLN (x16)" : "denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
         const float* useWSc = useTokQk8 ? w8.scVtQk8 : (useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc));
+        if (bytesQ) {
+          g8Buf = scratch<uint8_t>("dt.g8", prows * Wd);
+          zeroOnce(g8Buf, prows * Wd);
+          dgemm90::tu_launchQkvBytes(x8, w8.w8m, xSc, useWSc, w8.qBiasSc, qk8Buf, vtBlk, g8Buf, n, NS, tri90::smCount(), STREAM, pdlUse());
+        } else
         if (zy8q) dgemm90::runZy8Qkv(x8, w8.w8p, x16 ? nullptr : xSc, useWSc, at(qkvg, NQ), (int)grows);
         else
         dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0, qk8Buf, useTokQk8 ? w8.qBiasSc : nullptr);
@@ -5834,7 +5856,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         zeroOnce(o8, prows * Wd);
         tokw8::Job j{};
         j.qkvg = qkvg; j.qk8 = qk8Buf; j.vt8 = vtBlk; j.bias8 = tc.biasW8[b]; j.stride8 = tc.strideW8;
-        j.out = o8; j.n = n; j.e8 = 2.f; j.vtScale = vtBlkScale; j.biasPre = qkvEarly; j.pvOvf = fl90::pvOvfDev();
+        j.out = o8; j.n = n; j.e8 = 2.f; j.vtScale = vtBlkScale; j.biasPre = qkvEarly; j.pvOvf = fl90::pvOvfDev(); j.g8 = g8Buf;
         fl90::PV_HACC_USED = true;
         tokw8::launch(j, tri90::smCount(), STREAM, pdlUse());
       } else if (useO8) {

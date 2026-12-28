@@ -17,6 +17,7 @@ struct Job {
   const uint8_t* vt8;          // [5 x 16][n / 64][3072] e4m3 V^T
   const uint8_t* bias8; int stride8;
   uint8_t* out; int n; float e8, vtScale; bool biasPre; unsigned* pvOvf;
+  const uint8_t* g8 = nullptr;  // [5][n][768] round(255 sigmoid(gate)); null: the gate is read from qkvg
 };
 // (tokens: the query tiles each of the three kernels has a plan for)
 inline bool takesTokens(int n, int sms) {
@@ -1834,6 +1835,7 @@ void launch(const Job& j, int sms, cudaStream_t stream, bool usePdl) {
   p.mq32 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.qk8, { 2048, un, rows }, { 2048, un * 2048 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
   p.mb   = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.bias8, { s8, un, heads }, { s8, un * s8 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
   p.mg   = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, j.qkvg, { pitch, un, rows }, { pitch * 2, un * pitch * 2 }, { D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2);
+  if (j.g8) { p.mg = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.g8, { W, un, rows }, { W, un * W }, { D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2); p.g8 = 1; }
   p.mvt  = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.vt8, { 128, nT * 24, rows * heads }, { 128, nT * VT_RAW }, { 128, 24, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2);
   p.out = reinterpret_cast<half*>(j.out); p.outRowStride = (size_t)n * W; p.outPosStride = W;
   p.n = n; p.heads = heads; p.rows = rows; p.e8 = j.e8; p.vtScale = j.vtScale; p.pv8Shift = 9.f;
