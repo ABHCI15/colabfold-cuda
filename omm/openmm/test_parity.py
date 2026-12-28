@@ -45,7 +45,7 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
     rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
     if control:
         Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
-        frel = max(2 * ctl, 3e-5); ediff = worsen(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
+        frel = max(2 * ctl, 3e-5); ediff = max(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
     report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
 

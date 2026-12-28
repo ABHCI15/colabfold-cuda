@@ -727,7 +727,7 @@ inline bool active() {
 #else
   const bool pvSafe = false;
 #endif
-  const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
+  const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
   if (!pvSafe || !(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for

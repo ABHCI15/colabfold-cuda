@@ -28,6 +28,7 @@
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
+#include "ofold.cuh"      // OFold: its own network (--family=ofold)
 
 // --samples, --seed and --seeds: read strictly, as every port reads them (cpp/featurise/run_flags.h)
 using lf::samplesFlag;
@@ -174,6 +175,7 @@ static void applyNativeSampler(const std::string& family, bool setUpdate, bool s
 
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb]\n"); return 1; }
+  for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--family=ofold")) return ofo::ofoldMain(argc, argv);
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -474,6 +476,10 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
     DIFF_E8_ADA_MODEL = m == "protenix2";
+    DIFF_I8_ADA_APPROX = m == "boltz2";
+#if LF_DIFFGLU80_SLAB_SM80
+    diffglu80::setSlabModel(m);
+#endif
   }
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (haveWeights && fast) diff_ada_fp8::prepareModel();
@@ -481,16 +487,19 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80
   if (haveWeights && fast) grid16_80::prepareModel();
 #endif
+#if LF_DIFFGLU80_SLAB_SM80
+  if (haveWeights && fast) diffglu80::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80 || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80
     CK(cudaStreamSynchronize(STREAM));
 #endif
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80 || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80
     used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
 #endif
     return used;
@@ -542,6 +551,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80
     if (fast) grid16_80::prepareModel();
 #endif
+#if LF_DIFFGLU80_SLAB_SM80
+    if (fast) diffglu80::prepareModel();
+#endif
     startedAfresh = true;
   };
   auto runInput = [&](size_t which) -> int {
@@ -588,6 +600,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GRIDIN16_80
     grid16_80::prepareModel();
+#endif
+#if LF_DIFFGLU80_SLAB_SM80
+    diffglu80::prepareModel();
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
@@ -665,6 +680,8 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
+    tokw8::MODEL_ON = m == "openbind0" || m == "protenix2" || m == "mol1" || m == "opendde";
+    if (tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a capture)
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
@@ -684,6 +701,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
+    pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
     pairfuse80_i8::warm();      // (prime ptxReady & smemAttr outside any capture: cold process and graph capture see identical state)
     grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "protenix2" || m == "mol1" || m == "opendde_v2";
@@ -700,6 +718,13 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
+#if LF_SPARSE_GRID80_WIDE_SM80
+    sparsegrid80::WIDE_ON = lfmath::allowApprox() &&
+        (m == "openbind0" || m == "boltz2" || m == "rosettafold3" ||
+         m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2") &&
+        sparsegrid80::wideReady();
+    if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
+#endif
 #endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
@@ -2351,18 +2376,39 @@ static int foldMain(int argc, char** argv) {
       CK(cudaDeviceSynchronize());
       if (code) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+        // A throw inside a pair update skips the normal resets. A later template
+        // stack reads its float pair before the trunk sets PAIR16 again.
+        PAIR16 = TIGHT_STACK = RESIDUAL_UNTRANSPOSED = false;
+        RESIDUAL_INTO = nullptr;
+        GRID_JOIN = {};
+        GRID_Q8 = {};
+        fl90::GATE_OUT = {};
+#if LF_GATE_OUT_SM12
+        go12::GATE_OUT12 = {};
+#endif
+        TRANS_HEADS = {};
+        TRI_PROD8.end();
+        // The streams have finished. Drop callbacks before freeing their buffers.
+        f8a::FUSE_TIN_G8 = {};
+        f8a::FUSE_GIN_G8 = {};
+        pairfuse80::FUSE_TIN = {};
+        pairfuse80::FUSE_GIN = {};
+        pairfuse80::FUSE_GOUT_GIN = {};
+        pairfuse80::FUSE_TRANS = {};
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+        gout_trans8h_ada::FUSE = {};
+#endif
 #if LF_GT3_TIN8
-        // A host exception between blocks bypasses the usual loop-end resets.
-        // The side stream has finished. Drop callbacks before freeing their buffers.
         gout90::FUSE_TIN8 = {};
+#endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};
         tout90::FUSE_TIN8 = {};
+        tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
         tin90::LNH = {};
         ST_PENDING = ST_FORK = false;
         SCRATCH_NS = nullptr;
-#endif
         NS = 1; affinityFirstX.clear();
       }
       freeTrunk(t); CHIRALITY = Chirality{};
@@ -2401,11 +2447,25 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  // OFold has its own 16-bit and f32 paths. Keep the shared precision checks (including
+  // jobPrecisionFlag on a resident server) consistent before any device caches a choice.
+  bool ofold = false;
+  for (int i = 1; i < argc; ++i)
+    if (!strcmp(argv[i], "--model=ofold") || !strcmp(argv[i], "--family=ofold")) ofold = true;
+  if (ofold) {
+    auto& s = processSettingsHeld();
+    if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+    s.noFp8 = true;
+    s.fp8Asked = false;
+    s.approx = 0;
+  }
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
+    // No rank splitting or rank-zero output in ofo::foldOne. Do not start duplicate writers.
+    if (world > 1 && ofold) { fprintf(stderr, "OFold supports one GPU per job. Use --gpus=1\n"); return 1; }
     if (world > 1)
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||

@@ -107,7 +107,7 @@ __global__ void drift(int n, const double3* x, const double* invm, double3* v, d
     p.x += u.x * h; p.y += u.y * h; p.z += u.z * h;
     v[i] = u; xp[i] = p; xu[i] = p;
 }
-// SHAKE: move x' along the reference (pre-step) bonds until every |r'|^2 is within tol of d^2
+// Position constraints: waters by SETTLE below; X-H stars by shakeStar (tolerance 2 * tol * d^2 on |r'|^2)
 // SETTLE (GROMACS's csettle): old positions a0, b0, c0 obey the constraints; a1, b1, c1 are the new, unconstrained ones
 __device__ void settle(const Cluster& C, const double3* x, const double* invm, double3* xp) {
     const double mO = 1 / invm[C.atom[0]], mH = 1 / invm[C.atom[1]], M = mO + 2 * mH;
@@ -146,7 +146,7 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
                                                                           A1.z + com.z + ex.z * xd + ey.z * yd + ez.z * zd); };
     xp[C.atom[0]] = back(xa3d, ya3d, za3d); xp[C.atom[1]] = back(xb3d, yb3d, zb3d); xp[C.atom[2]] = back(xc3d, yc3d, zc3d);
 }
-// SETTLE and SHAKE on a cluster's own registers (stepUnits): x0 the old positions, w the inverse masses, xp in/out
+// SETTLE on a cluster's own registers (stepUnits; X-H stars use shakeStar below): x0 the old positions, w the inverse masses, xq in/out
 __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w, double3* xq) {
     const double mO = 1 / w[0], mH = 1 / w[1], M = mO + 2 * mH;
     const double rc = 0.5 * C.dHH, h = sqrt(C.dOH * C.dOH - rc * rc), ra = 2 * mH * h / M, rb = h - ra;
@@ -400,7 +400,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
                     if (DBL) { double4* qd = A.posqD + ia[a]; qd->x = pf[a].x; qd->y = pf[a].y; qd->z = pf[a].z; }
                 }
                 if (dx * dx + dy * dy + dz * dz > hsk[a] * hsk[a]) {   // past its half skin: an overflow atom next step (moved[1] the
-                    const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past EXCAP
+                    const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past ovCap
                     if (k < A.ovCap) A.moved[2 + k] = ia[a]; else mv = true;
                 }
                 const float ex = pf[a].x - r1[a].x, ey = pf[a].y - r1[a].y, ez = pf[a].z - r1[a].z;

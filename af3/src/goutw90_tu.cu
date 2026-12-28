@@ -202,7 +202,7 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   GOUTW_CASE(256, 384, 3, 1, true)
   GOUTW_CASE(256, 512, 2, 1, true)
   GOUTW_CASE(384, 384, 2, 1, true)
-  // Mol-1 (448) and OpenDDE (512) with the weight column-blocked: resident weight is C*Wd and runs
+  // Mol-1 (448) and OpenDDE-v2/IntelliFold-2 (512) with the weight column-blocked: resident weight is C*Wd and runs
   // out above 384, blocked weight is 128*Wd and does not. 448 pads to 512x512, which is 117,784 B
   // at RG=1; RG=2 would be 232,488, forty bytes over the 232,448 budget, so this is four warps/SM
   // until the weight block is shared across warpgroups rather than held one a warpgroup.

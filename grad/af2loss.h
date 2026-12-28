@@ -15,12 +15,225 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <thread>
 #include <vector>
 
 namespace grad {
 namespace af2loss {
+
+namespace detail {
+
+constexpr double CLASH_COORD_LIMIT = 1e9;
+constexpr double CLASH_RAD_LIMIT = 1e9;
+constexpr int64_t CLASH_MAX_DENSE_CELLS = 262144;
+
+enum class ClashGridMode : uint8_t { Empty = 0, Dense3D = 1, HashCSR = 2 };
+
+struct ClashCellKey {
+  int64_t x = 0, y = 0, z = 0;
+};
+
+struct ActiveAtom {
+  double x = 0, y = 0, z = 0, rad = 0, resIdx = 0;
+  int res = 0;
+  uint8_t atom = 0;
+};
+
+struct ClashHit {
+  uint64_t sortKey = 0;
+  int j = 0;
+  uint8_t a = 0;
+  uint8_t b = 0;
+  double d = 0;
+  double e = 0;
+};
+
+inline uint64_t clashMix64(uint64_t v) {
+  v ^= v >> 30;
+  v *= 0xbf58476d1ce4e5b9ULL;
+  v ^= v >> 27;
+  v *= 0x94d049bb133111ebULL;
+  v ^= v >> 31;
+  return v;
+}
+
+inline uint64_t clashHashKey(int64_t x, int64_t y, int64_t z) {
+  uint64_t h = clashMix64((uint64_t)x + 0x9e3779b97f4a7c15ULL);
+  h ^= clashMix64((uint64_t)y + 0x517cc1b727220a95ULL + (h << 6) + (h >> 2));
+  h ^= clashMix64((uint64_t)z + 0x2545f4914f6cdd1dULL + (h << 6) + (h >> 2));
+  return h;
+}
+
+inline size_t clashNextPow2(size_t n) {
+  size_t p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+struct ClashSpatialGrid {
+  ClashGridMode mode = ClashGridMode::Empty;
+  double cellSize = 2.11;
+  double invCellSize = 1.0 / 2.11;
+  double minX = 0, minY = 0, minZ = 0;
+  int64_t nx = 0, ny = 0, nz = 0;
+  std::vector<uint32_t> cellOffset;
+  std::vector<ActiveAtom> cellAtoms;
+  std::vector<ClashCellKey> hashKeys;
+  std::vector<uint32_t> hashCellId;
+  size_t hashMask = 0;
+
+  void build(const std::vector<ActiveAtom>& atoms, double h) {
+    mode = ClashGridMode::Empty;
+    cellSize = h;
+    invCellSize = 1.0 / h;
+    const size_t n = atoms.size();
+    if (n == 0) return;
+
+    double loX = atoms[0].x, hiX = atoms[0].x;
+    double loY = atoms[0].y, hiY = atoms[0].y;
+    double loZ = atoms[0].z, hiZ = atoms[0].z;
+    for (size_t i = 1; i < n; ++i) {
+      if (atoms[i].x < loX) loX = atoms[i].x;
+      if (atoms[i].x > hiX) hiX = atoms[i].x;
+      if (atoms[i].y < loY) loY = atoms[i].y;
+      if (atoms[i].y > hiY) hiY = atoms[i].y;
+      if (atoms[i].z < loZ) loZ = atoms[i].z;
+      if (atoms[i].z > hiZ) hiZ = atoms[i].z;
+    }
+
+    const double spanX = (hiX - loX) * invCellSize;
+    const double spanY = (hiY - loY) * invCellSize;
+    const double spanZ = (hiZ - loZ) * invCellSize;
+    bool useDense = false;
+    int64_t dnx = 0, dny = 0, dnz = 0;
+    if (spanX < (double)CLASH_MAX_DENSE_CELLS && spanY < (double)CLASH_MAX_DENSE_CELLS &&
+        spanZ < (double)CLASH_MAX_DENSE_CELLS) {
+      dnx = (int64_t)std::floor(spanX) + 1;
+      dny = (int64_t)std::floor(spanY) + 1;
+      dnz = (int64_t)std::floor(spanZ) + 1;
+      if (dnx > 0 && dny > 0 && dnz > 0 && dnx <= CLASH_MAX_DENSE_CELLS && dny <= CLASH_MAX_DENSE_CELLS &&
+          dnz <= CLASH_MAX_DENSE_CELLS && dnx * dny <= CLASH_MAX_DENSE_CELLS &&
+          dnx * dny * dnz <= CLASH_MAX_DENSE_CELLS) {
+        useDense = true;
+      }
+    }
+
+    std::vector<uint32_t> atomCid(n);
+    if (useDense) {
+      mode = ClashGridMode::Dense3D;
+      minX = loX; minY = loY; minZ = loZ;
+      nx = dnx; ny = dny; nz = dnz;
+      const size_t nCells = (size_t)(nx * ny * nz);
+      cellOffset.assign(nCells + 1, 0);
+      for (size_t i = 0; i < n; ++i) {
+        int64_t ix = (int64_t)std::floor((atoms[i].x - minX) * invCellSize);
+        int64_t iy = (int64_t)std::floor((atoms[i].y - minY) * invCellSize);
+        int64_t iz = (int64_t)std::floor((atoms[i].z - minZ) * invCellSize);
+        if (ix < 0) ix = 0; else if (ix >= nx) ix = nx - 1;
+        if (iy < 0) iy = 0; else if (iy >= ny) iy = ny - 1;
+        if (iz < 0) iz = 0; else if (iz >= nz) iz = nz - 1;
+        const uint32_t cid = (uint32_t)(((ix * ny) + iy) * nz + iz);
+        atomCid[i] = cid;
+        ++cellOffset[cid + 1];
+      }
+      for (size_t c = 0; c < nCells; ++c) cellOffset[c + 1] += cellOffset[c];
+      cellAtoms.resize(n);
+      std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (ptrdiff_t)nCells);
+      for (size_t i = 0; i < n; ++i) cellAtoms[cursor[atomCid[i]]++] = atoms[i];
+      return;
+    }
+
+    mode = ClashGridMode::HashCSR;
+    const size_t cap = clashNextPow2(std::max<size_t>(16, n * 2));
+    hashMask = cap - 1;
+    hashKeys.resize(cap);
+    hashCellId.assign(cap, UINT32_MAX);
+    std::vector<uint32_t> counts;
+    counts.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t ix = (int64_t)std::floor(atoms[i].x * invCellSize);
+      const int64_t iy = (int64_t)std::floor(atoms[i].y * invCellSize);
+      const int64_t iz = (int64_t)std::floor(atoms[i].z * invCellSize);
+      size_t slot = (size_t)clashHashKey(ix, iy, iz) & hashMask;
+      uint32_t cid = UINT32_MAX;
+      for (;;) {
+        const uint32_t cur = hashCellId[slot];
+        if (cur == UINT32_MAX) {
+          cid = (uint32_t)counts.size();
+          hashKeys[slot] = {ix, iy, iz};
+          hashCellId[slot] = cid;
+          counts.push_back(1);
+          break;
+        }
+        if (hashKeys[slot].x == ix && hashKeys[slot].y == iy && hashKeys[slot].z == iz) {
+          cid = cur;
+          ++counts[cid];
+          break;
+        }
+        slot = (slot + 1) & hashMask;
+      }
+      atomCid[i] = cid;
+    }
+    const size_t nCells = counts.size();
+    cellOffset.assign(nCells + 1, 0);
+    for (size_t c = 0; c < nCells; ++c) cellOffset[c + 1] = cellOffset[c] + counts[c];
+    cellAtoms.resize(n);
+    std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (ptrdiff_t)nCells);
+    for (size_t i = 0; i < n; ++i) cellAtoms[cursor[atomCid[i]]++] = atoms[i];
+  }
+
+  inline int32_t lookupHashCell(int64_t ix, int64_t iy, int64_t iz) const {
+    size_t slot = (size_t)clashHashKey(ix, iy, iz) & hashMask;
+    for (;;) {
+      const uint32_t cur = hashCellId[slot];
+      if (cur == UINT32_MAX) return -1;
+      if (hashKeys[slot].x == ix && hashKeys[slot].y == iy && hashKeys[slot].z == iz) return (int32_t)cur;
+      slot = (slot + 1) & hashMask;
+    }
+  }
+
+  template <class Fn>
+  inline void forEachNeighborCell(double x, double y, double z, Fn&& fn) const {
+    if (mode == ClashGridMode::Empty) return;
+    if (mode == ClashGridMode::Dense3D) {
+      const int64_t cx = (int64_t)std::floor((x - minX) * invCellSize);
+      const int64_t cy = (int64_t)std::floor((y - minY) * invCellSize);
+      const int64_t cz = (int64_t)std::floor((z - minZ) * invCellSize);
+      const int64_t x0 = std::max<int64_t>(0, cx - 1), x1 = std::min<int64_t>(nx - 1, cx + 1);
+      const int64_t y0 = std::max<int64_t>(0, cy - 1), y1 = std::min<int64_t>(ny - 1, cy + 1);
+      const int64_t z0 = std::max<int64_t>(0, cz - 1), z1 = std::min<int64_t>(nz - 1, cz + 1);
+      if (x0 > x1 || y0 > y1 || z0 > z1) return;
+      for (int64_t ix = x0; ix <= x1; ++ix) {
+        const int64_t xBase = ix * ny;
+        for (int64_t iy = y0; iy <= y1; ++iy) {
+          const int64_t xyBase = (xBase + iy) * nz;
+          // Cells (ix, iy, z0..z1) are contiguous in cellOffset/cellAtoms: 9 merged slices instead of 27 lookups.
+          const uint32_t b = cellOffset[(size_t)(xyBase + z0)];
+          const uint32_t e = cellOffset[(size_t)(xyBase + z1 + 1)];
+          if (b < e) fn(b, e);
+        }
+      }
+      return;
+    }
+    const int64_t cx = (int64_t)std::floor(x * invCellSize);
+    const int64_t cy = (int64_t)std::floor(y * invCellSize);
+    const int64_t cz = (int64_t)std::floor(z * invCellSize);
+    for (int64_t dx = -1; dx <= 1; ++dx)
+      for (int64_t dy = -1; dy <= 1; ++dy)
+        for (int64_t dz = -1; dz <= 1; ++dz) {
+          const int32_t cid = lookupHashCell(cx + dx, cy + dy, cz + dz);
+          if (cid >= 0) {
+            const uint32_t b = cellOffset[(size_t)cid], e = cellOffset[(size_t)cid + 1];
+            if (b < e) fn(b, e);
+          }
+        }
+  }
+};
+
+}  // namespace detail
 
 #include "af2train_tables.inc"
 
@@ -346,37 +559,170 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
     for (int k = 0; k < 14; ++k) radius[i * 14 + k] = ex[i * 14 + k] * AF2T_VDW37[AF2T_ATOM14_TO_37[clampAa(T.aatype[i]) * 14 + k]];
   const double clashScale = 2 / (1e-6 + numAtoms);
   const int W = workers(L);
-  std::vector<double> part(W, 0);
-  std::vector<std::vector<double>> dxw(dx ? W : 0, std::vector<double>(dx ? (size_t)L * 42 : 0, 0));
-  parallelFor(L, [&](int i0, int i1, int w) {
-    double s = 0;
-    for (int i = i0; i < i1; ++i)
-      for (int j = 0; j < L; ++j) {
-        if (!(T.residueIndex[i] < T.residueIndex[j])) continue;
-        const bool next = T.residueIndex[i] + 1 == T.residueIndex[j];
-        for (int a = 0; a < 14; ++a) {
-          if (ex[i * 14 + a] == 0) continue;
-          for (int b = 0; b < 14; ++b) {
-            if (ex[j * 14 + b] == 0) continue;
-            if (next && a == 2 && b == 0) continue;
-            if (a == AF2T_CYS_SG14 && b == AF2T_CYS_SG14) continue;
-            const double* p = P(i, a); const double* q = P(j, b);
-            const double d = dist(p, q, 1e-10);
-            const double e = radius[i * 14 + a] + radius[j * 14 + b] - 1.5 - d;
-            if (e <= 0) continue;
-            s += e;
+  std::vector<double> part(W, 0.0);
+
+  // Collect active atoms (never touching masked-out ex == 0 entries) and detect non-finite / extreme values.
+  bool useExactFallback = (L <= 16);
+  double maxRadius = 0.0;
+  std::vector<detail::ActiveAtom> activeAtoms;
+  std::vector<uint32_t> resStart((size_t)L + 1, 0);
+  if (!useExactFallback) {
+    activeAtoms.reserve((size_t)L * 10);
+    for (int i = 0; i < L && !useExactFallback; ++i) {
+      resStart[i] = (uint32_t)activeAtoms.size();
+      const double ri = T.residueIndex[i];
+      for (int a = 0; a < 14; ++a) {
+        if (ex[i * 14 + a] == 0) continue;
+        const double* p = P(i, a);
+        const double rad = radius[i * 14 + a];
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) ||
+            std::fabs(p[0]) >= detail::CLASH_COORD_LIMIT || std::fabs(p[1]) >= detail::CLASH_COORD_LIMIT ||
+            std::fabs(p[2]) >= detail::CLASH_COORD_LIMIT || !std::isfinite(rad) ||
+            std::fabs(rad) >= detail::CLASH_RAD_LIMIT) {
+          useExactFallback = true;
+          break;
+        }
+        if (rad > maxRadius) maxRadius = rad;
+        activeAtoms.push_back({p[0], p[1], p[2], rad, ri, i, (uint8_t)a});
+      }
+    }
+    resStart[L] = (uint32_t)activeAtoms.size();
+  }
+  const double maxCutoff = 2.0 * maxRadius - 1.5;
+  if (!std::isfinite(maxCutoff) || !std::isfinite(maxCutoff + 0.01)) useExactFallback = true;
+  if (!useExactFallback && activeAtoms.size() <= 64) useExactFallback = true;
+
+  if (useExactFallback) {
+    std::vector<std::vector<double>> dxw(dx ? W : 0, std::vector<double>(dx ? (size_t)L * 42 : 0, 0.0));
+    parallelFor(L, [&](int i0, int i1, int w) {
+      double s = 0.0;
+      for (int i = i0; i < i1; ++i)
+        for (int j = 0; j < L; ++j) {
+          if (!(T.residueIndex[i] < T.residueIndex[j])) continue;
+          const bool next = T.residueIndex[i] + 1 == T.residueIndex[j];
+          for (int a = 0; a < 14; ++a) {
+            if (ex[i * 14 + a] == 0) continue;
+            for (int b = 0; b < 14; ++b) {
+              if (ex[j * 14 + b] == 0) continue;
+              if (next && a == 2 && b == 0) continue;
+              if (a == AF2T_CYS_SG14 && b == AF2T_CYS_SG14) continue;
+              const double* p = P(i, a); const double* q = P(j, b);
+              const double d = dist(p, q, 1e-10);
+              const double e = radius[i * 14 + a] + radius[j * 14 + b] - 1.5 - d;
+              if (e <= 0) continue;
+              s += e;
+              if (dx) {
+                const double g = -scale * clashScale / d;
+                for (int k = 0; k < 3; ++k) {
+                  dxw[w][(size_t)i * 42 + a * 3 + k] += g * (p[k] - q[k]);
+                  dxw[w][(size_t)j * 42 + b * 3 + k] -= g * (p[k] - q[k]);
+                }
+              }
+            }
+          }
+        }
+      part[w] = s;
+    });
+    if (dx) for (auto& b : dxw) for (size_t k = 0; k < b.size(); ++k) dx[k] += b[k];
+  } else if (maxCutoff > 0.0) {
+    // Single reusable O(L) chunk gradient buffer + sparse touched-atom flush replicates W-chunk IEEE-754 order.
+    std::vector<double> chunkDx(dx ? (size_t)L * 42 : 0, 0.0);
+    std::vector<uint32_t> touchedStamp(dx ? (size_t)L * 14 : 0, 0);
+    std::vector<uint32_t> touchedAtoms;
+    uint32_t touchGen = 0;
+    auto addGrad = [&](int res, int atom, double g0, double g1, double g2) {
+      const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
+      if (touchedStamp[aid] != touchGen) {
+        touchedStamp[aid] = touchGen;
+        touchedAtoms.push_back(aid);
+      }
+      double* dst = &chunkDx[(size_t)aid * 3];
+      dst[0] += g0; dst[1] += g1; dst[2] += g2;
+    };
+    auto subGrad = [&](int res, int atom, double g0, double g1, double g2) {
+      const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
+      if (touchedStamp[aid] != touchGen) {
+        touchedStamp[aid] = touchGen;
+        touchedAtoms.push_back(aid);
+      }
+      double* dst = &chunkDx[(size_t)aid * 3];
+      dst[0] -= g0; dst[1] -= g1; dst[2] -= g2;
+    };
+    auto flushChunk = [&]() {
+      for (uint32_t aid : touchedAtoms) {
+        double* src = &chunkDx[(size_t)aid * 3];
+        double* dst = &dx[(size_t)aid * 3];
+        dst[0] += src[0]; dst[1] += src[1]; dst[2] += src[2];
+        src[0] = 0.0; src[1] = 0.0; src[2] = 0.0;
+      }
+      touchedAtoms.clear();
+    };
+    detail::ClashSpatialGrid grid;
+    grid.build(activeAtoms, maxCutoff + 0.01);
+    std::vector<detail::ClashHit> resHits;
+    for (int w = 0; w < W; ++w) {
+      const int i0 = (int)((long)L * w / W), i1 = (int)((long)L * (w + 1) / W);
+      double s = 0.0;
+      if (dx) {
+        if (++touchGen == 0) { std::fill(touchedStamp.begin(), touchedStamp.end(), 0); touchGen = 1; }
+      }
+      for (int i = i0; i < i1; ++i) {
+        resHits.clear();
+        const uint32_t aBeg = resStart[i], aEnd = resStart[i + 1];
+        if (aBeg == aEnd) continue;
+        const double ri = T.residueIndex[i];
+        const double riNext = ri + 1.0;
+        for (uint32_t ai = aBeg; ai < aEnd; ++ai) {
+          const detail::ActiveAtom& pa = activeAtoms[ai];
+          grid.forEachNeighborCell(pa.x, pa.y, pa.z, [&](uint32_t cBeg, uint32_t cEnd) {
+            for (uint32_t ci = cBeg; ci < cEnd; ++ci) {
+              const detail::ActiveAtom& qb = grid.cellAtoms[ci];
+              if (!(ri < qb.resIdx)) continue;
+              if (pa.atom == AF2T_CYS_SG14 && qb.atom == AF2T_CYS_SG14) continue;
+              if (riNext == qb.resIdx && pa.atom == 2 && qb.atom == 0) continue;
+              const double rCut = pa.rad + qb.rad - 1.5;
+              if (!(rCut > 0.0)) continue;
+              const double d0 = pa.x - qb.x;
+              const double d1 = pa.y - qb.y;
+              const double d2 = pa.z - qb.z;
+              const double sDist = ((1e-10 + d0 * d0) + d1 * d1) + d2 * d2;
+              const double rSup = rCut + 1e-6;
+              if (sDist >= rSup * rSup) continue;
+              const double d = std::sqrt(sDist);
+              const double e = rCut - d;
+              if (e <= 0.0) continue;
+              const uint64_t key = ((uint64_t)(uint32_t)qb.res << 8) | ((uint64_t)pa.atom << 4) | (uint64_t)qb.atom;
+              resHits.push_back({key, qb.res, pa.atom, qb.atom, d, e});
+            }
+          });
+        }
+        if (!resHits.empty()) {
+          if (resHits.size() > 1) {
+            std::sort(resHits.begin(), resHits.end(),
+                      [](const detail::ClashHit& u, const detail::ClashHit& v) { return u.sortKey < v.sortKey; });
+          }
+          for (const detail::ClashHit& h : resHits) {
+            s += h.e;
             if (dx) {
-              const double g = -scale * clashScale / d;
-              for (int k = 0; k < 3; ++k) { dxw[w][(size_t)i * 42 + a * 3 + k] += g * (p[k] - q[k]); dxw[w][(size_t)j * 42 + b * 3 + k] -= g * (p[k] - q[k]); }
+              const double g = -scale * clashScale / h.d;
+              const double* p = P(i, h.a); const double* q = P(h.j, h.b);
+              const double g0 = g * (p[0] - q[0]), g1 = g * (p[1] - q[1]), g2 = g * (p[2] - q[2]);
+              addGrad(i, h.a, g0, g1, g2);
+              subGrad(h.j, h.b, g0, g1, g2);
             }
           }
         }
       }
-    part[w] = s;
-  });
+      part[w] = s;
+      if (dx) flushChunk();
+    }
+    // Normalize -0.0 in untouched dx entries identically to baseline dx[k] += dxw[w][k] (+0.0).
+    if (dx && W > 0) for (size_t k = 0; k < (size_t)L * 42; ++k) dx[k] += 0.0;
+  } else {
+    if (dx && W > 0) for (size_t k = 0; k < (size_t)L * 42; ++k) dx[k] += 0.0;
+  }
   double clash = 0;
   for (double v : part) clash += v;
-  if (dx) for (auto& b : dxw) for (size_t k = 0; k < b.size(); ++k) dx[k] += b[k];
   double within = 0;
   for (int i = 0; i < L; ++i) {
     const int t = clampAa(T.aatype[i]);

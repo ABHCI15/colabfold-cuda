@@ -249,7 +249,7 @@ if want('forces'):
     # forces OpenMM reports after omm's integrator has run against a fresh context's at the same positions (OpenMM's own
     # integrator: omm's force alone, none of what omm's integrator leaves out or forks)
     c, integ = ctx(S); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(500)
-    st = c.getState(getPositions=True, getForces=True, getEnergy=True); del c, integ   # (omm: one context a process)
+    st = c.getState(getPositions=True, getForces=True, getEnergy=True); del c, integ   # free before creating the fresh context
     c2 = mm.Context(S, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'}); c2.setPositions(st.getPositions())
     st2 = c2.getState(getForces=True, getEnergy=True)
     f1, f2 = arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), arr(st2.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
@@ -358,7 +358,7 @@ for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane', 'flexible') for 
 for mode in ('device', 'openmm') if want('npt-forces') else ():
     # under the barostat (its moves on the device inside the graphs, or OpenMM's own): at points along an NPT run, the
     # running list's forces and energy against a list built at that box from the same positions (the same positions set
-    # again: a rebuild - one omm context a process); the control is that against a second rebuild
+    # again: a rebuild on the same context); the control is that against a second rebuild
     sb, _ = build(barostat=True)
     c, integ = ctx(sb, barostat=mode); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
     worst, wctl, edif = 0.0, 0.0, 0.0

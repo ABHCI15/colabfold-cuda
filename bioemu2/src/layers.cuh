@@ -1,5 +1,5 @@
-// BioEmu2's atom side and its two attentions (network/bioemu2.py's _atom_features, _atom_pair_tail,
-// _window_attention, _attention and _conditioned_layer).
+// BioEmu2's atom features, windowed atom pair, and pair biases (network/bioemu2.py's _atom_features and
+// _atom_pair_tail; the attentions and conditioned layer live in attention.cuh).
 //
 // The atom windows: atoms are padded to a multiple of 32, a window is 32 query atoms, and its 128 keys are
 // centred on it - key j of window w is atom w*32 - 48 + j, and a key outside [0, N) is padding (zero

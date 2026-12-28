@@ -1,7 +1,7 @@
 // goutw90.cuh - the grid-attention output projection, width-generic.
 //
 // gout90.cuh fixes C at 128 (a namespace constant), so Protenix-2 (pair 256), Mol-1 (320/448) and
-// OpenDDE (512) never reach it: under --fp8 their output projection is a cuBLAS e4m3 GEMM instead,
+// OpenDDE (384; OpenDDE-v2 and IntelliFold-2 are 512) never reach it: under --fp8 their output projection is a cuBLAS e4m3 GEMM instead,
 // and the fusions that hang off gout90 - the transition, the column-direction projection - are out
 // of reach with it. This is the same kernel with C and Wd as parameters.
 //
@@ -13,7 +13,7 @@
 // tiles (231,424 of 232,448 B), so residency is kept and only the warpgroup count gives way,
 // 12 warps/SM -> 8. Widths from 320 up cannot hold the weight resident (200-512 KB), but they do NOT
 // need ginw90's streamed ring: WRES=false blocks the weight by output column instead, holding only
-// the 128 columns the current m64n128 block consumes. 448 (Mol-1) and 512 (OpenDDE) are exact that
+// the 128 columns the current m64n128 block consumes. 448 (Mol-1) and 512 (OpenDDE-v2, IntelliFold-2) are exact that
 // way - 117,784 B - at the cost of RG=1, 4 warps/SM, because RG=2 lands 40 B over the 232,448 budget.
 // Those forty bytes are the +1024 alignment reserve below, not the tiles: see the note on SMEM.
 //
@@ -70,7 +70,7 @@ constexpr int XSLAB = 64 * 64 * 2;         // one gathered slab: 64 rows x 64 k 
 // WRES: hold the WHOLE output weight resident (gout90K's design), or only the 128 output columns the
 // current block needs. Residency is quadratic - C*Wd*EB - and runs out at C=448, where the weight
 // alone is 200,704 B and the floor is 16,144 over budget at minimum staging. Blocking the weight
-// makes the term C*128*EB, linear in C, which reaches 448 (Mol-1) and 512 (OpenDDE). The cost is
+// makes the term C*128*EB, linear in C, which reaches 448 (Mol-1) and 512 (OpenDDE-v2, IntelliFold-2). The cost is
 // re-reading the weight once per (row tile x column block) instead of once per CTA; every CTA reads
 // the SAME weight, so that traffic is served by L2, not HBM.
 // WBUF: 0 keeps the per-warpgroup blocked layout (WBYTES = RG * WONE, each warpgroup holding its

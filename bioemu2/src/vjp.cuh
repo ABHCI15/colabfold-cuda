@@ -7,7 +7,7 @@
 //
 // What does not depend on sigma or the coordinates comes from the Denoiser (denoise.cuh): q0, a0, the single
 // conditioner's static half sc0, every layer's pair biases (wbias, tbias). One particle a tape; every activation is
-// kept (a 640-atom input holds ~0.3 GB) - `vjpBytes` reports what a call held.
+// kept (a 640-atom input holds ~0.3 GB) - `VjpResult::bytes` reports what a call held.
 #pragma once
 #include <deque>
 #include "denoise_call.cuh"
@@ -527,7 +527,7 @@ inline const float* lv(const std::string& n, int l) { return PL(SM + n, l); }
 inline const float* lvOpt(const std::string& n, int l) { return PLopt(SM + n, l); }
 inline const float* pv(const std::string& n) { return P(SM + n); }
 
-// fc3(silu(fc1 x) * fc2 x) at layer l (no norm), or the unstacked module with its norm
+// fc3(silu(fc1 x) * fc2 x) at layer l (or unstacked when l < 0); caller applies any norm
 inline Node* swiglu(Tape& t, Node* x, const std::string& p, int l) {
   auto w = [&](const char* n) { return l < 0 ? pv(p + n) : lv(p + n, l); };
   const int I = l < 0 ? dimP(SM + p + "fc1/weight", 0) : dimP(SM + p + "fc1/weight", 1);

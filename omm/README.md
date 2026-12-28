@@ -55,7 +55,7 @@ NonbondedForce kernel computes it with the same parameters.
 It takes every setting a `NonbondedForce` can have:
 
 - every nonbonded method: PME, Ewald, LJPME, CutoffPeriodic, CutoffNonPeriodic and NoCutoff;
-- any box OpenMM takes, triclinic too, from twice the cutoff across up to about 67 million atoms at water's density;
+- any box OpenMM takes, triclinic too, from twice the cutoff across up to about 16 million atoms (< 2^24 slots);
 - the Ewald error tolerance, or given PME and LJPME parameters;
 - the LJ switching function, the dispersion correction, the reaction-field dielectric, and exceptions (with or without
   periodic boundary conditions);
@@ -135,7 +135,7 @@ The full list of what the plugin and its integrators take, with measurements, is
 ## omm-md
 
 ```
-nvcc -O3 -std=c++17 -arch=native -o omm/omm-md omm/src/md.cu -lcufft     # CUDA 12.4 or later
+nvcc -O3 -std=c++17 -arch=native -o omm/omm-md omm/src/md.cu -lcufft     # CUDA 12.0 or later
 python omm/tools/export_system.py --system=dhfr --out=dhfr.ommsys       # (or jac, apoa1, cellulose, stmv: tools/systems.py)
 omm/omm-md --system=dhfr.ommsys --steps=100000 [--dt=0.002] [--check]
 ```

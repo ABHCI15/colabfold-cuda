@@ -1930,11 +1930,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              auto r4 = [](uint32_t u) { return (u + 0x00070007u + ((u >> 4) & 0x00010001u)) & 0xfff0fff0u; };
-              r0 = r4(r0); r1 = r4(r1); r2 = r4(r2); r3 = r4(r3);
+              r0 = bytes16::roundKV16x2<4>(r0); r1 = bytes16::roundKV16x2<4>(r1);
+              r2 = bytes16::roundKV16x2<4>(r2); r3 = bytes16::roundKV16x2<4>(r3);
             } else if (blk == 2) {
-              auto r5 = [](uint32_t u) { return (u + 0x000f000fu + ((u >> 5) & 0x00010001u)) & 0xffe0ffe0u; };
-              r0 = r5(r0); r1 = r5(r1); r2 = r5(r2); r3 = r5(r3);
+              r0 = bytes16::roundKV16x2<5>(r0); r1 = bytes16::roundKV16x2<5>(r1);
+              r2 = bytes16::roundKV16x2<5>(r2); r3 = bytes16::roundKV16x2<5>(r3);
             }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"

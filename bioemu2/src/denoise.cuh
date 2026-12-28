@@ -321,7 +321,7 @@ inline void freeDenoiser(Denoiser& d) {
   d = Denoiser{};
 }
 
-// out = [tokens_to_atoms(a) | q] (s_to_q's input) or [centre(q) | a] (q_to_s's)
+// EDM readout combine: d = skip * x + cout * out
 __global__ void edmOutK(const float* x, const float* out, float* d, size_t n, float skip, float cout) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) d[t] = skip * x[t] + cout * out[t];

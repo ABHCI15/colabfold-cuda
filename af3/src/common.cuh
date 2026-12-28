@@ -2823,6 +2823,7 @@ inline bool DIFF_I8_MODEL = false;
 inline bool DIFF_I8_HYB_QK = false;
 // (an RTX 40 or L40S in its default mode, each model with the one form FoldBench has passed for it: the INT8 denoiser, #803, or the FP8 one, #718)
 inline bool DIFF_I8_ADA_MODEL = false, DIFF_E8_ADA_MODEL = false;
+inline bool DIFF_I8_ADA_APPROX = false;      // (...and under --approx too, where it is faster than the 16-bit sums: Boltz-2)
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

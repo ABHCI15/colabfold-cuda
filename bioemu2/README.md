@@ -112,7 +112,7 @@ sides. Seconds, `cf-bioemu2` / the reference:
 
 ```
 python3 bioemu2/gate.py                   # every arm against the baseline
-python3 bioemu2/gate.py --only=folds      # one arm: oracles, folds or served
+python3 bioemu2/gate.py --only=folds      # one arm: oracles, folds, served or batch
 ```
 
 The folds arm folds real targets and holds them to `bioemu2/gate-baseline.json`: 6MRR's CA RMSD to its crystal, the

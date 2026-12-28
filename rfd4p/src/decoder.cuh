@@ -11,7 +11,7 @@
 // 🔴 AND ITS CONDITIONING IS A CONSTANT. The cond factory has no features (`feats_cond_seq: null`),
 //    so `c` is zero, and the two bias-free SwiGLU transitions leave it zero. The adaLN's `norm_cond`
 //    DOES have a bias, so the normed conditioning is that bias broadcast over every token, and each
-//    layer's gamma and beta are one vector each - computed once, not per token and not per layer.
+//    layer's gamma and beta are one vector each - computed once per layer up front, not per token.
 #pragma once
 #include "trunk.cuh"
 
@@ -305,7 +305,7 @@ inline float* aeConditioning(const std::string& root, int nlayers, int C, int D,
 }
 
 /**
- * Decode. `logits [n, nTypes]`, `coors [n, 111]` (37 atoms, CA-relative, nanometres) and
+ * Decode. `logits [n, nTypes]`, `coors [n, 111]` (37 atoms, nanometres; CA-relative or absolute per `meta/absCoors`) and
  * `presence [n, 37]` come back on the device; the postprocess that turns them into a structure is
  * per token and runs on the host.
  */

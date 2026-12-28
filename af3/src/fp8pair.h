@@ -31,6 +31,28 @@ bool triOutG8Compiled();      // (the kernel for this card is in the binary; its
 // pair += (LN_c(prod) Wout) sigmoid(LN(pair) Wg): Wo Wout's 32-column tiles, Wg8 the gating linear's part of triIn8K's e4m3 tiles, tr: triIn8K read the pair transposed
 void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo, const float* lnScale, const float* lnOffset,
                     const __nv_fp8_e4m3* Wg8, float alpha, float* pair, int n, int np, bool tr, int sms, cudaStream_t stream);
+// sm_120/sm_89: fuse outgoing triOutG8K with incoming triIn8K (toutTinG8K, 0 extra VRAM, bit-exact). Off: -DLF_TOUT_TIN_G8=0
+#ifndef LF_TOUT_TIN_G8
+#define LF_TOUT_TIN_G8 1
+#endif
+constexpr size_t toutTinG8Smem() { return (size_t)32768 + 16384 + 1024 + 8 * 4096 + 8 * 2048; }
+bool toutTinG8Compiled();
+void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const float* cnOffset, const half* Wo,
+                     const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
+                     float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
+                     const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
+                     int n, int np, cudaStream_t stream);
+// sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0
+#ifndef LF_TOUT_GIN_P16
+#define LF_TOUT_GIN_P16 1
+#endif
+constexpr size_t toutGinP16Smem() { return toutTinG8Smem(); }
+bool toutGinP16Compiled(bool h16);
+void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo,
+                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
+                      float* pair, const float* gLnScale, const float* gLnOffset, const half* Wq, const half* Wb,
+                      const float* qb, half* out, uint8_t* k8, uint8_t* vt8, half* bias, int heads, int stride,
+                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream);
 // sm_120 (and <=72-SM sm_89 at np <= 208): the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says.
 #ifndef LF_TRI8_PROD12
 #define LF_TRI8_PROD12 1

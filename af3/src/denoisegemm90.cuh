@@ -6537,6 +6537,11 @@ inline void runZy8Qkv(const uint8_t*, const uint8_t*, const float*, const float*
 inline void runQkv16(const half*, const half*, half*, int) {}
 inline bool out16Takes(int, int, int, const half*, float) { return false; }
 inline void runOut16(const half*, const half*, half*, int, int) {}
+// (qkvw8.cuh's, called by name from diffusion.cuh behind LF_TOKW8_QKV: these programs do not link it, so the switch is not for them)
+inline void tu_launchQkvBytes(const uint8_t*, const uint8_t*, const float*, const float*, const float*, uint8_t*, uint8_t*, uint8_t*, int, int,
+                              int, cudaStream_t, bool) {
+  fprintf(stderr, "denoiser: LF_TOKW8_QKV is for cf-af3 alone\n"); lfExit(1);
+}
 #endif
 #else
 // Separate translation unit declarations (af3/src/denoisegemm90_tu.cu).
@@ -6616,6 +6621,8 @@ void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
 void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl);
 void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl);
 void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl);
+void tu_launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, const float* qBias, uint8_t* qk8,
+                       uint8_t* vt, uint8_t* g8, int ntok, int samples, int sms, cudaStream_t stream, bool usePdl);   // (qkvw8.cuh)
 void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl);
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);

@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
   bad += exactE8<256, 384, 3, 1>(n, sms, 0);
   bad += exactE8<256, 512, 2, 1>(n, sms, 0);
   // Column-blocked weight (WRES=false): the weight term becomes C*128*EB instead of C*Wd*EB, which
-  // is what reaches OpenDDE's 512. Must reproduce the resident result exactly - same arithmetic,
+  // is what reaches the 512 of OpenDDE-v2 and IntelliFold-2. Must reproduce the resident result exactly - same arithmetic,
   // only the residency of the weight differs.
   printf("\n-- column-blocked weight (WRES=false) --\n");
   // Blocked costs RG copies of a 128-column block, so it only saves where RG*128 < C. At C=256 with
