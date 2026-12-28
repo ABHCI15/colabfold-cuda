@@ -680,6 +680,8 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
+    tokw8::MODEL_ON = m == "openbind0" || m == "protenix2" || m == "mol1" || m == "opendde";
+    if (tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a capture)
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
