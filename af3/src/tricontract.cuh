@@ -486,6 +486,92 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
+// Off-grid 16-bit BF16 triangle contraction cuBLASLt tile selection on Hopper (WARP #717 / #717c / #927; review CODEX):
+// for off-grid widths in [592, 1408) (leaving benchmark grid widths untouched), avoids slow coop (custom & 4) and
+// 64-strip tiles (ltStripTile) on mapped cuBLASLt versions (12.8.4 / 13.1.1), and prefers tile 201 (176x128_64x5)
+// for 1008 < np < 1408 where offered. Zero-workspace splitk<=1 plans (byte-exact verified on H100).
+// --define=LF_LT16_OFFGRID=0 disables.
+#ifndef LF_LT16_OFFGRID
+#define LF_LT16_OFFGRID 1
+#endif
+inline bool ltOffGridVer(size_t ltVer) { return ltVer == 120804 || ltVer == 130101; }
+inline bool ltStripTile(size_t ltVer, uint32_t tile) {
+#if defined(CUBLAS_VER_MAJOR) && ((CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR == 8) || (CUBLAS_VER_MAJOR == 13 && CUBLAS_VER_MINOR == 1))
+  static_assert(CUBLASLT_MATMUL_TILE_272x64 == 235 && CUBLASLT_MATMUL_TILE_336x64 == 251 && CUBLASLT_MATMUL_TILE_352x64 == 255 &&
+                CUBLASLT_MATMUL_TILE_64x224 == 333 && CUBLASLT_MATMUL_TILE_64x272 == 338 && CUBLASLT_MATMUL_TILE_64x64 == 15 &&
+                CUBLASLT_MATMUL_TILE_128x160 == 29 && CUBLASLT_MATMUL_TILE_168x128 == 197 && CUBLASLT_MATMUL_TILE_176x128 == 201 &&
+                CUBLASLT_MATMUL_TILE_144x128 == 184, "cublasLt.h: tile ids do not match strip table");
+#endif
+  static const uint16_t runs[][2] = {
+    {15,15}, {17,19}, {21,22}, {25,27}, {116,124}, {134,134}, {143,143}, {157,157}, {164,164}, {170,170}, {178,178},
+    {183,183}, {188,188}, {193,193}, {196,196}, {200,200}, {204,204}, {208,208}, {211,211}, {214,214}, {217,217},
+    {220,220}, {223,223}, {226,226}, {229,229}, {233,233}, {235,235}, {237,237}, {239,239}, {241,241}, {243,243},
+    {245,245}, {247,247}, {249,249}, {251,251}, {253,253}, {255,255}, {257,257}, {259,259}, {261,261}, {263,263},
+    {265,311}, {317,392} };
+  if (!ltOffGridVer(ltVer)) return false;
+  for (const auto& r : runs) if (tile >= r[0] && tile <= r[1]) return true;
+  return false;
+}
+inline bool ltBenchWidth(int m) { return m == 400 || m == 416 || m == 608 || m == 800 || m == 1008 || m == 1024 || m == 1200 || m == 1408; }
+inline bool ltOffGridTile201(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                             cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, cublasLtMatmulAlgo_t* algo) {
+  if (!ltOffGridVer(ltVer)) return false;
+  cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+  size_t ws = 0;
+  CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+  cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, ld, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+  CB(cublasLtMatmulPreferenceDestroy(pref));
+  for (int i = 0; i < got; ++i) {
+    if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+    int id = 0; uint32_t tile = 0, splitk = 0, custom = 0; size_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    const bool ok =
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &s0) == CUBLAS_STATUS_SUCCESS && s0 == sizeof(id) &&
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &s1) == CUBLAS_STATUS_SUCCESS && s1 == sizeof(tile) &&
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &s2) == CUBLAS_STATUS_SUCCESS && s2 == sizeof(splitk) &&
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom, sizeof(custom), &s3) == CUBLAS_STATUS_SUCCESS && s3 == sizeof(custom);
+    if (ok && id == 66 && tile == 201u && splitk <= 1 && !(custom & 4u)) { *algo = res[i].algo; return true; }
+  }
+  return false;
+}
+inline bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                         cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int nReq, int m, cublasLtMatmulAlgo_t* algo) {
+  if (ltBenchWidth(m) || m < 592 || nReq < 2 || nReq > 16 || !ltOffGridVer(ltVer)) return false;
+  cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+  size_t ws = 0;
+  CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+  cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, ld, pref, nReq, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+  CB(cublasLtMatmulPreferenceDestroy(pref));
+  struct Cfg { bool ok; int id; uint32_t tile, splitk, custom; };
+  auto read = [&](int i) {
+    Cfg c{ false, 0, 0u, 0u, 0u }; size_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    c.ok = res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize == 0 &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &c.id, sizeof(c.id), &s0) == CUBLAS_STATUS_SUCCESS && s0 == sizeof(c.id) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &c.tile, sizeof(c.tile), &s1) == CUBLAS_STATUS_SUCCESS && s1 == sizeof(c.tile) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &c.splitk, sizeof(c.splitk), &s2) == CUBLAS_STATUS_SUCCESS && s2 == sizeof(c.splitk) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &c.custom, sizeof(c.custom), &s3) == CUBLAS_STATUS_SUCCESS && s3 == sizeof(c.custom);
+    return c;
+  };
+  if (got <= 0) return false;
+  const Cfg c0 = read(0);
+  const bool leadCoop = c0.ok && (c0.custom & 4u), leadStrip = c0.ok && !leadCoop && ltStripTile(ltVer, c0.tile);
+  if (!c0.ok || c0.splitk > 1 || c0.id != 66 || (!leadCoop && !leadStrip)) return false;
+  int firstStrip = -1;
+  bool readAll = true;
+  for (int i = 1; i < got; ++i) {
+    if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+    const Cfg c = read(i);
+    if (!c.ok) { readAll = false; break; }
+    if (c.splitk > 1 || c.id != c0.id) continue;
+    if (c.custom & 4u) continue;
+    if (ltStripTile(ltVer, c.tile)) { if (firstStrip < 0) firstStrip = i; continue; }
+    *algo = res[i].algo;
+    return true;
+  }
+  if (readAll && leadCoop && firstStrip > 0) { *algo = res[firstStrip].algo; return true; }
+  return false;
+}
 // H100 PCIe (CUDA 12.8) C=128 BF16 cuBLASLt tile table for square triangle contractions where Lt beats cublasGemmStridedBatchedEx
 // (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins on real activations). Deterministic zero-workspace splitk=1 plans.
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
@@ -507,7 +593,12 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
        np == 1200 && ldA == 1216 ? 201 :
        np == 2048 && ldA == 2048 ? 29 :
        sxm && np == 4096 && ldA == 4096 ? 24 : 0);
-  if (!wantTile) return false;
+  static const size_t ltVer = cublasLtGetVersion();
+  // Exhaustively verified across all 46 off-grid np widths in [592, 1408) on cuBLASLt 12.8.4 (capped <1408 to avoid
+  // >1408 regressions like 1856/2144); m=1072 (L=1057..1072) and m=1344 (=7*192, L=1329..1344) keep StridedEx on 12.8.4.
+  const bool tryOffGrid = LF_LT16_OFFGRID && !wantTile && np >= 592 && np < 1408 && !ltBenchWidth(np) && ltOffGridVer(ltVer) &&
+                          !(ltVer == 120804 && (np == 1072 || np == 1344));
+  if (!wantTile && !tryOffGrid) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<int, int, size_t, int, int>, Plan> plans;
@@ -523,20 +614,32 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
     int batch = C; long long stride = (long long)csA;
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
-    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    size_t ws = 0;
-    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got);
-    CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
-    for (int i = 0; i < got && !pl.ok; ++i) {
-      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
-      uint32_t tile = 0, splitk = 1; size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
-          tile == (uint32_t)wantTile &&
-          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+    if (tryOffGrid) {
+      if (np > 1008 && np != 1200)
+        pl.ok = ltOffGridTile201(ltVer, lt, pl.op, pl.l, pl.l, pl.l, pl.l, &pl.algo);
+      if (!pl.ok)
+        pl.ok = ltFirstPlain(ltVer, lt, pl.op, pl.l, pl.l, pl.l, pl.l, 8, np, &pl.algo);
+      if (!pl.ok) {
+        CB(cublasLtMatrixLayoutDestroy(pl.l));
+        CB(cublasLtMatmulDescDestroy(pl.op));
+        pl.l = nullptr; pl.op = nullptr;
+      }
+    } else {
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      size_t ws = 0;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got);
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
+      for (int i = 0; i < got && !pl.ok; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        uint32_t tile = 0, splitk = 1; size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+            tile == (uint32_t)wantTile &&
+            cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+            splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+      }
     }
     it = plans.emplace(std::make_tuple(np, ldA, csA, C, wantTile), pl).first;
   }
