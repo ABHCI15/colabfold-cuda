@@ -15,9 +15,9 @@
 #include "rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi (Hopper)
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
-#include "../../cpp/featurise/constraints.h"   // (LF_BOLTZ2_FORCE)
-#if LF_BOLTZ2_FORCE
-#include "forceguide.cuh"   // boltz2's `force`: the forced contacts steered on the denoised estimate
+#include "../../cpp/featurise/constraints.h"   // (LF_BOLTZ2_FORCE, LF_PHYS_GUIDE)
+#if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
+#include "forceguide.cuh"   // the guidance step: boltz2's forced contacts, and the inter-chain bonds both models hold
 #endif
 #include <random>
 #include <condition_variable>
@@ -1069,7 +1069,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
   const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
-#if LF_BOLTZ2_FORCE
+#if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
                         // (the forced contacts step on the host between the denoiser and the update, which a
                         //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
                         !lf::force::active() && !lf::force::connActive() &&
@@ -1255,7 +1255,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
-#if LF_BOLTZ2_FORCE
+#if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
     // (boltz2's forced contacts, where the job has any: on the estimate, before the step, as Boltz steers them)
     d = lf::force::guideContacts(d, atoms, step, steps, ns);
 #endif
