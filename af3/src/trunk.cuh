@@ -12,6 +12,7 @@
 #include "st90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
+#include "opmhad64_i8.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 #include "../../cpp/featurise/chai_cyclic.h"
 
@@ -2558,6 +2559,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   float* keepFallback = (keep0 && !opmP8 && !fusedOut90 && !fusedOut80) ? opm0::plane(t) : nullptr;
   float* keep80 = (keep0 && fusedOut80) ? opm0::plane(t) : nullptr;
+  opmhad64_i8::Plan opmI8{};
+  if constexpr (std::is_same_v<T, half>) {
+    if (!opmP8 && !opm8) {
+      opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
+    }
+  }
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
@@ -2567,6 +2574,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       e8Sat("trunk: opm P8", P8, (size_t)bi * per);
     } else if (opm8) {
       fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true);
+    } else if (opmI8.active) {
+      if constexpr (std::is_same_v<T, half>) {
+        opmhad64_i8::runChunk(opmI8, i0, bi, down, P);
+      }
     } else {
       bool done = false;
       if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
