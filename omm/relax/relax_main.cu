@@ -88,8 +88,11 @@ static int run(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     RelaxResult r = relaxProtein(readPdb(text), opt);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (r.relaxed.chains.empty())
+        throw std::runtime_error("relaxation requires at least one protein chain with at least 2 residues");
+    const std::string result = writePdb(r.relaxed);
     // (checked, as --pdb is above: an unwritable --out printed the energies and exited 0 with no file)
-    std::ofstream o(out); o << writePdb(r.relaxed); o.close();
+    std::ofstream o(out); o << result; o.close();
     if (!o) throw std::runtime_error("cannot write " + out);
     printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
            r.einit, r.efinal, r.rmsd, r.passes, r.evaluations, r.violatingResidues, r.excluded, dt);
