@@ -2049,7 +2049,7 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
-#if LF_CHAI1_CONF_DEFER
+#if LF_CHAI1_CONF_DEFER && LF_CONF_TM_GPU
         deferHere = !shortHere && dense <= 24 &&
                     (!M.flag("trunk.dialect.chaiConfidence") || (t.n > 0 && t.n <= 16384)) &&
                     !M.flag("trunk.dialect.rnaPtm") &&
