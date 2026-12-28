@@ -2495,6 +2495,23 @@ __global__ void __launch_bounds__(192) vtExpandK(const uint8_t* vt, half* v, int
     v[(size_t)row * ld + c] = __float2half((float)e * inv);
   }
 }
+// (fable, #1114 block x step window, 12-28) Inside the step window (AF3_QKVG8_WIN, sampler.cuh) only the token blocks lo <= b < hi
+// leave mode 6: AF3_QKVG8_WIN_BLK=lo:hi, default 6:12; 0:24 = every block (the plain window). Natural 1,400-residue chains, 8a2
+// R10 S5 T200, 4 chains x 8 seeds x 5 samples, CA lDDT to crystals against mode 6: blocks 6..11 +.0107, every block +.0112,
+// mode 3 in all 200 steps +.0110, block 8 alone +.0067, blocks 6..17 +.0107.
+// qkWinBlkEdge(b): blocks b and b + 1 run different Q / K modes in this step. A mode-6 block's fused Down adds its residual and
+// launches the NEXT block's LN in the mode-6 form, so the block before an edge must not fuse (fused across a 6 -> 3 edge the
+// structures were garbage without any flag: results.tsv 12-26 11:17 and 12-28).
+inline std::pair<int, int> qkWinBlk() {
+  static const std::pair<int, int> v = []() -> std::pair<int, int> {
+    int a = 6, z = 12;
+    if (const char* e = getenv("AF3_QKVG8_WIN_BLK")) { if (sscanf(e, "%d:%d", &a, &z) != 2) { a = 6; z = 12; } }
+    return {a, z};
+  }();
+  return v;
+}
+inline bool qkWinBlkIn(int b) { const auto w = qkWinBlk(); return b >= w.first && b < w.second; }
+inline bool qkWinBlkEdge(int b) { return lfmath::DIFF_QKVG8_WIN && qkWinBlkIn(b) != qkWinBlkIn(b + 1); }
 // (fable #863h, 12-24) A fixed Hadamard mix of each head's 48 dims in the token attention's Q and K weights, for the blocks whose
 // Q / K are made from e4m3 and stored e4m3 (AF3_QKVG8=6, 8-bit level 2). q' = q H and k' = k H with H = H48 / sqrt(48)
 // orthogonal, so q' . k' = q . k: the attention is the same function, only the basis of the 48 codes differs. A few dims of a
@@ -4616,6 +4633,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       static const char* qkvg8Str = getenv("AF3_QKVG8");
       qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() && !fl90::PV_TRUNK_REDONE ? 6 : 3) : 0);
+      if (qkvg8Mode == 6 && lfmath::DIFF_QKVG8_WIN && qkWinBlkIn(b)) {
+        static const int winMode = getenv("AF3_QKVG8_WIN_MODE") ? atoi(getenv("AF3_QKVG8_WIN_MODE")) : 3;
+        qkvg8Mode = winMode;
+      }
       static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
       // (=1: V and the gate only. Q and K stay f16 from the f16 x; the LN writes x a second time, e4m3, where its W32 form runs)
       // (fable: between 1,025 and 1,536 rows neither one-wave form runs and the persistent 192 x 192 mix loses to the f16 kernel -
@@ -5436,7 +5457,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             if (const int lt = w8TrimDiffPrimeLate(trD); lt >= 0) (void)getD8(lt);
             auto& w8 = getD8(trD);
             const float downAlpha = 1.f / (downScale * w8.second);
-            if (fuseZyRes && b + 1 < tc.nblocks && qkvg8 && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW &&
+            if (fuseZyRes && !qkWinBlkEdge(b) && b + 1 < tc.nblocks && qkvg8 && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW &&
                 C == 768 && krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
                 (((uintptr_t)DT_ACT_BF16 | (uintptr_t)(z + C)) & 15u) == 0) {
               dgemm90::FuseResP fr{reinterpret_cast<half*>(DT_ACT_BF16), z + C, dtOffPtr, (int)ldr, n, (int)krows, aPropFuse};
@@ -6154,7 +6175,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   AtomTomaPlan atoma{};
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false;
+  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -8021,10 +8042,10 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
   const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma;
-  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma;
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow;
+    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
@@ -8035,7 +8056,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow; f.graphAtoma = atomaNow;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow; f.graphAtoma = atomaNow; f.graphQkWin = lfmath::DIFF_QKVG8_WIN;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);

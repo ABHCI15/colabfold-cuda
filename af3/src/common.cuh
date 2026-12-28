@@ -229,6 +229,9 @@ inline LF_TLS bool DTRIM_LATE = false;
 inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now launched or captured is past the noisy phase: dTrim16)
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
+// (#1114: 8-bit --approx=2 only. AF3_QKVG8_WIN=a:b keeps the token transformer's Q / K in f16 (mode AF3_QKVG8_WIN_MODE, default 3)
+//  for steps a <= step < b, counted from 1; 0 = off; unset = by noise level, 8.2 to .08 A: sampler.cuh)
+inline LF_TLS bool DIFF_QKVG8_WIN = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 3 ? 3 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
