@@ -987,6 +987,10 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1008 `LF_GRAD_TC5_OPT`, on | an0308x (AKSHAY); test CODEX | B200, training only, pair attention from 256 tokens | The TMA kernel of the training forward. The softmax is scaled to its largest score plus 8, so no weight passes 1 and large values cannot overflow. AF3 pairformer block, forward + replay + backward, in ms: 4.5 → 4.3 at 256 tokens, 9.3 → 8.9 at 384, 16.5 → 15.9 at 512, 40.8 → 39.0 at 768. |
 | Fitted attention's Gram matrix | Darle19 (QUILL), KITE | L40S-class Ada, OpenBind-0 `--no-fp8 --approx` | One lane zeroed a value another could still have to read. That half is no longer written; nothing reads it. |
 | `--save-distogram` streamed | CODEX | AlphaFold 3 family, every card | The map goes to disk in slabs: up to 4 GiB less host memory at 4,096 tokens, same softmax. |
+| #956 `LF_FL_SP_SEER`, off | bio-rat (BIO-RAT); corrections CODEX | OpenBind-0 `--fp8 --approx` on Hopper, 1,153 to 2,048 tokens | Each group of four rows picks the key tiles it reads, and goes dense when a skipped tile might matter (judged by tile means, so not every miss is caught). H100 trunk, 11 passes: −1.7% at 1,200 tokens, −3.6% at 1,400. Off until its own FoldBench score (fb90). |
+| #1005 row chunks of 16 to 31 on Ada's wide pairs | lucl13; review CODEX | OpenDDE, Protenix-2, Mol-1 on Ada when memory is short | Such a chunk takes the 8-bit kernel as the others do, so a repeat gives the same answer. L40S at 1,000 tokens: same bytes and same time with memory to spare (three models). |
+| `--out=/dev/null` | Kieran Didi's #1000; CODEX | AF2, ESMFold2 | No side files are written beside it. |
+| cpp #356 | yoakiyama (HOMIE); test CODEX | Guidance only (off) | Modified residues and SMILES ligands get their pair bounds. Across a ring they are looser than the ring allows, and a SMILES bond is centred on one conformer: fine for a clash floor, not as a tight restraint. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
