@@ -67,8 +67,8 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #ifndef LF_CHAI1_PARFAST
 #define LF_CHAI1_PARFAST 0
 #endif
-#ifndef LF_CHAI1_PARFAST_CONF        // the confidence head's pairformer
-#define LF_CHAI1_PARFAST_CONF LF_CHAI1_PARFAST
+#ifndef LF_CHAI1_CONF_FAST           // the confidence head's pairformer
+#define LF_CHAI1_CONF_FAST 0
 #endif
 #ifndef LF_CHAI1_PARFAST_MSA         // the pair updates of the MSA stack
 #define LF_CHAI1_PARFAST_MSA LF_CHAI1_PARFAST
@@ -4750,7 +4750,7 @@ inline bool ada384On(int C) {
   (void)C; return false;
 #endif
 }
-#if LF_CHAI1_PARFAST_CONF
+#if LF_CHAI1_CONF_FAST
 template <class T>
 int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask, const float* seqMask,
                                int n, int C, int Cs, int blocks, const std::string& blockPrefix,
