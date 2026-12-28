@@ -88,6 +88,134 @@ __global__ void mergeGateBwdT(const real* __restrict__ dab, const real* __restri
 }
 
 #ifndef GRAD_F64
+// Fused channel-major [C, rows] -> row-major [rows, C] centre LayerNorm forward & backward for TriMul BF16:
+// eliminates the float [rows, C] temporary (cudaMallocAsync / ARENA) and both channelsTBf transpose passes.
+template <int N>
+__global__ void lnCenterFwdCmBfK(const bf* __restrict__ ccm, const float* __restrict__ g, const float* __restrict__ b,
+                                 bf* __restrict__ cn, float* __restrict__ mean, float* __restrict__ rstd,
+                                 bf* __restrict__ xb, size_t rows, float eps) {
+  constexpr int C = 32 * N;
+  __shared__ bf tile[32][C + 8];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t r0 = (size_t)blockIdx.x * 32;
+  if (r0 + lane < rows) {
+    const size_t r = r0 + lane;
+    for (int c = warp; c < C; c += 8) tile[lane][c] = ccm[(size_t)c * rows + r];
+  }
+  __syncthreads();
+  float gg[N], bb[N];
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    gg[k] = g ? g[lane + 32 * k] : 1.f;
+    bb[k] = b ? b[lane + 32 * k] : 0.f;
+  }
+  for (int j = warp; j < 32 && r0 + j < rows; j += 8) {
+    const size_t r = r0 + j;
+    float xv[N], s = 0.f;
+#pragma unroll
+    for (int k = 0; k < N; ++k) { xv[k] = __bfloat162float(tile[j][lane + 32 * k]); s += xv[k]; }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const float mu = s / C;
+    float v = 0.f;
+#pragma unroll
+    for (int k = 0; k < N; ++k) { const float d = xv[k] - mu; v += d * d; }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    const float rs = rsqrtf(v / C + eps);
+    if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+      const int c = lane + 32 * k;
+      cn[r * C + c] = __float2bfloat16((xv[k] - mu) * rs * gg[k] + bb[k]);
+      xb[r * C + c] = __float2bfloat16(xv[k] - mu);
+    }
+  }
+}
+inline void lnCenterFwdCmBf(const LayerNorm& ln, const bf* ccm, bf* cn, LnSave& s, size_t rows) {
+  if (!rows) return;
+  const unsigned gr = (unsigned)((rows + 31) / 32);
+  bf* xb = const_cast<bf*>(static_cast<const bf*>(s.xb));
+  switch (ln.C / 32) {
+    case 1: lnCenterFwdCmBfK<1><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
+    case 2: lnCenterFwdCmBfK<2><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
+    case 3: lnCenterFwdCmBfK<3><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
+    case 4: lnCenterFwdCmBfK<4><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
+    case 8: lnCenterFwdCmBfK<8><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
+    default: break;
+  }
+}
+template <int N>
+__global__ void lnCenterBwdCmBfK(const bf* __restrict__ xb, const bf* __restrict__ dcn, const float* __restrict__ g,
+                                 const float* __restrict__ rstd, bf* __restrict__ dccm,
+                                 float* __restrict__ dg, float* __restrict__ db, size_t rows,
+                                 unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
+  constexpr int C = 32 * N;
+  __shared__ union {
+    bf tile[32][C + 8];
+    float sh[8][2 * C];
+  } sm;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float gg[N], pg[N], pb[N];
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    gg[k] = g ? g[lane + 32 * k] : 1.f;
+    pg[k] = 0.f; pb[k] = 0.f;
+  }
+  for (size_t r0 = (size_t)blockIdx.x * 32; r0 < rows; r0 += (size_t)gridDim.x * 32) {
+    for (int j = warp; j < 32 && r0 + j < rows; j += 8) {
+      const size_t r = r0 + j;
+      const float rs = rstd[r];
+      float xh[N], dv[N], s1 = 0.f, s2 = 0.f;
+#pragma unroll
+      for (int k = 0; k < N; ++k) {
+        const int c = lane + 32 * k;
+        xh[k] = __bfloat162float(xb[r * C + c]) * rs;
+        dv[k] = __bfloat162float(dcn[r * C + c]);
+        const float dh = dv[k] * gg[k];
+        s1 += dh; s2 += dh * xh[k];
+        pg[k] += dv[k] * xh[k]; pb[k] += dv[k];
+      }
+      for (int o = 16; o; o >>= 1) { s1 += __shfl_xor_sync(~0u, s1, o); s2 += __shfl_xor_sync(~0u, s2, o); }
+      s1 /= C; s2 /= C;
+#pragma unroll
+      for (int k = 0; k < N; ++k)
+        sm.tile[j][lane + 32 * k] = __float2bfloat16(rs * (dv[k] * gg[k] - s1 - xh[k] * s2));
+    }
+    __syncthreads();
+    if (r0 + lane < rows) {
+      const size_t r = r0 + lane;
+      for (int c = warp; c < C; c += 8) dccm[(size_t)c * rows + r] = sm.tile[lane][c];
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    sm.sh[warp][lane + 32 * k] = pg[k];
+    sm.sh[warp][C + lane + 32 * k] = pb[k];
+  }
+  __syncthreads();
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    float a = 0.f, b = 0.f;
+    for (int w = 0; w < 8; ++w) { a += sm.sh[w][c]; b += sm.sh[w][C + c]; }
+    if (dg) addFx(&dg[c], fg ? fg + c : nullptr, a);
+    if (db) addFx(&db[c], fb ? fb + c : nullptr, b);
+  }
+}
+inline void lnCenterBwdCmBf(LayerNorm& ln, const LnSave& s, const bf* dcn, bf* dccm, size_t rows) {
+  if (!rows) return;
+  const unsigned gr = (unsigned)std::min<size_t>((rows + 31) / 32, 1024);
+  const bf* xb = static_cast<const bf*>(s.xb);
+  const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);
+  switch (ln.C / 32) {
+    case 1: lnCenterBwdCmBfK<1><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
+    case 2: lnCenterBwdCmBfK<2><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
+    case 3: lnCenterBwdCmBfK<3><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
+    case 4: lnCenterBwdCmBfK<4><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
+    case 8: lnCenterBwdCmBfK<8><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
+    default: break;
+  }
+  fg.finish(); fb.finish();
+}
+
 // channelsT on bf16: mode 0 / 2 a [rows][C2] tile (float or bf16; 2: the product of two bf16 ones) to bf16
 // channel-major, mode 1 bf16 channel-major back to float [rows][C2]
 template <class X>
@@ -455,11 +583,11 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     GK(cudaFreeAsync(pre, STREAM));
   }
   // (the centre is a temporary: its LayerNorm saves it centred in bf16 - nothing else in the backward reads it)
-  real* center;
-  GK(cudaMallocAsync(&center, rows * m.I * sizeof(real), STREAM));
-  s.center = center;
   bf* cn = bfGet(rows * m.I);
-  {
+  const bool fusedCmLn = m.I == 32 || m.I == 64 || m.I == 96 || m.I == 128 || m.I == 256;
+  if (fusedCmLn) {
+    s.center = nullptr;
+    s.lnC = {nullptr, ARENA.get(rows), ARENA.get(rows), bfGet(rows * m.I)};
     Scratch scratch;
     const bf *A = ab, *B = ab + (size_t)m.I * rows;
     if (m.swapAB) std::swap(A, B);
@@ -468,12 +596,27 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     const float alpha = m.divideByLength ? 1.f / L : 1.f;
     if (m.outgoing) bmmBf(false, true, L, L, L, A, st, B, st, ccm, st, m.I, alpha);
     else bmmBf(true, false, L, L, L, B, st, A, st, ccm, st, m.I, alpha);
-    dim3 g2((unsigned)((rows + 31) / 32), (m.I + 31) / 32);
-    channelsTBf<<<g2, b, 0, STREAM>>>(ccm, nullptr, s.center, rows, m.I, false, 1);
+    lnCenterFwdCmBf(m.lnCenter, ccm, cn, s.lnC, rows);
+  } else {
+    real* center;
+    GK(cudaMallocAsync(&center, rows * m.I * sizeof(real), STREAM));
+    s.center = center;
+    {
+      Scratch scratch;
+      const bf *A = ab, *B = ab + (size_t)m.I * rows;
+      if (m.swapAB) std::swap(A, B);
+      bf* ccm = bfGet(rows * m.I);
+      const long long st = (long long)L * L;
+      const float alpha = m.divideByLength ? 1.f / L : 1.f;
+      if (m.outgoing) bmmBf(false, true, L, L, L, A, st, B, st, ccm, st, m.I, alpha);
+      else bmmBf(true, false, L, L, L, B, st, A, st, ccm, st, m.I, alpha);
+      dim3 g2((unsigned)((rows + 31) / 32), (m.I + 31) / 32);
+      channelsTBf<<<g2, b, 0, STREAM>>>(ccm, nullptr, s.center, rows, m.I, false, 1);
+    }
+    s.lnC = lnForward(m.lnCenter, s.center, cn, rows, true);
+    GK(cudaFreeAsync(center, STREAM));
+    s.center = nullptr;
   }
-  s.lnC = lnForward(m.lnCenter, s.center, cn, rows, true);
-  GK(cudaFreeAsync(center, STREAM));
-  s.center = nullptr;
   bf* po = bfGet(rows * m.C);   // the output projection before its gate, kept (the backward recomputed it)
   linearFwdBf(m.out, cn, po, rows);
   if (rs.in && m.C % 4 == 0 && GS % 4 == 0 && ((uintptr_t)out | (uintptr_t)rs.in) % 16 == 0 && (uintptr_t)po % 8 == 0 &&
@@ -517,11 +660,16 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   }
   bf* dcn = bfGet(rows * m.I);   // (only the centre norm's backward reads it)
   linearBwdBf(m.out, cn, dpo, dcn, rows);
-  real* dcenter = ARENA.get(rows * m.I);
-  lnBackward(m.lnCenter, s.lnC, dcn, dcenter, rows, false);
   bf* dccm = bfGet(rows * m.I);
-  dim3 b(32, 8), g1((unsigned)((rows + 31) / 32), (m.I + 31) / 32);
-  channelsTBf<<<g1, b, 0, STREAM>>>(dcenter, nullptr, dccm, rows, m.I, false, 0);
+  dim3 b(32, 8);
+  if (s.lnC.xb && (m.I == 32 || m.I == 64 || m.I == 96 || m.I == 128 || m.I == 256)) {
+    lnCenterBwdCmBf(m.lnCenter, s.lnC, dcn, dccm, rows);
+  } else {
+    real* dcenter = ARENA.get(rows * m.I);
+    lnBackward(m.lnCenter, s.lnC, dcn, dcenter, rows, false);
+    dim3 g1((unsigned)((rows + 31) / 32), (m.I + 31) / 32);
+    channelsTBf<<<g1, b, 0, STREAM>>>(dcenter, nullptr, dccm, rows, m.I, false, 0);
+  }
   bf* dab = bfGet(rows * I2);
   const bf *A = ab, *B = ab + (size_t)m.I * rows;
   bf *dA = dab, *dB = dab + (size_t)m.I * rows;
