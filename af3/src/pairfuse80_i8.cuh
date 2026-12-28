@@ -2509,9 +2509,9 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 // Kernel 4b: goutTrans80I8M128K<NH> — Opt-in M=128 (16x8 2D Tile) GridCol Out +
 //   PairTransition (SwiGLU) [+ optional NH=16 #549 TRANS_HEADS epilogue], C=128.
 //   256t (8w), 45.25 KB SMEM (<= 48 KB -> 2 CTAs/SM = 16 warps/SM on sm_80 & sm_86),
-//   128 regs, 0 B stack/spills, 0.5x L2 weight traffic vs M=64, single-op pf8_rcpFast
-//   (zero hot-path CALL.REL), Zmid-free Phase-1 pair write + L2-resident epilogue reload,
-//   conflict-free 4 KB acc[15] SMEM stash. Guarded by LF_PAIRFUSE80_I8_TRANS_M128=0.
+//   The Ampere path uses pf8_rcpFast. On Ada, match the M=64 quantization
+//   at all three boundaries and keep its activation and fallback choices.
+//   The M=128 scheduling, shared accumulator and weight layout are unchanged.
 // -----------------------------------------------------------------------------
 template <int NH = 0>
 __global__ void __launch_bounds__(256, 2)
@@ -2524,6 +2524,12 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
                    const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8M128K supports NH=0 or NH=16");
+  constexpr bool match64 = __CUDA_ARCH__ == 890;
+  constexpr float qMax = match64 ? 126.999f : 126.99f;
+  auto quantScale = [&](float mx) {
+    if constexpr (match64) return qMax * pf8_rcp(mx);
+    else return qMax * pf8_rcpFast(mx);
+  };
   constexpr int C = 128;
   constexpr uint32_t ST_OUT    = 8192u;
   constexpr uint32_t RING_OFF  = 0u;
@@ -2589,8 +2595,8 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
       uM = pf8_quadMaxBits(uM);
       const float mx = __uint_as_float(uM);
       const bool ok = lv && (uM > 0x0d800000u && uM < 0x7f800000u);
-      const float qs = ok ? (126.99f * pf8_rcpFast(mx)) : 0.f;
-      xInv[h] = !lv ? 0.f : (uM >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok ? mx * (1.f / 126.99f) : 0.f));
+      const float qs = ok ? quantScale(mx) : 0.f;
+      xInv[h] = !lv ? 0.f : (uM >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok ? mx * (1.f / qMax) : 0.f));
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&gv[ks].x));
@@ -2672,31 +2678,50 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     __syncthreads();
 
     size_t g0, g1, p0, p1;
-    const uint32_t liveMask = (idxOf(warp * 16 + g, g0, p0) ? 1u : 0u) |
-                              (idxOf(warp * 16 + g + 8, g1, p1) ? 2u : 0u);
-    pf8_lnQuantZNewFast(zReg, sumZ, liveMask, lnScale, lnOffset, tig, xa, xInv);
+    const bool live[2] = {idxOf(warp * 16 + g, g0, p0), idxOf(warp * 16 + g + 8, g1, p1)};
+    if constexpr (match64)
+      pf8_lnQuantZNew(zReg, sumZ, live, lnScale, lnOffset, tig, xa, xInv);
+    else
+      pf8_lnQuantZNewFast(zReg, sumZ, (live[0] ? 1u : 0u) | (live[1] ? 2u : 0u), lnScale, lnOffset, tig, xa, xInv);
   }
 
-  const bool needSafe = __syncthreads_or(!(xInv[0] < 1024.f) || !(xInv[1] < 1024.f));
-  if (needSafe) {
+  // One M=128 CTA covers two independent 8x8 tiles from the M=64 launch.
+  // One exceptional row must not switch the other tile to floating-point fallback.
+  unsigned fixedTiles = 0;
+  const bool unsafeRow = !(xInv[0] < 1024.f) || !(xInv[1] < 1024.f);
+  if (__syncthreads_or(unsafeRow)) {
+    if constexpr (match64) {
+      const int lo = __syncthreads_or(tid < 128 && unsafeRow);
+      const int hi = __syncthreads_or(tid >= 128 && unsafeRow);
+      fixedTiles = (lo ? 1u : 0u) | (hi ? 2u : 0u);
+    } else fixedTiles = 3u;
+    const bool fix = (fixedTiles & (1u << (tid >> 7))) != 0;
     __nv_bfloat16* Zmid = reinterpret_cast<__nv_bfloat16*>(smem);
     const int sWarp = tid >> 5, sLane = tid & 31, sG = sLane >> 2, sTig = sLane & 3;
+    // A single tile uses the first 16 KiB. Leave the scales at INVW2_OFF intact.
+    const int zWarp = fixedTiles == 3u ? sWarp : (sWarp & 3);
     size_t g0, g1, p0, p1;
     const bool l0 = idxOf(sWarp * 16 + sG, g0, p0);
     const bool l1 = idxOf(sWarp * 16 + sG + 8, g1, p1);
+    if (fix) {
 #pragma unroll
-    for (int nC = 0; nC < 4; ++nC) {
-      const int cBase = nC * 32 + sTig * 8;
-      *reinterpret_cast<uint4*>(Zmid + pf8_sw128(sWarp * 16 + sG, cBase)) =
-          l0 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p0 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
-      *reinterpret_cast<uint4*>(Zmid + pf8_sw128(sWarp * 16 + sG + 8, cBase)) =
-          l1 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p1 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
+      for (int nC = 0; nC < 4; ++nC) {
+        const int cBase = nC * 32 + sTig * 8;
+        *reinterpret_cast<uint4*>(Zmid + pf8_sw128(zWarp * 16 + sG, cBase)) =
+            l0 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p0 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(Zmid + pf8_sw128(zWarp * 16 + sG + 8, cBase)) =
+            l1 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p1 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
     __syncthreads();
-    pf8_fixupTransWarp<NH>(Zmid, lnScale, lnOffset, W1Raw, W2Raw,
-                           reinterpret_cast<__nv_bfloat16*>(pair), p0, p1, l0, l1, sWarp, sLane, I,
-                           hScale, hOffset, Wh, hOut, n);
-    return;
+    if (fix) {
+      pf8_fixupTransWarp<NH>(Zmid, lnScale, lnOffset, W1Raw, W2Raw,
+                             reinterpret_cast<__nv_bfloat16*>(pair), p0, p1, l0, l1, zWarp, sLane, I,
+                             hScale, hOffset, Wh, hOut, n);
+    }
+    if (fixedTiles == 3u) return;
+    // Both halves still load weights and participate in every CTA barrier.
+    __syncthreads();
   }
 
   const int chunks = I >> 6;
@@ -2751,11 +2776,25 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
         pf8_mmaS8(hb, xa[3], f1[2], f1[3]);
         const float2 sa = *reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2);
         const float2 sb_ = *reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2);
+#if __CUDA_ARCH__ == 890
+#if LF_PAIRFUSE80_I8_TRANS_V2
+        const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * (pf8_i2f(hb[0]) * sb_.x);
+        const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * (pf8_i2f(hb[1]) * sb_.y);
+        const float b0 = pf8_siluHalf(pf8_i2f(ha[2]) * (xInv[1] * sa.x)) * (pf8_i2f(hb[2]) * sb_.x);
+        const float b1 = pf8_siluHalf(pf8_i2f(ha[3]) * (xInv[1] * sa.y)) * (pf8_i2f(hb[3]) * sb_.y);
+#else
+        const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * (pf8_i2f(hb[0]) * (xInv[0] * sb_.x));
+        const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * (pf8_i2f(hb[1]) * (xInv[0] * sb_.y));
+        const float b0 = pf8_siluHalf(pf8_i2f(ha[2]) * (xInv[1] * sa.x)) * (pf8_i2f(hb[2]) * (xInv[1] * sb_.x));
+        const float b1 = pf8_siluHalf(pf8_i2f(ha[3]) * (xInv[1] * sa.y)) * (pf8_i2f(hb[3]) * (xInv[1] * sb_.y));
+#endif
+#else
         const float nbX = -12582912.f * sb_.x, nbY = -12582912.f * sb_.y;
         const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * fmaf(pf8_magicF(hb[0]), sb_.x, nbX);
         const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * fmaf(pf8_magicF(hb[1]), sb_.y, nbY);
         const float b0 = pf8_siluHalf(pf8_i2f(ha[2]) * (xInv[1] * sa.x)) * fmaf(pf8_magicF(hb[2]), sb_.x, nbX);
         const float b1 = pf8_siluHalf(pf8_i2f(ha[3]) * (xInv[1] * sa.y)) * fmaf(pf8_magicF(hb[3]), sb_.y, nbY);
+#endif
         hSm[(sub * 4 + nt) * 256 + tid] = make_uint2(pf8_packBf2(a0, a1), pf8_packBf2(b0, b1));
         uMaxH0 = max(uMaxH0, max(pf8_absBits(a0), pf8_absBits(a1)));
         uMaxH1 = max(uMaxH1, max(pf8_absBits(b0), pf8_absBits(b1)));
@@ -2770,10 +2809,15 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     const float mxH0 = __uint_as_float(uMaxH0), mxH1 = __uint_as_float(uMaxH1);
     const bool okH0 = (uMaxH0 > 0x0d800000u && uMaxH0 < 0x7f800000u);
     const bool okH1 = (uMaxH1 > 0x0d800000u && uMaxH1 < 0x7f800000u);
-    const float qsH0 = okH0 ? (126.99f * pf8_rcpFast(mxH0)) : 0.f;
-    const float qsH1 = okH1 ? (126.99f * pf8_rcpFast(mxH1)) : 0.f;
-    const float invH0 = (uMaxH0 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH0 ? (mxH0 * (1.f / 126.99f)) * xInv[0] : 0.f);
-    const float invH1 = (uMaxH1 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH1 ? (mxH1 * (1.f / 126.99f)) * xInv[1] : 0.f);
+    const float qsH0 = okH0 ? quantScale(mxH0) : 0.f;
+    const float qsH1 = okH1 ? quantScale(mxH1) : 0.f;
+#if __CUDA_ARCH__ == 890 && !LF_PAIRFUSE80_I8_TRANS_V2
+    const float invH0 = (uMaxH0 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH0 ? mxH0 * (1.f / qMax) : 0.f);
+    const float invH1 = (uMaxH1 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH1 ? mxH1 * (1.f / qMax) : 0.f);
+#else
+    const float invH0 = (uMaxH0 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH0 ? (mxH0 * (1.f / qMax)) * xInv[0] : 0.f);
+    const float invH1 = (uMaxH1 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH1 ? (mxH1 * (1.f / qMax)) * xInv[1] : 0.f);
+#endif
 
     uint32_t hh[2][4];
 #pragma unroll
@@ -2842,8 +2886,9 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
   const int eWarp = eTid >> 5, eLane = eTid & 31, eG = eLane >> 2, eTig = eLane & 3;
   size_t eg0, eg1, epIdx[2];
   bool eLive[2];
-  eLive[0] = idxOf(eWarp * 16 + eG, eg0, epIdx[0]);
-  eLive[1] = idxOf(eWarp * 16 + eG + 8, eg1, epIdx[1]);
+  const bool writePair = (fixedTiles & (1u << (eTid >> 7))) == 0;
+  eLive[0] = writePair && idxOf(eWarp * 16 + eG, eg0, epIdx[0]);
+  eLive[1] = writePair && idxOf(eWarp * 16 + eG + 8, eg1, epIdx[1]);
 
   constexpr int LDH = 24;
   half* Hs = reinterpret_cast<half*>(smem + 16384u);
@@ -2966,7 +3011,8 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     const size_t totalRows = (size_t)nu * nu;
     const int rl_loc = eTid & 15;
     const size_t rl = (size_t)blockIdx.y * 16 + (unsigned)rl_loc;
-    if (rl < rowsChunk) {
+    // The head stores have redistributed rows across warps.
+    if (rl < rowsChunk && !(fixedTiles & (1u << (rl_loc >> 3)))) {
       const size_t iGlob = r0Chunk + rl;
 #pragma unroll
       for (int it = 0; it < 8; ++it) {
