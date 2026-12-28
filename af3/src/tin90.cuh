@@ -14,6 +14,7 @@
 #include "gin90.cuh"
 #endif
 #include <cuda_fp8.h>
+#include "q16bytes.h"
 
 #ifndef LF_AF2_TIN3WG
 #define LF_AF2_TIN3WG 1
@@ -485,7 +486,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             }
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              return bytes16::roundPlaneBF16x2(u);
             };
             if (!AF2_BIAS && p.pk && (FOLD || !p.bias)) {
               auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
@@ -697,7 +698,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              return bytes16::roundPlaneBF16x2(u);
             };
             pA[m] = maskBf2(gate2H(pa, ga, hmA));
             pB[m] = maskBf2(gate2H(pb, gb, hmB));
@@ -915,7 +916,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             };
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              return bytes16::roundPlaneBF16x2(u);
             };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -926,7 +927,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           } else {
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              return bytes16::roundPlaneBF16x2(u);
             };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
