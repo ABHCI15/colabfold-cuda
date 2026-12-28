@@ -113,6 +113,12 @@ struct BalSched {
 #ifndef LF_FL16_4X4_OPT
 #define LF_FL16_4X4_OPT 1
 #endif
+#ifndef LF_FL16_P6
+#define LF_FL16_P6 0
+#endif
+#ifndef LF_FL16_P6_TH
+#define LF_FL16_P6_TH 11  // Threshold headroom (octaves) when LF_FL16_P6 != 0; 11 keeps 13-octave bottom tail (matching WARP #1071) at 512.0 ceiling.
+#endif
 
 struct SplitTail {
   int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1, headPair = 0;
@@ -290,10 +296,13 @@ struct PVAcc4x4 {
 };
 
 #if LF_FL90
+template <int P_SH = 4>
 FL90_DEVI uint32_t ex2h2FoldA64_4(uint32_t s, uint32_t b) {
+  static_assert(P_SH == 4 || P_SH == 6 || P_SH == 8 || P_SH == 9, "ex2h2FoldA64_4 P_SH");
+  constexpr uint32_t M = (P_SH == 9) ? 0x00020002u : (P_SH == 8) ? 0x00040004u : (P_SH == 6) ? 0x00100010u : 0x00400040u;
   uint32_t r, q;
-  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
-  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(M), "r"(b));
+  asm("shf.l.clamp.b32 %0, 0, %1, %2;" : "=r"(q) : "r"(r), "n"(P_SH));
   return q;
 }
 // Tuned FP16x2 cubic exp2 on HFMA2+ALU pipes to offload saturated SFU in 16d/8d:
@@ -320,7 +329,7 @@ FL90_DEVI void loadBias4x4(int tq, int s, uint32_t bBase0, uint32_t bBase1, uint
   if constexpr (N >= 48) { ld(bBase2 + bStg); S[8] = r4[0]; S[9] = r4[1]; S[10] = r4[2]; S[11] = r4[3]; }
   if constexpr (N >= 64) { ld(bBase3 + bStg); S[12] = r4[0]; S[13] = r4[1]; S[14] = r4[2]; S[15] = r4[3]; }
 }
-template <int N, bool IS_FIRST, bool APPROX, int FENCE_MODE = 0, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false>
+template <int N, bool IS_FIRST, bool APPROX, int FENCE_MODE = 0, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false, int P_SH = 4>
 FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
                                 uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold,
                                 uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo,
@@ -333,11 +342,14 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
     else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
   }
   if constexpr (APPROX) {
+    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
+    constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
+    constexpr uint32_t ADD_TH = (P_SH == 9) ? 0x00300030u : (P_SH == 8) ? 0x00600060u : (P_SH == 6) ? 0x01800180u : 0x06000600u;
     if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-      both = __hadd2(__halves2half2(hceil(__low2half(both)), hceil(__high2half(both))), __float2half2_rn(7.f));
+      both = __hadd2(__halves2half2(hceil(__low2half(both)), hceil(__high2half(both))), __float2half2_rn(TH_OFF));
       if constexpr (!IS_FIRST) both = __hmax2_nan(both, threshold);
       const uint32_t bU = asU32(both), lo = bU & 0xffffu, hi = bU >> 16;
       if ((lo & 0x7fffu) > 0x67e8u && lo != 0xfc00u) ovfMask |= ovfBitLo;
@@ -354,7 +366,7 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
       }
       threshold = both;
       uint32_t nb;
-      asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(nb) : "r"(bU), "r"(0x80408040u), "r"(0x06000600u));
+      asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(nb) : "r"(bU), "r"(NEG_M), "r"(ADD_TH));
       if (lo == 0xfc00u) nb &= 0xffff0000u;
       if (hi == 0xfc00u) nb &= 0x0000ffffu;
       bFold = nb;
@@ -368,10 +380,10 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
     if constexpr (FENCE_MODE == 1) {
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
       }
       wgFence();
@@ -382,17 +394,17 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
     } else if constexpr (FENCE_MODE == 2) {
 #pragma unroll
       for (int kk = 0; kk < N / 16; kk += 2) {
-        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         if (kk + 1 < N / 16) {
           const int k1 = kk + 1;
-          S[4 * k1 + 0] = ex2h2FoldA64_4(S[4 * k1 + 0], b0);
-          S[4 * k1 + 2] = ex2h2FoldA64_4(S[4 * k1 + 2], b0);
-          S[4 * k1 + 1] = ex2h2FoldA64_4(S[4 * k1 + 1], b1);
-          S[4 * k1 + 3] = ex2h2FoldA64_4(S[4 * k1 + 3], b1);
+          S[4 * k1 + 0] = ex2h2FoldA64_4<P_SH>(S[4 * k1 + 0], b0);
+          S[4 * k1 + 2] = ex2h2FoldA64_4<P_SH>(S[4 * k1 + 2], b0);
+          S[4 * k1 + 1] = ex2h2FoldA64_4<P_SH>(S[4 * k1 + 1], b1);
+          S[4 * k1 + 3] = ex2h2FoldA64_4<P_SH>(S[4 * k1 + 3], b1);
           asm volatile("" : "+r"(S[4 * k1 + 0]), "+r"(S[4 * k1 + 1]), "+r"(S[4 * k1 + 2]), "+r"(S[4 * k1 + 3]) :: "memory");
         }
         wgFence();
@@ -404,10 +416,10 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
     } else {
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         acc.mma(S + 4 * kk, vdLast + (uint64_t)(N / 16 - 1 - kk) * 0x003fffc0ull);
@@ -476,7 +488,7 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
   }
   wgCommit();
 }
-template <int N, bool IS_FIRST, bool APPROX, bool ONE_FENCE = false, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false>
+template <int N, bool IS_FIRST, bool APPROX, bool ONE_FENCE = false, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false, int P_SH = 4>
 FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold,
                              uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo,
@@ -484,7 +496,7 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              int preTq = PRE_TQ) {
   const uint32_t startLast = startBaseS + (uint32_t)s * startStepS + (uint32_t)(N / 16 - 1) * (64u - (64u << 16));
   const uint64_t vdLast = ((2ull << 62) | (32ull << 32)) | (uint64_t)startLast;
-  softmaxPV_4x4_vd<N, IS_FIRST, APPROX, ONE_FENCE, PRE_TQ, STG, BIAS_T>(
+  softmaxPV_4x4_vd<N, IS_FIRST, APPROX, ONE_FENCE, PRE_TQ, STG, BIAS_T, P_SH>(
       s, vdLast, S, acc, peaks, threshold, bFold, ovfMask, ovfBitLo, nextS, bBase0, bBase1, bBase2, bBase3, preTq);
 }
 
@@ -855,7 +867,7 @@ FL90_DEVI void issueQK8_4x4(int s, uint32_t kdRowLo, uint32_t qRowAddr, uint32_t
   wgCommit();
 }
 
-template <bool IS_FIRST, bool APPROX, int STG, bool BIAS_T = false>
+template <bool IS_FIRST, bool APPROX, int STG, bool BIAS_T = false, int P_SH = 4>
 FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
                                uint64_t vdLast, uint32_t kdRowLo, uint32_t qBAddr,
                                uint32_t (&S)[16], uint32_t (&C)[16], PVAcc4x4& accPrev, PVAcc4x4& acc,
@@ -868,11 +880,14 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
     else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
   }
   if constexpr (APPROX) {
+    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
+    constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
+    constexpr uint32_t ADD_TH = (P_SH == 9) ? 0x00300030u : (P_SH == 8) ? 0x00600060u : (P_SH == 6) ? 0x01800180u : 0x06000600u;
     if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-      both = __hadd2(__halves2half2(hceil(__low2half(both)), hceil(__high2half(both))), __float2half2_rn(7.f));
+      both = __hadd2(__halves2half2(hceil(__low2half(both)), hceil(__high2half(both))), __float2half2_rn(TH_OFF));
       if constexpr (!IS_FIRST) both = __hmax2_nan(both, threshold);
       const uint32_t bU = asU32(both), lo = bU & 0xffffu, hi = bU >> 16;
       if ((lo & 0x7fffu) > 0x67e8u && lo != 0xfc00u) ovfMask |= ovfBitLo;
@@ -889,7 +904,7 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
       }
       threshold = both;
       uint32_t nb;
-      asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(nb) : "r"(bU), "r"(0x80408040u), "r"(0x06000600u));
+      asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(nb) : "r"(bU), "r"(NEG_M), "r"(ADD_TH));
       if (lo == 0xfc00u) nb &= 0xffff0000u;
       if (hi == 0xfc00u) nb &= 0x0000ffffu;
       bFold = nb;
@@ -900,10 +915,10 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
     const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
     acc.fence();
     auto doKA = [&](int kk) __attribute__((always_inline)) {
-      S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
-      S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
-      S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
-      S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
+      S[4 * kk + 0] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 0], b0);
+      S[4 * kk + 2] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 2], b0);
+      S[4 * kk + 1] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 1], b1);
+      S[4 * kk + 3] = ex2h2FoldA64_4<P_SH>(S[4 * kk + 3], b1);
       asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     };
     doKA(0); doKA(1);
