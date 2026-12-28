@@ -1011,32 +1011,41 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     }
   }
   d.entries = 6 * nb;
-  d.single = dalloc((size_t)T * Ct); d.snScaled = dalloc((size_t)2 * nb * T * Ct);
-  d.snScaledH = dallocT<half>((size_t)3 * T * Ct);
-  d.G = dalloc((size_t)T * d.entries * Ct); d.scales = dalloc((size_t)2 * nb * Ct);
-  std::vector<const void*> w(d.entries), x(d.entries), y(d.entries);
-  for (int b = 0; b < nb; ++b) {
-    std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";
-    const char* part[2] = {"attention/", "transition/"};
-    for (int k = 0; k < 2; ++k) {
-      std::string P = B + part[k];
-      CK(cudaMemcpyAsync(d.scales + (size_t)(2 * b + k) * Ct, F(P + "adaln/singleScale"), Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
-      const float* in = d.snScaled + (size_t)(2 * b + k) * T * Ct;
-      w[4 * b + 2 * k] = F(P + "adaln/gateWeights"); x[4 * b + 2 * k] = in;
-      w[4 * b + 2 * k + 1] = F(P + "adaln/shiftWeights"); x[4 * b + 2 * k + 1] = in;
-      w[4 * nb + 2 * b + k] = F(P + "outGateWeights"); x[4 * nb + 2 * b + k] = d.single;
+  d.single = dalloc((size_t)T * Ct);
+  // denoiseAtLevel sets GEMM16 = FAST for every step. Allocate only the layout
+  // that singleProjections will use. The sampler shares it across all samples.
+  const bool folded = FAST && Ct == 768;
+  // gHalf writes and reads halves. Keep one full float stride even at T=1:
+  // adaLN forms its entry pointers in floats before converting the offsets.
+  const bool packedG = folded && d.flashBias && T >= 2;
+  d.G = dalloc((size_t)T * d.entries * Ct / (packedG ? 2 : 1));
+  if (!folded) {
+    d.snScaled = dalloc((size_t)2 * nb * T * Ct);
+    d.scales = dalloc((size_t)2 * nb * Ct);
+    std::vector<const void*> w(d.entries), x(d.entries), y(d.entries);
+    for (int b = 0; b < nb; ++b) {
+      std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";
+      const char* part[2] = {"attention/", "transition/"};
+      for (int k = 0; k < 2; ++k) {
+        std::string P = B + part[k];
+        CK(cudaMemcpyAsync(d.scales + (size_t)(2 * b + k) * Ct, F(P + "adaln/singleScale"), Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
+        const float* in = d.snScaled + (size_t)(2 * b + k) * T * Ct;
+        w[4 * b + 2 * k] = F(P + "adaln/gateWeights"); x[4 * b + 2 * k] = in;
+        w[4 * b + 2 * k + 1] = F(P + "adaln/shiftWeights"); x[4 * b + 2 * k + 1] = in;
+        w[4 * nb + 2 * b + k] = F(P + "outGateWeights"); x[4 * nb + 2 * b + k] = d.single;
+      }
     }
-  }
-  for (int e = 0; e < d.entries; ++e) y[e] = d.G + (size_t)e * Ct;
-  std::vector<const void*> all(w); all.insert(all.end(), x.begin(), x.end()); all.insert(all.end(), y.begin(), y.end());
-  d.ptrs = (const void**)upload((const uintptr_t*)all.data(), all.size());
-  if (FAST && Ct == 768) {
+    for (int e = 0; e < d.entries; ++e) y[e] = d.G + (size_t)e * Ct;
+    std::vector<const void*> all(w); all.insert(all.end(), x.begin(), x.end()); all.insert(all.end(), y.begin(), y.end());
+    d.ptrs = (const void**)upload((const uintptr_t*)all.data(), all.size());
+  } else {
+    d.snScaledH = dallocT<half>((size_t)3 * T * Ct);
     static half *cachedWAda = nullptr, *cachedWOut = nullptr;
     static const bool hook = (FORGET_HOOKS.push_back([] { cachedWAda = cachedWOut = nullptr; }), true);
     (void)hook;
     if (!cachedWAda) {
-      cachedWAda = wpool<half>((size_t)Ct * 4 * nb * Ct);
-      cachedWOut = wpool<half>((size_t)Ct * 2 * nb * Ct);
+      half* wa = wpool<half>((size_t)Ct * 4 * nb * Ct);
+      half* wo = wpool<half>((size_t)Ct * 2 * nb * Ct);
       std::vector<const void*> hp(10 * nb);
       for (int b = 0; b < nb; ++b) {
         std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";
@@ -1051,8 +1060,9 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
         }
       }
       const void** dhp = (const void**)upload((const uintptr_t*)hp.data(), hp.size());
-      buildAdaOutWeightsK<<<256, 256, 0, STREAM>>>(dhp, cachedWAda, cachedWOut, Ct, nb);
+      buildAdaOutWeightsK<<<256, 256, 0, STREAM>>>(dhp, wa, wo, Ct, nb);
       CK(cudaFreeAsync(dhp, STREAM));
+      cachedWAda = wa; cachedWOut = wo;   // publish the complete pair together
     }
     d.wAda = cachedWAda;
     d.wOut = cachedWOut;
