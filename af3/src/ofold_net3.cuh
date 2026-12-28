@@ -334,16 +334,30 @@ inline DenoiseCtx denoiseContextT(const Ctx& c, const Trunk& t) {
   // the pair: LN_w([z, rel]) projected, then two MoE transitions
   {
     const int Cr = cd.dim("relative_position_embedder/output_projection/weight", 0);
-    XT* cat = tmp<XT>(P * (t.Cz + Cr)); float* rel = tmpf(P * Cr);
-    relEmbK<<<blocks(P * Cr), 256, 0, STREAM>>>(rel, cd("relative_position_embedder/output_projection/weight"), c.buckets, P, Cr, 0);
-    if constexpr (std::is_same_v<PT, float>) concatCols(cat, t.Z<float>(), t.Cz, rel, Cr, P);
-    else concatColsK<<<blocks(P * (t.Cz + Cr)), 256, 0, STREAM>>>(cat, t.Z<PT>(), t.Cz, rel, Cr, P);
-    fr(rel);
-    ln(cat, cat, P, t.Cz + Cr, cd("pair_input_norm/weight"));
-    PT* dp = odallocT<PT>(P * d.Cz);
-    d.pair = dp;
-    if constexpr (std::is_same_v<PT, float>) lin(cat, cd("pair_projection/weight"), dp, P, t.Cz + Cr, d.Cz);
-    else { zero(dp, P * d.Cz * sizeof(PT)); linInto(cat, cd("pair_projection/weight"), dp, P, t.Cz + Cr, d.Cz); }
+    // The bf16 projection already runs a page at a time. Above 2000 tokens, prepare just those
+    // rows, keeping the full P stride between bucket planes and the half rounding before LN.
+    const size_t page = c.T > 2000 && !std::is_same_v<PT, float> ? linIntoPage(P, d.Cz) : P;
+    const Wp rw = cd("relative_position_embedder/output_projection/weight");
+    const Wp nw = cd("pair_input_norm/weight"), pw = cd("pair_projection/weight");
+    XT* cat = tmp<XT>(page * (t.Cz + Cr));
+    PT* dp = nullptr;
+    for (size_t r0 = 0; r0 < P; r0 += page) {
+      const size_t n = std::min(page, P - r0);
+      float* rel = tmpf(n * Cr);
+      relEmbK<<<blocks(n * Cr), 256, 0, STREAM>>>(rel, rw, c.buckets + r0, P, Cr, n);
+      const PT* z = t.Z<PT>() + r0 * t.Cz;
+      if constexpr (std::is_same_v<PT, float>) concatCols(cat, z, t.Cz, rel, Cr, n);
+      else concatColsK<<<blocks(n * (t.Cz + Cr)), 256, 0, STREAM>>>(cat, z, t.Cz, rel, Cr, n);
+      fr(rel);
+      ln(cat, cat, n, t.Cz + Cr, nw);
+      if (r0 == 0) {
+        dp = odallocT<PT>(P * d.Cz);
+        d.pair = dp;
+        if constexpr (!std::is_same_v<PT, float>) zero(dp, P * d.Cz * sizeof(PT));
+      }
+      if constexpr (std::is_same_v<PT, float>) lin(cat, pw, dp, n, t.Cz + Cr, d.Cz);
+      else linInto(cat, pw, dp + r0 * d.Cz, n, t.Cz + Cr, d.Cz);
+    }
     fr(cat);
     const int nt = dimP("coordinate_denoiser/conditioner/pair_transitions/input_norm/weight", 0);
     for (int i = 0; i < nt; ++i) {

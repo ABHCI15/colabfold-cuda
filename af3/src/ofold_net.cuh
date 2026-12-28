@@ -63,12 +63,15 @@ __global__ void mulSigPeriodK(TY* y, const float* x, const float* g, size_t rows
   float v = x[t] * sigm(g[(t / C % gRows) * C + t % C]);
   y[t] = stf<TY>(acc ? ldf(y[t]) + v : v);
 }
+inline size_t linIntoPage(size_t rows, int out) {
+  return std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / out));
+}
 // z += x W^T: in the GEMM itself on a float32 z, through a float32 product and one add on a bf16 one
 template <class PT, class TX>
 inline void linInto(const TX* x, const Wp& w, PT* z, size_t rows, int in, int out) {
   if constexpr (std::is_same_v<PT, float>) gemm(x, w, z, rows, in, out, nullptr, 1.f);
   else {
-    const size_t page = std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / out));
+    const size_t page = linIntoPage(rows, out);
     float* y = tmpf(std::min(rows, page) * out);
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
@@ -818,13 +821,13 @@ inline void pairformerStack(const std::string& prefix, float* s, PT* z, int T, c
 
 // ---------------------------------------------------------------- relative position, z_init
 // relative_embedding: the 139-wide projection's columns as tables; buckets [4][T*T] (residue, token, entity, chain)
-__global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, int accumulate) {
+__global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= P * (size_t)C) return;
+  if (t >= rows * (size_t)C) return;
   size_t q = t / C; int c = (int)(t % C);
   const float* wr = w + (size_t)c * 139;
   float v = wr[bk[q]] + wr[66 + bk[P + q]] + wr[133 + bk[3 * P + q]] + (bk[2 * P + q] ? wr[132] : 0.f);
-  z[t] = accumulate ? z[t] + v : v;
+  z[t] = v;
 }
 // z_init = (left s)[i] + (right s)[j] + rel + bonds * w_bond, masked by the pair mask
 __global__ void zInitK(float* z, const float* left, const float* right, const float* wb, const float* bonds,
@@ -1012,7 +1015,7 @@ inline void trunkInit(const Ctx& c, Trunk& t) {
   float* l = tmpf((size_t)c.T * t.Cz); float* r = tmpf((size_t)c.T * t.Cz);
   lin(t.sInit, P_("pair_left_projection/weight"), l, c.T, t.Cs, t.Cz);
   lin(t.sInit, P_("pair_right_projection/weight"), r, c.T, t.Cs, t.Cz);
-  relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, 0);
+  relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, P);
   zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz);
   fr(l); fr(r);
   const size_t pb = t.z16 ? 2 : 4;

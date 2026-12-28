@@ -587,6 +587,19 @@ inline int foldOne(const Opts& o) {
   destroyTrunkGraph();
   tempArena().releaseIdle();
 #endif
+  // The stream has drained and both trunk graph caches have been destroyed.
+  // No later stage reads the template inputs. Keep their owner until this point
+  // so an earlier failed fold still cleans up the uploads.
+  auto dropTemplate = [&](auto*& p) {
+    if (!p) return;
+    auto it = std::find(storage.owned.begin(), storage.owned.end(), (void*)p);
+    if (it == storage.owned.end()) lfFailJob("ofold: missing template allocation");
+    storage.owned.erase(it);
+    CK(lfFree(p));
+    p = nullptr;
+  };
+  dropTemplate(c.tDist); dropTemplate(c.tPb); dropTemplate(c.tUv);
+  dropTemplate(c.tFr); dropTemplate(c.tRt); dropTemplate(c.sameChainMask);
   const double trunkS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   printf("trunk: %zu passes in %.2f s\n", rows.size(), trunkS);
   if (oracle) {
