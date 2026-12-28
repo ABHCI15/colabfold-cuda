@@ -1400,7 +1400,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
-  // (the e4m3 form is the default again: EF2_TRI_I8=1 is the s8 one. On targets that fold - 5CAJ over six seeds, the real
+  // (the e4m3 form is the default again; the s8 path is gated off below via i8 = false. On targets that fold - 5CAJ over six seeds, the real
   // barnase-barstar pair 1BRS A:D over four, the gate's cases - e4m3 matches or beats s8 against --no-fp8 at an unmoved RMSD
   // while running 2.8-7.1% faster across the trunk on H100 PCIe with triIn90W8K and 9-12% faster on GH200.)
   static const bool i8 = false;
@@ -1445,7 +1445,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   if (rows && !f8 && gd.nc == (uint64_t)n) p.num_tiles = (int)std::min<uint64_t>((rows + BI - 1) / BI, (gd.pr + BI - 1) / BI) * p.tiles_j;
   // (the FP8 planes' padding ROWS are not tiles: a job's first call zeroes the planes, and no call then runs the tiles whose
   // rows are all past n - it is whole waves of tiles over the SMs that cost, and at 261 residues those 25 tiles of 680 are
-  // the sixth wave. EF2_TRI_ROWS=0 runs them as before)
+  // the sixth wave; skipRows is hardcoded true below)
   static const bool skipRows = true;
   if (f8 && skipRows && (gd.nr < gd.pr || customLd)) {
     zeroPlaneOnce(ab, n, np, (int)pld);

@@ -3,7 +3,7 @@
 //      (512 threads, 4 parallel WGs for Q/K/V/G, 96 regs, 0 spills, 0 C751x; replaces rmsModulateK + qkvg ltGemm + qkvPrepare128K)
 //   2. atomFfn90K: attnOut(ctxh @ W_ao) + x += mod[2]*att + rmsModulate(x, mod[3,4]) + ffnUp + SwiGLU + ffnDown + x += mod[5]*o
 //      (384 threads, 168 regs, 0 spills; replaces attnOut ltGemm + rmsModulateK + ffnUp + swiglu + ffnDown + gatedAddK)
-// Together they collapse each 7-kernel atom transformer block into 3 kernels (atomQkv90K -> swaWindowMMAK -> atomFfn90K).
+// Together they collapse each 10-kernel atom transformer block (9 when gatedAddK fuses) into 3 kernels (atomQkv90K -> swaWindowMMAK -> atomFfn90K).
 #pragma once
 #define LF_EF2_ATOMFFN90 1
 

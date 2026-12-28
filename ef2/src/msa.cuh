@@ -373,7 +373,7 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
   }
 }
 
-// The same in f16 (MSA Pairformer's --fast; ESMFold2's encoder keeps the f32 form above): the LN'd rows, the values,
+// The same in f16 (MSA Pairformer's --fast; ESMFold2 uses msaUseF16()/msa16::encode when on, f32 otherwise): the LN'd rows, the values,
 // gates and weighted sums f16 into tensor-core GEMMs with f32 accumulation (cuBLASLt), the softmax f32 and its weights
 // rounded to f16 for the per-head GEMM, the output projection accumulated straight into the f32 rows
 // [heads][T][T] f32 -> [heads][T][Tp] f16, the rows padded to a multiple of 8 with zeros: at an odd T (1,023) the

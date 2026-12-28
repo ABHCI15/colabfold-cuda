@@ -458,7 +458,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   TA *a, *b;
   bool done = false, transposed = false;
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
-    // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
+    // an H100/H200 from 64 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
       // (a bf16 pair: the gate in the output kernel, no t2 - and on padded planes the incoming direction read transposed, so both directions
@@ -653,7 +653,7 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #endif
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
-  // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
+  // an H100/H200 from 64 x 64 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
   if (ef2tr12::run(pair, P, C, I, Tn)) return;

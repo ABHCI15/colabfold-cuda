@@ -1231,7 +1231,7 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
                                               out, T, C, ld, o, og, ogb, T0);
 }
 
-// The token blocks' projections on this repo's own Hopper GEMMs (af3/src/dgemm90.cuh; the shapes af3's denoiser takes them at) for cuBLASLt's: f16
+// The token blocks' projections on this repo's own Hopper GEMMs (af3/src/denoisegemm90.cuh; the shapes af3's denoiser takes them at) for cuBLASLt's: f16
 // rows summed in f32, the same bytes. H100, 5 samples, 134 steps: -3.7% of the sampler at 200 tokens, -6.0% at 400, -3.0% at 600, -2.1% at 800;
 // +1% at 1,000, so up to 4,096 rows (tokens x samples). False: not this shape, card or length. Off: --define=LF_EF2_TOK_GEMM=0
 #ifndef LF_EF2_TOK_GEMM

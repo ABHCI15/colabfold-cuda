@@ -2,9 +2,9 @@
 // written e4m3 for the FP8 second GEMM. transitionUpK's mid form, the operands e4m3: the LN'd rows (unscaled - LayerNorm
 // keeps them well inside e4m3's range, as the triangle's FP8 operands are) as A fragments, 32 registers a thread where
 // f16's were 64; W1 at a per-tensor scale (448 / max|W1|, undone in the epilogue), its chunks [NC columns][C] with k
-// contiguous so a B fragment is one 32-bit shared load, the rows padded 16 bytes (conflict-free across a fragment's eight
+// contiguous so both halves' B fragments come from one ldmatrix.x4, the rows padded 16 bytes (conflict-free across a fragment's eight
 // columns). A block is 8 warps of 16 rows, the rows normed 32 at a time (four rounds) into 17 KB; the weight chunks
-// double-buffered beside them, 34 KB a block: two an SM on a GB10.
+// double-buffered beside them plus output staging, 40 KB a block: two an SM on a GB10.
 #pragma once
 #include <cuda_fp8.h>
 #include "fp8peak.cuh"
@@ -78,7 +78,7 @@ __device__ __forceinline__ void transitionUpF8Body(const float* __restrict__ x, 
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;
   auto issue = [&](int j, int st) {
-    // a chunk is 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 512 pieces, two a thread
+    // a chunk is 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 1,024 pieces, four a thread
     const unsigned char* src = reinterpret_cast<const unsigned char*>(W1f8) + (size_t)j * 2 * NC * C;
     unsigned char* dst = stages + st * STAGE;
 #pragma unroll
