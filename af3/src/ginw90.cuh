@@ -2075,6 +2075,7 @@ void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, i
 void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
+void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
 void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
@@ -2088,6 +2089,9 @@ void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream
 #endif
 #if !defined(LF_GINW3_384_WAVE)
 #define LF_GINW3_384_WAVE 1              // (384-ch wave-parity gate below 400*400; 0: keep 400*400 cutoff)
+#endif
+#if !defined(LF_GINW16_RS)
+#define LF_GINW16_RS 1                   // (384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256)
 #endif
 struct PackedW {
   uint8_t* w8 = nullptr;
@@ -2156,6 +2160,14 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if defined(LF_AF3_MAIN_TU)
+#if LF_GINW16_RS
+      if (C == 384) {
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
+                            {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM);
+        return true;
+      }
+#endif
       // 32-bit sums: the warpgroups take 128-column blocks in turns. (512 channels under --approx too: ptxas runs the products of
       // ginw90F16K256<512, true> one at a time, C7520, five times this kernel's time)
       if (!hacc || (C == 512 && q8s == 0.f)) {
