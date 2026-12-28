@@ -259,6 +259,20 @@ inline void rescaleChains(const double* coords, size_t atoms, const int* quad, s
   }
 }
 
+// How many centres are violated at these coordinates. For reporting only: projectChiralityPasses
+// returns the count at the START of its last pass, which is not what is left when it finishes.
+inline int countViolated(const double* coords, const int* quad, const double* orient,
+                         size_t centres, double buffer) {
+  int n = 0;
+  for (size_t c = 0; c < centres; ++c) {
+    const int* q = quad + c * 4;
+    const Dihedral d = dihedralPx(coords + (size_t)q[0] * 3, coords + (size_t)q[1] * 3,
+                                  coords + (size_t)q[2] * 3, coords + (size_t)q[3] * 3);
+    if (d.phi * orient[c] - buffer < 0.0) ++n;
+  }
+  return n;
+}
+
 // engine.py _project: outer x inner passes, each re-derived at coords + delta, the correction
 // accumulated. Protenix ships 2 x 10. The passes are not one step repeated - every call re-reads
 // the dihedrals at the moved coordinates, which is why they converge rather than overshoot.
