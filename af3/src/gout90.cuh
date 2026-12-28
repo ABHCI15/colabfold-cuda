@@ -5569,12 +5569,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 }
 #endif
 
+#if !defined(LF_GOUT90_TU)
 #ifndef LF_GG_E8_F32
 #define LF_GG_E8_F32 0
 #endif
 inline bool ggE8F32On() {
-  return (LF_GG_E8_F32 != 0) && (LF_VSMOOTH_V8T >= 2);
+  return (LF_GG_E8_F32 != 0) && (LF_VSMOOTH_V8T >= 2) && fl90::vsmoothV8tOn();
 }
+#endif
 #include "goutggin90.cuh"
 
 #if !defined(LF_GOUT90_TU)
@@ -5588,7 +5590,8 @@ inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
 }
 inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
   static const bool on = true;
-  const bool e8f32 = ggE8F32On() && !hasOb && !hasQb;
+  // runGateGin also checks the following attention's biases before taking the FP32 E8 path.
+  const bool e8f32 = ggE8F32On() && !hasOb && !hasQb && (tr || !FUSE_GIN.biasChain);
   if (!on || !(lfmath::allowApprox() || e8f32) || !hopperKernels() || !fp8TriHopper()) return false;
   if (((hasOb || hasQb) && !gridbias90::enabled()) || n < 64 || n < h90Min()) return false;
   if (fl90::pv8Level() < 6 || !fl90::pv8tWillConsume(n, 4, 32)) return false;
