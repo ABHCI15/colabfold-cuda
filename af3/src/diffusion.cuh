@@ -11,6 +11,7 @@
 #include "diffi8.cuh"
 #include "opta48_sm12.h"
 #include "diffbg80.cuh"
+#include "diffbg80_v4.cuh"
 #if defined(LF_AF3_MAIN_TU)
 #include "diffcluster80.h"
 #endif
@@ -4338,6 +4339,15 @@ struct TransformerCache {
   int diffBg80MaxRows = 0;
   size_t diffBg80MinRows = 0;
 #endif
+#if LF_DIFF_BG80_V4
+  bool diffBg80V4On = false;
+  bool diffBg80V4Used = false;  // retained across the retry, reset at job start
+  uint8_t* diffBg80V4Persist = nullptr;
+  uint8_t* diffBg80V4Step = nullptr;
+  unsigned* diffBg80V4Ovf = nullptr;
+  int diffBg80V4MaxRows = 0;
+  size_t diffBg80V4MinRows = 0;
+#endif
 };
 inline LF_TLS TransformerCache TCACHE;
 
@@ -4647,6 +4657,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80
   tc.diffBg80On = false; tc.diffBg80Persist = nullptr; tc.diffBg80Step = nullptr; tc.diffBg80Ovf = nullptr; tc.diffBg80MaxRows = 0;
 #endif
+#if LF_DIFF_BG80_V4
+  tc.diffBg80V4On = false; tc.diffBg80V4Persist = nullptr; tc.diffBg80V4Step = nullptr; tc.diffBg80V4Ovf = nullptr; tc.diffBg80V4MaxRows = 0;
+#endif
   tc.stride = useBiasE8 ? diffusionBiasStrideE8(n) : diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   // Ask once per fold for all blocks' static int8 perm16 copies in named scratch ("dt.bh8.<b>")
@@ -4749,6 +4762,41 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     const size_t blkB = diffbg80::blockPersistBytes(n);
     for (int b = 0; b < tc.nblocks; ++b) {
       diffbg80::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM);
+    }
+  };
+#endif
+#if LF_DIFF_BG80_V4
+  auto maybeInitDiffBg80V4 = [&] {
+    tc.diffBg80V4On = false;
+    tc.diffBg80V4Persist = nullptr;
+    tc.diffBg80V4Step = nullptr;
+    tc.diffBg80V4Ovf = nullptr;
+    tc.diffBg80V4MaxRows = 0;
+    if (capturingNow()) return;
+    const int D = (int)M.meta(T + ".dimension");
+    const int maxRows = std::max(NS, 5);
+    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+                    tc.diffBg80V4MinRows <= (size_t)maxRows &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
+                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES && (tc.stride & 7) == 0 &&
+                    diffbg80_v4::eligible(ccOf(), n, heads, D) && diffbg80_v4::ready();
+    if (!ok) { releaseScratch({ "dt.bg80v4." }); return; }
+    const size_t persistB = diffbg80_v4::totalPersistBytes(tc.nblocks, n);
+    const size_t stepB = diffbg80_v4::stepTmpBytes(maxRows, n);
+    if (!lever("diff.bg80v4", persistB + stepB + ((size_t)256 << 20))) { return; }
+    uint8_t* persist = scratch<uint8_t>("dt.bg80v4.persist", persistB, false);
+    if (!persist) { LEVERS["diff.bg80v4"].taken = false; return; }
+    uint8_t* stepBuf = scratch<uint8_t>("dt.bg80v4.step", stepB, false);
+    if (!stepBuf) { LEVERS["diff.bg80v4"].taken = false; releaseScratch({ "dt.bg80v4." }); return; }
+    tc.diffBg80V4Persist = persist;
+    tc.diffBg80V4Step = stepBuf;
+    tc.diffBg80V4Ovf = fl90::pvOvfDev();
+    tc.diffBg80V4MaxRows = maxRows;
+    tc.diffBg80V4On = true;
+    const size_t blkB = diffbg80_v4::blockPersistBytes(n);
+    for (int b = 0; b < tc.nblocks; ++b) {
+      diffbg80_v4::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM);
     }
   };
 #endif
@@ -4906,6 +4954,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80
       maybeInitDiffBg80();
 #endif
+#if LF_DIFF_BG80_V4
+      maybeInitDiffBg80V4();
+#endif
       return;
     }
   }
@@ -4982,6 +5033,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #endif
 #if LF_DIFF_BG80
   maybeInitDiffBg80();
+#endif
+#if LF_DIFF_BG80_V4
+  maybeInitDiffBg80V4();
 #endif
 }
 
@@ -6257,6 +6311,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                     NS, optAOvf, STREAM);
             dcDone = true;
           }
+        }
+#endif
+#if LF_DIFF_BG80_V4
+        if (!dcDone && tc.diffBg80V4Used && fl90::PV_HACC_OFF && !tc.biasIsE8 && !tok && !shardedQ &&
+            MASK_ALL_ONES && !vtBlk && biasPtr && NS > 0 && NS <= 65535 && diffbg80_v4::eligible(ccOf(), n, heads, D)) {
+          diffbg80_v4::denseRetryK<<<dim3((n + 63) / 64, heads, NS), 64, 0, STREAM>>>(
+              qkvg, biasPtr, tc.stride, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"));
+          dcDone = true;
+        }
+        if (!dcDone && tc.diffBg80V4On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tc.diffBg80V4Ovf &&
+            MASK_ALL_ONES && !vtBlk && tc.diffBg80V4Persist && tc.diffBg80V4Step && biasPtr &&
+            (int)NS <= tc.diffBg80V4MaxRows &&
+            (((uintptr_t)qkvg | (uintptr_t)biasPtr | (uintptr_t)o) & 15u) == 0 &&
+            diffbg80_v4::eligible(ccOf(), n, heads, D)) {
+          fl90::PV_HACC_USED = true;
+          tc.diffBg80V4Used = true;
+          diffbg80_v4::run(qkvg, biasPtr, tc.stride,
+                           tc.diffBg80V4Persist + (size_t)b * diffbg80_v4::blockPersistBytes(n),
+                           tc.diffBg80V4Step, o, n, (int)NS, 1.f / sqrtf((float)D),
+                           kqNorm || rope ? nullptr : Wopt(B + ".qBias"), tc.diffBg80V4Ovf, STREAM);
+          dcDone = true;
         }
 #endif
 #if LF_DIFF_BG80
