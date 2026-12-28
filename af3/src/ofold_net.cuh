@@ -163,6 +163,41 @@ inline void mha(const L& a, const TX* qin, const TX* kvin, int B, int Lq, int Lk
   lin(o, a("output_projection/weight"), upd, (size_t)B * Lq, inner, Cout);
   fr(q); fr(g); fr(k); fr(v); fr(o);
 }
+#if LF_OFOLD_FLASH80_V2
+// Native FP16 MHA fast path: gemmHalfOut Q/K/V/G -> ofoldFlash80V2/HACC (fused sigmoid(g) -> half* oH) -> out proj.
+inline bool mhaHalf80(const L& a, const half* qinH, const half* kvinH, int B, int Lq, int Lk, int Cq, int Ckv, int H,
+                      ofoldFlash80::AttnP16 ap16, float* upd) {
+  if (EXACT || !ofoldFlash80::readyV2()) return false;
+  const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
+           vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
+           ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
+  const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
+  if (!ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, inner, inner, inner, inner, inner)) return false;
+  const size_t qn = (size_t)B * (size_t)Lq * (size_t)inner;
+  const size_t kn = (size_t)B * (size_t)Lk * (size_t)inner;
+  half* qH = tmp<half>(qn);
+  half* kH = tmp<half>(kn);
+  half* vH = tmp<half>(kn);
+  half* gH = tmp<half>(qn);
+  half* oH = tmp<half>(qn);
+  gemmHalfOut(qinH, qw, qH, (size_t)B * (size_t)Lq, Cq, inner);
+  gemmHalfOut(kvinH, kw, kH, (size_t)B * (size_t)Lk, Ckv, inner);
+  gemmHalfOut(kvinH, vw, vH, (size_t)B * (size_t)Lk, Ckv, inner);
+  gemmHalfOut(qinH, gw, gH, (size_t)B * (size_t)Lq, Cq, inner);
+  ap16.q = qH; ap16.k = kH; ap16.v = vH; ap16.g = gH;
+  ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
+  ap16.oH = oH; ap16.oF = nullptr;
+  ap16.B = B; ap16.Lq = Lq; ap16.Lk = Lk; ap16.H = H; ap16.D = D;
+  ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = ap16.ldo = inner;
+  const bool ok = ofoldFlash80::tryLaunch16(ap16);
+  if (ok) {
+    lin(oH, ow, upd, (size_t)B * (size_t)Lq, inner, Cout);
+  }
+  fr(qH); fr(kH); fr(vH); fr(gH); fr(oH);
+  return ok;
+}
+#endif
 inline AttnP noBias() { AttnP p{}; p.bP = 1; p.mP = 1; return p; }
 
 // ---------------------------------------------------------------- the pair update (TrianglePairUpdateBlock)
@@ -511,6 +546,58 @@ template <class PT>
 inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mask2, int H, PT* zOut, bool transposed) {
   using XT = typename XOf<PT>::T;
   const size_t P = (size_t)T * T;
+#if LF_OFOLD_FLASH80_V2
+  if constexpr (std::is_same_v<XT, half> || (LF_OFOLD_FLASH80_V3 != 0)) {
+    const Wp bw = p("bias_projection/weight");
+    const L apSub = p.sub("attention/projection");
+    const int inner = apSub.dim("query_projection/weight", 0);
+    const int D = inner / H;
+    if (!EXACT && bw.h && apSub("query_projection/weight").h && apSub("key_projection/weight").h &&
+        apSub("value_projection/weight").h && apSub("gate_projection/weight").h && apSub("output_projection/weight").h &&
+        ofoldFlash80::canLaunch16(1, T, T, H, D, inner, inner, inner, inner, inner)) {
+      half* x = tmp<half>(P * (size_t)C);
+      ln(z, x, P, C, p("pair_norm/weight"), p("pair_norm/bias"));
+      const int Tpad = (T + 7) & ~7;
+      half* biasRaw = tmp<half>(P * (size_t)H);
+      gemmHalfOut(x, bw, biasRaw, P, C, H);
+      half* biasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+      ofoldFlash80::biasTransposeScale(biasTH, biasRaw, 1, T, T, H, Tpad);
+      fr(biasRaw);
+      // Shape-only chunk bound: keeps qkvgH <= ~512 MB even when C < inner (e.g. templateEmbedder C=64, inner=128).
+      const size_t rowWidth = (LF_OFOLD_FLASH80_V3 != 0) ? (size_t)std::max(C, inner) : (size_t)C;
+      const int rowsAt = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)64 << 20) / ((size_t)T * rowWidth)));
+      float* upd = tmpf((size_t)rowsAt * T * C);
+      for (int b0 = 0; b0 < T; b0 += rowsAt) {
+        const int nb = std::min(rowsAt, T - b0);
+        ofoldFlash80::AttnP16 ap16{};
+        ap16.biasH = biasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+        ap16.mask = mask2 ? mask2 + (size_t)b0 * T : nullptr; ap16.mP = nb; ap16.mB = T;
+        const half* xb = x + (size_t)b0 * T * C;
+        if (!mhaHalf80(apSub, xb, xb, nb, T, T, C, C, H, ap16, upd)) {
+          lfFailJob("ofold: mhaHalf80 launch failed in triAttnStart");
+        }
+        const size_t n = (size_t)nb * T * C;
+        if (transposed) {
+#if LF_OFOLD_TRIMULT80
+          constexpr uintptr_t zAlign = std::is_same_v<PT, __nv_bfloat16> ? 7u : 15u;
+          if ((C & 3) == 0 && C >= 32 && (((uintptr_t)upd) & 15u) == 0 && (((uintptr_t)zOut) & zAlign) == 0) {
+            if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+              addTransposedVecK<__nv_bfloat16><<<blocks((size_t)nb * T * 32, 128), 128, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+            } else {
+              addTransposedVecK<float><<<blocks((size_t)nb * T * 32, 128), 128, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+            }
+          } else
+#endif
+          {
+            addTransposedK<<<blocks(n), 256, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+          }
+        } else add(zOut + (size_t)b0 * T * C, upd, n);
+      }
+      fr(x); fr(biasTH); fr(upd);
+      return;
+    }
+  }
+#endif
   XT* x = tmp<XT>(P * C); float* bias = tmpf(P * H);
   ln(z, x, P, C, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(x, p("bias_projection/weight"), bias, P, C, H);

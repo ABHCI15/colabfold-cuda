@@ -654,6 +654,10 @@ inline int foldOne(const Opts& o) {
   // Release the denoiser biases before the confidence head.
   for (void* q : {(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias}) freeOwned(q);
   d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr;
+#if LF_OFOLD_FLASH80_V2
+  for (void* q : {(void*)d.encBiasH, (void*)d.decBiasH}) freeOwned(q);
+  d.encBiasH = d.decBiasH = nullptr; d.tokBiasStride = 0;
+#endif
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
   const std::string stem = stemOf(o.out);
   const std::string tmpl = o.dir + "/pdb.template";
@@ -793,6 +797,8 @@ inline int ofoldMain(int argc, char** argv) {
   if (!f32) weightsF16();
 #if LF_OFOLD_FLASH80
   ofoldFlash80::ready();
+#elif LF_OFOLD_FLASH80_V2
+  ofoldFlash80::readyV2();
 #endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten
