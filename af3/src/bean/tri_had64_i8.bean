@@ -1,0 +1,60 @@
+// tri_had64_i8.bean - Formal CuBeans Algorithmic Specification for Had64 Dense INT8 Triangle Contraction
+//
+// Mathematical identity (100% dense, zero dropped residues/ligands/ions, untouched weights on disk):
+//   Q_np = diag(H_64, ..., H_64, H_8, ..., H_8) for any np % 8 == 0,
+//   where H_64 = (1/8) * H_2^{\otimes 6} (exact power-of-2 0.125f scale) and H_8 = (1/sqrt(8)) * H_2^{\otimes 3}.
+//   Q_np * Q_np^T = I_np identically, so:
+//     Outgoing: P[c, i, j] = sum_k A[c, i, k] * B[c, j, k] = sum_k (A Q_np)[c, i, k] * (B Q_np)[c, j, k]
+//     Incoming: P[c, i, j] = sum_k B[c, k, i] * A[c, k, j] = sum_k (B^T Q_np)[c, i, k] * (A^T Q_np)[c, j, k]
+//
+// Note: Production CUDA kernels in af3/src/trihad64_i8.cuh implement this specification with
+// 1-pass bf16-SMEM H_64 + H_8 tail blocks (any np % 8 == 0), quiet-NaN scale propagation,
+// cChunk=min(C,32) channel chunking, and cublasGemmStridedBatchedEx INT8 IMMA.
+
+bean tri_had64_quant_row(
+    X: bf16[C, N, N],
+    Qmat: f32[N, N]
+) -> (
+    Q: i8[C, N, N],
+    S: f32[C, N]
+) {
+  par c in 0..C {
+    par i in 0..N {
+      // Pass 1: orthogonal rotation Y = X @ Qmat (Qmat = diag(H_64, ..., H_64, H_8, ..., H_8)) and row max
+      let mx = tile_fold j in 0..N using Max {
+        let y = tile_fold k in 0..N using Sum {
+          f32(X[c, i, k]) * Qmat[k, j]
+        }
+        abs(y)
+      }
+      let sc = select(mx > 1e-30, mx / 127.0, 0.0)
+      let inv = select(mx > 1e-30, 127.0 / mx, 0.0)
+      S[c, i] := sc
+      // Pass 2: symmetric per-row INT8 quantization
+      par j in 0..N {
+        let y = tile_fold k in 0..N using Sum {
+          f32(X[c, i, k]) * Qmat[k, j]
+        }
+        Q[c, i, j] := i8(clamp_i8(y * inv))
+      }
+    }
+  }
+}
+
+bean tri_had64_dense_contract(
+    Aq: i8[C, N, N],
+    Bq: i8[C, N, N],
+    SA: f32[C, N],
+    SB: f32[C, N]
+) -> (
+    P: bf16[C, N, N]
+) {
+  par c in 0..C {
+    par i in 0..N {
+      par j in 0..N {
+        let acc = contract(Aq[c, i, 0..N], Bq[c, j, 0..N]^T)
+        P[c, i, j] := bf16(f32(acc) * SA[c, i] * SB[c, j])
+      }
+    }
+  }
+}
