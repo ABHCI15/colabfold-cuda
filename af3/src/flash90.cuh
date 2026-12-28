@@ -496,6 +496,7 @@ struct Params {
   uint8_t mProd = 0;         // (#723: streamRows16_4x4K, tail 33..48: bias / KV / Q from three producer warps, see flMultiProd48; in the tail
                              //  padding: every older field keeps its offset)
   bool q8_16 = false;        // (#1122 BIO-RAT Q8E4: 16a2 pre-scaled Q stored in E4M3, decoded to FP16 in SMEM before every product)
+  int nk = 0;                // (#1223b: merged key tile count on TRUNK_COARSE passes; 0 = stock (n + BK - 1) / BK)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&
               ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
@@ -4108,7 +4109,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, rg4 = (p.rows + 3) / 4;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 16); }
@@ -4808,7 +4809,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
   const int nTrip = (qt1 - 2 * nPair) / 3;
@@ -5609,7 +5610,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + NQB;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   // (claude, #154) quads, then triples: qt1 = 4 nQuad + 3 nTrip (below: nTrip = the QUAD count, nPair = the TRIPLE
   // count, isPair = a triple item - the 4x3 names kept so the diff stays small)
@@ -7369,7 +7370,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, rg4 = (p.rows + 3) / 4;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 16); }
@@ -7938,7 +7939,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
   const int nTrip = (qt1 - 2 * nPair) / 3;
@@ -8318,7 +8319,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;   // (warp-uniform for ptxas, Gemini wgU: R2UR 134 -> 109; GH200 R10 8a2 kernel 1400 -13.4, 1000 -8.9, 800 0 ms a fold, bytes equal)
-  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   // (#890: the 4q + 1 form for any q - its triple starts at query tile 4 (q - 1) + 2 = qt1 - 3; 13 tiles: 10)
   const int triQ0 = (qt1 - 3) * BQ;
@@ -10495,10 +10496,346 @@ inline void streamRows16(const Params& p, int sms, bool useQq, bool useRh, int q
   if (s16Nst == 4) goPipe(std::integral_constant<int, 4>{});
   else             goPipe(std::integral_constant<int, 3>{});
 }
+// (#1223b) Early-pass TRUNK_COARSE TriangleAttention key-axis pooling kernels (2:1 / 4:1 contiguous protein keys, 1:1 ends/ligands/NA/mod;
+// KG=1 is a 1:1 bit-exact identity self-test). Bias uses base-2 logsumexp (matching LOG2E-scaled bias); padded keys get bias=-inf, K=V=0.
+template <bool BIAS_T>
+__global__ void triKeyPoolBiasK(const half* __restrict__ src, half* __restrict__ dst,
+                                const int* __restrict__ d_m0, const int* __restrict__ d_m1,
+                                int n, int stride, int km, int strideM, int heads) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if constexpr (!BIAS_T) {
+    const size_t tot = (size_t)heads * (size_t)n * (size_t)strideM;
+    if (idx >= tot) return;
+    const int g = (int)(idx % (size_t)strideM);
+    const size_t tmp = idx / (size_t)strideM;
+    const int q = (int)(tmp % (size_t)n);
+    const int h = (int)(tmp / (size_t)n);
+    if (g >= km) { dst[idx] = __ushort_as_half(0xfc00u); return; }
+    const int m0 = d_m0[g], m1 = d_m1[g];
+    const half* row = src + ((size_t)h * (size_t)n + (size_t)q) * (size_t)stride;
+    if (m0 == m1) { dst[idx] = row[m0]; return; }
+    float vals[4];
+    const int cnt = m1 - m0 + 1;
+    float mx = -1e30f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < cnt) {
+        const float v = __half2float(row[m0 + c]);
+        vals[c] = v;
+        if (v > mx) mx = v;
+      }
+    }
+    if (!isfinite(mx) || mx < -60000.f) { dst[idx] = __ushort_as_half(0xfc00u); return; }
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < cnt) s += exp2f(vals[c] - mx);
+    }
+    dst[idx] = __float2half_rn(mx + log2f(s));
+  } else {
+    const size_t tot = (size_t)heads * (size_t)strideM * (size_t)stride;
+    if (idx >= tot) return;
+    const int q = (int)(idx % (size_t)stride);
+    const size_t tmp = idx / (size_t)stride;
+    const int g = (int)(tmp % (size_t)strideM);
+    const int h = (int)(tmp / (size_t)strideM);
+    if (g >= km) { dst[idx] = __ushort_as_half(0xfc00u); return; }
+    if (q >= n) { dst[idx] = __float2half_rn(0.f); return; }
+    const int m0 = d_m0[g], m1 = d_m1[g];
+    const half* head = src + (size_t)h * (size_t)n * (size_t)stride;
+    if (m0 == m1) { dst[idx] = head[(size_t)m0 * (size_t)stride + (size_t)q]; return; }
+    float vals[4];
+    const int cnt = m1 - m0 + 1;
+    float mx = -1e30f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < cnt) {
+        const float v = __half2float(head[(size_t)(m0 + c) * (size_t)stride + (size_t)q]);
+        vals[c] = v;
+        if (v > mx) mx = v;
+      }
+    }
+    if (!isfinite(mx) || mx < -60000.f) { dst[idx] = __ushort_as_half(0xfc00u); return; }
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < cnt) s += exp2f(vals[c] - mx);
+    }
+    dst[idx] = __float2half_rn(mx + log2f(s));
+  }
+}
+
+__device__ __forceinline__ int tkV8tOff(int r, int d, int k) {
+  const int kChunk = k >> 4;
+  const int kInChunk = ((k & 7) << 1) | ((k >> 3) & 1);
+  const int col = ((kChunk ^ ((d >> 1) & 3)) << 4) | kInChunk;
+  return 8192 + (d >> 3) * 2048 + r * 512 + (d & 7) * 64 + col;
+}
+
+__global__ void triKeyPoolKV8PK(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                const int* __restrict__ d_m0, const int* __restrict__ d_m1,
+                                int rg4, int T, int tilesM, int km) {
+#if LF_FL90
+  __shared__ int s_m0[64], s_m1[64];
+  __shared__ __align__(16) uint8_t s_v[5 * 2048];
+  const int tid = threadIdx.x;
+  const int h = blockIdx.y;
+  const int rg = blockIdx.x / tilesM;
+  const int tDst = blockIdx.x % tilesM;
+  if (tid < 64) {
+    const int g = tDst * 64 + tid;
+    if (g < km) { s_m0[tid] = d_m0[g]; s_m1[tid] = d_m1[g]; }
+    else { s_m0[tid] = -1; s_m1[tid] = -1; }
+  }
+  __syncthreads();
+  const uint8_t* srcRg = src + ((size_t)h * (size_t)rg4 * (size_t)T + (size_t)rg * (size_t)T) * 16384u;
+  uint8_t* dstBox = dst + ((size_t)h * (size_t)rg4 * (size_t)tilesM + (size_t)rg * (size_t)tilesM + (size_t)tDst) * 16384u;
+  int tMin = 1000000, tMax = -1;
+  if (s_m0[0] >= 0) tMin = s_m0[0] >> 6;
+  for (int i = 63; i >= 0; --i) { if (s_m1[i] >= 0) { tMax = s_m1[i] >> 6; break; } }
+  const int nSrcT = (tMax >= tMin) ? (tMax - tMin + 1) : 0;
+
+  // Phase 1: K8 [4 rows][64 keys][32 B, 32B swizzled] via uint32 + half2 SIMD
+  {
+    const int dQuad = tid & 7;
+    const int d4 = dQuad << 2;
+    const int kBase = tid >> 3;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int kd = kBase + (it << 5);
+      const int m0 = s_m0[kd], m1 = s_m1[kd];
+      const int dstKOff = kd * 32 + (d4 ^ (((kd >> 2) & 1) << 4));
+      if (m0 < 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) *reinterpret_cast<uint32_t*>(dstBox + r * 2048 + dstKOff) = 0u;
+      } else if (m0 == m1) {
+        const int ts = m0 >> 6, ks = m0 & 63;
+        const uint8_t* sb = srcRg + (size_t)ts * 16384u;
+        const int srcKOff = ks * 32 + (d4 ^ (((ks >> 2) & 1) << 4));
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+          *reinterpret_cast<uint32_t*>(dstBox + r * 2048 + dstKOff) = *reinterpret_cast<const uint32_t*>(sb + r * 2048 + srcKOff);
+      } else {
+        const __half2 invH = __float2half2_rn(1.f / (float)(m1 - m0 + 1));
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          __half2 s01 = __float2half2_rn(0.f), s23 = __float2half2_rn(0.f);
+          for (int k = m0; k <= m1; ++k) {
+            const int ts = k >> 6, ks = k & 63;
+            const int srcKOff = r * 2048 + ks * 32 + (d4 ^ (((ks >> 2) & 1) << 4));
+            const uint32_t e4 = *reinterpret_cast<const uint32_t*>(srcRg + (size_t)ts * 16384u + srcKOff);
+            uint32_t h01, h23;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h01) : "h"((uint16_t)(e4 & 0xffffu)));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h23) : "h"((uint16_t)(e4 >> 16)));
+            s01 = __hadd2(s01, *reinterpret_cast<const __half2*>(&h01));
+            s23 = __hadd2(s23, *reinterpret_cast<const __half2*>(&h23));
+          }
+          s01 = __hmul2(s01, invH); s23 = __hmul2(s23, invH);
+          const float2 f01 = __half22float2(s01), f23 = __half22float2(s23);
+          uint16_t o01, o23;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(o01) : "f"(f01.x), "f"(f01.y));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(o23) : "f"(f23.x), "f"(f23.y));
+          *reinterpret_cast<uint32_t*>(dstBox + r * 2048 + dstKOff) = (uint32_t)o01 | ((uint32_t)o23 << 16);
+        }
+      }
+    }
+  }
+  // Phase 2: V8T — stage each yr-chunk (2048B/src tile) via uint4 coalesced loads into s_v + half2 SIMD
+  if (nSrcT <= 5) {
+    const int kd = tid & 63;
+    const int r = tid >> 6;
+    const int m0 = s_m0[kd], m1 = s_m1[kd];
+    const int kChunkD = kd >> 4;
+    const int kInChunkD = ((kd & 7) << 1) | ((kd >> 3) & 1);
+    const __half2 invH = (m0 >= 0 && m1 > m0) ? __float2half2_rn(1.f / (float)(m1 - m0 + 1)) : __float2half2_rn(1.f);
+    for (int yr = 0; yr < 4; ++yr) {
+      for (int st = 0; st < nSrcT; ++st) {
+        if (tid < 128)
+          reinterpret_cast<uint4*>(s_v + st * 2048)[tid] =
+              reinterpret_cast<const uint4*>(srcRg + (size_t)(tMin + st) * 16384u + 8192 + yr * 2048)[tid];
+      }
+      __syncthreads();
+      uint8_t* dstYrR = dstBox + 8192 + yr * 2048 + r * 512;
+      if (m0 < 0) {
+#pragma unroll
+        for (int dl = 0; dl < 8; ++dl) {
+          const int colD = ((kChunkD ^ ((dl >> 1) & 3)) << 4) | kInChunkD;
+          dstYrR[dl * 64 + colD] = 0u;
+        }
+      } else if (m0 == m1) {
+        const int st = (m0 >> 6) - tMin, ks = m0 & 63;
+        const int kChunkS = ks >> 4, kInChunkS = ((ks & 7) << 1) | ((ks >> 3) & 1);
+        const uint8_t* srcYrR = s_v + st * 2048 + r * 512;
+#pragma unroll
+        for (int dl = 0; dl < 8; ++dl) {
+          const int sw = (dl >> 1) & 3;
+          dstYrR[dl * 64 + (((kChunkD ^ sw) << 4) | kInChunkD)] = srcYrR[dl * 64 + (((kChunkS ^ sw) << 4) | kInChunkS)];
+        }
+      } else {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          __half2 acc = __float2half2_rn(0.f);
+          for (int k = m0; k <= m1; ++k) {
+            const int st = (k >> 6) - tMin, ks = k & 63;
+            const int colS = (((ks >> 4) ^ p) << 4) | (((ks & 7) << 1) | ((ks >> 3) & 1));
+            const uint8_t* base = s_v + st * 2048 + r * 512 + (2 * p) * 64 + colS;
+            const uint16_t e2 = (uint16_t)base[0] | ((uint16_t)base[64] << 8);
+            uint32_t h2;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(e2));
+            acc = __hadd2(acc, *reinterpret_cast<const __half2*>(&h2));
+          }
+          acc = __hmul2(acc, invH);
+          const float2 f = __half22float2(acc);
+          uint16_t o2;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(o2) : "f"(f.x), "f"(f.y));
+          const int colD = ((kChunkD ^ p) << 4) | kInChunkD;
+          dstYrR[(2 * p) * 64 + colD] = (uint8_t)(o2 & 0xffu);
+          dstYrR[(2 * p + 1) * 64 + colD] = (uint8_t)(o2 >> 8);
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    const int kd = tid & 63;
+    const int dGrp = tid >> 6;
+    const int m0 = s_m0[kd], m1 = s_m1[kd];
+    if (m0 < 0) {
+#pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        const int d = (dGrp << 3) + di;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) dstBox[tkV8tOff(r, d, kd)] = 0u;
+      }
+    } else if (m0 == m1) {
+      const int ts = m0 >> 6, ks = m0 & 63;
+      const uint8_t* sb = srcRg + (size_t)ts * 16384u;
+#pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        const int d = (dGrp << 3) + di;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) dstBox[tkV8tOff(r, d, kd)] = sb[tkV8tOff(r, d, ks)];
+      }
+    } else {
+      const float inv = 1.f / (float)(m1 - m0 + 1);
+#pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        const int d = (dGrp << 3) + di;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float acc = 0.f;
+          for (int k = m0; k <= m1; ++k) {
+            const uint8_t b = srcRg[(size_t)(k >> 6) * 16384u + tkV8tOff(r, d, k & 63)];
+            uint32_t h2;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)b));
+            acc += __low2float(*reinterpret_cast<const __half2*>(&h2));
+          }
+          uint16_t out2;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(out2) : "f"(0.f), "f"(acc * inv));
+          dstBox[tkV8tOff(r, d, kd)] = (uint8_t)(out2 & 0xffu);
+        }
+      }
+    }
+  }
+#endif
+}
+
+__global__ void triKeyPoolBlk32K(const half* __restrict__ src, half* __restrict__ dst,
+                                 const int* __restrict__ d_m0, const int* __restrict__ d_m1,
+                                 int T, int tilesM, int km) {
+  __shared__ int s_m0[64], s_m1[64];
+  const int tid = threadIdx.x;
+  const int rgh = blockIdx.x / tilesM;
+  const int tDst = blockIdx.x % tilesM;
+  if (tid < 64) {
+    const int g = tDst * 64 + tid;
+    if (g < km) { s_m0[tid] = d_m0[g]; s_m1[tid] = d_m1[g]; }
+    else { s_m0[tid] = -1; s_m1[tid] = -1; }
+  }
+  __syncthreads();
+  const half* srcBase = src + (size_t)rgh * (size_t)T * 16384u;
+  half* dstTile = dst + ((size_t)rgh * (size_t)tilesM + (size_t)tDst) * 16384u;
+  const int dPair = tid & 15;
+  const int kBase = tid >> 4;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int kd = kBase + (it << 4);
+    const int m0 = s_m0[kd], m1 = s_m1[kd];
+    if (m0 < 0) {
+      const __half2 z = __float22half2_rn(make_float2(0.f, 0.f));
+#pragma unroll
+      for (int sub = 0; sub < 8; ++sub)
+        reinterpret_cast<__half2*>(dstTile + sub * 2048 + kd * 32)[dPair] = z;
+    } else if (m0 == m1) {
+      const half* sb = srcBase + (size_t)(m0 >> 6) * 16384u + (m0 & 63) * 32;
+#pragma unroll
+      for (int sub = 0; sub < 8; ++sub)
+        reinterpret_cast<__half2*>(dstTile + sub * 2048 + kd * 32)[dPair] =
+            reinterpret_cast<const __half2*>(sb + sub * 2048)[dPair];
+    } else {
+      const float inv = 1.f / (float)(m1 - m0 + 1);
+#pragma unroll
+      for (int sub = 0; sub < 8; ++sub) {
+        float s0 = 0.f, s1 = 0.f;
+        for (int k = m0; k <= m1; ++k) {
+          const __half2 hv = reinterpret_cast<const __half2*>(srcBase + (size_t)(k >> 6) * 16384u + sub * 2048 + (k & 63) * 32)[dPair];
+          const float2 fv = __half22float2(hv);
+          s0 += fv.x; s1 += fv.y;
+        }
+        reinterpret_cast<__half2*>(dstTile + sub * 2048 + kd * 32)[dPair] = __float22half2_rn(make_float2(s0 * inv, s1 * inv));
+      }
+    }
+  }
+}
+
+__global__ void triKeyPoolQkvgToBlk32K(const half* __restrict__ qkvg, half* __restrict__ dst,
+                                       const int* __restrict__ d_m0, const int* __restrict__ d_m1,
+                                       int n, int tilesM, int km) {
+  __shared__ int s_m0[64], s_m1[64];
+  const int tid = threadIdx.x;
+  const int rgh = blockIdx.x / tilesM;
+  const int rg = rgh >> 2, h = rgh & 3;
+  const int tDst = blockIdx.x % tilesM;
+  if (tid < 64) {
+    const int g = tDst * 64 + tid;
+    if (g < km) { s_m0[tid] = d_m0[g]; s_m1[tid] = d_m1[g]; }
+    else { s_m0[tid] = -1; s_m1[tid] = -1; }
+  }
+  __syncthreads();
+  half* dstTile = dst + ((size_t)rgh * (size_t)tilesM + (size_t)tDst) * 16384u;
+  const int dPair = tid & 15;
+  const int kBase = tid >> 4;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int kd = kBase + (it << 4);
+    const int m0 = s_m0[kd], m1 = s_m1[kd];
+#pragma unroll
+    for (int sub = 0; sub < 8; ++sub) {
+      const int r = sub >> 1, isV = sub & 1;
+      const int row = (rg << 2) + r;
+      __half2* outP = reinterpret_cast<__half2*>(dstTile + sub * 2048 + kd * 32) + dPair;
+      if (m0 < 0 || row >= n) {
+        *outP = __float22half2_rn(make_float2(0.f, 0.f));
+      } else if (m0 == m1) {
+        const half* sp = qkvg + ((size_t)row * (size_t)n + (size_t)m0) * 512u + (1 + isV) * 128 + h * 32;
+        *outP = reinterpret_cast<const __half2*>(sp)[dPair];
+      } else {
+        const float inv = 1.f / (float)(m1 - m0 + 1);
+        float s0 = 0.f, s1 = 0.f;
+        for (int k = m0; k <= m1; ++k) {
+          const half* sp = qkvg + ((size_t)row * (size_t)n + (size_t)k) * 512u + (1 + isV) * 128 + h * 32;
+          const float2 fv = __half22float2(reinterpret_cast<const __half2*>(sp)[dPair]);
+          s0 += fv.x; s1 += fv.y;
+        }
+        *outP = __float22half2_rn(make_float2(s0 * inv, s1 * inv));
+      }
+    }
+  }
+}
+
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
-  const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T;   // (PV8T: toutGin's V^T tiles, for THIS call only)
+  const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L; int v8tT = V8T_T;   // (PV8T: toutGin's V^T tiles, for THIS call only)
   V8T_BUF = nullptr;
   const uint8_t* blk32kBuf = BLK32K_BUF; const int blk32kL = BLK32K_L, blk32kT = BLK32K_T;
   BLK32K_BUF = nullptr;
@@ -10572,6 +10909,101 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const bool autoSlice = autoSliceBase && !will4x3Rh;
   const size_t autoPer = n >= 3072 ? (size_t)(2 * sms) : (size_t)360;
   const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : (autoSlice ? autoPer : ((size_t)1 << 20)));
+  // (#1223b) Optional early-pass TRUNK_COARSE key-axis merging (AF3_TRIA_KG=1 identity, 2=2:1, 4=4:1)
+  int tkTiles = 0;
+  const uint8_t* tkBlk32kBuf = nullptr;
+  const half* biasUse = bias;
+  int biasD0 = stride, biasD1 = n;
+  if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
+    const int tkG = triKeyGroupEnv();
+    if (tkG > 0 && lfmath::TRUNK_COARSE && !CONF_LAST_BLOCK && heads == 4 && rows == (size_t)n &&
+        GATE_OUT.in && TRI_KEY_PLAN.ready && TRI_KEY_PLAN.n == n && TRI_KEY_PLAN.km > 0 && sms >= 114) {
+      const int qt1Check = (n + BQ - 1) / BQ;
+      const int origTiles = (n + BK - 1) / BK;
+      const int lastOrig = (n - 1) % BK + 1;
+      const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : BK;
+      const int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, TRI_KEY_PLAN.km - lastW) + BK - 1) / BK);
+      if (qt1Check >= 4 && tM >= 3 && (tkG == 1 || tM < origTiles)) {
+        static const bool s600Check = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+        static const bool s8_4x2Check = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+        static const bool s16_4x2Check = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
+        static const int fl4x3Check = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+        static const int fl4x4Check = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
+        static const bool lbCheck = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
+        if (GATE_OUT.k8 && GATE_OUT.q8) {
+          const PvHaccPlan pl8c = pvHaccPlan(n, heads, D, true, true);
+          const bool s8LowC = flS8_400(n);
+          const bool use4x4C = (fl4x4Check > 0 || (fl4x4Check < 0 && fl4x3Check < 0 && (qt1Check == 13 || (n >= 961 && (qt1Check % 4) != 1) || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
+                               fl4x3Check <= 0 && pl8c.mode == 3 && pl8c.use195 && pl8c.outScale() == 1.f &&
+                               (n >= 769 || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
+          if (s8_4x2Check && use4x4C && v8tBuf && v8tL == n && kv8pOn(n) && pv8Level() >= 3) {
+            const int rg4All = kv8pRows(n) >> 2;
+            const size_t kvBytes = (size_t)4 * (size_t)rg4All * (size_t)tM * 16384u;
+            const int strideM = tM * BK;
+            const size_t bBytes = biasTArmed ? ((size_t)heads * (size_t)strideM * (size_t)stride * sizeof(half))
+                                             : ((size_t)heads * (size_t)n * (size_t)strideM * sizeof(half));
+            uint8_t* kvDst = triKeyScratch(0, kvBytes);
+            half* bDst = reinterpret_cast<half*>(triKeyScratch(1, bBytes));
+            if (kvDst && bDst) {
+              triKeyPoolKV8PK<<<dim3((unsigned)(rg4All * tM), 4u), 256, 0, STREAM>>>(
+                  v8tBuf, kvDst, TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, rg4All, v8tT, tM, TRI_KEY_PLAN.km);
+              if (biasTArmed) {
+                const size_t tot = (size_t)heads * (size_t)strideM * (size_t)stride;
+                triKeyPoolBiasK<true><<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(
+                    bias, bDst, TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, n, stride, TRI_KEY_PLAN.km, strideM, heads);
+                biasD0 = stride; biasD1 = strideM;
+              } else {
+                const size_t tot = (size_t)heads * (size_t)n * (size_t)strideM;
+                triKeyPoolBiasK<false><<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(
+                    bias, bDst, TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, n, stride, TRI_KEY_PLAN.km, strideM, heads);
+                biasD0 = strideM; biasD1 = n;
+              }
+              v8tBuf = kvDst; v8tT = tM; biasUse = bDst; tkTiles = tM;
+              ++TRI_KEY_CALLS;
+            }
+          }
+        } else if (!GATE_OUT.k8) {
+          const bool inWin16 = (n >= (s600Check ? std::min(577, s16StreamLo()) : 641) || (s600Check && streamLow(n))) &&
+                               (n <= flFastMax(false) || (long4x2Enabled() && s16_4x2Check));
+          const bool skipLb = lbCheck && n >= 769 && n <= 832;
+          const bool skipHole = s16Hole() && n >= 705 && n <= 768;
+          if (s16_4x2Check && inWin16 && !skipLb && !skipHole && (per % 4 == 0 || per >= (size_t)n)) {
+            const int n4 = (n + 3) & ~3;
+            const size_t kvBytes = (size_t)n4 * (size_t)tM * 32768u;
+            const int strideM = tM * BK;
+            const size_t bBytes = bt16G.armed ? ((size_t)heads * (size_t)strideM * (size_t)stride * sizeof(half))
+                                              : ((size_t)heads * (size_t)n * (size_t)strideM * sizeof(half));
+            uint8_t* kvDst = triKeyScratch(0, kvBytes);
+            half* bDst = reinterpret_cast<half*>(triKeyScratch(1, bBytes));
+            if (kvDst && bDst) {
+              if (blk32kBuf && blk32kL == n) {
+                triKeyPoolBlk32K<<<(unsigned)(n4 * tM), 256, 0, STREAM>>>(
+                    reinterpret_cast<const half*>(blk32kBuf), reinterpret_cast<half*>(kvDst),
+                    TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, blk32kT, tM, TRI_KEY_PLAN.km);
+              } else {
+                triKeyPoolQkvgToBlk32K<<<(unsigned)(n4 * tM), 256, 0, STREAM>>>(
+                    qkvg, reinterpret_cast<half*>(kvDst),
+                    TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, n, tM, TRI_KEY_PLAN.km);
+              }
+              if (bt16G.armed) {
+                const size_t tot = (size_t)heads * (size_t)strideM * (size_t)stride;
+                triKeyPoolBiasK<true><<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(
+                    bias, bDst, TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, n, stride, TRI_KEY_PLAN.km, strideM, heads);
+                biasD0 = stride; biasD1 = strideM;
+              } else {
+                const size_t tot = (size_t)heads * (size_t)n * (size_t)strideM;
+                triKeyPoolBiasK<false><<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(
+                    bias, bDst, TRI_KEY_PLAN.d_m0, TRI_KEY_PLAN.d_m1, n, stride, TRI_KEY_PLAN.km, strideM, heads);
+                biasD0 = strideM; biasD1 = n;
+              }
+              tkBlk32kBuf = kvDst; biasUse = bDst; tkTiles = tM;
+              ++TRI_KEY_CALLS;
+            }
+          }
+        }
+      }
+    }
+  }
   for (size_t at = 0; at < rows; at += per) {
     ++v8tG.slices;
     ++bt16G.slices;
@@ -10591,10 +11023,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 },
                    D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B, qL2pGlob);
     p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
+    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, biasUse, { (uint64_t)biasD0, (uint64_t)biasD1, (uint64_t)heads },
+                   { (uint64_t)biasD0 * 2, (uint64_t)biasD1 * biasD0 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f; p.pvOvf = pvOvfPtr();
+    p.nk = tkTiles;
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     p.qPre = false;
@@ -10802,7 +11235,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (use4x2) p.items = ((qt1 + 1) / 2) * rg4 * heads;
           else if (useQq) p.items = (qt1 / 2) * rg2 * heads;
           {
-            if (useBlk32k) {
+            if (tkBlk32kBuf) {
+              const size_t r4 = (r + 3u) & ~3u;
+              const cuuint64_t shape4[] = { 32, (cuuint64_t)BK, (cuuint64_t)(8 * tkTiles), (cuuint64_t)r4 };
+              const cuuint64_t pitch4[] = { 64, 4096, (cuuint64_t)(32768 * tkTiles) };
+              const cuuint32_t box4[] = { 32, (cuuint32_t)BK, 8u, 1u }, step4[] = { 1, 1, 1, 1 };
+              const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                  const_cast<uint8_t*>(tkBlk32kBuf + (size_t)at * (size_t)tkTiles * 32768u), shape4, pitch4, box4, step4,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+              if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 TriKey Blk32K 4D K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+              p.blk32k = true;
+              if (useBlk32k) ++v8tG.b32Taken;
+            } else if (useBlk32k) {
               const cuuint64_t shape4[] = { 32, (cuuint64_t)BK, (cuuint64_t)(8 * blk32kT), (cuuint64_t)r };
               const cuuint64_t pitch4[] = { 64, 4096, (cuuint64_t)(32768 * blk32kT) };
               const cuuint32_t box4[] = { 32, (cuuint32_t)BK, 8u, 1u }, step4[] = { 1, 1, 1, 1 };
@@ -11053,8 +11498,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, kvL2);
               p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
               p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, kvL2);
-              p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                              { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+              p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, biasUse, { (uint64_t)biasD0, (uint64_t)biasD1, (uint64_t)heads },
+                              { (uint64_t)biasD0 * 2, (uint64_t)biasD1 * biasD0 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
               p.items = qtp * rg4 * heads;
               if (fabsf(vScale - pl8.vScale()) > 1e-12f) {
                 fprintf(stderr, "flash90: V-scale mismatch 8b (producer=%g expected=%g n=%d mode=%d)\n", vScale, pl8.vScale(), n, pl8.mode);

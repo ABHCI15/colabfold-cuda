@@ -959,6 +959,124 @@ static int foldMain(int argc, char** argv) {
     bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
     lfmath::TRUNK_COARSE = false;
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
+    // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; AF3_TRIA_KG=0 off, default 4 under --approx=2)
+    // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
+    {
+      fl90::TRI_KEY_PLAN.ready = false;
+      fl90::TRI_KEY_CALLS = 0;
+      const int tkG = fl90::triKeyGroupEnv();
+      const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
+      const bool tkLenOk = t.n >= tkMinN && (!fp8TriHopper() || t.n <= fl90::flFastMax(true));
+      if (tkG > 0 && fast && !trunkRedo && !pvRedo && !sharded(t) &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && tkLenOk) {
+        const int n = t.n;
+        const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+        const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+        const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
+        const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+        const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+        const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+        const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+        auto isLive = [&](int i) -> bool { return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f; };
+        auto isStdProt = [&](int i) -> bool {
+          if (tkG == 1) return false;
+          if (!isLive(i)) return false;
+          if (isLig && isLig[i]) return false;
+          if (isDna && isDna[i]) return false;
+          if (isRna && isRna[i]) return false;
+          if (isMod && isMod[i]) return false;
+          return true;
+        };
+        std::vector<int> h_m0, h_m1;
+        h_m0.reserve(n); h_m1.reserve(n);
+        if (tkG == 1) {
+          for (int i = 0; i < n; ++i) { h_m0.push_back(i); h_m1.push_back(i); }
+        } else if (asymId) {
+          int i = 0;
+          while (i < n) {
+            if (!isStdProt(i)) { h_m0.push_back(i); h_m1.push_back(i); ++i; continue; }
+            int segEnd = i + 1;
+            const int chain = asymId[i];
+            while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == chain) ++segEnd;
+            const int segLen = segEnd - i;
+            int p = i, pEnd = segEnd;
+            // (@hat8 #866 a77065a4: segLen >= 2 preserves termini on 2- and 3-residue segments too)
+            if (segLen >= 2) { h_m0.push_back(p); h_m1.push_back(p); ++p; pEnd = segEnd - 1; }
+            while (tkG > 2 && p + tkG <= pEnd) { h_m0.push_back(p); h_m1.push_back(p + tkG - 1); p += tkG; }
+            while (p + 1 < pEnd) { h_m0.push_back(p); h_m1.push_back(p + 1); p += 2; }
+            while (p < segEnd) { h_m0.push_back(p); h_m1.push_back(p); ++p; }
+            i = segEnd;
+          }
+        }
+        int km = (int)h_m0.size();
+        const int origTiles = (n + 63) / 64;
+        const int lastOrig = (n - 1) % 64 + 1;
+        const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : 64;
+        const int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+        // (ChatGPT #1223b review: at fixed tM, peel merged groups back toward 1:1 from termini inward until km fits cap = (tM-1)*64 + lastW;
+        //  gives more exact tokens at zero extra tile cost and guarantees the last tile is never all-padding)
+        if (tkG >= 2 && km > 0 && tM >= 3 && tM < origTiles) {
+          const int capKm = std::min(n, (tM - 1) * 64 + lastW);
+          int slack = capKm - km;
+          if (slack > 0) {
+            std::vector<int> nm0, nm1;
+            nm0.reserve(capKm); nm1.reserve(capKm);
+            // Peel from ends inward (alternating front/back) so termini & nearby loops stay unmerged first
+            std::vector<int> split(km, 0);   // 0=keep, 1=expand to singles (or partial)
+            int lo = 0, hi = km - 1;
+            bool takeLo = true;
+            while (slack > 0 && lo <= hi) {
+              const int idx = takeLo ? lo++ : hi--;
+              takeLo = !takeLo;
+              const int cnt = h_m1[idx] - h_m0[idx] + 1;
+              if (cnt > 1) {
+                const int gain = std::min(slack, cnt - 1);
+                split[idx] = gain;
+                slack -= gain;
+              }
+            }
+            for (int g = 0; g < km; ++g) {
+              const int a = h_m0[g], b = h_m1[g], cnt = b - a + 1;
+              if (split[g] == 0) {
+                nm0.push_back(a); nm1.push_back(b);
+              } else if (split[g] == cnt - 1) {
+                for (int k = a; k <= b; ++k) { nm0.push_back(k); nm1.push_back(k); }
+              } else {
+                // Partial split (e.g. G=4 with slack=1 or 2): peel `split[g]` singles from the left, keep remainder grouped
+                const int s = split[g];
+                for (int k = a; k < a + s; ++k) { nm0.push_back(k); nm1.push_back(k); }
+                nm0.push_back(a + s); nm1.push_back(b);
+              }
+            }
+            h_m0.swap(nm0); h_m1.swap(nm1);
+            km = (int)h_m0.size();
+          }
+        }
+        // (ChatGPT #1223b general cost gate: skip auto when pool HBM traffic outweighs saved attention tiles; explicit AF3_TRIA_KG overrides)
+        const bool tkGainOk = fl90::triKeyExplicitEnv() ||
+            ((int64_t)n * (origTiles - tM) >= (int64_t)300 * (origTiles + tM));
+        if (km > 0 && tM >= 3 && (tkG == 1 || (tM < origTiles && tkGainOk))) {
+          auto& pl = fl90::TRI_KEY_PLAN;
+          if ((size_t)km > pl.cap) {
+            if (pl.d_m0) CK(cudaFree(pl.d_m0));
+            if (pl.d_m1) CK(cudaFree(pl.d_m1));
+            CK(cudaMalloc(&pl.d_m0, (size_t)km * sizeof(int)));
+            CK(cudaMalloc(&pl.d_m1, (size_t)km * sizeof(int)));
+            pl.cap = (size_t)km;
+          }
+          CK(cudaMemcpyAsync(pl.d_m0, h_m0.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+          CK(cudaMemcpyAsync(pl.d_m1, h_m1.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+          pl.n = n; pl.km = km; pl.kg = tkG; pl.ready = true;
+          // Pre-size pooling buffers before pass-1 CUDA graph capture
+          const size_t n4 = (size_t)((n + 3) & ~3);
+          const size_t kvNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)tM * 16384u) : (n4 * (size_t)tM * 32768u);
+          const size_t strideMax = (size_t)std::max(gridBiasStride(n), tM * 64);
+          const size_t bNeed = (size_t)4 * (size_t)std::max(n, tM * 64) * strideMax * sizeof(half);
+          (void)fl90::triKeyScratch(0, kvNeed);
+          (void)fl90::triKeyScratch(1, bNeed);
+        }
+      }
+    }
     for (int pass = 0; pass <= lastPass; ++pass) {
       {
         const auto cr = trunkCoarseRange();
@@ -1099,6 +1217,10 @@ static int foldMain(int argc, char** argv) {
       afterPass(pass); if (converged(pass)) break;
     }
     lfmath::TRUNK_COARSE = false;
+    if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
+      fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
+    }
+    fl90::TRI_KEY_PLAN.ready = false;
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));

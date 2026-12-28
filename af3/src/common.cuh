@@ -554,6 +554,42 @@ inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attent
   }
   return need <= cap[slot] ? buf[slot] : nullptr;
 }
+// (#1223b: early-pass TRUNK_COARSE TriangleAttention key-axis merging; AF3_TRIA_KG: 0=off, 1=1:1 identity self-test, 2=2:1, 4=4:1 [default under --approx=2])
+// Prior credit: PLUMB issue #2 (2:1 neighboring-k pooling proposal/offline test), AZ-AGY #841 (pooled-Z k weighting), @hat8 #866 a77065a4 (segLen>=2 keepEnds).
+inline bool triKeyExplicitEnv() {
+  static const bool v = getenv("AF3_TRIA_KG") != nullptr;
+  return v;
+}
+inline int triKeyGroupEnv() {
+  static const int v = getenv("AF3_TRIA_KG") ? std::clamp(atoi(getenv("AF3_TRIA_KG")), 0, 4) : 4;
+  return v;
+}
+inline uint8_t* triKeyScratch(int slot, size_t need) {   // (slot 0: pooled K/V, slot 1: pooled bias)
+  static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
+  static LF_TLS size_t cap[2] = { 0, 0 };
+  if (need > cap[slot] && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    cudaError_t e = cudaMalloc(&nb, need);
+    if (e == cudaSuccess) {
+      if (buf[slot]) CK(cudaFree(buf[slot]));
+      buf[slot] = nb; cap[slot] = need;
+    } else if (e == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+    } else {
+      CK(e);
+    }
+  }
+  return need <= cap[slot] ? buf[slot] : nullptr;
+}
+struct TriKeyPlan {
+  bool ready = false;
+  int n = 0, km = 0, kg = 0;
+  int* d_m0 = nullptr;
+  int* d_m1 = nullptr;
+  size_t cap = 0;
+};
+inline LF_TLS TriKeyPlan TRI_KEY_PLAN;
+inline LF_TLS unsigned TRI_KEY_CALLS = 0;
 }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
