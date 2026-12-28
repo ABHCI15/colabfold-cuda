@@ -6,6 +6,9 @@
 #ifndef LF_DT_F16_SM12
 #define LF_DT_F16_SM12 1
 #endif
+#ifndef LF_DT_F16_WAVE12
+#define LF_DT_F16_WAVE12 1   // 1: recalibrated ST=2 vs ST=3 sm_120a waveCost weights; 0: stock weights
+#endif
 #if LF_DT_F16_SM12
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

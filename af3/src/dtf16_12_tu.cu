@@ -339,10 +339,18 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   const int t1 = ((M + 95) / 96) * ((N + 127) / 128);
   const int t3 = ((M + 127) / 128) * ((N + 127) / 128);
 
+#if LF_DT_F16_WAVE12
+  // Recalibrated sm_120a wave costs (ST=2 3-CTA 64x128/96x96 vs ST=3 2-CTA 96x128/128x128).
+  const int c0 = waveCost3(t0, 155, 240, 340);
+  const int c1 = waveCost2(t1, 150, 260);
+  const int c2 = waveCost3(t2, 145, 215, 335);
+  const int c3 = waveCost2(t3, 185, 315);
+#else
   const int c0 = waveCost3(t0, 155, 238, 318);
   const int c1 = waveCost2(t1, 150, 285);
   const int c2 = waveCost3(t2, 135, 205, 280);
   const int c3 = waveCost2(t3, 198, 373);
+#endif
 
   int pick = 0, best = c0;
   if (c1 < best) { pick = 1; best = c1; }
