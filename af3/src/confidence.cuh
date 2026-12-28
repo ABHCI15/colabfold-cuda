@@ -1247,7 +1247,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   gridwa::Conf16Scope gridwaConf16Scope;
 #endif
-  for (int k = 0; k < nb; ++k) {
+  int k = 0;
+#if LF_CHAI1_PARFAST
+  if (CONF_HALF && mg::WORLD == 1) {
+    k = parallelPairformerFastLoop<half>(pair, single, pairMask, seqMask, n, C, Cs, nb, P + ".blocks.", swap, divide, false);
+  }
+#endif
+  for (; k < nb; ++k) {
 #if LF_PAIR_MLA && LF_PAIR_MLA_CONF && defined(LF_AF3_MAIN_TU)
     pair_mla::beginConfBlock(k);
 #endif

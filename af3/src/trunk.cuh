@@ -64,6 +64,9 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 // and a difference per update. The ending-node triangle attention's output is NOT transposed back under chai
 // (its fused attention concatenates [dir0(i,j), dir1(j,i)] before one output projection), so its residual goes
 // in untransposed: AlphaFold 3's ending-node update at (j, i) is chai's at (i, j).
+#ifndef LF_CHAI1_PARFAST
+#define LF_CHAI1_PARFAST 0
+#endif
 enum class PairUpdate { TriOut, TriIn, GridRow, GridCol, Transition };
 template <class T>
 void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
@@ -3535,9 +3538,53 @@ void msaBlock(Trunk& t, int k, bool last) {
     if (shortHere) releaseScratch({ "msaatt." });
     LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
-    parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
-                           { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
-    parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, { PairUpdate::GridRow, PairUpdate::GridCol });
+    bool didFastMsa = false;
+#if LF_CHAI1_PARFAST
+    if constexpr (std::is_same_v<T, half>) {
+      const size_t pairs = (size_t)t.n * t.n;
+      if (!sharded(t) && PAIR16 && t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+          t.n >= FUSED_WIDE_MIN_TOKENS && (fp8TriHopper() || hopperTriangle16(t.n)) &&
+          tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C)) && tri90::smCount() >= 114) {
+        float* dst = scratch<float>("par.base", pairs * t.C / 2);
+        const int np = (fp8TriHopper() || t.n > 320) ? trianglePlaneSize(t.n, t.C) : ((t.n + 15) & ~15);
+        const std::string trPre = B + ".pairTransition";
+        bool didDualTriTrans = false;
+        if (fp8TriHopper()) {
+          const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C &&
+                                 !lastTrunkTransition(trPre);
+          didDualTriTrans = triangle256Dual(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                            B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
+        } else {
+          const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
+          didDualTriTrans = triangle256DualBf16(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                                B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f,
+                                                dst, canFuseTr ? trPre : "");
+        }
+        if (!didDualTriTrans) {
+          RESIDUAL_INTO = dst;
+          RESIDUAL_UNTRANSPOSED = false;
+          runPairUpdate<T>(PairUpdate::Transition, t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+          RESIDUAL_INTO = nullptr;
+        }
+        CK(cudaMemcpyAsync(t.pair, dst, pairs * t.C * 2, cudaMemcpyDeviceToDevice, STREAM));
+        RESIDUAL_INTO = t.pair;
+        if (!gridAttentionJoined256(dst, t.pair, t.pairMask, t.n, t.C, B + ".pairAttention1", B + ".pairAttention2", t.swap)) {
+          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+            runPairUpdate<T>(u, dst, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+          }
+        }
+        RESIDUAL_UNTRANSPOSED = false;
+        RESIDUAL_INTO = nullptr;
+        didFastMsa = true;
+      }
+    }
+#endif
+    if (!didFastMsa) {
+      parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
+                             { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
+      parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, { PairUpdate::GridRow, PairUpdate::GridCol });
+    }
     PAIR16 = false;
     return;
   }
@@ -4628,6 +4675,12 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         plBytes <= cardBytes() / 16)
       return true;
 #endif
+#if LF_CHAI1_PARFAST
+    if (stForkLong && std::is_same_v<T, half> && M.flag("trunk.dialect.parallelPairformer") &&
+        !extraBias && !TIGHT_STACK && ccMajor() >= 8 && n <= 4096 &&
+        M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
+      return true;
+#endif
     return stForkLong && std::is_same_v<T, half> && !TIGHT_STACK && lnhTinWanted(C, extraBias, B) &&
            M.meta(B + ".singleAttention.dimension") == 24;
   };
@@ -4688,6 +4741,72 @@ inline bool ada384On(int C) {
   (void)C; return false;
 #endif
 }
+#if LF_CHAI1_PARFAST
+template <class T>
+int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask, const float* seqMask,
+                               int n, int C, int Cs, int blocks, const std::string& blockPrefix,
+                               bool swap, bool divide, bool isSharded = false) {
+  int k = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    const size_t pairs = (size_t)n * n;
+    if (blocks >= 2 && M.flag("trunk.dialect.parallelPairformer") && !isSharded && PAIR16 &&
+        C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, C) && n >= FUSED_WIDE_MIN_TOKENS &&
+        (fp8TriHopper() || hopperTriangle16(n)) && tri90::use(n) && fitsSmem(wideTriFitsSmem(C))) {
+      float* src = pair;
+      float* dst = scratch<float>("par.base", pairs * C / 2);
+      const int np = (fp8TriHopper() || n > 320) ? trianglePlaneSize(n, C) : ((n + 15) & ~15);
+      static const bool triDualOn = true;
+      static const bool triDualTransOn = true;
+      for (; k < (blocks & ~1); ++k) {
+        const std::string B = blockPrefix + std::to_string(k);
+        scheduleSingleTrack<T>(src, single, seqMask, n, C, Cs, B, nullptr);
+        const bool didDualTri = triDualOn && tri90::smCount() >= 114;
+        bool didDualTriTrans = false;
+        if (didDualTri) {
+          if (fp8TriHopper()) {
+            const std::string trPre = B + ".pairTransition";
+            const bool canFuseTr = triDualTransOn && n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * C &&
+                                   !lastTrunkTransition(trPre);
+            didDualTriTrans = triangle256Dual(src, pairMask, n, np, B + ".triangleMultiplicationOutgoing",
+                                              B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
+          } else {
+            const std::string trPre = B + ".pairTransition";
+            const bool canFuseTr = triDualTransOn && n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * C;
+            didDualTriTrans = triangle256DualBf16(src, pairMask, n, np, B + ".triangleMultiplicationOutgoing",
+                                                  B + ".triangleMultiplicationIncoming", divide ? 1.f / n : 1.f,
+                                                  dst, canFuseTr ? trPre : "");
+          }
+        } else if (fp8TriHopper()) {
+          auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * C);
+          triangle256(src, pairMask, n, np, B + ".triangleMultiplicationOutgoing", true, prod, src, dst);
+        } else {
+          triangle256Bf16(src, pairMask, n, np, B + ".triangleMultiplicationOutgoing", true,
+                          divide ? 1.f / n : 1.f, src, dst);
+        }
+        RESIDUAL_INTO = dst;
+        if (!didDualTri) {
+          RESIDUAL_UNTRANSPOSED = false;
+          runPairUpdate<T>(PairUpdate::TriIn, src, pairMask, n, C, B, swap, divide, 4);
+        }
+        if (!gridAttentionJoined256(src, dst, pairMask, n, C, B + ".pairAttention1", B + ".pairAttention2", swap)) {
+          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+            runPairUpdate<T>(u, src, pairMask, n, C, B, swap, divide, 4);
+          }
+        }
+        RESIDUAL_UNTRANSPOSED = false;
+        if (!didDualTriTrans) {
+          runPairUpdate<T>(PairUpdate::Transition, src, pairMask, n, C, B, swap, divide, 4);
+        }
+        RESIDUAL_INTO = nullptr;
+        std::swap(src, dst);
+      }
+      singleTrackJoin();
+    }
+  }
+  return k;
+}
+#endif
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
