@@ -11,10 +11,10 @@
 // the triangle's `layer_norm_in`/`layer_norm_out` and the pair transition's `layer_norm` are genuine
 // mean-and-variance LayerNorms with a bias. Mixing them up changes nothing structural and every number.
 //
-// 🔴 AND THE ATTENTION RUNS ON THE f32 FLASH KERNEL, DELIBERATELY. `flashGrid<float>` is the precise
-// reference path (one thread a query, no log2 domain, no f16 rounding), which is what a first parity
-// pass wants; the f16 kernels need the bias pre-multiplied by LOG2E and land ~1e-3 from the CPU, which
-// is a speed decision to take against a gate that already passes, not before one exists.
+// 🔴 ATTENTION USES `flashGrid<half>` ON THE DEFAULT PATH AND `flashGrid<float>` UNDER `--f32`.
+// `flashGrid<float>` is the precise reference path (one thread a query, no log2 domain, no f16 rounding)
+// for `--f32` or unsupported head dims; the default f16 kernels pre-multiply the bias by LOG2E and land
+// ~1e-3 from the CPU reference (see `pairBiasAttention`).
 #pragma once
 #include "ops.cuh"
 #include "fp8.cuh"
@@ -454,10 +454,10 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
 // Both assume `projection` is `(C, 2C)` and contract at the pair width; RFD4 projects 384 down to 256
 // and comes back up, so the contraction is at 256 and the gate at 384.
 //
-// The contraction without materialising O(n^3): one `n x n` GEMM a channel, the channel axis being the
-// batch. `a` is `[i][k][TRI]`, so channel `c`'s matrix is column-major with `lda = TRI` and the batch
-// stride is 1 - the channels interleave, which is legal and saves transposing into planes the way AF3
-// does. Outgoing is `x[i][j] = sum_k a[i][k] b[j][k]`, incoming `sum_k a[k][i] b[k][j]`, and the only
+// The contraction without materialising O(n^3): one `nc x nc` GEMM a channel (`nc = gnp ? gnp : n`),
+// the channel axis being the batch. `aT` and `bT` are already channel-major planes `[cH][ps]` (written
+// directly by `triIn` or `linearPlanes`), so each channel's matrix has `ld = nc` and batch stride `ps`.
+// Outgoing is `x[i][j] = sum_k a[i][k] b[j][k]`, incoming `sum_k a[k][i] b[k][j]`, and the only
 // difference is which operand is transposed.
 // 🔴 THE PLANES ARE HALF UNDER --fast, AND THEY ARE THE BIGGEST INTERMEDIATE IN THE PORT: five
 // projections of [pairs, 384] at n = 100 is 1408 x 10,000 floats, 56 MB written and read back once a
@@ -481,8 +481,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                       bool hasInBias = false, bool hasGBias = false) {
   // (zStats: z's layer_norm_in as two scalars a pair, for triin.cuh's raw form - then `zNormIn` is not made at all;
   //  nextStats: the same, left behind for the next triangle)
-  // On a long chain the contraction's output is narrowed too, and the gate is transposed before it
-  // is read. Both invert with length - see the table below - so they are one decision.
+  // On a long chain the contraction's output is narrowed too, and the gate is produced row-major
+  // rather than read strided from the fused planes. Both invert with length - see the table below.
   // (the long form under --fast fuses the triangle output in triout.cuh on Ampere+ for 256 -> 384, falling back to
   //  lt16.cuh's folded output norm otherwise)
   constexpr bool FOLD = LONG && std::is_same_v<TP, half> && std::is_same_v<TZ, half>;
@@ -767,9 +767,9 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   float* pij = scratch<float>("rfd4p.pu.pij", (size_t)n * P * 2);
   linear<float, float>(xNorm, pij, n, D, P * 2, wn(pre + ".linear_x.weight"), true);
   addOptBias(pij, wn(pre + ".linear_x.bias"), n, P * 2);
-  // 🔴 EACH STAGE LEAVES BEHIND THE NORM THE NEXT ONE WANTS. The hadamard write, both triangles'
-  // gated adds and the pair transition's residual each write z and were each followed by a pass
-  // that read it straight back to norm it; fused, z is read once a stage instead of twice.
+  // 🔴 EACH STAGE LEAVES BEHIND THE NORM THE NEXT ONE WANTS. The hadamard write and both triangles'
+  // gated adds each write z and were each followed by a pass that read it straight back to norm it
+  // (for the next triangle or the pair transition); fused, z is read once a stage instead of twice.
   using TP = std::conditional_t<std::is_same_v<TZ, half>, half, float>;
   const std::string tr = pre + ".transition_out";
   const bool doTri = d.useTriMult && hasW(wn(pre + ".tri_mult_out.linear_a_p.weight"));

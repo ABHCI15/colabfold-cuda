@@ -22,8 +22,8 @@ namespace rfd4p {
 // insertion head). `linear()` reads `F32_TF32` itself; these have to ask.
 //
 // 🔴 TF32 IS NOT f32 AND THE ORACLE BOUND MOVES WITH IT. Ten mantissa bits against twenty-three, so a
-// trunk that reads 6e-7 exact reads ~1e-3 here. That is the reason it is a FLAG and the strict path
-// stays the default: the parity gate runs the exact arm, and --fast is held to a looser bar.
+// trunk that reads 6e-7 under --f32 reads ~1e-3 on the default path. That is the reason --f32 stays for
+// the parity gate's exact reference arm, while the default fast path is held to a looser bar.
 // Four consecutive values, loaded and stored at their natural width.
 __device__ __forceinline__ float4 quad4(const float* p) { return *(const float4*)p; }
 __device__ __forceinline__ float4 quad4(const __half* p) {
@@ -514,12 +514,12 @@ inline void gateAddThenLn(const TA* a, const TG* gate, const float* pairMask, TZ
 // ---------------------------------------------------------------- the attention's pair bias
 //
 // RMSNorm the pair row, project it to `heads` numbers, and write them in flash's bias layout - one
-// kernel, one warp a pair, where it used to be a norm over [pairs, 384], a GEMM whose output is
+// kernel, eight lanes a pair (four pairs a warp), where it used to be a norm over [pairs, 384], a GEMM whose output is
 // twelve columns wide, and a layout pass. The normed pair tensor was materialised (15 MB written and
 // read back a layer, 84 layers a pass) for the sake of 12 numbers a row, and the GEMM that consumed
 // it ran at 3.2 TFLOP/s because its N is 12.
 //
-// A lane holds C/32 channels in registers, so the row is read once: the sum of squares and all
+// Each lane holds its slice of channels in registers, so the row is read once: the sum of squares and all
 // `heads` dot products come off the same registers.
 // 🔴 EIGHT LANES A PAIR, NOT THIRTY-TWO, BECAUSE THE COST IS THE REDUCTIONS AND NOT THE LOADS.
 // A warp reduction is five dependent shuffles; twelve heads over a full warp is sixty of them a
@@ -621,7 +621,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
 #endif
 }
 
-// The padding columns flash reads past the chain's end, zeroed once a shape rather than every layer.
+// Zero the padding columns flash reads past the chain's end whenever stride > n.
 template <class T>
 __global__ void biasPadK(T* __restrict__ bias, int n, int stride, int heads) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1093,10 +1093,10 @@ inline void fromPlanes(const TI* in, TO* out, size_t pairs, int C) {
 // flash reads one `[position][q | k | v | gate]` row of `4W`. q and k are written there already, normed
 // straight out of the `to_qkv` projection by two strided `rmsNorm`s; this puts v (still in that
 // projection, at its third `W`) and the gate beside them.
-// `src` is the fused [q | k | v | g] projection, one row of `4 * W` a token; q and k are already in
-// `qkvg`, normed. 🔴 THE ROW STRIDE IS AN ARGUMENT because it was 3W when q/k/v came from one GEMM and
-// the gate from another, and 4W once they were fused - baked in, it reads the wrong token's v and
-// still produces a full, finite attention.
+// `src` is the fused [q | k | v | g] projection, one row of `4 * W` a token; q and k are either
+// already normed into `qkvg` or copied by `packQKK`. Both `packQKK` and `packVGK` hardcode the `4 * W`
+// fused stride (it used to be 3W when q/k/v and the gate were separate GEMMs - a mismatch reads the wrong
+// token's v and still produces a full, finite attention).
 // Copy Q and K without QK-norm when a checkpoint omits q_layer_norm / k_layer_norm.
 template <class T>
 __global__ void packQKK(const float* __restrict__ src, T* __restrict__ qkvg, size_t n, int W) {
@@ -1133,7 +1133,7 @@ __global__ void packVGK(const float* __restrict__ src, T* __restrict__ qkvg, siz
 // `raw [i * n + j][heads]` -> `bias [head][i][j]`, `n` rows a head at a padded row stride.
 //
 // 🔴 THE PLANE IS `n * stride`, NOT `stride * stride`. flash reads
-// `bias + (h * n + i) * biasStride` (flash.cuh:1046), so padding the ROW count as well as the column
+// `bias + (h * n + i) * biasStride` (`flash.cuh`'s `flashGridF32`/`biasHead`), so padding the ROW count as well as the column
 // count sends every head after the first to the wrong place - and quietly, since it stays inside the
 // allocation and returns plausible numbers.
 //
@@ -1143,7 +1143,7 @@ __global__ void packVGK(const float* __restrict__ src, T* __restrict__ qkvg, siz
 // width of a float and not to the bit. Nothing here is padded yet (every gated case is one full
 // chain), and a padded case wants this checked before it is believed.
 // 🔴 AND THE f16 KERNELS WORK IN THE LOG2 DOMAIN, SO THE BIAS MUST ARRIVE PRE-MULTIPLIED BY LOG2E.
-// They fold `scale * LOG2E` into q and leave the bias alone (flash.cuh:434), where the f32 reference
+// They fold `scale * LOG2E` into q and leave the bias alone (`flash.cuh`'s half kernels), where the f32 reference
 // kernel is in the natural domain and wants `scale` 1. Handing the half path an unscaled bias is a
 // softmax at the wrong temperature - every logit still finite, every weight wrong.
 template <class T>
