@@ -497,46 +497,16 @@ inline bool eligibleAmpereCard() {
   return ok == 1;
 }
 
-inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
-  p = nullptr;
-  fromPool = false;
-  ++MEM_GEN;
-  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
-  if (e != cudaSuccess) {
-    cudaGetLastError();
-    trimPool();
-    e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
-  }
-  if (e == cudaSuccess) { fromPool = true; return true; }
-  cudaGetLastError();
-  if (keptMalloc(&p, bytes) == cudaSuccess) { fromPool = false; return true; }
-  cudaGetLastError();
-  p = nullptr;
-  return false;
-}
-
 struct PackCache {
-  uint8_t* slab = nullptr;
-  size_t   slabBytes = 0;
-  bool     fromPool = false;
+  wide_ada_slab::HeldSlab slab;
+  size_t slabBytes = 0;
   bool     prepared = false;
   std::map<std::tuple<const half*, const half*, const half*>, const uint8_t*> entries;
   bool     hooked = false;
 
   void evict() {
-    if (slab) {
-      if (fromPool) {
-        CK(cudaFreeAsync(slab, STREAM));
-        CK(cudaStreamSynchronize(STREAM));
-      } else {
-        CK(lfDeviceSynchronize());
-        CK(lfFree(slab));
-      }
-      slab = nullptr;
-      ++MEM_GEN;
-    }
+    wide_ada_slab::freeHeldSlabOne(slab);
     slabBytes = 0;
-    fromPool = false;
     prepared = false;
     entries.clear();
   }
@@ -576,9 +546,9 @@ inline bool ensureAttr() {
 
 inline bool prepare(bool forceRescan = false) {
   CACHE.ensureHook();
-  if (CACHE.prepared && !forceRescan) return CACHE.slab != nullptr;
+  if (CACHE.prepared && !forceRescan) return CACHE.slab.ptr != nullptr;
   if (capturingNow()) {
-    if (CACHE.slab != nullptr) return true;
+    if (CACHE.slab.ptr != nullptr) return true;
     lfFailJob("triin128_i8: weight slab not prepared before stream capture");
   }
 
@@ -630,7 +600,7 @@ inline bool prepare(bool forceRescan = false) {
   }
 
   const size_t totalBytes = specs.size() * PACKED_BYTES;
-  bool reuse = (CACHE.slab != nullptr && CACHE.slabBytes == totalBytes && CACHE.entries.size() == specs.size());
+  bool reuse = (CACHE.slab.ptr != nullptr && CACHE.slabBytes == totalBytes && CACHE.entries.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.entries.count(std::make_tuple(s.Wp, s.Wg, s.Wgl))) { reuse = false; break; }
@@ -642,9 +612,10 @@ inline bool prepare(bool forceRescan = false) {
   }
 
   CACHE.evict();
-  uint8_t* slab = nullptr;
-  bool fromPool = false;
-  if (!allocHeldPack(slab, totalBytes, fromPool)) {
+  // Publish only after both the host map and every pack launch have succeeded.
+  decltype(CACHE.entries) entries;
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
     scratchReportOOM("triin128_i8.W", totalBytes);
     lfFailJob("out of device memory: triin128_i8.W");
   }
@@ -652,15 +623,16 @@ inline bool prepare(bool forceRescan = false) {
   constexpr bool HAD = (LF_TRIIN128_HAD64 != 0);
   size_t off = 0;
   for (const auto& s : specs) {
-    uint8_t* dst = slab + off;
+    uint8_t* dst = guard.slab.ptr + off;
     off += PACKED_BYTES;
     packTriIn128I8K<HAD><<<(unsigned)(5 * C128), C128, 0, STREAM>>>(s.Wp, s.Wg, s.Wgl, dst);
-    CACHE.entries[std::make_tuple(s.Wp, s.Wg, s.Wgl)] = dst;
+    CK(cudaGetLastError());
+    entries[std::make_tuple(s.Wp, s.Wg, s.Wgl)] = dst;
   }
   pdlMarkPack();
-  CACHE.slab = slab;
+  CACHE.entries.swap(entries);
+  CACHE.slab = guard.release();
   CACHE.slabBytes = totalBytes;
-  CACHE.fromPool = fromPool;
   CACHE.prepared = true;
   return true;
 }

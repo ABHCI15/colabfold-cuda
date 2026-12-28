@@ -2255,7 +2255,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.cs == cs;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
-          if constexpr (CC == 128) {
+          if constexpr (CC == 128 && LF_TRIIN128_I8) {
             if (!i8In && C == 128 && PAIR16 && int8Asked() &&
                 triin128_i8::run(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, ab, bb, t2, n, np, cs, products)) {
