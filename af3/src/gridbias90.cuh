@@ -20,9 +20,13 @@ static inline bool enabled() {
 #endif
 }
 
+// gateBias starts a new aligned block on purpose. A base with default member values and spare bytes at its end is laid
+// out two ways: g++ up to 11 puts the first new member after the spare bytes, g++ 12 and nvcc's own front end inside them
+// (GCC's -fabi-version=17). Host and kernel then disagree on the offsets and the kernel reads other pointers.
 template <class Base> struct Params : Base {
-  const float* gateBias = nullptr;  // 128 elements, without the legacy qb - 384 offset
+  alignas(alignof(Base)) const float* gateBias = nullptr;  // 128 elements, without the legacy qb - 384 offset
   const float* outBias = nullptr;
+  static constexpr bool oneLayout() { return sizeof(Params) == sizeof(Base) + alignof(Base) && alignof(Base) >= 16; }
 };
 template <class T> inline constexpr bool biased = false;
 template <class Base> inline constexpr bool biased<Params<Base>> = true;
