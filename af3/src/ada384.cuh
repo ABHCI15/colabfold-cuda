@@ -103,7 +103,7 @@ inline bool blockOn(const std::string& pre) {
     if (!M.has(p + ".heads") || (int)M.meta(p + ".heads") != HEADS || (int)M.meta(p + ".dimension") != 32 || isDeadGridAttention(p) ||
         hasW(p + ".gatingQueryBias") || hasW(p + ".outputProjectionBias")) return false;
   }
-  if (isDeadTransition(tr) || !hasW(tr + ".transition1")) return false;
+  if (isDeadTransition(tr) || !hasW(tr + ".transition1") || lastTrunkTransition(tr)) return false;      // (the last one stays in 16-bit)
   const size_t I = lenW(tr + ".transition1") / ((size_t)2 * C);
   return I >= 64 && I % 64 == 0 && lenW(tr + ".transition1") == (size_t)2 * C * I && lenW(tr + ".transition2") == (size_t)C * I;
 }
