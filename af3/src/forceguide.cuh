@@ -529,8 +529,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
                      "%d passes, largest atom move %.4f A\n",
                      pOrient.size(), before, after, 2 * 10, moved);
       }
-      // Every 200th call only: the cost is worth seeing, but not once a diffusion step.
-      if (calls % 200 == 0)
+      // Every 100th call only (a fold makes about 150): the cost is worth seeing, but not once a diffusion step.
+      if (calls % 100 == 0)
         std::fprintf(stderr, "[guide] chirality projection: %d call(s), %.2f s in the solver\n",
                      calls, spent);
     }
