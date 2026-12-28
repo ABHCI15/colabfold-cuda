@@ -2481,7 +2481,7 @@ inline int h90Min() { static const int m = 64; return m; }
 #endif
 inline bool DENOISER16 = false;          // (Chai-1: below)
 inline bool fp8Asked90() {               // (the process's answer, which a static may keep; fp8TriHopper()'s is the phase's)
-  static const bool on = (proc().fp8Asked || (proc().hopper8 && !proc().noFp8 && !proc().f32)) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  static const bool on = (proc().fp8Asked || proc().hopper8) && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
 inline bool fp8TriHopper() {
