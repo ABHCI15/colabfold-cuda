@@ -1155,10 +1155,31 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
   return __half22float2(asH2(h2));
 }
 
+#ifndef LF_FL8_GPRE
+#define LF_FL8_GPRE 1
+#endif
+// The gate words of one writeOut4x4 call (GATED == 1), loaded ahead so an item's loads are all in flight before its first
+// store: p.out and p.gate8 may alias as far as the compiler knows, so otherwise every load waits behind the previous store.
+struct GPre4x4 { uint2 w[2]; };
+template <bool VSUB, int GATED>
+FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff, int warp, int g, int tig) {
+  GPre4x4 r{};
+  if constexpr (GATED == 1 && LF_FL8_GPRE) {
+    const bool live = row0 + wg < p.rows;
+    const size_t W8 = (size_t)p.heads * 32;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int i = qOff + warp * 16 + side * 8 + g;
+      r.w[side] = make_uint2(0u, 0u);
+      if (live && i < p.n) r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
+    }
+  }
+  return r;
+}
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
-                           const float* gateLut = nullptr) {
+                           const float* gateLut = nullptr, const GPre4x4* gp = nullptr) {
   const bool live = row0 + wg < p.rows;
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
@@ -1228,7 +1249,8 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       const bool on = live && i < p.n;
       const size_t W8 = (size_t)p.heads * 32;
       uint2 gw = make_uint2(0u, 0u);
-      if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
+      if (LF_FL8_GPRE && gp) gw = gp->w[side];
+      else if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
       gw = lanes4x4(tig, gw.x, gw.y);
       const float num = inv * p.e8Sc;
 #if LF_VSMOOTH_WIDE
