@@ -1918,6 +1918,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             r0 = packH(f0.x * q16s, f0.y * q16s); r1 = packH(f1.x * q16s, f1.y * q16s);
             r2 = packH(f2.x * q16s, f2.y * q16s); r3 = packH(f3.x * q16s, f3.y * q16s);
           }
+          // Prescaled Q bypasses the ordinary store below. The byte path already returned.
+          if constexpr (KV_RND && !K8 && !QKV_E8 && LF_QTRIM16 > 0) {
+            r0 = bytes16::roundKV16x2<LF_QTRIM16>(r0); r1 = bytes16::roundKV16x2<LF_QTRIM16>(r1);
+            r2 = bytes16::roundKV16x2<LF_QTRIM16>(r2); r3 = bytes16::roundKV16x2<LF_QTRIM16>(r3);
+          }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
                        :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
         }

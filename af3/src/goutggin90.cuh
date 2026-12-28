@@ -1684,6 +1684,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             h0 = packH(f0.x * q16s, f0.y * q16s); h1 = packH(f1.x * q16s, f1.y * q16s);
             h2 = packH(f2.x * q16s, f2.y * q16s); h3 = packH(f3.x * q16s, f3.y * q16s);
           }
+          // Prescaled Q bypasses the ordinary store below. The byte path already returned.
+          if constexpr (KV_RND && !K8 && !QKV_E8 && LF_QTRIM16 > 0) {
+            h0 = bytes16::roundKV16x2<LF_QTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_QTRIM16>(h1);
+            h2 = bytes16::roundKV16x2<LF_QTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_QTRIM16>(h3);
+          }
           const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
                        :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");

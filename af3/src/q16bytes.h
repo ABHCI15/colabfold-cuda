@@ -26,7 +26,8 @@ __device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
   constexpr uint32_t bias = ((1u << (Drop - 1)) - 1u) * one;
   constexpr uint32_t mask = ~(((1u << Drop) - 1u) * one);
   const uint32_t r = (u & ~sign) + bias + ((u >> Drop) & one);
-  // Each half of r is at most 0x800f. Adding 0x400 marks r >= 0x7c00 in bit 15.
+  // At Drop=8 the largest lane is 0x7fff + 0x80 = 0x807f.
+  // Adding 0x400 marks r >= 0x7c00 in bit 15 without carrying out of either lane.
   const uint32_t ok = ~(r + 0x04000400u) & sign;
   const uint32_t change = ok - (ok >> 15);  // 0x7fff for a finite result, 0 otherwise
   return (u & ~change) | (r & change & mask);
