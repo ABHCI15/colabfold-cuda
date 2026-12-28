@@ -4728,6 +4728,9 @@ struct Lay7Wg {
 };
 static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 
+#ifndef LF_TOK_7WG_PRE
+#define LF_TOK_7WG_PRE 1
+#endif
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p) {
 #if LF_FL90
@@ -4735,6 +4738,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   constexpr int NST = L::NST;
   constexpr uint32_t BIAS_TX = BIAS_E8 ? 4096u : (uint32_t)BIAS_B;
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_7wg600K LAST_W");
+  static_assert((2 * NST + 7) * 8 <= (L::O_ONES - L::BARS), "tok90_7wg600K per-WG Q barrier room");
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -4751,22 +4755,47 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   const int actWgs = (loc < 2) ? 7 : 6; // loc 2..7 have wg6 inactive; exit right after PDL
 
   if (tid == 0) {
+    if constexpr (LF_TOK_7WG_PRE != 0) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                   :: "l"(&p.mb), "l"(&p.mq32), "l"(&p.mq));
+    }
     for (int s = 0; s < NST; ++s) { barInit(full + s, actWgs); barInit(empty + s, 4 * actWgs); }
-    barInit(qFull, actWgs);
+    if constexpr (LF_TOK_7WG_PRE != 0) {
+      for (int w = 0; w < 7; ++w) barInit(qFull + w, 1);
+    } else {
+      barInit(qFull, actWgs);
+    }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   if constexpr (PV_HACC && APPROX) {
-    if (tid < 128) reinterpret_cast<uint32_t*>(smem + L::O_ONES)[tid] = 0x18001800u;
+    if constexpr (LF_TOK_7WG_PRE != 0) {
+      if (tid < 32) reinterpret_cast<uint4*>(smem + L::O_ONES)[tid] = make_uint4(0x18001800u, 0x18001800u, 0x18001800u, 0x18001800u);
+    } else {
+      if (tid < 128) reinterpret_cast<uint32_t*>(smem + L::O_ONES)[tid] = 0x18001800u;
+    }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   __syncthreads();
+  const bool bPre = (LF_TOK_7WG_PRE != 0) && p.biasPre;
+  if constexpr (LF_TOK_7WG_PRE != 0) {
+    if (bPre && rl.active && wgLead) {
+      if (rl.tmaKind == 1) {
+        barExpect(full + 0, BIAS_TX);
+        tma3(su(smem) + rl.tmaSlot * BIAS_B, &p.mb, full + 0, 0, rl.tmaCoord * BQ, h);
+      } else if (rl.tmaKind == 0) {
+        barArrive(full + 0);
+      }
+    }
+  }
   PDL_WAIT(); PDL_TRIGGER();
   if (!rl.active) return;
 
   auto issueStage = [&](int s, int t) __attribute__((always_inline)) {
     if (!wgLead) return;
+    const bool preDone = bPre && (t == 0);
     const uint32_t st = su(smem) + (uint32_t)s * (uint32_t)L::STAGE;
     if (rl.tmaKind == 1) {
+      if (preDone) return;
       barExpect(full + s, BIAS_TX);
       tma3(st + rl.tmaSlot * BIAS_B, &p.mb, full + s, t * BK, rl.tmaCoord * BQ, h);
     } else if (rl.tmaKind == 2) {
@@ -4777,24 +4806,26 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       tma3(dst + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, rl.tmaCoord);
       tma3(dst + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, rl.tmaCoord);
     } else {
+      if (preDone) return;
       barArrive(full + s);
     }
   };
 
+  uint64_t* const qbBar = (LF_TOK_7WG_PRE != 0) ? (qFull + wg) : qFull;
   if (wgLead) {
     if (rl.active) {
       const uint32_t qDst = su(smem) + L::QGS + wg * KV_B;
-      barExpect(qFull, KV_B);
-      tma3(qDst,        &p.mq32, qFull, h * D,      rl.qt * BQ, rl.row);
-      tma3(qDst + PL32, &p.mq,   qFull, h * D + 32, rl.qt * BQ, rl.row);
+      barExpect(qbBar, KV_B);
+      tma3(qDst,        &p.mq32, qbBar, h * D,      rl.qt * BQ, rl.row);
+      tma3(qDst + PL32, &p.mq,   qbBar, h * D + 32, rl.qt * BQ, rl.row);
     } else {
-      barArrive(qFull);
+      barArrive(qbBar);
     }
   }
   issueStage(0, 0);
   issueStage(1, 1);
 
-  barWait(qFull, 0);
+  barWait(qbBar, 0);
   if (!rl.active) {
     int cs = 0; uint32_t cph = 0;
     for (int t = 0; t < tiles; ++t) {
