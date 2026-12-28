@@ -220,7 +220,11 @@ inline LF_TLS const float* V_CORR = nullptr;
 #endif
 inline LF_TLS bool VSMOOTH_MODEL_ON = false;      // (the models whose FoldBench score it was tested on: af3.cu)
 static inline bool vsmoothV8tOn() { return VSMOOTH_MODEL_ON && (LF_VSMOOTH_V8T >= 2 || (LF_VSMOOTH_V8T == 1 && pv8ApproxOn())); }
-static inline bool vsmoothWideOn() { return LF_VSMOOTH_WIDE >= 2 || (LF_VSMOOTH_WIDE == 1 && pv8ApproxOn()); }
+inline LF_TLS bool VSMOOTH_WIDE_MODEL_ON = false;      // (as VSMOOTH_MODEL_ON, for the wide pair models)
+static inline bool vsmoothWideOn() {
+  if (LF_VSMOOTH_WIDE >= 3) return VSMOOTH_WIDE_MODEL_ON && !pv8ApproxOn();
+  return LF_VSMOOTH_WIDE == 2 || (LF_VSMOOTH_WIDE == 1 && pv8ApproxOn());
+}
 inline LF_TLS bool Q_PACKED = false;
 inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961

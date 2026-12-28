@@ -730,6 +730,10 @@ static int foldMain(int argc, char** argv) {
 #endif
     fl90::PV8T_REFUSED = !LF_PV8T_OB0 && m == "openbind0";
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
+    fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+    pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
+#endif
     triin128_i8::warm();        // (prime ptxVersion, smemAttr & packed slab outside any capture)
     grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "mol1";   // (Protenix-2 missed its score with it, OpenDDE-v2 has none: LF_GRID80_I8_SM89_ALL)
 #if LF_ADA384_ON

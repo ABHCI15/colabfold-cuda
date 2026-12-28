@@ -31,6 +31,7 @@ struct HostState {
 };
 
 inline LF_TLS HostState STATE;
+inline LF_TLS bool MODEL_ON = false;      // (the model whose FoldBench score it passed: af3.cu)
 
 inline bool ensureAllocated(bool f8) {
   HostState& s = STATE;
@@ -105,10 +106,10 @@ inline void endBlock() {
 inline bool canRun(bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
   if (!pair16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded) return false;
   if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (ccOf() != 89) return false;
+  if (!MODEL_ON || ccOf() != 89 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return false;
   const bool f8 = fp8Attn();
   if (f8) {
-    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return false;
+    if (!LF_PAIR_MLA_FP8 || !LF_GRID_VT16 || n < MIN_L8) return false;
     if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return false;
   } else {
     if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return false;
