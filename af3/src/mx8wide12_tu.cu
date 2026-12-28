@@ -165,7 +165,11 @@ __global__ void __launch_bounds__(256)
 packW2_1PK(const half* __restrict__ W2, uint8_t* __restrict__ W2_8, uint32_t* __restrict__ sfW2,
            int I, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
+#if LF_MXFP8_WIDE256_SM12
   static_assert((C % 128) == 0, "1P W2 packer supports 128-multiple C (256, 384)");
+#else
+  static_assert((C % 128) == 0, "1P W2 packer supports 128-multiple C (384)");
+#endif
   constexpr int W2_TILE_N = 128, W2_NTILES = C / W2_TILE_N, W2_WN = 64, NP = 4;
   const int nch = I / 64;
   const int total = nch * W2_NTILES * 2 * NP * 8;
@@ -482,6 +486,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) sA[mt] = (uint32_t)sSfX[kc * BM + rA_sf + mt * 16];
 
+#if LF_MXFP8_WIDE256_SM12
       if constexpr (MINB > 1) {
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
@@ -515,6 +520,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
           }
         }
       } else {
+#endif
         const uint32_t sa0 = sw1.x, sa1 = sw1.x >> 16, sa2 = sw1.y, sa3 = sw1.y >> 16;
         const uint32_t sb0 = sw1.z, sb1 = sw1.z >> 16, sb2 = sw1.w, sb3 = sw1.w >> 16;
 
@@ -551,7 +557,9 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
             }
           }
         }
+#if LF_MXFP8_WIDE256_SM12
       }
+#endif
       stepRelease(s);
     }
 
@@ -631,6 +639,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
       stepWaitPrefetch(s, ph);
       const uint32_t wT = sW_u + (uint32_t)(s * W_STG);
       const uint32_t* sf2Base = sfW2 + ((j * W2_NTILES + wt) * 2 + wn) * (W2_NP * 8) + g;
+#if LF_MXFP8_WIDE256_SM12
       if constexpr (MINB > 1) {
 #pragma unroll
         for (int p = 0; p < W2_NP; ++p) {
@@ -651,6 +660,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
           }
         }
       } else {
+#endif
         uint32_t sf2[W2_NP];
 #pragma unroll
         for (int p = 0; p < W2_NP; ++p) sf2[p] = __ldg(sf2Base + p * 8);
@@ -670,7 +680,9 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
             mx8<1>(acc[mt][nt0 + 1], hReg[1][mt], b1[2], b1[3], sH_sf[mt], sfb1);
           }
         }
+#if LF_MXFP8_WIDE256_SM12
       }
+#endif
       stepRelease(s);
     }
   }

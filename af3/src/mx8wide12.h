@@ -26,12 +26,17 @@ namespace mx8w12 {
 //   1P_256 (BM=64,  8w, NST=3): 46,256 B (<= 48 KB -> 2 CTAs/SM, 0 scratch VRAM; Protenix-2 I=1024, Chai-1 I=512)
 //   1P_384 (BM=64,  8w, NST=3): 54,704 B (1 CTA/SM, 0 scratch VRAM; OpenDDE refiner I <= 768)
 //   2P_L2  (128x128, 4w, ST=3): 49,712 B (<= 50,176 B -> 2 CTAs/SM; Mol-1 320/448, OpenDDE trunk 384, IntelliFold-2 512)
+#if LF_MXFP8_WIDE256_SM12
 inline constexpr size_t SMEM_1P_256 = 46256;
+#endif
 inline constexpr size_t SMEM_1P_384 = 54704;
 inline constexpr size_t SMEM_2P     = 49712;
 
 inline constexpr bool use1P(int C, int I) {
-  return C == 256 || (C == 384 && I <= 768);
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) return true;
+#endif
+  return C == 384 && I <= 768;
 }
 inline constexpr bool supportedC(int C) {
 #if LF_MXFP8_WIDE256_SM12
@@ -40,7 +45,9 @@ inline constexpr bool supportedC(int C) {
   return C == 320 || C == 384 || C == 448 || C == 512;
 }
 inline constexpr size_t smemFor(int C, int I) {
+#if LF_MXFP8_WIDE256_SM12
   if (C == 256) return SMEM_1P_256;
+#endif
   return use1P(C, I) ? SMEM_1P_384 : SMEM_2P;
 }
 
