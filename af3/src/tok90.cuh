@@ -6123,11 +6123,15 @@ struct Lay5s2q {
 };
 static_assert(Lay5s2q::BYTES <= 232448, "Lay5s2q smem");
 
+#ifndef LF_TOK_5S2Q_POLB
+#define LF_TOK_5S2Q_POLB 1
+#endif
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_5s2qK APPROX requires PV_HACC");
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s2qK LAST_W");
+  constexpr bool USE_POLB = (LF_TOK_5S2Q_POLB != 0) && !E8;
   using L = Lay5s2q;
   constexpr int NB = BIAS_E8 ? 4 : L::NB, NKV = L::NKV;
   constexpr uint32_t BIAS_TX = BIAS_E8 ? 4096u : (uint32_t)BIAS_B;
@@ -6166,14 +6170,18 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const int qt0 = loc * 2, qt1 = (qt0 + 1 < QT) ? (qt0 + 1) : qt0;
   const bool hasQ1 = (qt0 + 1 < QT);
   if (p.biasPre && tid == 640) {
+    uint64_t polB = 0;
+    if constexpr (USE_POLB) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polB));
     barExpect(bFull + 0, BIAS_TX);
-    tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, h);
+    fl90::tma3H(USE_POLB, polB, su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, h);
   }
   PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 5) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if ((tid & 127) == 0) {
+      uint64_t polB = 0;
+      if constexpr (USE_POLB) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polB));
       const uint32_t qg = su(smem) + L::Q_OFF;
       barExpect(qFull, 2 * L::KV_TX);
       tma3(qg,              &p.mq32, qFull, h * D, qt0 * BQ, 0);
@@ -6193,20 +6201,20 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
           if (t > 0 || !p.biasPre) {
             if (t >= 2) barWait(bEmpty + bBase + 0, bWaitPh);
             barExpect(bFull + bBase + 0, BIAS_TX);
-            tma3(su(smem) + (uint32_t)(bBase + 0) * BIAS_SLOT, &p.mb, bFull + bBase + 0, t * BK, qt0 * BQ, h);
+            fl90::tma3H(USE_POLB, polB, su(smem) + (uint32_t)(bBase + 0) * BIAS_SLOT, &p.mb, bFull + bBase + 0, t * BK, qt0 * BQ, h);
           }
           if (t >= 2) barWait(bEmpty + bBase + 1, bWaitPh);
           barExpect(bFull + bBase + 1, BIAS_TX);
-          tma3(su(smem) + (uint32_t)(bBase + 1) * BIAS_SLOT, &p.mb, bFull + bBase + 1, t * BK, qt1 * BQ, h);
+          fl90::tma3H(USE_POLB, polB, su(smem) + (uint32_t)(bBase + 1) * BIAS_SLOT, &p.mb, bFull + bBase + 1, t * BK, qt1 * BQ, h);
         } else {
           if (t > 0 || !p.biasPre) {
             if (t > 0) barWait(bEmpty + 0, (uint32_t)((t - 1) & 1));
             barExpect(bFull + 0, BIAS_TX);
-            tma3(su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
+            fl90::tma3H(USE_POLB, polB, su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
           }
           if (t > 0) barWait(bEmpty + 1, (uint32_t)((t - 1) & 1));
           barExpect(bFull + 1, BIAS_TX);
-          tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
+          fl90::tma3H(USE_POLB, polB, su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
         }
         if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
         barExpect(kvFull + ks, L::KV_TX);
