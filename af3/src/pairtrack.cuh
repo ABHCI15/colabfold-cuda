@@ -4186,7 +4186,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool ada64 = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 64 && gridTotal > R && R >= 16 &&
                      !GRID_JOIN.want && (MASK_ALL_ONES || !mask) && !FLASH_QHI && ccOf() == 89 && !flashRegStaged();
   // On Ada, changing the row limit by one moved a two-row tail between Mol-1 blocks and changed the output.
-  // Keep wide chunks aligned and borrow 16 rows from the preceding chunk for a short tail.
+  // Keep chunks aligned and borrow 16 rows for a short tail. directOut already requires MASK_ALL_ONES.
   const bool adaWide = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 32 && C >= 256 && gridTotal > R && evenR >= 32 &&
                        !GRID_JOIN.want && PAIR16 && directOut && ccOf() == 89;
   const size_t pairR = R / 2 * 2;
