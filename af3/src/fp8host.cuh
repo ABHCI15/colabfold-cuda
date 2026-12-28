@@ -154,7 +154,7 @@ inline bool toutTinG8SizeOk(int n) {
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
 inline bool toutTinG8Ready() {
-  if (!fitsSmem(toutTinG8Smem())) return false;
+  if (ccOf() != 89 || !fitsSmem(toutTinG8Smem())) return false;      // (level on the RTX PRO 6000)
   static LF_TLS int ready = -1;
   if (ready < 0) {
     if (capturingNow()) return false;
