@@ -1,8 +1,9 @@
-// The grid attention's forward on tcgen05 (flash_tc5.cuh's gridFwdTc) against gridFwdBf, on the same inputs as the
-// pairformer hands them (af3.cuh's gridForwardBf: q, k, v and the raw gate side by side in one [n n, 4 H D] bf16
-// buffer, a pair bias [H, n, n] every row shares, a key mask a row) - every output: o, the gate's sigmoid written
-// back over it, o g, and the log-sum-exp pair. B200 only (a binary with sm_100a code):
+// The grid attention's forward on tcgen05 (flash_tc5.cuh's gridFwdTc and gridFwdTcTma) against gridFwdBf, on the same
+// inputs as the pairformer hands them (af3.cuh's gridForwardBf: q, k, v and the raw gate side by side in one
+// [n n, 4 H D] bf16 buffer, a pair bias [H, n, n] every row shares, a key mask a row) - every output: o, the gate's
+// sigmoid written back over it, o g, and the log-sum-exp pair. B200 only (a binary with sm_100a code):
 //
+//   Run once with -DLF_GRAD_TC5_OPT=1 (TMA, default) and once with -DLF_GRAD_TC5_OPT=0 (cp.async).
 //   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_attn.cu -o test-tc5-attn -lcublas -lcublasLt -lcurand && ./test-tc5-attn
 #include "ops.cuh"
 #include <curand.h>
@@ -11,12 +12,112 @@ using namespace grad;
 static uint16_t toBf(float x) { uint32_t u; memcpy(&u, &x, 4); return (uint16_t)(u >> 16); }   // (truncated: any bf16 input)
 static float fromBf(uint16_t x) { uint32_t u = (uint32_t)x << 16; float f; memcpy(&f, &u, 4); return f; }
 
+// Q and K are zero. Two constant groups of keys give a closed-form weighted mean:
+// large values at 2^100, a small e^-80 tail weight (-80 * log2(e) - LAZY = -123.4 > -126, above ex2.approx.ftz's
+// subnormal flush), a common logit offset (0x1p12 keeps mx / log2(e) sub-millinat in float32) checked through
+// backwardBf's separate reads of the saved (lse0, lse1) pair, and a three-query 0 / +0.75 step bias in both key
+// orders (constant V = 1, dO = 1: within BF16 weight rounding 1/128 on forward and 3e-3 on shared bias gradient).
+static int rangeChecks() {
+  struct Case { const char* name; int n, split; float bias0, bias1, v0, v1; int bwdMode; };
+  // bwdMode: 0 = forward + lse sum; 1 = uniform dV == 1 check; 2 = constant-V step-bias dbias check
+  constexpr float large = 0x1p100f;
+  int fails = 0;
+  for (Case c : {Case{"control",      256,  64, 0.f,      4.f,     1.f,   1.f,   0},
+                 Case{"large128",     128,  64, 0.f,      4.f,     large, large, 0},
+                 Case{"large256",     256,  64, 0.f,      4.f,     large, large, 0},
+                 Case{"tail80",       256,  64, 0.f,    -80.f,     0.f,   large, 0},
+                 Case{"uniform",      256,  64, 0.f,      0.f,     1.f,   1.f,   1},
+                 Case{"offset",       256,  64, 0x1p12f,  0x1p12f, 1.f,   1.f,   1},
+                 Case{"step075_asc",  256,  64, 0.f,      0.75f,   1.f,   1.f,   2},
+                 Case{"step075_desc", 256, 192, 0.75f,    0.f,     1.f,   1.f,   2}}) {
+    Scratch scratch;
+    constexpr int B = 3, D = 32;
+    const int n = c.n, rows = B * n, count = rows * D;
+    const double a0 = (double)c.split, a1 = (n - c.split) * std::exp(double(c.bias1) - c.bias0);
+    const double expected = (a0 * c.v0 + a1 * c.v1) / (a0 + a1);
+    const float expectedLse = float(c.bias0 + std::log(a0 + a1));
+    std::vector<float> bias((size_t)n * n);
+    std::vector<uint16_t> values(count);
+    for (int r = 0; r < n; ++r)
+      for (int k = 0; k < n; ++k) bias[(size_t)r * n + k] = k < c.split ? c.bias0 : c.bias1;
+    for (int i = 0; i < count; ++i) values[i] = toBf((i / D) % n < c.split ? c.v0 : c.v1);
+    float* db = ARENA.get(bias.size());
+    bf *q = bfZeros(count), *k = bfZeros(count), *v = bfGet(count), *out = bfGet(count);
+    float* lse = ARENA.get(2 * rows);
+    GK(cudaMemcpy(db, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+    GK(cudaMemcpy(v, values.data(), count * sizeof(bf), cudaMemcpyHostToDevice));
+    Sdpa a;
+    a.B = B; a.Q = a.K = n; a.H = 1; a.D = D; a.scale = 1.f / sqrtf(float(D));
+    a.bias[0] = Bias{db, 0, 0, n, nullptr};
+    for (bool tc : {false, true}) {
+      GK(cudaMemsetAsync(out, 0xff, count * sizeof(bf), STREAM));
+      GK(cudaMemsetAsync(lse, 0xff, 2 * rows * sizeof(float), STREAM));
+      if (!flash::gridForwardBf(a, q, D, k, D, v, D, out, D, lse, nullptr, D, nullptr, D, tc)) {
+        std::fprintf(stderr, "declined %s tc=%d\n", c.name, tc);
+        return 1;
+      }
+      GK(cudaStreamSynchronize(STREAM));
+      GK(cudaGetLastError());
+      std::vector<uint16_t> got(count);
+      std::vector<float> ls(2 * rows);
+      GK(cudaMemcpy(got.data(), out, count * sizeof(bf), cudaMemcpyDeviceToHost));
+      GK(cudaMemcpy(ls.data(), lse, 2 * rows * sizeof(float), cudaMemcpyDeviceToHost));
+      const float first = fromBf(got[0]);
+      double eo = 0, el = 0, ebwd = 0;
+      for (auto bits : got) {
+        const double error = std::fabs(fromBf(bits) / expected - 1.);
+        eo = std::isfinite(error) ? std::max(eo, error) : INFINITY;
+      }
+      for (int i = 0; i < rows; ++i) {
+        const double error = std::fabs(double(ls[i] + ls[rows + i]) - expectedLse);
+        el = std::isfinite(error) ? std::max(el, error) : INFINITY;
+      }
+      if (c.bwdMode > 0) {
+        bf* dout = bfGet(count);
+        std::vector<uint16_t> ones(count, toBf(1.f));
+        GK(cudaMemcpy(dout, ones.data(), count * sizeof(bf), cudaMemcpyHostToDevice));
+        std::vector<float> dot(rows, 0.f);
+        for (int r = 0; r < rows; ++r) {
+          double s = 0;
+          for (int d = 0; d < D; ++d) s += (double)fromBf(got[(size_t)r * D + d]);
+          dot[r] = (float)s;
+        }
+        float *di = ARENA.get(rows), *dq = ARENA.get(count), *dk = ARENA.get(count), *dv = ARENA.get(count);
+        float* dnb = c.bwdMode == 2 ? ARENA.zeros((size_t)n * n) : nullptr;
+        GK(cudaMemcpy(di, dot.data(), rows * sizeof(float), cudaMemcpyHostToDevice));
+        GK(cudaMemsetAsync(dq, 0, count * sizeof(float), STREAM));
+        GK(cudaMemsetAsync(dv, 0xff, count * sizeof(float), STREAM));
+        Sdpa b = a; b.bias[0].grad = dnb;
+        flash::backwardBf<D>(b, q, D, k, D, v, D, dout, D, lse, di, dq, D, dk, D, dv, D, false, false);
+        GK(cudaStreamSynchronize(STREAM));
+        GK(cudaGetLastError());
+        if (c.bwdMode == 1) {
+          std::vector<float> gradV(count);
+          GK(cudaMemcpy(gradV.data(), dv, count * sizeof(float), cudaMemcpyDeviceToHost));
+          for (float x : gradV) ebwd = std::isfinite(x) ? std::max(ebwd, std::fabs(double(x) - 1.)) : INFINITY;
+        } else {
+          std::vector<float> gradB((size_t)n * n);
+          GK(cudaMemcpy(gradB.data(), dnb, gradB.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          for (float x : gradB) ebwd = std::isfinite(x) ? std::max(ebwd, std::fabs(double(x))) : INFINITY;
+        }
+      }
+      const double bwdBar = c.bwdMode == 2 ? 3e-3 : 1e-3;
+      const bool pass = eo <= 1. / 128 && el < 1e-3 && ebwd < bwdBar;
+      std::printf("  %-12s tc=%d out=%10.5g rel=%.3e lse_err=%.3e bwd_err=%.3e  %s\n",
+                  c.name, tc, first, eo, el, ebwd, pass ? "PASS" : "FAIL");
+      fails += !pass;
+    }
+  }
+  return fails;
+}
+
 int main() {
   init();
   if (!flash::tc5::ready()) { printf("this device or binary has no tcgen05 (sm_100a): SKIP\n"); return 0; }
+  printf("testing %s\n", LF_GRAD_TC5_OPT ? "TMA (LF_GRAD_TC5_OPT=1)" : "TC (LF_GRAD_TC5_OPT=0)");
   curandGenerator_t gen; curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT); curandSetPseudoRandomGeneratorSeed(gen, 5);
   struct Case { int n; float sd; bool holes, deadRow; };
-  int fails = 0;
+  int fails = rangeChecks();
   for (Case c : {Case{64, 1.f, false, false}, Case{100, 1.f, true, false}, Case{192, 2.f, true, true}, Case{257, 1.f, true, false},
                  Case{384, 3.f, true, true}, Case{512, 1.f, true, false}}) {
     const int n = c.n, H = 4, D = 32, HD = H * D, P = 4 * HD;
