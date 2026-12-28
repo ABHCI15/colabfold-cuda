@@ -358,7 +358,13 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
 }
 
 // ---- the confidence losses (af3_confidence_loss.py ConfidenceLoss, its config confidence_loss.yaml: each weight 1,
-// pLDDT 50 bins to 1, PAE and PDE 64 bins to 32, resolved 2), on one rollout sample
+// pLDDT 50 bins to 1, PAE and PDE 64 bins to 32, resolved 2), on one rollout sample - RF3 pools its D samples' sums
+// over their counts, which is each sample's mean averaged while the counts agree (the truth's masks: the same every
+// sample), and divides the resolved term by D once more, which is each sample's mean averaged too. bin_values:
+// torch.bucketize(v, linspace(w, max - w, n - 1), right=True), w = max / n - the boundaries at or below v
+// (pLDDT's in float32, as RF3 computes it - its lDDT a fraction of quarter-counts that lands on its bins' edges, so the
+// float rounding decides the bin: torch.linspace's float32 edges exactly - the step in float, (end - start) / (n - 1),
+// each edge start + step k (end - step (n - 1 - k) past halfway) in double, then float; all 49 of torch's reproduced)
 inline int binOfF(float v, double maxValue, int n) {
   if (n <= 1) return 0;
   const double w = maxValue / n;
@@ -381,7 +387,12 @@ inline int binOf(double v, double maxValue, int n) {
   return b;
 }
 
-// RF3's crop cap (atomworks crop.py resize_crop_info_if_too_many_atoms, max_atoms_in_crop 5000)
+// RF3's crop cap (atomworks crop.py resize_crop_info_if_too_many_atoms, max_atoms_in_crop 5000), after either crop and
+// with none: past maxAtoms atoms, the tokens nearest the crop's centre atom - a spatial crop's (its centre token's centre
+// atom), else the mean of the kept tokens' centres - while their atoms fit. A token's centre its centre atom (CA, C1',
+// an atomised token's own); an unresolved one's distance is NaN, which numpy's argsort puts last in an order of its own
+// (unstable, by size and platform): here last in crop order - and so, a mean taken over one, every token in crop order.
+// keep ascending; atomsIn (optional) the crop's atoms before
 inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& keep, int centre, const std::vector<double>& xt,
                                  const std::vector<double>& gm, int maxAtoms, int* atomsIn = nullptr) {
   const int D = L.dense;
@@ -399,6 +410,7 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
   if (atoms <= maxAtoms) return keep;
 
   auto cAtom = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
+  // Keep missing and non-finite centres on the unresolved path. NaN is not a valid sort key.
   auto resolved = [&](int t) { return detail::resolvedXYZ(cAtom(t), gm, xt); };
   double c[3] = {0, 0, 0}; bool cOk = true;
   if (centre >= 0) {
@@ -417,6 +429,7 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
       const size_t i = (size_t)cAtom(keep[k]) * 3;
       const double dx = xt[i] - c[0], dy = xt[i + 1] - c[1], dz = xt[i + 2] - c[2];
       const double d2 = dx * dx + dy * dy + dz * dz;
+      // Keep the usual rounding, but avoid false ties with zero or infinity when squaring loses range.
       d = std::isnormal(d2) ? std::sqrt(d2) : std::hypot(std::hypot(dx, dy), dz);
     }
     by[k] = {d, k};
@@ -439,7 +452,15 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
   return out;
 }
 
-// RF2AA's atom frames (atomworks atom_frames.py AddAtomFrames / get_rf2aa_atom_frames)
+// RF2AA's atom frames (atomworks atom_frames.py AddAtomFrames / get_rf2aa_atom_frames), for the atomised tokens: each
+// chain's atomised tokens one molecule, its graph their token bonds, nodes and edges in token order; every path of
+// three bonded atoms, each oriented first < last, made unique by a Python set - and the set's order is the tie-break
+// among equal priorities (sorted() is stable over it), so CPython 3.12's is reproduced here: the tuple's xxHash-style
+// hash and the set's open-addressed table (LINEAR_PROBES 9, PERTURB_SHIFT 5, resized at fill*5 >= mask*3 to used*4).
+// An atom's frame the first by its two other atoms' element priorities (sorted, FRAME_PRIORITY_TO_ATOM, ATM for an
+// element RF2AA does not code) among the paths through it as their centre, else among those it ends; none when it is
+// in none. Returns (token, a, b, c) - the tokens of the frame's atoms - for each framed atomised token. Held to
+// atomworks' own function (rf3_frames.py) by test-of3loss --frames=.
 namespace py312 {
 inline uint64_t tupleHash(const std::array<int, 3>& t) {
   const uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P5 = 2870177450012600261ull;
@@ -452,6 +473,7 @@ inline uint64_t tupleHash(const std::array<int, 3>& t) {
   if (acc == ~0ull) return 1546275796ull;
   return acc;
 }
+// set(list): the distinct items in the set's iteration order
 inline std::vector<std::array<int, 3>> setOrder(const std::vector<std::array<int, 3>>& items) {
   struct E { bool used = false; uint64_t h = 0; std::array<int, 3> k{}; };
   std::vector<E> table(8); size_t fill = 0;
@@ -564,6 +586,7 @@ inline std::vector<std::array<int, 4>> atomFrames(int n, int dense, const float*
     }
     if (!bonds || m < 3) continue;
 
+    // (networkx: nodes in the order an edge first names them, each node's neighbours in edge order)
     nodes.clear();
     seen.assign((size_t)m, 0);
     std::vector<std::vector<int>> adj((size_t)m);
@@ -622,8 +645,12 @@ inline std::vector<std::array<int, 4>> atomFrames(int n, int dense, const float*
   }
   return out;
 }
-
+// each token's frame (atom_frames.py AddPolymerFrameIndices / AddAtomFrames, frames.py get_frames): three atom slots
+// - (N, CA, C), (O4', C1', C2'), or an atomised token's chosen bonded triple (has false where it has none) - and the
+// atom every frame expresses (CA, C1', the atomised token's own: the faux atom-36's slot 1)
 struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::vector<int> ca; };
+// a cropped example's frames: a polymer token's by atom name ((N, CA, C), (O4', C1', C2')), an atomised token's from
+// rf3_frames.py's (token a b c, the crop's token indices - each token's one atom), none otherwise
 
 inline Frames frames(const of3::Layout& L, const int* names, const std::vector<std::array<int, 4>>& lig) {
   const int n = L.n, D = L.dense;
@@ -685,6 +712,8 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
   const detail::BinTableF binTab(1.0, K);
   const double sc = scale / den;
 
+  // (in float32 throughout, as RF3 runs it - its cdist and its thresholds - since its quarter-count fractions sit on
+  // the bins' edges and a distance's last bit can move an atom a bin: 1 atom of 672 did on the kitchen sink in double)
   // Pre-cast coordinates to float32 once and build an exact 15.0625f 3D CSR voxel grid over finite truth atoms.
   std::vector<float> xtF(M * 3), xF(M * 3);
   std::vector<int> tokOf(M);
@@ -911,7 +940,8 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
   return sum / den;
 }
 
-// frames.py rigid_from_3_points
+// frames.py rigid_from_3_points (RF2's: Gram-Schmidt on C - CA and N - CA, then a turn about e3 that puts the N-CA-C
+// angle at its ideal, cos -0.3616 - the protein's, for every frame, as the PAE calls it without is_na), eps 1e-4
 inline void rigidFrom3(const double* N, const double* Ca, const double* C, double Rm[3][3]) {
   const double eps = 1e-4;
   double v1[3], v2[3], n1 = 0, n2 = 0;
@@ -935,10 +965,13 @@ inline void rigidFrom3(const double* N, const double* Ca, const double* C, doubl
   for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) { Rm[i][k] = 0; for (int j = 0; j < 3; ++j) Rm[i][k] += B[i][j] * P[j][k]; }
 }
 
-// PAE: logits [n * n * K], i the frame token
+// PAE: logits [n * n * K], i the frame token; token j's frame-slot-1 atom in frame i, R^T (x_j - x_mid), the error
+// sqrt(|e|^2 + 1e-4) between the prediction's and the truth's; a pair counts where i's three frame atoms and j's atom
+// are resolved
 template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (n <= 0) return 0.0;
+  // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   auto usable = [&](int a) { return detail::resolvedXYZ(a, gm, xt) && detail::finiteXYZ(x, (size_t)a); };
   std::vector<int> fiIdx, tjIdx;
   fiIdx.reserve((size_t)n);

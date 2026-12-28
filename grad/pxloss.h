@@ -330,7 +330,13 @@ inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vecto
   return v;
 }
 
-// ---- the PAE (loss.py PAELoss, its frames featurizer.py get_token_frame)
+// ---- the PAE (loss.py PAELoss, its frames featurizer.py get_token_frame): each token's frame FIXED by the input - a
+// standard residue's (N, CA, C) or (C1', C3', C4'); an atomised token's its atom with the two nearest of its residue's
+// or component's atoms (one reference space) in the reference conformer, none under three atoms, a masked one or an
+// angle within 25 degrees of a line - the same three atoms in the prediction and the truth (OpenFold3 chooses an
+// atomised token's per structure, and orders a nucleotide's C3', C1', C4'). A pair (frame i, token j) counts when the
+// truth's three frame atoms and j's centre atom (CA, C1', the atomised token's own) are resolved; its bin the number of
+// squared boundaries linspace(0, 32, 65)^2 the squared error exceeds, clamped to 1..64, less one
 struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::vector<int> centre; };
 inline Frames frames(const of3::Layout& L, const int* names, const float* refPos, const float* refMask, const int* uid) {
   const int n = L.n, D = L.dense;
@@ -399,6 +405,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   constexpr uint32_t kC3p = detail::packLit4("C3'");
   constexpr uint32_t kC4p = detail::packLit4("C4'");
 
+  // Keep NaNs out of the distance ordering. A finite masked neighbour still vetoes the frame below.
   auto finitePos = [&](size_t i) noexcept {
     const float* p = refPos + i * 3;
     return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
@@ -436,6 +443,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
     const int uidId = uidMap.find(uid[b]);
     if (uidId < 0 || uidCount[(size_t)uidId] < 3 || !finitePos((size_t)b)) continue;
 
+    // (the KD-tree's three nearest to b's reference position: b itself first)
     // Zero-allocation O(|g|) top-3 (s2, i) selection matching std::partial_sort on (double, int) pairs.
     std::pair<double, int> top0{std::numeric_limits<double>::infinity(), INT32_MAX};
     std::pair<double, int> top1 = top0, top2 = top0;
@@ -488,6 +496,7 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
            finiteXYZ(xt, (size_t)atom) && finiteXYZ(x, (size_t)atom);
   };
 
+  // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   std::vector<int> fiIdx, tjIdx;
   fiIdx.reserve((size_t)n);
   tjIdx.reserve((size_t)n);

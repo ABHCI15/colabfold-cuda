@@ -4,6 +4,31 @@
 // diffusion terms (the alignment and every target detached, as there), into the logits for the cross entropies. The
 // layout is the trainer's dense one ([tokens][dense] slots, of3::Layout), and the weights are the checkpoint's
 // training_args (diffusion 4, distogram 0.03, confidence 0.3, B-factor 0.001).
+//
+// Where Boltz-2 differs from OpenFold3 (of3loss.h), by function:
+//   mse                 the truth weighted-rigid-aligned onto the prediction (weights 1 + 5 DNA/RNA + 10 NONPOLYMER),
+//                       sum w |x - x_gt|^2 over the resolved atoms / (3 sum w + 1e-5) - a WEIGHTED mean, where
+//                       OpenFold3 divides by the atom count; no bond term (add_bond_loss false)
+//   smooth_lddt_loss    the same pairs and cutoffs; the predicted distance F.pairwise_distance's (1e-6 added to each
+//                       difference), the count + 1e-5
+//   distogram           63 edges linspace(2, 22) - bin = how many a distance exceeds - not 64 nearest centres; the
+//                       diagonal out; the distogram atom (token_to_rep_atom: CB, CA for glycine, C4 a purine, C2 a
+//                       pyrimidine, C1' an unknown base, a ligand's own atom, a modified residue's FIRST atom)
+//   plddt (per token)   the token's distogram atom against the R set - the CENTRE atoms (CA, C1'; a modified residue's
+//                       first) of resolved polymer tokens, no ligand - cutoff by the R atom's type (15, 30 nucleotide),
+//                       l != m; floor(lddt * 50) bins, the lDDT in float32 as Boltz-2 has it; a token with no pair is out
+//   pde                 |d - d_gt| of the distogram atoms, both resolved, the diagonal in; floor(e * 64 / 32) bins
+//   pae                 Boltz's own frames: (N, CA, C) a standard protein residue, (C1', C3', C4') a nucleotide - its
+//                       centre C3', not C1' - none for UNK or a modified amino acid (its "b" its first atom), a ligand
+//                       atom (its nearest resolved same-chain atom, itself, the next) in chains of >= 3 atoms; the
+//                       point is each token's frame centre b; valid where the truth's frame is resolved and both
+//                       structures' are not collinear (|cos| < 0.9063, both arms > 0.01 A)
+//   resolved (per token) its distogram atom resolved: class 0 resolved, 1 not - the opposite of OpenFold3's order
+//   bfactor             64 bins a token on its distogram atom's B-factor, 63 edges linspace(0, 100), B > 1e-5 only
+// Every confidence term is a mean over its own mask (+ 1e-7), and Boltz-2's confidence is the four summed
+// (alpha_pae 1). The per-token heads are read and written at slot 0 of the port's per-slot logits: the bundle tiles
+// Boltz-2's one token head across the 24 slots (af3-any-model converters/boltz2.py, put_tiled), so a slot's gradient
+// is the head's, and train-of3 --source sums the slots back into Boltz-2's own tensor.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -180,7 +205,8 @@ struct B2FrameBasis {
 
 }  // namespace detail
 
-// the Boltz-2 token selections over of3::Layout
+// the Boltz-2 token selections over of3::Layout (from the batch's slot names, aatype - AF3's alphabet, UNK 20, an
+// unknown base 30 - and its modified flags)
 struct Layout {
   const of3::Layout* L = nullptr;
   int n = 0, dense = 0;
@@ -298,6 +324,10 @@ inline double dist(const std::vector<double>& x, size_t a, size_t b) {     // to
 // ---------------------------------------------------------------- diffusion (AtomDiffusion.compute_loss)
 struct Diffusion { double mse = 0, lddt = 0, total = 0; };
 struct DiffusionWeights { double dna = 5, rna = 5, ligand = 10, sigmaData = 16, mse = 1; };
+// one diffusion sample: x the denoised positions, xt/gm the truth and its resolved mask, sigma its noise level;
+// total = (sigma^2 + sd^2) / (sigma sd)^2 mse + (1 - smooth lddt), and dx += d total / d x * scale. `smoothLddt` (null:
+// Boltz-2's own below) computes 1 - lddt and adds its scaled gradient - of3dev::SmoothLddt on the device, whose eps
+// are OpenFold3's (test-boltz2loss says by how much that moves it)
 
 inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                const std::vector<double>& gm, double sigma, const DiffusionWeights& W,
@@ -359,6 +389,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         de -= s * (1 - s) / 4;
       }
       out.e = e;
+      // Count the pair, but take the zero subgradient of the shifted norm or absolute error at zero.
       if (dx && dp != 0 && dp != dg) {
         out.hasGrad = true;
         const double g0 = de * (dp > dg ? 1 : -1);
@@ -575,6 +606,7 @@ template <class R> inline double distogramLoss(const Layout& B, const std::vecto
 }
 
 // ---------------------------------------------------------------- confidence (confidence_loss, token level)
+// pLDDT: logits at [n * stride] (the token's at t * stride, K bins)
 template <class R> inline double plddtLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                             const std::vector<double>& gm, const R* logits, int K, size_t stride,
                                             double scale, double* g) {
@@ -626,6 +658,8 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
           }
           if (cntI == 0) continue;
           const double s = 0.25 * (double)q4, c = (double)cntI;
+          // (in float32, as lddt_dist computes it: an lDDT on a bin edge - a quarter-sum over a small count often is -
+          // lands in the bin below where float64 would put it)
           const float norm = 1.0f / (1e-10f + (float)c), lddt = norm * (1e-10f + (float)s);
           bin[(size_t)t] = std::min(K - 1, (int)std::floor(lddt * (float)K));
         }
@@ -805,6 +839,13 @@ inline bool notCollinear(const std::vector<double>& x, const std::array<int, 3>&
   double c = 0; for (int p = 0; p < 3; ++p) c += v1[p] / (n1 + 1e-6) * v2[p] / (n2 + 1e-6);
   return std::fabs(c) < 0.9063 && n1 > 1e-2 && n2 > 1e-2;
 }
+// a structure's frames (compute_frame_pred): the polymer frames as found, each ligand atom's from its chain - its
+// nearest atom, itself, the next, the distances +inf where either atom is unresolved in the truth (`gm`), ties in order.
+// 🔴 AN UNRESOLVED LIGAND ATOM HAS NO FRAME HERE AND IS ITS OWN CENTRE. In Boltz-2 its row is all +inf, so its
+// "nearest" atoms - and its centre b, which other tokens' PAE is measured to - are whatever order an argsort of equal
+// values returns (numpy's in the featuriser, torch's in the loss), and can be three resolved atoms elsewhere in the
+// chain: a frame for an atom that is not there. Its own unresolved atom as b masks it out as a point too, which is
+// what every other unresolved token gets.
 
 inline void frames(const Layout& B, const std::vector<double>& x, const std::vector<double>& gm,
                    std::vector<std::array<int, 3>>& f, std::vector<char>& collinearOk) {
@@ -890,6 +931,7 @@ template <class R> inline double paeLoss(const Layout& B, const std::vector<doub
   });
   return sum / den;
 }
+// resolved: logits at [n * stride] (2 a token), class 0 where its distogram atom is resolved
 
 template <class R> inline double resolvedLoss(const Layout& B, const std::vector<double>& gm, const R* logits, size_t stride,
                                                double scale, double* g) {
@@ -904,6 +946,7 @@ template <class R> inline double resolvedLoss(const Layout& B, const std::vector
 }
 
 // ---------------------------------------------------------------- B-factor (bfactor_loss_fn)
+// logits [n * K]; bf the per-slot B-factors
 template <class R> inline double bfactorLoss(const Layout& B, const std::vector<double>& bf, const R* logits, int K, double scale,
                                               double* g) {
   double cnt = 0;
