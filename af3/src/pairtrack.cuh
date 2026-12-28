@@ -4026,7 +4026,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_G256_W90 1
 #endif
   if constexpr (std::is_same_v<T, half>) {
-    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && lfmath::allowApprox() && MASK_ALL_ONES &&
+    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && MASK_ALL_ONES &&
                           fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
     g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
