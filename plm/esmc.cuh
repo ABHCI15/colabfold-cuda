@@ -925,7 +925,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
     const half* w16;
     if (const std::string k = towerKey(w); M.isResident(k)) {
       ResidentInt8 r = M.residentInt8(k);
-      if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+      if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
         fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
       }
       __half* e = scratch<__half>("tower.w16", r.elements);

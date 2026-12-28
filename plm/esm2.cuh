@@ -594,13 +594,14 @@ inline std::string blockName(int layer, const std::string& module, const std::st
 inline Tower tower() {
   int layers = 0; while (M.has("e/" + blockName(layers, "q", "weights"))) ++layers;
   int C = (int)M.meta("e/esm2/embed/weights#1"), ffn = (int)M.meta("e/" + blockName(0, "fc1", "weights") + "#1");
-  if (layers == 0 || C % 64) { fprintf(stderr, "e/: not ESM2's blob (%d blocks, width %d)\n", layers, C); exit(1); }
+  if (layers == 0 || C <= 0 || C % 64 || ffn <= 0) { fprintf(stderr, "e/: not ESM2's blob (%d blocks, width %d)\n", layers, C); lfExit(1); }
   return { layers, C, C / 64, ffn, 1.f - 0.15f * 0.8f };       // (token dropout's inference constant)
 }
 // Y [rows, out] = xh [rows, in] W (+ beta Y), W the resident [in, out] matrices named, side by side: f16 inputs, f32
 // accumulation. Caller allocates xh before calling so cache eviction cannot invalidate w.
 inline void gemmPre(const __half* xh, const std::vector<std::string>& names, float* Y, int rows, int in, int out,
                     float beta, int chains) {
+  if (names.empty() || in <= 0 || out <= 0) { fprintf(stderr, "ESM2: invalid matrix shape\n"); lfExit(1); }
   __half* w = cacheScratch<__half>("esm2.w16", (size_t)in * out);
 #if LF_PLM_PERSIST_W16_CACHE
   if (w16Cache().enabled) {
@@ -610,14 +611,15 @@ inline void gemmPre(const __half* xh, const std::vector<std::string>& names, flo
   int col0 = 0;
   for (const std::string& name : names) {
     ResidentInt8 r = M.residentInt8("e/" + name);
-    if (!r.scales32 || r.rows != (size_t)in || col0 + r.block > out) {
-      fprintf(stderr, "e/%s is not a [%d, *] int8 matrix of the blob's\n", name.c_str(), in); exit(1);
+    if (!r.codes || !r.scales32 || r.rows != (size_t)in || r.block <= 0 || r.block > out - col0 ||
+        r.rowBlocks <= 0 || (size_t)r.rowBlocks > r.rows || r.elements != r.rows * r.block) {
+      fprintf(stderr, "e/%s is not a [%d, *] int8 matrix of the blob's\n", name.c_str(), in); lfExit(1);
     }
     int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
     expandColumns(r.codes, r.scales32, w, (int)r.rows, r.block, g, out, col0);
     col0 += r.block;
   }
-  if (col0 != out) { fprintf(stderr, "e/%s...: %d columns, not %d\n", names[0].c_str(), col0, out); exit(1); }
+  if (col0 != out) { fprintf(stderr, "e/%s...: %d columns, not %d\n", names[0].c_str(), col0, out); lfExit(1); }
 #if LF_PLM_PERSIST_W16_CACHE
   }
 #endif

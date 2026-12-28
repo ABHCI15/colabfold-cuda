@@ -511,12 +511,13 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file) {
         fprintf(stderr, "%s: int8 with no float32 __q_scale\n", name.c_str()); LF_WEIGHTCACHE_EXIT(1);
       }
-      b.kind = 6; b.scaleOffset = sc->second.offset; b.block = (int)r.shape.back(); b.rows = n / b.block;
       const auto& ss = sc->second.shape;
-      b.rowBlocks = ss.size() == 1 ? 1 : (int)ss[0];
-      if (ss.back() != r.shape.back() || (ss.size() != 1 && ss.size() != 2)) {
+      if (r.shape.back() <= 0 || (ss.size() != 1 && ss.size() != 2) ||
+          ss.back() != r.shape.back() || ss.front() <= 0) {
         fprintf(stderr, "%s: a __q_scale of an unknown layout\n", name.c_str()); LF_WEIGHTCACHE_EXIT(1);
       }
+      b.kind = 6; b.scaleOffset = sc->second.offset; b.block = (int)r.shape.back(); b.rows = n / b.block;
+      b.rowBlocks = ss.size() == 1 ? 1 : (int)ss[0];
     } else { fprintf(stderr, "%s: unsupported blob dtype %s\n", name.c_str(), r.dtype.c_str()); LF_WEIGHTCACHE_EXIT(1); }
     out.emplace_back(name, b, r.shape);
   }

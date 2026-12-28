@@ -1783,6 +1783,7 @@ struct Model {
     if (!s.device && (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s))) {
       fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
     }
+    if (!s.resident) { fprintf(stderr, "%s: resident int8 weights are unavailable\n", k.c_str()); lfExit(1); }
     const auto& r = s.residentRecs[e.rec];
     return { (const signed char*)(s.resident + r.codes), r.b.elements, r.b.block,
              (const float*)(s.resident + r.scales), r.b.rows, r.b.rowBlocks };
