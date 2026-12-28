@@ -1836,7 +1836,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
     if (!triangleWhole<T>(pair, n, C, np)) {
-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane", "tri.mxrhad64" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }

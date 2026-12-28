@@ -24,6 +24,11 @@
 #ifndef LF_TRI_MX_RHAD64_I8
 #define LF_TRI_MX_RHAD64_I8 0
 #endif
+#if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
+// Padded plane size, not the input length. Keep SM86/87 independent.
+#ifndef LF_TRI_MX_RHAD64_MIN_NP_SM80
+#define LF_TRI_MX_RHAD64_MIN_NP_SM80 256
+#endif
 
 namespace trimul_mx_rhad64 {
 
@@ -221,7 +226,7 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
     const int kr = r0 + it * 64;
     if (kr < kLen) {
       const int gk = kBase0 + kr;
-      __nv_bfloat16 tmp[8];
+      alignas(16) __nv_bfloat16 tmp[8];
       if (gk < N && gC8 + 8 <= N) {
         const __nv_bfloat16* xp = xHead + (size_t)gk * (size_t)strideN + (size_t)gC8;
         if (((uintptr_t)xp & 15u) == 0u) {
@@ -524,12 +529,26 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 }
 
 inline bool eligible(int cc, int np, size_t cs, int C) {
+  if (cc == 80 && np < LF_TRI_MX_RHAD64_MIN_NP_SM80) return false;
   return cc >= 80 && cc < 89 && np >= 256 && np <= 6144 && cs == (size_t)np * np && C > 0;
+}
+
+// An unsupported optional kernel must not leave its probe error for the
+// next launch check. Surface unrelated errors here, including earlier ones.
+inline bool probeOk(cudaError_t status) {
+  if (status == cudaSuccess) return true;
+  if (status != cudaErrorInvalidValue && status != cudaErrorInvalidDeviceFunction &&
+      status != cudaErrorNoKernelImageForDevice && status != cudaErrorNotSupported) CK(status);
+  const cudaError_t last = cudaGetLastError();
+  if (last != status) CK(last);
+  return false;
 }
 
 inline bool ready() {
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  CK(cudaGetLastError());
+  CK(cudaGetDevice(&dev));
+  if (dev < 0 || dev >= 64) {
     return false;
   }
   static int cached[64] = {};
@@ -537,13 +556,13 @@ inline bool ready() {
     return cached[dev] > 0;
   }
   int maxOptin = 0;
-  if (cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+  if (!probeOk(cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
       maxOptin < (int)SMEM_BYTES) {
     cached[dev] = -1;
     return false;
   }
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, triMx128x128_3st_128K) != cudaSuccess) {
+  if (!probeOk(cudaFuncGetAttributes(&attr, triMx128x128_3st_128K))) {
     cached[dev] = -1;
     return false;
   }
@@ -552,8 +571,8 @@ inline bool ready() {
     cached[dev] = -1;
     return false;
   }
-  if (cudaFuncSetAttribute(triMx128x128_3st_128K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BYTES) !=
-      cudaSuccess) {
+  if (!probeOk(cudaFuncSetAttribute(triMx128x128_3st_128K, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int)SMEM_BYTES))) {
     cached[dev] = -1;
     return false;
   }
@@ -614,3 +633,4 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
 }
 
 }  // namespace trimul_mx_rhad64
+#endif  // LF_TRI_MX_RHAD64_I8 && LF_AF3_MAIN_TU
