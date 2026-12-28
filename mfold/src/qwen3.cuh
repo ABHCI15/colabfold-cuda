@@ -67,7 +67,31 @@ inline Config readConfig() {
   c.tokPos0 = (int)M.meta("meta/tok/pos0");
   c.tokPosCount = (int)M.meta("meta/tok/posCount");
   for (int i = 0; i < 20; ++i) c.tokAa[i] = (int)M.meta(std::string("meta/tok/aa/") + AA_ORDER[i]);
-  if (c.heads % c.kvHeads) {
+  if (c.vocab <= 0) {
+    fprintf(stderr, "Error: expected vocab > 0, got %d\n", c.vocab);
+    lfExit(1);
+  }
+  auto checkTok = [&](const char* name, int id) {
+    if (id < 0 || id >= c.vocab) {
+      fprintf(stderr, "Error: %s=%d is outside vocab [0, %d)\n", name, id, c.vocab);
+      lfExit(1);
+    }
+  };
+  checkTok("meta/tok/contactsV1", c.tokContactsV1);
+  checkTok("meta/tok/beginSequence", c.tokBeginSequence);
+  checkTok("meta/tok/beginStatements", c.tokBeginStatements);
+  checkTok("meta/tok/contact", c.tokContact);
+  checkTok("meta/tok/end", c.tokEnd);
+  checkTok("meta/tok/nTerm", c.tokNTerm);
+  checkTok("meta/tok/cTerm", c.tokCTerm);
+  checkTok("meta/tok/unk", c.tokUnk);
+  for (int i = 0; i < 20; ++i) checkTok("meta/tok/aa", c.tokAa[i]);
+  if (c.tokPos0 < 0 || c.tokPosCount <= 0 || (long long)c.tokPos0 + c.tokPosCount > c.vocab) {
+    fprintf(stderr, "Error: position tokens [%d, %lld) are outside vocab [0, %d)\n",
+            c.tokPos0, (long long)c.tokPos0 + c.tokPosCount, c.vocab);
+    lfExit(1);
+  }
+  if (c.kvHeads <= 0 || c.heads <= 0 || c.heads % c.kvHeads) {
     fprintf(stderr, "Error: %d query heads is not a multiple of %d key/value heads\n", c.heads, c.kvHeads);
     lfExit(1);
   }
@@ -86,7 +110,7 @@ inline std::vector<float> invFreq(const Config& c) {
   int half = c.headDim / 2;
   std::vector<float> f(half);
   for (int i = 0; i < half; ++i) f[i] = 1.f / powf(c.ropeTheta, (float)(2 * i) / (float)c.headDim);
-  if (c.ropeFactor <= 1.f) return f;
+  if (!(c.ropeFactor > 1.f) || !(c.ropeLowFreq > 0.f && c.ropeHighFreq > c.ropeLowFreq)) return f;
   float lowWave = c.ropeOrigMax / c.ropeLowFreq, highWave = c.ropeOrigMax / c.ropeHighFreq;
   for (int i = 0; i < half; ++i) {
     float wave = 2.f * (float)M_PI / f[i];
@@ -223,9 +247,9 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
     for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
     float mNew = fmaxf(m, tm);
     __syncthreads();                                // (every thread has read sc before it becomes the weights)
-    for (int j = d; j < n; j += D) sc[j] = __expf(sc[j] - mNew);
+    for (int j = d; j < n; j += D) sc[j] = sc[j] == -INFINITY ? 0.f : __expf(sc[j] - mNew);
     __syncthreads();
-    float corr = __expf(m - mNew);
+    float corr = mNew == -INFINITY ? 1.f : __expf(m - mNew);
     acc *= corr; l *= corr; m = mNew;
     for (int i = 0; i < n; ++i) { l += sc[i]; acc += sc[i] * V[(size_t)(k0 + i) * kStride + (size_t)kh * D + d]; }
     __syncthreads();
@@ -234,13 +258,13 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
     const float* kp = K + (size_t)mine * kStride + (size_t)kh * D;
     float dot = 0.f;
     for (int t = 0; t < D; ++t) dot += qs[t] * kp[t];
-    float s2 = dot * scale, mNew = fmaxf(m, s2), corr = __expf(m - mNew);
+    float s2 = dot * scale, mNew = fmaxf(m, s2), corr = mNew == -INFINITY ? 1.f : __expf(m - mNew);
     acc *= corr; l *= corr; m = mNew;
-    float w = __expf(s2 - m);
+    float w = s2 == -INFINITY ? 0.f : __expf(s2 - m);
     l += w;
     acc += w * V[(size_t)mine * kStride + (size_t)kh * D + d];
   }
-  out[(size_t)r * heads * D + (size_t)h * D + d] = acc / l;
+  out[(size_t)r * heads * D + (size_t)h * D + d] = l == 0.f ? 0.f : acc / l;
 }
 
 // Four query heads share one KV head. A (64, 4) block loads each K and V row once, with two warps
@@ -276,15 +300,15 @@ __global__ void attnGqa4K(const float* __restrict__ qkv, const float* __restrict
     __syncthreads();      // both maxima ready, all four heads done reading K
 
     float mNew = fmaxf(m, fmaxf(warpMax[g][0], warpMax[g][1]));
-    if (d < n) weights[g][d] = __expf(score - mNew);
+    if (d < n) weights[g][d] = score == -INFINITY ? 0.f : __expf(score - mNew);
     for (int i = g; i < n; i += GROUP) tile[i][d] = V[(size_t)(k0 + i) * kStride + col];
     __syncthreads();
-    float corr = __expf(m - mNew);
+    float corr = mNew == -INFINITY ? 1.f : __expf(m - mNew);
     acc *= corr; l *= corr; m = mNew;
     for (int i = 0; i < n; ++i) { l += weights[g][i]; acc += weights[g][i] * tile[i][d]; }
     __syncthreads();      // V must survive until all heads have consumed it
   }
-  out[((size_t)r * heads + h) * D + d] = acc / l;
+  out[((size_t)r * heads + h) * D + d] = l == 0.f ? 0.f : acc / l;
 }
 
 #ifndef LF_MFOLD_GQA_2R
@@ -349,13 +373,13 @@ __global__ void attnGqa4TwoRowsK(const float* __restrict__ qkv, const float* __r
       mx1 = fmaxf(mx1, __shfl_down_sync(0xffffffff, mx1, o));
     }
     float mNew = fmaxf(m, __shfl_sync(0xffffffff, fmaxf(mx0, mx1), 0));
-    if (d < n) weights[w][d] = __expf(s0 - mNew);
-    if (d + 32 < n) weights[w][d + 32] = __expf(s1 - mNew);
+    if (d < n) weights[w][d] = s0 == -INFINITY ? 0.f : __expf(s0 - mNew);
+    if (d + 32 < n) weights[w][d + 32] = s1 == -INFINITY ? 0.f : __expf(s1 - mNew);
     __syncthreads();      // all warps have finished reading K
     stage(V);
     __syncthreads();
     if (n > 0) {
-      float corr = __expf(m - mNew);
+      float corr = mNew == -INFINITY ? 1.f : __expf(m - mNew);
       acc0 *= corr; acc1 *= corr; l *= corr; m = mNew;
       for (int i = 0; i < n; ++i) {
         float a = weights[w][i];
@@ -368,8 +392,8 @@ __global__ void attnGqa4TwoRowsK(const float* __restrict__ qkv, const float* __r
   }
   if (r < rows) {
     float* dst = out + ((size_t)r * heads + h) * D;
-    dst[d] = acc0 / l;
-    dst[d + 32] = acc1 / l;
+    dst[d] = l == 0.f ? 0.f : acc0 / l;
+    dst[d + 32] = l == 0.f ? 0.f : acc1 / l;
   }
 }
 #endif

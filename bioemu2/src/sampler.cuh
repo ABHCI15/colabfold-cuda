@@ -612,16 +612,35 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size()) {
+      char* endHi = nullptr; char* endLo = nullptr;
+      const std::string hiStr = line.substr(30, 8), loStr = line.substr(38, 8);
+      const double hi = std::strtod(hiStr.c_str(), &endHi);
+      const double lo = std::strtod(loStr.c_str(), &endLo);
+      const bool noHi = endHi == hiStr.c_str(), noLo = endLo == loStr.c_str();
+      while (endHi && *endHi && std::isspace((unsigned char)*endHi)) ++endHi;
+      while (endLo && *endLo && std::isspace((unsigned char)*endLo)) ++endLo;
+      if (noHi || noLo || (endHi && *endHi) || (endLo && *endLo) ||
+          !std::isfinite(hi) || !std::isfinite(lo) || std::fabs(hi) > 1e9 || std::fabs(lo) > 1e9) {
         fclose(f);
-        lfFailJob("pdb.template atom index " + std::to_string(atom) + " out of range (" + std::to_string(x.size() / 3) + ")");
+        if (out != "/dev/null") std::remove(out.c_str());
+        lfFailJob("BioEmu2: pdb.template has non-finite or out-of-range atom index");
+      }
+      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
+      if (atom < 0 || (uint64_t)atom >= x.size() / 3) {
+        fclose(f);
+        if (out != "/dev/null") std::remove(out.c_str());
+        lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(atom) + " outside [0, " + std::to_string(x.size() / 3) + ")");
       }
       char coords[64];
       snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);
     }
     fprintf(f, "%s\n", line.c_str());
+  }
+  if (in.bad()) {
+    fclose(f);
+    if (out != "/dev/null") std::remove(out.c_str());
+    lfFailJob("BioEmu2: error reading " + templatePath);
   }
   closeOut(f, out);
 }

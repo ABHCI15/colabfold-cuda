@@ -23,16 +23,29 @@ inline Dims D_;
 // each token's atoms: contiguous in BioEmu2's layout - [start[t], start[t + 1])
 inline int* TOK_START = nullptr;
 inline void buildTokenStarts(int T, int N) {
+  if (T < 0 || N < 0)
+    lfFailJob("BioEmu2: invalid dimensions T=" + std::to_string(T) + " N=" + std::to_string(N));
+  if (!M.has("token_idx_at_atom") || !M.has("atom_pad_mask") ||
+      M.len("token_idx_at_atom") < (size_t)N || M.len("atom_pad_mask") < (size_t)N)
+    lfFailJob("BioEmu2: missing or truncated token_idx_at_atom / atom_pad_mask for N=" + std::to_string(N));
   const int* tok = M.i("token_idx_at_atom"); const int* pad = M.i("atom_pad_mask");
-  std::vector<int> start(T + 1, -1);
-  int last = -1;
+  std::vector<int> start(T + 1, 0);
+  int last = -1, end = 0;
+  bool seenReal = false, seenPadAfterReal = false;
   for (int a = 0; a < N; ++a) {
-    if (!pad[a]) continue;
-    if (tok[a] < last) { fprintf(stderr, "BioEmu2: a token's atoms are not contiguous\n"); lfExit(1); }
+    if (!pad[a]) {
+      if (seenReal) seenPadAfterReal = true;
+      continue;
+    }
+    if (seenPadAfterReal) lfFailJob("BioEmu2: non-contiguous atom_pad_mask at atom " + std::to_string(a));
+    if (tok[a] < 0 || tok[a] >= T)
+      lfFailJob("BioEmu2: token_idx_at_atom[" + std::to_string(a) + "]=" + std::to_string(tok[a]) + " is outside [0, " + std::to_string(T) + ")");
+    if (tok[a] < last) lfFailJob("BioEmu2: a token's atoms are not contiguous");
+    seenReal = true;
     if (tok[a] != last) { for (int t = last + 1; t <= tok[a]; ++t) start[t] = a; last = tok[a]; }
+    end = a + 1;
   }
-  int real = 0; for (int a = 0; a < N; ++a) real += pad[a] != 0;
-  for (int t = last + 1; t <= T; ++t) start[t] = real;
+  for (int t = last + 1; t <= T; ++t) start[t] = end;
   if (TOK_START) CK(cudaFree(TOK_START));
   TOK_START = upload(start.data(), start.size());
 }
@@ -43,6 +56,7 @@ __global__ void meanAtomsReluK(const float* __restrict__ x, const int* __restric
   if (t >= (size_t)T * C) return;
   int i = (int)(t / C), c = (int)(t % C);
   float s = 0; int a0 = start[i], a1 = start[i + 1], n = a1 - a0;
+  if (n <= 0) { out[(size_t)i * ldo + c] = 0.f; return; }
   for (int a = a0; a < a1; ++a) s += fmaxf(__ldg(x + (size_t)a * C + c), 0.f);
   out[(size_t)i * ldo + c] = s / ((float)n + 1e-6f);
 }

@@ -302,6 +302,7 @@ static OutputTemplate outputTemplate(const std::string& dir, int T, size_t slots
   if (!cif) return o;
   if (!j.get("atoms")) throw std::runtime_error("Re-featurise this BioEmu2 input to write mmCIF");
   for (const auto& row : array("atoms")) {
+    if (!row.isArray()) throw bad("atoms");
     const auto& v = row.a;
     if (v.size() < 8 || !v[1].isString() || !v[3].isString() || !v[4].isString() || !v[5].isString()) throw bad("atoms");
     ScoreAtom a;
@@ -314,7 +315,7 @@ static OutputTemplate outputTemplate(const std::string& dir, int T, size_t slots
   }
   if (o.atoms.empty()) throw bad("atoms");
   for (const auto& link : array("bonds")) {
-    if (link.a.size() != 2) throw bad("bonds");
+    if (!link.isArray() || link.a.size() != 2) throw bad("bonds");
     size_t i = (size_t)integer(link.a[0], "bond"), k = (size_t)integer(link.a[1], "bond");
     if (i >= o.atoms.size() || k >= o.atoms.size()) throw bad("bond index");
     o.bonds.emplace_back(i, k);
@@ -362,10 +363,8 @@ static bool FAST_PATH = false;
 // Direct reads bypass checkOracle. Never upload across an entry boundary; references
 // used only on real atoms can be either trimmed or padded.
 static const float* oracleTensor(const std::string& key, size_t padded, size_t real = 0) {
-  if (!M.has(key) || real > padded || (M.len(key) != padded && (!real || M.len(key) != real))) {
-    fprintf(stderr, "missing or wrong-length oracle tensor %s\n", key.c_str());
-    lfExit(1);
-  }
+  if (!M.has(key) || real > padded || (M.len(key) != padded && (!real || M.len(key) != real)))
+    lfFailJob("missing or wrong-length oracle tensor " + key);
   return M.f(key);
 }
 // a denoiser output against the oracle's over the REAL atoms: a padding atom's coordinates are undefined on both sides
@@ -385,6 +384,8 @@ static int foldInput(const Opts& given) {
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
   const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), S = (int)M.meta("meta/msa_rows");
+  if (T <= 0 || N <= 0 || S <= 0)
+    lfFailJob("BioEmu2: invalid dimensions T=" + std::to_string(T) + " N=" + std::to_string(N) + " S=" + std::to_string(S));
   D_ = {T, N, S, (int)M.meta("meta/n_valid_rows")};
   const bool check = !o.oracle.empty();
   const bool equilibrium = M.meta("meta/mode") == 1;
@@ -402,12 +403,27 @@ static int foldInput(const Opts& given) {
   const int Si = 455, Cs = 384, C = 256;
   size_t Pn = (size_t)T * T;
   const bool reuseZ = !check && o.sampler == "edm";
-  float* sInputs = dalloc((size_t)T * Si);
+  float *sInputs = nullptr, *sInit = nullptr, *zInit = nullptr, *s = nullptr, *z = nullptr;
+  Denoiser d{};
+  struct FoldGuard {
+    Denoiser& d;
+    float *&sInputs, *&sInit, *&zInit, *&s, *&z;
+    ~FoldGuard() {
+      (void)cudaStreamSynchronize(STREAM);
+      freeDenoiser(d);
+      for (float** p : {&sInit, &zInit, &sInputs, &s, &z})
+        if (*p) { (void)cudaFree(*p); *p = nullptr; }
+      releaseScratch();
+      SAMPLER_COND.forget();
+      GEMM_HALF = false;
+    }
+  } guard{d, sInputs, sInit, zInit, s, z};
+  sInputs = dalloc((size_t)T * Si);
   inputEmbedder(sInputs, Si, tap);
-  float* sInit = dalloc((size_t)T * Cs);
-  float* zInit = (reuseZ && Pn > ((size_t)1 << 20)) ? nullptr : dalloc(Pn * C);
+  sInit = dalloc((size_t)T * Cs);
+  zInit = (reuseZ && Pn > ((size_t)1 << 20)) ? nullptr : dalloc(Pn * C);
   trunkInit(sInputs, Si, sInit, zInit, tap);
-  float* s = dalloc((size_t)T * Cs); float* z = dalloc(Pn * C);
+  s = dalloc((size_t)T * Cs); z = dalloc(Pn * C);
   CK(cudaMemsetAsync(s, 0, (size_t)T * Cs * 4, STREAM)); CK(cudaMemsetAsync(z, 0, Pn * C * 4, STREAM));
   CK(cudaStreamSynchronize(STREAM));
   printf("inputs %.1f ms\n", ms(t0)); t0 = std::chrono::steady_clock::now();
@@ -420,11 +436,12 @@ static int foldInput(const Opts& given) {
   CK(cudaStreamSynchronize(STREAM));
   memReport("trunk");      // (--mem: af3/src/common.cuh)
   printf("trunk %.1f ms (%d passes)\n", ms(t0), o.passes); t0 = std::chrono::steady_clock::now();
-  CK(cudaFree(sInit)); if (zInit) CK(cudaFree(zInit));
+  CK(cudaFree(sInit)); sInit = nullptr;
+  if (zInit) { CK(cudaFree(zInit)); zInit = nullptr; }
   releaseScratch();      // (the trunk's buffers - a gigabyte of triangle operands at 500 tokens - are the denoiser's room)
   const int B = dimP("distogram_module/distogram/weight", 0);
   std::vector<float> contacts;
-  {
+  if (check || (o.samples > 0 && o.out != "/dev/null")) {
     // Boltz's 64 bins over 2-22 A: the bins whose lower edges (linspace(2, 22, 63)) are at most 8 A
     int near = 0; for (int e = 0; e < B - 1; ++e) if (2.0 + 20.0 * e / (B - 2) <= 8.0) ++near;
     float* probs = scratch<float>("be2.dg.contacts", Pn);
@@ -454,11 +471,12 @@ static int foldInput(const Opts& given) {
   // original trunk for its exact VJP context. Keep the trunk allocation policy above.
   const bool guidedBias = LF_BE2_LONG_TBIAS && !check && o.samples > 0 && GEMM_HALF && Pn > ((size_t)1 << 20) &&
                           (o.sampler == "edm_gd" || o.sampler == "edm_fk");
-  Denoiser d = staticContext(s, z, sInputs, Si, tap, reuseZ || guidedBias);
+  d = staticContext(s, z, sInputs, Si, tap, reuseZ || guidedBias);
   if (reuseZ || guidedBias) {
+    CK(cudaStreamSynchronize(STREAM));
     z = nullptr;
-    for (float* p : {sInputs, s}) CK(cudaFree(p));
-    sInputs = s = nullptr;
+    CK(cudaFree(sInputs)); sInputs = nullptr;
+    CK(cudaFree(s)); s = nullptr;
     releaseScratch();
   }
   CK(cudaStreamSynchronize(STREAM));
@@ -546,29 +564,27 @@ static int foldInput(const Opts& given) {
         invalid = true;
       }
     }
-    if (invalid) { fprintf(stderr, "oracle check failed\n"); lfExit(1); }
+    if (invalid) lfFailJob("oracle check failed");
     double w = 0; for (auto& [k, v] : worst) w = std::max(w, v);
     printf("worst stage relRMS %.3e\n", w);
   }
-  auto cleanup = [&] {
-    freeDenoiser(d);
-    for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
-    sInputs = s = z = nullptr;
-    releaseScratch();
-  };
   if (o.samples > 0) {
     t0 = std::chrono::steady_clock::now();
     SamplerSettings ss; ss.steps = o.steps;
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); cleanup(); return 1; }
+      if (chain) {
+        fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n");
+        return 1;
+      }
       try {
         out = steeredFold(d, ss, o, o.samples, FAST_PATH && o.sampler == "edm_fkc" ? std::function<Denoiser()>([&] {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
+      } catch (const JobFailure&) {
+        throw;
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        cleanup();
         return 1;
       }
     } else if (chain) {
@@ -581,33 +597,28 @@ static int foldInput(const Opts& given) {
     CK(cudaStreamSynchronize(STREAM));
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
-    const std::string stem = stemOf(o.out);
-    auto freeJob = [&]() {
-      freeDenoiser(d);
-      for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
-      releaseScratch();
-    };
-    try {
-      if (contacts.size() != Pn) throw std::runtime_error("wrong contact matrix size");
-      size_t slots = (size_t)N;
-      for (const auto& x : out) slots = std::min(slots, x.size() / 3);
-      const bool cif = cifPath(o.out);
-      const auto meta = outputTemplate(o.dir, T, slots, cif);
-      for (size_t k = 0; k < out.size(); ++k) {
-        std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cif ? ".cif" : ".pdb");
-        if (cif) writeCif(path, out[k], nullptr, meta.atoms, meta.bonds);
-        else writePdb(o.dir + "/pdb.template", path, out[k]);
+    if (o.out != "/dev/null") {
+      const std::string stem = stemOf(o.out);
+      try {
+        if (contacts.size() != Pn) throw std::runtime_error("wrong contact matrix size");
+        size_t slots = (size_t)N;
+        for (const auto& x : out) slots = std::min(slots, x.size() / 3);
+        const bool cif = cifPath(o.out);
+        const auto meta = outputTemplate(o.dir, T, slots, cif);
+        for (size_t k = 0; k < out.size(); ++k) {
+          std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cif ? ".cif" : ".pdb");
+          if (cif) writeCif(path, out[k], nullptr, meta.atoms, meta.bonds);
+          else writePdb(o.dir + "/pdb.template", path, out[k]);
+        }
+        writeConfidences(meta, o.out, contacts);
+      } catch (const JobFailure&) {
+        throw;
+      } catch (const std::exception& e) {
+        lfFailJob(std::string("Error: ") + e.what());
       }
-      writeConfidences(meta, o.out, contacts);
-    } catch (const std::exception& e) {
-      freeJob();
-      lfFailJob(std::string("Error: ") + e.what());
     }
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
-  freeDenoiser(d);
-  for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
-  releaseScratch();
   return 0;
 }
 
@@ -705,7 +716,7 @@ static int foldMain(int argc, char** argv) {
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
       if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
-      forgetEntries(M.unload(seg));
+      for (int s = (int)M.segs.size() - 1; s >= seg; --s) forgetEntries(M.unload(s));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
     finish(0);

@@ -33,9 +33,9 @@ __global__ void simulationStepK(float* __restrict__ x, const float* __restrict__
   const float xi = x[i], outi = v[i];
   const double vi = param == 1 ? ((double)outi - (double)xi) / (1.0 - t + 1e-5) : (double)outi;
   x1[i] = live ? (param == 1 ? outi : (float)(xi + (float)((1.0 - t) * vi))) : 0.f;
-  if (mode == 0 && t == 0.0) return;
+  if (t == 0.0 && (mode == 0 || (mode == 2 && !stochastic))) return;
   double delta;
-  if (mode == 1) {
+  if (mode == 1 || t >= 1.0) {
     delta = vi * dt;
   } else {
     const double score = (t * vi - xi) / (1.0 - t);
@@ -79,7 +79,7 @@ inline void simulationStep(float* x, const float* v, float* x1, const float* eps
                            size_t count, int dim, double t, double dt, double gt,
                            const StepCfg& step, int param = 0) {
   const int mode = step.mode == "vf" ? 1 : step.mode == "sc" ? 2 : 0;
-  const double r = mode == 0 ? tsrRatio(t, step.tsrK, step.tsrSigma) : 1.5;
+  const double r = mode == 0 ? (t < 1.0 ? tsrRatio(t, step.tsrK, step.tsrSigma) : 1.0) : 1.5;
   const bool stochastic = isStochastic(t, step);
   if (stochastic && !eps) {
     fprintf(stderr, "rfd4p: stochastic simulation step at t=%.6g missing noise buffer\n", t);

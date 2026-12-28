@@ -90,20 +90,21 @@ __global__ void chiralFramesK(const float* __restrict__ chir, const int* __restr
   if (id >= n * S) return;
   const int ci = id / S, b = id % S;
   live[id] = 0;
-  const int fr = id * F;
+  if (F < 2) return;
+  const size_t fr = (size_t)id * F;
   if (mask[ci] == 0.f || frames[fr] < 0) return;
   const int o0 = frames[fr], o1 = frames[fr + 1];
   if (o0 < 0 || o0 >= n || o1 < 0 || o1 >= n) return;
-  const float ox = (xtBbCa[o0 * 3] + xtBbCa[o1 * 3]) / 2;
-  const float oy = (xtBbCa[o0 * 3 + 1] + xtBbCa[o1 * 3 + 1]) / 2;
-  const float oz = (xtBbCa[o0 * 3 + 2] + xtBbCa[o1 * 3 + 2]) / 2;
+  const float ox = (xtBbCa[(size_t)o0 * 3] + xtBbCa[(size_t)o1 * 3]) / 2;
+  const float oy = (xtBbCa[(size_t)o0 * 3 + 1] + xtBbCa[(size_t)o1 * 3 + 1]) / 2;
+  const float oz = (xtBbCa[(size_t)o0 * 3 + 2] + xtBbCa[(size_t)o1 * 3 + 2]) / 2;
   double C[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   for (int k = 0; k < F - 2; ++k) {
     const int nb = frames[fr + 2 + k];
     if (nb < 0 || nb >= n) continue;
-    const double sx = chir[nb * 18 + b * 3], sy = chir[nb * 18 + b * 3 + 1];
-    const double sz = chir[nb * 18 + b * 3 + 2];
-    double tx = xtBbCa[nb * 3] - ox, ty = xtBbCa[nb * 3 + 1] - oy, tz = xtBbCa[nb * 3 + 2] - oz;
+    const double sx = chir[(size_t)nb * 18 + b * 3], sy = chir[(size_t)nb * 18 + b * 3 + 1];
+    const double sz = chir[(size_t)nb * 18 + b * 3 + 2];
+    double tx = xtBbCa[(size_t)nb * 3] - ox, ty = xtBbCa[(size_t)nb * 3 + 1] - oy, tz = xtBbCa[(size_t)nb * 3 + 2] - oz;
     // `Math.hypot`, which is not `sqrt(x*x+y*y+z*z)` in the last place - but this is a direction
     // that is immediately normalised and fed a 4x4 eigensolve, so the port takes the plain form.
     const double norm = fmax(sqrt(tx * tx + ty * ty + tz * tz), 1e-8);
@@ -123,10 +124,10 @@ __global__ void chiralApplyK(const float* __restrict__ chir, const int* __restri
                              const float* __restrict__ mask, float* __restrict__ seqF, int n, int S,
                              int fdim, int chirOff) {
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
-  if (id >= n * S) return;
+  if (id >= n * S || chirOff < 0 || chirOff + S * 3 > fdim) return;
   const int i = id / S, s = id % S;
   float* dst = seqF + (size_t)i * fdim + chirOff + s * 3;
-  const int o = i * 18 + s * 3;
+  const size_t o = (size_t)i * 18 + s * 3;
   if (mask[i] == 0.f) { dst[0] = dst[1] = dst[2] = 0.f; return; }
   const int owner = owners[id];
   const float vx = chir[o], vy = chir[o + 1], vz = chir[o + 2];
