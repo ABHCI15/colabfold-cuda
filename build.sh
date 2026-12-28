@@ -22,6 +22,9 @@
 # --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
 # Keep the toolchain and build environment fixed. Use a fresh build after changing system headers,
 # conditional header availability or compilers. Do not edit sources or run two builds concurrently.
+# Rebuilding after an edit takes much less than the first build (dev/README.md, "Building quickly"):
+#   one checkout:                bash build.sh af3 --incremental       every time, from the first build on
+#   copied trees, flag sweeps:   source dev/fastcc/setup.sh <cache>    once in a clean shell, then bash build.sh af3
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without

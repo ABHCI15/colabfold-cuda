@@ -327,6 +327,7 @@ inline double vdwWeight(double t) {
 #ifndef LF_STERIC_SKIN
 #define LF_STERIC_SKIN 1.15
 #endif
+static_assert((double)(LF_STERIC_SKIN) >= 0.0, "LF_STERIC_SKIN: a negative skin would drop pairs");
 
 // The cross-chain pairs close enough to matter, held across the inner iterations.
 //
