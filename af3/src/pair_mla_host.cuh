@@ -118,7 +118,8 @@ inline bool canRun(bool pair16, int n, int C, bool hasMask, bool hasRawBias, boo
   return true;
 }
 
-// True iff LF_PAIR_MLA_LATE can actually activate at pass == LATE_PASS_MIN (avoids wasted trunkGraph rebuild).
+// Run-level stable-gate prefilter for the pass-4 trunkGraph rebuild when LF_PAIR_MLA_LATE is enabled;
+// per-block metadata and runtime alloc/solve checks remain inside maybeSolve().
 inline bool lateEligible(bool fast, bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
   const HostState& s = STATE;
   const int bit = fp8Attn() ? 2 : 1;
