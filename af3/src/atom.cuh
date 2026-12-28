@@ -331,7 +331,8 @@ inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond,
                                                             c.qSS, c.kSS, c.fSS, c.zg16, c.tg16, qRows * 32);
   } else
 #endif
-  if (atomC16Mode(qRows) > 0 && !ADA_RAW && (C & 3) == 0 && !c.chained) {
+  // Only atomC16Capable's 128-channel Hopper kernels consume these eight tables.
+  if (atomC16Mode(qRows) > 0 && !ADA_RAW && C == 128 && !c.chained && hopperKernels()) {
     auto ah = [&](const std::string& tag, size_t n) { return scratch<half>(B + tag, n); };
     auto ab = [&](const std::string& tag, size_t n) { return scratch<__nv_bfloat16>(B + tag, n); };
     c.qScale16 = ah(".qs16", qRows * C); c.qShift16 = ab(".qh16", qRows * C);
