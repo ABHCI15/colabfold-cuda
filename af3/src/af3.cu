@@ -793,6 +793,8 @@ static int foldMain(int argc, char** argv) {
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
+  const float* confPaePin = nullptr;
+  const float* confTmPin = nullptr;
   std::vector<float> x, bestContact;
   std::vector<std::string> ranking;
   FrameStreamer frames;
@@ -838,7 +840,7 @@ static int foldMain(int argc, char** argv) {
     if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now(); pvRedone = 0;
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
-      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+      conf = ConfidenceOut{}; confPaePin = confTmPin = nullptr; x.clear(); bestContact.clear(); ranking.clear();
     }
     if (gi == 0 && !pvRedo) { zWide = false; trunkLatch = trunkFull = 0; fl90::PV_BLK_SAFE = -1; }
     const bool groupHold = fl90::PV_HACC_OFF;      // (#875: this group's second run, or a later seed after one: the overflow flag is not read any more)
@@ -1807,7 +1809,7 @@ static int foldMain(int argc, char** argv) {
     // group, then of the fold: the first of equals, as one loop over all of them chose).
     std::vector<std::string> gLines, gRanking;
     double gBestScore = -1e30; int gBest = 0; uint64_t gBestSeed = 0; StructureScores gBestSS{ false, 0.0 };
-    ConfidenceOut gConf; std::vector<float> gX;
+    ConfidenceOut gConf; const float* gPaePin = nullptr; const float* gTmPin = nullptr; std::vector<float> gX;
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
@@ -2047,6 +2049,7 @@ static int foldMain(int argc, char** argv) {
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; std::future<StructureScores> scoring;
+                        bool pairsDeferred = false;
                         ~SampleDone() { if (scoring.valid()) scoring.wait(); } };   // (fable #705: as std::async's future did)
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
@@ -2123,6 +2126,7 @@ static int foldMain(int argc, char** argv) {
         });
       CifPrerender cifPre;
       if (pool && haveOrder && cifTpl.ok && cifTpl.withB && cifPath(dp->path)) cifPre = cifPrerender(cifTpl, writtenCoordinates(dp->xk));
+      static const bool deferPairs = !(getenv("AF3_DEFER_PAIRS") && !atoi(getenv("AF3_DEFER_PAIRS")));
       confidenceWait(*slot);
       // (a thread's start is ~100 us: without the pool, below 256 tokens these three run where their results are asked
       // for - the PAE's text in the file's thread, the two reductions in this one - and from 256 on threads of their
@@ -2137,7 +2141,8 @@ static int foldMain(int argc, char** argv) {
       std::future<std::vector<double>> paeMinF;
       matrixjson::WaitAll waitReductions(paeF, chainsF, paeMinF);
       paeF = go([slot, n] {
-        return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536));
+        const int cap = (matrixjson::fastRenderOn() && n >= 1100) ? 16 : 8;
+        return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536, cap));
       });
       // (the summary's chain scores and PAE minima: two n x n passes, 6 ms of 1,400 tokens' summary, from the head's
       // planes where they landed)
@@ -2169,7 +2174,12 @@ static int foldMain(int argc, char** argv) {
         }
         return cifTpl.order;
       });
-      confidenceFinishPairs(*slot, dp->ck);
+      if (deferPairs) {
+        confidenceFinishTmOnly(*slot, dp->ck);
+        dp->pairsDeferred = true;
+      } else {
+        confidenceFinishPairs(*slot, dp->ck);
+      }
       std::vector<size_t> written;
       if (!haveOrder) { written = structF.get(); confFile(written); }
       const ptm::Chains chainScores = chainsF.get();
@@ -2178,7 +2188,7 @@ static int foldMain(int argc, char** argv) {
       dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
       writeConfidencesSummary(dp->path, haveOrder ? knownOrder : written, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm,
                               contact, dp->ck.ptm, dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                              maxContactPtr, &chainScores, &paeMin);
+                              maxContactPtr, &chainScores, &paeMin, dp->pairsDeferred && slot->pairs > 0);
       if (fileF.valid()) fileF.get();
       if (haveOrder && structF.get() != knownOrder) {
         fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
@@ -2492,6 +2502,7 @@ static int foldMain(int argc, char** argv) {
       fl90::PV_HACC_OFF = true; ++pvRedone;
       break;                         // (#773: the group's later batches are not run; the whole group runs again)
     }
+    int batchBestDeferredSlot = -1;
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before - held for the group, #773)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -2505,6 +2516,17 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > gBestScore || gX.empty()) {
         gBestScore = dp->score; gBest = dp->sk; gBestSeed = dp->sd; gConf = std::move(dp->ck); gX = std::move(dp->xk); gBestSS = dp->ss;
+        batchBestDeferredSlot = dp->pairsDeferred ? dp->k : -1;
+        gPaePin = gTmPin = nullptr;
+      }
+    }
+    if (batchBestDeferredSlot >= 0) {
+      // Single-batch last-group fold: confSlots stays untouched until writeConfidences(out) below, so read pin directly.
+      if (lastGroup && c0 + perBatch >= runs.size()) {
+        gPaePin = confidencePae(confSlots[batchBestDeferredSlot]);
+        gTmPin = confidenceChainTerm(confSlots[batchBestDeferredSlot]);
+      } else {
+        confidenceCopyPairs(confSlots[batchBestDeferredSlot], gConf);
       }
     }
     }
@@ -2515,6 +2537,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& r : gRanking) ranking.push_back(std::move(r));
       if (!gX.empty() && (gBestScore > bestScore || x.empty())) {
         bestScore = gBestScore; best = gBest; bestSeed = gBestSeed; conf = std::move(gConf); x = std::move(gX); bestSS = gBestSS;
+        confPaePin = gPaePin; confTmPin = gTmPin;
         bestHere = true;
       }
     }
@@ -2538,7 +2561,8 @@ static int foldMain(int argc, char** argv) {
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-      fclose(rf);
+      const bool bad = ferror(rf) != 0;
+      if (fclose(rf) != 0 || bad) { fprintf(stderr, "Error: cannot write %s_ranking_scores.csv\n", stem.c_str()); lfExit(1); }
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
@@ -2550,8 +2574,14 @@ static int foldMain(int argc, char** argv) {
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    if (out != "/dev/null") {
+      if (conf.pae.empty() && confPaePin)
+        writeConfidencesRaw(out, order, t.n, dense, conf.plddt, confPaePin, confTmPin, bestContact, conf.ptm,
+                            conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+      else
+        writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                         conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
