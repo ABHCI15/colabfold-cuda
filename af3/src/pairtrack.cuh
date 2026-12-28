@@ -1315,7 +1315,18 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   }
   TQ* a = scratch<TQ>("trib.aq", (size_t)width * np * K);
   B16* prod = scratch<B16>("trib.pbf", (size_t)width * np * K);
-  half* t2 = scratch<half>("trib.t2", (size_t)width * np * C);
+  // Keep the same row plan. Once triIn8 is chosen, both directions store
+  // and consume exactly width * np * C bytes of gate scratch at most.
+  const size_t gateElems = (size_t)width * np * C;
+#if LF_TRIIN8_BLOCKED
+  const bool in8 = C == 128 && K > 0 && K <= C && (K % 8) == 0 && f8a::triIn8Applies(C) &&
+                   f8a::triIn8Ready(PAIR16, true, !capturingNow()) &&
+                   (!capturingNow() || f8a::triTiles8Ready(pre));
+  TQ* t2q = in8 ? scratch<TQ>("trib.t2", gateElems) : nullptr;
+  half* t2 = in8 ? nullptr : scratch<half>("trib.t2", gateElems);
+#else
+  half* t2 = scratch<half>("trib.t2", gateElems);
+#endif
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
   auto gemm = [&](int m, int nn, const TQ* A, int lda, long long sA, const TQ* B, long long sB, int ldc, long long sC) {
     fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, K);
@@ -1351,9 +1362,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
 #endif
 #if LF_TRIIN8_BLOCKED
     if constexpr (CC == 128) {
-      if (K > 0 && K <= C && (K % 8) == 0 && f8a::triIn8Applies(C) &&
-          f8a::triIn8Ready(PAIR16, true, !capturingNow()) &&
-          (!capturingNow() || f8a::triTiles8Ready(pre))) {
+      if (in8) {
         RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
         if (!f8a::triIn8(pre, wt, pair, mask, nullptr, b, nullptr, true, n, np, cs, whole, C))
           lfFailJob("triangleBlockedTN: triIn8 failed on whole b after readiness check");
@@ -1365,22 +1374,22 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
           const size_t liveW = (size_t)std::min(w, std::max(0, n - k0));
           if (outgoing) {
             RectMap rm{k0, np, 0, rs}; if (K < C) rm.ab1 = K / 8;
-            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2, true, n, np, cs, rm, C))
+            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2q, true, n, np, cs, rm, C))
               lfFailJob("triangleBlockedTN: triIn8 failed on outgoing chunk");
             e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
-            e8Sat("trunk: triangle blocked t2 (triIn8)", t2, rs * C);
+            e8Sat("trunk: triangle blocked t2 (triIn8)", t2q, rs * C);
             gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
             triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                            Wh(pre + ".outputProjection"), reinterpret_cast<TQ*>(t2), into(pair), n, np, nullptr, rm, nullptr, true, K);
+                                            Wh(pre + ".outputProjection"), t2q, into(pair), n, np, nullptr, rm, nullptr, true, K);
           } else {
             RectMap rin{k0, np, 0, rs}; rin.T = true; if (K < C) rin.ab1 = K / 8;
-            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2, true, n, np, cs, rin, C))
+            if (!f8a::triIn8(pre, wt, pair, mask, a, nullptr, t2q, true, n, np, cs, rin, C))
               lfFailJob("triangleBlockedTN: triIn8 failed on incoming chunk");
             e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
-            e8Sat("trunk: triangle blocked t2 (triIn8)", t2, rs * C);
+            e8Sat("trunk: triangle blocked t2 (triIn8)", t2q, rs * C);
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
             triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                            Wh(pre + ".outputProjection"), reinterpret_cast<TQ*>(t2), into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
+                                            Wh(pre + ".outputProjection"), t2q, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
         return;
