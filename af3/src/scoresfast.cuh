@@ -396,7 +396,7 @@ inline StructureScores structureScoresFast(const std::vector<float>& x, const Fo
   const int hw = std::max(1, (int)std::thread::hardware_concurrency());
   static const int perSmpCap = 6;
   const int nt = std::max(1, std::min(parallelSamples > 1 ? perSmpCap : hw, hw / std::max(1, parallelSamples)));
-  return { protenixScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClashFast(fa.atoms, fa.chains, x.data()),
+  return { protenixScores() || hf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClashFast(fa.atoms, fa.chains, x.data()),
            fractionDisorderedFast(fa.atoms, fa.chains, x.data(), nt) };
 }
 
