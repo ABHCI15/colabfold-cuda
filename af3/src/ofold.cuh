@@ -766,6 +766,9 @@ inline int ofoldMain(int argc, char** argv) {
     fprintf(stderr, "%s is not OFold's blob (no diffuser/~/ofold/pairformer_stack)\n", weights.c_str()); return 1;
   }
   if (!f32) weightsF16();
+#if LF_OFOLD_FLASH80
+  ofoldFlash80::ready();
+#endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten
   auto run = [&](Opts& job, bool jobSeed, bool wait, bool forever) -> int {
