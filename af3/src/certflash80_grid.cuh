@@ -17,9 +17,10 @@
 //     global row maximum in steps 0..3, eliminating redundant online-softmax rescaling AND boosting
 //     warp-32 BK=64 L2 SFU+PV skip rate by +13%..+40% over unseeded linear scan while keeping the
 //     dense V-pipelined HMMA+HYB_EXP loop 100% unbroken (zero dense-regime overhead).
-//   - Strict Rule-1 NaN/Inf propagation: __hmax2_nan + unordered __hgtu2 never skip non-finite
-//     Q/K/B, and any skipped BK=64 tile verifies V is finite via conflict-free LDS.128 + HMNMX2.NAN
-//     so NaN/Inf in Q, K, V, or B ALWAYS reaches output.
+//   - Strict Rule-1 NaN/Inf propagation: __hmax2_nan + unordered __hgeu2 never skip non-finite
+//     Q/K/B (and keep -TAU equality/rounding ties live for strict > TAU gap), and any skipped BK=64
+//     tile verifies V is finite via conflict-free LDS.128 + HMNMX2.NAN so NaN/Inf in Q, K, V, or B
+//     ALWAYS reaches output.
 //   - 64 KB 2-stage double-buffered SMEM (2 CTAs/SM = 16 warps/SM on 164 KB sm_80), <= 128 regs,
 //     0 B stack/spills, STL=0 / LDL=0, composes cleanly with HYB_EXP=1 (25% HFMA2 minimax exp2).
 //
@@ -534,7 +535,7 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
                                  asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       const __half2 diff = __hsub2(asH2(bm[mt]), mxh[mt]);
       overBits |= asU32(__hgtu2(diff, h4));
-      liveBits |= asU32(__hgtu2(diff, hSkip));
+      liveBits |= asU32(__hgeu2(diff, hSkip));
     }
 
     // Certified Warp-32 x BK=64 L2 SFU+PV skip with strict Rule-1 V finite verification.
