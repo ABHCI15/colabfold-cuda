@@ -2,6 +2,12 @@
 #include "flash90_4x4_common.cuh"
 #include "seer_meta.cuh"
 
+// Experimental dense LAST=64 schedule. Bit 0 selects 9 items per group,
+// bit 1 selects 15. Leave the existing 11-item schedule unchanged.
+#ifndef LF_FL8_PAIR8_CYCLE
+#define LF_FL8_PAIR8_CYCLE 0
+#endif
+
 // The three LAST wrappers also include this file. Define the selector and its host entry point once.
 #if LF_FL_SP_SEER != 0 && !defined(FL8_4X4_LAST)
 namespace seer {
@@ -851,6 +857,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       // wave, so turning it by the wave's number passes the tail around and still takes each item once.
       if constexpr (LAST == 64 && V8T == 2 && PAIR8 == 1 && !SPARSE && !GATED && !ROW_HEADS) {
         if (perSgP8 == 11 && G == 132) qi = (int)((unsigned)(qi + k) % 11u);
+#if LF_FL8_PAIR8_CYCLE
+        // A group may straddle waves. Its first wave is k-1 exactly when
+        // the current block index is less than the offset within the group.
+        // For p items and d=gcd(G,p), group starts repeat every p/d waves.
+        // Rotate once per repeat so the tail visits each block residue mod d.
+        if (G >= perSgP8 && G % 3 == 0) {
+          const unsigned first = (unsigned)k - (blockIdx.x < (unsigned)qi);
+          if ((LF_FL8_PAIR8_CYCLE & 1) && perSgP8 == 9)
+            qi = ((unsigned)qi + (G % 9 == 0 ? first : first / 3u)) % 9u;
+          if ((LF_FL8_PAIR8_CYCLE & 2) && perSgP8 == 15)
+            qi = ((unsigned)qi + (G % 15 == 0 ? first : first / 5u)) % 15u;
+        }
+#endif
       }
 #if LF_FL8_4X4_OPT
       if constexpr (V8T == 2) {
