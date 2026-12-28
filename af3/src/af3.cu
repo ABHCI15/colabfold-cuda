@@ -708,6 +708,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FLASH80_64K
     flash80_64k::warm();
 #endif
+#if LF_CERTFLASH80_GRID
+    certflash80_grid::warm();
+#endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
