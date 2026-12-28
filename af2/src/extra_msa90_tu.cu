@@ -950,14 +950,16 @@ extraFlashD8K(const half* __restrict__ qkvg, const half* __restrict__ bias, int 
       const float2 ga = (i0 < n) ? __half22float2(*reinterpret_cast<const half2*>(gBase + (size_t)i0 * posStride)) : make_float2(0.f, 0.f);
       const float2 gb = (i1 < n) ? __half22float2(*reinterpret_cast<const half2*>(gBase + (size_t)i1 * posStride)) : make_float2(0.f, 0.f);
       const float2 f0 = __half22float2(asH2(o[r][0])), f1 = __half22float2(asH2(o[r][1]));
-      // (the 16-bit sum of the values left its range: the fold is run again without this kernel)
-      if (!(isfinite(f0.x) && isfinite(f0.y) && isfinite(f1.x) && isfinite(f1.y))) atomicExch(pvOvf, 1u);
       const float s0x = 1.f / (1.f + __expf(-ga.x)), s0y = 1.f / (1.f + __expf(-ga.y));
       const float s1x = 1.f / (1.f + __expf(-gb.x)), s1y = 1.f / (1.f + __expf(-gb.y));
-      *reinterpret_cast<half2*>(Ys + (wq * 16 + g) * 32 + lh * 8 + tig * 2) =
-          __floats2half2_rn(f0.x * inv0 * s0x, f0.y * inv0 * s0y);
-      *reinterpret_cast<half2*>(Ys + (wq * 16 + g + 8) * 32 + lh * 8 + tig * 2) =
-          __floats2half2_rn(f1.x * inv1 * s1x, f1.y * inv1 * s1y);
+      const uint32_t y0 = pack2(f0.x * inv0 * s0x, f0.y * inv0 * s0y);
+      const uint32_t y1 = pack2(f1.x * inv1 * s1x, f1.y * inv1 * s1y);
+      *reinterpret_cast<half2*>(Ys + (wq * 16 + g) * 32 + lh * 8 + tig * 2) = asH2(y0);
+      *reinterpret_cast<half2*>(Ys + (wq * 16 + g + 8) * 32 + lh * 8 + tig * 2) = asH2(y1);
+      // Test the actual FP16 results. A nonfinite sum stays nonfinite through
+      // the multiplies, and a finite result can overflow on conversion.
+      auto bad = [](uint32_t y) { return ((y & 0x7c007c00u) + 0x04000400u) & 0x80008000u; };
+      if ((i0 < n && bad(y0)) || (i1 < n && bad(y1))) atomicExch(pvOvf, 1u);
     }
     __syncthreads();
     if (tid < 128 && q0 + stQ < n) {
