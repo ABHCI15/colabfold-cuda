@@ -7439,7 +7439,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   // levels so each GEMM stays a few thousand rows wide
   if (diffBlk16Active() && !capturingNow()) (void)fl90::pvOvfDev();     // (its first call allocates: not inside a graph's capture)
   f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
-  static const bool preGOn = true;
+  // (On an H100 the table costs the first fold of a length 100 to 140 ms and gives a later one 0 to 10 back)
+#ifndef LF_PREG_SM90
+#define LF_PREG_SM90 0
+#endif
+  static const bool preGOn = LF_PREG_SM90 || !hopperKernels();
   static const bool preGLtOn = true;
   TransformerCache& tc = TCACHE;
   const std::string Tn = "diffusion.transformer";
