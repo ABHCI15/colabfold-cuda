@@ -12,6 +12,11 @@
 #define LF_QTRIM16 0
 #endif
 namespace bytes16 {
+template <bool RF3> struct RoundBits {
+  static constexpr int k = RF3 ? 6 : LF_KTRIM16;
+  static constexpr int v = RF3 ? 8 : LF_VTRIM16;
+  static constexpr int q = RF3 ? 8 : LF_QTRIM16;
+};
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
 
 // Round the two FP16 magnitudes independently. Adding to signed words could round

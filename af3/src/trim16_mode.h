@@ -1,0 +1,29 @@
+// RF3's seven Hopper trims were scored together. The original build settings
+// still apply to every other input and to builds with LF_TRIM16_RF3=0.
+#pragma once
+#include <type_traits>
+#ifndef LF_TRIM16_RF3
+#define LF_TRIM16_RF3 1
+#endif
+
+namespace trim16 {
+#if LF_TRIM16_RF3
+// Set for every input on its host thread. The separate launch units read
+// this flag before capture. No device branch or kernel argument is needed.
+inline thread_local bool rf3 = false;
+#else
+inline constexpr bool rf3 = false;
+#endif
+
+// A launch site's static attribute flag belongs inside the generic lambda
+// so each kernel specialization initializes its own shared memory limit.
+template <bool Eligible = true, class Launch>
+inline void dispatch(Launch&& launch) {
+#if LF_TRIM16_RF3
+  if constexpr (Eligible) {
+    if (rf3) { launch(std::true_type{}); return; }
+  }
+#endif
+  launch(std::false_type{});
+}
+}  // namespace trim16

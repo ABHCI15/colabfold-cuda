@@ -211,9 +211,12 @@ void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool
       static const bool kvRnd = true;
       if (tgHacc) {
         if (kvRnd) {
-          if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,P2,H,R>"); }
-          else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,P1,H,R>"); }
-          else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,H,R>"); }
+          trim16::dispatch([&](auto trimTag) {
+            constexpr bool RF3 = decltype(trimTag)::value;
+            if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,P2,H,R>"); }
+            else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,P1,H,R>"); }
+            else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,H,R>"); }
+          });
         } else {
           if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true>, a, "tout90::toutGin90K16<3,K136,P2,H>"); }
           else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true>, a, "tout90::toutGin90K16<3,K136,P1,H>"); }
@@ -292,8 +295,15 @@ void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaS
     lf_tu::setSmemOnce(kern, a, (size_t)LY::SMEM, name);
     lf_tu::launchPdl(kern, dim3(grid), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
   };
-  if (hacc) { static LF_TLS bool a = false; go(toutgTin90K16_3WG<true>, a, "tout90::toutgTin90K16_3WG<H>"); }
-  else      { static LF_TLS bool a = false; go(toutgTin90K16_3WG<false>, a, "tout90::toutgTin90K16_3WG"); }
+  if (hacc) {
+    trim16::dispatch([&](auto trimTag) {
+      static LF_TLS bool a = false;
+      go(toutgTin90K16_3WG<true, decltype(trimTag)::value>, a, "tout90::toutgTin90K16_3WG<H>");
+    });
+  } else {
+    static LF_TLS bool a = false;
+    go(toutgTin90K16_3WG<false>, a, "tout90::toutgTin90K16_3WG");
+  }
 }
 
 void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl) {

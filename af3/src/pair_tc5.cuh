@@ -10,6 +10,7 @@
 // kv8, the bias heads f16 (x log2 e) into [h][i][stride].
 #pragma once
 #include "flash_tc5.cuh"
+#include "trim16_mode.h"
 
 
 namespace ptc {
@@ -40,7 +41,7 @@ __device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
 #endif
 inline int f16WeightDropBits(int catBit) {
 #if defined(LF_AF3_MAIN_TU)
-  static const int wbits  = LF_TRUNK_WBITS16;
+  const int wbits = trim16::rf3 ? 2 : LF_TRUNK_WBITS16;   // drop count is part of each pack key
   static const int wbitsD = 5;
   static const int wmask  = 15;
   const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;

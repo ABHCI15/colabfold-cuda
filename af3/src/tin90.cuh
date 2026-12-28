@@ -184,7 +184,7 @@ __device__ __forceinline__ void prod64E8(uint32_t (&acc)[16], const uint32_t (&a
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false, bool E8 = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false, bool E8 = false, bool RF3_TRIM = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -394,10 +394,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         if (!straight)
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          fa[ks][0] = trim16::row<HACC && P16>(packH(fmaf(bflo(fa[ks][0]), rA, trim16::off<HACC && P16>(mArA)), fmaf(bfhi(fa[ks][0]), rA, trim16::off<HACC && P16>(mArA))));
-          fa[ks][1] = trim16::row<HACC && P16>(packH(fmaf(bflo(fa[ks][1]), rB, trim16::off<HACC && P16>(mBrB)), fmaf(bfhi(fa[ks][1]), rB, trim16::off<HACC && P16>(mBrB))));
-          fa[ks][2] = trim16::row<HACC && P16>(packH(fmaf(bflo(fa[ks][2]), rA, trim16::off<HACC && P16>(mArA)), fmaf(bfhi(fa[ks][2]), rA, trim16::off<HACC && P16>(mArA))));
-          fa[ks][3] = trim16::row<HACC && P16>(packH(fmaf(bflo(fa[ks][3]), rB, trim16::off<HACC && P16>(mBrB)), fmaf(bfhi(fa[ks][3]), rB, trim16::off<HACC && P16>(mBrB))));
+          fa[ks][0] = trim16::row<HACC && P16, RF3_TRIM>(packH(fmaf(bflo(fa[ks][0]), rA, trim16::off<HACC && P16, RF3_TRIM>(mArA)), fmaf(bfhi(fa[ks][0]), rA, trim16::off<HACC && P16, RF3_TRIM>(mArA))));
+          fa[ks][1] = trim16::row<HACC && P16, RF3_TRIM>(packH(fmaf(bflo(fa[ks][1]), rB, trim16::off<HACC && P16, RF3_TRIM>(mBrB)), fmaf(bfhi(fa[ks][1]), rB, trim16::off<HACC && P16, RF3_TRIM>(mBrB))));
+          fa[ks][2] = trim16::row<HACC && P16, RF3_TRIM>(packH(fmaf(bflo(fa[ks][2]), rA, trim16::off<HACC && P16, RF3_TRIM>(mArA)), fmaf(bfhi(fa[ks][2]), rA, trim16::off<HACC && P16, RF3_TRIM>(mArA))));
+          fa[ks][3] = trim16::row<HACC && P16, RF3_TRIM>(packH(fmaf(bflo(fa[ks][3]), rB, trim16::off<HACC && P16, RF3_TRIM>(mBrB)), fmaf(bfhi(fa[ks][3]), rB, trim16::off<HACC && P16, RF3_TRIM>(mBrB))));
         }
       } else {
         const float mArA = -meanA * rA, mBrB = -meanB * rB;
@@ -680,13 +680,13 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             barSync(1 + wg);
           }
           const uint32_t mrow = lane & 7, mch = mrow >> 1;
-          const uint32_t hmA = packH(0.5f * trim16::PSC * mA, 0.5f * trim16::PSC * mA), hmB = packH(0.5f * trim16::PSC * mB, 0.5f * trim16::PSC * mB);
+          const uint32_t hmA = packH(0.5f * trim16::PSC<RF3_TRIM> * mA, 0.5f * trim16::PSC<RF3_TRIM> * mA), hmB = packH(0.5f * trim16::PSC<RF3_TRIM> * mB, 0.5f * trim16::PSC<RF3_TRIM> * mB);
           uint32_t pA[4], pB[4], nan = 0;   // (nan: a NaN is 0x7fff here and rounds to -0, the one value whose sign the rounding flips: put back below)
           auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
             uint32_t t, r;
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
             asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
-            if constexpr (LF_PTRIM16) r = trim16::gated(p2, t);
+            if constexpr (trim16::planes<RF3_TRIM>) r = trim16::gated(p2, t);
             else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
             return packB2(f.x, f.y);
@@ -699,7 +699,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t ga = SWZ ? __byte_perm(acc[2 * ng],     acc[2 * ngb],     0x7610u) : acc[2 * ng];
             const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
-              if constexpr (LF_PTRIM16) return trim16::plane(u);
+              if constexpr (trim16::planes<RF3_TRIM>) return trim16::plane(u);
               if (p.bfMask == 0xffffffffu) return u;
               const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
@@ -1345,9 +1345,12 @@ inline bool launchThree(const P& p, int sms) {
     }
   }
   if constexpr (N64PP && FOLD && HACC64) {
-    static LF_TLS bool readyH64 = false;
-    if (!readyH64) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true>), bytes, "tin90K<3wg,n64pp,H>"); readyH64 = true; }
-    trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+    trim16::dispatch<P16>([&](auto trimTag) {
+      constexpr bool RF3 = decltype(trimTag)::value;
+      static LF_TLS bool readyH64 = false;
+      if (!readyH64) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true, false, false, RF3>), bytes, "tin90K<3wg,n64pp,H>"); readyH64 = true; }
+      trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true, false, false, RF3>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+    });
     return true;
   }
   if constexpr (!P16 && SWZ && FOLD && !N64PP) {

@@ -18,6 +18,7 @@
 // global loads (long-scoreboard 1.2 -> 3.4 a warp-issue) and cost the same trunk 5% (RTX PRO 6000: 2,750 -> 2,896 ms)
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
 #include "trunk.cuh"
+#include "trim16_mode.h"
 #include "atom.cuh"
 #include "diffusion.cuh"
 #include "sampler.cuh"
@@ -716,6 +717,9 @@ static int foldMain(int argc, char** argv) {
     if (certflash80_grid::MODEL_ON && lfmath::allowApprox()) certflash80_grid::warm();
 #endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
+#if LF_TRIM16_RF3
+    trim16::rf3 = m == "rosettafold3" && proc().noFp8 && !proc().f32 && lfmath::allowApprox() && hopperKernels();
+#endif
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)

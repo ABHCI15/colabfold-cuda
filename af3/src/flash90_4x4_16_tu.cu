@@ -1,6 +1,7 @@
 // 16-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #define LF_FL16_4X4_TU 1
 #include "flash90_4x4_common.cuh"
+#include "trim16_mode.h"
 
 namespace fl90 {
 
@@ -11,7 +12,7 @@ namespace fl90 {
 // X85/X120: 16-bit R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=2, QSLOTS=1, 198,704 B SMEM).
 // When QWG=true, quads assign 1 query tile per consumer WG across 4 rows (4x fewer bias ldmatrix loads,
 // 16-word S + 16-word held bias, interleaved ex2 + PV MMA), while triplets either drain wg==3 (USE_4P) or keep row-per-WG.
-template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false>
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   constexpr bool IS_P8 = (PAIR8 > 0);
@@ -388,7 +389,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   uint32_t u = 0;
   int q0, row0, h; bool isTrip, isPair;
   constexpr bool USE_4P = (LF_FL16_4X4_4P != 0) && QWG && BS3 && APPROX;
-  constexpr int P_SH = !APPROX ? 4 : (LF_FL16_P6 == 9) ? 9 : (LF_FL16_P6 == 8) ? 8 : (LF_FL16_P6 == 6 || LF_FL16_P6 == 1) ? 6 : 4;
+  constexpr int P_SH = !APPROX ? 4 : RF3_TRIM ? 6 : (LF_FL16_P6 == 9) ? 9 : (LF_FL16_P6 == 8) ? 8 : (LF_FL16_P6 == 6 || LF_FL16_P6 == 1) ? 6 : 4;
   for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
     barWait(qFull, (uint32_t)(k & 1));
     if constexpr (USE_4P && PAIR8 != 1) {
@@ -1015,7 +1016,8 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
   constexpr size_t SMEM_P8 = 231552;
-  auto go = [&](auto rhTag, auto apTag, auto spTag, auto btTag) {
+  auto go = [&](auto rhTag, auto apTag, auto trimTag, auto spTag, auto btTag) {
+    constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
     constexpr bool BT = decltype(btTag)::value;
     if constexpr (AP) {
@@ -1025,21 +1027,21 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #if LF_FL16_4X4_OPT
             if constexpr (LAST == 32) {
               if (p8Rem1) {
-                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED>;
+                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
                 launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED>;
+            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
             launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
             return;
 #else
             constexpr int P8_M = (LAST == 32) ? 2 : 1;
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, P8_M, GATED>;
+            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, P8_M, GATED, RF3>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
             launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
@@ -1047,7 +1049,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #endif
           }
         }
-        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED>;
+        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
         launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1055,13 +1057,13 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
       }
       if constexpr (!BT) {
         if (useQwg) {
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED>;
+          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
           launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
           return;
         }
-        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED>;
+        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED, RF3>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
         launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1119,21 +1121,28 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
       launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
     }
   };
-  auto goSp = [&](auto rhTag, auto apTag) {
+  auto goSp = [&](auto rhTag, auto apTag, auto trimTag) {
     constexpr bool AP = decltype(apTag)::value;
     const bool bt = p.biasT && (!AP || useBs3);
     if constexpr (GATED) {        // (its writer lays the bias one way)
-      if (st.on) go(rhTag, apTag, std::true_type{}, std::false_type{}); else go(rhTag, apTag, std::false_type{}, std::false_type{});
+      if (st.on) go(rhTag, apTag, trimTag, std::true_type{}, std::false_type{}); else go(rhTag, apTag, trimTag, std::false_type{}, std::false_type{});
     } else if (st.on) {
-      if (bt) go(rhTag, apTag, std::true_type{}, std::true_type{});
-      else    go(rhTag, apTag, std::true_type{}, std::false_type{});
+      if (bt) go(rhTag, apTag, trimTag, std::true_type{}, std::true_type{});
+      else    go(rhTag, apTag, trimTag, std::true_type{}, std::false_type{});
     } else {
-      if (bt) go(rhTag, apTag, std::false_type{}, std::true_type{});
-      else    go(rhTag, apTag, std::false_type{}, std::false_type{});
+      if (bt) go(rhTag, apTag, trimTag, std::false_type{}, std::true_type{});
+      else    go(rhTag, apTag, trimTag, std::false_type{}, std::false_type{});
     }
   };
-  if (useRh) { if (useApprox) goSp(std::true_type{}, std::true_type{}); else goSp(std::true_type{}, std::false_type{}); }
-  else       { if (useApprox) goSp(std::false_type{}, std::true_type{}); else goSp(std::false_type{}, std::false_type{}); }
+  if (useApprox) {
+    trim16::dispatch([&](auto trimTag) {
+      if (useRh) goSp(std::true_type{}, std::true_type{}, trimTag);
+      else       goSp(std::false_type{}, std::true_type{}, trimTag);
+    });
+  } else {
+    if (useRh) goSp(std::true_type{}, std::false_type{}, std::false_type{});
+    else       goSp(std::false_type{}, std::false_type{}, std::false_type{});
+  }
 }
 
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,

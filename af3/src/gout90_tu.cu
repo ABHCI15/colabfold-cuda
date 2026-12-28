@@ -132,7 +132,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
     lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
     lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p);
   };
-  static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a3fh_pp = false, a4 = false, a5 = false, a6 = false;
+  static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a4 = false, a5 = false, a6 = false;
   static const int gt3F16Env = -1;
   const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
   if constexpr (!gridbias90::biased<PT>) {
@@ -140,8 +140,12 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       PT p3 = p;
       p3.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p3.narrow = gt3Narrow(p.tiles, sms);
-      lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
-      lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+      trim16::dispatch([&](auto trimTag) {
+        constexpr bool RF3 = decltype(trimTag)::value;
+        static LF_TLS bool a3fh_pp = false;
+        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
+        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+      });
       return;
     }
   }
@@ -285,7 +289,10 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
 #if LF_O16_BYTES
   if constexpr (!gridbias90::biased<PG>) if (gatherE8 && !k8 && !q8) {
     if (!(ggFold && ggHacc && ggK136 && pk && !goE8)) { fprintf(stderr, "tu_launchGoutGin: O stored as bytes wants the packed 16-bit-sum form\n"); exit(1); }
-    static LF_TLS bool a = false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true>, a, LayGG::K136_SMEM, p);
+    trim16::dispatch([&](auto trimTag) {
+      constexpr bool RF3 = decltype(trimTag)::value;
+      static LF_TLS bool a = false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3>, a, LayGG::K136_SMEM, p);
+    });
     return;
   }
 #endif
@@ -402,8 +409,11 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       if (ggK136) {
         static const bool kvRnd = true;
         if (kvRnd) {
-          if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true, false, 2, false, true>, a, LayGG::K136_SMEM, p); }
-          else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, false, false, 2, false, true>, a, LayGG::K136_SMEM, p); }
+          trim16::dispatch([&](auto trimTag) {
+            constexpr bool RF3 = decltype(trimTag)::value;
+            if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true, false, 2, false, true, false, RF3>, a, LayGG::K136_SMEM, p); }
+            else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, false, false, 2, false, true, false, RF3>, a, LayGG::K136_SMEM, p); }
+          });
         } else {
           if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true>, a, LayGG::K136_SMEM, p); }
           else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, true, true, false, true, true, false>, a, LayGG::K136_SMEM, p); }

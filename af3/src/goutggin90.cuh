@@ -283,9 +283,10 @@ __device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
   return __hblt2(__habs2(h), lim) ? r : u;
 }
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false>
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
+  using Round = bytes16::RoundBits<RF3_TRIM>;
   static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
   static_assert(!GO_E8 || FOLD, "goutgGin90K GO_E8 requires FOLD");
   static_assert(RW == 2 || (GO_E8 && FOLD), "3-WG goutgGin90K requires GO_E8 + FOLD");
@@ -653,8 +654,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             go8[st][2 * hh]     |= e8x2(fmaf(bflo(x0[nb]), i0, mi0), fmaf(bfhi(x0[nb]), i0, mi0)) << sh;
             go8[st][2 * hh + 1] |= e8x2(fmaf(bflo(x1[nb]), i1, mi1), fmaf(bfhi(x1[nb]), i1, mi1)) << sh;
           } else {
-            af[nb >> 1][(nb & 1) * 2]     = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0)), fmaf(bfhi(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0))));
-            af[nb >> 1][(nb & 1) * 2 + 1] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1)), fmaf(bfhi(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1))));
+            af[nb >> 1][(nb & 1) * 2]     = trim16::row<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(packH(fmaf(bflo(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi0)), fmaf(bfhi(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi0))));
+            af[nb >> 1][(nb & 1) * 2 + 1] = trim16::row<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(packH(fmaf(bflo(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi1)), fmaf(bfhi(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi1))));
           }
         }
       } else {
@@ -1222,8 +1223,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int c = 8 * nb + 2 * q;
         uint32_t h0, h1;
         if constexpr (FOLD) {
-          h0 = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0)), fmaf(bfhi(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0))));
-          h1 = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1)), fmaf(bfhi(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1))));
+          h0 = trim16::row<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(packH(fmaf(bflo(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi0)), fmaf(bfhi(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi0))));
+          h1 = trim16::row<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(packH(fmaf(bflo(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi1)), fmaf(bfhi(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8, RF3_TRIM>(mi1))));
         } else {
           const float2 gm = SM ? *reinterpret_cast<const float2*>(sGmQ + c) : __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
           const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
@@ -1685,9 +1686,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             h2 = packH(f2.x * q16s, f2.y * q16s); h3 = packH(f3.x * q16s, f3.y * q16s);
           }
           // Prescaled Q bypasses the ordinary store below. The byte path already returned.
-          if constexpr (KV_RND && !K8 && !QKV_E8 && LF_QTRIM16 > 0) {
-            h0 = bytes16::roundKV16x2<LF_QTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_QTRIM16>(h1);
-            h2 = bytes16::roundKV16x2<LF_QTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_QTRIM16>(h3);
+          if constexpr (KV_RND && !K8 && !QKV_E8 && Round::q > 0) {
+            h0 = bytes16::roundKV16x2<Round::q>(h0); h1 = bytes16::roundKV16x2<Round::q>(h1);
+            h2 = bytes16::roundKV16x2<Round::q>(h2); h3 = bytes16::roundKV16x2<Round::q>(h3);
           }
           const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
@@ -1728,15 +1729,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              h0 = bytes16::roundKV16x2<LF_KTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_KTRIM16>(h1);
-              h2 = bytes16::roundKV16x2<LF_KTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_KTRIM16>(h3);
+              h0 = bytes16::roundKV16x2<Round::k>(h0); h1 = bytes16::roundKV16x2<Round::k>(h1);
+              h2 = bytes16::roundKV16x2<Round::k>(h2); h3 = bytes16::roundKV16x2<Round::k>(h3);
             } else if (blk == 2) {
-              h0 = bytes16::roundKV16x2<LF_VTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_VTRIM16>(h1);
-              h2 = bytes16::roundKV16x2<LF_VTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_VTRIM16>(h3);
+              h0 = bytes16::roundKV16x2<Round::v>(h0); h1 = bytes16::roundKV16x2<Round::v>(h1);
+              h2 = bytes16::roundKV16x2<Round::v>(h2); h3 = bytes16::roundKV16x2<Round::v>(h3);
             }
-            if constexpr (LF_QTRIM16 > 0) if (blk == 0) {
-              h0 = bytes16::roundKV16x2<LF_QTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_QTRIM16>(h1);
-              h2 = bytes16::roundKV16x2<LF_QTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_QTRIM16>(h3);
+            if constexpr (Round::q > 0) if (blk == 0) {
+              h0 = bytes16::roundKV16x2<Round::q>(h0); h1 = bytes16::roundKV16x2<Round::q>(h1);
+              h2 = bytes16::roundKV16x2<Round::q>(h2); h3 = bytes16::roundKV16x2<Round::q>(h3);
             }
           }
           const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
