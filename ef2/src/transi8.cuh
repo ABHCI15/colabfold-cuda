@@ -143,7 +143,7 @@ inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
 }
 }  // namespace ti8
 
-// ti8's widening at any power-of-two width CW (IntelliFold-2's 512): the same kernel, its geometry a template - WARPS warps
+// ti8's widening at the supported multiples of 32 (including 320, 384, 448 and IntelliFold-2's 512). The kernel uses WARPS warps
 // of 16 rows, chunks of NC hidden columns, the rows normed XR a round into the second stage's room
 namespace ti8w {
 using ti8::absMax4; using ti8::s8x4; using ti8::mmaS8;
@@ -173,7 +173,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;
   auto issue = [&](int j, int st) {
-    // a chunk's weights are 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 1,024 pieces, four a thread
+    // a chunk's weights are 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 pieces across WARPS * 32 threads
     const unsigned char* src = W1q + (size_t)j * CHUNK;
     unsigned char* dst = stages + st * STAGE;
 #pragma unroll
@@ -182,7 +182,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
       if ((2 * NC * C / 16) % (WARPS * 32) != 0 && piece >= 2 * NC * C / 16) break;      // (320, 448 channels: the last round a part of the threads)
       cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
     }
-    // ...and the 2 NC inverse scales, 16 pieces
+    // ...and the 2 NC inverse scales, 2 * NC * 4 / 16 pieces (8 when NC == 16)
     if (threadIdx.x < 2 * NC * 4 / 16) cpAsync16(dst + WBYTES + threadIdx.x * 16, src + (size_t)2 * NC * C + threadIdx.x * 16, true);
     cpCommit();
   };

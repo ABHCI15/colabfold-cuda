@@ -331,9 +331,9 @@ __global__ void qkvPrepareK(float* __restrict__ qkv, const float* __restrict__ c
 }
 // the windowed attention itself, f32 throughout (no [heads, A, A] matrix): a valid query's keys are the
 // valid atoms within halfWindow in rank, valid[rank - hw .. rank + hw], itself among them. A block takes
-// 32 consecutive valid queries of one head and walks the union of their windows in tiles of SWA_KT keys
-// staged in shared memory; a warp a query at a time, online softmax, a lane a key for the scores and a
-// lane a channel for the output. An invalid atom's row is zero (gateLiveK zeroes it in any case).
+// 16 consecutive valid queries of one head and walks the union of their windows in tiles of SWA_KT keys
+// staged in shared memory; each warp handles four consecutive queries at once, online softmax, a lane a
+// key for the scores and a lane a channel for the output. An invalid atom's row is zero (gateLiveK zeroes it in any case).
 constexpr int SWA_KT = 144, SWA_Q = 16;     // 16 queries (4 warps) and their whole +-64 window in one tile
 __global__ void __launch_bounds__(128, 4) swaWindowK(const float* __restrict__ qkv, const int* __restrict__ valid,
                                                      int nValid, float* __restrict__ ctx, int C,
@@ -1114,7 +1114,7 @@ inline void freeAtoms(Atoms& at) {
 // the inputs embedder: s_inputs [T, 451] = [pool(relu(stack(c0) @ toToken)) | aatype | profile | deletion mean]
 // halfWindow 64 is biohub's esm package - the vendor's code, which windows every atom stack (flash-attn
 // window_size=(64, 64) on CUDA, the rank mask on the CPU). Dense is the page's reading, from Synthyra's
-// fastplms, which never windows this stage (docs/EF2FAST.md); --inputs-window=0 is that arm. Measured
+// fastplms, which never windows this stage (dev/ef2.md); --inputs-window=0 is that arm. Measured
 // natively against the crystals, neither reading wins everywhere: 6MRR 0.92 A windowed against 1.59
 // dense (five seeds), 1QYS 0.89 against 0.94, 5CAJ 2.10 against 1.86 (three)
 inline int INPUTS_HALF_WINDOW = 64;

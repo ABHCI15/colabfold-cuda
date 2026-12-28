@@ -359,7 +359,7 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
   return out;
 }
 
-// the page's records (pdb.template, from export_input.mjs) with these coordinates
+
 
 // The samples of one trunk as ONE BATCH, one sample included (WARP's sampleBatch, opus-55-opt-h100 21e9e65c): a step's conditioning
 // once, then every kernel over all the samples' atoms and tokens - where sampleMany launches each kernel once a sample. Each sample
@@ -475,7 +475,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
     out[k].assign(flat.begin() + (size_t)k * A * 3, flat.begin() + (size_t)(k + 1) * A * 3);
   return out;
 }
-
+// the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
                      const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);

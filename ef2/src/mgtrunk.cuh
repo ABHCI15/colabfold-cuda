@@ -3,8 +3,9 @@
 // triangle (sharded.cuh's triangleOn, ESMFold2's weight names through sh::WNAME). A trunk block is two triangle
 // multiplications and a transition - no attention - so each rank holds its rows of the pair (bf16, as EF2_Z16 holds it
 // whole), the recycle and the streamed z_init are row-local, the transition runs on the rank's own rows, and only the
-// triangles exchange. After the last pass the pair goes onto rank 0, which folds on alone as one GPU does (the others
-// leave): the trunk is the fold's time and, on one card, its memory.
+// triangles exchange. The pair stays sharded for the distogram and denoiser setup. Each rank keeps its
+// share on the device or parks it on the host while sampling. confidenceHeadSharded uses the shares
+// again. After scoring the last sample, finishSplit() releases the buffers and the nonzero ranks leave.
 #include "inference.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"

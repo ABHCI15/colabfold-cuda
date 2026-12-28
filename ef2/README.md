@@ -277,7 +277,7 @@ and ESMFold2.1, random single chains, 68 steps, 3 recycles, warm. Seconds, `cf-e
 kernels to about 3,700 residues there (the bf16 trunk's footprint, 6x the f32 pair, against the room a fold starts with) and folds longer
 chains on its short-of-room paths (5,000 residues: 140 s).
 
-On a Hopper card (from 256 tokens) the pair stack's kernels are its own (`src/triin90.cuh`, `src/pair90.cuh`): persistent warpgroups,
+On a Hopper card (from 64 tokens) the pair stack's kernels are its own (`src/triin90.cuh`, `src/pair90.cuh`): persistent warpgroups,
 TMA, `wgmma`. The triangle's input kernel writes the gated a/b planes; its output kernel reads the pair tile once for the output gate's
 LayerNorm and projection and for the residual; the pair transition keeps its 1,024-wide hidden rows on the multiprocessor. At 2,000 residues,
 the GPU held at 1,410 MHz for both sides (this GH200 power-caps a long fold to about that; at boost clocks each side's own power draw moves

@@ -552,7 +552,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // instruction, and the f32 pair was the largest thing a T4 held: 2,400 residues folded and 2,800 ran out, where
   // 3,000 fold now (Colab T4, measured) - and the big-input trunk is 1.5x faster for taking the fused blocks
   // (1,000 residues 51.4 -> 33.0 s). 5CAJ 0.015 A from the f32 pair's fold, 2.055 against 2.053 A from its crystal.
-  if (split) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
+  if (split) EF2_Z16 = true;            // each rank holds its own bf16 pair rows
   z = split ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
   zOwned = !split;
   if (tight) releaseScratch();
@@ -1036,7 +1036,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--steps=", 8)) { if (!lf::intFlag("--steps", argv[i] + 8, sampler.steps, 1, 100000)) return 1; stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
-    else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
+    else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (default: resolveTrunkPasses in run_policy.h)
       if (!lf::intFlag("--passes", argv[i] + 9, passes, 1, 1000)) return 1;
     }
     else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
@@ -1068,9 +1068,8 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
-  // the float32 path held to an oracle holds the atom attention in float32 too (atoms.cuh's ATOM_BF16): the oracles are
-  // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
-  // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
+  // Match oracle.py --float32-attention by keeping atom attention in float32 during an exact oracle
+  // check. See "Exactness" in dev/ef2.md for the 6MRR comparison.
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
   // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
