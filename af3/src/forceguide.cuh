@@ -340,6 +340,56 @@ inline const Stereos& stereos() {
 // fold asks (af3_export.h), so there is nothing to gate on this side: a job that did not ask
 // carries no table, and a job that did carries its own. That is also what keeps an asked job and an
 // unasked one byte-identical in a batch or on a server - no state of ours crosses between them.
+// protenix2's pairwise distance bounds, as the featuriser exported them.
+inline bool pairActive() {
+  return LF_PHYS_GUIDE && M.has("batch.pairwiseIndex") && M.len("batch.pairwiseIndex") >= 2 &&
+         M.has("batch.pairwiseLower") && M.has("batch.pairwiseUpper") &&
+         M.has("batch.pairwiseIsBond") && M.has("batch.pairwiseIsAngle");
+}
+
+struct Pairs2 {
+  std::vector<int> idx, isBond, isAngle;
+  lf::pxproject::PairBounds b;
+  bool any = false;
+};
+
+inline const Pairs2& pairs2() {
+  static Pairs2 held;
+  static const void* seen = nullptr;
+  const void* id = pairActive() ? (const void*)M.f("batch.pairwiseIndex") : nullptr;
+  if (id == seen) return held;
+  held = Pairs2();
+  seen = id;
+  if (!id) return held;
+  const size_t two = (size_t)M.len("batch.pairwiseIndex");
+  const size_t m = two / 2;
+  if (m == 0 || M.len("batch.pairwiseLower") < (int)m) return held;
+  const float* ix = M.f("batch.pairwiseIndex");
+  const float* lo = M.f("batch.pairwiseLower");
+  const float* up = M.f("batch.pairwiseUpper");
+  const float* ib = M.f("batch.pairwiseIsBond");
+  const float* ia = M.f("batch.pairwiseIsAngle");
+  held.idx.resize(two);
+  for (size_t k = 0; k < two; ++k) held.idx[k] = (int)ix[k];
+  held.isBond.resize(m);
+  held.isAngle.resize(m);
+  // the bounds come already resolved from the featuriser: it applied the buffers and the vdw
+  // limits with the component in hand, which is where that knowledge is
+  held.b.lower.resize(m);
+  held.b.upper.resize(m);
+  held.b.state.resize(m);
+  for (size_t k = 0; k < m; ++k) {
+    held.isBond[k] = ib[k] > 0.5f;
+    held.isAngle[k] = ia[k] > 0.5f;
+    held.b.lower[k] = (double)lo[k];
+    held.b.upper[k] = ib[k] > 0.5f || ia[k] > 0.5f ? (double)up[k] : INFINITY;   // a clash pair has no ceiling
+    held.b.state[k] = (held.isBond[k] ? 1 : 0) + (held.isAngle[k] ? 2 : 0);
+  }
+  held.any = true;
+  printf("pairwise distances: %zu pair(s) held to their component's bounds (protenix2's projection)\n", m);
+  return held;
+}
+
 inline bool chiralActive() { return LF_PHYS_GUIDE && M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4; }
 
 inline const Chirals& chirals() {
@@ -504,9 +554,19 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const int before = lf::pxproject::countViolated(px.data(), ch.q.data(), pOrient.data(),
                                                       pOrient.size(), guide().chiralBuffer);
       const auto t0 = std::chrono::steady_clock::now();
-      lf::pxproject::projectChiralityPasses(px.data(), atoms, ch.q.data(), pOrient.data(),
-                                            pOrient.size(), chainOf.data(), guide().chiralBuffer,
-                                            pdelta.data());
+      // engine.py's own order: outer { chirality's inner passes, then the pairwise ones }, so each
+      // term starts from where the other left the atoms. Two separate loops would differ.
+      const Pairs2& p2 = pairs2();
+      lf::pxproject::PairTables pt;
+      if (p2.any) {
+        pt.idx = p2.idx.data();
+        pt.pairs = p2.isBond.size();
+        pt.isBond = p2.isBond.data();
+        pt.isAngle = p2.isAngle.data();
+      }
+      lf::pxproject::projectAll(px.data(), atoms, ch.q.data(), pOrient.data(), pOrient.size(),
+                                chainOf.data(), guide().chiralBuffer, pt, p2.any ? &p2.b : nullptr,
+                                pdelta.data());
       spentThisCall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       double moved = 0.0;
       for (size_t k = 0; k < n3; ++k) moved = std::fmax(moved, std::fabs(pdelta[k]));

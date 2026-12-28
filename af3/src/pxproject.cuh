@@ -420,5 +420,49 @@ inline int projectPairs(const double* coords, size_t atoms, const int* idx, size
   return nA + nB;
 }
 
+
+// engine.py _project in full: outer { each term in turn { inner passes } }, chirality before
+// pairwise distances (its sort key is 0 against 1), every pass re-derived at coords + delta.
+//
+// The order is not cosmetic. Chirality's ten passes run first and move atoms; the pairwise passes
+// then start from those positions, and on the second outer pass chirality sees what pairwise did.
+// Running each term's twenty passes separately would be a different computation.
+struct PairTables {
+  const int* idx = nullptr;            // [2, M]: every i, then every j
+  size_t pairs = 0;
+  const int* isBond = nullptr;
+  const int* isAngle = nullptr;
+  bool any() const { return idx && pairs > 0 && isBond && isAngle; }
+};
+
+inline int projectAll(const double* coords, size_t atoms,
+                      const int* quad, const double* orient, size_t centres, const int* chainOf,
+                      double chiralBuffer, const PairTables& pt, const PairBounds* pb,
+                      double* delta, int outer = 2, int inner = 10, bool scaleX = true) {
+  if (outer <= 0 || inner <= 0) return 0;
+  std::vector<double> at(atoms * 3), step(atoms * 3);
+  int live = 0;
+  for (int o = 0; o < outer; ++o) {
+    if (centres > 0)
+      for (int i = 0; i < inner; ++i) {
+        for (size_t k = 0; k < atoms * 3; ++k) at[k] = coords[k] + delta[k];
+        std::fill(step.begin(), step.end(), 0.0);
+        const int n = projectChirality(at.data(), atoms, quad, orient, centres, chiralBuffer, step.data());
+        if (!n) continue;
+        live = n;
+        if (scaleX && chainOf) rescaleChains(at.data(), atoms, quad, centres, chainOf, step.data());
+        for (size_t k = 0; k < atoms * 3; ++k) delta[k] += step[k];
+      }
+    if (pt.any() && pb)
+      for (int i = 0; i < inner; ++i) {
+        for (size_t k = 0; k < atoms * 3; ++k) at[k] = coords[k] + delta[k];
+        std::fill(step.begin(), step.end(), 0.0);
+        if (!projectPairs(at.data(), atoms, pt.idx, pt.pairs, *pb, pt.isBond, pt.isAngle, step.data())) continue;
+        for (size_t k = 0; k < atoms * 3; ++k) delta[k] += step[k];
+      }
+  }
+  return live;
+}
+
 }  // namespace pxproject
 }  // namespace lf
