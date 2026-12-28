@@ -37,9 +37,9 @@ lp2[i, j] = log P(<p_j> | prefix, <contact>, <p_i>)
 P(contact)[i, j] = exp(lp1[i] + lp2[i, j]) + exp(lp1[j] + lp2[j, i])
 ```
 
-symmetric because the training documents randomise each pair's orientation. That is **one prefill of 2L + 8 tokens
-and one batched step of L rows** against the shared cache — the model runs twice, not L times, however long the
-protein.
+symmetric because the training documents randomise each pair's orientation. Logically that is **one prefill of 2L + 8
+tokens and one batched step of L rows** against the shared cache — not L separate passes — and on the default path both
+run together in a single joint forward pass over all 3L + 8 rows (`--f32` and `--probe` run the two passes separately).
 
 The document carries two deliberate nuisances from training: where the residue numbering starts in a 2000-index ring,
 and the order of the sequence statements. `--ensemble=K` averages `P(contact)` over K draws of them, the
@@ -150,12 +150,13 @@ resident and 5.4 s to load it, so this is 1.5× on compute and about 9× for one
 (1.87 s of compute and 0.88 s of start-up. The per-protein compute also falls — 300 residues in 0.080 s against
 0.11 s cold — because the scratch buffers are already allocated.) The output is bit-identical either way.
 
-🔴 **AND THE KERNEL THAT MATTERS IS THE ATTENTION, 88% of compute at 400 residues and 68% over the sweep above.** It is memory-bound rather than
-arithmetic-bound: every (row, head) block re-reads K and V, about 5.4 GB a call at 400 residues. Blocking several
-query rows into one block would divide that by the row count. The first version of the kernel was **97.7%** of the
-port's GPU time — it recomputed each dot product for the softmax's second pass and accumulated the output with 64
-shared-memory atomics a key a thread; rewriting it as a single online-softmax pass was 1.5× at 50 residues and 6.3×
-at 800, with every score unchanged to the digit.
+🔴 **AND THE KERNEL THAT MATTERS IS THE ATTENTION, 88% of compute at 400 residues and 68% over the sweep above** (measured on the generic per-`(row, head)` `attnK` kernel, which was memory-bound rather than
+arithmetic-bound because every `(row, head)` block re-read K and V, about 5.4 GB a call at 400 residues). The first
+version of that kernel was **97.7%** of the port's GPU time — it recomputed each dot product for the softmax's second
+pass and accumulated the output with 64 shared-memory atomics a key a thread; rewriting it as a single online-softmax
+pass was 1.5× at 50 residues and 6.3× at 800, with every score unchanged to the digit. For the model's `D = 64`, 4:1
+GQA shape, `qwen3.cuh` now shares K and V across the 4 query heads (`attnGqa4K`) and, when `rows * kvHeads >= 1024`,
+across 2 query rows per block (`attnGqa4TwoRowsK`).
 
 ## Weights
 
@@ -193,4 +194,4 @@ transformers to four decimal places.
 
 The **rollout** readout: 100 sampled completions voted into a contact map. MarinFold's own code says the pairwise
 readout beats it, and rollout needs an incremental decoder with a sampler, a device RNG and the vote aggregation.
-`--method` therefore takes no argument yet.
+There is therefore no `--method` flag yet.
