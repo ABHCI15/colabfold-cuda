@@ -110,6 +110,36 @@ DI8_DEV float storedScale(float mx, bool ok, bool bad) {
   return bad ? __int_as_float(0x7fc00000) : (ok ? mx * (1.f / 127.f) : 0.f);
 }
 
+// Signless IEEE bits sort by magnitude, with every Inf and NaN above all
+// finite values. Return +Inf for either so a later fmaxf cannot drop a NaN.
+DI8_DEV unsigned warpMaxBits(unsigned bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __reduce_max_sync(0xffffffffu, bits);
+#else
+#pragma unroll
+  for (int o = 16; o; o >>= 1) bits = max(bits, __shfl_xor_sync(0xffffffffu, bits, o));
+  return bits;
+#endif
+}
+DI8_DEV float warpMaxHalfBits(unsigned bits) {
+  const unsigned peak = min(warpMaxBits(bits), 0x7c00u);
+  return __half2float(__ushort_as_half((unsigned short)peak));
+}
+DI8_DEV float warpMaxHalfPair(__half2 pair) {
+  const unsigned lo = __half_as_ushort(__low2half(pair)) & 0x7fffu;
+  const unsigned hi = __half_as_ushort(__high2half(pair)) & 0x7fffu;
+  return warpMaxHalfBits(max(lo, hi));
+}
+DI8_DEV float warpMaxAbs8(const float* lo, const float* hi) {
+  unsigned bits = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    bits = max(bits, __float_as_uint(lo[i]) & 0x7fffffffu);
+    bits = max(bits, __float_as_uint(hi[i]) & 0x7fffffffu);
+  }
+  return __uint_as_float(min(warpMaxBits(bits), 0x7f800000u));
+}
+
 #if LF_DIFF_I8_HAD256
 // Exact in-warp orthonormal 256-point Walsh-Hadamard Transform: y = (1/16) * H_256 * x (0 B SMEM, 0 barriers).
 // Layout A (lane8): lane in 0..31 holds 8 consecutive elements [lane*8 + 0..7].
@@ -354,14 +384,12 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
     const __half2 h1 = __habs2(*reinterpret_cast<const __half2*>(&v[i].y));
     const __half2 h2 = __habs2(*reinterpret_cast<const __half2*>(&v[i].z));
     const __half2 h3 = __habs2(*reinterpret_cast<const __half2*>(&v[i].w));
-    mx2 = __hmax2(mx2, __hmax2(__hmax2(h0, h1), __hmax2(h2, h3)));
+    mx2 = __hmax2_nan(mx2, __hmax2_nan(__hmax2_nan(h0, h1), __hmax2_nan(h2, h3)));
   }
-  float mx = fmaxf(__low2float(mx2), __high2float(mx2));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  const float mx = warpMaxHalfPair(mx2);
   const bool ok = (mx > 1e-30f && isfinite(mx));
   const float qSc = ok ? (127.f / mx) : 0.f;
-  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+  if (lane == 0) outSc[row] = storedScale(mx, ok, !isfinite(mx));
   uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
 #pragma unroll
   for (int i = 0; i < VECS; ++i) {
@@ -440,14 +468,12 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
     const __half2 h1 = __habs2(*reinterpret_cast<const __half2*>(&v.y));
     const __half2 h2 = __habs2(*reinterpret_cast<const __half2*>(&v.z));
     const __half2 h3 = __habs2(*reinterpret_cast<const __half2*>(&v.w));
-    mx2 = __hmax2(mx2, __hmax2(__hmax2(h0, h1), __hmax2(h2, h3)));
+    mx2 = __hmax2_nan(mx2, __hmax2_nan(__hmax2_nan(h0, h1), __hmax2_nan(h2, h3)));
   }
-  float mx = fmaxf(__low2float(mx2), __high2float(mx2));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  const float mx = warpMaxHalfPair(mx2);
   const bool ok = (mx > 1e-30f && isfinite(mx));
   const float qSc = ok ? (127.f / mx) : 0.f;
-  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+  if (lane == 0) outSc[row] = storedScale(mx, ok, !isfinite(mx));
   uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
   for (int i = lane; i < n8; i += 32) {
     const uint4 v = xr[i];
@@ -511,10 +537,10 @@ DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst,
     return;
   }
 #endif
-  float mx = 0.f;
-  for (int k = tid; k < K; k += 256) mx = fmaxf(mx, fabsf(__half2float(W[(size_t)k * ldW + col])));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  unsigned bits = 0u;
+  for (int k = tid; k < K; k += 256)
+    bits = max(bits, __half_as_ushort(W[(size_t)k * ldW + col]) & 0x7fffu);
+  const float mx = warpMaxHalfBits(bits);
   if ((tid & 31) == 0) sm[tid >> 5] = mx;
   __syncthreads();
   if (tid < 32) {
@@ -527,7 +553,7 @@ DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst,
   const float rmx = sm[0];
   const bool ok = (rmx > 1e-30f && isfinite(rmx));
   const float qSc = ok ? (127.f / rmx) : 0.f;
-  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+  if (tid == 0) wSc[n] = storedScale(rmx, ok, !isfinite(rmx));
   for (int k = tid; k < K; k += 256) {
     dst[k] = ok ? (int8_t)__float2int_rn(__half2float(W[(size_t)k * ldW + col]) * qSc) : (int8_t)0;
   }

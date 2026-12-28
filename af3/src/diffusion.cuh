@@ -3083,12 +3083,8 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
   }
   float o[B][2][4];
-#if LF_DIFF_I8_HAD256
-  __shared__ int redBad[B][3];
-#endif
 #pragma unroll
   for (int b = 0; b < B; ++b) {
-    float mx = 0.f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
 #pragma unroll
@@ -3098,9 +3094,6 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
         float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
         float val = (RAW ? sc : sigmH(sc)) * norm + sh;
         o[b][h][j] = val;
-#if !LF_DIFF_I8_HAD256
-        mx = fmaxf(mx, fabsf(val));
-#endif
       }
       if constexpr (DUAL_OUT) {
         if (b == 0 && out16) {
@@ -3113,31 +3106,16 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     }
 #if LF_DIFF_I8_HAD256
     diffi8::wht256_samples4x2(o[b], lane);
-    int bad = 0;
-#pragma unroll
-    for (int h = 0; h < 2; ++h)
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (!isfinite(o[b][h][j])) bad = 1;
-        mx = fmaxf(mx, fabsf(o[b][h][j]));
-      }
-    bad = __any_sync(0xffffffffu, bad);
-    if (!lane) redBad[b][warp] = bad;
 #endif
-#pragma unroll
-    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    const float mx = diffi8::warpMaxAbs8(o[b][0], o[b][1]);
     if (!lane) redMx[b][warp] = mx;
   }
   __syncthreads();
 #pragma unroll
   for (int b = 0; b < B; ++b) {
     const float rmx = fmaxf(redMx[b][0], fmaxf(redMx[b][1], redMx[b][2]));
-#if LF_DIFF_I8_HAD256
-    const bool rbad = (redBad[b][0] | redBad[b][1] | redBad[b][2]) != 0;
-#else
-    constexpr bool rbad = false;
-#endif
-    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
+    const bool rbad = !isfinite(rmx);
+    const bool ok = !rbad && rmx > 1e-30f;
     const float qSc = ok ? (127.f / rmx) : 0.f;
     if (threadIdx.x == 0) (b ? outSc_2 : outSc)[row] = diffi8::storedScale(rmx, ok, rbad);
 #pragma unroll
@@ -3269,18 +3247,9 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
     }
   }
 #if LF_DIFF_I8_HAD256
-  __shared__ int rbad3[Dual ? 2 : 1][3];
   diffi8::wht256_lane8(vv, lane);
-  int bad0 = 0;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) if (!isfinite(vv[j])) bad0 = 1;
-  bad0 = __any_sync(0xffffffffu, bad0);
-  if (!lane) rbad3[0][warp] = bad0;
 #endif
-  float mx0 = fmaxf(fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3]))),
-                    fmaxf(fmaxf(fabsf(vv[4]), fabsf(vv[5])), fmaxf(fabsf(vv[6]), fabsf(vv[7]))));
-#pragma unroll
-  for (int o = 16; o; o >>= 1) mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
+  const float mx0 = diffi8::warpMaxAbs8(vv, vv + 4);
   if (!lane) rmx3[0][warp] = mx0;
   float uu[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
   if constexpr (Dual) {
@@ -3293,27 +3262,15 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
     uu[4] = adaH(sb2.x) * n4 + hb2.x; uu[5] = adaH(sb2.y) * n5 + hb2.y; uu[6] = adaH(sb3.x) * n6 + hb3.x; uu[7] = adaH(sb3.y) * n7 + hb3.y;
 #if LF_DIFF_I8_HAD256
     diffi8::wht256_lane8(uu, lane);
-    int bad1 = 0;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) if (!isfinite(uu[j])) bad1 = 1;
-    bad1 = __any_sync(0xffffffffu, bad1);
-    if (!lane) rbad3[1][warp] = bad1;
 #endif
-    float mx1 = fmaxf(fmaxf(fmaxf(fabsf(uu[0]), fabsf(uu[1])), fmaxf(fabsf(uu[2]), fabsf(uu[3]))),
-                      fmaxf(fmaxf(fabsf(uu[4]), fabsf(uu[5])), fmaxf(fabsf(uu[6]), fabsf(uu[7]))));
-#pragma unroll
-    for (int o = 16; o; o >>= 1) mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+    const float mx1 = diffi8::warpMaxAbs8(uu, uu + 4);
     if (!lane) rmx3[1][warp] = mx1;
   }
   __syncthreads();
   {
     const float rmx = fmaxf(rmx3[0][0], fmaxf(rmx3[0][1], rmx3[0][2]));
-#if LF_DIFF_I8_HAD256
-    const bool rbad = (rbad3[0][0] | rbad3[0][1] | rbad3[0][2]) != 0;
-#else
-    constexpr bool rbad = false;
-#endif
-    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
+    const bool rbad = !isfinite(rmx);
+    const bool ok = !rbad && rmx > 1e-30f;
     const float qSc = ok ? (127.f / rmx) : 0.f;
     if (threadIdx.x == 0) outSc[r] = diffi8::storedScale(rmx, ok, rbad);
     *reinterpret_cast<uint2*>(out8 + (size_t)r * 768 + c) =
@@ -3321,12 +3278,8 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
   }
   if constexpr (Dual) {
     const float rmx = fmaxf(rmx3[1][0], fmaxf(rmx3[1][1], rmx3[1][2]));
-#if LF_DIFF_I8_HAD256
-    const bool rbad = (rbad3[1][0] | rbad3[1][1] | rbad3[1][2]) != 0;
-#else
-    constexpr bool rbad = false;
-#endif
-    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
+    const bool rbad = !isfinite(rmx);
+    const bool ok = !rbad && rmx > 1e-30f;
     const float qSc = ok ? (127.f / rmx) : 0.f;
     if (threadIdx.x == 0) outSc_2[r] = diffi8::storedScale(rmx, ok, rbad);
     *reinterpret_cast<uint2*>(out8_2 + (size_t)r * 768 + c) =
