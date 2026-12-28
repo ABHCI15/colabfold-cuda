@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -436,7 +437,38 @@ static void assertFullRF3LossParity(const char* label, const RF3LossCase& C, uin
   }
 }
 
+static void checkCutoffsAndTies() {
+  for (int n : {0, 1, 63, 64}) {
+    of3::Layout L;
+    L.n = n; L.dense = 1; L.exists.assign(n, 1);
+    std::vector<double> xyz(3 * n), gm(n, 1.0);
+    for (int i = 0; i < n; ++i) xyz[3 * i + 1] = 100.0 * i;
+    // Three isolated pairs straddle a cell boundary. Only the first is inside.
+    const float d[] = {std::nextafter(15.f, 0.f), 15.f, std::nextafter(15.f, 16.f)};
+    for (int p = 0; p < 3 && 2 * p + 1 < n; ++p) {
+      xyz[6 * p] = -0.03125;
+      xyz[6 * p + 3] = d[p] - 0.03125;
+      xyz[6 * p + 4] = xyz[6 * p + 1];
+    }
+    std::vector<float> logits(50 * n, 0.0f);
+    std::vector<double> a(logits.size(), 0.125), b = a;
+    const double ref = ref_rf3::plddtLoss(L, xyz, xyz, gm, logits.data(), 50, 1., a.data());
+    const double got = rf3::plddtLoss(L, xyz, xyz, gm, logits.data(), 50, 1., b.data());
+    assertBitDouble(got, ref, "pLDDT cutoff");
+    assertBitVec(b, a, "pLDDT cutoff gradient");
+  }
+  of3::Layout L;
+  L.n = 3; L.dense = 1; L.exists.assign(3, 1); L.atomized.assign(3, 1);
+  L.rep = L.lddtRep = L.start = {0, 1, 2};
+  const std::vector<double> xyz{1, 0, 0, 0, 0, 0, 2, 0, 0};
+  const auto filled = rf3::noiseStart(L, {-7, -7, -7}, xyz, {1, 0, 1});
+  assertBitDouble(filled[3], 1.0, "leftmost fill tie");
+  const auto kept = rf3::capAtoms(L, {2, 0}, 1, {1, 0, 0, 0, 0, 0, -1, 0, 0}, {1, 1, 1}, 1);
+  if (kept != std::vector<int>{2}) std::abort();
+}
+
 int main(int argc, char** argv) {
+  checkCutoffsAndTies();
   std::printf("Verifying framePriority LUT across z in [-10..120] and BinTable exactness across all bin edges...\n");
   for (int z = -10; z <= 120; ++z) {
     if (rf3::framePriority(z) != ref_rf3::refFramePriority(z)) {
@@ -464,7 +496,7 @@ int main(int argc, char** argv) {
     assert(td(std::numeric_limits<double>::quiet_NaN()) == rf3::binOf(std::numeric_limits<double>::quiet_NaN(), 32.0, 64));
   }
 
-  // Adversarial NaN / Inf / 15.0f boundary test in plddtLoss & noiseStart ties.
+  // Nonfinite inputs in the full comparison.
   {
     auto C = buildRF3LossCase(99, 2, 18, 2, 10, 8);
     C.xt[0] = std::numeric_limits<double>::quiet_NaN();

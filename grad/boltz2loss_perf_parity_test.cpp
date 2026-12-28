@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -347,12 +348,12 @@ struct B2LossCase {
   std::vector<double> xt, x, gm, bf;
 };
 
-static B2LossCase buildB2LossCase(uint64_t seed, int nChains, int resPerChain, int nLigands, int ligAtoms, int dense = 8) {
+// B.L points into C, so construct both in their final storage.
+static void buildB2LossCase(B2LossCase& C, uint64_t seed, int nChains, int resPerChain, int nLigands, int ligAtoms, int dense = 8) {
   std::mt19937_64 rng(seed);
   std::normal_distribution<double> N(0.0, 1.0);
   std::uniform_real_distribution<double> U(0.0, 1.0);
 
-  B2LossCase C;
   const int nTok = nChains * resPerChain + nLigands * ligAtoms;
   C.existsF.assign((size_t)nTok * dense, 0.0f);
   C.names.assign((size_t)nTok * dense * 4, 0);
@@ -420,7 +421,6 @@ static B2LossCase buildB2LossCase(uint64_t seed, int nChains, int resPerChain, i
   assert(bRef.rep == C.B.rep && bRef.center == C.B.center && bRef.polymer == C.B.polymer &&
          bRef.frame == C.B.frame && bRef.hasFrame == C.B.hasFrame &&
          bRef.ligandChain == C.B.ligandChain && bRef.chains == C.B.chains);
-  return C;
 }
 
 static void assertFullB2LossParity(const B2LossCase& C, uint64_t seed) {
@@ -491,20 +491,60 @@ static void assertFullB2LossParity(const B2LossCase& C, uint64_t seed) {
   }
 }
 
+static void checkGridCutoffs() {
+  for (int n : {0, 1, 47, 48, 63, 64}) {
+    of3::Layout L;
+    L.n = n; L.dense = 1; L.exists.assign(n, 1);
+    L.dna.assign(n, 0); L.rna.assign(n, 0); L.ligand.assign(n, 0);
+    b2::Layout B;
+    B.L = &L; B.n = n; B.dense = 1; B.polymer.assign(n, 1);
+    std::vector<double> xyz(3 * n), gm(n, 1.0);
+    for (int i = 0; i < n; ++i) {
+      xyz[3 * i + 1] = 100.0 * i;
+      B.center.push_back(i); B.rep.push_back(i);
+    }
+    // Six isolated pairs spanning one or two cells. The second set exercises
+    // opposite directed cutoffs in diffusion and pLDDT.
+    for (int p = 0; p < 6 && 2 * p + 1 < n; ++p) {
+      const double cut = p < 3 ? 15.0 : 30.0;
+      const double d = std::nextafter(cut, cut + (p % 3 - 1));
+      L.rna[2 * p + 1] = p >= 3;
+      xyz[6 * p] = -0.03125;
+      xyz[6 * p + 3] = d - 0.03125;
+      xyz[6 * p + 4] = xyz[6 * p + 1];
+    }
+    std::vector<float> logits(53 * n, 0.0f);
+    std::vector<double> a(logits.size(), 0.125), b = a;
+    const double ref = ref_b2::plddtLoss(B, xyz, xyz, gm, logits.data(), 50, 53, 1., a.data());
+    const double got = b2::plddtLoss(B, xyz, xyz, gm, logits.data(), 50, 53, 1., b.data());
+    assertBitDouble(got, ref, "pLDDT cutoff");
+    assertBitVec(b, a, "pLDDT cutoff gradient and padding");
+    std::vector<double> da(xyz.size()), db(xyz.size());
+    const b2::DiffusionWeights W;
+    const auto ra = ref_b2::diffusionLoss(B, xyz, xyz, gm, 4., W, &da);
+    const auto rb = b2::diffusionLoss(B, xyz, xyz, gm, 4., W, &db);
+    assertBitDouble(rb.lddt, ra.lddt, "smooth cutoff");
+    assertBitVec(db, da, "smooth cutoff gradient");
+  }
+}
+
 int main(int argc, char** argv) {
+  checkGridCutoffs();
   std::printf("Running 50 randomized full-pipeline 0-ULP differential tests for boltz2loss.h...\n");
   for (int i = 0; i < 50; ++i) {
     const int nCh = 1 + (i % 4);
     const int res = 12 + (i % 30);
     const int nLig = i % 3;
-    auto C = buildB2LossCase(6000 + (uint64_t)i, nCh, res, nLig, 12, 8);
+    B2LossCase C;
+    buildB2LossCase(C, 6000 + (uint64_t)i, nCh, res, nLig, 12, 8);
     assertFullB2LossParity(C, 12000 + (uint64_t)i);
   }
 
   std::printf("\nAll 0-ULP differential parity tests PASSED!\n\n");
   if (argc > 1 && std::strcmp(argv[1], "--skip-bench") == 0) return 0;
 
-  auto C = buildB2LossCase(8888, 6, 170, 4, 16, 8);  // 1084 tokens (~5.1k live atoms)
+  B2LossCase C;
+  buildB2LossCase(C, 8888, 6, 170, 4, 16, 8);  // 1084 tokens (~5.1k live atoms)
   const size_t n = (size_t)C.B.n, n2 = n * n;
   std::vector<float> lg64(n2 * 64, 0.1f), lg50(n * 50, 0.1f);
   std::vector<double> g64(lg64.size()), g50(lg50.size()), dx(C.xt.size());

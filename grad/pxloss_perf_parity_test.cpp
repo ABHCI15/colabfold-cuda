@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -271,7 +272,27 @@ static PxCase buildPxCase(uint64_t seed, int nChains, int resPerChain, int nLiga
   return C;
 }
 
+static void checkTiedFrames() {
+  const float pos[] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+  for (int n : {0, 1, 2, 4}) {
+    of3::Layout L;
+    L.n = n; L.dense = 1; L.exists.assign(n, 1); L.atomized.assign(n, 1);
+    for (int t = 0; t < n; ++t) L.start.push_back(t);
+    std::vector<int> uid(n, -17), names(4 * n, 0);
+    std::vector<float> mask(n, 1.f);
+    for (int masked = 0; masked < 2; ++masked) {
+      if (masked && n > 1) mask[1] = 0;
+      const auto ref = ref_px::frames(L, names.data(), pos, mask.data(), uid.data());
+      const auto got = px::frames(L, names.data(), pos, mask.data(), uid.data());
+      if (got.f != ref.f || got.has != ref.has || got.centre != ref.centre) std::abort();
+      // Select tied indices first, then apply the mask. A fourth point cannot replace index 1.
+      if (n == 4 && (got.f[0] != std::array<int, 3>{1, 0, 2} || got.has[0] != !masked)) std::abort();
+    }
+  }
+}
+
 int main(int argc, char** argv) {
+  checkTiedFrames();
   std::printf("Testing px::resolve, px::frames, and px::paeLoss 0-ULP parity across 80 randomized complexes...\n");
   {
     auto C = buildPxCase(101, 2, 16, 2, 8, 8);
