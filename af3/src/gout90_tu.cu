@@ -208,8 +208,9 @@ void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool go
 }
 #endif
 
-template <class PG, class PGE>
-static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
+// The tag also separates the per-specialization setSmemOnce flags.
+template <bool SEER, class PG, class PGE>
+static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       bool goE8, bool gg3wg, bool qkvE8, const PG* pg, const PGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8) {
   auto go = [&](auto kern, bool& attr, size_t sm, const auto& pp) {
     lf_tu::setSmemOnce(kern, attr, sm, "gout90::goutgGin90K");
@@ -305,13 +306,13 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       if (goE8 || gatherE8 || qkvE8) { fprintf(stderr, "biased goutgGin90K: E8 products require folded HACC dispatch\n"); std::exit(1); }
       if (k8 && q8 && ggFold) {
         static LF_TLS bool a = false;
-        go(goutgGin90K<true, true, PG, true, true, false, false, false, true>, a, LayGG::SMEM, p);
+        go(goutgGin90K<true, true, PG, true, true, false, false, false, true, false, 2, false, false, false, false, SEER>, a, LayGG::SMEM, p);
       } else if (!k8 && ggFold) {
         static LF_TLS bool a = false;
         go(goutgGin90K<false, false, PG, true, true, false, false, false, true>, a, LayGG::SMEM, p);
       } else if (k8 && q8) {
         static LF_TLS bool a = false;
-        go(goutgGin90K<true, true, PG, true, false, false, false, false, true>, a, LayGG::SMEM, p);
+        go(goutgGin90K<true, true, PG, true, false, false, false, false, true, false, 2, false, false, false, false, SEER>, a, LayGG::SMEM, p);
       } else if (!k8) {
         static LF_TLS bool a = false;
         go(goutgGin90K<false, false, PG, true, false, false, false, false, true>, a, LayGG::SMEM, p);
@@ -334,20 +335,20 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         if (gatherE8) {
           if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
           static LF_TLS bool ax = false;
-          go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true, false, true>, ax, smE8X, p);
+          go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true, false, true, false, SEER>, ax, smE8X, p);
           return;
         }
-        if (pk) { static LF_TLS bool a = false; go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true>, a, smE8F, p); }
+        if (pk) { static LF_TLS bool a = false; go3q(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 3, true, false, false, false, SEER>, a, smE8F, p); }
         else    { static LF_TLS bool a = false; go3q(goutgGin90K<true, true, PG, true, true, false, false, true, false, true, 3, true>, a, smE8F, p); }
         return;
 #else
         // Always use K136 mma136e8 for QKV_E8 (REG:197 vs REG:255, eliminates sWb bias dot on both 8d and 8a)
         if (gatherE8) {
           if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
-          static LF_TLS bool ax=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 2, true, false, true>, ax, LayGGE8::SMEM, p);
+          static LF_TLS bool ax=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 2, true, false, true, false, SEER>, ax, LayGGE8::SMEM, p);
           return;
         }
-        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 2, true>, a, LayGGE8::SMEM, p); }
+        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, true, 2, true, false, false, false, SEER>, a, LayGGE8::SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, false, true, 2, true>, a, LayGGE8::SMEM, p); }
         return;
 #endif
@@ -372,7 +373,7 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         return;
       }
       if (ggK136) {
-        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, true, true, 2>, a, LayGG::K136_SMEM, p); }
+        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, true, true, 2, false, false, false, false, SEER>, a, LayGG::K136_SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, false, true, 2>, a, LayGG::K136_SMEM, p); }
       } else {
         if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, false, true, true, 2>, a, LayGG::AF_O, p); }
@@ -383,7 +384,7 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     if (goE8 || gatherE8) { fprintf(stderr, "tu_launchGoutGin: goE8/gatherE8 requires ggFold && ggHacc\n"); exit(1); }
     if (ggFold && ggHacc) {
       if (ggK136) {
-        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, true>, a, LayGG::K136_SMEM, p); }
+        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, true, false, 2, false, false, false, false, SEER>, a, LayGG::K136_SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, true, false>, a, LayGG::K136_SMEM, p); }
       } else {
         if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, true, false, true>, a, LayGG::SMEM, p); }
@@ -391,7 +392,7 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       }
     } else if (ggFold) {
       if (pk) {
-        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true>, a, LayGG::K136_SMEM, p); }
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true, true, false, 2, false, false, false, false, SEER && !gridbias90::biased<PG>>, a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, false, true>, a, LayGG::SMEM, p); }
       } else {
         if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, PG, true, true, false, false, true>, a, LayGG::K136_SMEM, p); }
@@ -432,6 +433,17 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       static LF_TLS bool a=false; go(goutgGin90K<false, false, PG, false, false, false, false>, a, LayGG::SMEM, p);
     }
   }
+}
+
+template <class PG, class PGE>
+static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
+                      bool goE8, bool gg3wg, bool qkvE8, const PG* pg, const PGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8) {
+#if LF_FL_SP_SEER != 0 && (!defined(LF_FL_SP_PASSES) || LF_FL_SP_PASSES != 0)
+  // An edge launch may pass a null pg.
+  if (!useEdge && pg->seerQ)
+    return launchGoutGinMode<true>(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, pg, pge, grid, stream, usePdl, gatherE8);
+#endif
+  launchGoutGinMode<false>(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, pg, pge, grid, stream, usePdl, gatherE8);
 }
 
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,

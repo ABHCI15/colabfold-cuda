@@ -122,7 +122,9 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
 #ifndef LF_TOUT_R3
 #define LF_TOUT_R3 1
 #endif
-void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
+// Separate instantiations keep each kernel's shared-memory setup flag private.
+template <bool SEER>
+static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
   const int pm = (p.kvPack && p.edgeTiles == 0) ? 2 : (p.edgeTiles == 0 ? 1 : 0);
   const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);
   auto go = [&](auto kern, bool& a, const char* nm) {
@@ -147,39 +149,39 @@ void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool
 #if LF_TOUTGIN_HSUM
       // (the gate's factor as a normal f16 number)
       if (pm == 2 && 32.f * p.e8hg >= 6.2e-5f) {
-        if (prodE8 && useR3) { static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3,GH>"); }
-        else if (prodE8)     { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 2, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,GH>"); }
-        else                 { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, false, 2, true>, a, "tout90::toutGin90K8<3,P2,QE8,GH>"); }
+        if (prodE8 && useR3) { static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3, true, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3,GH>"); }
+        else if (prodE8)     { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 2, true, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,GH>"); }
+        else                 { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, false, 2, true, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8,GH>"); }
         return;
       }
 #endif
       if (useR3 && prodE8 && pm == 2) {
-        static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3>");
+        static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3, false, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3>");
         return;
       }
       if (prodE8) {
-        if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8>"); }
+        if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 2, false, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8,PE8>"); }
         else if (pm == 1) { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 1, false, true, true, false, true>, a, "tout90::toutGin90K8<3,P1,QE8,PE8>"); }
         else              { fprintf(stderr, "toutGin90K: prodE8 requires edgeTiles==0\n"); std::exit(1); }
         return;
       }
-      if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true>, a, "tout90::toutGin90K8<3,P2,QE8>"); }
+      if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, false, 2, false, false, SEER>, a, "tout90::toutGin90K8<3,P2,QE8>"); }
       else if (pm == 1) { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 1, false, true, true>, a, "tout90::toutGin90K8<3,P1,QE8>"); }
       else              { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 0, false, true, true>, a, "tout90::toutGin90K8<3,QE8>"); }
       return;
     }
     if (k136 && lm == 3) {
       if (tgHacc && goE8) {
-        if (pm == 2)      { static LF_TLS bool a = false; goE(toutGin90K<true, true, 3, true, 2, true, true>, a, "tout90::toutGin90K8<3,K136,P2,H,E8>"); }
+        if (pm == 2)      { static LF_TLS bool a = false; goE(toutGin90K<true, true, 3, true, 2, true, true, false, false, false, 2, false, false, SEER>, a, "tout90::toutGin90K8<3,K136,P2,H,E8>"); }
         else if (pm == 1) { static LF_TLS bool a = false; goE(toutGin90K<true, true, 3, true, 1, true, true>, a, "tout90::toutGin90K8<3,K136,P1,H,E8>"); }
         else              { static LF_TLS bool a = false; goE(toutGin90K<true, true, 3, true, 0, true, true>, a, "tout90::toutGin90K8<3,K136,H,E8>"); }
       } else if (tgHacc) {
-        if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 2, true>, a, "tout90::toutGin90K8<3,K136,P2,H>"); }
+        if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 2, true, false, false, false, false, 2, false, false, SEER>, a, "tout90::toutGin90K8<3,K136,P2,H>"); }
         else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 1, true>, a, "tout90::toutGin90K8<3,K136,P1,H>"); }
         else              { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 0, true>, a, "tout90::toutGin90K8<3,K136,H>"); }
       } else {
         if (goE8) { fprintf(stderr, "toutGin90K: goE8 packed without tgHacc\n"); std::exit(1); }
-        if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 2>, a, "tout90::toutGin90K8<3,K136,P2>"); }
+        if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 2, false, false, false, false, false, 2, false, false, SEER>, a, "tout90::toutGin90K8<3,K136,P2>"); }
         else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 1>, a, "tout90::toutGin90K8<3,K136,P1>"); }
         else              { static LF_TLS bool a = false; go(toutGin90K<true, true, 3, true, 0>, a, "tout90::toutGin90K8<3,K136>"); }
       }
@@ -243,6 +245,13 @@ void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool
       static LF_TLS bool a = false; go(toutGin90K<false, false, 0>, a, "tout90::toutGin90K16<0>");
     }
   }
+}
+
+void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
+#if LF_FL_SP_SEER != 0 && (!defined(LF_FL_SP_PASSES) || LF_FL_SP_PASSES != 0)
+  if (p.seerQ) return launchToutGinImpl<true>(k8q8, tgHacc, lm, k136, goE8, qkvE8, p, grid, stream, usePdl, prodE8);
+#endif
+  launchToutGinImpl<false>(k8q8, tgHacc, lm, k136, goE8, qkvE8, p, grid, stream, usePdl, prodE8);
 }
 
 void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8) {

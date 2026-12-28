@@ -1003,10 +1003,11 @@ __device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
 #ifndef LF_TOUTGIN_HSUM
 #define LF_TOUTGIN_HSUM 0
 #endif
-template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false, bool RF3_TRIM = false>
+template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false, bool RF3_TRIM = false, bool SEER = false>
 __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
+  static_assert(!SEER || (K8 && Q8 && PACK_M == 2), "SEER requires packed 8-bit rows");
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutGin90K R=3 requires PROD_E8");
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
   static_assert(!QKV_E8 || (GO_E8 && K8 && Q8 && LM == 3 && !HACC && K136), "toutGin90K QKV_E8 constraints");
@@ -1791,7 +1792,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
 #if LF_FL_SP_SEER != 0
-            if (p.seerK && !isEdge) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+            if constexpr (SEER) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
 #endif
             return;
           }
@@ -1859,7 +1860,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
 #if LF_FL_SP_SEER != 0
-        if (blk == 0 && p.seerQ && !isEdge) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+        if constexpr (SEER) {
+          if (blk == 0) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+        }
 #endif
         return;
       }
@@ -2526,9 +2529,13 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       fl90::KV16_BUF = buf; fl90::KV16_L = L; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
     }
   }
+  static const int tgK136Env = -1;
+  const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
 #if LF_FL_SP_SEER != 0
   fl90::SEER_READY = false;
-  if (fl90::SPARSE_PASS && FUSE_GIN.sparseOk && lfmath::allowApprox() &&
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
+  // Only the packed TU launches write both pieces of metadata.
+  if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
       p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
@@ -2539,13 +2546,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     fl90::SEER_READY = true;
   }
 #endif
+#endif
   { static const int pf = 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   { static const int ef = -1;
     p.edgeFirst = ef >= 0 ? (ef != 0) : (sms == 114 && L >= 257 && L <= 272); }
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
-  static const int tgK136Env = -1;
-  const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);

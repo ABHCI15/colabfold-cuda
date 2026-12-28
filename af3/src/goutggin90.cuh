@@ -296,7 +296,7 @@ __device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
   return __hblt2(__habs2(h), lim) ? r : u;
 }
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false, bool SEER = false>
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
@@ -309,6 +309,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   using namespace tr90;
   using L = LayGG_<RW>;
   constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
+  static_assert(!SEER || (K8 && Q8 && PACKED && !EDGE), "SEER requires packed 8-bit columns");
   constexpr bool BIASED = gridbias90::biased<PT>;
   static_assert(!QKV_E8 || !EDGE || (RW == 3 && !X_E8), "goutgGin90K QKV_E8 edge requires 3-WG FP16 X");
   constexpr bool SEP_X = QKV_E8 && (RW == 3);
@@ -1571,8 +1572,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
 #if LF_FL_SP_SEER != 0
-            if constexpr (!EDGE) {
-              if (p.seerK && p.tt) seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+            if constexpr (SEER) {
+              seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
             }
 #endif
             return;
@@ -1655,8 +1656,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
 #if LF_FL_SP_SEER != 0
-        if constexpr (!EDGE) {
-          if (blk == 0 && p.seerQ && p.tt) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+        if constexpr (SEER) {
+          if (blk == 0) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
         }
 #endif
         return;
@@ -2447,7 +2448,16 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   }
 #if LF_FL_SP_SEER != 0
   fl90::SEER_READY = false;
-  if (fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
+#endif
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
+  static const int ggK136Env2 = -1;
+  const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
+  static const int gg3wgEnv = 0;
+  const bool gg3wg = goE8 && !qkvE8 && ggHacc && (gg3wgEnv > 0);
+#if LF_FL_SP_SEER != 0
+  // Folded sparse columns take K136. A biased column may also pack explicit LN.
+  if (!gg3wg && (ggK136_2 || (!ggFold && biased)) &&
+      fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       n >= LF_FL_SP_MIN_N && n <= seer::MAX_N && p.tt && p.kvPack != nullptr &&
       k8 && q8 && p.v8t) {
@@ -2458,11 +2468,6 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     fl90::SEER_READY = true;
   }
 #endif
-#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-  static const int ggK136Env2 = -1;
-  const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
-  static const int gg3wgEnv = 0;
-  const bool gg3wg = goE8 && !qkvE8 && ggHacc && (gg3wgEnv > 0);
   const unsigned grid = (unsigned)std::min((p.tiles + (gg3wg ? 3 : LayGG::RW) - 1) / (gg3wg ? 3 : LayGG::RW), sms);
   if (go.gatherE8 && !(k8 && q8 && goE8 && ggFold && (ggHacc || ggE8F32) && qkvE8 && p.kvPack != nullptr) &&
       !(LF_O16_BYTES && !k8 && !q8 && wantColKv16Pack && ggFold && ggHacc && ggK136_2 && !biased && p.kvPack != nullptr)) {
