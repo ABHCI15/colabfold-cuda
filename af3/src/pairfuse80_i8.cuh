@@ -13,12 +13,14 @@
 // NaN/Inf propagation in every weight packer and dynamic quantizer (zero vs non-finite separated),
 // branchless 2-op FP16-max inline exact-FP32 fixup (0 B spills), CTA-uniform overflow guard in
 // goutTrans80I8K (0 B spills), 0 B stack/spills across sm_75..sm_120a, CUDA-Graph safe,
-// free-memory-independent upfront Option-A preparation with single contiguous heldPool() slabs,
-// peak-VRAM evict-before-alloc replacement, and job-level lfFailJob() OOM handling (--serve safe).
+// free-memory-independent upfront Option-A preparation with single contiguous wide_ada_slab::HeldSlab
+// slabs (tracked in MODEL_SLAB_HELD_BYTES), peak-VRAM evict-before-alloc replacement, and clean
+// decline fallback to 16-bit pairfuse80 on OOM (--serve safe).
 // On for OpenBind-0, Boltz-2 and RosettaFold3 since FoldBench passed them on an A100 (--fp8, seeds 42 and 43);
 // --define=LF_PAIRFUSE80_I8=0: off. MODEL_ON is set as a model loads.
-// LF_PAIRFUSE80_I8_ALL 1 or per-kernel switches LF_PAIRFUSE80_I8_{TIN,GIN,GOUT_GIN} /
-// LF_PAIRFUSE80_I8_{TOUTTIN,TOUTGIN,GOUTGIN,TRANS_HEADS,TRANS_V2} opt in the V2 M=128 bridges & TRANS_HEADS (default off).
+// LF_PAIRFUSE80_I8_ALL 1, LF_PAIRFUSE80_I8_BRIDGES 1, or per-kernel switches
+// LF_PAIRFUSE80_I8_{TIN,GIN,GOUT_GIN} / LF_PAIRFUSE80_I8_{TOUTTIN,TOUTGIN,GOUTGIN,TRANS_HEADS,TRANS_V2,TRANS_M128}
+// opt in the V2 M=128 bridges, TRANS_HEADS, and M=128 goutTrans80I8M128K (default off).
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -53,14 +55,17 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_ALL
 #define LF_PAIRFUSE80_I8_ALL 0
 #endif
+#ifndef LF_PAIRFUSE80_I8_BRIDGES
+#define LF_PAIRFUSE80_I8_BRIDGES 0
+#endif
 #ifndef LF_PAIRFUSE80_I8_TOUTTIN
-#define LF_PAIRFUSE80_I8_TOUTTIN 0
+#define LF_PAIRFUSE80_I8_TOUTTIN LF_PAIRFUSE80_I8_BRIDGES
 #endif
 #ifndef LF_PAIRFUSE80_I8_TOUTGIN
-#define LF_PAIRFUSE80_I8_TOUTGIN 0
+#define LF_PAIRFUSE80_I8_TOUTGIN LF_PAIRFUSE80_I8_BRIDGES
 #endif
 #ifndef LF_PAIRFUSE80_I8_GOUTGIN
-#define LF_PAIRFUSE80_I8_GOUTGIN 0
+#define LF_PAIRFUSE80_I8_GOUTGIN LF_PAIRFUSE80_I8_BRIDGES
 #endif
 #ifndef LF_PAIRFUSE80_I8_TIN
 #define LF_PAIRFUSE80_I8_TIN (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TOUTTIN)
@@ -80,8 +85,11 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_TRANS_V2
 #define LF_PAIRFUSE80_I8_TRANS_V2 LF_PAIRFUSE80_I8_ALL
 #endif
-#define LF_PAIRFUSE80_I8_V2_ANY (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TOUTTIN || LF_PAIRFUSE80_I8_TOUTGIN || LF_PAIRFUSE80_I8_GOUTGIN || LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2)
-#define LF_PAIRFUSE80_I8_TRANS_ON ((LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2) && LF_PAIRFUSE80_I8_TRANS)
+#ifndef LF_PAIRFUSE80_I8_TRANS_M128
+#define LF_PAIRFUSE80_I8_TRANS_M128 0
+#endif
+#define LF_PAIRFUSE80_I8_V2_ANY (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_TOUTTIN || LF_PAIRFUSE80_I8_TOUTGIN || LF_PAIRFUSE80_I8_GOUTGIN || LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
+#define LF_PAIRFUSE80_I8_TRANS_ON ((LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128) && LF_PAIRFUSE80_I8_TRANS)
 #define LF_PAIRFUSE80_I8_ANY (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_V2_ANY)
 #ifndef LN_VEC16
 #define LN_VEC16 1
@@ -100,6 +108,7 @@ constexpr float PF8_LOG2E = 1.4426950408889634074f;
 [[maybe_unused]] constexpr size_t SMEM_TOUT_GIN_I8   = 35840; // max(128*136*2 + 1024 = 35840, 2*8192 = 16384) = 35.0 KB
 [[maybe_unused]] constexpr size_t SMEM_GOUT_GIN_I8   = 16384; // 2 * 8192 (0 Gs SMEM) = 16.0 KB
 [[maybe_unused]] constexpr size_t SMEM_GOUT_TRANS_I8 = 42240; // 16384 Zmid + 3 * 8448 ring + 512 invW2 = 41.25 KB (<= 48 KB)
+[[maybe_unused]] constexpr size_t SMEM_GOUT_TRANS_I8_M128 = 46336; // 3 * 8448 ring + 512 invW2 + 16384 hSm + 4096 acc15 = 45.25 KB (<= 48 KB, 2 CTAs/SM on sm_80 & sm_86)
 
 constexpr uint32_t TR_STG_BYTES = 64u * 128u + 64u * 4u; // 8,448 B per transition stage
 
@@ -214,6 +223,18 @@ __device__ __forceinline__ float pf8_rcp(float x) {
   float r;
   asm("rcp.rn.f32 %0, %1;" : "=f"(r) : "f"(x));
   return r;
+}
+
+// Single-instruction approximate reciprocal (MUFU.RCP, < 2^-23 rel err vs 7-bit int8)
+// avoiding ptxas's 14-instruction CALL.REL Newton-Raphson rcp.rn helper in opt-in V2 kernels.
+__device__ __forceinline__ float pf8_rcpFast(float x) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float pf8_magicF(int n) {
+  return __uint_as_float((uint32_t)n + 0x4B400000u);
 }
 
 __device__ __forceinline__ float pf8_siluHalf(float ha) {
@@ -703,6 +724,86 @@ __device__ __forceinline__ void pf8_lnQuantZNew(
   }
 }
 
+__device__ __forceinline__ void pf8_lnQuantZNewFast(
+    const uint32_t (&zNew)[2][16], const float (&sumZ)[2], uint32_t liveMask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+    int tig, uint32_t (&xa)[4][4], float (&xInv)[2]) {
+  const bool l0 = (liveMask & 1u) != 0u, l1 = (liveMask & 2u) != 0u;
+  float s0 = sumZ[0], s1 = sumZ[1];
+  s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
+  s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
+  const float mean0 = s0 * (1.f / 128.f), mean1 = s1 * (1.f / 128.f);
+  float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    const float2 v0 = pf8_bf2f(zNew[0][k]);
+    const float2 v1 = pf8_bf2f(zNew[1][k]);
+    const float d0x = v0.x - mean0, d0y = v0.y - mean0;
+    const float d1x = v1.x - mean1, d1y = v1.y - mean1;
+    q0 += d0x * d0x + d0y * d0y;
+    q1 += d1x * d1x + d1y * d1y;
+  }
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  const float inv0 = rsqrtf(q0 * (1.f / 128.f) + 1e-5f);
+  const float inv1 = rsqrtf(q1 * (1.f / 128.f) + 1e-5f);
+
+  uint32_t uMax0 = 0u, uMax1 = 0u;
+#pragma unroll
+  for (int nC = 0; nC < 4; ++nC) {
+    const int cBase = nC * 32 + tig * 8;
+    const float4 sc0 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase));
+    const float4 sc1 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase + 4));
+    const float4 of0 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase));
+    const float4 of1 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase + 4));
+    const float2 v00 = pf8_bf2f(zNew[0][nC * 4 + 0]), v01 = pf8_bf2f(zNew[0][nC * 4 + 1]);
+    const float2 v02 = pf8_bf2f(zNew[0][nC * 4 + 2]), v03 = pf8_bf2f(zNew[0][nC * 4 + 3]);
+    const float2 v10 = pf8_bf2f(zNew[1][nC * 4 + 0]), v11 = pf8_bf2f(zNew[1][nC * 4 + 1]);
+    const float2 v12 = pf8_bf2f(zNew[1][nC * 4 + 2]), v13 = pf8_bf2f(zNew[1][nC * 4 + 3]);
+    if (l0) {
+      uMax0 = max(uMax0, max(pf8_absBits((v00.x - mean0) * inv0 * sc0.x + of0.x), pf8_absBits((v00.y - mean0) * inv0 * sc0.y + of0.y)));
+      uMax0 = max(uMax0, max(pf8_absBits((v01.x - mean0) * inv0 * sc0.z + of0.z), pf8_absBits((v01.y - mean0) * inv0 * sc0.w + of0.w)));
+      uMax0 = max(uMax0, max(pf8_absBits((v02.x - mean0) * inv0 * sc1.x + of1.x), pf8_absBits((v02.y - mean0) * inv0 * sc1.y + of1.y)));
+      uMax0 = max(uMax0, max(pf8_absBits((v03.x - mean0) * inv0 * sc1.z + of1.z), pf8_absBits((v03.y - mean0) * inv0 * sc1.w + of1.w)));
+    }
+    if (l1) {
+      uMax1 = max(uMax1, max(pf8_absBits((v10.x - mean1) * inv1 * sc0.x + of0.x), pf8_absBits((v10.y - mean1) * inv1 * sc0.y + of0.y)));
+      uMax1 = max(uMax1, max(pf8_absBits((v11.x - mean1) * inv1 * sc0.z + of0.z), pf8_absBits((v11.y - mean1) * inv1 * sc0.w + of0.w)));
+      uMax1 = max(uMax1, max(pf8_absBits((v12.x - mean1) * inv1 * sc1.x + of1.x), pf8_absBits((v12.y - mean1) * inv1 * sc1.y + of1.y)));
+      uMax1 = max(uMax1, max(pf8_absBits((v13.x - mean1) * inv1 * sc1.z + of1.z), pf8_absBits((v13.y - mean1) * inv1 * sc1.w + of1.w)));
+    }
+  }
+  uMax0 = pf8_quadMaxBits(uMax0);
+  uMax1 = pf8_quadMaxBits(uMax1);
+  const float mx0 = __uint_as_float(uMax0), mx1 = __uint_as_float(uMax1);
+  const bool ok0 = l0 && (uMax0 > 0x0d800000u && uMax0 < 0x7f800000u);
+  const bool ok1 = l1 && (uMax1 > 0x0d800000u && uMax1 < 0x7f800000u);
+  const float qs0 = ok0 ? (126.99f * pf8_rcpFast(mx0)) : 0.f;
+  const float qs1 = ok1 ? (126.99f * pf8_rcpFast(mx1)) : 0.f;
+  xInv[0] = !l0 ? 0.f : (uMax0 >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok0 ? mx0 * (1.f / 126.99f) : 0.f));
+  xInv[1] = !l1 ? 0.f : (uMax1 >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok1 ? mx1 * (1.f / 126.99f) : 0.f));
+#pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+    const int cBase = ks * 32 + tig * 8;
+    const float4 sc0 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase));
+    const float4 sc1 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase + 4));
+    const float4 of0 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase));
+    const float4 of1 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase + 4));
+    const float2 v00 = pf8_bf2f(zNew[0][ks * 4 + 0]), v01 = pf8_bf2f(zNew[0][ks * 4 + 1]);
+    const float2 v02 = pf8_bf2f(zNew[0][ks * 4 + 2]), v03 = pf8_bf2f(zNew[0][ks * 4 + 3]);
+    const float2 v10 = pf8_bf2f(zNew[1][ks * 4 + 0]), v11 = pf8_bf2f(zNew[1][ks * 4 + 1]);
+    const float2 v12 = pf8_bf2f(zNew[1][ks * 4 + 2]), v13 = pf8_bf2f(zNew[1][ks * 4 + 3]);
+    xa[ks][0] = ok0 ? pf8_packS8x4((v00.x - mean0) * inv0 * sc0.x + of0.x, (v00.y - mean0) * inv0 * sc0.y + of0.y,
+                                   (v01.x - mean0) * inv0 * sc0.z + of0.z, (v01.y - mean0) * inv0 * sc0.w + of0.w, qs0) : 0u;
+    xa[ks][1] = ok1 ? pf8_packS8x4((v10.x - mean1) * inv1 * sc0.x + of0.x, (v10.y - mean1) * inv1 * sc0.y + of0.y,
+                                   (v11.x - mean1) * inv1 * sc0.z + of0.z, (v11.y - mean1) * inv1 * sc0.w + of0.w, qs1) : 0u;
+    xa[ks][2] = ok0 ? pf8_packS8x4((v02.x - mean0) * inv0 * sc1.x + of1.x, (v02.y - mean0) * inv0 * sc1.y + of1.y,
+                                   (v03.x - mean0) * inv0 * sc1.z + of1.z, (v03.y - mean0) * inv0 * sc1.w + of1.w, qs0) : 0u;
+    xa[ks][3] = ok1 ? pf8_packS8x4((v12.x - mean1) * inv1 * sc1.x + of1.x, (v12.y - mean1) * inv1 * sc1.y + of1.y,
+                                   (v13.x - mean1) * inv1 * sc1.z + of1.z, (v13.y - mean1) * inv1 * sc1.w + of1.w, qs1) : 0u;
+  }
+}
+
 // Cold inline exact-FP32 fixup for GridIn (row or col) when FP16-max overshoot or NaN occurs.
 __device__ __forceinline__ void pf8_fixupGinWarp(
     const __nv_bfloat16* __restrict__ pair,
@@ -973,11 +1074,11 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
   const float mxA = __uint_as_float(uMaxA), mxB = __uint_as_float(uMaxB);
   const bool okA = (uMaxA > 0x0d800000u && uMaxA < 0x7f800000u);
   const bool okB = (uMaxB > 0x0d800000u && uMaxB < 0x7f800000u);
-  const float qsA = okA ? (126.999f * pf8_rcp(mxA)) : 0.f;
-  const float qsB = okB ? (126.999f * pf8_rcp(mxB)) : 0.f;
+  const float qsA = okA ? (126.99f * pf8_rcpFast(mxA)) : 0.f;
+  const float qsB = okB ? (126.99f * pf8_rcpFast(mxB)) : 0.f;
   float xInv[2] = {
-    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.999f) : 0.f),
-    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.999f) : 0.f)
+    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f),
+    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f)
   };
   uint32_t xa[4][4];
 #pragma unroll
@@ -1298,11 +1399,11 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
   const float mxA = __uint_as_float(uMaxA), mxB = __uint_as_float(uMaxB);
   const bool okA = (uMaxA > 0x0d800000u && uMaxA < 0x7f800000u);
   const bool okB = (uMaxB > 0x0d800000u && uMaxB < 0x7f800000u);
-  const float qsA = okA ? (126.999f * pf8_rcp(mxA)) : 0.f;
-  const float qsB = okB ? (126.999f * pf8_rcp(mxB)) : 0.f;
+  const float qsA = okA ? (126.99f * pf8_rcpFast(mxA)) : 0.f;
+  const float qsB = okB ? (126.99f * pf8_rcpFast(mxB)) : 0.f;
   float xInv[2] = {
-    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.999f) : 0.f),
-    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.999f) : 0.f)
+    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f),
+    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f)
   };
   uint32_t xa[4][4];
 #pragma unroll
@@ -1366,15 +1467,20 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
     else         { pf8_cpWait<0>(); __syncthreads(); issue64(wGinPack, 0); }
 
     const uint32_t wBase = sb + (uint32_t)hh * ST_64 + bSwL;
-    int acc[8][4] = {};
+    int acc[8][4];
     uint32_t fb[4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
 #pragma unroll
       for (int n2 = 0; n2 < 4; ++n2) {
         pf8_ldsm4(fb, wBase + (uint32_t)(ks * 2048 + n2 * 512));
-        pf8_mmaS8(acc[2 * n2],     xa[ks], fb[0], fb[1]);
-        pf8_mmaS8(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+        if (ks == 0) {
+          pf8_mmaS8_0(acc[2 * n2],     xa[0], fb[0], fb[1]);
+          pf8_mmaS8_0(acc[2 * n2 + 1], xa[0], fb[2], fb[3]);
+        } else {
+          pf8_mmaS8(acc[2 * n2],     xa[ks], fb[0], fb[1]);
+          pf8_mmaS8(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+        }
       }
     }
 #pragma unroll
@@ -1411,7 +1517,7 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
     }
   }
 
-  pf8_lnQuantZNew(zNew, sumZ, live, gLnScale, gLnOffset, tig, xa, xInv);
+  pf8_lnQuantZNewFast(zNew, sumZ, (live[0] ? 1u : 0u) | (live[1] ? 2u : 0u), gLnScale, gLnOffset, tig, xa, xInv);
 
   const float* wQSc = reinterpret_cast<const float*>(wGinPack + 65536 + 2048);
   const float* wBSc = wQSc + NQ;
@@ -1429,15 +1535,20 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
       pf8_cpCommit();
     }
     const uint32_t wBase = sb + (uint32_t)st * ST_64 + bSwL;
-    int acc[8][4] = {};
+    int acc[8][4];
     uint32_t f[4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
 #pragma unroll
       for (int n2 = 0; n2 < 4; ++n2) {
         pf8_ldsm4(f, wBase + (uint32_t)(ks * 2048 + n2 * 512));
-        pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
-        pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        if (ks == 0) {
+          pf8_mmaS8_0(acc[2 * n2],     xa[0], f[0], f[1]);
+          pf8_mmaS8_0(acc[2 * n2 + 1], xa[0], f[2], f[3]);
+        } else {
+          pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
+          pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        }
       }
     }
     if (anyLive) {
@@ -1604,11 +1715,11 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
   const float mx0 = __uint_as_float(uMax[0]), mx1 = __uint_as_float(uMax[1]);
   const bool ok0 = live[0] && (uMax[0] > 0x0d800000u && uMax[0] < 0x7f800000u);
   const bool ok1 = live[1] && (uMax[1] > 0x0d800000u && uMax[1] < 0x7f800000u);
-  const float qs0 = ok0 ? (126.999f * pf8_rcp(mx0)) : 0.f;
-  const float qs1 = ok1 ? (126.999f * pf8_rcp(mx1)) : 0.f;
+  const float qs0 = ok0 ? (126.99f * pf8_rcpFast(mx0)) : 0.f;
+  const float qs1 = ok1 ? (126.99f * pf8_rcpFast(mx1)) : 0.f;
   float xInv[2] = {
-    !live[0] ? 0.f : (uMax[0] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok0 ? mx0 * (1.f / 126.999f) : 0.f)),
-    !live[1] ? 0.f : (uMax[1] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok1 ? mx1 * (1.f / 126.999f) : 0.f))
+    !live[0] ? 0.f : (uMax[0] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok0 ? mx0 * (1.f / 126.99f) : 0.f)),
+    !live[1] ? 0.f : (uMax[1] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok1 ? mx1 * (1.f / 126.99f) : 0.f))
   };
   uint32_t xa[4][4];
 #pragma unroll
@@ -1649,15 +1760,20 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
     else         { pf8_cpWait<0>(); __syncthreads(); issue64(wGinPack, 0); }
 
     const uint32_t wBase = sb + (uint32_t)hh * ST_64 + bSwL;
-    int acc[8][4] = {};
+    int acc[8][4];
     uint32_t f[4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
 #pragma unroll
       for (int n2 = 0; n2 < 4; ++n2) {
         pf8_ldsm4(f, wBase + (uint32_t)(ks * 2048 + n2 * 512));
-        pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
-        pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        if (ks == 0) {
+          pf8_mmaS8_0(acc[2 * n2],     xa[0], f[0], f[1]);
+          pf8_mmaS8_0(acc[2 * n2 + 1], xa[0], f[2], f[3]);
+        } else {
+          pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
+          pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        }
       }
     }
 #pragma unroll
@@ -1697,7 +1813,7 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
     }
   }
 
-  pf8_lnQuantZNew(zNew, sumZ, live, gLnScale, gLnOffset, tig, xa, xInv);
+  pf8_lnQuantZNewFast(zNew, sumZ, (live[0] ? 1u : 0u) | (live[1] ? 2u : 0u), gLnScale, gLnOffset, tig, xa, xInv);
 
   const float* wQSc = reinterpret_cast<const float*>(wGinPack + 65536 + 2048);
   const float* wBSc = wQSc + NQ;
@@ -1715,15 +1831,20 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
       pf8_cpCommit();
     }
     const uint32_t wBase = sb + (uint32_t)st * ST_64 + bSwL;
-    int acc[8][4] = {};
+    int acc[8][4];
     uint32_t f[4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
 #pragma unroll
       for (int n2 = 0; n2 < 4; ++n2) {
         pf8_ldsm4(f, wBase + (uint32_t)(ks * 2048 + n2 * 512));
-        pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
-        pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        if (ks == 0) {
+          pf8_mmaS8_0(acc[2 * n2],     xa[0], f[0], f[1]);
+          pf8_mmaS8_0(acc[2 * n2 + 1], xa[0], f[2], f[3]);
+        } else {
+          pf8_mmaS8(acc[2 * n2],     xa[ks], f[0], f[1]);
+          pf8_mmaS8(acc[2 * n2 + 1], xa[ks], f[2], f[3]);
+        }
       }
     }
     if (anyLive) {
@@ -2381,6 +2502,488 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 }
 
 // -----------------------------------------------------------------------------
+// Kernel 4b: goutTrans80I8M128K<NH> — Opt-in M=128 (16x8 2D Tile) GridCol Out +
+//   PairTransition (SwiGLU) [+ optional NH=16 #549 TRANS_HEADS epilogue], C=128.
+//   256t (8w), 45.25 KB SMEM (<= 48 KB -> 2 CTAs/SM = 16 warps/SM on sm_80 & sm_86),
+//   128 regs, 0 B stack/spills, 0.5x L2 weight traffic vs M=64, single-op pf8_rcpFast
+//   (zero hot-path CALL.REL), Zmid-free Phase-1 pair write + L2-resident epilogue reload,
+//   conflict-free 4 KB acc[15] SMEM stash. Guarded by LF_PAIRFUSE80_I8_TRANS_M128=0.
+// -----------------------------------------------------------------------------
+template <int NH = 0>
+__global__ void __launch_bounds__(256, 2)
+goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict__ wOutPack, const float* __restrict__ ob,
+                   float* __restrict__ pair,
+                   const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                   const uint8_t* __restrict__ wTrPack, const half* __restrict__ W1Raw, const half* __restrict__ W2Raw,
+                   int n, size_t r0Chunk, size_t rowsChunk, int I,
+                   const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
+                   const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+  static_assert(NH == 0 || NH == 16, "goutTrans80I8M128K supports NH=0 or NH=16");
+  constexpr int C = 128;
+  constexpr uint32_t ST_OUT    = 8192u;
+  constexpr uint32_t RING_OFF  = 0u;
+  constexpr uint32_t INVW2_OFF = 3u * TR_STG_BYTES;       // 25,344 B
+  constexpr uint32_t H_OFF     = INVW2_OFF + 512u;        // 25,856 B (+16,384 B = 42,240 B)
+  constexpr uint32_t ACC_OFF   = H_OFF + 16384u;          // 42,240 B (+4,096 B = 46,336 B = 45.25 KB)
+  extern __shared__ __align__(16) unsigned char smem[];
+  const uint32_t sb = pf8_sm(smem);
+  const int tid = (int)threadIdx.x;
+  const unsigned nu = (unsigned)n;
+
+  auto idxOf = [&](int r, size_t& gIdx, size_t& pIdx) -> bool {
+    const size_t rl = (size_t)blockIdx.y * 16 + (unsigned)(r >> 3);
+    const unsigned j = blockIdx.x * 8u + (unsigned)(r & 7);
+    if (rl >= rowsChunk || j >= nu) { gIdx = 0; pIdx = 0; return false; }
+    gIdx = rl * nu + j;
+    pIdx = (size_t)j * nu + (r0Chunk + rl);
+    return true;
+  };
+  auto issueOut = [&](int hh) {
+    const uint32_t dst = sb + RING_OFF + (uint32_t)hh * ST_OUT;
+    const uint8_t* src = wOutPack + (size_t)hh * ST_OUT;
+    const uint32_t off = (uint32_t)tid * 16u;
+    pf8_cp16(dst + off, src + off, true);
+    pf8_cp16(dst + 4096u + off, src + 4096u + off, true);
+    pf8_cpCommit();
+  };
+
+  issueOut(0);
+  issueOut(1);
+  if (tid < 32) {
+    pf8_cp16(sb + INVW2_OFF + (uint32_t)tid * 16u,
+             wTrPack + (size_t)(I >> 6) * 3u * TR_STG_BYTES + (size_t)tid * 16u, true);
+  }
+  pf8_cpCommit();
+
+  uint32_t xa[4][4];
+  float xInv[2];
+  {
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      size_t gi, pi;
+      const bool lv = idxOf(warp * 16 + g + 8 * h, gi, pi);
+      uint4 gv[4];
+      uint32_t uM = 0u;
+      if (lv) {
+        const half* gp = gathered + gi * C + tig * 8;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          gv[ks] = *reinterpret_cast<const uint4*>(gp + ks * 32);
+          const uint32_t w[4] = { gv[ks].x, gv[ks].y, gv[ks].z, gv[ks].w };
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w[s]));
+            uM = max(uM, max(pf8_absBits(f.x), pf8_absBits(f.y)));
+          }
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) gv[ks] = make_uint4(0, 0, 0, 0);
+      }
+      uM = pf8_quadMaxBits(uM);
+      const float mx = __uint_as_float(uM);
+      const bool ok = lv && (uM > 0x0d800000u && uM < 0x7f800000u);
+      const float qs = ok ? (126.99f * pf8_rcpFast(mx)) : 0.f;
+      xInv[h] = !lv ? 0.f : (uM >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok ? mx * (1.f / 126.99f) : 0.f));
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&gv[ks].x));
+        const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&gv[ks].y));
+        const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&gv[ks].z));
+        const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&gv[ks].w));
+        xa[ks][h]     = ok ? pf8_packS8x4(a0.x, a0.y, a1.x, a1.y, qs) : 0u;
+        xa[ks][h + 2] = ok ? pf8_packS8x4(a2.x, a2.y, a3.x, a3.y, qs) : 0u;
+      }
+    }
+
+    const float* wOutSc = reinterpret_cast<const float*>(wOutPack + 16384);
+    const int bRowL = (lane & 7) + ((lane >> 4) << 3), bC16L = (lane >> 3) & 1;
+    const uint32_t bSwL = (uint32_t)pf8_sw32(bRowL, bC16L);
+
+    uint32_t zReg[2][16];
+    float sumZ[2] = { 0.f, 0.f };
+
+    pf8_cpWait<0>();
+    __syncthreads();
+
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const uint32_t wBase = sb + RING_OFF + (uint32_t)hh * ST_OUT + bSwL;
+      int acc1[8][4];
+      uint32_t f[4];
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+        for (int n2 = 0; n2 < 4; ++n2) {
+          pf8_ldsm4(f, wBase + (uint32_t)(ks * 2048 + n2 * 512));
+          if (ks == 0) {
+            pf8_mmaS8_0(acc1[2 * n2],     xa[0], f[0], f[1]);
+            pf8_mmaS8_0(acc1[2 * n2 + 1], xa[0], f[2], f[3]);
+          } else {
+            pf8_mmaS8(acc1[2 * n2],     xa[ks], f[0], f[1]);
+            pf8_mmaS8(acc1[2 * n2 + 1], xa[ks], f[2], f[3]);
+          }
+        }
+      }
+#pragma unroll
+      for (int h4 = 0; h4 < 2; ++h4) {
+        const int cBase = hh * 64 + h4 * 32 + tig * 8;
+        const float4 ws0 = __ldg(reinterpret_cast<const float4*>(wOutSc + cBase));
+        const float4 ws1 = __ldg(reinterpret_cast<const float4*>(wOutSc + cBase + 4));
+        const float ws[8] = { ws0.x, ws0.y, ws0.z, ws0.w, ws1.x, ws1.y, ws1.z, ws1.w };
+        float obv[8] = {};
+        if (ob) {
+          const float4 b0 = __ldg(reinterpret_cast<const float4*>(ob + cBase));
+          const float4 b1 = __ldg(reinterpret_cast<const float4*>(ob + cBase + 4));
+          obv[0] = b0.x; obv[1] = b0.y; obv[2] = b0.z; obv[3] = b0.w;
+          obv[4] = b1.x; obv[5] = b1.y; obv[6] = b1.z; obv[7] = b1.w;
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          size_t gi, pi;
+          if (!idxOf(warp * 16 + g + 8 * h, gi, pi)) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) zReg[h][(hh * 2 + h4) * 4 + s] = 0u;
+            continue;
+          }
+          const uint4 pw = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + pi * C + cBase);
+          const uint32_t ps[4] = { pw.x, pw.y, pw.z, pw.w };
+          uint32_t o[4];
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 v = pf8_bf2f(ps[s]);
+            const float ox = pf8_i2f(acc1[h4 * 4 + s][2 * h])     * (xInv[h] * ws[2 * s])     + obv[2 * s];
+            const float oy = pf8_i2f(acc1[h4 * 4 + s][2 * h + 1]) * (xInv[h] * ws[2 * s + 1]) + obv[2 * s + 1];
+            o[s] = pf8_packBf2(v.x + ox, v.y + oy);
+            zReg[h][(hh * 2 + h4) * 4 + s] = o[s];
+            const float2 zf = pf8_bf2f(o[s]);
+            sumZ[h] += zf.x + zf.y;
+          }
+          *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(pair) + pi * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+      }
+    }
+    __syncthreads();
+
+    size_t g0, g1, p0, p1;
+    const uint32_t liveMask = (idxOf(warp * 16 + g, g0, p0) ? 1u : 0u) |
+                              (idxOf(warp * 16 + g + 8, g1, p1) ? 2u : 0u);
+    pf8_lnQuantZNewFast(zReg, sumZ, liveMask, lnScale, lnOffset, tig, xa, xInv);
+  }
+
+  const bool needSafe = __syncthreads_or(!(xInv[0] < 1024.f) || !(xInv[1] < 1024.f));
+  if (needSafe) {
+    __nv_bfloat16* Zmid = reinterpret_cast<__nv_bfloat16*>(smem);
+    const int sWarp = tid >> 5, sLane = tid & 31, sG = sLane >> 2, sTig = sLane & 3;
+    size_t g0, g1, p0, p1;
+    const bool l0 = idxOf(sWarp * 16 + sG, g0, p0);
+    const bool l1 = idxOf(sWarp * 16 + sG + 8, g1, p1);
+#pragma unroll
+    for (int nC = 0; nC < 4; ++nC) {
+      const int cBase = nC * 32 + sTig * 8;
+      *reinterpret_cast<uint4*>(Zmid + pf8_sw128(sWarp * 16 + sG, cBase)) =
+          l0 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p0 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(Zmid + pf8_sw128(sWarp * 16 + sG + 8, cBase)) =
+          l1 ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + p1 * C + cBase) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    pf8_fixupTransWarp<NH>(Zmid, lnScale, lnOffset, W1Raw, W2Raw,
+                           reinterpret_cast<__nv_bfloat16*>(pair), p0, p1, l0, l1, sWarp, sLane, I,
+                           hScale, hOffset, Wh, hOut, n);
+    return;
+  }
+
+  const int chunks = I >> 6;
+  const uint8_t* wTrCur = wTrPack + (size_t)tid * 16u;
+  auto issueNextTr = [&](int ringSlot) {
+    const uint32_t dst = sb + RING_OFF + (uint32_t)ringSlot * TR_STG_BYTES + (uint32_t)tid * 16u;
+    pf8_cp16(dst,         wTrCur,         true);
+    pf8_cp16(dst + 4096u, wTrCur + 4096u, true);
+    if (tid < 16) pf8_cp16(dst + 8192u, wTrCur + 8192u, true);
+    pf8_cpCommit();
+    wTrCur += TR_STG_BYTES;
+  };
+  issueNextTr(0);
+  if (chunks * 3 > 1) issueNextTr(1);
+
+  float4* accSm = reinterpret_cast<float4*>(smem + ACC_OFF);
+  accSm[tid] = make_float4(0.f, 0.f, 0.f, 0.f);
+
+  uint2* hSm = reinterpret_cast<uint2*>(smem + H_OFF);
+  const int lane = tid & 31, tig = lane & 3;
+  const int bR = (lane & 7) + ((lane >> 4) << 3), bC = (lane >> 3) & 1;
+  const uint32_t sw0 = (uint32_t)pf8_sw128b(bR, bC);
+  const uint32_t w2Sw0 = (uint32_t)pf8_sw64b(bR, bC);
+  float acc[15][4] = {};
+
+  for (int mc = 0; mc < chunks; ++mc) {
+    uint32_t uMaxH0 = 0u, uMaxH1 = 0u;
+
+    auto runSub = [&](int sub) {
+      const int stgIdx = mc * 3 + sub;
+      pf8_cpWait<1>();
+      __syncthreads();
+      if (stgIdx + 2 < chunks * 3) issueNextTr(sub == 0 ? 2 : 0);
+      const uint32_t base = sb + RING_OFF + (uint32_t)sub * TR_STG_BYTES;
+      const float* invPtr = reinterpret_cast<const float*>(smem + RING_OFF + (uint32_t)sub * TR_STG_BYTES + 8192u);
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const uint32_t rOff = base + (uint32_t)(nt * 16 * 128);
+        int ha[4], hb[4];
+        uint32_t f0[4], f1[4];
+        pf8_ldsm4(f0, rOff + sw0);
+        pf8_ldsm4(f1, rOff + (sw0 ^ 32u));
+        pf8_mmaS8_0(ha, xa[0], f0[0], f0[1]);
+        pf8_mmaS8_0(hb, xa[0], f0[2], f0[3]);
+        pf8_ldsm4(f0, rOff + (sw0 ^ 64u));
+        pf8_mmaS8(ha, xa[1], f1[0], f1[1]);
+        pf8_mmaS8(hb, xa[1], f1[2], f1[3]);
+        pf8_ldsm4(f1, rOff + (sw0 ^ 96u));
+        pf8_mmaS8(ha, xa[2], f0[0], f0[1]);
+        pf8_mmaS8(hb, xa[2], f0[2], f0[3]);
+        pf8_mmaS8(ha, xa[3], f1[0], f1[1]);
+        pf8_mmaS8(hb, xa[3], f1[2], f1[3]);
+        const float2 sa = *reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2);
+        const float2 sb_ = *reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2);
+        const float nbX = -12582912.f * sb_.x, nbY = -12582912.f * sb_.y;
+        const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * fmaf(pf8_magicF(hb[0]), sb_.x, nbX);
+        const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * fmaf(pf8_magicF(hb[1]), sb_.y, nbY);
+        const float b0 = pf8_siluHalf(pf8_i2f(ha[2]) * (xInv[1] * sa.x)) * fmaf(pf8_magicF(hb[2]), sb_.x, nbX);
+        const float b1 = pf8_siluHalf(pf8_i2f(ha[3]) * (xInv[1] * sa.y)) * fmaf(pf8_magicF(hb[3]), sb_.y, nbY);
+        hSm[(sub * 4 + nt) * 256 + tid] = make_uint2(pf8_packBf2(a0, a1), pf8_packBf2(b0, b1));
+        uMaxH0 = max(uMaxH0, max(pf8_absBits(a0), pf8_absBits(a1)));
+        uMaxH1 = max(uMaxH1, max(pf8_absBits(b0), pf8_absBits(b1)));
+      }
+    };
+
+    runSub(0);
+    runSub(1);
+
+    uMaxH0 = pf8_quadMaxBits(uMaxH0);
+    uMaxH1 = pf8_quadMaxBits(uMaxH1);
+    const float mxH0 = __uint_as_float(uMaxH0), mxH1 = __uint_as_float(uMaxH1);
+    const bool okH0 = (uMaxH0 > 0x0d800000u && uMaxH0 < 0x7f800000u);
+    const bool okH1 = (uMaxH1 > 0x0d800000u && uMaxH1 < 0x7f800000u);
+    const float qsH0 = okH0 ? (126.99f * pf8_rcpFast(mxH0)) : 0.f;
+    const float qsH1 = okH1 ? (126.99f * pf8_rcpFast(mxH1)) : 0.f;
+    const float invH0 = (uMaxH0 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH0 ? (mxH0 * (1.f / 126.99f)) * xInv[0] : 0.f);
+    const float invH1 = (uMaxH1 >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okH1 ? (mxH1 * (1.f / 126.99f)) * xInv[1] : 0.f);
+
+    uint32_t hh[2][4];
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const uint2 p0 = hSm[(sub * 4 + 0) * 256 + tid];
+      const uint2 p1 = hSm[(sub * 4 + 1) * 256 + tid];
+      const uint2 p2 = hSm[(sub * 4 + 2) * 256 + tid];
+      const uint2 p3 = hSm[(sub * 4 + 3) * 256 + tid];
+      const float2 f0 = pf8_bf2f(p0.x), f1 = pf8_bf2f(p1.x), f2 = pf8_bf2f(p2.x), f3 = pf8_bf2f(p3.x);
+      const float2 g0 = pf8_bf2f(p0.y), g1 = pf8_bf2f(p1.y), g2 = pf8_bf2f(p2.y), g3 = pf8_bf2f(p3.y);
+      hh[sub][0] = okH0 ? pf8_packS8x4(f0.x, f0.y, f1.x, f1.y, qsH0) : 0u;
+      hh[sub][1] = okH1 ? pf8_packS8x4(g0.x, g0.y, g1.x, g1.y, qsH1) : 0u;
+      hh[sub][2] = okH0 ? pf8_packS8x4(f2.x, f2.y, f3.x, f3.y, qsH0) : 0u;
+      hh[sub][3] = okH1 ? pf8_packS8x4(g2.x, g2.y, g3.x, g3.y, qsH1) : 0u;
+    }
+
+    {
+      const int stgIdx = mc * 3 + 2;
+      if (stgIdx + 1 < chunks * 3) pf8_cpWait<1>(); else pf8_cpWait<0>();
+      __syncthreads();
+      if (stgIdx + 2 < chunks * 3) issueNextTr(1);
+      const uint32_t base = sb + RING_OFF + 2u * TR_STG_BYTES;
+      uint32_t f0[4], f1[4];
+      pf8_ldsm4(f0, base + w2Sw0);
+#pragma unroll
+      for (int et = 0; et < 14; et += 2) {
+        const uint32_t rOff = (uint32_t)(et * 8 * 64);
+        pf8_ldsm4(f1, base + rOff + (w2Sw0 ^ 32u));
+        int d0[4], d1[4];
+        pf8_mmaS8_0(d0, hh[0], f0[0], f0[1]);
+        pf8_mmaS8_0(d1, hh[0], f0[2], f0[3]);
+        pf8_ldsm4(f0, base + (uint32_t)((et + 2) * 8 * 64) + w2Sw0);
+        pf8_mmaS8(d0, hh[1], f1[0], f1[1]);
+        pf8_mmaS8(d1, hh[1], f1[2], f1[3]);
+        acc[et][0]     = fmaf(pf8_i2f(d0[0]), invH0, acc[et][0]);
+        acc[et][1]     = fmaf(pf8_i2f(d0[1]), invH0, acc[et][1]);
+        acc[et][2]     = fmaf(pf8_i2f(d0[2]), invH1, acc[et][2]);
+        acc[et][3]     = fmaf(pf8_i2f(d0[3]), invH1, acc[et][3]);
+        acc[et + 1][0] = fmaf(pf8_i2f(d1[0]), invH0, acc[et + 1][0]);
+        acc[et + 1][1] = fmaf(pf8_i2f(d1[1]), invH0, acc[et + 1][1]);
+        acc[et + 1][2] = fmaf(pf8_i2f(d1[2]), invH1, acc[et + 1][2]);
+        acc[et + 1][3] = fmaf(pf8_i2f(d1[3]), invH1, acc[et + 1][3]);
+      }
+      {
+        const uint32_t rOff = (uint32_t)(14 * 8 * 64);
+        pf8_ldsm4(f1, base + rOff + (w2Sw0 ^ 32u));
+        int d0[4], d1[4];
+        pf8_mmaS8_0(d0, hh[0], f0[0], f0[1]);
+        pf8_mmaS8_0(d1, hh[0], f0[2], f0[3]);
+        pf8_mmaS8(d0, hh[1], f1[0], f1[1]);
+        pf8_mmaS8(d1, hh[1], f1[2], f1[3]);
+        acc[14][0] = fmaf(pf8_i2f(d0[0]), invH0, acc[14][0]);
+        acc[14][1] = fmaf(pf8_i2f(d0[1]), invH0, acc[14][1]);
+        acc[14][2] = fmaf(pf8_i2f(d0[2]), invH1, acc[14][2]);
+        acc[14][3] = fmaf(pf8_i2f(d0[3]), invH1, acc[14][3]);
+        float4 a15 = accSm[tid];
+        a15.x = fmaf(pf8_i2f(d1[0]), invH0, a15.x); a15.y = fmaf(pf8_i2f(d1[1]), invH0, a15.y);
+        a15.z = fmaf(pf8_i2f(d1[2]), invH1, a15.z); a15.w = fmaf(pf8_i2f(d1[3]), invH1, a15.w);
+        accSm[tid] = a15;
+      }
+    }
+  }
+
+  int eTid;
+  asm volatile("mov.u32 %0, %%tid.x;" : "=r"(eTid));
+  const int eWarp = eTid >> 5, eLane = eTid & 31, eG = eLane >> 2, eTig = eLane & 3;
+  size_t eg0, eg1, epIdx[2];
+  bool eLive[2];
+  eLive[0] = idxOf(eWarp * 16 + eG, eg0, epIdx[0]);
+  eLive[1] = idxOf(eWarp * 16 + eG + 8, eg1, epIdx[1]);
+
+  constexpr int LDH = 24;
+  half* Hs = reinterpret_cast<half*>(smem + 16384u);
+  if constexpr (NH > 0) {
+    __syncthreads();
+    const int k = eTid >> 1, c8 = (eTid & 1) * 8;
+    pf8_cp16(pf8_sm(Hs + k * LDH + c8), Wh + (size_t)k * NH + c8, true);
+    pf8_cpCommit();
+  }
+
+  const float* invW2 = reinterpret_cast<const float*>(smem + INVW2_OFF);
+  const float4 a15 = accSm[eTid];
+  uint32_t zOut[2][4][4];
+#pragma unroll
+  for (int nC = 0; nC < 4; ++nC) {
+    const int cBase = nC * 32 + eTig * 8;
+    const float4 ws0 = *reinterpret_cast<const float4*>(invW2 + cBase);
+    const float4 ws1 = *reinterpret_cast<const float4*>(invW2 + cBase + 4);
+    const float ws[8] = { ws0.x, ws0.y, ws0.z, ws0.w, ws1.x, ws1.y, ws1.z, ws1.w };
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (!eLive[h]) {
+        if constexpr (NH > 0) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) zOut[h][nC][s] = 0u;
+        }
+        continue;
+      }
+      const uint4 zm = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + epIdx[h] * C + cBase);
+      const uint32_t zs[4] = { zm.x, zm.y, zm.z, zm.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float2 z = pf8_bf2f(zs[s]);
+        const int idx = nC * 4 + s;
+        const float ax = (idx < 15) ? acc[idx][2 * h]     : (h == 0 ? a15.x : a15.z);
+        const float ay = (idx < 15) ? acc[idx][2 * h + 1] : (h == 0 ? a15.y : a15.w);
+        o[s] = pf8_packBf2(fmaf(ax, ws[2 * s], z.x), fmaf(ay, ws[2 * s + 1], z.y));
+        if constexpr (NH > 0) zOut[h][nC][s] = o[s];
+      }
+      *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(pair) + epIdx[h] * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+  }
+
+  if constexpr (NH > 0) {
+    auto lnStats = [&](int h, float& meanOut, float& invOut) {
+      auto reduceVec4 = [&](const float (&a)[4], const float (&b)[4]) {
+        float sa = (a[0] + a[2]) + (a[1] + a[3]);
+        float sb_ = (b[0] + b[2]) + (b[1] + b[3]);
+        sa += __shfl_xor_sync(~0u, sa, 2); sb_ += __shfl_xor_sync(~0u, sb_, 2);
+        sa += __shfl_xor_sync(~0u, sa, 1); sb_ += __shfl_xor_sync(~0u, sb_, 1);
+        return sa + sb_;
+      };
+      float sa[4], sb_[4];
+#pragma unroll
+      for (int nC = 0; nC < 4; ++nC) {
+        const float2 f0 = pf8_bf2f(zOut[h][nC][0]), f1 = pf8_bf2f(zOut[h][nC][1]);
+        const float2 f2 = pf8_bf2f(zOut[h][nC][2]), f3 = pf8_bf2f(zOut[h][nC][3]);
+        sa[nC]  = ((f0.x + f0.y) + f1.x) + f1.y;
+        sb_[nC] = ((f2.x + f2.y) + f3.x) + f3.y;
+      }
+      const float mn = reduceVec4(sa, sb_) / 128.f;
+      float qa[4], qb_[4];
+#pragma unroll
+      for (int nC = 0; nC < 4; ++nC) {
+        const float2 f0 = pf8_bf2f(zOut[h][nC][0]), f1 = pf8_bf2f(zOut[h][nC][1]);
+        const float2 f2 = pf8_bf2f(zOut[h][nC][2]), f3 = pf8_bf2f(zOut[h][nC][3]);
+        const float d0 = f0.x - mn, d1 = f0.y - mn, d2 = f1.x - mn, d3 = f1.y - mn;
+        const float d4 = f2.x - mn, d5 = f2.y - mn, d6 = f3.x - mn, d7 = f3.y - mn;
+        qa[nC]  = fmaf(d3, d3, fmaf(d2, d2, fmaf(d1, d1, d0 * d0)));
+        qb_[nC] = fmaf(d7, d7, fmaf(d6, d6, fmaf(d5, d5, d4 * d4)));
+      }
+      meanOut = mn;
+      invOut = rsqrtf(reduceVec4(qa, qb_) / 128.f + 1e-5f);
+    };
+    float mean0, inv0, mean1, inv1;
+    lnStats(0, mean0, inv0);
+    lnStats(1, mean1, inv1);
+    uint32_t xh[8][4];
+#pragma unroll
+    for (int nC = 0; nC < 4; ++nC) {
+      uint32_t hA[4], hB[4];
+      const int cBase = nC * 32 + eTig * 8;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float2 sc2 = __ldg(reinterpret_cast<const float2*>(hScale + cBase + 2 * s));
+        const float2 of2 = __ldg(reinterpret_cast<const float2*>(hOffset + cBase + 2 * s));
+        const float2 v0 = pf8_bf2f(zOut[0][nC][s]);
+        const float2 v1 = pf8_bf2f(zOut[1][nC][s]);
+        hA[s] = eLive[0] ? pf8_packH2((v0.x - mean0) * inv0 * sc2.x + of2.x, (v0.y - mean0) * inv0 * sc2.y + of2.y) : 0u;
+        hB[s] = eLive[1] ? pf8_packH2((v1.x - mean1) * inv1 * sc2.x + of2.x, (v1.y - mean1) * inv1 * sc2.y + of2.y) : 0u;
+      }
+      pf8_q4Transpose(hA, eLane); pf8_q4Transpose(hB, eLane);
+      xh[2 * nC][0] = hA[0];     xh[2 * nC][1] = hB[0];     xh[2 * nC][2] = hA[1];     xh[2 * nC][3] = hB[1];
+      xh[2 * nC + 1][0] = hA[2]; xh[2 * nC + 1][1] = hB[2]; xh[2 * nC + 1][2] = hA[3]; xh[2 * nC + 1][3] = hB[3];
+    }
+    pf8_cpWait<0>();
+    __syncthreads();
+    const int kl = ((eLane >> 3) & 1) * 8 + (eLane & 7), cl = (eLane >> 4) * 8;
+    float ho[2][4] = {};
+    uint32_t fh[2][4];
+    pf8_ldsm4t(fh[0], pf8_sm(Hs + kl * LDH + cl));
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      const int cur = ks & 1;
+      if (ks + 1 < 8) pf8_ldsm4t(fh[cur ^ 1], pf8_sm(Hs + ((ks + 1) * 16 + kl) * LDH + cl));
+      pf8_mmaF16(ho[0], xh[ks], fh[cur][0], fh[cur][1]);
+      pf8_mmaF16(ho[1], xh[ks], fh[cur][2], fh[cur][3]);
+    }
+    float* Os = reinterpret_cast<float*>(smem);
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int h0 = nt * 8 + eTig * 2;
+      Os[(h0 * 8 + eG) * 17 + eWarp * 2]           = ho[nt][0];
+      Os[((h0 + 1) * 8 + eG) * 17 + eWarp * 2]     = ho[nt][1];
+      Os[(h0 * 8 + eG) * 17 + eWarp * 2 + 1]       = ho[nt][2];
+      Os[((h0 + 1) * 8 + eG) * 17 + eWarp * 2 + 1] = ho[nt][3];
+    }
+    __syncthreads();
+    const size_t totalRows = (size_t)nu * nu;
+    const int rl_loc = eTid & 15;
+    const size_t rl = (size_t)blockIdx.y * 16 + (unsigned)rl_loc;
+    if (rl < rowsChunk) {
+      const size_t iGlob = r0Chunk + rl;
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        const int idx = it * 16 + (eTid >> 4);
+        const int hd = idx >> 3, j_loc = idx & 7;
+        const unsigned jGlob = blockIdx.x * 8u + (unsigned)j_loc;
+        if (jGlob < nu)
+          hOut[(size_t)hd * totalRows + (size_t)jGlob * nu + iGlob] = Os[(hd * 8 + j_loc) * 17 + rl_loc];
+      }
+    }
+  }
+#else
+  (void)gathered; (void)wOutPack; (void)ob; (void)pair;
+  (void)lnScale; (void)lnOffset; (void)wTrPack; (void)W1Raw; (void)W2Raw;
+  (void)n; (void)r0Chunk; (void)rowsChunk; (void)I;
+  (void)hScale; (void)hOffset; (void)Wh; (void)hOut;
+  __trap();
+#endif
+}
+
+// -----------------------------------------------------------------------------
 // Host cache & AF3 integration (compiled only inside AF3)
 // -----------------------------------------------------------------------------
 #ifndef LF_PAIRFUSE80_I8_STANDALONE
@@ -2421,40 +3024,87 @@ inline int smCount() {
   return s;
 }
 
-// Static (shape, card) wave-fill guard for M=128 (256t, 2 CTAs/SM) bridges:
-// requires >= 85% SM load-balance efficiency (or >= 6 waves @ 2 CTAs/SM), keeping
-// A30-56SM on from N>=200 (86.2%) while avoiding A100-108SM's 338-CTA (78.2%) N=200 tail.
+// Static (shape, card) 2-CTA/SM wave-fill guard for M=128 (256t, 2 CTAs/SM) bridges:
+// requires >= 2 full 2-CTA/SM occupancy waves (ctas >= 4*sms), >= 80% 2-CTA/SM wave-slot fill
+// (or >= 5 full waves), and >= 85% per-SM load balance (or >= 12 CTAs/SM).
+// Rejects N=200 on 108-SM A100 (313/325 CTAs = 1.45/1.50 waves -> M=64 #411 fallback), while
+// keeping N>=200 on 56-SM A30 (93.2%/96.7%) and N>=400 on A100 on M=128.
+__host__ __device__ inline bool m128WavesOk(size_t ctas, int smsIn) {
+  if (smsIn <= 0) return false;
+  const size_t sms = (size_t)smsIn;
+  const size_t waveCap = 2u * sms;
+  if (ctas < 2u * waveCap) return false;
+  const size_t waves2 = (ctas + waveCap - 1u) / waveCap;
+  const size_t maxPerSm = (ctas + sms - 1u) / sms;
+  const bool occFillOk = (ctas * 100u >= waves2 * waveCap * 80u) || (ctas >= 5u * waveCap);
+  const bool smBalOk   = (ctas * 100u >= maxPerSm * sms * 85u) || (ctas >= 12u * sms);
+  return occFillOk && smBalOk;
+}
+
+// KITE #8136786630 conservative shared 1D && 2D M=128 wave-fill predicate:
+// unifies 1D (toutTin/toutGin) and 2D (goutGin/goutTrans M128) dispatch across both
+// A100 N=289..296 (np=296) and sms=72 np=232 so 1D and 2D never disagree on the boundary.
+__host__ __device__ inline bool m128PairWavesOk(int np, int smsIn) {
+  if (np <= 0) return false;
+  const size_t ctas1d = ((size_t)np * (size_t)np + 127u) / 128u;
+  const size_t ctas2d = (size_t)((np + 7) / 8) * (size_t)((np + 15) / 16);
+  return m128WavesOk(ctas1d, smsIn) && m128WavesOk(ctas2d, smsIn);
+}
+
 inline bool m128WavesOk(size_t ctas) {
-  const size_t sms = (size_t)smCount();
-  if (sms == 0 || ctas < sms) return false;
-  const size_t maxPerSm = (ctas + sms - 1) / sms;
-  return ctas * 100 >= maxPerSm * sms * 85 || ctas >= sms * 12;
+  return m128WavesOk(ctas, smCount());
+}
+
+inline bool m128PairWavesOk(int np) {
+  return m128PairWavesOk(np, smCount());
 }
 
 struct SlabHolder {
-  uint8_t* ptr = nullptr;
+#if LF_PAIRFUSE80_I8_V2_ANY
+  wide_ada_slab::HeldSlab slab;
+  size_t   bytes = 0;
+  bool     prepared = false;
+
+  uint8_t* ptr() const { return slab.ptr; }
+
+  void evict(bool trimAfter = false) {
+    wide_ada_slab::freeHeldSlabOne(slab, trimAfter);
+    bytes = 0;
+    prepared = false;
+  }
+
+  void decline() {
+    evict(/*trimAfter=*/true);
+    prepared = true;
+  }
+#else
+  uint8_t* ptr_ = nullptr;
   size_t   bytes = 0;
   bool     fromPool = false;
   bool     prepared = false;
 
-  void evict() {
-    if (ptr) {
+  uint8_t* ptr() const { return ptr_; }
+
+  void evict(bool = false) {
+    if (ptr_) {
       if (fromPool) {
-        CK(cudaFreeAsync(ptr, STREAM));
+        CK(cudaFreeAsync(ptr_, STREAM));
         CK(cudaStreamSynchronize(STREAM));
       } else {
         CK(lfDeviceSynchronize());
-        CK(lfFree(ptr));
+        CK(lfFree(ptr_));
       }
-      ptr = nullptr;
+      ptr_ = nullptr;
       ++MEM_GEN;
     }
     bytes = 0;
     fromPool = false;
     prepared = false;
   }
+#endif
 };
 
+#if !LF_PAIRFUSE80_I8_V2_ANY
 inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
   p = nullptr;
   fromPool = false;
@@ -2472,6 +3122,7 @@ inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
   p = nullptr;
   return false;
 }
+#endif
 
 struct PairPackEntry {
   const uint8_t* w0 = nullptr;
@@ -2482,6 +3133,9 @@ struct PackCache {
   SlabHolder transSlab;
   std::map<std::tuple<const half*, const half*, const half*, int>, PairPackEntry> trans;
   int transPtx = 0;
+#if LF_PAIRFUSE80_I8_TRANS_M128
+  bool transM128Ok = false;
+#endif
 
 #if LF_PAIRFUSE80_I8_TIN
   SlabHolder tinSlab;
@@ -2516,6 +3170,9 @@ struct PackCache {
     FORGET_HOOKS.push_back([this] {
       evictTrans();
       transPtx = 0;
+#if LF_PAIRFUSE80_I8_TRANS_M128
+      transM128Ok = false;
+#endif
 #if LF_PAIRFUSE80_I8_TIN
       evictTin();
       tinPtx = 0;
@@ -2554,6 +3211,24 @@ inline bool ensureTransPtx() {
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
       smemAttr(goutTrans80I8K<16>, SMEM_GOUT_TRANS_I8);
 #endif
+#if LF_PAIRFUSE80_I8_TRANS_M128
+      CACHE.transM128Ok = false;
+      if (!isSm89 && fitsSmem(SMEM_GOUT_TRANS_I8_M128)) {
+#if LF_PAIRFUSE80_I8_TRANS_HEADS
+        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, 80, 89) &&
+                           ptxReady(goutTrans80I8M128K<16>, 80, 89);
+#else
+        const bool ok128 = ptxReady(goutTrans80I8M128K<0>, 80, 89);
+#endif
+        if (ok128) {
+          smemAttr(goutTrans80I8M128K<0>, SMEM_GOUT_TRANS_I8_M128);
+#if LF_PAIRFUSE80_I8_TRANS_HEADS
+          smemAttr(goutTrans80I8M128K<16>, SMEM_GOUT_TRANS_I8_M128);
+#endif
+          CACHE.transM128Ok = true;
+        }
+      }
+#endif
       CACHE.transPtx = needPtx;
     } else {
       CACHE.transPtx = -1;
@@ -2565,12 +3240,14 @@ inline bool ensureTransPtx() {
 #endif
 }
 
-// Upfront admission/preparation for goutTrans80I8K:
+// Upfront admission/preparation for goutTrans80I8K / goutTrans80I8M128K:
 // - When ALL new V2 switches are 0 (!LF_PAIRFUSE80_I8_V2_ANY), preserves origin/faster's exact
 //   lever("pf80.goutTransI8", extra) + warm-half + 16-bit fallback behavior untouched so a job
 //   that only just fits today never fails and default --fp8 stays bit-exact.
 // - When any V2 switch is enabled (LF_PAIRFUSE80_I8_V2_ANY), uses free-memory-independent
-//   Option-A heldPool() slabs with evict-before-alloc replacement and job-level lfFailJob().
+//   load-time wide_ada_slab::HeldSlab (tracking MODEL_SLAB_HELD_BYTES), pre-builds the lookup
+//   map before allocating the GPU slab, evicts stale slabs before replacement, and cleanly
+//   declines on OOM (falling back to 16-bit pairfuse80 without failing the job or server).
 inline bool prepareGoutTrans(bool forceRescan = false) {
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!ensureTransPtx()) return false;
@@ -2578,7 +3255,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   (void)forceRescan;
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
-    return lit->second.taken && CACHE.transSlab.ptr != nullptr;
+    return lit->second.taken && CACHE.transSlab.ptr() != nullptr;
   if (capturingNow()) return false;
 
   auto isWarmHalf = [](const std::string& k) -> bool {
@@ -2655,14 +3332,14 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
 
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
-  const size_t heldBytes = CACHE.transSlab.ptr ? CACHE.transSlab.bytes : 0;
+  const size_t heldBytes = CACHE.transSlab.ptr() ? CACHE.transSlab.bytes : 0;
   const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
   if (!lever("pf80.goutTransI8", extra)) {
     CACHE.evictTrans();
     return false;
   }
 
-  bool reuse = (CACHE.transSlab.ptr != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
+  bool reuse = (CACHE.transSlab.ptr() != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.trans.count(std::make_tuple(s.Wout, s.W1, s.W2, s.I))) { reuse = false; break; }
@@ -2688,26 +3365,24 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
     packTransW2I8K<<<128, 128, 0, STREAM>>>(s.W2, dTr, s.I);
     CACHE.trans[std::make_tuple(s.Wout, s.W1, s.W2, s.I)] = { dOut, dTr };
   }
-  CACHE.transSlab.ptr = slab;
+  CACHE.transSlab.ptr_ = slab;
   CACHE.transSlab.bytes = totalBytes;
   CACHE.transSlab.fromPool = fromPool;
   CACHE.transSlab.prepared = true;
   return true;
 #else
-  if (CACHE.transSlab.prepared && !forceRescan) return CACHE.transSlab.ptr != nullptr;
-  if (capturingNow()) {
-    if (CACHE.transSlab.ptr != nullptr) return true;
-    lfFailJob("pairfuse80_i8: goutTrans weight slab not prepared before stream capture");
-  }
+  if (CACHE.transSlab.prepared && !forceRescan) return CACHE.transSlab.ptr() != nullptr;
+  if (capturingNow()) return CACHE.transSlab.ptr() != nullptr;
 
   struct BlockSpec {
     const half* Wout = nullptr;
     const half* W1   = nullptr;
     const half* W2   = nullptr;
     int I = 0;
+    PairPackEntry* slot = nullptr;
   };
   std::vector<BlockSpec> specs;
-  std::set<std::tuple<const half*, const half*, const half*, int>> seen;
+  decltype(CACHE.trans) entries;
   const bool msaFree = M.flag("trunk.dialect.msaFree");
   static const std::string kSuffix = ".pairTransition.transition1";
   for (const auto& kv : M.index) {
@@ -2731,10 +3406,14 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
     const half* Wout = Wh(woutName);
     const half* W1   = Wh(name);
     const half* W2   = Wh(w2Name);
-    if (!Wout || !W1 || !W2)
-      lfFailJob("pairfuse80_i8: failed to resolve half weights for " + B);
+    if (!Wout || !W1 || !W2) {
+      CACHE.trans.clear();
+      CACHE.transSlab.decline();
+      return false;
+    }
     auto key = std::make_tuple(Wout, W1, W2, I);
-    if (seen.insert(key).second) specs.push_back({ Wout, W1, W2, I });
+    auto [it, inserted] = entries.emplace(key, PairPackEntry{});
+    if (inserted) specs.push_back({ Wout, W1, W2, I, &it->second });
   }
   if (specs.empty()) {
     CACHE.evictTrans();
@@ -2745,7 +3424,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
 
-  bool reuse = (CACHE.transSlab.ptr != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
+  bool reuse = (CACHE.transSlab.ptr() != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.trans.count(std::make_tuple(s.Wout, s.W1, s.W2, s.I))) { reuse = false; break; }
@@ -2758,25 +3437,28 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
 
   // Evict stale slab BEFORE allocating replacement so old and new slabs never coexist.
   CACHE.evictTrans();
-  uint8_t* slab = nullptr;
-  bool fromPool = false;
-  if (!allocHeldPack(slab, totalBytes, fromPool)) {
-    scratchReportOOM("pf80.goutTransI8", totalBytes);
-    lfFailJob("out of device memory: pf80.goutTransI8");
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    CACHE.transSlab.decline();
+    return false;
   }
 
   size_t off = 0;
   for (const auto& s : specs) {
-    uint8_t* dOut = slab + off; off += WOUT_PACKED_BYTES;
-    uint8_t* dTr  = slab + off; off += transPackedBytes(s.I);
+    uint8_t* dOut = guard.slab.ptr + off; off += WOUT_PACKED_BYTES;
+    uint8_t* dTr  = guard.slab.ptr + off; off += transPackedBytes(s.I);
     packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    CK(cudaGetLastError());
     packTransW1I8K<<<(unsigned)(2 * s.I), 128, 0, STREAM>>>(s.W1, dTr, s.I);
+    CK(cudaGetLastError());
     packTransW2I8K<<<128, 128, 0, STREAM>>>(s.W2, dTr, s.I);
-    CACHE.trans[std::make_tuple(s.Wout, s.W1, s.W2, s.I)] = { dOut, dTr };
+    CK(cudaGetLastError());
+    *s.slot = { dOut, dTr };
   }
-  CACHE.transSlab.ptr = slab;
+  pdlMarkPack();
+  CACHE.trans.swap(entries);
+  CACHE.transSlab.slab = guard.release();
   CACHE.transSlab.bytes = totalBytes;
-  CACHE.transSlab.fromPool = fromPool;
   CACHE.transSlab.prepared = true;
   return true;
 #endif
@@ -2804,19 +3486,18 @@ inline bool ensureTinPtx() {
 
 inline bool prepareToutTin(bool forceRescan = false) {
   if (!ensureTinPtx()) return false;
-  if (CACHE.tinSlab.prepared && !forceRescan) return CACHE.tinSlab.ptr != nullptr;
-  if (capturingNow()) {
-    if (CACHE.tinSlab.ptr != nullptr) return true;
-    lfFailJob("pairfuse80_i8: toutTin weight slab not prepared before stream capture");
-  }
+  if (CACHE.tinSlab.prepared && !forceRescan) return CACHE.tinSlab.ptr() != nullptr;
+  if (capturingNow()) return CACHE.tinSlab.ptr() != nullptr;
 
   struct TinSpec {
     const half* Wout  = nullptr;
     const half* Wp    = nullptr;
     const half* Wgate = nullptr;
     const half* Wg    = nullptr;
+    PairPackEntry* slot = nullptr;
   };
   std::vector<TinSpec> specs;
+  decltype(CACHE.tin) entries;
   std::map<const half*, std::tuple<const half*, const half*, const half*>> seen;
   const bool msaFree = M.flag("trunk.dialect.msaFree");
   static const std::string kSuffix = ".triangleMultiplicationOutgoing.outputProjection";
@@ -2836,8 +3517,11 @@ inline bool prepareToutTin(bool forceRescan = false) {
         lenW(wgtName) != (size_t)2 * C128 * C128 || lenW(wgName) != (size_t)C128 * C128) continue;
     if (isDeadTriangle(outPre) || isDeadTriangle(inPre) || hasW(outPre + ".projectionBias") || hasW(inPre + ".projectionBias")) continue;
     const half *Wout = Wh(woutName), *Wp = Wh(wpName), *Wgate = Wh(wgtName), *Wg = Wh(wgName);
-    if (!Wout || !Wp || !Wgate || !Wg)
-      lfFailJob("pairfuse80_i8: failed to resolve half weights for " + B);
+    if (!Wout || !Wp || !Wgate || !Wg) {
+      CACHE.tin.clear();
+      CACHE.tinSlab.decline();
+      return false;
+    }
     auto rhs = std::make_tuple(Wp, Wgate, Wg);
     auto sit = seen.find(Wout);
     if (sit != seen.end()) {
@@ -2847,7 +3531,8 @@ inline bool prepareToutTin(bool forceRescan = false) {
       return false;
     }
     seen[Wout] = rhs;
-    specs.push_back({ Wout, Wp, Wgate, Wg });
+    auto [it, inserted] = entries.emplace(Wout, PairPackEntry{});
+    if (inserted) specs.push_back({ Wout, Wp, Wgate, Wg, &it->second });
   }
   if (specs.empty()) {
     CACHE.evictTin();
@@ -2856,7 +3541,7 @@ inline bool prepareToutTin(bool forceRescan = false) {
   }
 
   const size_t totalBytes = specs.size() * (WOUT_PACKED_BYTES + WTIN_PACKED_BYTES);
-  bool reuse = (CACHE.tinSlab.ptr != nullptr && CACHE.tinSlab.bytes == totalBytes && CACHE.tin.size() == specs.size());
+  bool reuse = (CACHE.tinSlab.ptr() != nullptr && CACHE.tinSlab.bytes == totalBytes && CACHE.tin.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.tin.count(s.Wout)) { reuse = false; break; }
@@ -2868,31 +3553,33 @@ inline bool prepareToutTin(bool forceRescan = false) {
   }
 
   CACHE.evictTin();
-  uint8_t* slab = nullptr;
-  bool fromPool = false;
-  if (!allocHeldPack(slab, totalBytes, fromPool)) {
-    scratchReportOOM("pf80.toutTinI8", totalBytes);
-    lfFailJob("out of device memory: pf80.toutTinI8");
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    CACHE.tinSlab.decline();
+    return false;
   }
 
   size_t off = 0;
   for (const auto& s : specs) {
-    uint8_t* dOut = slab + off; off += WOUT_PACKED_BYTES;
-    uint8_t* dIn  = slab + off; off += WTIN_PACKED_BYTES;
+    uint8_t* dOut = guard.slab.ptr + off; off += WOUT_PACKED_BYTES;
+    uint8_t* dIn  = guard.slab.ptr + off; off += WTIN_PACKED_BYTES;
     packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    CK(cudaGetLastError());
     packWtInRawI8K<<<640, 128, 0, STREAM>>>(s.Wp, s.Wgate, s.Wg, dIn);
-    CACHE.tin[s.Wout] = { dOut, dIn };
+    CK(cudaGetLastError());
+    *s.slot = { dOut, dIn };
   }
-  CACHE.tinSlab.ptr = slab;
+  pdlMarkPack();
+  CACHE.tin.swap(entries);
+  CACHE.tinSlab.slab = guard.release();
   CACHE.tinSlab.bytes = totalBytes;
-  CACHE.tinSlab.fromPool = fromPool;
   CACHE.tinSlab.prepared = true;
   return true;
 }
 #endif
 
 #if LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
-inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
+inline bool prepareGinBoundary(const std::string& woutSuffix,
                                const std::string& gAttnSuffix, bool isTriSource,
                                SlabHolder& slabH, std::map<const half*, PairPackEntry>& cacheMap) {
   struct GinSpec {
@@ -2903,8 +3590,10 @@ inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
     const half* Wg = nullptr;
     const half* Wb = nullptr;
     int heads = 0;
+    PairPackEntry* slot = nullptr;
   };
   std::vector<GinSpec> specs;
+  std::map<const half*, PairPackEntry> entries;
   std::map<const half*, std::tuple<const half*, const half*, const half*, const half*, const half*, int>> seen;
   const bool msaFree = M.flag("trunk.dialect.msaFree");
   for (const auto& kv : M.index) {
@@ -2932,8 +3621,11 @@ inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
       if (isDeadGridAttention(rowPre) || isDeadGridAttention(gPre)) continue;
     }
     const half *Wout = Wh(woutName), *Wq = Wh(wqN), *Wk = Wh(wkN), *Wv = Wh(wvN), *Wg = Wh(wgN), *Wb = Wh(wbN);
-    if (!Wout || !Wq || !Wk || !Wv || !Wg || !Wb)
-      lfFailJob("pairfuse80_i8: failed to resolve half weights for " + B);
+    if (!Wout || !Wq || !Wk || !Wv || !Wg || !Wb) {
+      cacheMap.clear();
+      slabH.decline();
+      return false;
+    }
     auto rhs = std::make_tuple(Wq, Wk, Wv, Wg, Wb, heads);
     auto sit = seen.find(Wout);
     if (sit != seen.end()) {
@@ -2943,7 +3635,8 @@ inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
       return false;
     }
     seen[Wout] = rhs;
-    specs.push_back({ Wout, Wq, Wk, Wv, Wg, Wb, heads });
+    auto [it, inserted] = entries.emplace(Wout, PairPackEntry{});
+    if (inserted) specs.push_back({ Wout, Wq, Wk, Wv, Wg, Wb, heads, &it->second });
   }
   if (specs.empty()) {
     slabH.evict(); cacheMap.clear();
@@ -2952,7 +3645,7 @@ inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
   }
 
   const size_t totalBytes = specs.size() * (WOUT_PACKED_BYTES + WGIN_PACKED_BYTES);
-  bool reuse = (slabH.ptr != nullptr && slabH.bytes == totalBytes && cacheMap.size() == specs.size());
+  bool reuse = (slabH.ptr() != nullptr && slabH.bytes == totalBytes && cacheMap.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!cacheMap.count(s.Wout)) { reuse = false; break; }
@@ -2964,24 +3657,26 @@ inline bool prepareGinBoundary(const char* tag, const std::string& woutSuffix,
   }
 
   slabH.evict(); cacheMap.clear();
-  uint8_t* slab = nullptr;
-  bool fromPool = false;
-  if (!allocHeldPack(slab, totalBytes, fromPool)) {
-    scratchReportOOM(tag, totalBytes);
-    lfFailJob(std::string("out of device memory: ") + tag);
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    slabH.decline();
+    return false;
   }
 
   size_t off = 0;
   for (const auto& s : specs) {
-    uint8_t* dOut = slab + off; off += WOUT_PACKED_BYTES;
-    uint8_t* dGin = slab + off; off += WGIN_PACKED_BYTES;
+    uint8_t* dOut = guard.slab.ptr + off; off += WOUT_PACKED_BYTES;
+    uint8_t* dGin = guard.slab.ptr + off; off += WGIN_PACKED_BYTES;
     packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    CK(cudaGetLastError());
     packWqkvgWbRawI8K<<<528, 128, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.heads, dGin);
-    cacheMap[s.Wout] = { dOut, dGin };
+    CK(cudaGetLastError());
+    *s.slot = { dOut, dGin };
   }
-  slabH.ptr = slab;
+  pdlMarkPack();
+  cacheMap.swap(entries);
+  slabH.slab = guard.release();
   slabH.bytes = totalBytes;
-  slabH.fromPool = fromPool;
   slabH.prepared = true;
   return true;
 }
@@ -3005,12 +3700,9 @@ inline bool ensureTGinPtx() {
 
 inline bool prepareToutGin(bool forceRescan = false) {
   if (!ensureTGinPtx()) return false;
-  if (CACHE.tginSlab.prepared && !forceRescan) return CACHE.tginSlab.ptr != nullptr;
-  if (capturingNow()) {
-    if (CACHE.tginSlab.ptr != nullptr) return true;
-    lfFailJob("pairfuse80_i8: toutGin weight slab not prepared before stream capture");
-  }
-  return prepareGinBoundary("pf80.toutGinI8", ".triangleMultiplicationIncoming.outputProjection",
+  if (CACHE.tginSlab.prepared && !forceRescan) return CACHE.tginSlab.ptr() != nullptr;
+  if (capturingNow()) return CACHE.tginSlab.ptr() != nullptr;
+  return prepareGinBoundary(".triangleMultiplicationIncoming.outputProjection",
                             ".pairAttention1", true, CACHE.tginSlab, CACHE.tgin);
 }
 #endif
@@ -3033,12 +3725,9 @@ inline bool ensureGGinPtx() {
 
 inline bool prepareGoutGin(bool forceRescan = false) {
   if (!ensureGGinPtx()) return false;
-  if (CACHE.gginSlab.prepared && !forceRescan) return CACHE.gginSlab.ptr != nullptr;
-  if (capturingNow()) {
-    if (CACHE.gginSlab.ptr != nullptr) return true;
-    lfFailJob("pairfuse80_i8: goutGin weight slab not prepared before stream capture");
-  }
-  return prepareGinBoundary("pf80.goutGinI8", ".pairAttention1.outputProjection",
+  if (CACHE.gginSlab.prepared && !forceRescan) return CACHE.gginSlab.ptr() != nullptr;
+  if (capturingNow()) return CACHE.gginSlab.ptr() != nullptr;
+  return prepareGinBoundary(".pairAttention1.outputProjection",
                             ".pairAttention2", false, CACHE.gginSlab, CACHE.ggin);
 }
 #endif
@@ -3077,7 +3766,7 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
 #if LF_PAIRFUSE80_I8_TIN && !LF_REG_STAGES
   (void)WtIn;
   const size_t ctas = (cs + 127) / 128;
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128WavesOk(ctas)) return false;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutTin()) return false;
   auto it = CACHE.tin.find(Wout);
   if (it == CACHE.tin.end() && !capturingNow() && prepareToutTin(/*forceRescan=*/true))
@@ -3102,7 +3791,7 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
                           int n, int np, size_t cs, int heads, int stride, int Kout) {
 #if LF_PAIRFUSE80_I8_GIN && !LF_REG_STAGES
   const size_t ctas = (cs + 127) / 128;
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128WavesOk(ctas)) return false;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutGin()) return false;
   auto it = CACHE.tgin.find(Wout);
   if (it == CACHE.tgin.end() && !capturingNow() && prepareToutGin(/*forceRescan=*/true))
@@ -3127,7 +3816,8 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
                           int n, int heads, int stride, bool swapBias) {
 #if LF_PAIRFUSE80_I8_GOUT_GIN && !LF_REG_STAGES
   const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128WavesOk((size_t)gx * gy)) return false;
+  const int np2d = (n + 7) & ~7;
+  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;
   if (!prepareGoutGin()) return false;
   auto it = CACHE.ggin.find(WoutRow);
   if (it == CACHE.ggin.end() && !capturingNow() && prepareGoutGin(/*forceRescan=*/true))
@@ -3161,6 +3851,28 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
     it = CACHE.trans.find(key);
 #endif
   if (it == CACHE.trans.end()) return false;
+#if LF_PAIRFUSE80_I8_TRANS_M128
+  const unsigned gx128 = (unsigned)((n + 7) / 8), gy128 = (unsigned)((rowsChunk + 15) / 16);
+  const int npTrans = (n + 7) & ~7;
+  if (ccOf() < 89 && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) && m128PairWavesOk(npTrans)) {
+    const dim3 grid128(gx128, gy128, 1u);
+#if LF_PAIRFUSE80_I8_TRANS_HEADS
+    if (hOut && hScale && hOffset && Wh) {
+      goutTrans80I8M128K<16><<<grid128, 256, SMEM_GOUT_TRANS_I8_M128, STREAM>>>(
+          gathered, it->second.w0, ob, pair, lnScale, lnOffset, it->second.w1, W1, W2,
+          n, r0Chunk, rowsChunk, I, hScale, hOffset, Wh, hOut);
+    } else
+#else
+    (void)hScale; (void)hOffset; (void)Wh; (void)hOut;
+#endif
+    {
+      goutTrans80I8M128K<0><<<grid128, 256, SMEM_GOUT_TRANS_I8_M128, STREAM>>>(
+          gathered, it->second.w0, ob, pair, lnScale, lnOffset, it->second.w1, W1, W2,
+          n, r0Chunk, rowsChunk, I);
+    }
+    return true;
+  }
+#endif
   const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((rowsChunk + 7) / 8), 1u);
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
   if (hOut && hScale && hOffset && Wh) {
