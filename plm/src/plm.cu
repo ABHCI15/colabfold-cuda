@@ -1,4 +1,4 @@
-// The towers used by ESMFold2 and Chai-1, without loading a folding model.
+// Standalone protein language models (ESM-C, ESM2, ESM3 Small Open) and ESM-C SAEs, without a folding model.
 #include "../esmc.cuh"
 #include "../esm2.cuh"
 #include "../esm3_input.cuh"

@@ -255,7 +255,7 @@ inline void expandColumnsInt8(const signed char* q, const float* scale, __half* 
   }
   expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(q, scale, w, out, g);
 }
-// a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
+// a block matrix the device holds as resident [in, out] int8 codes (from a loaded bundle)
 inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
 // tower's four GEMMs a block in e4m3, f32 accumulation, as biohub's esm runs ESM-C (esmfold2/fp8.py): each weight held
@@ -310,7 +310,7 @@ towerInt8ColAmaxV4K(const signed char* __restrict__ q, const float* __restrict__
   }
   *reinterpret_cast<float4*>(partial + (size_t)sp * out + o) = make_float4(m0, m1, m2, m3);
 }
-// Scalar fallback for non-multiple-of-16 int8 column amax.
+// Scalar fallback for non-multiple-of-4 or unaligned int8 column amax.
 __global__ void towerInt8ColAmaxPartialK(const signed char* __restrict__ q, const float* __restrict__ scale,
                                          float* __restrict__ partial, int in, int out, int g, int splits) {
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
