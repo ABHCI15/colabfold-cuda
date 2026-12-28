@@ -26,9 +26,10 @@ static_assert(!LF_PAIR_FP16, "This fixture compares BF16 pair buffers");
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
   fprintf(stderr, "%s:%d CUDA error: %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); exit(1); } } while (0)
 
-static double relRmsBf16(const std::vector<__nv_bfloat16>& got, const std::vector<double>& ref, size_t first = 0) {
+static double relRmsBf16(const std::vector<__nv_bfloat16>& got, const std::vector<double>& ref,
+                         size_t first, size_t end) {
   double num = 0.0, den = 0.0;
-  for (size_t i = first; i < ref.size(); ++i) {
+  for (size_t i = first; i < end; ++i) {
     double d = (double)__bfloat162float(got[i]) - ref[i];
     num += d * d;
     den += ref[i] * ref[i];
@@ -125,14 +126,20 @@ static bool testCase(const char* name, int I, bool inPlace, size_t rows = 257) {
   unsigned ovf = 99;
   CK(cudaMemcpy(got.data(), dstPtr, total * sizeof(*dx), cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(&ovf, dovf, sizeof(unsigned), cudaMemcpyDeviceToHost));
-  const double err = relRmsBf16(got, ref);
-  const double last = relRmsBf16(got, ref, live - C);
+  const double err = relRmsBf16(got, ref, 0, live);
+  double worst = 0.0;
+  size_t at = 0;
+  for (size_t r = 0; r < rows; ++r) {
+    const double e = relRmsBf16(got, ref, r * C, (r + 1) * C);
+    if (!std::isfinite(e) || e > worst) { worst = e; at = r; }
+    if (!std::isfinite(e)) break;
+  }
   const auto& initial = inPlace ? hx : hdst0;
   const bool guard = std::memcmp(got.data() + live, initial.data() + live,
                                  (total - live) * sizeof(*dx)) == 0;
-  const bool ok = launched && ovf == 0 && guard && err < 0.08 && last < 0.08;
-  printf("  %-26s (I=%4d, rows=%zu, %s): relRMS=%.4e last=%.4e guard=%d ovf=%u  %s\n",
-         name, I, rows, inPlace ? "in-place " : "out-place", err, last, (int)guard, ovf, ok ? "PASS" : "FAIL");
+  const bool ok = launched && ovf == 0 && guard && err < 0.03 && worst < 0.05;
+  printf("  %-26s (I=%4d, rows=%zu, %s): relRMS=%.4e worst[%zu]=%.4e guard=%d ovf=%u  %s\n",
+         name, I, rows, inPlace ? "in-place " : "out-place", err, at, worst, (int)guard, ovf, ok ? "PASS" : "FAIL");
 
   CK(cudaFree(dx)); CK(cudaFree(ddst)); CK(cudaFree(dS)); CK(cudaFree(dO));
   CK(cudaFree(dW1)); CK(cudaFree(dW2)); CK(cudaFree(w1_8)); CK(cudaFree(sf1));
@@ -308,10 +315,12 @@ int main() {
   ok &= testCase("short final block",     128, false, 63);
   ok &= testCase("exact block",           192, true,  64);
   ok &= testCase("two blocks",            192, false, 65);
-  ok &= testCase("Protenix-2 in-place",  1024, true);
-  ok &= testCase("Protenix-2 out-place", 1024, false);
-  ok &= testCase("Chai-1 in-place",       512, true);
-  ok &= testCase("Chai-1 out-place",      512, false);
+  for (size_t rows : {size_t(257), size_t(320), size_t(383)}) {
+    ok &= testCase("Protenix-2 in-place",  1024, true, rows);
+    ok &= testCase("Protenix-2 out-place", 1024, false, rows);
+    ok &= testCase("Chai-1 in-place",       512, true, rows);
+    ok &= testCase("Chai-1 out-place",      512, false, rows);
+  }
   printf("\n=== Non-Finite / Overflow Trap Checks ===\n");
   ok &= testOvfTraps();
   if (!ok) { printf("FAIL\n"); return 1; }
