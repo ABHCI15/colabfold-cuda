@@ -924,9 +924,11 @@ inline float npyToFloat(__nv_bfloat16 v) { return __bfloat162float(v); }
 inline float npyToFloat(__half v) { return __half2float(v); }
 // Stream a device tensor directly to a C-order float32 .npy file using double-buffered pinned host memory.
 // Supports float32, __nv_bfloat16, or __half device storage (widening on host overlapped with D2H DMA and fwrite).
+// An optional host transform sees complete last-dimension rows after the copy and before each write.
 template <class SrcT = float>
 inline void writeNpyFromDevice(const std::string& path, const void* devSrc, const std::vector<size_t>& shape,
-                               cudaStream_t stream = STREAM) {
+                               cudaStream_t stream = STREAM,
+                               void (*transform)(float*, size_t, size_t) = nullptr) {
   size_t total = 1;
   for (size_t d : shape) {
     if (d && total > SIZE_MAX / d) lfFailJob("shape overflow writing " + path);
@@ -936,7 +938,8 @@ inline void writeNpyFromDevice(const std::string& path, const void* devSrc, cons
   struct FileGuard { FILE* f; ~FileGuard() { if (f) fclose(f); } } fg{f};
   if (total == 0) { fg.f = nullptr; closeNpy(f, path); return; }
   constexpr size_t kChunk = 2u << 20;  // 2M elements/slot (16 MiB total for fp32, 8 MiB for bf16/fp16)
-  const size_t slotElems = std::min(total, kChunk);
+  const size_t width = transform && !shape.empty() ? shape.back() : 1;
+  const size_t slotElems = std::min(total, std::max<size_t>(1, kChunk / width) * width);
   const int slots = total > slotElems ? 2 : 1;
   NpyPinnedPair stage;
   if (!stage.alloc(slotElems * sizeof(SrcT), cudaHostAllocDefault, stream, slots)) {
@@ -963,14 +966,16 @@ inline void writeNpyFromDevice(const std::string& path, const void* devSrc, cons
       CK(cudaEventRecord(ev.ev[nxt], stream));
     }
     CK(cudaEventSynchronize(ev.ev[cur]));
-    size_t written = 0;
+    float* data;
     if constexpr (std::is_same_v<SrcT, float>) {
-      written = fwrite(stage.ptr[cur], sizeof(float), want, f);
+      data = static_cast<float*>(stage.ptr[cur]);
     } else {
       const auto* h = reinterpret_cast<const SrcT*>(stage.ptr[cur]);
       for (size_t i = 0; i < want; ++i) widened[i] = npyToFloat(h[i]);
-      written = fwrite(widened.data(), sizeof(float), want, f);
+      data = widened.data();
     }
+    if (transform) transform(data, want / width, width);
+    const size_t written = fwrite(data, sizeof(float), want, f);
     if (written != want) { writeOk = false; break; }
     offset = nextOff;
     cur = nxt;

@@ -1510,14 +1510,17 @@ static int foldMain(int argc, char** argv) {
         int bins = (int)M.meta("trunk.distogram.bins");
         float* logits = scratch<float>("disto.logits", n * n * bins);
         distogram(t, logits);
-        std::vector<float> p = download(logits, n * n * bins);
-        for (size_t q = 0; q < n * n; ++q) {          // softmax over the bins
-          float* r = p.data() + q * bins; float mx = r[0];
-          for (int b = 1; b < bins; ++b) mx = std::max(mx, r[b]);
-          double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
-          for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
-        }
-        writeNpy(npyPath(base + "_distogram.npy"), p, { n, n, (size_t)bins });
+        // Keep the original host softmax, overlapping the next slab's copy with this one.
+        writeNpyFromDevice<float>(npyPath(base + "_distogram.npy"), logits, { n, n, (size_t)bins }, STREAM,
+            [](float* p, size_t rows, size_t width) {
+              const int nb = (int)width;
+              for (size_t q = 0; q < rows; ++q) {
+                float* r = p + q * nb; float mx = r[0];
+                for (int b = 1; b < nb; ++b) mx = std::max(mx, r[b]);
+                double sum = 0; for (int b = 0; b < nb; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
+                for (int b = 0; b < nb; ++b) r[b] = (float)(r[b] / sum);
+              }
+            });
       }
     }
     // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
