@@ -2372,6 +2372,8 @@ static int foldMain(int argc, char** argv) {
         pairfuse80::FUSE_GIN = {};
         pairfuse80::FUSE_GOUT_GIN = {};
         pairfuse80::FUSE_TRANS = {};
+        f8a::FUSE_TIN_G8 = {};
+        f8a::FUSE_GIN_G8 = {};
 #if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
         gout_trans8h_ada::FUSE = {};
 #endif

@@ -4816,7 +4816,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                  nullptr, nullptr, nullptr, n, 0, live::planes(inPre, C) / 8, 0 };
       }
     }
-    if (LF_TOUT_TIN_G8 && f8a::toutTinG8SizeOk(n) && f8a::triOutG8Takes(pair, pair, np8Tri, C) &&
+    if (LF_TOUT_TIN_G8 && f8a::toutTinG8SizeOk(n) && f8a::toutTinG8Ready() &&
+        f8a::triOutG8Takes(pair, pair, np8Tri, C) &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         !triangleBiased(pre + ".triangleMultiplicationIncoming") &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK &&
@@ -4934,6 +4935,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
     if (LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89 && LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89 &&
         LF_GRID_Q8_SM89 && LF_GRID_VT16 && f8a::toutGinP16SizeOk(n) &&
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        !pair_mla::active8(n) &&
+#endif
         ccOf() == 89 && gemm16Sms() < 150 && !tc5a::ready() && PAIR16 && !LF_PAIR_FP16 && C == 128 &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK &&
         !shortPair(pairs, C) && gridFusedFits() &&
@@ -4955,7 +4959,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const bool wantOvf = LF_GRID_IN_H16 && LF_GRID_IN_H16_SM89 && lfmath::allowApprox() && haccAllowed() &&
                            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
       const bool useH = wantOvf && LF_GRID_IN_P12_GATED_H16_SM89 && (extended || n <= 448);
-      if (f8 && q8Ok && heads <= 8 && Wd == 128 && (stride % 8) == 0 && qbOk && (!wantOvf || useH)) {
+      unsigned* ovf = nullptr;
+#if LF_GRID_IN_H16
+      if (useH) ovf = gridInOvf();
+#endif
+      if (f8 && q8Ok && heads <= 8 && Wd == 128 && (stride % 8) == 0 && qbOk && (!wantOvf || useH) &&
+          (!useH || ovf) && f8a::toutGinP16Ready(useH)) {
         const size_t nk = ((size_t)n + 63) / 64 * 64;
         const size_t tgBytes = (pairs + 128) * 4 * Wd * sizeof(half) + pairs * Wd + (size_t)n * Wd * nk +
                                (size_t)heads * n * (size_t)stride * sizeof(half);
@@ -4966,15 +4975,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
           uint8_t* tgKv8 = scratch<uint8_t>("tg.kv8", pairs * Wd);
           uint8_t* tgVt8 = scratch<uint8_t>("tg.vt8", (size_t)n * Wd * nk);
-          unsigned* ovf = nullptr;
-#if LF_GRID_IN_H16
-          if (useH) ovf = gridInOvf();
-#endif
-          if (!useH || ovf) {
-            f8a::FUSE_GIN_G8 = { true, false, useH, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
-                                 Wh(qkvg), Wh(wb), qb, tgQkvg, tgKv8, tgVt8, tgBias, ovf,
-                                 (1.f / sqrtf((float)D)) * LOG2E, n, heads, stride };
-          }
+          f8a::FUSE_GIN_G8 = { true, false, useH, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
+                               Wh(qkvg), Wh(wb), qb, tgQkvg, tgKv8, tgVt8, tgBias, ovf,
+                               (1.f / sqrtf((float)D)) * LOG2E, n, heads, stride };
         }
       }
     }
@@ -4987,7 +4990,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   f8a::FUSE_TIN_G8 = {};
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!pairfuse80::FUSE_GIN.done) pairfuse80::FUSE_GIN = {};
-  if (!f8a::FUSE_GIN_G8.done) f8a::FUSE_GIN_G8 = {};
+  if (!f8a::FUSE_GIN_G8.done) {
+    if (f8a::FUSE_GIN_G8.want) releaseScratch({ "tg." });
+    f8a::FUSE_GIN_G8 = {};
+  }
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
