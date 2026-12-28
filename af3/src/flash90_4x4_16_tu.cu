@@ -56,16 +56,35 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
-  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
+#if LF_FL_FASTDIV
+  const int rotMode = IS_P8 ? 0 : st.rotMode;
+#else
+  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int rotMode = (IS_P8 || nTrip == 0 || gcdInt(G, qtp) == 1) ? 0
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+#endif
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
       const int item = (int)blockIdx.x + k * G;
       if (item >= totalItemsP8) return false;
       int sg, qi;
+#if LF_FL_FASTDIV
+      const int grp = st.fdPerSg.div(item);
+      qi = item - grp * perSgP8;
+      if constexpr (ROW_HEADS) {
+        if (heads == 4) { sg = grp >> 2; h = grp & 3; }
+        else { sg = st.fdH.div(grp); h = grp - sg * heads; }
+      } else {
+        if (heads == 4) {
+          const int hi = (grp >= 2 * rg8), r = grp - hi * (2 * rg8), lo = (r >= rg8);
+          h = 2 * hi + lo; sg = r - lo * rg8;
+        } else {
+          h = st.fdRg8.div(grp); sg = grp - h * rg8;
+        }
+      }
+#else
       if constexpr (ROW_HEADS) {
         const int hp = heads * perSgP8;
         sg = item / hp; const int rem = item - sg * hp;
@@ -75,6 +94,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         h = item / sp; const int rem = item - h * sp;
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
+#endif
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
       } else if (qi < 2 * perRowP8) {
@@ -88,15 +108,26 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       isPair = false;
       const int c = (int)blockIdx.x;
       int grp, qTile0;
-      if (k < st.qHeavy) {
-        const int qIdx = k * G + c;
-        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
-        else {
+      auto splitDiv = [&](int qIdx) __attribute__((always_inline)) {
+        if (qIdx < st.unsplitQ) {
+#if LF_FL_FASTDIV
+          grp = st.fdQ.div(qIdx); qTile0 = (qIdx - grp * st.qtp) * 4;
+#else
+          grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4;
+#endif
+        } else {
           const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
+#if LF_FL_FASTDIV
+          const int sg = st.fdQRem.div(rem);
+#else
           const int sg = rem / qRem;
+#endif
           grp = (st.groups - st.S) + sg;
           qTile0 = (rem - sg * qRem) * 4;
         }
+      };
+      if (k < st.qHeavy) {
+        splitDiv(k * G + c);
         isTrip = false;
       } else if (c < st.X) {
         if (k > st.K) return false;
@@ -106,29 +137,61 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         isTrip = true;
       } else {
         if (k >= st.K) return false;
-        const int qIdx = st.qHeavy * G + (k - st.qHeavy) * (G - st.X) + (c - st.X);
-        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
-        else {
-          const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
-          const int sg = rem / qRem;
-          grp = (st.groups - st.S) + sg;
-          qTile0 = (rem - sg * qRem) * 4;
-        }
+        splitDiv(st.qHeavy * G + (k - st.qHeavy) * (G - st.X) + (c - st.X));
         isTrip = false;
       }
       if constexpr (ROW_HEADS) {
+#if LF_FL_FASTDIV
+        if (heads == 4) { row0 = (grp >> 2) * 4; h = grp & 3; }
+        else { const int rg = st.fdH.div(grp); h = grp - rg * heads; row0 = rg * 4; }
+#else
         const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
+#endif
       } else {
+#if LF_FL_FASTDIV
+        if (heads == 4) {
+          const int hi = (grp >= 2 * rg4), r = grp - hi * (2 * rg4), lo = (r >= rg4);
+          h = 2 * hi + lo; row0 = (r - lo * rg4) * 4;
+        } else {
+          h = st.fdRg4.div(grp); const int rg = grp - h * rg4; row0 = rg * 4;
+        }
+#else
         h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
+#endif
       }
       q0 = qTile0 * BQ;
       return true;
     } else {
       isPair = false;
+#if LF_FL_FASTDIV
+      const int b = (rotMode == 0) ? (int)blockIdx.x : st.fdG.rem((int)blockIdx.x + k * rotMode, G);
+#else
       const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+#endif
       const int item = b + k * G;
       if (item >= p.items) return false;
       int qi;
+#if LF_FL_FASTDIV
+      const int g = st.fdQ.div(item);
+      qi = item - g * qtp;
+      if constexpr (ROW_HEADS) {
+        if (st.headPair && heads == 4) {
+          const int hi = (g >= 2 * rg4), x = g - hi * (2 * rg4);
+          row0 = 4 * (x >> 1); h = (hi << 1) + (x & 1);
+        } else if (heads == 4) {
+          row0 = (g >> 2) * 4; h = g & 3;
+        } else {
+          const int rg = st.fdH.div(g); h = g - rg * heads; row0 = rg * 4;
+        }
+      } else {
+        if (heads == 4) {
+          const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+          h = 2 * hi + lo; row0 = (r - lo * rg4) * 4;
+        } else {
+          h = st.fdRg4.div(g); const int rg = g - h * rg4; row0 = rg * 4;
+        }
+      }
+#else
       if constexpr (ROW_HEADS) {
         const int g = item / qtp;
         qi = item - g * qtp;
@@ -143,6 +206,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
         qi = rem - rg * qtp; row0 = rg * 4;
       }
+#endif
       isTrip = (qi >= nQuad);
       q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
       return true;

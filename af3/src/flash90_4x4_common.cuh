@@ -94,8 +94,15 @@ static void setSmemOnce4(K kernel, bool& ready, size_t bytes) {
   }
 }
 
+#ifndef LF_FL_FASTDIV
+#define LF_FL_FASTDIV 1
+#endif
+
 struct BalSched {
   int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0, kvFirst = 1;
+#if LF_FL_FASTDIV
+  uint32_t mL = 0, sL = 0, mD = 0, sD = 0, mH8 = 0, sH8 = 0, mQ = 0, sQ = 0, mT = 0, sT = 0;
+#endif
 };
 
 #ifndef LF_FL_PAIR8_R1
@@ -120,8 +127,29 @@ struct BalSched {
 #define LF_FL16_P6_TH 11  // Threshold headroom (octaves) when LF_FL16_P6 != 0; 11 keeps 13-octave bottom tail (matching WARP #1071) at 512.0 ceiling.
 #endif
 
+struct FastDiv {
+  uint32_t m = 0, s = 0;
+  static inline FastDiv make(int d) {
+    if (d <= 1) return {0u, 0u};
+    const uint32_t ud = (uint32_t)d;
+    const uint32_t sh = (uint32_t)(32 - __builtin_clz(ud - 1u));
+    const uint64_t num = (1ull << (32u + sh)) + (uint64_t)(ud - 1u);
+    return {(uint32_t)(num / ud - (1ull << 32)), sh};
+  }
+  __device__ __forceinline__ int div(int x) const {
+    return (int)(((uint32_t)x + __umulhi((uint32_t)x, m)) >> s);
+  }
+  __device__ __forceinline__ int rem(int x, int d) const {
+    return x - div(x) * d;
+  }
+};
+
 struct SplitTail {
   int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1, headPair = 0;
+#if LF_FL_FASTDIV
+  int rotMode = 0;
+  FastDiv fdG{}, fdQ{}, fdQRem{}, fdH{}, fdRg4{}, fdRg8{}, fdPerSg{};
+#endif
 };
 
 static inline SplitTail computeSplitTail(int n, int rows, int heads, int G) {
@@ -210,8 +238,49 @@ static void launchPdl4(K kernel, dim3 grid, dim3 block, size_t smem, const Param
   }
 }
 
+#if LF_FL_FASTDIV
+static inline void fillFastDivs(SplitTail& st, const Params& p, int G) {
+  const int qt1 = (p.n + BQ - 1) / BQ;
+  const int nTrip = (4 - (qt1 & 3)) & 3;
+  const int nQuad = (qt1 - 3 * nTrip) >> 2;
+  const int qtp = nQuad + nTrip;
+  const int rg4 = (p.rows + 3) >> 2;
+  const int rg8 = (p.rows + 7) >> 3;
+  const int qFullP8 = (qt1 >= 2) ? ((qt1 - 2) >> 2) : 0;
+  const int perRowP8 = qFullP8 + (((qt1 & 3) == 1) ? 1 : 0);
+  const int perSgP8 = 2 * perRowP8 + 1;
+  st.rotMode = (nTrip == 0 || G <= 1 || gcdHost(G, qtp) == 1) ? 0
+             : (gcdHost(G + 1, qtp) == 1) ? 1
+             : (gcdHost(G + 3, qtp) == 1) ? 3 : 5;
+  st.fdG     = FastDiv::make(G > 0 ? G : 1);
+  st.fdQ     = FastDiv::make(qtp > 0 ? qtp : 1);
+  st.fdQRem  = FastDiv::make(qtp > 3 ? (qtp - 3) : 1);
+  st.fdH     = FastDiv::make(p.heads > 0 ? p.heads : 1);
+  st.fdRg4   = FastDiv::make(rg4 > 0 ? rg4 : 1);
+  st.fdRg8   = FastDiv::make(rg8 > 0 ? rg8 : 1);
+  st.fdPerSg = FastDiv::make(perSgP8 > 0 ? perSgP8 : 1);
+}
+static inline void fillBalDivs(BalSched& b, const Params& p) {
+  if (!b.on) return;
+  const int qt1 = (p.n + BQ - 1) / BQ;
+  const int nTrip = (4 - (qt1 & 3)) & 3;
+  const int nQuad = (qt1 - 3 * nTrip) >> 2;
+  const int qFullP8 = (qt1 >= 2) ? ((qt1 - 2) >> 2) : 0;
+  auto fL  = FastDiv::make(b.L > 0 ? b.L : 1);
+  auto fD  = FastDiv::make(b.d > 0 ? b.d : 1);
+  auto fH8 = FastDiv::make(2 * qFullP8 + 1);
+  auto fQ  = FastDiv::make(nQuad > 0 ? nQuad : 1);
+  auto fT  = FastDiv::make(nTrip > 0 ? nTrip : 1);
+  b.mL = fL.m; b.sL = fL.s; b.mD = fD.m; b.sD = fD.s;
+  b.mH8 = fH8.m; b.sH8 = fH8.s; b.mQ = fQ.m; b.sQ = fQ.s; b.mT = fT.m; b.sT = fT.s;
+}
+#endif
+
 template <class K>
-static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const SplitTail& st, cudaStream_t stream, bool usePdl) {
+static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, SplitTail st, cudaStream_t stream, bool usePdl) {
+#if LF_FL_FASTDIV
+  fillFastDivs(st, p, (int)grid.x);
+#endif
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
@@ -227,7 +296,11 @@ static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const 
 }
 
 template <class K>
-static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const BalSched& bal, const SplitTail& st, cudaStream_t stream, bool usePdl) {
+static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, BalSched bal, SplitTail st, cudaStream_t stream, bool usePdl) {
+#if LF_FL_FASTDIV
+  fillFastDivs(st, p, (int)grid.x);
+  fillBalDivs(bal, p);
+#endif
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
