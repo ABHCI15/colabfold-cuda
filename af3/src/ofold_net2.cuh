@@ -155,8 +155,7 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
       for (int i0 = 0; i0 < T; i0 += ci) {
         const int n = std::min(ci, T - i0);
         lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
-        lin80::opmRearrangeToHalfK<<<blocks((size_t)n * (size_t)T * (size_t)K * (size_t)K), 256, 0, STREAM>>>(
-            outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
+        lin80::opmRearrangeToHalf(outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
         lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
         opmFinishMeanK<<<blocks((size_t)n * (size_t)T * (size_t)Cz), 256, 0, STREAM>>>(
             z + (size_t)i0 * (size_t)T * (size_t)Cz, y, p("output_projection/bias"),

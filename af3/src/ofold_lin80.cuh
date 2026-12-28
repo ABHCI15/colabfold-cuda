@@ -581,6 +581,32 @@ opmRearrangeToHalfK(half* __restrict__ outH, const float* __restrict__ O, int ci
   outH[t] = __float2half_rn(count ? (v / (count[(size_t)i * (size_t)T + (size_t)j] + eps)) : v);
 }
 
+#if LF_OFOLD_FUSE_ELEM
+// K=32: one block per (i,j). Eight lanes read one contiguous row of 32 floats.
+// The grid supplies i and j, so the inner permutation needs no variable integer divides.
+__global__ void __launch_bounds__(256)
+opmRearrange32K(uint2* __restrict__ out, const float4* __restrict__ O, int T,
+                const float* __restrict__ count, float eps) {
+  const size_t i = blockIdx.y, j = blockIdx.x;
+  const unsigned h = threadIdx.x >> 3, k4 = threadIdx.x & 7;
+  const size_t pair = i * T + j;
+  const float4 v = O[((i * 32 + h) * T + j) * 8 + k4];
+  const float d = count[pair] + eps;
+  out[pair * 256 + threadIdx.x] = make_uint2(packH2(v.x / d, v.y / d), packH2(v.z / d, v.w / d));
+}
+#endif
+
+inline void opmRearrangeToHalf(half* outH, const float* O, int ci, int T, int K, const float* count, float eps) {
+#if LF_OFOLD_FUSE_ELEM
+  if (K == 32 && ci <= 65535 && count && !((uintptr_t)O & 15u) && !((uintptr_t)outH & 7u)) {
+    opmRearrange32K<<<dim3(T, ci), 256, 0, STREAM>>>(
+        reinterpret_cast<uint2*>(outH), reinterpret_cast<const float4*>(O), T, count, eps);
+    return;
+  }
+#endif
+  opmRearrangeToHalfK<<<blocks((size_t)ci * T * K * K), 256, 0, STREAM>>>(outH, O, ci, T, K, count, eps);
+}
+
 // Fused scaleRows + cast-to-half for OPM left/right inputs to gemmTN16 (also splits fused [R, 2*K] half -> lH, rH).
 __global__ void __launch_bounds__(256)
 scaleSplitToHalfK(half* __restrict__ lH, half* __restrict__ rH, const half* __restrict__ lrH,
