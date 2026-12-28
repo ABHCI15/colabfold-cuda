@@ -16,6 +16,10 @@
 // shared memory and stored by TMA. (Direct 4-byte stores of the [rows, I] result cost 5% of an IntelliFold-2 trunk; ping-pong with a
 // ring a consumer and 128-column tiles was slower than one ring and 256.)
 #pragma once
+#ifndef LF_GLU90_FUSED8
+// Opt in until H100 scoring checks the change in W2 reduction order.
+#define LF_GLU90_FUSED8 0
+#endif
 #ifndef LF_GLU90_OPT
 #define LF_GLU90_OPT 1
 #endif
@@ -504,8 +508,9 @@ inline Folded folded(const std::string& pre, int C, int I) {
 }
 
 // gated [rows][I] bf16 = silu(LN(x) W1a) * (LN(x) W1b), x the bf16 pair rows [rows][C]
-inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
-  const Folded f = folded(pre, C, I);
+inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, int C, int I, const std::string& pre,
+                       __nv_bfloat16* gated, Folded f = {}) {
+  if (!f.w) f = folded(pre, C, I);
   static const int optEnv = -1;
   const int opt = optEnv >= 0 ? optEnv : (rows >= 100000 ? 1 : 0);
   Params p;
@@ -1263,8 +1268,12 @@ inline bool down8On(int C) {
 }
 
 struct Packed8 { uint8_t* w1; uint8_t* w2; float s1; float s2; };
-inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
+inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2, bool lookupOnly = false) {
   static LF_TLS std::map<std::string, Packed8> cache;
+  if (lookupOnly) {
+    auto it = cache.find(pre);
+    return it != cache.end() ? it->second : Packed8{};
+  }
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -1327,13 +1336,69 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   if (!launchHeld(RES8, x8, w.w1, gated, rows, C, I, r, sms)) launchFp8Up<false>(p, C, rows, sms);
 }
 
+#if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+bool tu_launchFused8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I,
+                     const float* gamma, const float* beta, const uint8_t* w1, const uint8_t* w2,
+                     float inv1, float hsc, float inv2, cudaStream_t stream);
+
+// A capture cannot fetch absMaxH to the host. On a missing or partial pack,
+// run the BF16 widening and beta=1 GEMM without populating a cache from graph
+// memory. transition() reserves at least 16384 rows in both buffers even on
+// a short last chunk for I <= 32768. Reuse the temporary half W1 space for W2.
+inline void coldWide8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I,
+                      const std::string& pre, uint8_t* x8, uint8_t* gated8, const float* gamma, const float* beta) {
+  using B16 = __nv_bfloat16;
+  constexpr size_t chunk = 4096;
+  static_assert(8 * 384 + 16 + 2 * chunk <= 16384);  // bytes per hidden column
+  static_assert((sizeof(float2) + 2 * 320) * chunk <= 16384 * 320);  // stats and optional aligned copy
+  const size_t n = (size_t)C * I;
+  auto* raw = reinterpret_cast<half*>(gated8);
+  auto* w2 = reinterpret_cast<B16*>(gated8);
+  auto* wt = w2 + 2 * n;
+  auto* cs = reinterpret_cast<float*>(wt + 2 * n);
+  auto* gated = reinterpret_cast<B16*>(cs + 4 * I);
+  auto* stats = reinterpret_cast<float2*>(x8);
+  toHalfK<<<blocks(2 * n), 256, 0, STREAM>>>(W(pre + ".transition1"), raw, 2 * n);
+  foldK<<<blocks(2 * I), 256, 0, STREAM>>>(raw, gamma, beta, C, I, wt, cs, cs + 2 * I);
+  toBf16WK<<<blocks(n), 256, 0, STREAM>>>(W(pre + ".transition2"), w2, n);
+  const float one = 1.f;
+  for (size_t off = 0; off < rows; off += chunk) {
+    const size_t m = std::min(chunk, rows - off);
+    const B16* src = x + off * C;
+    if ((uintptr_t)src & 15) {
+      auto* aligned = reinterpret_cast<B16*>(stats + chunk);
+      CK(cudaMemcpyAsync(aligned, src, 2 * m * C, cudaMemcpyDeviceToDevice, STREAM));
+      src = aligned;
+    }
+    rowStatsK<<<blocks(m, 8), 256, 0, STREAM>>>(src, stats, m, C, 1e-5f);
+    upFromBf16(src, stats, m, C, I, pre, gated, {wt, cs, cs + 2 * I});
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)m, I, &one, w2, CUDA_R_16BF, C, gated, CUDA_R_16BF, I,
+                    &one, dst + off * C, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+}
+#endif
+
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
                     uint8_t* x8, uint8_t* gated8) {
   static const float hscEnv = 0.f;
   const float hsc = hscEnv > 0.f ? hscEnv : ((C == 384) ? 0.25f : 2.f);
+#if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+  if (!rows) return;
+  // transition() excludes last16 and caps chunks at floor(2^29 / I / BM) * BM.
+  const bool wide = (C == 320 || C == 384) && I > 0 && I % HN == 0 && I <= 32768 && hopperKernels();
+  const Packed8 w = packed8(pre, C, I, true, wide && capturingNow());
+#else
   const Packed8 w = packed8(pre, C, I, true);
+#endif
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");
+#if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+  if (wide && (!w.w1 || !w.w2)) return coldWide8(x, dst, rows, C, I, pre, x8, gated8, gamma, beta);
+  if (wide && rows >= 16384 && rows <= 0x7fffffff && x && dst && gamma && beta &&
+      !(((uintptr_t)x | (uintptr_t)dst | (uintptr_t)gamma | (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15) &&
+      tu_launchFused8(x, dst, rows, C, I, gamma, beta, w.w1, w.w2,
+                      1.f / (F8_XSC * w.s1), hsc, 1.f / (hsc * w.s2), STREAM)) return;
+#endif
   const unsigned nb = (unsigned)((rows + 7) / 8);
   if (C == 512) lnPairE4K<512><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else if (C == 448) lnPairE4K<448><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
