@@ -476,16 +476,19 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80
   if (haveWeights && fast) grid16_80::prepareModel();
 #endif
+#if LF_DIFFGLU80_SLAB_SM80
+  if (haveWeights && fast) diffglu80::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80 || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80
     CK(cudaStreamSynchronize(STREAM));
 #endif
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80 || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80
     used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
 #endif
     return used;
@@ -537,6 +540,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80
     if (fast) grid16_80::prepareModel();
 #endif
+#if LF_DIFFGLU80_SLAB_SM80
+    if (fast) diffglu80::prepareModel();
+#endif
     startedAfresh = true;
   };
   auto runInput = [&](size_t which) -> int {
@@ -583,6 +589,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GRIDIN16_80
     grid16_80::prepareModel();
+#endif
+#if LF_DIFFGLU80_SLAB_SM80
+    diffglu80::prepareModel();
 #endif
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.

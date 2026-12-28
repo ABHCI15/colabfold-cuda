@@ -5141,6 +5141,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
   bool xReadyFromPrevW2 = false;
 #endif
+#if LF_DIFFGLU80_SLAB_SM80
+  if constexpr (std::is_same_v<T, half>) {
+    if (!tok && !shardedQ && !useDiffI8 && !fp8Denoiser() && !diffE8Lt() && !diffBlk16Active() &&
+        !hopperKernels() && diffglu80::sm80SlabOk()) {
+      diffglu80::ensurePrepared();
+    }
+  }
+#endif
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
@@ -6055,7 +6063,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
                    diffglu80::runUpSwiglu(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
           upSwF16Done = true;
+#if LF_DIFF16_BOLTZ_UP_SM80
+        } else if (!up8 && !tok && up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
+                   diffglu80::runUpSwiglu3(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
+          upSwF16Done = true;
+#endif
         } else if (!up8 && !upI8WideDone && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
+#if LF_DIFF16_OPENDDE_SM80
+                   !diffglu80::sm80SlabOk() &&
+#endif
                    !SCRATCH_DIRECT &&      // (its weights are a second copy, 0.11 GB: Protenix-2 at 600 tokens in 8 GB ran out)
                    ccOf() == 80 && glu80::usePlain(C, I) && smHolds(2, glu80::SMEM) &&
                    (((uintptr_t)at(tn, C) & 15) == 0) && (((uintptr_t)at(gated, I) & 15) == 0)) {
