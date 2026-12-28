@@ -695,16 +695,25 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
     }
 
     // 4) Software-pipelined P*V in exact FP32 + half2 ex2 + overlapped HADD2 row sums
+    // Explicitly zero masked/tail/BG-excluded lanes in P after ex2 so finite -65504 sentinel can never leak!
+    auto maskP = [&](int nt, uint32_t pVal) -> uint32_t {
+      if (validMask32 == 0xffffffffu) return pVal;
+      const int c0 = nt * 8 + tig * 2;
+      uint32_t keep = 0u;
+      if ((validMask32 >> c0) & 1u) keep |= 0x0000ffffu;
+      if ((validMask32 >> (c0 + 1)) & 1u) keep |= 0xffff0000u;
+      return pVal & keep;
+    };
     const uint32_t mu = bgAsU32(mxh);
     const __half2 h00 = bgAsH2(__byte_perm(mu, mu, 0x1010u));
     const __half2 h01 = bgAsH2(__byte_perm(mu, mu, 0x3232u));
     __half2 lsH0 = bgAsH2(0u), lsH1 = bgAsH2(0u);
 
     uint32_t pa[4];
-    pa[0] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][0]), h00)));
-    pa[1] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][1]), h01)));
-    pa[2] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][0]), h00)));
-    pa[3] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][1]), h01)));
+    pa[0] = maskP(0, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][0]), h00))));
+    pa[1] = maskP(0, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][1]), h01))));
+    pa[2] = maskP(1, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][0]), h00))));
+    pa[3] = maskP(1, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][1]), h01))));
 
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
@@ -720,10 +729,10 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       mma16816f(oAcc[4], pa, vb0[0], vb0[1]);
       mma16816f(oAcc[5], pa, vb0[2], vb0[3]);
       if (t == 0) {
-        pa[0] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][0]), h00)));
-        pa[1] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][1]), h01)));
-        pa[2] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][0]), h00)));
-        pa[3] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][1]), h01)));
+        pa[0] = maskP(2, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][0]), h00))));
+        pa[1] = maskP(2, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][1]), h01))));
+        pa[2] = maskP(3, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][0]), h00))));
+        pa[3] = maskP(3, ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][1]), h01))));
       }
     }
     const float2 s0 = __half22float2(lsH0), s1 = __half22float2(lsH1);
