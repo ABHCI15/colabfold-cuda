@@ -860,7 +860,7 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
 #endif
 #include <cuda_fp8.h>
 #include "mx8diff12.h"
-#if (LF_MXFP8_DIFF_SM12 & 1) && LF_ADA_MX12
+#if (LF_MXFP8_DIFF_SM12 & 1) && LF_ADA_MX12 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)  // 12.3 and older reject the call, and cannot build for sm_120
 #define LF_ADA_MX12_ON 1
 #else
 #define LF_ADA_MX12_ON 0
