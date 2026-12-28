@@ -89,6 +89,11 @@ struct ParamsGG {
   bool q8_16 = false;   // (#1122 BIO-RAT Q8E4: store pre-scaled 16a2 Q in E4M3, decoded to FP16 in flash90)
   uint8_t kvrnd8 = 0;   // (#1163: 8a2 QKV8 analytic scaled truncation: 0=off, 1=q1k2v0, 2=q1k2v1, 3=q1k1v1)
   unsigned* pvOvf = nullptr;
+  // (#1223b Stage 2: fused XOR4/XOR8 4:1 K/V store for regular interior tiles)
+  const int* tkTileSlot = nullptr;
+  uint8_t* tkKvDst = nullptr;
+  int tkTilesM = 0, tkRg4 = 0;
+  CUtensorMap mtkK;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -1032,30 +1037,66 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
               barSync(1 + cw);
             }
+            const int tkSlot = (p.kv8p && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
+            if (tkSlot >= 0) {
+              const int kLo = 2 * wiw + (lane >> 4), kHi = kLo + 8;
+              const uint32_t swLo = (((uint32_t)kLo >> 2) & 1u) << 4;
+              const uint32_t swHi = (((uint32_t)kHi >> 2) & 1u) << 4;
 #pragma unroll
-            for (int nb = 0; nb < 16; ++nb) {
-              const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-              const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
-              const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
-              uint16_t e0, e1;
-              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
-              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
-              e0 &= krMask; e1 &= krMask;
-              *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
-              *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
-            }
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-            barSync(1 + cw);
-            if (issuer) {
-              if (p.kv8p) {
-                const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
-                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                             :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
-              } else {
-                asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                             :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0), "r"(4 * ((b0) / 64) + ((ar) & 3)), "r"((ar) & ~3) : "memory");
+              for (int nb = 0; nb < 16; ++nb) {
+                const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
+                const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
+                float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
+                float b0v = (float)acc[4 * nb + 2] * sB, b1v = (float)acc[4 * nb + 3] * sB;
+                a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
+                a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
+                b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8);
+                b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8);
+                if ((lane & 12) == 0) {
+                  uint16_t e0, e1;
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"(a0 * 0.25f), "f"(a1 * 0.25f));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"(b0v * 0.25f), "f"(b1v * 0.25f));
+                  e0 &= krMask; e1 &= krMask;
+                  const uint32_t baseH = (uint32_t)(nb >> 2) * 512u + ((uint32_t)(nb & 3) << 3) + 2u * q;
+                  *reinterpret_cast<uint16_t*>(Ys + (uint32_t)kLo * 32u + (baseH ^ swLo)) = e0;
+                  *reinterpret_cast<uint16_t*>(Ys + (uint32_t)kHi * 32u + (baseH ^ swHi)) = e1;
+                }
               }
-              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+              barSync(1 + cw);
+              if (issuer) {
+                const int z = (ar >> 2) * p.tkTilesM + (tkSlot >> 2), r = ar & 3;
+                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                             :: "l"(&p.mtkK), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r + (tkSlot & 3)), "r"(0) : "memory");
+                asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              }
+            } else {
+#pragma unroll
+              for (int nb = 0; nb < 16; ++nb) {
+                const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
+                const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
+                const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
+                uint16_t e0, e1;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+                e0 &= krMask; e1 &= krMask;
+                *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
+                *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
+              }
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+              barSync(1 + cw);
+              if (issuer) {
+                if (p.kv8p) {
+                  const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : (b0 / 64);
+                  const int z = (ar >> 2) * p.k8tT + tOut, r = ar & 3;
+                  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                               :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
+                } else {
+                  asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                               :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0), "r"(4 * ((b0) / 64) + ((ar) & 3)), "r"((ar) & ~3) : "memory");
+                }
+                asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              }
             }
           }
         } else {
@@ -1066,35 +1107,76 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
             const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
             const uint32_t ysA = su(Ys);
+            const int tkSlot = (p.kv8p && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
+            if (tkSlot >= 0) {
+              const int kLo = 2 * wiw + (lane >> 4);
 #pragma unroll
-            for (int grp = 0; grp < 4; ++grp) {
-              const float sA = invA * (sQkvSc[8 + grp] * vSc);
-              const float sB = invB * (sQkvSc[8 + grp] * vSc);
-              uint32_t rg[4];
+              for (int grp = 0; grp < 4; ++grp) {
+                const float sA = invA * (sQkvSc[8 + grp] * vSc);
+                const float sB = invB * (sQkvSc[8 + grp] * vSc);
 #pragma unroll
-              for (int ii = 0; ii < 4; ++ii) {
-                const int nb = 4 * grp + ii;
-                uint16_t eA, eB;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
-                rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
+                for (int ii = 0; ii < 4; ++ii) {
+                  const int nb = 4 * grp + ii;
+                  float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
+                  float b0v = (float)acc[4 * nb + 2] * sB, b1v = (float)acc[4 * nb + 3] * sB;
+                  a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
+                  a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
+                  b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8);
+                  b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8);
+                  if ((lane & 12) == 0) {
+                    uint16_t eA, eB;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"(a0 * 0.25f), "f"(a1 * 0.25f));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"(b0v * 0.25f), "f"(b1v * 0.25f));
+                    const uint32_t pair = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
+                    const int d0 = (ii << 3) + (q << 1);
+                    *reinterpret_cast<uint16_t*>(Ys + (grp * 32 + d0) * 16 + 2 * kLo)     = (uint16_t)(pair & 0xffffu);
+                    *reinterpret_cast<uint16_t*>(Ys + (grp * 32 + d0 + 1) * 16 + 2 * kLo) = (uint16_t)(pair >> 16);
+                  }
+                }
               }
-              const uint32_t c = (uint32_t)(32 * grp + lane);
-              asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
-                           :: "r"(ysA + c * 64u + ((uint32_t)(16 * wiw) ^ (((c >> 1) & 3u) << 4))), "r"(rg[0]), "r"(rg[1]), "r"(rg[2]), "r"(rg[3]) : "memory");
-            }
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-            barSync(1 + cw);
-            if (issuer) {
-              if (p.kv8p) {
-                const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
-                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                             :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
-              } else {
-                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                             :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * b0), "r"(ar) : "memory");
+              barSync(1 + cw);
+              {
+                const int tw = tid & 127, hh = tw >> 5, dd = tw & 31;
+                const uint4 v16 = reinterpret_cast<const uint4*>(Ys)[tw];
+                const int z = (ar >> 2) * p.tkTilesM + (tkSlot >> 2), r = ar & 3, kChunk = tkSlot & 3;
+                const size_t dstOff = ((size_t)hh * (size_t)p.tkRg4 * (size_t)p.tkTilesM + (size_t)z) * 16384u
+                                    + 8192u + (size_t)(dd >> 3) * 2048u + (size_t)r * 512u + (size_t)(dd & 7) * 64u
+                                    + (size_t)((kChunk ^ ((dd >> 1) & 3)) << 4);
+                *reinterpret_cast<uint4*>(p.tkKvDst + dstOff) = v16;
               }
-              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              barSync(1 + cw);
+            } else {
+#pragma unroll
+              for (int grp = 0; grp < 4; ++grp) {
+                const float sA = invA * (sQkvSc[8 + grp] * vSc);
+                const float sB = invB * (sQkvSc[8 + grp] * vSc);
+                uint32_t rg[4];
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                  const int nb = 4 * grp + ii;
+                  uint16_t eA, eB;
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+                  rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
+                }
+                const uint32_t c = (uint32_t)(32 * grp + lane);
+                asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                             :: "r"(ysA + c * 64u + ((uint32_t)(16 * wiw) ^ (((c >> 1) & 3u) << 4))), "r"(rg[0]), "r"(rg[1]), "r"(rg[2]), "r"(rg[3]) : "memory");
+              }
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+              barSync(1 + cw);
+              if (issuer) {
+                if (p.kv8p) {
+                  const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : (b0 / 64);
+                  const int z = (ar >> 2) * p.k8tT + tOut, r = ar & 3;
+                  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                               :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
+                } else {
+                  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                               :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * b0), "r"(ar) : "memory");
+                }
+                asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              }
             }
           } else {
             const float vMult = p.vs;
@@ -1511,20 +1593,49 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
           barSync(1 + cw);
         }
-        const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
+        const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
+        if (tkSlot >= 0) {
+          const int kLo = 2 * wiw + (lane >> 4), kHi = kLo + 8;
+          const uint32_t swLo = ((uint32_t)kLo >> 1) & 3u, swHi = ((uint32_t)kHi >> 1) & 3u;
 #pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = rndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]));
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = rndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
-        }
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        barSync(1 + cw);
-        if (issuer) {
-          asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                       :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
-                          "r"(8 * ((b0) / 64) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
-          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          for (int nb = 0; nb < 16; ++nb) {
+            float a0 = vs * acc[4 * nb],     a1 = vs * acc[4 * nb + 1];
+            float b0v = vs * acc[4 * nb + 2], b1v = vs * acc[4 * nb + 3];
+            a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
+            a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
+            b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8);
+            b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8);
+            if ((lane & 12) == 0) {
+              const uint32_t hBase = (uint32_t)(nb >> 2) * 1024u + 4u * q;
+              *reinterpret_cast<uint32_t*>(Ys + hBase + (((uint32_t)(nb & 3) ^ swLo) << 4) + (uint32_t)kLo * 64u) = rndW(packH(a0 * 0.25f, a1 * 0.25f));
+              *reinterpret_cast<uint32_t*>(Ys + hBase + (((uint32_t)(nb & 3) ^ swHi) << 4) + (uint32_t)kHi * 64u) = rndW(packH(b0v * 0.25f, b1v * 0.25f));
+            }
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + cw);
+          if (issuer) {
+            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                         :: "l"(&p.mtkK), "r"(su(Ys)), "r"(0), "r"((tkSlot & 3) * 16),
+                            "r"(8 * (tkSlot >> 2) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+        } else {
+          const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
+            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = rndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]));
+            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = rndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + cw);
+          if (issuer) {
+            const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : ((b0) / 64);
+            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                         :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
+                            "r"(8 * tOut + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
         }
       }
       // (claude / ChatGPT / gemini #411: PV8T column, keys in 0 8 1 9 2 10 .. order matching flash prmt 0x6240.
@@ -1895,23 +2006,59 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + cw);
           }
-          const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
-          const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 64u;
+          const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
+          if (tkSlot >= 0) {
+            const int kLo = 2 * wiw + (lane >> 4), kHi = kLo + 8;
+            const uint32_t swLo = ((uint32_t)kLo >> 1) & 3u, swHi = ((uint32_t)kHi >> 1) & 3u;
 #pragma unroll
-          for (int k = 0; k < 8; ++k) {
-            const uint32_t ch = (uint32_t)(2 * (k & 1)) + sHi;
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                         :: "r"(sRb + (uint32_t)(k >> 1) * 4096u + ((ch ^ sSw) << 4)),
-                            "r"(xformH(accH[4 * k + 0])), "r"(xformH(accH[4 * k + 1])),
-                            "r"(xformH(accH[4 * k + 2])), "r"(xformH(accH[4 * k + 3])) : "memory");
-          }
-          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-          barSync(1 + cw);
-          if (issuer) {
-            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                         :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
-                            "r"(8 * ((b0) / 64) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
-            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            for (int nb = 0; nb < 16; ++nb) {
+              const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+              const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+              float a0 = vsEff * fa.x, a1 = vsEff * fa.y, b0v = vsEff * fb.x, b1v = vsEff * fb.y;
+              a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
+              a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
+              b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8);
+              b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8);
+              if ((lane & 12) == 0) {
+                const uint32_t hBase = (uint32_t)(nb >> 2) * 1024u + 4u * q;
+                uint32_t wLo = packH(a0 * 0.25f, a1 * 0.25f);
+                uint32_t wHi = packH(b0v * 0.25f, b1v * 0.25f);
+                if constexpr (!K8 && KVRND) {
+                  const uint32_t m = (blk == 1) ? 0xffc0ffc0u : 0xff00ff00u;
+                  wLo &= m; wHi &= m;
+                }
+                *reinterpret_cast<uint32_t*>(Ys + hBase + (((uint32_t)(nb & 3) ^ swLo) << 4) + (uint32_t)kLo * 64u) = wLo;
+                *reinterpret_cast<uint32_t*>(Ys + hBase + (((uint32_t)(nb & 3) ^ swHi) << 4) + (uint32_t)kHi * 64u) = wHi;
+              }
+            }
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + cw);
+            if (issuer) {
+              asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                           :: "l"(&p.mtkK), "r"(su(Ys)), "r"(0), "r"((tkSlot & 3) * 16),
+                              "r"(8 * (tkSlot >> 2) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          } else {
+            const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
+            const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 64u;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              const uint32_t ch = (uint32_t)(2 * (k & 1)) + sHi;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                           :: "r"(sRb + (uint32_t)(k >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                              "r"(xformH(accH[4 * k + 0])), "r"(xformH(accH[4 * k + 1])),
+                              "r"(xformH(accH[4 * k + 2])), "r"(xformH(accH[4 * k + 3])) : "memory");
+            }
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + cw);
+            if (issuer) {
+              const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : ((b0) / 64);
+              asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                           :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
+                              "r"(8 * tOut + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
           }
         }
       };
@@ -2164,6 +2311,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr;   // (PV8T: only this call's own V^T reaches the column flash)
+  fl90::TRI_KEY_FUSED_IRREG = nullptr;
+  fl90::TRI_KEY_FUSED_NIRREG = 0;
   fl90::Q_COMPACT = false;   // (#342: likewise its own dense Q)
   fl90::Q_PACKED = false;
   fl90::Q8_16_ARMED = false;
@@ -2739,6 +2888,27 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       }
       if (goE8 && ggK136 && ggHacc && (gg3WgEnv >= 2 || (gg3WgEnv == 1 && n >= gg3MinL))) {      // (claude #938: 512 before, same bytes)
         if (armGgQkv8(p)) {
+          if (p.tt && p.kv8p && p.v8t && p.v8only && fl90::TRI_KEY_PASS && fl90::TRI_KEY_PLAN.ready && fl90::TRI_KEY_PLAN.fusedReady && fl90::TRI_KEY_PLAN.n == n) {
+            const auto& pl = fl90::TRI_KEY_PLAN;
+            const int n4 = fl90::kv8pRows(n), rg4 = n4 >> 2;
+            const uint64_t RT_dst = (uint64_t)rg4 * (uint64_t)pl.tM;
+            const uint64_t RT_irr = (uint64_t)rg4 * (uint64_t)pl.nIrreg;
+            uint8_t* bufDst = fl90::triKeyScratch(0, (size_t)4 * (size_t)RT_dst * 16384u);
+            uint8_t* irrBuf = fl90::v8tScratch(0, (size_t)4 * (size_t)RT_irr * 16384u);
+            if (bufDst && irrBuf) {
+              fl90::kv8pPadFill(bufDst, n, pl.tM);
+              p.mk8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, irrBuf, { 128, 32 * RT_irr, 4 }, { 512, 16384 * RT_irr },
+                                  { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+              p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, irrBuf, { 512, 8 * RT_irr, 4 }, { 2048, 16384 * RT_irr },
+                                  { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+              p.mtkK = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, bufDst, { 128, 32 * RT_dst, 4 }, { 512, 16384 * RT_dst },
+                                  { 128, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+              p.k8tT = pl.nIrreg;
+              p.tkTileSlot = pl.d_tileSlot; p.tkKvDst = bufDst; p.tkTilesM = pl.tM; p.tkRg4 = rg4;
+              fl90::V8T_BUF = bufDst; fl90::V8T_L = n; fl90::V8T_T = pl.tM;
+              fl90::TRI_KEY_FUSED_IRREG = irrBuf; fl90::TRI_KEY_FUSED_NIRREG = pl.nIrreg;
+            }
+          }
           static LF_TLS bool attrQ = false;
           if (!attrQ) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,Q8,H>"); attrQ = true; }
           trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
@@ -2800,6 +2970,25 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       fl90::GATE_OUT.out8 = false;
     }
     if (ggFold && ggK136) {
+      if (p.tt && p.blk32kOn && p.blk32kOnly && fl90::TRI_KEY_PASS && fl90::TRI_KEY_PLAN.ready && fl90::TRI_KEY_PLAN.fusedReady && fl90::TRI_KEY_PLAN.n == n) {
+        const auto& pl = fl90::TRI_KEY_PLAN;
+        const int n4 = (n + 3) & ~3;
+        uint8_t* bufDst = fl90::triKeyScratch(0, (size_t)n4 * (size_t)pl.tM * 32768u);
+        uint8_t* irrBuf = fl90::v8tScratch(0, (size_t)n4 * (size_t)pl.nIrreg * 32768u);
+        if (bufDst && irrBuf) {
+          p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, irrBuf,
+                              { 32, 64, (uint64_t)(8 * pl.nIrreg), (uint64_t)n },
+                              { 64, 4096, (uint64_t)(32768 * pl.nIrreg) },
+                              { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.mtkK = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bufDst,
+                              { 32, 64, (uint64_t)(8 * pl.tM), (uint64_t)n },
+                              { 64, 4096, (uint64_t)(32768 * pl.tM) },
+                              { 32, 16, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.tkTileSlot = pl.d_tileSlot; p.tkKvDst = bufDst; p.tkTilesM = pl.tM; p.tkRg4 = n4 >> 2;
+          fl90::BLK32K_BUF = bufDst; fl90::BLK32K_L = n; fl90::BLK32K_T = pl.tM;
+          fl90::TRI_KEY_FUSED_IRREG = irrBuf; fl90::TRI_KEY_FUSED_NIRREG = pl.nIrreg;
+        }
+      }
       if (ggHacc && p.qhs > 0.f && fl90::q8On16(n)) {
         if (p.qPk) {
           p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },

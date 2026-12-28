@@ -581,15 +581,42 @@ inline uint8_t* triKeyScratch(int slot, size_t need) {   // (slot 0: pooled K/V,
   }
   return need <= cap[slot] ? buf[slot] : nullptr;
 }
+inline bool triKeyFuseEnv() {
+  static const bool v = !(getenv("AF3_TRIA_FUSE") && !atoi(getenv("AF3_TRIA_FUSE")));
+  return v;
+}
 struct TriKeyPlan {
   bool ready = false;
   int n = 0, km = 0, kg = 0;
   int* d_m0 = nullptr;
   int* d_m1 = nullptr;
   size_t cap = 0;
+  // (#1223b Stage 2: fused XOR4/XOR8 producer in toutGin90K & goutgGin90K; ChatGPT 04:50 out(x) V8T trick)
+  bool fusedReady = false;
+  int nReg = 0, nIrreg = 0, tM = 0, kmFused = 0;
+  int* d_tileSlot = nullptr;   // [T]: >=0 => regIdx (0..nReg-1); <0 => -1 - irregIdx (0..nIrreg-1)
+  int* d_fm0 = nullptr;        // [kmFused]: permuted original key ranges for bias pooling
+  int* d_fm1 = nullptr;
+  int* d_irregM0 = nullptr;    // [kmFused]: remapped key ranges inside nIrreg-tile side buffer for g >= 16*nReg
+  int* d_irregM1 = nullptr;
+  size_t tileCap = 0;
+  size_t fCap = 0;
 };
 inline LF_TLS TriKeyPlan TRI_KEY_PLAN;
+inline LF_TLS bool TRI_KEY_PASS = false;
 inline LF_TLS unsigned TRI_KEY_CALLS = 0;
+inline LF_TLS const uint8_t* TRI_KEY_FUSED_IRREG = nullptr;
+inline LF_TLS int TRI_KEY_FUSED_NIRREG = 0;
+inline std::pair<int, int> triKeyRangeEnv() {
+  static const std::pair<int, int> r = []() -> std::pair<int, int> {
+    const char* s = getenv("AF3_TRIA_RANGE");
+    if (!s || !*s) return { -1, -1 };
+    int a = 0, b = 0;
+    if (sscanf(s, "%d:%d", &a, &b) == 2 && a >= 0 && b >= a) return { a, b };
+    return { -1, -1 };
+  }();
+  return r;
+}
 }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap

@@ -964,6 +964,8 @@ static int foldMain(int argc, char** argv) {
     // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
     {
       fl90::TRI_KEY_PLAN.ready = false;
+      fl90::TRI_KEY_PLAN.fusedReady = false;
+      fl90::TRI_KEY_PASS = false;
       fl90::TRI_KEY_CALLS = 0;
       const int tkG = fl90::triKeyGroupEnv();
       const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
@@ -1068,6 +1070,125 @@ static int foldMain(int argc, char** argv) {
           CK(cudaMemcpyAsync(pl.d_m0, h_m0.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
           CK(cudaMemcpyAsync(pl.d_m1, h_m1.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
           pl.n = n; pl.km = km; pl.kg = tkG; pl.ready = true;
+          pl.fusedReady = false;
+          // (#1223b Stage 2: build permuted fused-producer plan for G=4 using ChatGPT 04:50 out(x) V8T layout)
+          if (tkG == 4 && fl90::triKeyFuseEnv() && asymId && origTiles >= 6) {
+            std::vector<int> h_tileSlot(origTiles, -1), regTiles, irregTiles;
+            regTiles.reserve(origTiles); irregTiles.reserve(origTiles);
+            for (int t = 0; t < origTiles; ++t) {
+              const int k0 = t * 64, k1 = k0 + 64;
+              bool reg = (k1 <= n && k0 > 0 && k1 < n);
+              if (reg) {
+                const int ch = asymId[k0];
+                if (!isStdProt(k0 - 1) || asymId[k0 - 1] != ch || !isStdProt(k1) || asymId[k1] != ch) reg = false;
+                for (int k = k0; k < k1 && reg; ++k) if (!isStdProt(k) || asymId[k] != ch) reg = false;
+              }
+              if (reg) { h_tileSlot[t] = (int)regTiles.size(); regTiles.push_back(t); }
+              else     { h_tileSlot[t] = -1 - (int)irregTiles.size(); irregTiles.push_back(t); }
+            }
+            const int nReg = (int)regTiles.size(), nIrreg = (int)irregTiles.size();
+            if (nReg >= 4 && nIrreg >= 1) {
+              std::vector<int> h_fm0(16 * nReg), h_fm1(16 * nReg), h_im0(16 * nReg, -1), h_im1(16 * nReg, -1);
+              for (int r = 0; r < nReg; ++r) {
+                const int j0 = regTiles[r] * 64;
+                for (int x = 0; x < 16; ++x) {
+                  const int out = 2 * (x >> 2) + (x & 1) + 8 * ((x >> 1) & 1);
+                  h_fm0[16 * r + out] = j0 + 4 * x;
+                  h_fm1[16 * r + out] = j0 + 4 * x + 3;
+                }
+              }
+              for (int ir = 0; ir < nIrreg; ++ir) {
+                const int lo = irregTiles[ir] * 64, hi = std::min(n, lo + 64);
+                int i = lo;
+                while (i < hi) {
+                  if (!isStdProt(i)) {
+                    h_fm0.push_back(i); h_fm1.push_back(i);
+                    h_im0.push_back(ir * 64 + (i - lo)); h_im1.push_back(ir * 64 + (i - lo));
+                    ++i; continue;
+                  }
+                  int segEnd = i + 1;
+                  const int ch = asymId[i];
+                  while (segEnd < hi && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+                  int p = i, pEnd = segEnd;
+                  // Preserve chain termini 1:1 (@hat8 #866)
+                  const bool isStart = (i == 0 || !isStdProt(i - 1) || asymId[i - 1] != ch);
+                  const bool isEnd   = (segEnd == n || !isStdProt(segEnd) || asymId[segEnd] != ch);
+                  if (isStart && p < pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+                    ++p;
+                  }
+                  if (isEnd && p < pEnd) --pEnd;
+                  while (p + 4 <= pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 3);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 3 - lo));
+                    p += 4;
+                  }
+                  while (p + 1 < pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 1);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 1 - lo));
+                    p += 2;
+                  }
+                  while (p < segEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+                    ++p;
+                  }
+                  i = segEnd;
+                }
+              }
+              int kmF = (int)h_fm0.size();
+              const int tMF = 1 + (std::max(0, kmF - lastW) + 63) / 64;
+              if (tMF >= 3 && tMF <= tM) {
+                // Peel boundary groups toward 1:1 to fill capKmF = min(n, (tMF-1)*64 + lastW)
+                const int capKmF = std::min(n, (tMF - 1) * 64 + lastW);
+                int slackF = capKmF - kmF;
+                if (slackF > 0 && kmF > 16 * nReg) {
+                  std::vector<int> nfm0(h_fm0.begin(), h_fm0.begin() + 16 * nReg);
+                  std::vector<int> nfm1(h_fm1.begin(), h_fm1.begin() + 16 * nReg);
+                  std::vector<int> nim0(h_im0.begin(), h_im0.begin() + 16 * nReg);
+                  std::vector<int> nim1(h_im1.begin(), h_im1.begin() + 16 * nReg);
+                  for (int g = 16 * nReg; g < kmF; ++g) {
+                    const int a = h_fm0[g], b = h_fm1[g], ia = h_im0[g], cnt = b - a + 1;
+                    const int gain = std::min(slackF, cnt - 1);
+                    slackF -= gain;
+                    if (gain == 0) {
+                      nfm0.push_back(a); nfm1.push_back(b); nim0.push_back(ia); nim1.push_back(ia + cnt - 1);
+                    } else if (gain == cnt - 1) {
+                      for (int k = 0; k < cnt; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+                    } else {
+                      for (int k = 0; k < gain; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+                      nfm0.push_back(a + gain); nfm1.push_back(b); nim0.push_back(ia + gain); nim1.push_back(ia + cnt - 1);
+                    }
+                  }
+                  h_fm0.swap(nfm0); h_fm1.swap(nfm1); h_im0.swap(nim0); h_im1.swap(nim1);
+                  kmF = (int)h_fm0.size();
+                }
+                if ((size_t)origTiles > pl.tileCap) {
+                  if (pl.d_tileSlot) CK(cudaFree(pl.d_tileSlot));
+                  CK(cudaMalloc(&pl.d_tileSlot, (size_t)origTiles * sizeof(int)));
+                  pl.tileCap = (size_t)origTiles;
+                }
+                if ((size_t)kmF > pl.fCap) {
+                  if (pl.d_fm0) CK(cudaFree(pl.d_fm0));
+                  if (pl.d_fm1) CK(cudaFree(pl.d_fm1));
+                  if (pl.d_irregM0) CK(cudaFree(pl.d_irregM0));
+                  if (pl.d_irregM1) CK(cudaFree(pl.d_irregM1));
+                  CK(cudaMalloc(&pl.d_fm0, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_fm1, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_irregM0, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_irregM1, (size_t)kmF * sizeof(int)));
+                  pl.fCap = (size_t)kmF;
+                }
+                CK(cudaMemcpyAsync(pl.d_tileSlot, h_tileSlot.data(), (size_t)origTiles * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_fm0, h_fm0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_fm1, h_fm1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_irregM0, h_im0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_irregM1, h_im1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                pl.nReg = nReg; pl.nIrreg = nIrreg; pl.tM = tMF; pl.kmFused = kmF; pl.fusedReady = true;
+              }
+            }
+          }
           // Pre-size pooling buffers before pass-1 CUDA graph capture
           const size_t n4 = (size_t)((n + 3) & ~3);
           const size_t kvNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)tM * 16384u) : (n4 * (size_t)tM * 32768u);
@@ -1075,6 +1196,10 @@ static int foldMain(int argc, char** argv) {
           const size_t bNeed = (size_t)4 * (size_t)std::max(n, tM * 64) * strideMax * sizeof(half);
           (void)fl90::triKeyScratch(0, kvNeed);
           (void)fl90::triKeyScratch(1, bNeed);
+          if (pl.fusedReady) {
+            const size_t irrNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)pl.nIrreg * 16384u) : (n4 * (size_t)pl.nIrreg * 32768u);
+            (void)fl90::v8tScratch(0, irrNeed);
+          }
         }
       }
     }
@@ -1086,9 +1211,16 @@ static int foldMain(int argc, char** argv) {
         const bool coarseEligible = (hiEff > cr.first) && fast && !trunkRedo && !pvRedo && !sharded(t) &&
                                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && t.n >= coarseMinN;
         const bool wantC = coarseEligible && pass >= cr.first && pass < hiEff;
+        const auto tkr = fl90::triKeyRangeEnv();
+        const int tkLo = (tkr.first >= 0) ? tkr.first : cr.first;
+        const int tkHiRaw = (tkr.first >= 0) ? tkr.second : cr.second;
+        const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
+        const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
+        const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
-        } else if (wantC != lfmath::TRUNK_COARSE) {
+          fl90::TRI_KEY_PASS = wantTK;
+        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
             if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
@@ -1096,12 +1228,13 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
           lfmath::TRUNK_COARSE = wantC;
-          if (!wantC && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+          fl90::TRI_KEY_PASS = wantTK;
+          if (!wantC && !wantTK && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
           } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
             recycledEagerly = false;
@@ -1218,10 +1351,12 @@ static int foldMain(int argc, char** argv) {
       afterPass(pass); if (converged(pass)) break;
     }
     lfmath::TRUNK_COARSE = false;
+    fl90::TRI_KEY_PASS = false;
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
     fl90::TRI_KEY_PLAN.ready = false;
+    fl90::TRI_KEY_PLAN.fusedReady = false;
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
