@@ -2833,6 +2833,11 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         }
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
+#if LF_FL_SP_PASSES != 0
+        // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886)
+        p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                   r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
+#endif
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;
       }

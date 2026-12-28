@@ -1388,6 +1388,14 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
       if (useV8tPack) {     // (the packed keys and e4m3 values: OpenBind-0's kernel body, its gates read as before)
         constexpr bool F1 = LF_FL8_4X4_OPT ? true : (LAST == 16 || LAST == 48);
         constexpr int P8_M = (LAST == 32) ? 2 : 1;
+#if LF_FL_SP_PASSES != 0
+        if (spRun && F1 && (usePair8 || !st.on)) {   // (split-tail launches stay dense)
+          static thread_local bool s6 = false, s8 = false;
+          if (usePair8) launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, P8_M, true, true>, gridP8, SMEM8T_P8, s6);
+          else          launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, 0, true, true>, grid, SMEM8T, s8);
+          return;
+        }
+#endif
         if (usePair8)      launch(streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, P8_M, true>, gridP8, SMEM8T_P8, r6);
         else if (st.on)    launch(streamRows8_4x4K<LAST, RH, true, true, 2, F1, true, false, false, 0, true>, grid, SMEM8T, r7);
         else               launch(streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, 0, true>, grid, SMEM8T, r8);
