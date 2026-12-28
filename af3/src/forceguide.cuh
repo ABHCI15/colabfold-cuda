@@ -128,6 +128,222 @@ constexpr int CONN_INTERVAL = 1;
 
 struct Conns { std::vector<int> a, b; bool any = false; };
 
+// ---------------------------------------------------------------- stereocentres
+// boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
+// the same name. Four atoms a centre and the sign its reference conformer takes; the dihedral is
+// held on the side of that sign, no nearer zero than the buffer.
+//
+//   buffer 0.52360 rad (30 degrees; an ideal centre measures 0.6155), weight 0.10, every iteration
+//
+// Boltz-2's own values. Protenix ships this term at weight 0 with a projection instead, so its jobs carry no table.
+// The featuriser measures the sign on refPos with the same quadruple ordering used here, so the constraint means "keep
+// the reference handedness" whatever the ordering convention. Boltz indexes from RDKit's chiral tags instead, so this
+// is an equivalent constraint, not the same table.
+constexpr double CHIRAL_BUFFER = 0.52360;
+constexpr double CHIRAL_WEIGHT = 0.10;
+constexpr int CHIRAL_INTERVAL = 1;
+
+struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; };
+
+// ---------------------------------------------------------------- stereo double bonds
+// boltz/model/potentials/potentials.py StereoBondPotential and protenix/tfg/potentials.py's of the
+// same name, on the ABSOLUTE dihedral across a double bond:
+//
+//   reference trans -> |phi| held in [pi - buffer, +inf)
+//   reference cis   -> |phi| held in (-inf, buffer]
+//
+// k = 1, buffer 0.52360 rad, Boltz-2's weight 0.05. (Protenix takes the same bound at weight 0.25: not applied here.)
+//
+// AbsDihedralPotential takes |phi| and flips the gradient where phi was negative, which is the only
+// difference from the signed form the chirality term uses.
+constexpr double STEREO_BUFFER = 0.52360;
+constexpr double STEREO_WEIGHT = 0.05;
+constexpr int STEREO_INTERVAL = 1;
+
+struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false; };
+
+// ---------------------------------------------------------------- steric overlap
+// boltz/model/potentials/potentials.py VDWOverlapPotential. Protenix's steric term is a different
+// function (VinaStericPotential, two Gaussians and a quadratic), so this is Boltz-2's alone.
+constexpr double VDW_BUFFER = 0.225;
+constexpr double VDW_WEIGHT = 0.125;
+constexpr int VDW_INTERVAL = 5;
+
+// (conns() is defined below: the steric term reads it to leave covalently joined chains alone)
+inline const Conns& conns();
+
+struct Vdw {
+  std::vector<float> radius;          // a dense slot's radius, 0 where it holds no atom
+  std::vector<int> chain;             // ...and its chain, -1 where none
+  std::vector<char> chainBig;         // a chain holding more than one atom (Boltz drops single ions)
+  std::vector<char> joined;           // chain pairs a covalent bond joins, flattened
+  std::vector<int> live;              // the slots that hold an atom
+  int chains = 0;
+  double cell = 5.0;                  // the grid's cell, at least the largest bound
+  bool any = false;
+};
+
+inline bool vdwActive() { return LF_PHYS_GUIDE && M.has("batch.vdwRadius") && M.len("batch.vdwRadius") > 0; }
+
+inline const Vdw& vdw() {
+  static const Vdw NONE;
+  if (!vdwActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Vdw held;
+  const long id = M.segs[M.at("batch.vdwRadius").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Vdw{};
+
+  const float* r = M.f("batch.vdwRadius");
+  const size_t slots = M.len("batch.vdwRadius");
+  const int dense = (int)M.meta("batch.dense"), tokens = (int)M.meta("batch.tokens");
+  if (dense <= 0 || tokens <= 0 || slots != (size_t)tokens * (size_t)dense) lfFailJob("steric overlap: the radii do not match the batch's atom slots");
+  const int* asym = M.i("batch.asymId");
+
+  held.radius.assign(r, r + slots);
+  held.chain.assign(slots, -1);
+  double biggest = 0;
+  for (size_t sl = 0; sl < slots; ++sl) {
+    if (!(held.radius[sl] > 0)) continue;
+    held.chain[sl] = asym[sl / (size_t)dense];
+    held.chains = std::max(held.chains, held.chain[sl] + 1);
+    held.live.push_back((int)sl);
+    biggest = std::max(biggest, (double)held.radius[sl]);
+  }
+  if (held.live.empty() || held.chains <= 1) { seen = id; return held; }   // (one chain: no cross-chain pair)
+
+  held.chainBig.assign((size_t)held.chains, 0);
+  {
+    std::vector<int> count((size_t)held.chains, 0);
+    for (int sl : held.live) count[(size_t)held.chain[sl]] += 1;
+    for (int c = 0; c < held.chains; ++c) held.chainBig[(size_t)c] = count[(size_t)c] > 1;
+  }
+
+  // chains a covalent bond joins are left alone, as Boltz leaves them
+  held.joined.assign((size_t)held.chains * (size_t)held.chains, 0);
+  const Conns& c = conns();
+  for (size_t k = 0; k < c.a.size(); ++k) {
+    const int ca = (size_t)c.a[k] < slots ? held.chain[(size_t)c.a[k]] : -1;
+    const int cb = (size_t)c.b[k] < slots ? held.chain[(size_t)c.b[k]] : -1;
+    if (ca < 0 || cb < 0) continue;
+    held.joined[(size_t)ca * held.chains + cb] = 1;
+    held.joined[(size_t)cb * held.chains + ca] = 1;
+  }
+
+  held.cell = std::max(2.0 * biggest * (1.0 - VDW_BUFFER), 1.0);
+  held.any = true;
+  seen = id;
+  int occupied = 0;
+  for (int c = 0; c < held.chains; ++c) if (held.chainBig[(size_t)c]) ++occupied;
+  printf("steric overlap: %zu atom(s) across %d chains checked for clashes (buffer %.3f, weight %.3f, every %d iterations)\n",
+         held.live.size(), occupied, VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
+  return held;
+}
+
+// PiecewiseStepFunction(thresholds=[0.4], values=[0.125, 0.0]): on once t has fallen to 0.4, the last 40% of the steps
+inline double vdwWeight(double t) { return t > 0.4 ? 0.0 : VDW_WEIGHT; }
+
+inline bool stereoActive() { return LF_PHYS_GUIDE && M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
+
+inline const Stereos& stereos() {
+  static const Stereos NONE;
+  if (!stereoActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Stereos held;
+  const long id = M.segs[M.at("batch.stereoIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Stereos{};
+  const float* ix = M.f("batch.stereoIndex");
+  const float* tr = M.f("batch.stereoOrient");
+  const size_t n = M.len("batch.stereoOrient");
+  if (M.len("batch.stereoIndex") != 4 * n) lfFailJob("stereo bonds: the index and the orientations disagree on their length");
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    for (int c = 0; c < 4; ++c) {
+      const long long a = (long long)ix[4 * k + c];
+      if (a < 0 || (size_t)a >= slots)
+        lfFailJob("stereo bonds: bond " + std::to_string(k) + " names atom slot " + std::to_string(a) +
+                  " of " + std::to_string(slots));
+      held.q.push_back((int)a);
+    }
+    held.trans.push_back(tr[k] >= 0.5f ? 1.f : 0.f);
+  }
+  held.any = !held.trans.empty();
+  seen = id;
+  printf("stereo bonds: %zu double bond(s) held to their reference geometry (buffer %.5f rad, weight %.2f)\n",
+         held.trans.size(), STEREO_BUFFER, STEREO_WEIGHT);
+  return held;
+}
+
+// Boltz runs every one of these under its `physical_guidance_update` steering argument, and
+// --physical-guidance is that argument here. The featuriser exports a guidance table only when the
+// fold asks (af3_export.h), so there is nothing to gate on this side: a job that did not ask
+// carries no table, and a job that did carries its own. That is also what keeps an asked job and an
+// unasked one byte-identical in a batch or on a server - no state of ours crosses between them.
+inline bool chiralActive() { return LF_PHYS_GUIDE && M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4; }
+
+inline const Chirals& chirals() {
+  static const Chirals NONE;
+  if (!chiralActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Chirals held;
+  const long id = M.segs[M.at("batch.chiralIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Chirals{};
+
+  const float* ix = M.f("batch.chiralIndex");
+  const float* sg = M.f("batch.chiralOrient");
+  const size_t n = M.len("batch.chiralOrient");
+  if (M.len("batch.chiralIndex") != 4 * n) lfFailJob("chirality: the index and the signs disagree on their length");
+  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  for (size_t k = 0; k < n; ++k) {
+    for (int c = 0; c < 4; ++c) {
+      const long long a = (long long)ix[4 * k + c];
+      if (a < 0 || (size_t)a >= slots)
+        lfFailJob("chirality: centre " + std::to_string(k) + " names atom slot " + std::to_string(a) +
+                  " of " + std::to_string(slots));
+      held.q.push_back((int)a);
+    }
+    held.sign.push_back(sg[k] >= 0 ? 1.f : -1.f);
+  }
+  held.any = !held.sign.empty();
+  seen = id;
+  printf("chirality: %zu stereocentre(s) held to their reference handedness (buffer %.5f rad, weight %.2f)\n",
+         held.sign.size(), CHIRAL_BUFFER, CHIRAL_WEIGHT);
+  return held;
+}
+
+// phi and dphi/dx for one quadruple, as DihedralPotential has them. g is four xyz triples.
+inline double dihedral(const double* xi, const double* xj, const double* xk, const double* xl, double* g) {
+  double rij[3], rkj[3], rkl[3];
+  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
+  auto cross = [](const double* a, const double* b, double* o) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+  };
+  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+  double nijk[3], njkl[3], cr[3];
+  cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
+  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
+  double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
+  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+  const double phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
+
+  const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
+  double gi[3], gl[3];
+  for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
+  for (int c = 0; c < 3; ++c) {
+    g[c] = gi[c];                                   // i
+    g[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
+    g[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
+    g[9 + c] = gl[c];                               // l
+  }
+  return phi;
+}
+
 inline bool connActive() { return LF_PHYS_GUIDE && M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
 
 // Built once a job, known by its segment's own id, as pairs() above is.
@@ -159,16 +375,28 @@ inline const Conns& conns() {
   return held;
 }
 
+// (whether the job has anything for guideContacts to do: the sampler's captured loop cannot stop for it)
+inline bool guided() { return active() || connActive() || chiralActive() || stereoActive() || vdwActive(); }
+
 // The denoised estimate with the forced contacts stepped toward their bound. A copy in scratch - `d` is the
 // denoiser's - or `d` itself where there is nothing to do.
 inline const float* guideContacts(const float* d, size_t atoms, int step, int steps, int ns) {
   const Pairs& p = pairs();
   const Conns& c = conns();
+  const Chirals& ch = chirals();
+  const Stereos& st = stereos();
+  const Vdw& vd = vdw();
   if (step >= steps) return d;                    // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
-  // the contacts fall silent over the last quarter of the schedule; the bonds do not
+  // the contacts fall silent over the last quarter of the schedule; the bonds and centres do not
   const bool doContacts = p.any && w > 0;
-  if (!doContacts && !c.any) return d;
+  const double wVdw = vdwWeight(t);
+  const bool doVdw = vd.any && wVdw > 0;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw) return d;
+  for (size_t k = 0; k < ch.q.size(); ++k)
+    if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
+  for (size_t k = 0; k < st.q.size(); ++k)
+    if ((size_t)st.q[k] >= atoms) lfFailJob("stereo bonds: a bond lies outside the sampler's atoms");
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
   for (size_t k = 0; k < c.a.size(); ++k)
@@ -187,7 +415,10 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     for (int it = 0; it < GD_STEPS; ++it) {
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
       const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
-      if (!contactIt && !connIt) continue;        // (no term of ours on the other iterations)
+      const bool chiralIt = ch.any && (it % CHIRAL_INTERVAL) == 0;
+      const bool stereoIt = st.any && (it % STEREO_INTERVAL) == 0;
+      const bool vdwIt = doVdw && (it % VDW_INTERVAL) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt) continue;   // (nothing of ours)
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -206,6 +437,116 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             grad[ib + q] -= g1;
           }
         }
+      // the stereocentres: a flat bottom on the signed dihedral, weight applied here
+      if (chiralIt)
+        for (size_t k = 0; k < ch.sign.size(); ++k) {
+          const int* q = &ch.q[k * 4];
+          double xs[4][3], g[12];
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
+          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
+          const double lo = ch.sign[k] > 0 ? CHIRAL_BUFFER : -INFINITY;
+          const double hi = ch.sign[k] > 0 ? INFINITY : -CHIRAL_BUFFER;
+          const double dE = phi < lo ? -1.0 : (phi > hi ? 1.0 : 0.0);
+          if (dE == 0.0) continue;
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) grad[(size_t)q[v] * 3 + cc] += CHIRAL_WEIGHT * dE * g[v * 3 + cc];
+        }
+      // the stereo double bonds: a flat bottom on |phi|, the gradient flipped where phi was negative
+      if (stereoIt)
+        for (size_t k = 0; k < st.trans.size(); ++k) {
+          const int* q = &st.q[k * 4];
+          double xs[4][3], g[12];
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
+          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
+          const double a = phi < 0 ? -phi : phi;         // (AbsDihedralPotential's variable)
+          const double flip = phi < 0 ? -1.0 : 1.0;      // (...and its gradient, flipped below zero)
+          const double lo = st.trans[k] > 0 ? 3.14159265358979323846 - STEREO_BUFFER : -INFINITY;
+          const double hi = st.trans[k] > 0 ? INFINITY : STEREO_BUFFER;
+          const double dE = a < lo ? -1.0 : (a > hi ? 1.0 : 0.0);
+          if (dE == 0.0) continue;
+          for (int v = 0; v < 4; ++v)
+            for (int cc = 0; cc < 3; ++cc)
+              grad[(size_t)q[v] * 3 + cc] += STEREO_WEIGHT * dE * flip * g[v * 3 + cc];
+        }
+      // steric overlap: every cross-chain pair that is too close, found on a uniform grid
+      if (vdwIt) {
+        const size_t nl = vd.live.size();
+        double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+        for (size_t u = 0; u < nl; ++u) {
+          const size_t sl = (size_t)vd.live[u] * 3;
+          for (int cc = 0; cc < 3; ++cc) {
+            const double v = (double)x[sl + cc] + upd[sl + cc];
+            lo[cc] = std::min(lo[cc], v); hi[cc] = std::max(hi[cc], v);
+          }
+        }
+        // A stray atom stretches the box, so the cells grow until there are at most eight an atom (KITE): a wider cell
+        // still holds every candidate in its 27, with more distances to check. Coordinates that are not finite have no
+        // cell - min and max step over a NaN - so the term sits that iteration out and the sampler reports them itself.
+        double cs = vd.cell, sum = 0;
+        for (size_t u = 0; u < nl; ++u)
+          for (int cc = 0; cc < 3; ++cc) sum += (double)x[(size_t)vd.live[u] * 3 + cc] + upd[(size_t)vd.live[u] * 3 + cc];
+        const bool finite = std::isfinite(sum);
+        double want[3] = {1, 1, 1};
+        while (finite) {
+          for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
+          if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
+          cs *= 1.25;
+        }
+        const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
+        const size_t cells = finite ? (size_t)dim[0] * dim[1] * dim[2] : 0;
+        std::vector<int> head(cells, -1), next(nl, -1);
+        auto cellOf = [&](size_t u) {
+          const size_t sl = (size_t)vd.live[u] * 3;
+          int ix[3];
+          for (int cc = 0; cc < 3; ++cc) {
+            const double v = (double)x[sl + cc] + upd[sl + cc];
+            ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+          }
+          return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
+        };
+        for (size_t u = 0; u < nl && finite; ++u) { const size_t cidx = cellOf(u); next[u] = head[cidx]; head[cidx] = (int)u; }
+        for (size_t u = 0; u < nl && finite; ++u) {
+          const int sa = vd.live[u];
+          const int ca = vd.chain[(size_t)sa];
+          if (!vd.chainBig[(size_t)ca]) continue;
+          int ix[3];
+          {
+            const size_t sl = (size_t)sa * 3;
+            for (int cc = 0; cc < 3; ++cc) {
+              const double v = (double)x[sl + cc] + upd[sl + cc];
+              ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+            }
+          }
+          for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+            const int jx = ix[0] + dx, jy = ix[1] + dy, jz = ix[2] + dz;
+            if (jx < 0 || jy < 0 || jz < 0 || jx >= dim[0] || jy >= dim[1] || jz >= dim[2]) continue;
+            for (int v2 = head[((size_t)jx * dim[1] + jy) * dim[2] + jz]; v2 >= 0; v2 = next[(size_t)v2]) {
+              if ((size_t)v2 <= u) continue;                       // (each pair once)
+              const int sb = vd.live[(size_t)v2];
+              const int cb = vd.chain[(size_t)sb];
+              if (ca == cb) continue;                              // (same chain: not Boltz's business here)
+              if (!vd.chainBig[(size_t)cb]) continue;
+              if (vd.joined[(size_t)ca * vd.chains + cb]) continue;   // (chains a bond joins)
+              const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - VDW_BUFFER);
+              const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
+              double r3[3], len = 0;
+              for (int cc = 0; cc < 3; ++cc) {
+                r3[cc] = ((double)x[ia + cc] + upd[ia + cc]) - ((double)x[ib + cc] + upd[ib + cc]);
+                len += r3[cc] * r3[cc];
+              }
+              len = std::sqrt(len);
+              if (!(len < bound) || !(len > 0)) continue;          // (far enough apart: no energy)
+              for (int cc = 0; cc < 3; ++cc) {
+                const double g1 = wVdw * -1.0 * r3[cc] / len;      // dE/dd = -1 below the bound
+                grad[ia + cc] += g1;
+                grad[ib + cc] -= g1;
+              }
+            }
+          }
+        }
+      }
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
         continue;
