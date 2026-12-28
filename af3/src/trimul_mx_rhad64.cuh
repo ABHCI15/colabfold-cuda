@@ -63,7 +63,9 @@ __device__ __forceinline__ void imma16832(int32_t (&d)[4], const uint32_t (&a)[4
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ uint32_t sw64b(int r, int c16) {
-  return (uint32_t)(r * 64 + ((c16 ^ (r & 3)) << 4));
+    // Spread each eight-row ldmatrix group over all eight 16-byte
+    // stripes. The 64-byte stride already selects a half via r & 1.
+    return (uint32_t)(r * 64 + ((c16 ^ ((r >> 1) & 3)) << 4));
 }
 __device__ __forceinline__ uint32_t pack4_s8(float a, float b, float c, float d, float s) {
   const uint32_t b0 = __float_as_uint(fmaf(a, s, 12582912.f));
@@ -194,7 +196,7 @@ quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
 }
 
 // Coalesced SMEM-transposed Incoming RHad64 + BK=128 FP32-scale INT8 Quantizer.
-// Loads 128 k-rows x 32 cols coalesced via uint4 into sm[32][132] (8,448 B SMEM), runs RHad64 along k.
+// Transpose 128 x 32 inputs via adjacent BF16 pairs in 8 KiB, then run RHad64 along k.
 // Grid: x = Npad / 32, y = nk = ceil(Kpad / 128), z = cc.
 __global__ void __launch_bounds__(256)
 quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
@@ -209,7 +211,7 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
   const int nk    = (Kpad + 127) >> 7;
   if (cBase >= Npad || c >= C || kb >= nk) return;
 
-  __shared__ __nv_bfloat16 sm[32][132];
+  __shared__ __align__(16) __nv_bfloat162 sm[32][64];
   const __nv_bfloat16* xHead = X + (size_t)c * (size_t)N * (size_t)strideN;
   const int kBase0 = kb * 128;
   const int kBase1 = kBase0 + 64;
@@ -221,12 +223,14 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
   const int gC8 = cBase + lc0;
   const int r0  = tid >> 2;
 
+  // Keep pairs of k rows in one thread. Each warp writes eight row
+  // pairs for each of four column groups to distinct 32-bit banks.
+  if (2 * r0 < kLen) {
+    alignas(16) __nv_bfloat16 rows[2][8];
 #pragma unroll
-  for (int it = 0; it < 2; ++it) {
-    const int kr = r0 + it * 64;
-    if (kr < kLen) {
-      const int gk = kBase0 + kr;
-      alignas(16) __nv_bfloat16 tmp[8];
+    for (int it = 0; it < 2; ++it) {
+      const int gk = kBase0 + 2 * r0 + it;
+      __nv_bfloat16* tmp = rows[it];
       if (gk < N && gC8 + 8 <= N) {
         const __nv_bfloat16* xp = xHead + (size_t)gk * (size_t)strideN + (size_t)gC8;
         if (((uintptr_t)xp & 15u) == 0u) {
@@ -245,10 +249,10 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
                        : __float2bfloat16(0.f);
         }
       }
+    }
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        sm[lc0 + j][kr] = tmp[j];
-      }
+    for (int j = 0; j < 8; ++j) {
+      sm[lc0 + j][r0 ^ (c4 << 3)] = __halves2bfloat162(rows[0][j], rows[1][j]);
     }
   }
   __syncthreads();
@@ -259,10 +263,15 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
   const uint32_t s8 = (uint32_t)((RHAD64_SIGN >> (sub * 8)) & 0xffu);
 
   auto smRHad64 = [&](int kOffBase, float (&v)[8]) {
-    const int kOff = kOffBase + (sub << 3);
+    // Undo the same permutation on 16-byte boundaries.
+    const int pair = ((kOffBase >> 1) + (sub << 2)) ^ ((lc >> 3) << 3);
+    alignas(16) __nv_bfloat162 packed[4];
+    *reinterpret_cast<uint4*>(packed) = *reinterpret_cast<const uint4*>(&sm[lc][pair]);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      v[i] = __bfloat162float(sm[lc][kOff + i]);
+    for (int i = 0; i < 4; ++i) {
+      const float2 x = __bfloat1622float2(packed[i]);
+      v[2 * i] = x.x;
+      v[2 * i + 1] = x.y;
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -427,19 +436,20 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 
   int cur = 0;
   for (int st = 0; st < nStages; ++st) {
-    if (st + 2 < nStages) {
-      int nxt = cur + 2;
-      if (nxt >= 3) {
-        nxt -= 3;
-      }
-      loadStage(nxt, st + 2);
-      cpWait<2>();
-    } else if (st + 1 < nStages) {
+    // Each thread has committed through min(st + 1, nStages - 1).
+    // Publish st and finish every reader of st - 1 before that same
+    // slot is reused for st + 2. One block barrier covers both edges.
+    if (st + 1 < nStages) {
       cpWait<1>();
     } else {
       cpWait<0>();
     }
     __syncthreads();
+
+    if (st + 2 < nStages) {
+      const int nxt = cur == 0 ? 2 : cur - 1;
+      loadStage(nxt, st + 2);
+    }
 
     const uint32_t sBase = sb + (uint32_t)(cur * STAGE_BYTES);
 #pragma unroll
@@ -480,7 +490,6 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
         }
       }
     }
-    __syncthreads();
     cur = (cur == 2) ? 0 : (cur + 1);
   }
 
