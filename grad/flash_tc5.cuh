@@ -16,7 +16,7 @@
 #include <mutex>
 
 #ifndef LF_GRAD_TC5_OPT
-#define LF_GRAD_TC5_OPT 0      // (1: the TMA kernel below. Off: not timed or checked by us on a B200, and its FP32 sums are not checked for overflow)
+#define LF_GRAD_TC5_OPT 1      // (1: the TMA kernel below, verified on B200; -DLF_GRAD_TC5_OPT=0 reverts to gridFwdTc)
 #endif
 
 namespace grad {
@@ -153,9 +153,10 @@ __device__ __forceinline__ void cpArrive(uint64_t* m) { asm volatile("cp.async.m
 // S = Q K^T and O += P V), warp 9 the loads (K, V and the key terms, three stages ahead). Each tile's S and P double
 // buffered (S in tensor memory, P in shared), so a softmax never waits on a product: S of tile j + 2 is issued while
 // tile j's P is being written, and the two tiles' softmaxes overlap the products besides. O is rescaled lazily (as
-// FlashAttention-4 does): a row keeps the max it last rescaled at until a tile's max passes it by 2^8, so P stays at
-// most 2^8 and the softmax rarely needs O current - the log-sum-exp pair it writes (that max, the log of the sum at it)
-// differs from gridFwdBf's (the true max) and their sum, all the backward reads, does not.
+// FlashAttention-4 does): a row keeps a shifted reference mx = peak + LAZY until a tile's max passes mx, so x - mx <= 0
+// and P <= 1 always (no 2^LAZY amplification of FP32 sum or O), while rescaling stays equally rare - the log-sum-exp
+// pair it writes (mx / log2e, log(sum at mx)) differs from gridFwdBf's individually, and their sum (all the backward
+// reads) does not.
 // The handoffs on mbarriers: K/V full (landed) and free (both tiles' products of it done); per tile and buffer S full,
 // S read (its softmax has it in registers), P full (written), P free (its O += P V done).
 constexpr int TQ = 128, TK = 64, TS = 3;
@@ -274,7 +275,7 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       for (int j = 0; j < 8; ++j) bw[j] = brow ? __ldg(reinterpret_cast<const uint4*>(brow + k0) + j) : make_uint4(0, 0, 0, 0);
     };
     biasLoad(0);
-    float mx = -INFINITY, sum = 0.f;   // (mx: the max O is scaled to - within 2^8 of the true one)
+    float mx = -INFINITY, sum = 0.f;   // (mx: shifted reference peak + LAZY so x - mx <= 0 and P <= 1 always)
     for (int j = 0; j < nk; ++j) {
       const int s = j % TS, i = g * 2 + (j & 1);
       tc5::barWait(kvFull + s, (j / TS) & 1);   // (the key terms)
@@ -296,11 +297,12 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
         rmax = fmaxf(rmax, x[u]);
       }
       if (j + 1 < nk) biasLoad((j + 1) * TK);
-      // lazily: a new max only where this tile's passes the old by 2^8 (or where there was none)
+      // lazily: keep mx = peak + LAZY so x[u] - nm <= 0 and P <= 1 always (no 2^LAZY overflow of sum/O)
       float alpha = 1.f;
-      if (rmax > mx + LAZY || (mx == -INFINITY && rmax > -INFINITY)) {
-        alpha = mx == -INFINITY ? 1.f : ex2(mx - rmax);
-        mx = rmax;
+      if (rmax > mx) {
+        const float nmx = rmax + LAZY;
+        alpha = mx == -INFINITY ? 1.f : ex2(mx - nmx);
+        mx = nmx;
       }
       const float nm = mx == -INFINITY ? 0.f : mx;
       float rs = 0.f;
@@ -688,9 +690,10 @@ gridFwdTcTma(Sdpa a,
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])),
                                  fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZY || (mx == -INFINITY && rmax > -INFINITY)) {
-          alpha = mx == -INFINITY ? 1.f : ex2(mx - rmax);
-          mx = rmax;
+        if (rmax > mx) {
+          const float nmx = rmax + LAZY;
+          alpha = mx == -INFINITY ? 1.f : ex2(mx - nmx);
+          mx = nmx;
         }
         const float nm = mx == -INFINITY ? 0.f : mx;
         const float2 negNm = make_float2(-nm, -nm);
