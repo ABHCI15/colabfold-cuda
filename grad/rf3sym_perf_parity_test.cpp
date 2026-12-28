@@ -472,7 +472,91 @@ static void assertFullPipelineParity(const char* label, const RF3Case& C) {
   assertBitVec(gmNew, gmRef, label);
 }
 
+// Direct multi-thread regression test for ResidueWorkerTeam when useT varies across consecutive batches
+// (reproduces KITE's #8135830435 useT=2 -> useT=3 interleaving & verifies full T-1 generation barrier under TSan/ASan).
+static void testWorkerTeamVariableUseTRace() {
+  // 1. Deterministic 3-thread (useT=2 -> useT=3) interleaving test where helper 2 finishes immediately
+  //    while helper 1 is held inside batch B; team.run(3, ...) must not return before helper 1 finishes.
+  {
+    rf3sym::detail::ResidueWorkerTeam team(3, false);
+    for (int rep = 0; rep < 64; ++rep) {
+      int batchASeen[3] = {0, 0, 0};
+      team.run(2, [&](int tid, int tot) {
+        if (tot != 2 || tid < 0 || tid >= 2) {
+          std::fprintf(stderr, "FAIL worker_team batch A: unexpected tid=%d tot=%d\n", tid, tot);
+          std::exit(1);
+        }
+        batchASeen[tid] += 1;
+      });
+      if (batchASeen[0] != 1 || batchASeen[1] != 1 || batchASeen[2] != 0) {
+        std::fprintf(stderr, "FAIL worker_team batch A counts: %d %d %d\n",
+                     batchASeen[0], batchASeen[1], batchASeen[2]);
+        std::exit(1);
+      }
+
+      std::atomic<bool> h2Done{false};
+      std::atomic<bool> h1Done{false};
+      int batchBSeen[3] = {0, 0, 0};
+      team.run(3, [&](int tid, int tot) {
+        if (tot != 3 || tid < 0 || tid >= 3) {
+          std::fprintf(stderr, "FAIL worker_team batch B: unexpected tid=%d tot=%d\n", tid, tot);
+          std::exit(1);
+        }
+        batchBSeen[tid] += 1;
+        if (tid == 2) {
+          h2Done.store(true, std::memory_order_release);
+        } else if (tid == 1) {
+          const auto t0 = std::chrono::steady_clock::now();
+          while (!h2Done.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(20)) break;
+            std::this_thread::yield();
+          }
+          std::this_thread::sleep_for(std::chrono::microseconds(250));
+          h1Done.store(true, std::memory_order_release);
+        }
+      });
+      if (!h1Done.load(std::memory_order_acquire) ||
+          batchBSeen[0] != 1 || batchBSeen[1] != 1 || batchBSeen[2] != 1) {
+        std::fprintf(stderr, "FAIL worker_team batch B premature completion: h1Done=%d counts=%d %d %d\n",
+                     (int)h1Done.load(), batchBSeen[0], batchBSeen[1], batchBSeen[2]);
+        std::exit(1);
+      }
+    }
+  }
+
+  // 2. High-contention 6-thread rapid variable-useT stress test across {1, 2, 6, 3, 5, 2, 4, 6}.
+  {
+    rf3sym::detail::ResidueWorkerTeam team(6, false);
+    const int pattern[8] = {2, 6, 2, 3, 6, 1, 4, 6};
+    for (int it = 0; it < 2000; ++it) {
+      const int reqT = pattern[it & 7];
+      int stackCounts[6] = {0, 0, 0, 0, 0, 0};
+      team.run(reqT, [&](int tid, int tot) {
+        if (tot != reqT || tid < 0 || tid >= reqT) {
+          std::fprintf(stderr, "FAIL worker_team stress it=%d: tid=%d tot=%d reqT=%d\n", it, tid, tot, reqT);
+          std::exit(1);
+        }
+        if (tid == 1 && (it & 15) == 0) {
+          for (int k = 0; k < 256; ++k) rf3sym::detail::ResidueWorkerTeam::cpuPause();
+        }
+        stackCounts[tid] += 1;
+      });
+      for (int t = 0; t < 6; ++t) {
+        const int want = (t < reqT) ? 1 : 0;
+        if (stackCounts[t] != want) {
+          std::fprintf(stderr, "FAIL worker_team stress it=%d t=%d: got=%d want=%d (reqT=%d)\n",
+                       it, t, stackCounts[t], want, reqT);
+          std::exit(1);
+        }
+        stackCounts[t] = -99;  // poison caller stack frame immediately upon return
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
+  std::printf("Running ResidueWorkerTeam variable-useT concurrency regression tests...\n");
+  testWorkerTeamVariableUseTRace();
   std::printf("Running adversarial & edge-case tests for rf3sym...\n");
   // Empty / degenerate inputs
   {
