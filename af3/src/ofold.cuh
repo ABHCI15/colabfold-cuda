@@ -593,8 +593,13 @@ inline int foldOne(const Opts& o) {
     seam("final single", down(t.s, (size_t)c.T * t.Cs), "tap/final_single");
     seam("final pair", downPair(t.z, t.z16, (size_t)c.T * c.T * t.Cz), "tap/final_pair");
   }
-  // The last recycle has read zInit. The heads and denoiser read t.z.
+  // The last recycle has read both initial states. Later stages read t.s and t.z.
+#if LF_OFOLD_GRAPH_V2
+  graph80::freeOwnedBatch({t.sInit, t.zInit});
+  t.sInit = nullptr; t.zInit = nullptr;
+#else
   freeOwned(t.zInit); t.zInit = nullptr;
+#endif
 #if LF_OFOLD_GRAPH_V2
   std::vector<float> dist;
   std::vector<float> gpuContact;
@@ -698,26 +703,30 @@ inline int foldOne(const Opts& o) {
 #endif
 #if LF_OFOLD_GRAPH
   destroyDenoiseGraphs();
+#endif
+#if LF_OFOLD_GRAPH_V2
+  fr(d.atomCond);  // remove its live range before the arena releases idle slabs
+#endif
+#if LF_OFOLD_GRAPH
   tempArena().releaseIdle();
 #endif
   const double sampleS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
   printf("diffusion: %d samples x %d steps in %.2f s\n", o.samples, o.steps, sampleS);
-  // Release the denoiser biases before the confidence head.
+  // Release the denoiser's buffers before the confidence head.
 #if LF_OFOLD_GRAPH_V2
+  graph80::freeOwnedBatch({den, d.single, d.groupsNS, d.validNS, d.tokGroupsNS, d.tokValidNS, d.kGatherNS,
 #if defined(LF_OFOLD_FLASH80_V2) && LF_OFOLD_FLASH80_V2
-  graph80::freeOwnedBatch({(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias,
-                           (void*)d.encBiasH, (void*)d.decBiasH});
-  d.encBiasH = d.decBiasH = nullptr;
-#else
-  graph80::freeOwnedBatch({(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias});
+                           d.encBiasH, d.decBiasH,
 #endif
+                           d.tokBias, d.tokBiasH, d.encBias, d.decBias});
+  d = DenoiseCtx{};
 #else
   for (void* q : {(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias}) freeOwned(q);
-#endif
   d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr;
 #if LF_OFOLD_FLASH80_V2
   for (void* q : {(void*)d.encBiasH, (void*)d.decBiasH}) freeOwned(q);
   d.encBiasH = d.decBiasH = nullptr; d.tokBiasStride = 0;
+#endif
 #endif
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
   const std::string stem = stemOf(o.out);

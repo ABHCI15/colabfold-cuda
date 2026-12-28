@@ -1482,13 +1482,16 @@ inline void confidenceCoreV2T(const Ctx& c, const Trunk& t, const float* mask2T,
 
   // PAE logits -> fused GPU PAE + gterm + interface tmTerm reduction (skips dead pde when !oracle).
   XT* zn = tmp<XT>(P * (size_t)t.Cz);
-  float* lg = tmpf(P * (size_t)ws.Bpae);
 #if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80
   if (!pairfuse80::tryLnBf16ToHalf512(z, zn, P, t.Cz, h("pair_projector/pae_norm/weight"), h("pair_projector/pae_norm/bias")))
 #endif
     ln(z, zn, P, t.Cz, h("pair_projector/pae_norm/weight"), h("pair_projector/pae_norm/bias"));
+  // The normalized pair is independent. Reuse the old pair's storage
+  // for logits on the same stream, including during graph capture.
+  fr(z);
+  float* lg = tmpf(P * (size_t)ws.Bpae);
   lin(zn, h("pair_projector/pae_projection/weight"), lg, P, t.Cz, ws.Bpae);
-  fr(zn); fr(z);
+  fr(zn);
   paeGtermTmReduceWarpK<<<blocks(P * (size_t)32u, 256), 256, 0, STREAM>>>(
       lg, c.tokMask, ws.dChainOf, ws.dTmTab, ws.dCentres, ws.dGWeight,
       ws.dPae, ws.dGterm, ws.dTmTerm, c.T, ws.Bpae, ws.nc);
