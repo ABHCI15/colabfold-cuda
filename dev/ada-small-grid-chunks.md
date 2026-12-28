@@ -49,11 +49,28 @@ cuBLAS 12.8.4.1, GCC 13.3. GPU jobs run sequentially on the same device.
   in 0/19. Both patched tests repeat all 57 emitted files after normalizing only
   the requested mmCIF filename headers. All five samples are compared.
 - Full-workload warm mean: parent 63,846.30 ms, patch 63,896.10 ms (+0.078%).
+  Sampled NVML peak is 23,844 MiB on both arms.
   One parent-then-patch sweep, two warm calls per arm; not a statistical speed
   claim. No profiling or memory tracing on these timed runs.
 - Full-workload patch versus parent changes 13/19 files per call; maximum
   unaligned atom displacement versus parent warm is 1.287725 Å. Repeatability
   is not evidence of biological accuracy.
+
+The changed synthetic 1,000-token, zero-recycle case passes that same
+prespecified check for every patched call and sample. Per-chain CA RMSD to
+seed-1 main f32 (this input has one chain), in Å:
+
+| Sample | Parent warm | Patch | Maximum among main seeds 1/2/3 |
+|---:|---:|---:|---:|
+| 0 | 0.4818 | 0.5030 | 4.7032 |
+| 1 | 0.5542 | 0.5511 | 4.7451 |
+| 2 | 0.5681 | 0.5555 | 4.4415 |
+| 3 | 0.3725 | 0.3721 | 5.5139 |
+| 4 | 0.5138 | 0.5258 | 3.8808 |
+
+This comparison supports a numerical regression assessment. The tiled input
+is not biological accuracy data, and the zero-recycle reference does not
+establish full-workload accuracy.
 
 The natural control is 1TIM chains A and B (247 residues each), without an MSA,
 ten recycles, 200 steps and five samples, with `--memory=8.55`. Its raw refiner
@@ -66,12 +83,43 @@ B 10.8411 Å versus 10.7939 Å. The other four samples pass. This is not a new
 regression, but the three-seed check is not marked passed. One MSA-free target
 and three seeds do not establish general accuracy.
 
-Odd lengths, additional memory limits, other wide-pair models, the selected
-cold/served/batch gates, and a main/f32 comparison of the changed synthetic
-case are still being validated. The PR remains draft pending the results and
-review of prediction changes. A full FoldBench assessment and small-card
-runtime checks have not been performed. A `--memory` limit on a 4090 exercises
-allocator paths; it is not a measurement on a physically smaller card.
+Additional three-call tests (R0 means zero recycles / one trunk pass; all use
+200 steps, five samples and seed 1, with no approximation flag; FP8 enabled
+unless the row says otherwise):
+
+| Case | Parent cold/warm changed files / 19 | Patch cold/warm changed files / 19 | Parent/patch changed files, calls 1/2/3 |
+|---|---:|---:|---|
+| OpenDDE 999, R0 | 0 | 0 | 0,0,0 |
+| OpenDDE 1001, R0 | 15 | 0 | 14,14,14 |
+| OpenDDE 1000, R0, memory 24.0 | 0 | 0 | 0,0,0 |
+| OpenDDE 1000, R0, memory 24.8 | 0 | 0 | 0,0,0 |
+| Protenix-2 1000, R0 | 0 | 0 | 0,0,0 |
+| Mol-1 1000, R0 | 0 | 0 | 0,0,0 |
+| OpenDDE 1000, R0, no FP8 | 0 | 0 | 0,0,0 |
+
+Across 33 successful inference runs, 73 calls / 365 samples / 1,387 output
+files pass finite-value and ranking checks. Every selected confidence JSON
+also matches its ranking winner. [Recorded results](ada-small-grid-chunks-results.json)
+include input hashes, output signatures, each call's timings, per-chain
+comparisons, the gate log and the rejected unsupported-flag setup attempt.
+
+The other-model tests are one-pass regression controls, not full-workload
+Bench7 scores. The selected upstream AF3 gate passed all eight cold cases
+against an external baseline first recorded from the untouched parent on this
+RTX 4090, using the upstream tolerances. OpenDDE, OpenDDE-v2, Mol-1, Protenix-2,
+OpenBind-0 and Chai-1 then passed the resident-server and batch arms with zero
+failures. The resident cases include the first job again after the others,
+and the batch harness checks its broken-line recovery. No official baseline
+was overwritten. This is the selected six-model suite, not the full AF3 gate.
+
+The maintainer reviewed the patch and [requested readiness after the odd-length
+and served tests](https://github.com/sokrypton/colabfold-cuda/pull/1005#issuecomment-8161868107),
+which now pass. They confirmed that FoldBench and the three-seed envelope are
+not acceptance requirements for this batching-only change, and plan an L40S
+check. The failed unchanged-parent control remains reported above. Full
+FoldBench and physical small-card runtime checks have not been performed. A
+`--memory` limit on a 4090 exercises allocator paths; it is not a measurement
+on a physically smaller card.
 
 ## Reproduction
 
