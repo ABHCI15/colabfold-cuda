@@ -622,8 +622,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   } contactTapGuard{!FRAMES_DIR.empty() && !warm};
   // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
   const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
-  const bool haveBins = givenBins && (opts.confidenceMode == lf::ConfidenceMode::Full || !FRAMES_DIR.empty());
-  if (!warm && (givenBins || opts.distogram || opts.distogramProbs)) {
+  const bool saveOutput = out != "/dev/null";
+  const bool saveDisto = saveOutput && (opts.distogram || opts.distogramProbs);
+  const bool haveBins = givenBins && ((saveOutput && opts.confidenceMode == lf::ConfidenceMode::Full) || !FRAMES_DIR.empty());
+  if (!warm && (givenBins || saveDisto)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
     if (givenBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
@@ -634,7 +636,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (tight) releaseScratch();
       return 1;
     }
-    if (haveBins || opts.distogram || opts.distogramProbs) {
+    if (haveBins || saveDisto) {
     size_t P = (size_t)T * T;
     // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
     // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
@@ -643,7 +645,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     FILE* logits = nullptr; FILE* probFile = nullptr;
     std::vector<float> block;
     std::function<void(const float*, size_t)> save;
-    if (opts.distogram || opts.distogramProbs) {
+    if (saveDisto) {
       if (opts.distogram) path = confidenceStem(out) + "_distogram_logits.npy";
       if (opts.distogramProbs) probsPath = confidenceStem(out) + "_distogram.npy";
       if (mg::RANK == 0 && opts.distogram) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});

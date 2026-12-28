@@ -1291,7 +1291,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
     }
   }
-  if (RAW_CONFIDENCES) {
+  const bool saveOutput = out != "/dev/null";
+  if (saveOutput && RAW_CONFIDENCES) {
     if (AF2_TIGHT || paeLogits == nullptr) {
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
       release();
@@ -1381,7 +1382,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
     catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
-  } else {
+  } else if (saveOutput) {
     pdbText = formatPdb();
     FILE* f = openOut(out, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
@@ -1389,7 +1390,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
-  if (writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
+  if (saveOutput &&
+      writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
                        chainScores, chainLayout)) { release(); return 1; }
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
   if (chains) printf("  ipTM %.4f", iptm);
@@ -1417,9 +1419,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (lo.size() > 4 && (lo.compare(lo.size() - 4, 4, ".pdb") == 0 || lo.compare(lo.size() - 4, 4, ".cif") == 0)) return p.substr(0, p.size() - 4);
       return p;
     };
-    const std::string stem = stripExt(out);
-    { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
-    printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
+    const std::string outRelaxed = saveOutput ? stripExt(out) + "_relaxed.pdb" : out;
+    if (saveOutput) {
+      FILE* rf = openOut(outRelaxed, "w");
+      fwrite(relaxed.data(), 1, relaxed.size(), rf);
+      closeOut(rf, outRelaxed);
+    }
+    printf("relaxed: %s  -> %s  (%.0f ms)\n", summary.c_str(), outRelaxed.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
   release();
   return 0;
