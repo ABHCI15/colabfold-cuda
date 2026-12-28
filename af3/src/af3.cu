@@ -2113,7 +2113,7 @@ static int foldMain(int argc, char** argv) {
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
         if (shortHere) releaseScratch({ "conf.pair" });
         // (and its heads' row chunks, over 1 GB: the next sample's blocks take the whole forms that fitted without them)
-        if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
+        if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
         releaseConcatCopies(); memReport("confidence");
         }
       }

@@ -438,11 +438,25 @@ __global__ void transposedRowsK(const float* z, float* out, size_t r0, size_t cn
   int c = (int)(t % C); size_t ij = r0 + t / C; size_t i = ij / T, j = ij % T;
   out[t] = pairLd<PT>(z, (j * T + i) * C + c);
 }
-// a chunk of the pair's own rows [r0, r0 + cnt), widened (a bf16 pair's, TRUNK_PAIR16)
+// A chunk of contiguous pair rows, optionally summed with the same rows of an already transposed shard.
 template <class PT = float>
-__global__ void ownRowsK(const float* z, float* out, size_t r0, size_t cnt, int C) {
+__global__ void ownRowsK(const float* z, float* out, size_t r0, size_t cnt, int C, const float* other = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < cnt * C) out[t] = pairLd<PT>(z, r0 * C + t);
+  if (t >= cnt * C) return;
+  size_t i = r0 * C + t;
+  float v = pairLd<PT>(z, i);
+  out[t] = other ? v + pairLd<PT>(other, i) : v;
+}
+// The PDE projection and its expectation have finished reading ln on STREAM before the PAE uses it.
+// Read either pair type directly into the norm. Only an unnormalised 16-bit pair needs explicit widening.
+inline const float* confidencePaeRows(const float* pair, bool p16, size_t r0, float* ln, size_t cnt, int C,
+                                      const std::string& P) {
+  if (hasW(P + ".paeLogitsLnScale"))
+    layerNormPairRows(pair, p16, r0, ln, cnt, C, P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
+  else if (p16)
+    ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, ln, r0, cnt, C);
+  else return pair + r0 * C;
+  return ln;
 }
 // a chunk's own logits from its inter-chain ones (interChainLogitsRowsK, into a chunk-sized buffer)
 __global__ void interChainLogitsChunkK(float* chunk, const float* inter, const int* asym, int n, int bins, size_t r0, size_t cnt) {
@@ -1421,8 +1435,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     interChainLogitsK<<<blocks(pairs * NB), 256, 0, STREAM>>>(logits, interLogits, asymDev, n, NB);
   };
   if (hasW(P + ".interHalfDistanceLogits") && !preSym) { fprintf(stderr, "split PDE heads need the pre-symmetrised PDE\n"); lfExit(1); }
-  // a head's logits, LN(x) W (with boltz2's inter-chain half), a chunk of rows at a time when chunked
-  float* sym = needPde && preSym && chunked ? scratch<float>("conf.sym", rowsPer * C) : nullptr;
+  // The normalised PDE needs a separate input only when the sum precedes the norm.
+  const bool normPde = needPde && hasW(P + ".logitsLnScale");
+  float* sym = normPde && preSym && chunked ? scratch<float>("conf.sym", rowsPer * C) : nullptr;
   // chunked: a chunk's logits (with boltz2's inter-chain half) and their expectation, pair by pair
   auto chunkLogits = [&](const float* xn, size_t r0, size_t cnt, const std::string& w, const std::string& inter) {
     linear<float, float>(xn, logits, cnt, C, NB, P + "." + w);
@@ -1468,31 +1483,23 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
     // LN(z_ji)): one projection of the summed norms, its own chunk - the same logits up to rounding
-    float* sym2 = needPde && !preSym ? scratch<float>("conf.symT", rowsPer * C) : nullptr;
-    float* ln2 = needPde && !preSym ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
-    float* own = p16 ? scratch<float>("conf.own", rowsPer * C) : nullptr;
-    auto ownRows = [&](size_t r0, size_t cnt) -> const float* {     // a chunk of the pair's rows, as f32
-      if (!p16) return pair + r0 * C;
-      ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
-      return own;
-    };
+    float* sym2 = normPde && !preSym ? scratch<float>("conf.symT", rowsPer * C) : nullptr;
+    float* ln2 = normPde && !preSym ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
     if (needPde) for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
-      const float* x = preSym ? nullptr : ownRows(r0, cnt);
-      if (preSym) {
-        if (p16) symmetriseRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym, r0, cnt, n, C);
-        else symmetriseRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym, r0, cnt, n, C);
-        x = sym;
-      }
-      const float* xn = headNorm(x, ln, cnt, C, "logitsLn");
-      if (!preSym) {
-        // (no head norm, the rows are the pair's own: copied before the transposed rows are added to them)
-        if (xn != ln) { CK(cudaMemcpyAsync(ln, xn, cnt * C * 4, cudaMemcpyDeviceToDevice, STREAM)); xn = ln; }
+      if (preSym || !normPde) {
+        float* sum = normPde ? sym : ln;
+        if (p16) symmetriseRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sum, r0, cnt, n, C);
+        else symmetriseRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sum, r0, cnt, n, C);
+        if (normPde) layerNorm2<float, float>(sum, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+      } else {
+        layerNormPairRows(pair, p16, r0, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
         if (p16) transposedRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
         else transposedRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
-        addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, headNorm(sym2, ln2, cnt, C, "logitsLn"), cnt * C);
+        layerNorm2<float, float>(sym2, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+        addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, ln2, cnt * C);
       }
-      chunkLogits(xn, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
+      chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
     }
     static const int paeFusedEnv = 1;
@@ -1531,14 +1538,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #endif
     } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
-      const float* xn = nullptr;
-      if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
-        layerNorm2<P16, float>(reinterpret_cast<const P16*>(pair) + r0 * C, ln, cnt, C,
-                                         P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
-        xn = ln;
-      } else {
-        xn = headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn");
-      }
+      const float* xn = confidencePaeRows(pair, p16, r0, ln, cnt, C, P);
       chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
       if (confOptOn && NB == 64) {
         expectationTmChain64K<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, r0, n,
@@ -1583,7 +1583,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // When the heads borrowed the next sample's block scratch, return their
   // large buffers on both deferred exits too. Only the tight path synchronizes.
   auto releaseTight = [&] {
-    if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
+    if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
   };
   if (CONF_DEFER) {
     ConfDeferred& d = *CONF_DEFER;
@@ -1925,9 +1925,8 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   const size_t rowsPer = std::max<size_t>(1, std::min(std::max<size_t>(hp, 1), CHUNK / C));
   float* ln = scratch<float>("conf.ln", rowsPer * C);
-  float* ln2 = scratch<float>("conf.ln2", rowsPer * C);
-  float* own = scratch<float>("conf.own", rowsPer * C);
-  float* trn = scratch<float>("conf.symT", rowsPer * C);
+  const bool normPde = hasW(P + ".logitsLnScale");
+  float* ln2 = normPde ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
   float* logits = scratch<float>("conf.logits", rowsPer * NB);
   // boltz2's pair heads: an intra-chain and an inter-chain projection, each pair taking its own
   const int* asymDev = Idev("batch.asymId");
@@ -1940,22 +1939,20 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   };
   for (size_t r0 = 0; r0 < hp; r0 += rowsPer) {
     size_t cnt = std::min(rowsPer, hp - r0);
-    ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
-    ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>((const float*)czT.local, trn, r0, cnt, C);
-    // the PDE: AF3 symmetrises after the projection (W LN(z_ij) + W LN(z_ji), through linearity one projection of the
-    // summed norms), protenix2 before it (LN(z_ij + z_ji) W) - the one-GPU head's chunked forms
-    const float* xn;
-    if (preSym) {
-      addK<<<blocks(cnt * C), 256, 0, STREAM>>>(trn, own, cnt * C);
-      xn = headNorm(trn, ln, cnt, C, "logitsLn");
+    // Both shards are contiguous. Keep the old operand order for each PDE, including the no-norm case.
+    const float* trn = (const float*)czT.local;
+    if (preSym || !normPde) {
+      float* sum = normPde ? ln2 : ln;
+      ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(preSym ? trn : pair, sum, r0, cnt, C, preSym ? pair : trn);
+      if (normPde) layerNorm2<float, float>(sum, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
     } else {
-      xn = headNorm(own, ln, cnt, C, "logitsLn");
-      if (xn != ln) { CK(cudaMemcpyAsync(ln, xn, cnt * C * 4, cudaMemcpyDeviceToDevice, STREAM)); xn = ln; }
-      addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, headNorm(trn, ln2, cnt, C, "logitsLn"), cnt * C);
+      layerNormPairRows(pair, true, r0, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+      layerNormPairRows(trn, true, r0, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+      addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, ln2, cnt * C);
     }
-    chunkLogits(xn, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
+    chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
     expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f);
-    chunkLogits(headNorm(own, ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
+    chunkLogits(confidencePaeRows(pair, true, r0, ln, cnt, C, P), r0, cnt, "paeLogits", "paeInterLogits");
     expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f, tm + r0, dPerBin);
     tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmc + r0, cnt, hf + r0, n, NB, ct.chainOf, ct.nc, ct.tables);
   }
