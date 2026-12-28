@@ -198,10 +198,9 @@ FL90_DEVI uint32_t tokUnpackE8H2(uint16_t e) {
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h) : "h"(e));
   return h;
 }
-FL90_DEVI uint32_t tokDecB8_2(uint32_t r, uint32_t sel) {
-  uint32_t v;
-  asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-  return v * 64u + 0x94009400u;
+FL90_DEVI void tokDecB8Pair(uint32_t r, uint32_t& lo, uint32_t& hi) {
+  asm("{\n.reg .b16 a, b;\nmov.b32 {a, b}, %2;\ncvt.rn.f16x2.e4m3x2 %0, a;\ncvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+      : "=r"(lo), "=r"(hi) : "r"(r));
 }
 template <int KEYS>
 FL90_DEVI void tokLoadBiasB8(uint32_t bS, int brow, int bkb, uint32_t (&S)[KEYS / 4]) {
@@ -211,11 +210,9 @@ FL90_DEVI void tokLoadBiasB8(uint32_t bS, int brow, int bkb, uint32_t (&S)[KEYS 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(bS + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)));
-    S[0] = tokDecB8_2(r0, 0x4140u); S[1] = tokDecB8_2(r1, 0x4140u);
-    S[2] = tokDecB8_2(r0, 0x4342u); S[3] = tokDecB8_2(r1, 0x4342u);
+    tokDecB8Pair(r0, S[0], S[2]); tokDecB8Pair(r1, S[1], S[3]);
     if constexpr (KEYS >= 32) {
-      S[4] = tokDecB8_2(r2, 0x4140u); S[5] = tokDecB8_2(r3, 0x4140u);
-      S[6] = tokDecB8_2(r2, 0x4342u); S[7] = tokDecB8_2(r3, 0x4342u);
+      tokDecB8Pair(r2, S[4], S[6]); tokDecB8Pair(r3, S[5], S[7]);
     }
   }
   if constexpr (KEYS > 32) {
@@ -223,11 +220,34 @@ FL90_DEVI void tokLoadBiasB8(uint32_t bS, int brow, int bkb, uint32_t (&S)[KEYS 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(bS + brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4)));
-    S[8]  = tokDecB8_2(r0, 0x4140u); S[9]  = tokDecB8_2(r1, 0x4140u);
-    S[10] = tokDecB8_2(r0, 0x4342u); S[11] = tokDecB8_2(r1, 0x4342u);
+    tokDecB8Pair(r0, S[8], S[10]); tokDecB8Pair(r1, S[9], S[11]);
     if constexpr (KEYS == 64) {
-      S[12] = tokDecB8_2(r2, 0x4140u); S[13] = tokDecB8_2(r3, 0x4140u);
-      S[14] = tokDecB8_2(r2, 0x4342u); S[15] = tokDecB8_2(r3, 0x4342u);
+      tokDecB8Pair(r2, S[12], S[14]); tokDecB8Pair(r3, S[13], S[15]);
+    }
+  }
+}
+// the same with the two row addresses made by the caller (held per thread across the key-tile loop)
+template <int KEYS>
+FL90_DEVI void tokLoadBiasB8T(uint32_t a0, uint32_t a1, uint32_t (&S)[KEYS / 4]) {
+  static_assert(KEYS == 16 || KEYS == 32 || KEYS == 48 || KEYS == 64, "tokLoadBiasB8T KEYS");
+  {
+    uint32_t r0, r1, r2, r3;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a0));
+    tokDecB8Pair(r0, S[0], S[2]); tokDecB8Pair(r1, S[1], S[3]);
+    if constexpr (KEYS >= 32) {
+      tokDecB8Pair(r2, S[4], S[6]); tokDecB8Pair(r3, S[5], S[7]);
+    }
+  }
+  if constexpr (KEYS > 32) {
+    uint32_t r0, r1, r2, r3;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a1));
+    tokDecB8Pair(r0, S[8], S[10]); tokDecB8Pair(r1, S[9], S[11]);
+    if constexpr (KEYS == 64) {
+      tokDecB8Pair(r2, S[12], S[14]); tokDecB8Pair(r3, S[13], S[15]);
     }
   }
 }
@@ -1767,25 +1787,19 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     const uint32_t bS = st + wg * (compactT ? B_TSTR : B_STR);
     const uint32_t kS = st + R * (compactT ? L::BIAS_T : BIAS_B);
     if constexpr (B8) {
-      auto dec2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-        uint32_t v;
-        asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-        return v * 64u + 0x94009400u;
-      };
       if constexpr (compactT) {
         uint32_t r4[4];
         ldsm4x(r4, bS + brow * 16);
-        S[0] = dec2(r4[0], 0x4140u); S[1] = dec2(r4[1], 0x4140u);
-        S[2] = dec2(r4[0], 0x4342u); S[3] = dec2(r4[1], 0x4342u);
+        tokDecB8Pair(r4[0], S[0], S[2]); tokDecB8Pair(r4[1], S[1], S[3]);
       } else {
         auto load16 = [&](int nb0) __attribute__((always_inline)) {
           uint32_t r4[4];
           ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-          S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
-          S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
+          tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+          tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
           if (nb0 + 2 < keys / 8) {
-            S[2 * nb0 + 4] = dec2(r4[2], 0x4140u); S[2 * nb0 + 5] = dec2(r4[3], 0x4140u);
-            S[2 * nb0 + 6] = dec2(r4[2], 0x4342u); S[2 * nb0 + 7] = dec2(r4[3], 0x4342u);
+            tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+            tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
           }
         };
         load16(0);
@@ -2750,6 +2764,8 @@ __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K
   if (tid == 32) issueFull(0, 0, !bPre);
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t bT0 = (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bT1 = (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bT0), "+r"(bT1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   barWait(qFull, 0);
   if (tid == 64) issueFull(1, 1, true);
   uint32_t qa[3][4];
@@ -2792,10 +2808,9 @@ __global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K
     const uint32_t kS = st + (uint32_t)((compactT ? bOffTail : bOffFull) + myS * (compactT ? L::KV_T : L::KV_SZ));
     if constexpr (compactT) {
       uint32_t r4[4]; ldsm4x(r4, bS + brow * 16);
-      S[0] = tokDecB8_2(r4[0], 0x4140u); S[1] = tokDecB8_2(r4[1], 0x4140u);
-      S[2] = tokDecB8_2(r4[0], 0x4342u); S[3] = tokDecB8_2(r4[1], 0x4342u);
+      tokDecB8Pair(r4[0], S[0], S[2]); tokDecB8Pair(r4[1], S[1], S[3]);
     } else {
-      tokLoadBiasB8<64>(bS, brow, bkb, S);
+      tokLoadBiasB8T<64>(bS + bT0, bS + bT1, S);
     }
     if constexpr (keys < BK) {
 #pragma unroll
@@ -3064,6 +3079,8 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   if (tid == 32) { issueFull(0, 0, !bPre); }
 
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t bT0 = (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bT1 = (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bT0), "+r"(bT1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   barWait(qFull, 0);
   if (tid == 64) { issueFull(1, 1, !bPre); }
   if (tid == 96) { issueFull(2, 2, !bPre); }
@@ -3084,20 +3101,15 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   __half2 peaks = __float2half2_rn(-INFINITY), thresholdH{};
   uint32_t bFold = 0u, ovfBad = 0u;
 
-  auto decB8_2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-    uint32_t v;
-    asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-    return v * 64u + 0x94009400u;
-  };
   auto loadBias64 = [&](uint32_t* S, uint32_t bS) __attribute__((always_inline)) {
     if constexpr (B8) {
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-        S[2 * nb0 + 0] = decB8_2(r4[0], 0x4140u); S[2 * nb0 + 1] = decB8_2(r4[1], 0x4140u);
-        S[2 * nb0 + 2] = decB8_2(r4[0], 0x4342u); S[2 * nb0 + 3] = decB8_2(r4[1], 0x4342u);
-        S[2 * nb0 + 4] = decB8_2(r4[2], 0x4140u); S[2 * nb0 + 5] = decB8_2(r4[3], 0x4140u);
-        S[2 * nb0 + 6] = decB8_2(r4[2], 0x4342u); S[2 * nb0 + 7] = decB8_2(r4[3], 0x4342u);
+        ldsm4x(r4, bS + (nb0 == 0 ? bT0 : bT1));
+        tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+        tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
+        tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+        tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
       };
       load16(0); load16(4);
     } else {
@@ -3123,8 +3135,7 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
     loadBias64(S, bS);
     if constexpr (B8) {
       uint32_t r4[4]; ldsm4x(r4, bS + L::B_STR + brow * 16);
-      S[16] = decB8_2(r4[0], 0x4140u); S[17] = decB8_2(r4[1], 0x4140u);
-      S[18] = decB8_2(r4[0], 0x4342u); S[19] = decB8_2(r4[1], 0x4342u);
+      tokDecB8Pair(r4[0], S[16], S[18]); tokDecB8Pair(r4[1], S[17], S[19]);
     } else {
       uint32_t r4[4]; ldsm4x(r4, bS + L::B_STR + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
       S[16] = r4[0]; S[17] = r4[1]; S[18] = r4[2]; S[19] = r4[3];
@@ -5221,20 +5232,15 @@ __global__ void __launch_bounds__(LayR4_128E8<B8>::THREADS, 1) tok90R4_128E8K(co
   __half2 peaks = __float2half2_rn(-INFINITY), thresholdH{};
   uint32_t bFold = 0u, ovfBad = 0u;
 
-  auto decB8_2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-    uint32_t v;
-    asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-    return v * 64u + 0x94009400u;
-  };
   auto loadBias64 = [&](uint32_t* S, uint32_t bS) __attribute__((always_inline)) {
     if constexpr (B8) {
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
         ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-        S[2 * nb0 + 0] = decB8_2(r4[0], 0x4140u); S[2 * nb0 + 1] = decB8_2(r4[1], 0x4140u);
-        S[2 * nb0 + 2] = decB8_2(r4[0], 0x4342u); S[2 * nb0 + 3] = decB8_2(r4[1], 0x4342u);
-        S[2 * nb0 + 4] = decB8_2(r4[2], 0x4140u); S[2 * nb0 + 5] = decB8_2(r4[3], 0x4140u);
-        S[2 * nb0 + 6] = decB8_2(r4[2], 0x4342u); S[2 * nb0 + 7] = decB8_2(r4[3], 0x4342u);
+        tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+        tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
+        tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+        tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
       };
       load16(0); load16(4);
     } else {
@@ -5260,8 +5266,7 @@ __global__ void __launch_bounds__(LayR4_128E8<B8>::THREADS, 1) tok90R4_128E8K(co
     loadBias64(S, bS);
     if constexpr (B8) {
       uint32_t r4[4]; ldsm4x(r4, bS + L::B_STR + brow * 16);
-      S[16] = decB8_2(r4[0], 0x4140u); S[17] = decB8_2(r4[1], 0x4140u);
-      S[18] = decB8_2(r4[0], 0x4342u); S[19] = decB8_2(r4[1], 0x4342u);
+      tokDecB8Pair(r4[0], S[16], S[18]); tokDecB8Pair(r4[1], S[17], S[19]);
     } else {
       uint32_t r4[4]; ldsm4x(r4, bS + L::B_STR + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
       S[16] = r4[0]; S[17] = r4[1]; S[18] = r4[2]; S[19] = r4[3];
@@ -8580,19 +8585,14 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
     if constexpr (B8) {
-      auto dec2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-        uint32_t v;
-        asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-        return v * 64u + 0x94009400u;
-      };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
         ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-        S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
-        S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
+        tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+        tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
-          S[2 * nb0 + 4] = dec2(r4[2], 0x4140u); S[2 * nb0 + 5] = dec2(r4[3], 0x4140u);
-          S[2 * nb0 + 6] = dec2(r4[2], 0x4342u); S[2 * nb0 + 7] = dec2(r4[3], 0x4342u);
+          tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+          tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
         }
       };
       load16(0);
@@ -9487,6 +9487,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t bT0 = (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bT1 = (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bT0), "+r"(bT1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   constexpr uint64_t D128_HI = ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
@@ -9611,7 +9613,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     barWait(bFull + bBar, bph);
     const uint32_t bS = smBase + bOff;
     if constexpr (B8) {
-      tokLoadBiasB8<keys>(bS, brow, bkb, S);
+      tokLoadBiasB8T<keys>(bS + bT0, bS + bT1, S);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -10371,6 +10373,8 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   constexpr uint64_t DVT_HI = (8ull << 16) | (32ull << 32);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBaseV = __shfl_sync(~0u, su(smem), 0);
+  uint32_t bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bA1 = smBaseV + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bA0), "+r"(bA1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   const int ql = warp * 16 + g;
   half* qp0_32 = reinterpret_cast<half*>(smem + L::Q_OFF + (3 * wg + 0) * Q_B);
   half* Ys = qp0_32 + (size_t)warp * 16 * D;
@@ -10437,19 +10441,14 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     barWait(bFull + bs, bph);
     if constexpr (B8) {
       const uint32_t bS = smBaseV + (uint32_t)bs * 4096u;
-      auto dec2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-        uint32_t v;
-        asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-        return v * 64u + 0x94009400u;
-      };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-        S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
-        S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
+        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+        tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+        tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
-          S[2 * nb0 + 4] = dec2(r4[2], 0x4140u); S[2 * nb0 + 5] = dec2(r4[3], 0x4140u);
-          S[2 * nb0 + 6] = dec2(r4[2], 0x4342u); S[2 * nb0 + 7] = dec2(r4[3], 0x4342u);
+          tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+          tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
         }
       };
       load16(0);
@@ -10969,6 +10968,8 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t bT0 = (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bT1 = (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bT0), "+r"(bT1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   constexpr uint64_t D128_HI = ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
   constexpr uint64_t D32_HI  = ((uint64_t)(256 >> 4) << 32)  | ((uint64_t)3 << 62);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
@@ -11079,7 +11080,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     uint32_t S[keys / 4];
     const uint32_t bS = smBase + (uint32_t)bs * B_SLOT;
     if constexpr (B8) {
-      tokLoadBiasB8<keys>(bS, brow, bkb, S);
+      tokLoadBiasB8T<keys>(bS + bT0, bS + bT1, S);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -12087,6 +12088,8 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   constexpr uint64_t DVT_HI = (8ull << 16) | (32ull << 32);
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBaseV = __shfl_sync(~0u, su(smem), 0);
+  uint32_t bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)), bA1 = smBaseV + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+  asm volatile("" : "+r"(bA0), "+r"(bA1));   // per-thread bias row offsets, held: ptxas otherwise rebuilds them for every load
   const int h = isSpill ? (baseH + wg) : hReg;
   const int qA = isSpill ? 18 : ((wg < 2 || wg == 5) ? qt0 : ((wg < 4) ? qt1 : qt2));
   const int qB = isSpill ? 18 : ((wg < 2) ? qt0 : ((wg < 4 || wg == 5) ? qt1 : qt2));
@@ -12113,19 +12116,14 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     barWait(bFull + bs, bph);
     if constexpr (B8) {
       const uint32_t bS = smBaseV + (uint32_t)bs * 4096u;
-      auto dec2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
-        uint32_t v;
-        asm("prmt.b32 %0, %1, 0, %2;\n" : "=r"(v) : "r"(r), "r"(sel));
-        return v * 64u + 0x94009400u;
-      };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
-        S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
-        S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
+        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+        tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
+        tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
-          S[2 * nb0 + 4] = dec2(r4[2], 0x4140u); S[2 * nb0 + 5] = dec2(r4[3], 0x4140u);
-          S[2 * nb0 + 6] = dec2(r4[2], 0x4342u); S[2 * nb0 + 7] = dec2(r4[3], 0x4342u);
+          tokDecB8Pair(r4[2], S[2 * nb0 + 4], S[2 * nb0 + 6]);
+          tokDecB8Pair(r4[3], S[2 * nb0 + 5], S[2 * nb0 + 7]);
         }
       };
       load16(0);

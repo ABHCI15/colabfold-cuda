@@ -1257,14 +1257,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         (void)scratch<half>("ab.gathered", fqR * Wd);
         (void)scratch<__nv_bfloat16>("ab.act16", fqR * Cenc);
         (void)scratch<float>("atoma.scaledC", atoms * (size_t)ns * 3);
-        struct AtomFullWarm { size_t maxQR = 0; bool e8 = false, ffnE8 = false; };
+        // (once per (atom rows, samples), not per new maximum: a smaller job can take an atom feed-forward / attention form whose weights
+        //  no larger job has packed, and a pack inside the capture allocates: "operation not permitted when stream is capturing")
+        struct AtomFullWarm { std::set<std::pair<size_t, int>> rows; bool e8 = false, ffnE8 = false; };
         static LF_TLS AtomFullWarm afw;
         static LF_TLS bool afwHooked = false;
         if (!afwHooked) {
           FORGET_HOOKS.push_back([] { afw = AtomFullWarm{}; });
           afwHooked = true;
         }
-        if (fqR > afw.maxQR) {
+        if (!afw.rows.count({ fullQ1, ns })) {
           const bool savedLate = lfmath::DIFF_LATE_1A;
           lfmath::DIFF_LATE_1A = false;
           float* warmScaled = scratch<float>("dn.scaled", (size_t)ns * atoms * 3);
@@ -1275,7 +1277,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           (void)atomDecoder(dfOpt->enc.tokenAct, dfOpt->enc, dfOpt->dec, nullptr);
           ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false; ENC_ACT32_SKIPPED = false;
           lfmath::DIFF_LATE_1A = savedLate;
-          afw.maxQR = fqR;
+          afw.rows.insert({ fullQ1, ns });
           afw.e8 = afw.e8 || lfmath::ATOM_E8_USED;
           afw.ffnE8 = afw.ffnE8 || lfmath::ATOM_FFN_E8_USED;
         }
@@ -1441,7 +1443,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // Multi-phase joined WHILE graph for ToMA (explicit tomaActive per phase, zero mid-run stall):
       // Splits [2..steps] at the sorted union of active boundaries {tomaCut, trimCut, cutStep} so
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
-      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for short workloads (rows <= 3200 8-bit / 2240 16-bit),
+      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
       // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
       if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1)) {
         const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
