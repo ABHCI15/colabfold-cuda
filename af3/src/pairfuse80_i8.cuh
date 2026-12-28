@@ -50,7 +50,7 @@ typedef unsigned long long size_t;
 #define LF_PAIRFUSE80_I8 1
 #endif
 #ifndef LF_PAIRFUSE80_I8_SM89
-#define LF_PAIRFUSE80_I8_SM89 0
+#define LF_PAIRFUSE80_I8_SM89 1
 #endif
 #ifndef LF_PAIRFUSE80_I8_ALL
 #define LF_PAIRFUSE80_I8_ALL 0
@@ -2989,13 +2989,14 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
 #ifndef LF_PAIRFUSE80_I8_STANDALONE
 
 inline bool MODEL_ON = false;
+inline bool SM89_MODEL_ON = false;      // (...and the models that keep their FoldBench score with it on RTX 40 and L40S)
 // Hardware/compile/mode eligibility without PAIR16 so warm() can prime ptxReady + smemAttr
 // at model load time in a cold process (where PAIR16 is still false).
 inline bool eligible() {
 #if LF_PAIRFUSE80_I8_ANY && !LF_REG_STAGES && !LF_PAIR_FP16
   const int cc = ccOf();
   const bool sm80Ok = (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_V2_ANY) && cc >= 80 && cc < 89 && int8Asked();
-  const bool sm89Ok = LF_PAIRFUSE80_I8_SM89 && cc == 89 && fp8Tensor() && !lfmath::allowApprox();
+  const bool sm89Ok = LF_PAIRFUSE80_I8_SM89 && SM89_MODEL_ON && cc == 89 && fp8Tensor() && !lfmath::allowApprox();
   return MODEL_ON && (sm80Ok || sm89Ok) && bf16Kernels();
 #else
   return false;
