@@ -227,6 +227,21 @@ __global__ void concatColsK(TD* dst, const TA* a, int ca, const float* b, int cb
 #ifndef LF_OFOLD_BIAS_PAGE_MIB
 #define LF_OFOLD_BIAS_PAGE_MIB 0
 #endif
+#if LF_OFOLD_FLASH80_V2
+// A packed block has a different pitch, axis order and log base. Keep
+// ordinary biases when we already know a token projection cannot use it.
+inline bool canPackTokenBias(const Ctx& c, int H) {
+  if (EXACT || H <= 0 || H > 32 || c.T > 65535 || !ofoldFlash80::readyV2()) return false;
+  const L a{"coordinate_denoiser/token_refiner/token_encoder/blocks/attention/projection/", 0};
+  const int inner = a.dim("query_projection/weight", 0);
+  if (inner % H || !ofoldFlash80::canLaunch16(1, c.T, c.T, H, inner / H, inner, inner, inner, inner, inner))
+    return false;
+  if (a.has("query_projection/bias") && ((uintptr_t)(const float*)a("query_projection/bias") & 15u)) return false;
+  // These are stacked across blocks, with one shared mirror per projection.
+  return a("query_projection/weight").h && a("key_projection/weight").h &&
+         a("value_projection/weight").h && a("gate_projection/weight").h && a("output_projection/weight").h;
+}
+#endif
 // the token encoder's per-block pair biases from the conditioned pair (noise-independent)
 template <class PT>
 inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
@@ -243,17 +258,19 @@ inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
   [[maybe_unused]] constexpr bool biasPaged = false;
 #endif
 #if LF_OFOLD_FLASH80_V2
-  const bool useV2Bias = narrow && !biasPaged && ofoldFlash80::readyV2() && d.Htok <= 32;
+  const bool useV2Bias = narrow && !biasPaged && canPackTokenBias(c, d.Htok);
   const int Tpad = useV2Bias ? ((c.T + 7) & ~7) : c.T;
   d.tokBiasStride = useV2Bias ? Tpad : 0;
   if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * (size_t)d.Htok * (size_t)c.T * (size_t)Tpad);
-  if (narrow && ofoldFlash80::readyV2() && d.encBias && d.decBias && d.Hatom > 0 && d.Hatom <= 32) {
+  if (LF_OFOLD_FUSE_ELEM && narrow && ofoldFlash80::readyV2() && d.encBias && d.decBias && d.Hatom > 0 && d.Hatom <= 32) {
     const int nbAtom = dimP("coordinate_denoiser/atom_encoder_pair_bias_projection/pair_norms/weight", 0);
-    const size_t atomElems = (size_t)nbAtom * (size_t)c.NW * (size_t)d.Hatom * (size_t)WQ * (size_t)WK;
-    if (!d.encBiasH) d.encBiasH = odallocT<half>(atomElems);
-    if (!d.decBiasH) d.decBiasH = odallocT<half>(atomElems);
-    ofoldFlash80::biasTransposeScale(d.encBiasH, d.encBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
-    ofoldFlash80::biasTransposeScale(d.decBiasH, d.decBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
+    if (nbAtom > 0 && c.NW > 0 && c.NW <= 65535 / nbAtom) {
+      const size_t atomElems = (size_t)nbAtom * (size_t)c.NW * (size_t)d.Hatom * (size_t)WQ * (size_t)WK;
+      if (!d.encBiasH) d.encBiasH = odallocT<half>(atomElems);
+      if (!d.decBiasH) d.decBiasH = odallocT<half>(atomElems);
+      ofoldFlash80::biasTransposeScale(d.encBiasH, d.encBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
+      ofoldFlash80::biasTransposeScale(d.decBiasH, d.decBias, nbAtom * c.NW, WQ, WK, d.Hatom, WK);
+    }
   }
 #else
   if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * P * d.Htok);
@@ -605,6 +622,26 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
   half* kbH = tmp<half>(R * (size_t)C);
   half* kwH = tmp<half>(KW * (size_t)C);
   float* upd = tmpf(R * (size_t)C);
+  // PairFuse, Lin80 and the ordinary loop share both the fast path
+  // and its fallback. The natural FP32 atom bias stays available.
+  auto project = [&](const L& a, int b) {
+#if LF_OFOLD_FLASH80_V2
+    if (biasH) {
+      ofoldFlash80::AttnP16 p{};
+      p.biasH = biasH + (size_t)b * c.NW * H * WQ * WK;
+      p.bP = c.NW; p.bB = (long long)H * WQ * WK; p.bH = (long long)WQ * WK; p.bQ = WK;
+      p.mask = c.keyValid; p.mP = c.NW; p.mB = WK;
+      if (mhaHalf80(a, nqH, kwH, NS * c.NW, WQ, WK, C, C, H, p, upd)) return;
+    }
+#else
+    (void)biasH;
+#endif
+    AttnP ap = noBias();
+    ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
+    ap.bQ = (long long)WK * H; ap.bK = H;
+    ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
+    mhaFusedH(a, nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+  };
 #if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
   {
     const L lp0{tr.p + "blocks/", 0};
@@ -643,11 +680,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
         for (int b = 0; b < nb; ++b) {
           const L lp{tr.p + "blocks/", b};
           gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
-          AttnP ap = noBias();
-          ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
-          ap.bQ = (long long)WK * H; ap.bK = H;
-          ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
-          mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+          project(lp.sub("attention/projection"), b);
           const L tp = lp.sub("transition");
           pairfuse80_diff::launchResMulSigLnAda<float, true>(
               h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
@@ -721,11 +754,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
       adaLNToHalf(lp.sub("key_value_norm"), nq, R, C, cond, c.AP, C, kbH);
     }
     gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
-    AttnP ap = noBias();
-    ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
-    ap.bQ = (long long)WK * H; ap.bK = H;
-    ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
-    mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+    project(lp.sub("attention/projection"), b);
     if (batchGates) {
       lin80::mulSigPeriodBiasHalf(h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), R, C, c.AP, nb * C);
     } else {
@@ -747,7 +776,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
       mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, C, c.AP);
     }
   }
-  fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH); fr(g);
+  fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH);
 #else
   float* g = tmpf((size_t)c.AP * (size_t)C);
   for (int b = 0; b < nb; ++b) {
@@ -755,25 +784,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
     adaLNDual(lp.sub("conditioned_norm"), h, R, C, cond, c.AP, C, nq, nqH);
     adaLNToHalf(lp.sub("key_value_norm"), nq, R, C, cond, c.AP, C, kbH);
     gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
-    bool ranV2 = false;
-#if LF_OFOLD_FLASH80_V2
-    if (biasH) {
-      ofoldFlash80::AttnP16 ap16{};
-      ap16.biasH = biasH + (size_t)b * (size_t)c.NW * (size_t)H * WQ * WK;
-      ap16.bP = c.NW; ap16.bB = (long long)H * WQ * WK; ap16.bH = (long long)WQ * WK; ap16.bQ = WK;
-      ap16.mask = c.keyValid; ap16.mP = c.NW; ap16.mB = WK;
-      ranV2 = mhaHalf80(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap16, upd);
-    }
-#else
-    (void)biasH;
-#endif
-    if (!ranV2) {
-      AttnP ap = noBias();
-      ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
-      ap.bQ = (long long)WK * H; ap.bK = H;
-      ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
-      mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
-    }
+    project(lp.sub("attention/projection"), b);
     lin(condH, lp("output_gate_projection/weight"), g, c.AP, C, C);
     mulSigPeriodBias(h, upd, g, lp("output_gate_projection/bias"), R, C, c.AP);
     const L tp = lp.sub("transition");
@@ -782,15 +793,66 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
     lin(cmH, tp("conditioning_gate_projection/weight"), g, c.AP, C, C);
     mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, C, c.AP);
   }
-  fr(g);
 #endif
-  fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd);
+  fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd); fr(g);
 }
 #endif
+#if LF_OFOLD_FLASH80_V2
+// Only needed on a late rejection (e.g. the actual sample batch does not
+// fit the launch grid). Read a single block, ignoring all padded columns.
+__global__ void unpackTokBiasK(float* dst, const half* src, size_t n, int T, int H, int pitch) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const size_t pair = i / H, h = i % H;
+  dst[i] = __half2float(src[(h * T + pair / T) * pitch + pair % T]) * 0.6931471805599453f;
+}
+#endif
+
+// All token loops must consume the representation tokenBiasesT produced.
+template <class TX>
+inline void tokenAttention(const L& a, const Ctx& c, const DenoiseCtx& d, int b, int NS,
+                           const TX* x, float* upd) {
+  const size_t n = (size_t)c.T * c.T * d.Htok;
+  AttnP ap = noBias();
+#if LF_OFOLD_FLASH80_V2
+  float* unpacked = nullptr;
+  if (d.tokBiasStride) {
+    ofoldFlash80::AttnP16 p{};
+    p.bP = 1; p.bQ = d.tokBiasStride; p.bH = (long long)c.T * p.bQ; p.mP = 1;
+    p.biasH = d.tokBiasH + (size_t)b * d.Htok * p.bH;
+    half* converted = nullptr;
+    const half* xh;
+    if constexpr (std::is_same_v<TX, half>) xh = x;
+    else {
+      const size_t rows = (size_t)NS * c.T;
+      converted = tmp<half>(rows * d.Ct);
+      toHalfRowsK<TX><<<blocks(rows * d.Ct), 256, 0, STREAM>>>(x, converted, rows, d.Ct, d.Ct);
+      xh = converted;
+    }
+    const bool ok = mhaHalf80(a, xh, xh, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, p, upd);
+    fr(converted);
+    if (ok) return;
+    unpacked = tmpf(n);
+    unpackTokBiasK<<<blocks(n), 256, 0, STREAM>>>(unpacked, p.biasH, n, c.T, d.Htok, d.tokBiasStride);
+    ap.bias = unpacked;
+  } else
+#endif
+  if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * n;
+  else ap.bias = d.tokBias + (size_t)b * n;
+  ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+#if LF_OFOLD_FUSE_ELEM
+  if constexpr (std::is_same_v<TX, half>) mhaFusedH(a, x, x, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+  else
+#endif
+    mha(a, x, x, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+#if LF_OFOLD_FLASH80_V2
+  fr(unpacked);
+#endif
+}
 // the token encoder (24 PairBiasedConditioned blocks) on h [NS*T, Ct], conditioned on ds [T, Cs]
 inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const float* ds, int NS) {
   const L te{"coordinate_denoiser/token_refiner/token_encoder/"};
-  const size_t R = (size_t)NS * c.T, P = (size_t)c.T * c.T;
+  const size_t R = (size_t)NS * c.T;
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty()) {
     half* dsH = tmp<half>((size_t)c.T * (size_t)d.Cs);
@@ -832,11 +894,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
                                                         bp0("conditioned_norm/conditioning_scale_bias"), R, d.Ct, c.T, d.nTok * 2 * d.Ct);
         for (int b = 0; b < d.nTok; ++b) {
           const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
-          AttnP ap = noBias();
-          if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-          else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-          ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-          mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+          tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrmH, upd);
           const L tp = bp.sub("transition");
           pairfuse80_diff::launchResMulSigLnAda<float, true>(
               h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
@@ -900,11 +958,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
       } else {
         adaLNToHalf(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrmH);
       }
-      AttnP ap = noBias();
-      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-      mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+      tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrmH, upd);
       if (batchGates) {
         lin80::mulSigPeriodBiasHalf(h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"),
                                     R, d.Ct, c.T, d.nTok * d.Ct);
@@ -928,29 +982,13 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
         mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
       }
     }
-    fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH); fr(g);
+    fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
 #else
     float* g = tmpf((size_t)c.T * (size_t)d.Ct);
     for (int b = 0; b < d.nTok; ++b) {
       const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
       adaLNToHalf(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrmH);
-      bool ranV2 = false;
-#if LF_OFOLD_FLASH80_V2
-      if (d.tokBiasH && d.tokBiasStride > 0) {
-        ofoldFlash80::AttnP16 ap16{};
-        ap16.biasH = d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)c.T * (size_t)d.tokBiasStride;
-        ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)c.T * d.tokBiasStride; ap16.bQ = d.tokBiasStride;
-        ap16.mask = nullptr; ap16.mP = 1; ap16.mB = 0;
-        ranV2 = mhaHalf80(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap16, upd);
-      }
-#endif
-      if (!ranV2) {
-        AttnP ap = noBias();
-        if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-        else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-        ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-        mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
-      }
+      tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrmH, upd);
       lin(dsH, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
       mulSigPeriodBias(h, upd, g, bp("output_gate_projection/bias"), R, d.Ct, c.T);
       const L tp = bp.sub("transition");
@@ -959,9 +997,8 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
       lin(cmH, tp("conditioning_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
       mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
     }
-    fr(g);
 #endif
-    fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd);
+    fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd); fr(g);
     (void)te;
     return;
   }
@@ -970,26 +1007,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
   for (int b = 0; b < d.nTok; ++b) {
     const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
     adaLN(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrm);
-    bool ranV2 = false;
-#if LF_OFOLD_FLASH80_V2
-    if (!EXACT && d.tokBiasH && d.tokBiasStride > 0) {
-      half* nrmH = tmp<half>(R * (size_t)d.Ct);
-      toHalfRowsK<float><<<blocks(R * (size_t)d.Ct), 256, 0, STREAM>>>(nrm, nrmH, R, d.Ct, d.Ct);
-      ofoldFlash80::AttnP16 ap16{};
-      ap16.biasH = d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)c.T * (size_t)d.tokBiasStride;
-      ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)c.T * d.tokBiasStride; ap16.bQ = d.tokBiasStride;
-      ap16.mask = nullptr; ap16.mP = 1; ap16.mB = 0;
-      ranV2 = mhaHalf80(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap16, upd);
-      fr(nrmH);
-    }
-#endif
-    if (!ranV2) {
-      AttnP ap = noBias();
-      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
-      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
-      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
-      mha(bp.sub("attention/projection"), nrm, nrm, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
-    }
+    tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrm, upd);
     lin(ds, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct, bp("output_gate_projection/bias"));
     mulSigPeriodK<<<blocks(R * d.Ct), 256, 0, STREAM>>>(h, upd, g, R, d.Ct, c.T, 1);
     moeCondTransition(bp.sub("transition"), h, R, d.Ct, ds, c.T, d.Cs, d.tokGroupsNS, d.tokValidNS);
