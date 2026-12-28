@@ -16,6 +16,14 @@
 #ifndef LF_CONF_TM_GPU
 #define LF_CONF_TM_GPU 1
 #endif
+#ifndef LF_CHAI1_CONF_DEFER
+#define LF_CHAI1_CONF_DEFER 1
+#endif
+
+inline bool confidenceGpuTm(int n) { return LF_CONF_TM_GPU && n > 0 && n <= 16384; }
+// The host deferred layout carries only the global and chain terms. Chai's
+// extra ipTM needs row reduction on the device, even when deferral is enabled.
+inline bool confidenceDeferChai(int n) { return LF_CHAI1_CONF_DEFER && confidenceGpuTm(n); }
 
 namespace gout90 {
 void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
@@ -1030,9 +1038,6 @@ struct ConfDeferred {
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
   std::vector<float> seqBuf; const float* hostSeq = nullptr;
   bool hasPde = true;
-#ifndef LF_CHAI1_CONF_DEFER
-#define LF_CHAI1_CONF_DEFER 0
-#endif
 #if LF_CONF_TM_GPU
   bool gpuTm = false;
   size_t tmMeanOff = 0, tmHasOff = 0;   // offsets in float units inside pin[] (tmMeanOff is 8-byte aligned)
@@ -1557,18 +1562,16 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
-#if LF_CHAI1_CONF_DEFER && LF_CONF_TM_GPU
-  if (CONF_DEFER && ((tmOthers && (n <= 0 || n > 16384)) || tmRna || hf3)) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term (>16384), nucleo's ptm_rna, or helixfold3's head\n"); lfExit(1); }
-#else
-  if (CONF_DEFER && (tmOthers || tmRna || hf3)) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term, nucleo's ptm_rna, or helixfold3's head\n"); lfExit(1); }
-#endif
+  if (CONF_DEFER && ((tmOthers && !confidenceDeferChai(n)) || tmRna || hf3)) {
+    fprintf(stderr, "confidenceHead: no deferred form for the requested TM terms or confidence head\n"); lfExit(1);
+  }
   if (hf3) hf3ConfidencePlddt(out, single, hf3Enc, n, Cs);
   else confidencePlddt(out, single, n, Cs, headNorm);
   if (CONF_DEFER) {
     ConfDeferred& d = *CONF_DEFER;
     const size_t pd = (size_t)n * std::min(dense, 24);
 #if LF_CONF_TM_GPU
-    const bool useGpuTm = (n > 0 && n <= 16384);
+    const bool useGpuTm = confidenceGpuTm(n);
     if (useGpuTm) {
       double* dTmMean = scratch<double>("conf.tmMean", (size_t)n * 2);
       uint8_t* dTmHas = scratch<uint8_t>("conf.tmHas", (size_t)n * 2);
@@ -1611,6 +1614,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       return out;
     }
     d.gpuTm = false;
+#if LF_CHAI1_CONF_DEFER
+    d.hasTmOthers = false;
+#endif
 #endif
     const size_t nMat = needPde ? 4 : 3;
     const size_t need = nMat * pairs + pd;
@@ -1627,7 +1633,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     return out;
   }
 #if LF_CONF_TM_GPU
-  const bool useGpuTmEager = (n > 0 && n <= 16384);
+  const bool useGpuTmEager = confidenceGpuTm(n);
   std::vector<double> tmMeanHost; std::vector<uint8_t> tmHasHost;
   std::vector<float> tmHost;
   std::vector<float> chainHost(pairs);

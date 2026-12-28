@@ -2053,16 +2053,10 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
-#if LF_CHAI1_CONF_DEFER
         deferHere = !shortHere && dense <= 24 &&
-                    (!M.flag("trunk.dialect.chaiConfidence") || (t.n > 0 && t.n <= 16384)) &&
+                    (!M.flag("trunk.dialect.chaiConfidence") || confidenceDeferChai(t.n)) &&
                     !M.flag("trunk.dialect.rnaPtm") &&
                     !M.flag("confidence.hf3");          // (the heads without a deferred form)
-#else
-        deferHere = !shortHere && dense <= 24 && !M.flag("trunk.dialect.chaiConfidence") &&
-                    !M.flag("trunk.dialect.rnaPtm") &&
-                    !M.flag("confidence.hf3");          // (the heads without a deferred form)
-#endif
         if (deferHere && !lastDeferSlot) confStart = s1;
         if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
         CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
