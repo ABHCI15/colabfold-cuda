@@ -27,7 +27,7 @@
 #define LF_DIFF_I8_SM80 1
 #endif
 #ifndef LF_DIFF_I8_SM89
-#define LF_DIFF_I8_SM89 0
+#define LF_DIFF_I8_SM89 1
 #endif
 // On Ada (sm_89), keep QKVg in exact FP16 by default when LF_DIFF_I8_SM89=1 (running Out,
 // SwiGLU Up, and Down in INT8 IMMA). Ablation across 6 complexes x 2 seeds showed V/G INT8 was the
@@ -727,7 +727,7 @@ inline bool active() {
 #else
   const bool pvSafe = false;
 #endif
-  const bool sm89Ok = LF_DIFF_I8_SM89 && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
+  const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && !lfmath::allowApprox();
   if (!pvSafe || !(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for

@@ -139,7 +139,7 @@ inline void prepareModel() {
   if (capturingNow()) return;   // defensive: never pack or poison state inside capture
 
   const bool isChai = DENOISER16 || M.flag("trunk.dialect.chaiAtomStack");
-  if (!eligibleModel(ccOf(), fp8Tensor(), lfmath::allowApprox(), isChai,
+  if (!DIFF_E8_ADA_MODEL || !eligibleModel(ccOf(), fp8Tensor(), lfmath::allowApprox(), isChai,
                      M.flag("trunk.dialect.seqIndexRope"), M.flag("confidence.hf3"),
                      fitsSmem(49152u))) {
     cache.state = PrepState::Failed;

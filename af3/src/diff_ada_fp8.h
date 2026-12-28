@@ -1,7 +1,7 @@
 // diff_ada_fp8.h - Ada Lovelace (sm_89) exact FP32-accum E4M3 diffusion token-transformer GEMM & fused SwiGLU engine.
 //
-// Opt-in compile-time flag (default 0; default builds emit an empty TU and stay 100% SASS-invariant):
-//   - LF_DIFF_ADA_FP8=0 : off (default until scored on FoldBench)
+// Compile-time flag (default 1, for the models FoldBench has passed: DIFF_E8_ADA_MODEL; =0 emits an empty TU):
+//   - LF_DIFF_ADA_FP8=0 : off
 //   - LF_DIFF_ADA_FP8=1 : default --fp8 mode (!allowApprox): Hybrid FP16 Q/K + exact FP32-accum E4M3 V/G, Out,
 //                         and fused Up+SwiGLU (2-branch & Boltz-2 3-branch) -> block-32 E4M3 -> Down
 //                         (--approx is untouched and continues using cuBLASLt fastAccum diffE8Lt)
@@ -17,7 +17,7 @@
 #pragma once
 
 #ifndef LF_DIFF_ADA_FP8
-#define LF_DIFF_ADA_FP8 0
+#define LF_DIFF_ADA_FP8 1
 #endif
 
 #if LF_DIFF_ADA_FP8

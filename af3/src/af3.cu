@@ -470,6 +470,11 @@ static int foldMain(int argc, char** argv) {
 #endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
+  {
+    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
+    DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
+    DIFF_E8_ADA_MODEL = m == "protenix2";
+  }
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (haveWeights && fast) diff_ada_fp8::prepareModel();
 #endif
@@ -704,7 +709,7 @@ static int foldMain(int argc, char** argv) {
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
 #if LF_DIFF_I8_SM80
-    if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && ccOf() == 89)))
+    if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89)))
       (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
 #endif
 #if LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80 || LF_DIFF16_HYBQK_W8_SM80
