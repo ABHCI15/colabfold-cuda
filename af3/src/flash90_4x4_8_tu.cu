@@ -2233,15 +2233,16 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
 
 // Each tail width is a unit of its own (flash90_4x4_8_l{32,48,64}_tu.cu include this file with FL8_4X4_LAST set), so the
 // four instantiations compile in parallel: one unit held all of them and was the build's serial tail. Same kernels.
-#define FL8_4X4_UNIT(L) \
-  void run8_4x4L##L(const Params& p, int sms, bool rh, bool g, cudaStream_t s, bool pdl) { run8_4x4<L>(p, sms, rh, g, s, pdl); }
+// Explicit function names (no token pasting) keep dev/fastcc's unused-define filter active.
+#define FL8_4X4_UNIT(L, FN) \
+  void FN(const Params& p, int sms, bool rh, bool g, cudaStream_t s, bool pdl) { run8_4x4<L>(p, sms, rh, g, s, pdl); }
 #ifdef FL8_4X4_LAST
 #if FL8_4X4_LAST == 32
-FL8_4X4_UNIT(32)
+FL8_4X4_UNIT(32, run8_4x4L32)
 #elif FL8_4X4_LAST == 48
-FL8_4X4_UNIT(48)
+FL8_4X4_UNIT(48, run8_4x4L48)
 #elif FL8_4X4_LAST == 64
-FL8_4X4_UNIT(64)
+FL8_4X4_UNIT(64, run8_4x4L64)
 #else
 #error "FL8_4X4_LAST is 32, 48 or 64"
 #endif
