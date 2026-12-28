@@ -42,7 +42,7 @@ inline LF_TLS bool RESIDUAL_UNTRANSPOSED = false;
 // LayerNorm over the last axis with AF3's fast variance E[x^2] - E[x]^2. One warp a row.
 template <class TI, class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
-layerNormK(const TI* __restrict__ in, TO* __restrict__ out, size_t rows, int C, const float* __restrict__ scale,
+layerNormK(const TI* in, TO* out, size_t rows, int C, const float* __restrict__ scale,
            const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;

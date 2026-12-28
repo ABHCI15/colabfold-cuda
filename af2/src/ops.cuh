@@ -160,7 +160,7 @@ __global__ void layerNormK(const float* x, float* y, size_t rows, int C, const f
 }
 template <int C, class TI = float, bool RELU = false>
 __global__ void __launch_bounds__(256, C >= 384 ? 4 : 8)
-layerNormFastK(const TI* __restrict__ x, float* __restrict__ y, size_t rows,
+layerNormFastK(const TI* x, float* y, size_t rows,
                const float* __restrict__ scale, const float* __restrict__ offset) {
   constexpr int K = C / 32;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -169,7 +169,7 @@ layerNormFastK(const TI* __restrict__ x, float* __restrict__ y, size_t rows,
   const TI* xr = x + row * C;
   float v[K], s = 0.f;
 #pragma unroll
-  for (int k = 0; k < K; ++k) { float xk = (float)__ldg(xr + lane + 32 * k); v[k] = xk; s += xk; }
+  for (int k = 0; k < K; ++k) { float xk = (float)xr[lane + 32 * k]; v[k] = xk; s += xk; }
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   float mean = s / C, q2 = 0.f;
 #pragma unroll

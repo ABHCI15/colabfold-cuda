@@ -199,7 +199,7 @@ __global__ void layerNormK(const float* x, TY* y, size_t rows, int C, const floa
 }
 template <int MAX_K, bool EXACT, class TY = float>
 __global__ void __launch_bounds__(256, (MAX_K <= 16 && EXACT) ? 4 : 2)
-layerNormRegK(const float* __restrict__ x, TY* __restrict__ y, size_t rows, int C,
+layerNormRegK(const float* x, TY* y, size_t rows, int C,
               const float* __restrict__ scale, const float* __restrict__ offset, float eps, int ldx, int ldy) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -211,7 +211,7 @@ layerNormRegK(const float* __restrict__ x, TY* __restrict__ y, size_t rows, int 
   #pragma unroll
   for (int k = 0; k < MAX_K; ++k) {
     int c = k * 32 + lane;
-    float val = (EXACT || c < C) ? __ldg(xr + c) : 0.f;
+    float val = (EXACT || c < C) ? xr[c] : 0.f;
     xv[k] = val;
     s += val;
   }
@@ -284,15 +284,16 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
 // A wide row (C = 512 V, past the register kernels' 1,152): a block of 128 threads a row, V float4s a thread held in
 // registers, the mean and the variance each reduced across the block. ESM-C 6B's 2,560 took the generic layerNormK
 // (8 rows a block, the row read three times from memory): 8.2 ms of a 750-residue fold's 242 calls on a GH200
-template <int V>
-__device__ __forceinline__ void layerNormWideRow(const float* __restrict__ xr, float (&v)[V][4], float& mean, float& inv,
+template <int V, bool ReadOnly = true>
+__device__ __forceinline__ void layerNormWideRow(const float* xr, float (&v)[V][4], float& mean, float& inv,
                                                  float eps, float* red) {
   constexpr int C = V * 512;
   const int t = threadIdx.x, lane = t & 31, w = t >> 5;
   float s = 0.f;
   #pragma unroll
   for (int k = 0; k < V; ++k) {
-    const float4 q = __ldg(reinterpret_cast<const float4*>(xr) + k * 128 + t);
+    const float4* src = reinterpret_cast<const float4*>(xr) + k * 128 + t;
+    const float4 q = ReadOnly ? __ldg(src) : *src;
     v[k][0] = q.x; v[k][1] = q.y; v[k][2] = q.z; v[k][3] = q.w;
     s += q.x + q.y + q.z + q.w;
   }
@@ -321,11 +322,11 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
   } else *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, c2, d);
 }
 template <int V, class TY>
-__global__ void __launch_bounds__(128) layerNormWideK(const float* __restrict__ x, TY* __restrict__ y, int ldx, int ldy,
+__global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
                                                       const float* __restrict__ scale, const float* __restrict__ offset, float eps) {
   __shared__ float red[8];
   float v[V][4], mean, inv;
-  layerNormWideRow<V>(x + (size_t)blockIdx.x * ldx, v, mean, inv, eps, red);
+  layerNormWideRow<V, !std::is_same_v<TY, float>>(x + (size_t)blockIdx.x * ldx, v, mean, inv, eps, red);
   TY* yr = y + (size_t)blockIdx.x * ldy;
   #pragma unroll
   for (int k = 0; k < V; ++k) {

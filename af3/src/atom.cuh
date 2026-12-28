@@ -60,7 +60,7 @@ __global__ void intToFloatK(const int* __restrict__ in, float* __restrict__ out,
 // LayerNorm with the TWO-PASS variance (this module's convention), optional scale/offset.
 template <int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST == 768 ? 4 : 6)
-layerNormSlowK(const float* __restrict__ in, float* __restrict__ out, size_t rows, int C,
+layerNormSlowK(const float* in, float* out, size_t rows, int C,
                const float* __restrict__ scale, const float* __restrict__ offset) {
   int lane = threadIdx.x & 31;
   if constexpr (C_CONST == 16) {
@@ -70,7 +70,7 @@ layerNormSlowK(const float* __restrict__ in, float* __restrict__ out, size_t row
     int c = threadIdx.x & 15;
     const float* x = in + row * 16;
     float* y = out + row * 16;
-    float xv = __ldg(x + c), s = xv;
+    float xv = x[c], s = xv;
     for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
     float mean = s / 16, d = xv - mean, v = d * d;
     for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
@@ -86,7 +86,7 @@ layerNormSlowK(const float* __restrict__ in, float* __restrict__ out, size_t row
     float* y = out + row * C_CONST;
     float xv[K], s = 0, v = 0;
 #pragma unroll
-    for (int k = 0; k < K; ++k) { int c = lane + k * 32; xv[k] = __ldg(x + c); s += xv[k]; }
+    for (int k = 0; k < K; ++k) { int c = lane + k * 32; xv[k] = x[c]; s += xv[k]; }
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
     float mean = s / C_CONST;
 #pragma unroll
@@ -103,14 +103,14 @@ layerNormSlowK(const float* __restrict__ in, float* __restrict__ out, size_t row
   const float* x = in + row * C;
   float* y = out + row * C;
   float s = 0;
-  for (int c = lane; c < C; c += 32) s += __ldg(x + c);
+  for (int c = lane; c < C; c += 32) s += x[c];
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   float mean = s / C, v = 0;
-  for (int c = lane; c < C; c += 32) { float d = __ldg(x + c) - mean; v += d * d; }
+  for (int c = lane; c < C; c += 32) { float d = x[c] - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32)
-    y[c] = (__ldg(x + c) - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
+    y[c] = (x[c] - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
 }
 inline void layerNormSlow(const float* in, float* out, size_t rows, int C, const float* scale,
                           const float* offset) {
