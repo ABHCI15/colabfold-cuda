@@ -917,7 +917,25 @@ inline int ofoldMain(int argc, char** argv) {
   EXACT = f32;
   auto ts = std::chrono::steady_clock::now();
   M.loadBundle(weights, "w");
-  for (int s = 0; s < (int)M.segs.size(); ++s) M.upload(s);
+  // On a 12 GB card the f16 mirror fits, but not alongside its full f32 source.
+  // Let only that temporary source spill. compactWeights replaces it with a device allocation.
+  for (int i = 0; i < (int)M.segs.size(); ++i) {
+    auto& s = M.segs[i];
+    if (!f32 && pages::cardFree() < s.deviceBytes + s.deviceBytes / 2) {
+      int dev, concurrent;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, dev));
+      if (concurrent && !unifiedAvailable()) {
+        {
+          std::lock_guard<std::recursive_mutex> lock(CAPTURE_MU);
+          CK(cudaMallocManaged(&s.device, s.deviceBytes));
+        }
+        if (!M.copyUp(s)) lfFailJob("ofold: cannot upload the weights");
+        continue;
+      }
+    }
+    M.upload(i);
+  }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, f32 ? CUBLAS_PEDANTIC_MATH : CUBLAS_TF32_TENSOR_OP_MATH));
   if (!hasP("pairformer_stack/blocks/pair_attention/hidden_norm/weight")) {
