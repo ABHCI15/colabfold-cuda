@@ -10,6 +10,7 @@
 //                 its head then left out of the step; the disordered set's diffusion terms over protein alone
 //   the update    Adam (0.9, 0.95), max lr 1.8e-3, no weight decay
 #pragma once
+#include "cli.h"
 
 struct Of3Recipe {
   static constexpr const char* prog = "train-of3";
@@ -38,12 +39,21 @@ struct Of3Recipe {
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;
 
+  static double prob(const char* a, const char* v) {
+    const double p = grad::cli::number(a, v);
+    if (!(p >= 0 && p <= 1)) grad::cli::refuse(a, "probability must be in [0, 1]");
+    return p;
+  }
   bool arg(const char* a) {
-    if (!strncmp(a, "--bond=", 7)) { DW.bond = atof(a + 7); bondSet = true; return true; }
+    if (!strncmp(a, "--bond=", 7)) {
+      const double b = grad::cli::number(a, a + 7);
+      if (b < 0) grad::cli::refuse(a, "must be >= 0");
+      DW.bond = b; bondSet = true; return true;
+    }
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     // (initial_training.yml's use_conditioning_prob and use_confidence_emb_prob)
-    if (!strncmp(a, "--conditioning-prob=", 20)) { conditioningProb = atof(a + 20); return true; }
-    if (!strncmp(a, "--confidence-emb-prob=", 22)) { confidenceEmbProb = atof(a + 22); return true; }
+    if (!strncmp(a, "--conditioning-prob=", 20)) { conditioningProb = prob(a, a + 20); return true; }
+    if (!strncmp(a, "--confidence-emb-prob=", 22)) { confidenceEmbProb = prob(a, a + 22); return true; }
     return false;
   }
   bool bondSet = false;

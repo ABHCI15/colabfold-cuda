@@ -336,7 +336,10 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
   const of3::Layout& L = *B.L;
   Diffusion D;
   const size_t A = L.atoms();
-  const double lw = (sigma * sigma + W.sigmaData * W.sigmaData) / ((sigma * W.sigmaData) * (sigma * W.sigmaData));
+  const double sd = W.sigmaData;
+  const double lw = (std::isfinite(sigma) && sigma > 0 && std::isfinite(sd) && sd > 0)
+                        ? (sigma * sigma + sd * sd) / ((sigma * sd) * (sigma * sd))
+                        : 0.0;
   std::vector<double> wa(A, 0);
   std::vector<size_t> live;
   live.reserve(A);
@@ -562,6 +565,11 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
 }
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
+inline int clampBin(double v, int K) {
+  if (!(v >= 0.0)) return 0;
+  const double f = std::floor(v);
+  return f >= K - 1 ? K - 1 : (int)f;
+}
 inline int edgeBin(double v, double lo, double hi, int K) {      // (v > linspace(lo, hi, K - 1)).sum()
   if (K <= 1 || std::isnan(v)) return 0;
   if (K == 2) return v > lo ? 1 : 0;
@@ -661,7 +669,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
           // (in float32, as lddt_dist computes it: an lDDT on a bin edge - a quarter-sum over a small count often is -
           // lands in the bin below where float64 would put it)
           const float norm = 1.0f / (1e-10f + (float)c), lddt = norm * (1e-10f + (float)s);
-          bin[(size_t)t] = std::min(K - 1, (int)std::floor(lddt * (float)K));
+          bin[(size_t)t] = clampBin((double)(lddt * (float)K), K);
         }
       });
     } else {
@@ -769,7 +777,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
           if (cntI == 0) continue;
           const double s = 0.25 * (double)q4, c = (double)cntI;
           const float norm = 1.0f / (1e-10f + (float)c), lddt = norm * (1e-10f + (float)s);
-          bin[(size_t)t] = std::min(K - 1, (int)std::floor(lddt * (float)K));
+          bin[(size_t)t] = clampBin((double)(lddt * (float)K), K);
         }
       });
     }
@@ -862,22 +870,20 @@ inline void frames(const Layout& B, const std::vector<double>& x, const std::vec
         f[atoms[r] / B.dense] = {atoms[r], atoms[r], atoms[r]};
         continue;
       }
-      // O(k) top-3 selection with index tie-break matching std::stable_sort on (ds, s).
-      std::pair<double, int> top0{INFINITY, INT32_MAX}, top1 = top0, top2 = top0;
+      // O(k) top-2 distinct-neighbour selection with index tie-break matching std::stable_sort on (ds, s).
+      std::pair<double, int> top0{INFINITY, INT32_MAX}, top1 = top0;
       for (size_t s = 0; s < k; ++s) {
+        if (s == r) continue;
         double ds = INFINITY;
-        if (s == r) {
-          ds = 0.0;
-        } else if (gm[atoms[s]] > 0 && finiteXYZ(atoms[s])) {
+        if (gm[atoms[s]] > 0 && finiteXYZ(atoms[s])) {
           const double v = dist(x, (size_t)atoms[r], (size_t)atoms[s]);
           if (std::isfinite(v)) ds = v;
         }
         const std::pair<double, int> cur{ds, (int)s};
-        if (cur < top0) { top2 = top1; top1 = top0; top0 = cur; }
-        else if (cur < top1) { top2 = top1; top1 = cur; }
-        else if (cur < top2) { top2 = cur; }
+        if (cur < top0) { top1 = top0; top0 = cur; }
+        else if (cur < top1) { top1 = cur; }
       }
-      f[atoms[r] / B.dense] = {atoms[(size_t)top1.second], atoms[(size_t)top0.second], atoms[(size_t)top2.second]};
+      f[atoms[r] / B.dense] = {atoms[(size_t)top0.second], atoms[r], atoms[(size_t)top1.second]};
     }
   }
   collinearOk.assign((size_t)std::max(0, n), 0);
@@ -886,6 +892,7 @@ inline void frames(const Layout& B, const std::vector<double>& x, const std::vec
 
 // express_coordinate_in_frame: b_j - b_i in frame i's basis
 inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& fi, int bj, double out[3]) {
+  if (fi[0] < 0 || fi[1] < 0 || fi[2] < 0 || bj < 0) { out[0] = out[1] = out[2] = 0; return; }
   const auto basis = detail::B2FrameBasis::make(x, fi);
   basis.apply(x, bj, out);
 }

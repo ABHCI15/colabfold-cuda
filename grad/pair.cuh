@@ -408,12 +408,22 @@ __global__ void gateSigCopyBfK(const bf* __restrict__ x, int ldx, bf* __restrict
 // roundings at the same places); 377 -> 252 us at L 256. (A 128-row tile, halving the weight's re-reads, was slower.)
 
 __device__ __forceinline__ void tpLd4(uint32_t* r, const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+  r[0] = r[1] = r[2] = r[3] = 0;
+  __trap();
+#endif
 }
 __device__ __forceinline__ void tpLdT2(uint32_t& b0, uint32_t& b1, const uint16_t* s, int k, int n, int ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(s + (k + (threadIdx.x & 15)) * ld + n);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(a));
+#else
+  b0 = b1 = 0;
+  __trap();
+#endif
 }
 __device__ __forceinline__ float tpBfr(float x) { return __bfloat162float(__float2bfloat16(x)); }
 __device__ __forceinline__ float tpSig(float x) { return 1.f / (1.f + __expf(-x)); }
@@ -608,7 +618,7 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     fuse80::triProj80K<<<(unsigned)((rows + 127) / 128), 256, fuse80::triProj80Smem(), STREAM>>>(tp);
   } else
 #endif
-  if (m.C == 128 && I2 % 32 == 0) {   // (the fused projection: triProjK)
+  if (flash::sm80() && m.C == 128 && I2 % 32 == 0) {   // (the fused projection: triProjK)
     static bool attr = false;
     if (!attr) { GK(cudaFuncSetAttribute(triProjK<128, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triProjSmem<128, 64>())); attr = true; }
     triProjK<128, 64><<<(unsigned)((rows + 63) / 64), 256, triProjSmem<128, 64>(), STREAM>>>(xn, W, bias,
@@ -1110,9 +1120,14 @@ inline void outerToPair(const bf* o2, bf* op, int L, int O, bool back) {
 // warp's rows are consecutive O-element runs. (64 x 64 was the fastest tile, 64-128 rows by 64-128 columns swept;
 // staging the output through shared memory for 16-byte stores changed nothing.)
 __device__ __forceinline__ void ldm4(uint32_t* r, const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+  r[0] = r[1] = r[2] = r[3] = 0;
+  __trap();
+#endif
 }
 template <int KC>
 __global__ void __launch_bounds__(256) opmDopK(const bf* __restrict__ dab, const bf* __restrict__ wo,
@@ -1180,7 +1195,7 @@ __global__ void __launch_bounds__(256) opmDopK(const bf* __restrict__ dab, const
   }
 }
 // whether opmDop covers the shape (Cz 128; O even, O O a multiple of 64; 16-byte rows)
-inline bool opmDopFits(int Cz, int O) { return Cz == 128 && O % 2 == 0 && O * O % 64 == 0; }
+inline bool opmDopFits(int Cz, int O) { return flash::sm80() && Cz == 128 && O % 2 == 0 && O * O % 64 == 0; }
 inline void opmDop(const bf* dab, const bf* wo, bf* do2, int L, int O) {
   constexpr int KC = 128;
   const size_t sm = (64 + 2 * 64) * (KC + 8) * 2;

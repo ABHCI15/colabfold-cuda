@@ -487,5 +487,18 @@ run grad/test-rfd4trunk-f64
 run grad/test-rfd4ae
 run grad/test-rfd4ae --encoder
 run grad/test-rfd4ae-f64
+# Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds
+HT=$(mktemp -d)
+for f in grad/*_test.cpp; do
+  b=$(basename "$f" .cpp)
+  if g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1; then
+    run "$HT/$b"
+  else
+    cat "$HT/$b.log" >&2
+    echo "  (in $b)" >&2
+    fail=1
+  fi
+done
+rm -rf "$HT"
 [ $fail = 0 ] && echo "ALL GATES PASS" || echo "SOME GATE FAILED"
 exit $fail

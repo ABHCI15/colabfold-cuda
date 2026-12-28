@@ -1154,6 +1154,7 @@ inline void frames(const Layout& L, const std::vector<double>& x, const std::vec
 }
 // Algorithm 29: point x_j expressed in frame (a, b, c)
 inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, const double* pt, double out[3]) {
+  if (f[0] < 0 || f[1] < 0 || f[2] < 0) { out[0] = out[1] = out[2] = 0; return; }
   const auto B = detail::FrameBasis::make(x, f);
   B.apply(pt, out);
 }
@@ -1355,6 +1356,10 @@ __global__ void smoothLddtGradBatchK(const T* const* __restrict__ xs, const floa
     dxs[(size_t)k * A * 3 + l * 3 + threadIdx.x] = (float)(t / (sums[2 * k + 1] + of3::EPS));
   }
 }
+static inline void ck(cudaError_t e, const char* file, int line) {
+  if (e != cudaSuccess) { fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e), file, line); std::exit(1); }
+}
+#define OF3_CK(x) of3dev::ck((x), __FILE__, __LINE__)
 struct SmoothLddt {
   int L = 0; int* live = nullptr; char* nuc = nullptr; double *x = nullptr, *xt = nullptr, *dx = nullptr, *sums = nullptr; size_t A = 0;
   int* tok = nullptr;   // (RF3's pair rule: each live atom's token; null for AF3's)
@@ -1368,37 +1373,44 @@ struct SmoothLddt {
     std::vector<int> lv, tk; std::vector<char> nc;
     for (size_t i = 0; i < A; ++i) if (Lay.exists[i] && gm[i] > 0) { lv.push_back((int)i); nc.push_back(Lay.nucleotide((int)(i / Lay.dense))); tk.push_back((int)(i / Lay.dense)); }
     L = (int)lv.size();
-    if (rf3) { cudaMalloc(&tok, std::max(1, L) * sizeof(int)); cudaMemcpy(tok, tk.data(), L * sizeof(int), cudaMemcpyHostToDevice); }
-    cudaMalloc(&live, std::max(1, L) * sizeof(int)); cudaMalloc(&nuc, std::max(1, L));
-    cudaMalloc(&x, A * 3 * 8); cudaMalloc(&xt, A * 3 * 8); cudaMalloc(&dx, A * 3 * 8); cudaMalloc(&sums, 16);
-    cudaMemcpy(live, lv.data(), L * sizeof(int), cudaMemcpyHostToDevice); cudaMemcpy(nuc, nc.data(), L, cudaMemcpyHostToDevice);
-    cudaMemcpy(xt, xtH.data(), A * 3 * 8, cudaMemcpyHostToDevice);
+    if (rf3) { OF3_CK(cudaMalloc(&tok, std::max(1, L) * sizeof(int))); if (L) OF3_CK(cudaMemcpy(tok, tk.data(), L * sizeof(int), cudaMemcpyHostToDevice)); }
+    OF3_CK(cudaMalloc(&live, std::max(1, L) * sizeof(int))); OF3_CK(cudaMalloc(&nuc, std::max(1, L)));
+    OF3_CK(cudaMalloc(&x, A * 3 * 8)); OF3_CK(cudaMalloc(&xt, A * 3 * 8)); OF3_CK(cudaMalloc(&dx, A * 3 * 8)); OF3_CK(cudaMalloc(&sums, 16));
+    if (L) { OF3_CK(cudaMemcpy(live, lv.data(), L * sizeof(int), cudaMemcpyHostToDevice)); OF3_CK(cudaMemcpy(nuc, nc.data(), L, cudaMemcpyHostToDevice)); }
+    OF3_CK(cudaMemcpy(xt, xtH.data(), A * 3 * 8, cudaMemcpyHostToDevice));
     std::vector<float> xtF(xtH.begin(), xtH.end());
-    cudaMalloc(&xtf, A * 3 * 4); cudaMemcpy(xtf, xtF.data(), A * 3 * 4, cudaMemcpyHostToDevice);
+    OF3_CK(cudaMalloc(&xtf, A * 3 * 4)); OF3_CK(cudaMemcpy(xtf, xtF.data(), A * 3 * 4, cudaMemcpyHostToDevice));
   }
   // every sample of a chunk at once (xs: S device arrays of float positions [A][3]), the results copied back on s -
   // read by value(k) and addGrad(k, ...) once s is synchronised
   template <class T>
   void runBatch(const std::vector<const T*>& xs, bool grad, cudaStream_t s) {
     const int S = (int)xs.size();
+    if (S <= 0) { sumsH.clear(); dxH.clear(); return; }
     if (S > capS) {
-      for (void* p : {(void*)xsD, (void*)sumsB, (void*)dxB}) if (p) cudaFree(p);
-      cudaMalloc(&xsD, S * sizeof(void*)); cudaMalloc(&sumsB, S * 16); cudaMalloc(&dxB, (size_t)S * A * 3 * 4);
+      for (void* p : {(void*)xsD, (void*)sumsB, (void*)dxB}) if (p) OF3_CK(cudaFree(p));
+      OF3_CK(cudaMalloc(&xsD, S * sizeof(void*))); OF3_CK(cudaMalloc(&sumsB, S * 16)); OF3_CK(cudaMalloc(&dxB, (size_t)S * A * 3 * 4));
       capS = S;
     }
-    cudaMemcpyAsync(xsD, xs.data(), S * sizeof(void*), cudaMemcpyHostToDevice, s);
+    OF3_CK(cudaMemcpyAsync(xsD, xs.data(), S * sizeof(void*), cudaMemcpyHostToDevice, s));
     const T* const* xp = reinterpret_cast<const T* const*>(xsD);
-    cudaMemsetAsync(sumsB, 0, S * 16, s);
+    OF3_CK(cudaMemsetAsync(sumsB, 0, S * 16, s));
     // (blocks a sample fixed, whatever S: a sample's float sums in the same order batched or alone - --check-batch)
     const unsigned bx = (unsigned)std::max<size_t>(1, std::min<size_t>(((size_t)L * L + 255) / 256, 1024));
-    smoothLddtBatchK<T><<<dim3(bx, S), 256, 0, s>>>(xp, xtf, live, nuc, L, sumsB, tok);
+    if (L) {
+      smoothLddtBatchK<T><<<dim3(bx, S), 256, 0, s>>>(xp, xtf, live, nuc, L, sumsB, tok);
+      OF3_CK(cudaGetLastError());
+    }
     sumsH.resize(2 * S);
-    cudaMemcpyAsync(sumsH.data(), sumsB, S * 16, cudaMemcpyDeviceToHost, s);
+    OF3_CK(cudaMemcpyAsync(sumsH.data(), sumsB, S * 16, cudaMemcpyDeviceToHost, s));
     if (grad) {
-      cudaMemsetAsync(dxB, 0, (size_t)S * A * 3 * 4, s);
-      if (L) smoothLddtGradBatchK<T><<<dim3(L, S), 256, 0, s>>>(xp, xtf, live, nuc, L, A, sumsB, dxB, tok);
+      OF3_CK(cudaMemsetAsync(dxB, 0, (size_t)S * A * 3 * 4, s));
+      if (L) {
+        smoothLddtGradBatchK<T><<<dim3(L, S), 256, 0, s>>>(xp, xtf, live, nuc, L, A, sumsB, dxB, tok);
+        OF3_CK(cudaGetLastError());
+      }
       dxH.resize((size_t)S * A * 3);
-      cudaMemcpyAsync(dxH.data(), dxB, (size_t)S * A * 3 * 4, cudaMemcpyDeviceToHost, s);
+      OF3_CK(cudaMemcpyAsync(dxH.data(), dxB, (size_t)S * A * 3 * 4, cudaMemcpyDeviceToHost, s));
     }
   }
   double value(int k) const { return 1 - sumsH[2 * k] / (sumsH[2 * k + 1] + of3::EPS); }
@@ -1408,19 +1420,25 @@ struct SmoothLddt {
   }
   // 1 - lddt, and scale * d(1 - lddt)/dx added into dxH
   double run(const std::vector<double>& xH, double scale, std::vector<double>* dxH, cudaStream_t s) {
-    cudaMemcpyAsync(x, xH.data(), A * 3 * 8, cudaMemcpyHostToDevice, s);
-    cudaMemsetAsync(sums, 0, 16, s);
-    smoothLddtK<<<std::min<size_t>(((size_t)L * L + 255) / 256, 4096), 256, 0, s>>>(x, xt, live, nuc, L, sums, tok);
+    OF3_CK(cudaMemcpyAsync(x, xH.data(), A * 3 * 8, cudaMemcpyHostToDevice, s));
+    OF3_CK(cudaMemsetAsync(sums, 0, 16, s));
+    if (L) {
+      smoothLddtK<<<std::min<size_t>(((size_t)L * L + 255) / 256, 4096), 256, 0, s>>>(x, xt, live, nuc, L, sums, tok);
+      OF3_CK(cudaGetLastError());
+    }
     if (dxH) {
-      cudaMemsetAsync(dx, 0, A * 3 * 8, s);
-      if (L) smoothLddtGradK<<<L, 256, 0, s>>>(x, xt, live, nuc, L, sums, scale, dx, tok);
+      OF3_CK(cudaMemsetAsync(dx, 0, A * 3 * 8, s));
+      if (L) {
+        smoothLddtGradK<<<L, 256, 0, s>>>(x, xt, live, nuc, L, sums, scale, dx, tok);
+        OF3_CK(cudaGetLastError());
+      }
       std::vector<double> h(A * 3);
-      cudaMemcpyAsync(h.data(), dx, A * 3 * 8, cudaMemcpyDeviceToHost, s);
-      double sh[2]; cudaMemcpyAsync(sh, sums, 16, cudaMemcpyDeviceToHost, s); cudaStreamSynchronize(s);
+      OF3_CK(cudaMemcpyAsync(h.data(), dx, A * 3 * 8, cudaMemcpyDeviceToHost, s));
+      double sh[2]; OF3_CK(cudaMemcpyAsync(sh, sums, 16, cudaMemcpyDeviceToHost, s)); OF3_CK(cudaStreamSynchronize(s));
       for (size_t i = 0; i < A * 3; ++i) (*dxH)[i] += h[i];
       return 1 - sh[0] / (sh[1] + of3::EPS);
     }
-    double sh[2]; cudaMemcpyAsync(sh, sums, 16, cudaMemcpyDeviceToHost, s); cudaStreamSynchronize(s);
+    double sh[2]; OF3_CK(cudaMemcpyAsync(sh, sums, 16, cudaMemcpyDeviceToHost, s)); OF3_CK(cudaStreamSynchronize(s));
     return 1 - sh[0] / (sh[1] + of3::EPS);
   }
   void release() {
@@ -1428,5 +1446,6 @@ struct SmoothLddt {
     tok = nullptr; live = nullptr; nuc = nullptr; x = xt = dx = sums = nullptr; xtf = nullptr; xsD = nullptr; sumsB = nullptr; dxB = nullptr; capS = 0;
   }
 };
+#undef OF3_CK
 }  // namespace of3dev
 #endif

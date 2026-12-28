@@ -30,25 +30,41 @@ __device__ __forceinline__ uint64_t sdescNoSwizzle(const void* p, uint32_t lbo, 
          (1ull << 46);   // version 1 (Blackwell); base offset 0, lbo mode 0, layout SWIZZLE_NONE (0)
 }
 __device__ __forceinline__ void mma(uint32_t tmemC, uint64_t a, uint64_t b, uint32_t idesc, bool accumulate) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
                "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t}\n"
                :: "r"(tmemC), "l"(a), "l"(b), "r"(idesc), "r"((uint32_t)accumulate));
+#endif
 }
 __device__ __forceinline__ void commit(uint64_t* mbar) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(smemAddr(mbar)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbarInit(uint64_t* m, int count) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smemAddr(m)), "r"(count) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbarWait(uint64_t* m, uint32_t parity) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tW: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n\t@!p bra W;\n\t}\n"
                :: "r"(smemAddr(m)), "r"(parity) : "memory");
+#endif
+}
+__global__ void probeK(int* out) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  *out = 1;
+#else
+  *out = 0;
+#endif
 }
 }  // namespace tc5
 
 // one CTA, 128 threads: C[128, N] = A[128, K] B[N, K]^T
 template <int N, int K>
 __global__ void tileK(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   __shared__ __align__(1024) __nv_bfloat16 As[128 * K], Bs[N * K];
   __shared__ __align__(8) uint64_t mbar;
   __shared__ uint32_t tmemBase;
@@ -99,6 +115,7 @@ __global__ void tileK(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C) 
     constexpr uint32_t cols = N < 32 ? 32 : N;
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tm), "r"(cols));
   }
+#endif
 }
 
 template <int N, int K>
@@ -127,6 +144,22 @@ bool check() {
 }
 
 int main() {
+  int dev = 0, major = 0, on = 0;
+  CK(cudaGetDevice(&dev));
+  CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  if (major == 10) {
+    int* d = nullptr;
+    CK(cudaMalloc(&d, sizeof(int)));
+    CK(cudaMemset(d, 0, sizeof(int)));
+    tc5::probeK<<<1, 1>>>(d);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(&on, d, sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaFree(d));
+  }
+  if (!on) {
+    printf("SKIP: tcgen05 requires sm_100a (device cc major=%d)\n", major);
+    return 0;
+  }
   bool ok = check<32, 16>();
   ok &= check<32, 32>();
   ok &= check<64, 32>();
