@@ -560,38 +560,6 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   const double clashScale = 2 / (1e-6 + numAtoms);
   const int W = workers(L);
   std::vector<double> part(W, 0.0);
-  // Single reusable O(L) chunk gradient buffer + sparse touched-atom flush replicates W-chunk IEEE-754 order.
-  std::vector<double> chunkDx(dx ? (size_t)L * 42 : 0, 0.0);
-  std::vector<uint32_t> touchedStamp(dx ? (size_t)L * 14 : 0, 0);
-  std::vector<uint32_t> touchedAtoms;
-  uint32_t touchGen = 0;
-  auto addGrad = [&](int res, int atom, double g0, double g1, double g2) {
-    const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
-    if (touchedStamp[aid] != touchGen) {
-      touchedStamp[aid] = touchGen;
-      touchedAtoms.push_back(aid);
-    }
-    double* dst = &chunkDx[(size_t)aid * 3];
-    dst[0] += g0; dst[1] += g1; dst[2] += g2;
-  };
-  auto subGrad = [&](int res, int atom, double g0, double g1, double g2) {
-    const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
-    if (touchedStamp[aid] != touchGen) {
-      touchedStamp[aid] = touchGen;
-      touchedAtoms.push_back(aid);
-    }
-    double* dst = &chunkDx[(size_t)aid * 3];
-    dst[0] -= g0; dst[1] -= g1; dst[2] -= g2;
-  };
-  auto flushChunk = [&]() {
-    for (uint32_t aid : touchedAtoms) {
-      double* src = &chunkDx[(size_t)aid * 3];
-      double* dst = &dx[(size_t)aid * 3];
-      dst[0] += src[0]; dst[1] += src[1]; dst[2] += src[2];
-      src[0] = 0.0; src[1] = 0.0; src[2] = 0.0;
-    }
-    touchedAtoms.clear();
-  };
 
   // Collect active atoms (never touching masked-out ex == 0 entries) and detect non-finite / extreme values.
   bool useExactFallback = (L <= 16);
@@ -625,12 +593,9 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   if (!useExactFallback && activeAtoms.size() <= 64) useExactFallback = true;
 
   if (useExactFallback) {
-    for (int w = 0; w < W; ++w) {
-      const int i0 = (int)((long)L * w / W), i1 = (int)((long)L * (w + 1) / W);
+    std::vector<std::vector<double>> dxw(dx ? W : 0, std::vector<double>(dx ? (size_t)L * 42 : 0, 0.0));
+    parallelFor(L, [&](int i0, int i1, int w) {
       double s = 0.0;
-      if (dx) {
-        if (++touchGen == 0) { std::fill(touchedStamp.begin(), touchedStamp.end(), 0); touchGen = 1; }
-      }
       for (int i = i0; i < i1; ++i)
         for (int j = 0; j < L; ++j) {
           if (!(T.residueIndex[i] < T.residueIndex[j])) continue;
@@ -648,17 +613,50 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
               s += e;
               if (dx) {
                 const double g = -scale * clashScale / d;
-                const double g0 = g * (p[0] - q[0]), g1 = g * (p[1] - q[1]), g2 = g * (p[2] - q[2]);
-                addGrad(i, a, g0, g1, g2);
-                subGrad(j, b, g0, g1, g2);
+                for (int k = 0; k < 3; ++k) {
+                  dxw[w][(size_t)i * 42 + a * 3 + k] += g * (p[k] - q[k]);
+                  dxw[w][(size_t)j * 42 + b * 3 + k] -= g * (p[k] - q[k]);
+                }
               }
             }
           }
         }
       part[w] = s;
-      if (dx) flushChunk();
-    }
+    });
+    if (dx) for (auto& b : dxw) for (size_t k = 0; k < b.size(); ++k) dx[k] += b[k];
   } else if (maxCutoff > 0.0) {
+    // Single reusable O(L) chunk gradient buffer + sparse touched-atom flush replicates W-chunk IEEE-754 order.
+    std::vector<double> chunkDx(dx ? (size_t)L * 42 : 0, 0.0);
+    std::vector<uint32_t> touchedStamp(dx ? (size_t)L * 14 : 0, 0);
+    std::vector<uint32_t> touchedAtoms;
+    uint32_t touchGen = 0;
+    auto addGrad = [&](int res, int atom, double g0, double g1, double g2) {
+      const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
+      if (touchedStamp[aid] != touchGen) {
+        touchedStamp[aid] = touchGen;
+        touchedAtoms.push_back(aid);
+      }
+      double* dst = &chunkDx[(size_t)aid * 3];
+      dst[0] += g0; dst[1] += g1; dst[2] += g2;
+    };
+    auto subGrad = [&](int res, int atom, double g0, double g1, double g2) {
+      const uint32_t aid = (uint32_t)res * 14u + (uint32_t)atom;
+      if (touchedStamp[aid] != touchGen) {
+        touchedStamp[aid] = touchGen;
+        touchedAtoms.push_back(aid);
+      }
+      double* dst = &chunkDx[(size_t)aid * 3];
+      dst[0] -= g0; dst[1] -= g1; dst[2] -= g2;
+    };
+    auto flushChunk = [&]() {
+      for (uint32_t aid : touchedAtoms) {
+        double* src = &chunkDx[(size_t)aid * 3];
+        double* dst = &dx[(size_t)aid * 3];
+        dst[0] += src[0]; dst[1] += src[1]; dst[2] += src[2];
+        src[0] = 0.0; src[1] = 0.0; src[2] = 0.0;
+      }
+      touchedAtoms.clear();
+    };
     detail::ClashSpatialGrid grid;
     grid.build(activeAtoms, maxCutoff + 0.01);
     std::vector<detail::ClashHit> resHits;
@@ -718,11 +716,13 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
       part[w] = s;
       if (dx) flushChunk();
     }
+    // Normalize -0.0 in untouched dx entries identically to baseline dx[k] += dxw[w][k] (+0.0).
+    if (dx && W > 0) for (size_t k = 0; k < (size_t)L * 42; ++k) dx[k] += 0.0;
+  } else {
+    if (dx && W > 0) for (size_t k = 0; k < (size_t)L * 42; ++k) dx[k] += 0.0;
   }
   double clash = 0;
   for (double v : part) clash += v;
-  // Normalize -0.0 in untouched dx entries identically to baseline dx[k] += dxw[w][k] (+0.0).
-  if (dx && W > 0) for (size_t k = 0; k < (size_t)L * 42; ++k) dx[k] += 0.0;
   double within = 0;
   for (int i = 0; i < L; ++i) {
     const int t = clampAa(T.aatype[i]);
