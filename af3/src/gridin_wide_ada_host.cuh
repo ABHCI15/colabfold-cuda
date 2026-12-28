@@ -6,7 +6,7 @@
 //   - prepareModel() probes ready(), resolves fl90::pvOvfDev(), runs upfront coldHalfBytes +
 //     packed E4M3 roomFor() preflight, and pre-packs ALL eligible wide non-confidence pair-attention
 //     Q/K/V/G weights ONCE at model load (and again after FORGET_HOOKS clears the cache).
-//   - runCompact() and runFull() NEVER call capturingNow(), roomFor(), keptMalloc(), or lazy packers.
+//   - runCompact() and runFull() NEVER call capturingNow(), roomFor(), allocHeldSlab()/keptMalloc(), or lazy packers.
 #pragma once
 #include "gridin_wide_ada.h"
 
@@ -29,6 +29,7 @@ struct Conf16Scope {
 };
 
 struct PackedQkvg {
+  wide_ada_slab::HeldSlab slab{};
   uint8_t* w8 = nullptr;
   float* colInv = nullptr;
   const half *wq = nullptr, *wk = nullptr, *wv = nullptr, *wg = nullptr;
@@ -49,19 +50,17 @@ inline State& state() {
   return s;
 }
 
-inline void clearCache() {
+inline void clearCache(bool trimPoolAfter = false) {
   State& s = state();
-  CaptureRelaxed scope;
-  for (auto& [k, v] : s.cache) {
-    if (v.w8) CK(lfFree(v.w8));
-    if (v.colInv) CK(lfFree(v.colInv));
-  }
-  s.cache.clear();
   s.prepared = s.declined = false;
+  wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    for (auto& kv : s.cache) fn(kv.second.slab);
+  }, trimPoolAfter);
+  s.cache.clear();
 }
 
 inline void decline() {
-  clearCache();
+  clearCache(/*trimPoolAfter=*/true);
   state().declined = true;
 }
 
@@ -126,7 +125,8 @@ inline void prepareModel() {
   for (const Target& t : targets) {
     const int C = t.C;
     if (s.cache.find(t.pre) == s.cache.end()) {
-      needBytes += (size_t)4 * (size_t)C * (size_t)C + (size_t)4 * (size_t)C * sizeof(float);
+      needBytes += wide_ada_slab::alignUp256((size_t)4 * (size_t)C * (size_t)C)
+                 + wide_ada_slab::alignUp256((size_t)4 * (size_t)C * sizeof(float));
       cold.push_back(t.pre + ".qProjection");
       cold.push_back(t.pre + ".kProjection");
       cold.push_back(t.pre + ".vProjection");
@@ -140,6 +140,11 @@ inline void prepareModel() {
     return;
   }
 
+  struct Rollback {
+    bool committed = false;
+    ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
+  } rb;
+
   bool packedAny = false;
   for (const Target& t : targets) {
     const int C = t.C;
@@ -149,6 +154,7 @@ inline void prepareModel() {
     const half* Wg = Wh(t.pre + ".gatingQuery");
     const half* Wb = Wh(t.pre + ".pairBiasProjection");
     if (!Wq || !Wk || !Wv || !Wg || !Wb) {
+      rb.committed = true;
       decline();
       return;
     }
@@ -156,32 +162,33 @@ inline void prepareModel() {
     if (it == s.cache.end() || it->second.wq != Wq || it->second.wk != Wk ||
         it->second.wv != Wv || it->second.wg != Wg || it->second.C != C) {
       if (it != s.cache.end()) {
-        if (it->second.w8) CK(lfFree(it->second.w8));
-        if (it->second.colInv) CK(lfFree(it->second.colInv));
+        wide_ada_slab::HeldSlab old = it->second.slab;
         s.cache.erase(it);
+        wide_ada_slab::freeHeldSlabOne(old, false);
+      }
+      const size_t wBytes = wide_ada_slab::alignUp256((size_t)4 * (size_t)C * (size_t)C);
+      const size_t scBytes = wide_ada_slab::alignUp256((size_t)4 * (size_t)C * sizeof(float));
+      wide_ada_slab::HeldSlabGuard guard;
+      if (!wide_ada_slab::allocHeldSlab(guard.slab, wBytes + scBytes)) {
+        rb.committed = true;
+        decline();
+        return;
       }
       PackedQkvg p{};
       p.wq = Wq; p.wk = Wk; p.wv = Wv; p.wg = Wg; p.C = C;
-      if (keptMalloc(&p.w8, (size_t)4 * (size_t)C * (size_t)C) != cudaSuccess) {
-        cudaGetLastError();
-        decline();
-        return;
-      }
-      if (keptMalloc(&p.colInv, (size_t)4 * (size_t)C * sizeof(float)) != cudaSuccess) {
-        cudaGetLastError();
-        CK(lfFree(p.w8));
-        decline();
-        return;
-      }
+      p.w8 = guard.slab.ptr;
+      p.colInv = reinterpret_cast<float*>(guard.slab.ptr + wBytes);
       // ovf=nullptr at load time: nonfinite weights poison colInv=NaN & w8=0x7F so any fold reading
       // this block trips ovf via badH2/NaN propagation without poisoning unrelated jobs at load.
       packQkvgDirect(C, Wq, Wk, Wv, Wg, p.w8, p.colInv, nullptr, STREAM);
       CK(cudaGetLastError());
-      s.cache[t.pre] = p;
+      auto inserted = s.cache.emplace(t.pre, p);
+      if (inserted.second) inserted.first->second.slab = guard.release();
       packedAny = true;
     }
   }
   if (packedAny) pdlMarkPack();
+  rb.committed = true;
   s.prepared = true;
 }
 
