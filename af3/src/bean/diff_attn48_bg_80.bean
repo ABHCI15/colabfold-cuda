@@ -1,0 +1,87 @@
+// diff_attn48_bg_80.bean - Formal CuBeans Algorithmic Specification for Evolved 100% Single-Step-Fresh
+// CTA-Aligned (BQ=32, BK=32) Block-Sparse + Coarse-Background Softmax Hybrid Diffusion Attention (D=48, H=16).
+//
+// Discovered by open-ended CuBeans elementary-DAG evolution on real OpenBind-0 24-block dumps
+// (CuBeans/pfkernels/cbean_diff_fresh_cta_bg_evo.py & cbean_diff_fresh_p999_evo.py):
+//   - 100% single-step fresh (zero cross-step state), 100% sample-independent (S=1 == S=5).
+//   - Evolved P99.9 worst-token-safe tile selector (immune to single-tile sel_max spikes):
+//       S_sel(qb, kb) = (Q_bar[qb] . K_bar[kb]) * scale + 1.659 * (Q_rad[qb] * K_rad[kb]) * scale + B_max[qb, kb]
+//       T_thr(qb)     = 0.9586 * mean_kb(S_sel)
+//   - Evolved PM=2 static bias-marginal exp-weighted coarse pooling:
+//       w_bm[h, kb, r] = softmax_r(mean_q(B[h, q, kb*32 + r]))
+//       K_bar[kb] = sum_r w_bm * K[kb*32 + r],  V_bar[kb] = sum_r w_bm * V[kb*32 + r]
+//   - Evolved coarse background folded into the EXACT SAME online softmax (zero double-counting):
+//       S_bg(q, kb)   = (Q[q] . K_bar[kb]) * scale + B_row_lse[q, kb]  (masked to -inf if kb is active fine)
+//   - Unseen-block + unseen-step held-out: V2Rel = 0.0107, V2TokP99.9 = 0.1495, V2HeadP99 = 0.0596.
+
+bean diff_attn48_bg_80(
+    Q:        f16[N, D],
+    K:        f16[N, D],
+    V:        f16[N, D],
+    G:        f16[N, D],
+    B_log2:   f16[N, N],
+    K_bar:    f16[NK, D],
+    V_bar:    f16[NK, D],
+    B_rlse:   f16[N, NK],
+    act_mask: f32[NQ, NK],
+    scale2:   f32
+) -> (
+    O: f16[N, D]
+) {
+  par q in 0..N {
+    let qb = q / 32
+    let fine_max = tile_fold k in 0..N using Max {
+      let kb = k / 32
+      let is_fine = act_mask[qb, kb]
+      let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K[k, r]) }
+      let s = dot * scale2 + f32(B_log2[q, k])
+      is_fine * s + (1.0 - is_fine) * (-100000.0)
+    }
+
+    let bg_max = tile_fold kb in 0..NK using Max {
+      let is_bg = 1.0 - act_mask[qb, kb]
+      let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K_bar[kb, r]) }
+      let s = dot * scale2 + f32(B_rlse[q, kb])
+      is_bg * s + (1.0 - is_bg) * (-100000.0)
+    }
+
+    let m = max(fine_max, bg_max)
+
+    let fine_den = tile_fold k in 0..N using Sum {
+      let kb = k / 32
+      let is_fine = act_mask[qb, kb]
+      let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K[k, r]) }
+      let s = dot * scale2 + f32(B_log2[q, k])
+      is_fine * exp2(s - m)
+    }
+
+    let bg_den = tile_fold kb in 0..NK using Sum {
+      let is_bg = 1.0 - act_mask[qb, kb]
+      let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K_bar[kb, r]) }
+      let s = dot * scale2 + f32(B_rlse[q, kb])
+      is_bg * exp2(s - m)
+    }
+
+    let inv_den = 1.0 / (fine_den + bg_den + 1e-12)
+
+    par d in 0..D {
+      let fine_num = tile_fold k in 0..N using Sum {
+        let kb = k / 32
+        let is_fine = act_mask[qb, kb]
+        let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K[k, r]) }
+        let s = dot * scale2 + f32(B_log2[q, k])
+        is_fine * exp2(s - m) * f32(V[k, d])
+      }
+
+      let bg_num = tile_fold kb in 0..NK using Sum {
+        let is_bg = 1.0 - act_mask[qb, kb]
+        let dot = tile_fold r in 0..D using Sum { f32(Q[q, r]) * f32(K_bar[kb, r]) }
+        let s = dot * scale2 + f32(B_rlse[q, kb])
+        is_bg * exp2(s - m) * f32(V_bar[kb, d])
+      }
+
+      let gate = 1.0 / (1.0 + exp(-f32(G[q, d])))
+      O[q, d] := f16((fine_num + bg_num) * inv_den * gate)
+    }
+  }
+}
