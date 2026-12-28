@@ -471,7 +471,7 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
   };
 
   uint32_t o[MT][4][2] = {};
-  uint32_t lsH0[MT] = {}, lsH1[MT] = {};
+  float l0[MT] = {}, l1[MT] = {};
   __half2 mxh[MT];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mxh[mt] = asH2(0xFBFFFBFFu);
@@ -559,8 +559,9 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
             o[mt][et][0] = asU32(__hmul2(asH2(o[mt][et][0]), hc0));
             o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), hc1));
           }
-          lsH0[mt] = asU32(__hmul2(asH2(lsH0[mt]), hc0));
-          lsH1[mt] = asU32(__hmul2(asH2(lsH1[mt]), hc1));
+          const float2 cf = __half22float2(asH2(sc2));
+          l0[mt] *= cf.x;
+          l1[mt] *= cf.y;
         }
         mxh[mt] = nm;
       }
@@ -575,6 +576,7 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
       hm[mt][1] = asH2(__byte_perm(nm, nm, 0x3232u));
     }
     const __half2 h8 = __float2half2_rn(8.f);
+    uint32_t tSum0[MT] = {}, tSum1[MT] = {};
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
       uint32_t pa[MT][4];
@@ -598,8 +600,15 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
       if (t + 1 < 4) cf80Ldsm4t(vb[0], V + (uint32_t)(fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        cf80MmaPairAccLsum(o[mt][2], o[mt][3], lsH0[mt], lsH1[mt], pa[mt], vb[1][0], vb[1][1], vb[1][2], vb[1][3]);
+        cf80MmaPairAccLsum(o[mt][2], o[mt][3], tSum0[mt], tSum1[mt], pa[mt], vb[1][0], vb[1][1], vb[1][2], vb[1][3]);
       }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const float2 f0 = __half22float2(asH2(tSum0[mt]));
+      const float2 f1 = __half22float2(asH2(tSum1[mt]));
+      l0[mt] += f0.x + f0.y;
+      l1[mt] += f1.x + f1.y;
     }
   };
 
@@ -650,9 +659,7 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
   const int g = lane >> 2, tig = lane & 3;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    const float2 f0 = __half22float2(asH2(lsH0[mt]));
-    const float2 f1 = __half22float2(asH2(lsH1[mt]));
-    float s0 = f0.x + f0.y, s1 = f1.x + f1.y;
+    float s0 = l0[mt], s1 = l1[mt];
     s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
     s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
     const float inv0 = 1.f / s0, inv1 = 1.f / s1;
