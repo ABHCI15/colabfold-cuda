@@ -7,6 +7,7 @@
 #include "fp8pair.h"
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
+#include "trimul_mx_rhad64.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -724,6 +725,23 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
 }
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
+#if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
+  if (lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
+    static LF_TLS int mxReady = -1;
+    if (mxReady < 0) {
+      CaptureRelaxed scope;
+      mxReady = trimul_mx_rhad64::ready() ? 1 : 0;
+    }
+    if (mxReady > 0) {
+      const size_t mxBytes = trimul_mx_rhad64::scratchBytes(np, C);
+      if (leverForScratch("tri.mxrhad64", { {"tri.mxrhad64", mxBytes} })) {
+        unsigned char* mxBuf = scratch<unsigned char>("tri.mxrhad64", mxBytes);
+        trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a, b, p, mxBuf);
+        return;
+      }
+    }
+  }
+#endif
 #if LF_TRI_HAD64_I8 && defined(LF_AF3_MAIN_TU)
   if (lfmath::allowApprox() && int8Asked() && trihad64_i8::eligible(ccOf(), np, cs, C)) {
     const size_t hBytes = trihad64_i8::scratchBytes(np, C);

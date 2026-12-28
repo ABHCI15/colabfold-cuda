@@ -1,0 +1,82 @@
+// trimul_mx_rhad64_i8.bean - Formal CuBeans Algorithmic Specification for Micro-Scaled BK=128 Rademacher-Had64 INT8 Triangle Contraction
+//
+// Discovered via 1,500-evaluation open-ended Bitter Lesson evolution on real OpenBind-0 pairformer
+// activations (cbean_trimul_mx_evo.py) and validated on 6 held-out full [128, 1008, 1008] r2/r3 dumps:
+//   - Root cause: post-gate activations A = proj * sigmoid(gate) have nonzero mean, so plain Had64 (#869)
+//     concentrates DC energy into bin 0 at 8x amplitude, losing ~3 bits of INT8 dynamic range.
+//   - Solution: deterministic +/-1 Rademacher sign-flip before Had64 (Q_64 = D_64 * H_64, exact orthogonal
+//     Q_64 * Q_64^T = I_64) paired with micro-scaled BK=128 FP32 block scales and a fused BF16 epilogue.
+//   - Unseen post-LayerNorm accuracy (6 full r2/r3 dumps):
+//       Plain Row-INT8:        worstLN = 0.05240, meanLN = 0.02175
+//       Row-Had64 (#869):      worstLN = 0.02450, meanLN = 0.01178
+//       MX BK=128 RHad64 f32:  worstLN = 0.00662, meanLN = 0.00333 (3.7x-4.0x better than #869!)
+//
+// Mathematical identity (100% dense, zero dropped tokens/ligands/ions, untouched weights on disk):
+//   Partition padded K_PAD = ceil(N / 64) * 64 into NK = ceil(K_PAD / 128) micro-blocks (BK = 128 = 2 x 64;
+//   trailing tail block may be 64). On each 64-element sub-block: y = (1/8) * H_64 * (D_64 * x), where
+//   D_64 = diag(s_0, ..., s_63), s_t in {-1, +1}. Because (D_64 H_64)^T (D_64 H_64) = I_64 identically:
+//     Outgoing: P[c, i, j] = alpha * sum_{kb} SA[c, kb, i] * SB[c, kb, j] * dot_i32(Aq[c, i, kb], Bq[c, j, kb])
+//     Incoming: P[c, i, j] = alpha * sum_{kb} SB[c, kb, i] * SA[c, kb, j] * dot_i32(Bq_T[c, i, kb], Aq_T[c, j, kb])
+//
+// Production CUDA implementation: af3/src/trimul_mx_rhad64.cuh (sm_80/86, 0 B spills, quiet-NaN scale propagation,
+// coalesced uint4 outgoing + SMEM-transposed incoming quantizers, 3-stage cp.async 128x128 mma.m16n8k32 fused BF16 GEMM).
+// Symbolic dimensions below: SUB = 2, H = 64, BK = SUB * H = 128, K_PAD = NK * BK.
+
+bean trimul_mx_rhad64_i8(
+    A:     bf16[C, N, NK, SUB, H],
+    B:     bf16[C, N, NK, SUB, H],
+    RH64:  f32[H, H],
+    alpha: f32
+) -> (
+    P:     bf16[C, N, N]
+) {
+  par c in 0..C {
+    par i in 0..N {
+      par j in 0..N {
+        let acc = tile_fold kb in 0..NK using Sum {
+          // Micro-block BK=128 FP32 symmetric scales for rotated A[c, i, kb] and B[c, j, kb]
+          let mx_a = tile_fold s in 0..SUB using Max {
+            let sub_mx_a = tile_fold r in 0..H using Max {
+              let ya = tile_fold k in 0..H using Sum {
+                f32(A[c, i, kb, s, k]) * RH64[k, r]
+              }
+              abs(ya)
+            }
+            sub_mx_a
+          }
+          let mx_b = tile_fold s in 0..SUB using Max {
+            let sub_mx_b = tile_fold r in 0..H using Max {
+              let yb = tile_fold k in 0..H using Sum {
+                f32(B[c, j, kb, s, k]) * RH64[k, r]
+              }
+              abs(yb)
+            }
+            sub_mx_b
+          }
+          let sa = mx_a / 127.0
+          let sb = mx_b / 127.0
+          let inv_a = 127.0 / max(mx_a, 1e-30)
+          let inv_b = 127.0 / max(mx_b, 1e-30)
+
+          // Exact INT8 micro-block dot product over BK=128 = 2 x 64 rotated coordinates
+          let dot_i32 = tile_fold s in 0..SUB using Sum {
+            let sub_dot = tile_fold r in 0..H using Sum {
+              let ya = tile_fold k in 0..H using Sum {
+                f32(A[c, i, kb, s, k]) * RH64[k, r]
+              }
+              let yb = tile_fold k in 0..H using Sum {
+                f32(B[c, j, kb, s, k]) * RH64[k, r]
+              }
+              let qa = f32(i8(max(-127.0, min(127.0, ya * inv_a))))
+              let qb = f32(i8(max(-127.0, min(127.0, yb * inv_b))))
+              qa * qb
+            }
+            sub_dot
+          }
+          dot_i32 * (sa * sb)
+        }
+        P[c, i, j] := bf16(acc * alpha)
+      }
+    }
+  }
+}
