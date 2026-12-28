@@ -169,7 +169,7 @@ if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twic
 # report the missing compiler before g++ rebuilds the missing standalone object.
 (
   mkdir "$SB3/no-cuda"
-  for tool in bash dirname head tr readlink sed sort cat sha256sum cut ln rm mv chmod; do
+  for tool in bash dirname head tr readlink sed sort cat sha256sum cut ln rm mv chmod uname; do
     ln -s "$(command -v "$tool")" "$SB3/no-cuda/$tool"
   done
   ln -s "$SB3/bin/g++" "$SB3/no-cuda/g++"
@@ -183,6 +183,18 @@ if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twic
     echo "FAIL: expected missing nvcc before host compilation" >&2; exit 1
   fi
 )
+
+# Without nvcc we cannot probe ptxas. Reuse its split build, but still check the source hash.
+printf '%s\n' '#!/bin/sh' 'echo "--split-compile"' > "$SB3/bin/ptxas"
+chmod +x "$SB3/bin/ptxas"
+build3 --archs=90a
+rm "$SB3/bin/ptxas"
+PATH="$SB3/no-cuda" bash "$SB3/build.sh" --archs=90a af3 >/dev/null ||
+  { echo "FAIL: lost a stamped ptxas split build without nvcc" >&2; exit 1; }
+echo '// edit' >> "$SB3/af3/src/af3.cu"
+if PATH="$SB3/no-cuda" bash "$SB3/build.sh" --archs=90a af3 >/dev/null 2>&1; then
+  echo "FAIL: reused a stale split build without nvcc" >&2; exit 1
+fi
 
 # On a mixed host CUDA device zero can be the second card. Stub the host
 # compiler's probe output here so no real driver is consulted.
@@ -569,6 +581,12 @@ fi
   { echo "FAIL: unchanged direct-link repeat failed" >&2; exit 1; }
 if grep -Fq 'cf-af3.building' "$SB5/bin/gxx.log" || grep -q 'cf-af3.building' "$SB5/bin/nvcc.log"; then
   echo "FAIL: unchanged repeat should skip linking" >&2; exit 1
+fi
+# The explicit toolkit still identifies the direct link when nvcc leaves PATH.
+( cd "$TMP" && PATH="$SB3/no-cuda" bash "$SB5/build.sh" --archs=90a "--cuda-home=./CUDA Toolkit" af3 >/dev/null ) ||
+  { echo "FAIL: lost a stamped direct link without nvcc" >&2; exit 1; }
+if PATH="$SB3/no-cuda" bash "$SB5/build.sh" --archs=90a af3 >/dev/null 2>&1; then
+  echo "FAIL: reused a direct link without its toolkit path" >&2; exit 1
 fi
 # Static -> override (nvcc fallback) -> static transitions must invalidate the ordinary stamp without deleting cf-af3/.arch.
 for env_case in "NVCC_PREPEND_FLAGS=--cudart=shared" "NVCC_APPEND_FLAGS=-L/alt/lib" "NVCC_CCBIN=g++"; do

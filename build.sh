@@ -16,7 +16,7 @@
 #   --archs="75 80 86 89 90"                   compile for each of these, plus PTX of the last for newer cards
 #                                              (100 and 120, Blackwell, need CUDA 12.8 or newer)
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
-#   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
+#   --cuda-home=<toolkit dir>                  where to look for CUPTI headers and the static runtime (default: nvcc on PATH)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
@@ -55,7 +55,8 @@ for port in "${ports[@]}"; do      # (named before anything is forked: a typo mu
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
 done
 nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
-roots=("$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}")
+nvcc_real="${nvcc_bin:+$(readlink -f "$nvcc_bin")}"
+roots=("$cuda_home" "${nvcc_real:+$(dirname "$(dirname "$nvcc_real")")}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}")
 # nvidia-smi can list an entirely different card first. Only on machines with
 # several compute capabilities ask the CUDA driver, which knows the visibility
 # mask, UUIDs, MIG instances and device order. Never initialise CUDA for --archs.
@@ -119,7 +120,8 @@ cupti=()
 # ptxas on its own threads: the same SASS, kernel for kernel - 332 MB
 # of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). ptxas is asked, since 12.6's lacks it
 # (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
-ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
+ptx_threads=(-Xptxas --split-compile=0)
+ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=("${ptx_threads[@]}")
 for root in "${roots[@]}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$(cd "$root/extras/CUPTI/include" && pwd -P)"); break; }
 done
@@ -129,11 +131,11 @@ done
 # is located under the selected CUDA toolkit and no NVCC compiler/flag override is active, link directly with g++;
 # otherwise fall back to nvcc.
 cuda_link_libs=()
-if [ -n "$nvcc_bin" ] && [ -z "${NVCC_CCBIN+x}" ] \
+# An explicit --cuda-home still identifies the linked runtime without nvcc on PATH.
+if [ -n "$nvcc_bin$cuda_home" ] && [ -z "${NVCC_CCBIN+x}" ] \
    && [ -z "${NVCC_PREPEND_FLAGS-}" ] && [ -z "${NVCC_APPEND_FLAGS-}" ]; then
   arch_dir="$(uname -m)-linux"
-  nvcc_real="$(readlink -f "$nvcc_bin")"
-  for root in "$cuda_home" "${nvcc_real:+$(dirname "$(dirname "$nvcc_real")")}" "$(dirname "$(dirname "$nvcc_bin")")"; do
+  for root in "${roots[@]}"; do
     [ -n "$root" ] || continue
     subs=("lib64" "targets/$arch_dir/lib"); [ "$(uname -m)" != aarch64 ] || subs+=("targets/sbsa-linux/lib")
     for sub in "${subs[@]}" "lib"; do
@@ -379,6 +381,14 @@ for port in "${ports[@]}"; do
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
+  saved=""
+  if [ -z "$incremental" ] && [ -x "$out" ]; then saved="$(cat "$out.arch" 2>/dev/null)" || saved=""; fi
+  # Without nvcc we cannot ask its ptxas about threading. Allow the known split option
+  # in this port's stamp only. The full comparison below still checks every other field.
+  if [ -z "$nvcc_bin" ]; then
+    ptxsplit=()
+    if [[ "$saved" == "$arch $archflags ${ptx_threads[*]} "* ]]; then ptxsplit=("${ptx_threads[@]}"); fi
+  fi
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card; and the toolkit whose runtime is linked in, or another --cuda-home would find the old program ready)
   stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
@@ -386,7 +396,7 @@ for port in "${ports[@]}"; do
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
-  if [ -z "$incremental" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
+  if [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
