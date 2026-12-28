@@ -271,8 +271,8 @@ __global__ void opmScaleRowsHK(const half* kab, int ld, int off, const float* w,
 // 16 e of one c' is a contiguous 4 KB - and W the projection re-laid as swiglu.cuh's (64-column blocks of the gate, each
 // followed by the value's). It replaces a permute pass writing the outer product, the 512-wide projection's output
 // and a gate pass reading it back. A block: 128 j of one i by 64 output channels; 4 warps of 64 x (32 + 32); K 256 in
-// steps of 32 through 5 swizzled cp.async stages (swiglu.cuh's tiles); the sum through shared memory, then each row's
-// 64 channels added to the pair in 16-byte pieces
+// steps of 32 through SG_STAGES swizzled cp.async stages (swiglu.cuh's tiles); then each row's 64 channels added to
+// the pair 4 channels at a time (warp-shuffled on sm_90 when LF_MSAP_OPM_WARP_EPILOGUE, else staged in shared memory)
 template <class PT>
 __global__ void __launch_bounds__(SG_NTH, 2) opmProjectK(const half* __restrict__ prod, int ib, int L, const half* __restrict__ Wi,
                                                          const float* __restrict__ bias, const float* __restrict__ denom,
@@ -477,7 +477,7 @@ inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w)
   if (!attr) { smemAttr(opmProjectK<float>, (int)sgSmem()); smemAttr(opmProjectK<__nv_bfloat16>, (int)sgSmem()); attr = true; }
   for (int i0 = 0; i0 < L; i0 += Ib) {
     const int ib = std::min(Ib, L - i0);
-    // prod (col-major [(i, c)][(j, e)] = row-major [(i, c)][(j, e)]) = sum_s b[s][(j, e)] a[s][(i, c)]: both operands as
+    // prod (col-major [(j, e)][(i, c)] = row-major [(i, c)][(j, e)]) = sum_s b[s][(j, e)] a[s][(i, c)]: both operands as
     // the rows [s][(l, c)] lie, a transposed
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)LC, ib * 16, S, &one, bs, CUDA_R_16F, (int)LC, as + (size_t)i0 * 16,
                     CUDA_R_16F, (int)LC, &zero, prod, CUDA_R_16F, (int)LC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -889,7 +889,7 @@ int main(int argc, char** argv) {
   if (contactsOnly && (embeddings || checking)) { fprintf(stderr, "--contacts-only writes neither embeddings nor every stage\n"); return 1; }
   if (checking && oracle.empty()) { fprintf(stderr, "--check requires --oracle=<dump dir>\n"); return 1; }
   if (a3m.empty() == oracle.empty() || (!a3m.empty() && out.empty()) || maxDepth < 1) { fputs(USAGE, stderr); return 1; }
-  if (weights.empty()) {              // beside the binary, as cuda/<port>/weights
+  if (weights.empty()) {              // beside the binary (weights/)
     char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     std::string dir = n > 0 ? std::string(self, n) : "."; dir = dir.substr(0, dir.rfind('/'));
     weights = dir + "/weights";
