@@ -17,10 +17,15 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "of3perm.h"
@@ -121,35 +126,254 @@ inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std:
   for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) R[i][k] = U[i][0] * V[k][0] + U[i][1] * V[k][1] + f * U[i][2] * V[k][2];
 }
 
+namespace detail {
+
+// Open-addressed int -> int table safe for all signed int keys (including -1 and INT_MIN).
+struct FlatIntMap {
+  size_t mask = 0;
+  std::vector<int> keys;
+  std::vector<int> vals;
+  std::vector<uint8_t> used;
+
+  void init(size_t expected) {
+    size_t cap = 16;
+    while (cap < expected * 2) cap <<= 1;
+    mask = cap - 1;
+    keys.assign(cap, 0);
+    vals.assign(cap, 0);
+    used.assign(cap, 0);
+  }
+
+  static size_t hashInt(int k, size_t mask) {
+    uint64_t x = (uint32_t)k;
+    x = (x ^ (x >> 16)) * 0x45d9f3bULL;
+    x = (x ^ (x >> 16));
+    return (size_t)x & mask;
+  }
+
+  int findOrInsert(int k, int nextVal, bool& inserted) {
+    size_t s = hashInt(k, mask);
+    while (used[s]) {
+      if (keys[s] == k) { inserted = false; return vals[s]; }
+      s = (s + 1) & mask;
+    }
+    used[s] = 1;
+    keys[s] = k;
+    vals[s] = nextVal;
+    inserted = true;
+    return nextVal;
+  }
+
+  int find(int k) const {
+    if (used.empty()) return -1;
+    size_t s = hashInt(k, mask);
+    while (used[s]) {
+      if (keys[s] == k) return vals[s];
+      s = (s + 1) & mask;
+    }
+    return -1;
+  }
+};
+
+struct PairSizeHash {
+  size_t operator()(const std::pair<int, size_t>& p) const noexcept {
+    uint64_t h = (uint64_t)(uint32_t)p.first * 0x9e3779b97f4a7c15ULL ^ (uint64_t)p.second;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)h;
+  }
+};
+
+inline double distPtr3(const double* a, const double* b) {
+  double d2 = 0;
+  for (int q = 0; q < 3; ++q) {
+    const double e = a[q] - b[q];
+    d2 += e * e;
+  }
+  return std::sqrt(d2);
+}
+
+// Reusable spin-first worker team capped to hardware_concurrency() to avoid OS scheduler preemption stalls.
+struct ResidueWorkerTeam {
+  int T = 1;
+  std::atomic<uint64_t> gen{0};
+  std::atomic<int> activeWorkers{0};
+  std::atomic<int> doneCnt{0};
+  std::atomic<bool> stop{false};
+  const std::function<void(int, int)>* fnPtr = nullptr;
+  std::vector<std::thread> workers;
+
+  static inline void cpuPause() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    asm volatile("pause" ::: "memory");
+#endif
+  }
+
+  explicit ResidueWorkerTeam(int maxThreads) {
+    const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
+    T = std::max(1, std::min(maxThreads, hw));
+    if (T <= 1) return;
+    workers.reserve((size_t)(T - 1));
+    for (int t = 1; t < T; ++t) {
+      workers.emplace_back([this, t] {
+        uint64_t seen = 0;
+        while (true) {
+          uint64_t cur = gen.load(std::memory_order_acquire);
+          int spins = 0;
+          while (cur == seen) {
+            if (++spins < 4096) cpuPause();
+            else std::this_thread::yield();
+            cur = gen.load(std::memory_order_acquire);
+          }
+          if (stop.load(std::memory_order_relaxed)) return;
+          seen = cur;
+          const int act = activeWorkers.load(std::memory_order_relaxed);
+          if (t <= act) {
+            (*fnPtr)(t, act + 1);
+            doneCnt.fetch_add(1, std::memory_order_release);
+          }
+        }
+      });
+    }
+  }
+
+  ~ResidueWorkerTeam() {
+    if (T <= 1) return;
+    stop.store(true, std::memory_order_relaxed);
+    gen.fetch_add(1, std::memory_order_release);
+    for (auto& w : workers) w.join();
+  }
+
+  template <class F>
+  void run(int requestedT, const F& f) {
+    const int useT = std::min(requestedT, T);
+    if (useT <= 1) {
+      f(0, 1);
+      return;
+    }
+    std::function<void(int, int)> wrap = [&](int tid, int tot) { f(tid, tot); };
+    fnPtr = &wrap;
+    activeWorkers.store(useT - 1, std::memory_order_relaxed);
+    doneCnt.store(0, std::memory_order_relaxed);
+    gen.fetch_add(1, std::memory_order_release);
+    f(0, useT);
+    int spins = 0;
+    while (doneCnt.load(std::memory_order_acquire) < useT - 1) {
+      if (++spins < 4096) cpuPause();
+      else std::this_thread::yield();
+    }
+  }
+};
+
+}  // namespace detail
+
 // the whole entry (P: its tokens' asym and entity, truth, mask and atom names), the crop (keep: whole-entry tokens),
 // one sample's prediction over the crop's dense slots (x); writes the crop's truth and mask (xt, gm)
 inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& x, std::vector<double>& xt,
                      std::vector<double>& gm, std::map<int, int>* assigned = nullptr) {
   if (assigned) assigned->clear();
   const int D = P.dense;
+  if (P.n <= 0 || D <= 0) return;
+
   // each instance's atoms in order (token, slot), and where each sits in the crop (-1 out)
   std::vector<int> cropAt((size_t)P.n * D, -1);
-  for (size_t a = 0; a < keep.size(); ++a) for (int k = 0; k < D; ++k) cropAt[(size_t)keep[a] * D + k] = (int)(a * D + k);
-  std::map<int, std::vector<size_t>> atomsOf; std::map<int, int> entOf;
-  for (int t = 0; t < P.n; ++t) {
-    if (!entOf.count(P.asym[t])) entOf[P.asym[t]] = P.ent[t];   // (a molecule's entity its first token's)
-    for (int k = 0; k < D; ++k) if (!P.name[(size_t)t * D + k].empty()) atomsOf[P.asym[t]].push_back((size_t)t * D + k);
+  for (size_t a = 0; a < keep.size(); ++a) {
+    const size_t base = (size_t)keep[a] * D;
+    for (int k = 0; k < D; ++k) cropAt[base + k] = (int)(a * D + k);
   }
+
+  // Group slots by asym in a single flat pass without per-atom std::map lookups.
+  detail::FlatIntMap asymToRaw;
+  asymToRaw.init((size_t)P.n);
+  std::vector<int> rawAsym, rawFirstEnt;
+  std::vector<std::vector<size_t>> rawAtoms;
+  for (int t = 0; t < P.n; ++t) {
+    const int a = P.asym[t];
+    bool ins = false;
+    const int rid = asymToRaw.findOrInsert(a, (int)rawAsym.size(), ins);
+    if (ins) {
+      rawAsym.push_back(a);
+      rawFirstEnt.push_back(P.ent[t]);  // (a molecule's entity its first token's)
+      rawAtoms.emplace_back();
+    }
+    const size_t base = (size_t)t * D;
+    auto& dst = rawAtoms[rid];
+    for (int k = 0; k < D; ++k) {
+      if (!P.name[base + k].empty()) dst.push_back(base + k);
+    }
+  }
+
+  // Only chains with >= 1 named atom enter atomsOf / iids, sorted ascending by asym id to match std::map order.
+  std::vector<std::pair<int, int>> nonEmpty;
+  nonEmpty.reserve(rawAsym.size());
+  for (size_t r = 0; r < rawAsym.size(); ++r) {
+    if (!rawAtoms[r].empty()) nonEmpty.push_back({rawAsym[r], (int)r});
+  }
+  if (nonEmpty.empty()) return;  // no source to align, as for an empty transform list
+  std::sort(nonEmpty.begin(), nonEmpty.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+  const int N = (int)nonEmpty.size();
+  std::vector<int> iids(N), entOf(N);
+  std::vector<std::vector<size_t>> atomsOf(N);
+  for (int u = 0; u < N; ++u) {
+    const int rid = nonEmpty[u].second;
+    iids[u] = nonEmpty[u].first;
+    entOf[u] = rawFirstEnt[rid];
+    atomsOf[u] = std::move(rawAtoms[rid]);
+  }
+
   // (an entity's instances must have the same atoms, as RF3's atom arrays do: one keyed by its first token's entity and
   // its atom count, so a chain whose atoms differ - a featuriser's chain id over two molecules - is its own)
-  { std::map<std::pair<int, size_t>, int> key; for (auto& [i, v] : atomsOf) { auto k = std::make_pair(entOf[i], v.size()); if (!key.count(k)) key[k] = (int)key.size(); entOf[i] = key[k]; } }
-  std::vector<int> iids; for (auto& [i, v] : atomsOf) iids.push_back(i);
-  std::map<int, std::vector<int>> byEnt; for (int i : iids) byEnt[entOf[i]].push_back(i);
-  std::map<int, int> idx; for (size_t u = 0; u < iids.size(); ++u) idx[iids[u]] = (int)u;
-  const int N = (int)iids.size();
-  auto inCrop = [&](int i, size_t p) { return cropAt[atomsOf[i][p]] >= 0; };
-  auto resolved = [&](int i, size_t p) { return P.gm[atomsOf[i][p]] > 0; };
-  std::map<int, double> nmod;
-  for (int i : iids) { double c = 0; for (size_t p = 0; p < atomsOf[i].size(); ++p) c += inCrop(i, p); nmod[i] = c; }
-  if (iids.empty()) return;   // no source to align, as for an empty transform list
-  int src = iids[0]; for (int i : iids) if (nmod[i] > nmod[src]) src = i;
-  auto T = [&](int i, size_t p) { std::array<double, 3> v; for (int q = 0; q < 3; ++q) v[q] = P.xt[atomsOf[i][p] * 3 + q]; return v; };
-  auto X = [&](int i, size_t p) { std::array<double, 3> v; for (int q = 0; q < 3; ++q) v[q] = x[(size_t)cropAt[atomsOf[i][p]] * 3 + q]; return v; };
+  std::unordered_map<std::pair<int, size_t>, int, detail::PairSizeHash> keyMap;
+  keyMap.reserve((size_t)N * 2);
+  std::vector<std::vector<int>> byEnt;
+  for (int u = 0; u < N; ++u) {
+    auto k = std::make_pair(entOf[u], atomsOf[u].size());
+    auto [it, ins] = keyMap.emplace(k, (int)byEnt.size());
+    if (ins) byEnt.emplace_back();
+    entOf[u] = it->second;
+    byEnt[it->second].push_back(u);
+  }
+  const int nEnt = (int)byEnt.size();
+
+  // Pre-pack per-instance resolved truth and crop flags/counts once so centre calculation is contiguous.
+  std::vector<double> nmod(N, 0.0);
+  std::vector<size_t> nResolved(N, 0);
+  std::vector<std::vector<uint8_t>> isInCrop(N), isRes(N);
+  for (int u = 0; u < N; ++u) {
+    const auto& slots = atomsOf[u];
+    const size_t L = slots.size();
+    isInCrop[u].resize(L);
+    isRes[u].resize(L);
+    size_t mc = 0, rc = 0;
+    for (size_t p = 0; p < L; ++p) {
+      const size_t s = slots[p];
+      const uint8_t ic = cropAt[s] >= 0 ? 1 : 0;
+      const uint8_t ir = P.gm[s] > 0 ? 1 : 0;
+      isInCrop[u][p] = ic;
+      isRes[u][p] = ir;
+      mc += ic;
+      rc += ir;
+    }
+    nmod[u] = (double)mc;
+    nResolved[u] = rc;
+  }
+
+  int srcU = 0;
+  for (int u = 1; u < N; ++u) if (nmod[u] > nmod[srcU]) srcU = u;
+
+  auto getT = [&](int u, size_t p) -> std::array<double, 3> {
+    const size_t off = atomsOf[u][p] * 3;
+    return {P.xt[off], P.xt[off + 1], P.xt[off + 2]};
+  };
+  auto getX = [&](int u, size_t p) -> std::array<double, 3> {
+    const size_t off = (size_t)cropAt[atomsOf[u][p]] * 3;
+    return {x[off], x[off + 1], x[off + 2]};
+  };
+
   // the transforms: the source's prediction onto each equivalent truth instance
   struct Xf { double mm[3], R[3][3], mf[3]; };
   std::vector<Xf> xf;
@@ -163,88 +387,212 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     }
     return true;
   };
-  for (int nn : byEnt[entOf[src]]) {
-    std::vector<std::array<double, 3>> fixed, moving;
-    for (size_t p = 0; p < atomsOf[src].size(); ++p) {
-      if (!inCrop(src, p) || p >= atomsOf[nn].size() || !resolved(nn, p)) continue;
-      const auto xv = X(src, p), tv = T(nn, p);
+  std::vector<std::array<double, 3>> fixed, moving;
+  const size_t srcLen = atomsOf[srcU].size();
+  fixed.reserve(srcLen);
+  moving.reserve(srcLen);
+  for (int nnU : byEnt[entOf[srcU]]) {
+    if (nResolved[nnU] <= 3 || nmod[srcU] <= 3) continue;
+    fixed.clear();
+    moving.clear();
+    const size_t lim = std::min(srcLen, atomsOf[nnU].size());
+    for (size_t p = 0; p < lim; ++p) {
+      if (!isInCrop[srcU][p] || !isRes[nnU][p]) continue;
+      const auto xv = getX(srcU, p), tv = getT(nnU, p);
       if (!finite3(xv) || !finite3(tv)) continue;
-      fixed.push_back(xv); moving.push_back(tv);
+      fixed.push_back(xv);
+      moving.push_back(tv);
     }
-    if (fixed.size() > 3) { Xf f; rmsAlign(fixed, moving, f.mm, f.R, f.mf); if (finiteXf(f)) xf.push_back(f); }
-  }
-  if (xf.empty()) return;   // (nothing to align: the truth as it is)
-  const double NaN = std::nan("");
-  std::vector<std::array<double, 3>> natC((size_t)N * N, {NaN, NaN, NaN}), predC((size_t)N * N, {NaN, NaN, NaN});
-  for (int i : iids) for (int j : byEnt[entOf[i]]) {
-    double sn[3] = {0, 0, 0}, sp[3] = {0, 0, 0}; double cn = 0, cp = 0;
-    for (size_t p = 0; p < atomsOf[i].size() && p < atomsOf[j].size(); ++p) {
-      if (!inCrop(j, p) || !resolved(i, p)) continue;
-      const auto t = T(i, p), y = X(j, p);
-      for (int q = 0; q < 3; ++q) { sn[q] += t[q]; sp[q] += y[q]; }
-      cn += 1; cp += 1;
+    if (fixed.size() > 3) {
+      Xf f;
+      rmsAlign(fixed, moving, f.mm, f.R, f.mf);
+      if (finiteXf(f)) xf.push_back(f);
     }
-    if (cn > 0) for (int q = 0; q < 3; ++q) natC[(size_t)idx[i] * N + idx[j]][q] = sn[q] / cn;
-    if (cp > 0) for (int q = 0; q < 3; ++q) predC[(size_t)idx[i] * N + idx[j]][q] = sp[q] / cp;
   }
-  // dist[t][i][j] (NaN where either centre is)
-  const int nT = (int)xf.size();
-  std::vector<double> dist((size_t)nT * N * N);
-  for (int t = 0; t < nT; ++t) for (int a = 0; a < N * N; ++a) {
-    double m[3];
-    for (int q = 0; q < 3; ++q) { m[q] = xf[t].mf[q]; for (int c = 0; c < 3; ++c) m[q] += (natC[a][c] - xf[t].mm[c]) * xf[t].R[c][q]; }
-    double d2 = 0; for (int q = 0; q < 3; ++q) { const double e = predC[a][q] - m[q]; d2 += e * e; }
-    dist[(size_t)t * N * N + a] = std::sqrt(d2);
+  if (xf.empty()) return;  // (nothing to align: the truth as it is)
+
+  // Entities ordered in rising order of their modelled atoms; only entities with nRes > 0 participate in matching.
+  std::vector<double> byEquiv(nEnt, 0.0);
+  std::vector<int> entNRes(nEnt, 0);
+  for (int e = 0; e < nEnt; ++e) {
+    for (int u : byEnt[e]) {
+      if (nmod[u] > 0) {
+        byEquiv[e] += nmod[u];
+        ++entNRes[e];
+      }
+    }
   }
-  // the greedy matching (_greedy_resolve_mapping)
-  std::vector<int> toAssign; for (int i : iids) if (nmod[i] > 0) toAssign.push_back(i);
-  std::map<int, double> byEquiv; for (auto& [e_, v] : byEnt) byEquiv[e_] = 0;
-  for (int i : toAssign) byEquiv[entOf[i]] += nmod[i];
-  std::vector<int> order; for (auto& [e_, v] : byEquiv) order.push_back(e_);
+  std::vector<int> order(nEnt);
+  for (int e = 0; e < nEnt; ++e) order[e] = e;
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return byEquiv[a] < byEquiv[b]; });
-  bool haveBest = false;
-  double bestCost = std::numeric_limits<double>::infinity();
-  std::map<int, int> best;
-  for (int t = 0; t < nT; ++t) {
-    double cost = 0; std::map<int, int> asg;
-    for (int e_ : order) {
-      const auto& in = byEnt[e_];
-      const int nI = (int)in.size();
-      int nRes = 0; for (int i : in) nRes += nmod[i] > 0;
-      if (!nRes) continue;
-      const double unavailable = std::numeric_limits<double>::infinity();
-      std::vector<double> w((size_t)nI * nI);
-      for (int a = 0; a < nI; ++a) for (int b = 0; b < nI; ++b) {
-        const double v = dist[(size_t)t * N * N + (size_t)idx[in[a]] * N + idx[in[b]]];
-        w[(size_t)a * nI + b] = std::isfinite(v) ? v : unavailable;
+
+  // Compute centres only for intra-entity pairs (in[a], in[b]) of entities with entNRes[e] > 0, skipping cross-entity NaNs
+  // and skipping pairs immediately in O(1) when nResolved[i] == 0 or nmod[j] == 0.
+  const double NaN = std::nan("");
+  struct EntCentres {
+    int nI = 0;
+    std::vector<std::array<double, 3>> natC, predC;
+  };
+  std::vector<EntCentres> entC(nEnt);
+  for (int e : order) {
+    if (entNRes[e] == 0) continue;
+    const auto& in = byEnt[e];
+    const int nI = (int)in.size();
+    auto& ec = entC[e];
+    ec.nI = nI;
+    ec.natC.assign((size_t)nI * nI, {NaN, NaN, NaN});
+    ec.predC.assign((size_t)nI * nI, {NaN, NaN, NaN});
+    for (int a = 0; a < nI; ++a) {
+      const int u = in[a];
+      if (nResolved[u] == 0) continue;
+      const auto& sU = atomsOf[u];
+      const uint8_t* rU = isRes[u].data();
+      for (int b = 0; b < nI; ++b) {
+        const int v = in[b];
+        if (!(nmod[v] > 0)) continue;
+        const auto& sV = atomsOf[v];
+        const uint8_t* cV = isInCrop[v].data();
+        const size_t lim = std::min(sU.size(), sV.size());
+        double sn[3] = {0, 0, 0}, sp[3] = {0, 0, 0};
+        double cn = 0, cp = 0;
+        for (size_t p = 0; p < lim; ++p) {
+          if (!cV[p] || !rU[p]) continue;
+          const size_t offT = sU[p] * 3;
+          const size_t offX = (size_t)cropAt[sV[p]] * 3;
+          for (int q = 0; q < 3; ++q) {
+            sn[q] += P.xt[offT + q];
+            sp[q] += x[offX + q];
+          }
+          cn += 1;
+          cp += 1;
+        }
+        if (cn > 0) for (int q = 0; q < 3; ++q) ec.natC[(size_t)a * nI + b][q] = sn[q] / cn;
+        if (cp > 0) for (int q = 0; q < 3; ++q) ec.predC[(size_t)a * nI + b][q] = sp[q] / cp;
       }
-      // Swap sources in a full permutation. If comparable centres run out,
-      // an unmatched copy cannot keep a source already claimed by a match.
-      std::vector<int> source = in;
-      for (int k = 0; k < nRes; ++k) {
-        size_t pn = 0; for (size_t u = 1; u < w.size(); ++u) if (w[u] < w[pn]) pn = u;
-        if (w[pn] == unavailable) break;
-        cost += w[pn] * nmod[in[k]];
-        const int iNat = (int)(pn / nI), iPred = (int)(pn % nI);
-        auto owner = std::find(source.begin(), source.end(), in[iNat]);
-        std::swap(source[iPred], *owner);
-        for (int b = 0; b < nI; ++b) w[(size_t)iNat * nI + b] = unavailable;
-        for (int a = 0; a < nI; ++a) w[(size_t)a * nI + iPred] = unavailable;
-      }
-      for (int b = 0; b < nI; ++b) if (nmod[in[b]] > 0) asg[in[b]] = source[b];
     }
-    if (!haveBest || cost < bestCost) { haveBest = true; bestCost = cost; best = asg; }      // (the cost alone, as RF3 does)
   }
-  if (assigned) *assigned = best;
-  // the relabelled truth over the crop
-  std::fill(xt.begin(), xt.end(), 0.0); std::fill(gm.begin(), gm.end(), 0.0);
-  for (auto& [i, si] : best)
-    for (size_t p = 0; p < atomsOf[i].size(); ++p) {
-      if (!inCrop(i, p)) continue;
-      const size_t c = cropAt[atomsOf[i][p]], s = atomsOf[si][p];
-      gm[c] = P.gm[s] > 0;
-      for (int q = 0; q < 3; ++q) xt[c * 3 + q] = gm[c] > 0 ? P.xt[s * 3 + q] : 0.0;
+
+  const int nT = (int)xf.size();
+  const double unavailable = std::numeric_limits<double>::infinity();
+  bool haveBest = false;
+  double bestCost = unavailable;
+  std::vector<int> bestSrcU(N, -1);
+
+  // Reusable scratch for O(nI^2) row-minimum greedy assignment (exact same tie-breaking as full O(nI^3) scan).
+  std::vector<double> w, rowMinVal;
+  std::vector<int> sourcePos, posOfNat, rowMinCol;
+  std::vector<uint8_t> rowActive, colActive;
+
+  for (int t = 0; t < nT; ++t) {
+    double cost = 0;
+    std::vector<int> asgU(N, -1);
+    const Xf& f = xf[t];
+    for (int e : order) {
+      const int nRes = entNRes[e];
+      if (!nRes) continue;
+      const auto& in = byEnt[e];
+      const int nI = (int)in.size();
+      const auto& ec = entC[e];
+      w.resize((size_t)nI * nI);
+      rowMinVal.assign(nI, unavailable);
+      rowMinCol.assign(nI, 0);
+      rowActive.assign(nI, 1);
+      colActive.assign(nI, 1);
+
+      for (int a = 0; a < nI; ++a) {
+        double rBest = unavailable;
+        int rCol = 0;
+        for (int b = 0; b < nI; ++b) {
+          const auto& nc = ec.natC[(size_t)a * nI + b];
+          const auto& pc = ec.predC[(size_t)a * nI + b];
+          double m[3];
+          for (int q = 0; q < 3; ++q) {
+            m[q] = f.mf[q];
+            for (int c = 0; c < 3; ++c) m[q] += (nc[c] - f.mm[c]) * f.R[c][q];
+          }
+          double d2 = 0;
+          for (int q = 0; q < 3; ++q) { const double df = pc[q] - m[q]; d2 += df * df; }
+          const double d = std::sqrt(d2);
+          const double val = std::isfinite(d) ? d : unavailable;
+          w[(size_t)a * nI + b] = val;
+          if (val < rBest) { rBest = val; rCol = b; }
+        }
+        rowMinVal[a] = rBest;
+        rowMinCol[a] = rCol;
+      }
+
+      // Swap sources in a full permutation with O(1) inverse index tracking.
+      sourcePos.resize(nI);
+      posOfNat.resize(nI);
+      for (int a = 0; a < nI; ++a) { sourcePos[a] = a; posOfNat[a] = a; }
+
+      for (int k = 0; k < nRes; ++k) {
+        double bestW = unavailable;
+        int iNat = -1, iPred = -1;
+        for (int a = 0; a < nI; ++a) {
+          if (!rowActive[a]) continue;
+          if (rowMinVal[a] < bestW) {
+            bestW = rowMinVal[a];
+            iNat = a;
+            iPred = rowMinCol[a];
+          }
+        }
+        if (iNat < 0 || bestW == unavailable) break;
+        cost += bestW * nmod[in[k]];
+
+        const int owner = posOfNat[iNat];
+        const int displaced = sourcePos[iPred];
+        std::swap(sourcePos[iPred], sourcePos[owner]);
+        posOfNat[iNat] = iPred;
+        posOfNat[displaced] = owner;
+
+        rowActive[iNat] = 0;
+        colActive[iPred] = 0;
+        for (int a = 0; a < nI; ++a) {
+          if (!rowActive[a] || rowMinCol[a] != iPred) continue;
+          double rBest = unavailable;
+          int rCol = 0;
+          const double* rowPtr = &w[(size_t)a * nI];
+          for (int b = 0; b < nI; ++b) {
+            if (colActive[b] && rowPtr[b] < rBest) { rBest = rowPtr[b]; rCol = b; }
+          }
+          rowMinVal[a] = rBest;
+          rowMinCol[a] = rCol;
+        }
+      }
+      for (int b = 0; b < nI; ++b) {
+        if (nmod[in[b]] > 0) asgU[in[b]] = in[sourcePos[b]];
+      }
     }
+    if (!haveBest || cost < bestCost) {
+      haveBest = true;
+      bestCost = cost;
+      bestSrcU = std::move(asgU);
+    }
+  }
+
+  if (assigned) {
+    for (int u = 0; u < N; ++u) {
+      if (bestSrcU[u] >= 0) (*assigned)[iids[u]] = iids[bestSrcU[u]];
+    }
+  }
+  // the relabelled truth over the crop
+  std::fill(xt.begin(), xt.end(), 0.0);
+  std::fill(gm.begin(), gm.end(), 0.0);
+  for (int u = 0; u < N; ++u) {
+    const int su = bestSrcU[u];
+    if (su < 0) continue;
+    const auto& dstAtoms = atomsOf[u];
+    const auto& srcAtoms = atomsOf[su];
+    const uint8_t* cU = isInCrop[u].data();
+    for (size_t p = 0; p < dstAtoms.size(); ++p) {
+      if (!cU[p]) continue;
+      const size_t c = (size_t)cropAt[dstAtoms[p]], s = srcAtoms[p];
+      const bool res = P.gm[s] > 0;
+      gm[c] = res;
+      for (int q = 0; q < 3; ++q) xt[c * 3 + q] = res ? P.xt[s * 3 + q] : 0.0;
+    }
+  }
 }
 
 // the automorphism groups of the crop (each a list of permutations, each the crop slots in the identity's order), from
@@ -254,82 +602,146 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
 inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P, const std::vector<int>& keep,
                                                          const std::map<int, int>* assigned = nullptr) {
   const int D = P.dense;
-  if (D <= 0 || P.n <= 0) return {};
-  std::map<int, std::vector<size_t>> atomsOf;
+  if (D <= 0 || P.n <= 0 || keep.empty() || P.perms.empty()) return {};
+
+  bool anyNonIdentity = false;
+  if (assigned) {
+    for (const auto& [pa, sa] : *assigned) {
+      if (pa != sa) { anyNonIdentity = true; break; }
+    }
+  }
+
+  detail::FlatIntMap asymToChain;
+  std::vector<std::vector<size_t>> atomsOfVec;
   std::vector<size_t> posInChain;
-  if (assigned && !assigned->empty()) {
+  if (anyNonIdentity) {
+    asymToChain.init((size_t)P.n);
     posInChain.assign((size_t)P.n * D, 0);
-    for (int t = 0; t < P.n; ++t)
+    for (int t = 0; t < P.n; ++t) {
+      bool ins = false;
+      const int cid = asymToChain.findOrInsert(P.asym[t], (int)atomsOfVec.size(), ins);
+      if (ins) atomsOfVec.emplace_back();
+      auto& v = atomsOfVec[cid];
+      const size_t base = (size_t)t * D;
       for (int k = 0; k < D; ++k) {
-        const size_t s = (size_t)t * D + k;
+        const size_t s = base + k;
         if (!P.name[s].empty()) {
-          auto& v = atomsOf[P.asym[t]];
           posInChain[s] = v.size();
           v.push_back(s);
         }
       }
+    }
   }
+
   auto matchedSlot = [&](size_t s) -> size_t {
-    if (!assigned || assigned->empty()) return s;
+    if (!anyNonIdentity) return s;
     const int pa = P.asym[s / D];
     auto it = assigned->find(pa);
     if (it == assigned->end() || it->second == pa) return s;
-    auto gt = atomsOf.find(it->second);
-    if (gt == atomsOf.end() || posInChain[s] >= gt->second.size()) return s;
-    return gt->second[posInChain[s]];
+    const int gcid = asymToChain.find(it->second);
+    if (gcid < 0 || posInChain[s] >= atomsOfVec[gcid].size()) return s;
+    return atomsOfVec[gcid][posInChain[s]];
   };
-  std::map<std::pair<int, int>, std::vector<int>> toks;
+
+  // Group crop indices by (ka[keep[a]], P.ri[keep[a]]) in sorted key order without per-key heap vectors.
+  struct TokEntry { int ka, ri, a; };
   const auto& ka = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
-  for (size_t a = 0; a < keep.size(); ++a) toks[{ka[keep[a]], P.ri[keep[a]]}].push_back((int)a);
+  std::vector<TokEntry> entries(keep.size());
+  for (size_t a = 0; a < keep.size(); ++a) {
+    const int t = keep[a];
+    entries[a] = {ka[t], P.ri[t], (int)a};
+  }
+  std::sort(entries.begin(), entries.end(), [](const TokEntry& x, const TokEntry& y) {
+    if (x.ka != y.ka) return x.ka < y.ka;
+    if (x.ri != y.ri) return x.ri < y.ri;
+    return x.a < y.a;
+  });
+
   std::vector<std::vector<std::vector<int>>> out;
-  for (auto& [key, ts] : toks) {
-    std::map<std::string, int> slot;
+  std::unordered_map<std::string, int> slot;
+  std::unordered_map<std::string, size_t> baseIdx;
+  std::vector<size_t> rowSeen, cols;
+  std::vector<int> baseSlot;
+  std::vector<uint8_t> isMember;
+  std::vector<size_t> memberUsed;
+
+  size_t e0 = 0;
+  while (e0 < entries.size()) {
+    size_t e1 = e0 + 1;
+    while (e1 < entries.size() && entries[e1].ka == entries[e0].ka && entries[e1].ri == entries[e0].ri) ++e1;
+
+    slot.clear();
     int gtTok = -1;
-    for (int a : ts)
+    for (size_t ei = e0; ei < e1; ++ei) {
+      const int a = entries[ei].a;
+      const size_t base = (size_t)keep[a] * D;
       for (int k = 0; k < D; ++k) {
-        const size_t orig = (size_t)keep[a] * D + k;
+        const size_t orig = base + k;
         if (P.name[orig].empty()) continue;
         const size_t src = matchedSlot(orig);
         if (gtTok < 0) gtTok = (int)(src / D);
         slot[P.name[src]] = a * D + k;
       }
+    }
+    e0 = e1;
     if (gtTok < 0) continue;
     auto it = P.perms.find({ka[gtTok], P.ri[gtTok]});
     if (it == P.perms.end() || it->second.size() < 2) continue;
+
     // Validate full-row bijectivity on the component naming before projecting onto crop slots.
     const auto& base = it->second.front();
-    std::map<std::string, size_t> seen;
-    for (const auto& nm : base) seen.emplace(nm, 0);
-    if (seen.size() != base.size()) continue;
-    std::vector<size_t> cols;
+    const size_t width = base.size();
+    if (width == 0) continue;
+    baseIdx.clear();
+    baseIdx.reserve(width * 2);
+    for (size_t q = 0; q < width; ++q) baseIdx.emplace(base[q], q);
+    if (baseIdx.size() != width) continue;
+
+    baseSlot.assign(width, -1);
+    isMember.assign(width, 0);
+    cols.clear();
     std::vector<std::vector<int>> g(1);
-    for (size_t q = 0; q < base.size(); ++q) {
+    bool dupMemberSlot = false;
+    std::vector<int> sortedSlots;
+    for (size_t q = 0; q < width; ++q) {
       auto s = slot.find(base[q]);
       if (s == slot.end()) continue;
-      cols.push_back(q); g[0].push_back(s->second);
+      baseSlot[q] = s->second;
+      isMember[q] = 1;
+      cols.push_back(q);
+      g[0].push_back(s->second);
+      sortedSlots.push_back(s->second);
     }
-    const std::set<int> members(g[0].begin(), g[0].end());
-    if (members.empty() || members.size() != cols.size()) continue;
+    if (cols.empty()) continue;
+    std::sort(sortedSlots.begin(), sortedSlots.end());
+    if (std::adjacent_find(sortedSlots.begin(), sortedSlots.end()) != sortedSlots.end()) dupMemberSlot = true;
+    if (dupMemberSlot) continue;
+
+    rowSeen.assign(width, 0);
+    memberUsed.assign(width, 0);
     for (size_t j = 1; j < it->second.size(); ++j) {
       const auto& naming = it->second[j];
-      if (naming.size() != base.size()) continue;
+      if (naming.size() != width) continue;
       bool bijective = true;
-      for (size_t q = 0; q < base.size(); ++q) {
-        auto target = seen.find(naming[q]);
-        if (target == seen.end() || target->second == j) { bijective = false; break; }
-        target->second = j;
+      for (size_t q = 0; q < width; ++q) {
+        auto target = baseIdx.find(naming[q]);
+        if (target == baseIdx.end() || rowSeen[target->second] == j) { bijective = false; break; }
+        rowSeen[target->second] = j;
       }
       if (!bijective) continue;
-      auto remaining = members;
+
       std::vector<int> row;
+      row.reserve(cols.size());
+      bool closed = true;
       for (size_t q : cols) {
-        auto s = slot.find(naming[q]);
-        if (s == slot.end() || !remaining.erase(s->second)) break;
-        row.push_back(s->second);
+        const size_t tIdx = baseIdx.at(naming[q]);
+        if (!isMember[tIdx] || memberUsed[tIdx] == j) { closed = false; break; }
+        memberUsed[tIdx] = j;
+        row.push_back(baseSlot[tIdx]);
       }
-      if (remaining.empty()) g.push_back(std::move(row));
+      if (closed && row.size() == cols.size()) g.push_back(std::move(row));
     }
-    if (g.size() > 1) out.push_back(g);
+    if (g.size() > 1) out.push_back(std::move(g));
   }
   return out;
 }
@@ -337,34 +749,372 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
 // ResidueSymmetryResolution on the crop's truth (xt, gm over dense slots; exists the crop's real atoms)
 inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const std::vector<char>& exists, const std::vector<double>& x,
                      std::vector<double>& xt, std::vector<double>& gm) {
-  std::vector<size_t> all; for (size_t i = 0; i < exists.size(); ++i) if (exists[i]) all.push_back(i);
+  if (gs.empty() || exists.empty()) return;
+  const size_t nSlots = exists.size();
+  std::vector<size_t> all;
+  all.reserve(nSlots);
+  std::vector<int> slotToAll(nSlots, -1);
+  for (size_t i = 0; i < nSlots; ++i) {
+    if (exists[i]) {
+      slotToAll[i] = (int)all.size();
+      all.push_back(i);
+    }
+  }
+  const size_t A = all.size();
+  if (A == 0) return;
+
+  // Pack real crop atoms into SoA arrays for unit-stride SIMD vectorization (fsqrt.2d / vsqrtpd).
+  std::vector<double> allX0(A), allX1(A), allX2(A);
+  std::vector<double> allXt0(A), allXt1(A), allXt2(A);
+  std::vector<uint8_t> allGm(A, 0);
+  for (size_t a = 0; a < A; ++a) {
+    const size_t s = all[a];
+    allX0[a] = x[s * 3 + 0];
+    allX1[a] = x[s * 3 + 1];
+    allX2[a] = x[s * 3 + 2];
+    allXt0[a] = xt[s * 3 + 0];
+    allXt1[a] = xt[s * 3 + 1];
+    allXt2[a] = xt[s * 3 + 2];
+    allGm[a] = gm[s] > 0 ? 1 : 0;
+  }
+
+  std::vector<uint32_t> inStamp(nSlots, 0), batchSlotStamp(nSlots, 0), dirtyAllStamp(A, 0);
+  uint32_t stamp = 0, bStamp = 0, dStamp = 0;
+  std::vector<uint8_t> validMask = allGm;
+  size_t totalResolvedAll = 0;
+  for (size_t a = 0; a < A; ++a) totalResolvedAll += allGm[a];
+
+  size_t totalWorkEst = 0;
   for (const auto& g : gs) {
-    const auto& id = g[0];
-    std::set<int> in(id.begin(), id.end());
-    std::vector<size_t> rest; for (size_t i : all) if (!in.count((int)i)) rest.push_back(i);
-    auto dist = [&](const std::vector<double>& c, size_t a, size_t b) {
-      double d2 = 0; for (int q = 0; q < 3; ++q) { const double e = c[a * 3 + q] - c[b * 3 + q]; d2 += e * e; } return std::sqrt(d2);
-    };
-    size_t bestJ = 0; double bestRms = 0;
-    for (size_t j = 0; j < g.size(); ++j) {
-      double s = 0;
-      for (size_t u = 0; u < id.size(); ++u) {
-        const size_t src = g[j][u];
-        for (size_t m : rest) {
-          if (!(gm[src] > 0 && gm[m] > 0)) continue;   // (a NaN pair: 0 after nan_to_num)
-          const double dp = dist(x, id[u], m);
-          double dn = 0; for (int q = 0; q < 3; ++q) { const double e = xt[src * 3 + q] - xt[m * 3 + q]; dn += e * e; }
-          double v = (dp - std::sqrt(dn)) * (dp - std::sqrt(dn));
-          s += v > 15 ? 15 : v;
+    if (!g.empty() && !g[0].empty()) totalWorkEst += g[0].size() * A;
+  }
+  const int teamThreads = (totalWorkEst >= 65536 && gs.size() >= 2) ? of3::LOSS_THREADS : 1;
+  detail::ResidueWorkerTeam team(teamThreads);
+
+  constexpr size_t MAX_BATCH = 8;
+  struct BatchGroup {
+    size_t gi = 0, K = 0, M = 0, firstMov = 0, restCount = 0;
+    bool active = false;
+    std::vector<int> touchedAllIdx;
+    std::vector<uint8_t> uNeeded;
+    std::vector<size_t> uniqueSrc;
+    std::vector<int> srcIdxByJM;  // [M * K] -> index in uniqueSrc, or -1 if unresolved
+    std::vector<double> dpMat, dtMat, rmsOut;
+  };
+  std::vector<BatchGroup> batch(MAX_BATCH);
+  std::vector<uint32_t> localSrcSeen(nSlots, 0);
+  std::vector<int> localSrcIdx(nSlots, -1);
+  uint32_t localSrcStamp = 0;
+  std::vector<int> dirtyAllIdx;
+
+  size_t gPos = 0;
+  while (gPos < gs.size()) {
+    // Form a batch of up to MAX_BATCH groups with mutually disjoint slots so gm[src] and xt[src] are batch-invariant.
+    ++bStamp;
+    size_t nb = 0;
+    while (gPos < gs.size() && nb < MAX_BATCH) {
+      const auto& g = gs[gPos];
+      if (!g.empty() && !g[0].empty()) {
+        bool overlaps = false;
+        for (const auto& row : g) {
+          for (int sl : row) {
+            if (sl >= 0 && (size_t)sl < nSlots && batchSlotStamp[(size_t)sl] == bStamp) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) break;
+        }
+        if (overlaps && nb > 0) break;
+        for (const auto& row : g) {
+          for (int sl : row) {
+            if (sl >= 0 && (size_t)sl < nSlots) batchSlotStamp[(size_t)sl] = bStamp;
+          }
         }
       }
-      const double rms = s / std::max<size_t>(1, id.size() * rest.size());
-      if (j == 0 || rms < bestRms) { bestRms = rms; bestJ = j; }
+
+      BatchGroup& bg = batch[nb];
+      bg.gi = gPos;
+      bg.active = false;
+      bg.touchedAllIdx.clear();
+      if (!g.empty() && !g[0].empty()) {
+        const auto& id = g[0];
+        const size_t K = id.size(), M = g.size();
+        bg.K = K;
+        bg.M = M;
+        size_t firstMov = 0;
+        while (firstMov < K) {
+          const int s0 = g[0][firstMov];
+          bool same = true;
+          for (size_t j = 1; j < M; ++j) {
+            if (g[j][firstMov] != s0) { same = false; break; }
+          }
+          if (!same) break;
+          ++firstMov;
+        }
+        bg.firstMov = firstMov;
+        if (firstMov < K) {
+          ++stamp;
+          size_t inAllCount = 0, inResAll = 0;
+          for (int sl : id) {
+            if (sl >= 0 && (size_t)sl < nSlots && inStamp[(size_t)sl] != stamp) {
+              inStamp[(size_t)sl] = stamp;
+              const int ai = slotToAll[(size_t)sl];
+              if (ai >= 0) {
+                ++inAllCount;
+                inResAll += allGm[(size_t)ai];
+                bg.touchedAllIdx.push_back(ai);
+              }
+            }
+          }
+          bg.restCount = A - inAllCount;
+          bg.uNeeded.assign(K, 0);
+          bg.uniqueSrc.clear();
+          bg.srcIdxByJM.assign(M * K, -1);
+          ++localSrcStamp;
+          bool anyMovingResolved = false;
+          for (size_t j = 0; j < M; ++j) {
+            for (size_t u = 0; u < K; ++u) {
+              if (j > 0 && u < firstMov) {
+                bg.srcIdxByJM[j * K + u] = bg.srcIdxByJM[u];
+                continue;
+              }
+              const size_t src = (size_t)g[j][u];
+              if (!(gm[src] > 0)) continue;
+              if (u >= firstMov) anyMovingResolved = true;
+              bg.uNeeded[u] = 1;
+              int vIdx = -1;
+              if (src < nSlots) {
+                if (localSrcSeen[src] != localSrcStamp) {
+                  localSrcSeen[src] = localSrcStamp;
+                  localSrcIdx[src] = (int)bg.uniqueSrc.size();
+                  bg.uniqueSrc.push_back(src);
+                }
+                vIdx = localSrcIdx[src];
+              } else {
+                vIdx = (int)bg.uniqueSrc.size();
+                bg.uniqueSrc.push_back(src);
+              }
+              bg.srcIdxByJM[j * K + u] = vIdx;
+            }
+          }
+          if (anyMovingResolved && totalResolvedAll > inResAll) bg.active = true;
+        }
+      }
+      ++nb;
+      ++gPos;
     }
-    if (bestJ == 0) continue;
-    std::vector<double> nx(id.size() * 3), ng(id.size());
-    for (size_t u = 0; u < id.size(); ++u) { const size_t s = g[bestJ][u]; ng[u] = gm[s]; for (int q = 0; q < 3; ++q) nx[u * 3 + q] = xt[s * 3 + q]; }
-    for (size_t u = 0; u < id.size(); ++u) { gm[id[u]] = ng[u]; for (int q = 0; q < 3; ++q) xt[(size_t)id[u] * 3 + q] = nx[u * 3 + q]; }
+
+    // Parallel dynamic work-stealing evaluation of all active groups in the batch against the batch-start snapshot.
+    const double *pAx0 = allX0.data(), *pAx1 = allX1.data(), *pAx2 = allX2.data();
+    const double *pAxt0 = allXt0.data(), *pAxt1 = allXt1.data(), *pAxt2 = allXt2.data();
+    const uint8_t* pSnapGm = allGm.data();
+
+    auto evalGroupSnapshot = [&](BatchGroup& bg) {
+      if (!bg.active) return;
+      const auto& g = gs[bg.gi];
+      const auto& id = g[0];
+      const size_t K = bg.K, M = bg.M, S = bg.uniqueSrc.size();
+      bg.dpMat.resize(K * A);
+      bg.dtMat.resize(S * A);
+      bg.rmsOut.assign(M, 0.0);
+
+      for (size_t u = 0; u < K; ++u) {
+        if (!bg.uNeeded[u]) continue;
+        const double px0 = x[(size_t)id[u] * 3 + 0];
+        const double px1 = x[(size_t)id[u] * 3 + 1];
+        const double px2 = x[(size_t)id[u] * 3 + 2];
+        double* __restrict__ row = &bg.dpMat[u * A];
+        for (size_t a = 0; a < A; ++a) {
+          const double e0 = px0 - pAx0[a];
+          const double e1 = px1 - pAx1[a];
+          const double e2 = px2 - pAx2[a];
+          double d2 = 0;
+          d2 += e0 * e0;
+          d2 += e1 * e1;
+          d2 += e2 * e2;
+          row[a] = std::sqrt(d2);
+        }
+      }
+      for (size_t v = 0; v < S; ++v) {
+        const size_t sl = bg.uniqueSrc[v];
+        const double tx0 = xt[sl * 3 + 0];
+        const double tx1 = xt[sl * 3 + 1];
+        const double tx2 = xt[sl * 3 + 2];
+        double* __restrict__ row = &bg.dtMat[v * A];
+        for (size_t a = 0; a < A; ++a) {
+          const double e0 = tx0 - pAxt0[a];
+          const double e1 = tx1 - pAxt1[a];
+          const double e2 = tx2 - pAxt2[a];
+          double d2 = 0;
+          d2 += e0 * e0;
+          d2 += e1 * e1;
+          d2 += e2 * e2;
+          row[a] = std::sqrt(d2);
+        }
+      }
+
+      // Build sorted excluded indices in [0, A) so we sum contiguous segments with zero per-atom membership branch.
+      std::vector<size_t> excl;
+      excl.reserve(bg.touchedAllIdx.size());
+      for (int ai : bg.touchedAllIdx) excl.push_back((size_t)ai);
+      std::sort(excl.begin(), excl.end());
+
+      auto sumRowSnap = [&](double& acc, const double* dpRow, const double* dtRow) {
+        size_t pos = 0;
+        for (size_t ex : excl) {
+          for (size_t a = pos; a < ex; ++a) {
+            if (!pSnapGm[a]) continue;
+            const double diff = dpRow[a] - dtRow[a];
+            const double v = diff * diff;
+            acc += v > 15 ? 15 : v;
+          }
+          pos = ex + 1;
+        }
+        for (size_t a = pos; a < A; ++a) {
+          if (!pSnapGm[a]) continue;
+          const double diff = dpRow[a] - dtRow[a];
+          const double v = diff * diff;
+          acc += v > 15 ? 15 : v;
+        }
+      };
+
+      double sPrefix = 0;
+      for (size_t u = 0; u < bg.firstMov; ++u) {
+        const int vIdx = bg.srcIdxByJM[u];
+        if (vIdx < 0) continue;
+        sumRowSnap(sPrefix, &bg.dpMat[u * A], &bg.dtMat[(size_t)vIdx * A]);
+      }
+      const double denom = (double)std::max<size_t>(1, K * bg.restCount);
+      for (size_t j = 0; j < M; ++j) {
+        double s = sPrefix;
+        for (size_t u = bg.firstMov; u < K; ++u) {
+          const int vIdx = bg.srcIdxByJM[j * K + u];
+          if (vIdx < 0) continue;
+          sumRowSnap(s, &bg.dpMat[u * A], &bg.dtMat[(size_t)vIdx * A]);
+        }
+        bg.rmsOut[j] = s / denom;
+      }
+    };
+
+    size_t nActive = 0;
+    for (size_t bi = 0; bi < nb; ++bi) nActive += batch[bi].active ? 1 : 0;
+    if (nActive > 0) {
+      const int useT = (nActive <= 1 || team.T <= 1) ? 1 : (int)std::min<size_t>(nActive, (size_t)team.T);
+      if (useT <= 1) {
+        for (size_t bi = 0; bi < nb; ++bi) if (batch[bi].active) evalGroupSnapshot(batch[bi]);
+      } else {
+        std::atomic<size_t> nextBi{0};
+        team.run(useT, [&](int, int) {
+          while (true) {
+            const size_t bi = nextBi.fetch_add(1, std::memory_order_relaxed);
+            if (bi >= nb) break;
+            if (batch[bi].active) evalGroupSnapshot(batch[bi]);
+          }
+        });
+      }
+    }
+
+    // Commit groups sequentially in exact order; if an earlier group in this batch swapped (bestJ > 0), patch only
+    // the dirty columns of dtMat in O(S * |dirty|) and re-sum sequentially for 0-ULP exactness.
+    dirtyAllIdx.clear();
+    ++dStamp;
+    for (size_t bi = 0; bi < nb; ++bi) {
+      BatchGroup& bg = batch[bi];
+      if (!bg.active) continue;
+      const auto& g = gs[bg.gi];
+      const auto& id = g[0];
+      const size_t K = bg.K, M = bg.M, S = bg.uniqueSrc.size();
+
+      if (!dirtyAllIdx.empty()) {
+        size_t inResNow = 0;
+        for (int ai : bg.touchedAllIdx) inResNow += allGm[(size_t)ai];
+        if (totalResolvedAll <= inResNow) continue;
+
+        for (size_t v = 0; v < S; ++v) {
+          const size_t sl = bg.uniqueSrc[v];
+          const double tx0 = xt[sl * 3 + 0];
+          const double tx1 = xt[sl * 3 + 1];
+          const double tx2 = xt[sl * 3 + 2];
+          double* row = &bg.dtMat[v * A];
+          for (int da : dirtyAllIdx) {
+            const size_t a = (size_t)da;
+            const double e0 = tx0 - allXt0[a];
+            const double e1 = tx1 - allXt1[a];
+            const double e2 = tx2 - allXt2[a];
+            double d2 = 0;
+            d2 += e0 * e0;
+            d2 += e1 * e1;
+            d2 += e2 * e2;
+            row[a] = std::sqrt(d2);
+          }
+        }
+
+        for (int ai : bg.touchedAllIdx) validMask[(size_t)ai] = 0;
+        const uint8_t* pValid = validMask.data();
+        auto sumRowLive = [&](double& acc, const double* dpRow, const double* dtRow) {
+          for (size_t a = 0; a < A; ++a) {
+            if (!pValid[a]) continue;
+            const double diff = dpRow[a] - dtRow[a];
+            const double v = diff * diff;
+            acc += v > 15 ? 15 : v;
+          }
+        };
+        double sPrefix = 0;
+        for (size_t u = 0; u < bg.firstMov; ++u) {
+          const int vIdx = bg.srcIdxByJM[u];
+          if (vIdx < 0) continue;
+          sumRowLive(sPrefix, &bg.dpMat[u * A], &bg.dtMat[(size_t)vIdx * A]);
+        }
+        const double denom = (double)std::max<size_t>(1, K * bg.restCount);
+        for (size_t j = 0; j < M; ++j) {
+          double s = sPrefix;
+          for (size_t u = bg.firstMov; u < K; ++u) {
+            const int vIdx = bg.srcIdxByJM[j * K + u];
+            if (vIdx < 0) continue;
+            sumRowLive(s, &bg.dpMat[u * A], &bg.dtMat[(size_t)vIdx * A]);
+          }
+          bg.rmsOut[j] = s / denom;
+        }
+        for (int ai : bg.touchedAllIdx) validMask[(size_t)ai] = allGm[(size_t)ai];
+      }
+
+      size_t bestJ = 0;
+      double bestRms = bg.rmsOut[0];
+      for (size_t j = 1; j < M; ++j) {
+        if (bg.rmsOut[j] < bestRms) {
+          bestRms = bg.rmsOut[j];
+          bestJ = j;
+        }
+      }
+      if (bestJ == 0) continue;
+
+      std::vector<double> nx(K * 3), ng(K);
+      for (size_t u = 0; u < K; ++u) {
+        const size_t s = (size_t)g[bestJ][u];
+        ng[u] = gm[s];
+        for (int q = 0; q < 3; ++q) nx[u * 3 + q] = xt[s * 3 + q];
+      }
+      for (size_t u = 0; u < K; ++u) {
+        const size_t dst = (size_t)id[u];
+        gm[dst] = ng[u];
+        for (int q = 0; q < 3; ++q) xt[dst * 3 + q] = nx[u * 3 + q];
+        if (dst < nSlots && slotToAll[dst] >= 0) {
+          const size_t a = (size_t)slotToAll[dst];
+          const uint8_t newG = ng[u] > 0 ? 1 : 0;
+          totalResolvedAll = totalResolvedAll - allGm[a] + newG;
+          allGm[a] = newG;
+          validMask[a] = newG;
+          allXt0[a] = nx[u * 3 + 0];
+          allXt1[a] = nx[u * 3 + 1];
+          allXt2[a] = nx[u * 3 + 2];
+          if (dirtyAllStamp[a] != dStamp) {
+            dirtyAllStamp[a] = dStamp;
+            dirtyAllIdx.push_back((int)a);
+          }
+        }
+      }
+    }
   }
 }
 
