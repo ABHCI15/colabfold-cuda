@@ -5,9 +5,20 @@
 
 namespace pair_mla {
 
+// One allocation keeps the eleven regions alive for exactly the same lifetime.
+// Each region's size is a multiple of 256 bytes with the fixed MLA dimensions.
+struct DeviceStorage {
+  float u[N_SAMP * C_PAIR], sum[SAMP_CTAS * C_PAIR];
+  float raw[C_PAIR * C_PAIR], dir[2 * C_PAIR * C_PAIR];
+  float w[2 * C_PAIR * 256], gw[2 * C_PAIR * 256];
+  float gqk[16 * 32 * 32], tqk[16 * 32 * 16], out[2 * C_PAIR * 128];
+  half row[C_PAIR * NQ_MLA], col[C_PAIR * NQ_MLA];
+};
+
 struct HostState {
   Workspace ws;
-  bool allocated = false;
+  DeviceStorage* storage = nullptr;
+  bool declined = false;
   bool hooked = false;
   int ready = -1;            // bit 0: 16-bit, bit 1: 8-bit sm_89
   int pass = -1;
@@ -18,66 +29,50 @@ struct HostState {
   unsigned* ovf = nullptr;
 };
 
-inline int runtimeMode() {
-  static const int m = [] {
-    const char* e = getenv("AF3_PAIR_MLA");
-    return e ? atoi(e) : 1;
-  }();
-  return m;
-}
 inline LF_TLS HostState STATE;
 
-inline void ensureAllocated() {
+inline bool ensureAllocated(bool f8) {
   HostState& s = STATE;
+  const int bit = f8 ? 2 : 1;
+  // A later block may be the first eligible one. Never probe or allocate in a graph.
+  if (s.storage) return s.ovf && (s.ready & bit);
+  if (s.declined || capturingNow()) return false;
   if (!s.hooked) {
     FORGET_HOOKS.push_back([] {
       HostState& st = STATE;
-      if (st.allocated) {
-        auto rel = [](auto*& p) { if (p) { CK(cudaFreeAsync(p, STREAM)); p = nullptr; } };
-        rel(st.ws.dU); rel(st.ws.dSum); rel(st.ws.dGraw); rel(st.ws.dGdir);
-        rel(st.ws.dW); rel(st.ws.dGW); rel(st.ws.dGqk); rel(st.ws.dTqk);
-        rel(st.ws.dWout); rel(st.ws.dWmlaRow); rel(st.ws.dWmlaCol);
-        st.allocated = false;
-      }
-      st.ready = -1; st.ovf = nullptr; st.armed = false;
+      if (st.storage) CK(cudaFreeAsync(st.storage, STREAM));
+      st = HostState{};
+      st.hooked = true;
     });
     s.hooked = true;
   }
-  if (!s.allocated) {
-    CK(keptMalloc(&s.ws.dU,       (size_t)N_SAMP * C_PAIR * sizeof(float)));
-    CK(keptMalloc(&s.ws.dSum,     (size_t)SAMP_CTAS * C_PAIR * sizeof(float)));
-    CK(keptMalloc(&s.ws.dGraw,    (size_t)C_PAIR * C_PAIR * sizeof(float)));
-    CK(keptMalloc(&s.ws.dGdir,    (size_t)2 * C_PAIR * C_PAIR * sizeof(float)));
-    CK(keptMalloc(&s.ws.dW,       (size_t)2 * C_PAIR * 256 * sizeof(float)));
-    CK(keptMalloc(&s.ws.dGW,      (size_t)2 * C_PAIR * 256 * sizeof(float)));
-    CK(keptMalloc(&s.ws.dGqk,     (size_t)16 * 32 * 32 * sizeof(float)));
-    CK(keptMalloc(&s.ws.dTqk,     (size_t)16 * 32 * 16 * sizeof(float)));
-    CK(keptMalloc(&s.ws.dWout,    (size_t)2 * C_PAIR * 128 * sizeof(float)));
-    CK(keptMalloc(&s.ws.dWmlaRow, (size_t)C_PAIR * NQ_MLA * sizeof(half)));
-    CK(keptMalloc(&s.ws.dWmlaCol, (size_t)C_PAIR * NQ_MLA * sizeof(half)));
-    s.allocated = true;
+  if (s.ready < 0) s.ready = readyMask(ccOf());
+  if (!(s.ready & bit)) return false;
+  if (!s.ovf) s.ovf = fl90::pvOvfDev();
+  if (!s.ovf) return false;
+  DeviceStorage* d = nullptr;
+  const cudaError_t status = keptMalloc(&d, sizeof(DeviceStorage));
+  if (status == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    s.declined = true;  // Use ordinary attention for this fold.
+    return false;
   }
-  if (s.ready < 0 && !capturingNow()) {
-    s.ready = readyMask(ccOf());
-  }
-  if (!s.ovf && !capturingNow()) {
-    s.ovf = fl90::pvOvfDev();
-  }
+  CK(status);
+  s.storage = d;
+  s.ws = Workspace{d->u, d->sum, d->raw, d->dir, d->w, d->gw,
+                   d->gqk, d->tqk, d->out, d->row, d->col};
+  return true;
 }
 
-// Called around pairformerBlockAt in trunk.cuh. Pre-warms attributes & fixed ~3.5 MB workspace on pass 0 (eager!)
-// so pass >= 1 CUDA Graph capture never allocates or calls cudaFuncSetAttribute.
-inline void beginBlock(int pass, int blockIdx, int n) {
+// Pass zero prepares the workspace in maybeSolve, after the normal dispatch checks.
+inline void beginBlock(int pass, int blockIdx) {
   HostState& s = STATE;
   s.pass = pass;
   s.blockIdx = blockIdx;
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
-  if (pass == 0 && blockIdx == BLOCK_START && (n >= MIN_L16 || n >= MIN_L8) &&
-      lfmath::allowApprox() && !capturingNow()) {
-    ensureAllocated();
-  }
+  if (pass == 0 && blockIdx == BLOCK_START) s.declined = false;
 }
 
 inline void endBlock() {
@@ -97,33 +92,29 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
-  if (runtimeMode() == 0) return;
-  if (s.pass < PASS_MIN || s.blockIdx < BLOCK_START || s.blockIdx >= BLOCK_END) return;
+  if (s.pass < 0 || s.blockIdx < BLOCK_START || s.blockIdx >= BLOCK_END) return;
   if (!PAIR16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded || hasResidualInto) return;
   if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
-  const std::string p1 = pre + ".pairAttention1", p2 = pre + ".pairAttention2";
-  if (!M.has(p1 + ".heads") || !M.has(p2 + ".heads")) return;
-  if (isDeadGridAttention(p1) || isDeadGridAttention(p2)) return;
-  const int heads = (int)M.meta(p1 + ".heads"), D = (int)M.meta(p1 + ".dimension");
-  if (heads != 4 || D != 32 || (int)M.meta(p2 + ".heads") != 4 || (int)M.meta(p2 + ".dimension") != 32) return;
-  if (hasW(p1 + ".gatingQueryBias") || hasW(p2 + ".gatingQueryBias")) return;
-
+  if (s.pass < PASS_MIN && s.storage) return;
+  if (ccOf() != 89) return;
   const bool f8 = fp8Attn();
-  const int cc = ccOf();
-  if (cc != 89) return;
   if (f8) {
-    if (n < MIN_L8 || gemm16Sms() < LF_FLASH8_ADA_BFW_SMS) return;
+    if (n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return;
     if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return;
   } else {
     if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return;
     if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return;
   }
 
-  ensureAllocated();
-  if (s.ready < 0) return;
-  if (f8 && !(s.ready & 2)) return;
-  if (!f8 && !(s.ready & 1)) return;
-  if (!s.ovf) return;
+  const std::string p1 = pre + ".pairAttention1", p2 = pre + ".pairAttention2";
+  if (!M.has(p1 + ".heads") || !M.has(p2 + ".heads") ||
+      !M.has(p1 + ".dimension") || !M.has(p2 + ".dimension")) return;
+  if (isDeadGridAttention(p1) || isDeadGridAttention(p2)) return;
+  const int heads = (int)M.meta(p1 + ".heads"), D = (int)M.meta(p1 + ".dimension");
+  if (heads != 4 || D != 32 || (int)M.meta(p2 + ".heads") != 4 || (int)M.meta(p2 + ".dimension") != 32) return;
+  if (hasW(p1 + ".gatingQueryBias") || hasW(p2 + ".gatingQueryBias")) return;
+
+  if (!ensureAllocated(f8) || s.pass < PASS_MIN) return;
 
   const std::string q1 = qkvgWeight(p1, C, 128, true);
   const std::string q2 = qkvgWeight(p2, C, 128, true);

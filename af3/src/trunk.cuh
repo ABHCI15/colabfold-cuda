@@ -4775,7 +4775,7 @@ void pairformerBlock(Trunk& t, int k
     return;
   }
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
-  pair_mla::beginBlock(t.pass - 1, k, t.n);
+  pair_mla::beginBlock(t.pass - 1, k);
 #endif
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
                        "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide

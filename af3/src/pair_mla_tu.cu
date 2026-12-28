@@ -865,9 +865,17 @@ gridIn16MlaK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ l
 // 4. 16-bit D_QK=16, D_V=32 L2-Tiled Flash Attention (BK=32, 2 CTAs/SM, 28 KB SMEM)
 //    Exact 1/sqrt(32) scale preserved; 1 QK mma16816h + 2x16 PV halves; 0 spills!
 // ============================================================================
+// Each masked FP16 exponent is at most 0x7c00. Only an all-ones
+// exponent sets bit 15 after adding 0x0400, with no cross-lane carry.
+__device__ __forceinline__ uint32_t nonfiniteHalf8(uint4 v) {
+  auto mark = [](uint32_t u) { return (u & 0x7c007c00u) + 0x04000400u; };
+  return (mark(v.x) | mark(v.y) | mark(v.z) | mark(v.w)) & 0x80008000u;
+}
+
 __global__ void __launch_bounds__(256, 2)
 fg2rl2DqK16K(const half* __restrict__ qkvg384, const half* __restrict__ bias, int biasStride,
-             half* __restrict__ out, int n, int heads, float scale, size_t rowsTotal, int sw) {
+             half* __restrict__ out, int n, int heads, float scale, size_t rowsTotal, int sw,
+             unsigned* __restrict__ pvOvf) {
 #if PMLA_SM80
   constexpr int WARPS = 4, MT = 2, BK = 32, RR = 2, DQK_ = 16, DV_ = 32, BQ = 128, LDB = 32;
   constexpr int NT = WARPS * RR * 32, NTR = WARPS * 32;
@@ -1093,6 +1101,7 @@ fg2rl2DqK16K(const half* __restrict__ qkvg384, const half* __restrict__ bias, in
   }
   __syncthreads();
   if (!warpLive || !live) return;
+  uint32_t bad = 0u;
   uint8_t* Os = smem + (size_t)(threadIdx.x >> 5) * (16 * 64);
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
@@ -1116,12 +1125,16 @@ fg2rl2DqK16K(const half* __restrict__ qkvg384, const half* __restrict__ bias, in
     for (int u = lane; u < 64; u += 32) {
       const int r = u >> 2, c = u & 3, i = q0 + warp * 16 * MT + mt * 16 + r;
       if (i >= n) continue;
-      *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * DV_ + c * 8) =
-          *reinterpret_cast<const uint4*>(Os + r * 64 + ((c ^ ((r >> 1) & 3)) << 4));
+      const uint4 v = *reinterpret_cast<const uint4*>(Os + r * 64 + ((c ^ ((r >> 1) & 3)) << 4));
+      bad |= nonfiniteHalf8(v);
+      *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * DV_ + c * 8) = v;
     }
     __syncwarp();
   }
+  // The early return is warp-uniform. Vote after the partial row loop.
+  if (__any_sync(0xffffffffu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #else
+  (void)pvOvf;
   (void)qkvg384; (void)bias; (void)biasStride; (void)out; (void)n; (void)heads; (void)scale; (void)rowsTotal; (void)sw;
 #endif
 }
@@ -1597,10 +1610,10 @@ flash8hBfwDqK16K(const uint8_t* __restrict__ q8, const half* __restrict__ g16,
       const int idx = laneE + 32 * i, rw = idx >> 2, c = idx & 3, q = q0e + (wqE * MT + m) * 16 + rw;
       if (q < n) {
         uint4 v = *reinterpret_cast<const uint4*>(Os + rw * 64 + c * 16);
-        bad |= ((v.x & 0x7C00u) == 0x7C00u) | ((v.x & 0x7C000000u) == 0x7C000000u) | ((v.y & 0x7C00u) == 0x7C00u) | ((v.y & 0x7C000000u) == 0x7C000000u) |
-               ((v.z & 0x7C00u) == 0x7C00u) | ((v.z & 0x7C000000u) == 0x7C000000u) | ((v.w & 0x7C00u) == 0x7C00u) | ((v.w & 0x7C000000u) == 0x7C000000u);
+        bad |= nonfiniteHalf8(v);
         const uint4 gt = *reinterpret_cast<const uint4*>(g16 + (row * n + q) * (size_t)WE + he * 32 + c * 8);
         v.x = gate(v.x, gt.x); v.y = gate(v.y, gt.y); v.z = gate(v.z, gt.z); v.w = gate(v.w, gt.w);
+        bad |= nonfiniteHalf8(v);
         *reinterpret_cast<uint4*>(out + (row * n + q) * (size_t)WE + he * 32 + c * 8) = v;
       }
     }
@@ -1716,9 +1729,9 @@ void launchGridIn16Mla(bool hacc,
 }
 
 void launchFg2r16Mla(const half* qkvg384, const half* bias, int biasStride, half* out,
-                     int n, int heads, float scale, size_t rows, int sw, cudaStream_t stream) {
+                     int n, int heads, float scale, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream) {
   dim3 grid((unsigned)((n + 127) / 128), (unsigned)(((rows + 1) / 2) * (size_t)heads));
-  fg2rl2DqK16K<<<grid, 256, SMEM_FG2R_DQK16, stream>>>(qkvg384, bias, biasStride, out, n, heads, scale, rows, sw);
+  fg2rl2DqK16K<<<grid, 256, SMEM_FG2R_DQK16, stream>>>(qkvg384, bias, biasStride, out, n, heads, scale, rows, sw, pvOvf);
 }
 
 void launchGridInP16Q8Mla(const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,

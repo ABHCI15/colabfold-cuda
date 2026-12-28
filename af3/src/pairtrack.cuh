@@ -3759,8 +3759,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                         pair_mla::ovfDev(), STREAM);
           CK(cudaGetLastError());
         } else if (mla16Done) {
+          // The fused row path can bypass launchGridIn16Mla and its usage flag.
+          fl90::PV_HACC_USED = true;
           pair_mla::launchFg2r16Mla(qkvgOut, bias, stride, gathered, n, heads, scale, rows,
-                                    n >= 3500 ? 4 : FA2_SW_SMALL, STREAM);
+                                    n >= 3500 ? 4 : FA2_SW_SMALL, pair_mla::ovfDev(), STREAM);
           CK(cudaGetLastError());
         } else
 #endif

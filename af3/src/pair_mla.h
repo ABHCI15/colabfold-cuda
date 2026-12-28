@@ -10,7 +10,7 @@
 //   - Length gates (untouched stock D=32 with zero extra work below threshold):
 //       * 16-bit (--no-fp8 --approx): L >= 800  (toutGin80MlaK + gridIn16MlaK + fg2rl2_DQK16K)
 //       * 8-bit  (--approx):          L >= 1000 (gridInP16Q8MlaK + flash8hBfw_DQK16K on 140+-SM Ada)
-//   - Memory hygiene: fixed ~3.5 MB workspace allocated once (outside capture on pass 0 / keptMalloc), NEVER freed mid-fold.
+//   - Memory hygiene: one 3.125 MiB workspace on eligible devices, outside capture.
 #pragma once
 #ifndef LF_PAIR_MLA
 #define LF_PAIR_MLA 0
@@ -88,7 +88,7 @@ void launchGridIn16Mla(bool hacc,
 // 16-bit Path: D_QK=16, D_V=32 L2-tiled FP16-accum Flash Attention (BK=32, 2 CTAs/SM, 28 KB SMEM, 0 spills).
 // Preserves exact scale = 1/sqrt(32).
 void launchFg2r16Mla(const half* qkvg384, const half* bias, int biasStride, half* out,
-                     int n, int heads, float scale, size_t rows, int sw, cudaStream_t stream);
+                     int n, int heads, float scale, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream);
 
 // 8-bit Path (140+-SM Ada sm_89): 2-CTA/SM GridIn Q8(64B) + K8(64B) + VT8(128B) + G16(128H) + Bias (6 chunks vs 8).
 void launchGridInP16Q8Mla(const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
