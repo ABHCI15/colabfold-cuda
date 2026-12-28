@@ -1140,9 +1140,10 @@ FL90_DEVI float2 e4x2f(uint32_t u16) {
   return __half22float2(asH2(h2));
 }
 
-template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
-                           int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo) {
+                           int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
+                           const float* gateLut = nullptr) {
   const bool live = row0 + wg < p.rows;
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
@@ -1220,9 +1221,18 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       for (int et = 0; et < 4; ++et) {
         const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
         const uint32_t gh = (et & 2) ? gw.y : gw.x;
-        const float2 gv = e4x2f((et & 1) ? (gh >> 16) : (gh & 0xffffu));
+        const uint32_t u16 = (et & 1) ? (gh >> 16) : (gh & 0xffffu);
+        float g0, g1;
+        if constexpr (HAS_GLUT) {
+          g0 = gateLut[u16 & 0xffu];
+          g1 = gateLut[(u16 >> 8) & 0xffu];
+        } else {
+          const float2 gv = e4x2f(u16);
+          g0 = gate16(gv.x);
+          g1 = gate16(gv.y);
+        }
         uint16_t q;
-        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q) : "f"(fv.x * num * gate16(gv.x)), "f"(fv.y * num * gate16(gv.y)));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q) : "f"(fv.x * num * g0), "f"(fv.y * num * g1));
         e[et] = q;
       }
       const uint2 out2 = lanes4x4(tig, e[0] | (e[1] << 16), e[2] | (e[3] << 16));
