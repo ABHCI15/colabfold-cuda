@@ -155,6 +155,13 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
 #if LF_MXFP8_WIDE256_SM12 == 2
   if (C == 256 && !lfmath::allowApprox()) return false;
 #endif
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) {
+    const bool isChai = M.flag("trunk.dialect.chaiMsaFeatures");
+    if (isChai && !LF_MXFP8_WIDE256_CHAI) return false;
+    if (!isChai && !LF_MXFP8_WIDE256_PROTENIX) return false;
+  }
+#endif
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   // Keep confidence / affinity heads exact 16-bit (PLUMB #8074969811: 8-bit confidence shifts Chai-1/Protenix-2/OpenDDE pTM/pLDDT).
   if (pre.compare(0, 11, "confidence.") == 0 ||

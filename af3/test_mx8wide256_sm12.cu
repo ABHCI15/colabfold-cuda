@@ -79,6 +79,10 @@ static bool testCase(const char* name, int I, bool inPlace) {
   std::vector<half> hW1((size_t)C * 2 * I), hW2((size_t)I * C);
   for (auto& v : hx) v = __float2bfloat16(dist(rng));
   for (auto& v : hdst0) v = __float2bfloat16(dist(rng));
+  // Duplicate row 0 (full 64-row CTA 0) into row 256 (sole live row of tail CTA 4) so any
+  // dropped or corrupted tail write fails both byte-identity and tail relRMS (KITE #8164103887).
+  std::copy(hx.begin(), hx.begin() + C, hx.begin() + (rows - 1) * C);
+  std::copy(hdst0.begin(), hdst0.begin() + C, hdst0.begin() + (rows - 1) * C);
   for (int c = 0; c < C; ++c) { hS[c] = 1.f + 0.1f * dist(rng); hO[c] = 0.05f * dist(rng); }
   const float s1 = 1.f / std::sqrt((float)C), s2 = 1.f / std::sqrt((float)I);
   for (auto& v : hW1) v = __float2half(dist(rng) * s1);
@@ -121,8 +125,13 @@ static bool testCase(const char* name, int I, bool inPlace) {
   CK(cudaMemcpy(got.data(), dstPtr, rows * C * 2, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(&ovf, dovf, sizeof(unsigned), cudaMemcpyDeviceToHost));
   const double err = relRmsBf16(got, ref);
-  const bool ok = launched && ovf == 0 && err < 0.08;
-  printf("  %-26s (I=%4d, %s): relRMS=%.4e ovf=%u  %s\n", name, I, inPlace ? "in-place " : "out-place", err, ovf, ok ? "PASS" : "FAIL");
+  const std::vector<__nv_bfloat16> gotTail(got.begin() + (rows - 1) * C, got.end());
+  const std::vector<double> refTail(ref.begin() + (rows - 1) * C, ref.end());
+  const double tailErr = relRmsBf16(gotTail, refTail);
+  const bool tailSameBytes = std::memcmp(got.data(), got.data() + (rows - 1) * C, C * sizeof(__nv_bfloat16)) == 0;
+  const bool ok = launched && ovf == 0 && err < 0.08 && tailErr < 0.08 && tailSameBytes;
+  printf("  %-26s (I=%4d, %s): relRMS=%.4e tailRMS=%.4e row0==row256=%d ovf=%u  %s\n",
+         name, I, inPlace ? "in-place " : "out-place", err, tailErr, (int)tailSameBytes, ovf, ok ? "PASS" : "FAIL");
 
   CK(cudaFree(dx)); CK(cudaFree(ddst)); CK(cudaFree(dS)); CK(cudaFree(dO));
   CK(cudaFree(dW1)); CK(cudaFree(dW2)); CK(cudaFree(w1_8)); CK(cudaFree(sf1));
