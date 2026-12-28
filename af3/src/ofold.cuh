@@ -461,6 +461,11 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
 }
 
 inline int foldOne(const Opts& o) {
+#if LF_OFOLD_GRAPH
+  struct OfoldGraphGuard {
+    ~OfoldGraphGuard() { resetGraphAndArena(); }
+  } graphGuard;
+#endif
   const auto tStart = std::chrono::steady_clock::now();
   const bool oracle = M.has("oracle/tap/token_embedding");
   Host h = readInput();
@@ -510,6 +515,10 @@ inline int foldOne(const Opts& o) {
     taps.clear();
   }
   CK(cudaStreamSynchronize(STREAM));
+#if LF_OFOLD_GRAPH
+  destroyTrunkGraph();
+  tempArena().releaseIdle();
+#endif
   const double trunkS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   printf("trunk: %zu passes in %.2f s\n", rows.size(), trunkS);
   if (oracle) {
@@ -599,6 +608,10 @@ inline int foldOne(const Opts& o) {
     return den;
   }, 0.8, 1.0, 1.003, 1.5, {}, o.diff);
   CK(cudaStreamSynchronize(STREAM));
+#if LF_OFOLD_GRAPH
+  destroyDenoiseGraphs();
+  tempArena().releaseIdle();
+#endif
   const double sampleS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
   printf("diffusion: %d samples x %d steps in %.2f s\n", o.samples, o.steps, sampleS);
   // the denoiser's context and the trunk's input pair are done with: the confidence head (a pairformer of its own) gets
