@@ -86,6 +86,7 @@ struct Params {
   bool tr, swap;
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
+  const float* vBias = nullptr;
   float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
   // The LayerNorm moments the producing gout wrote, in pair-element order. null = reduce here.
   const float2* statsIn = nullptr;
@@ -160,9 +161,9 @@ GW90_DEVI int packSlot(int r) {
   return (r & ~9) | ((r >> 3) & 1) | (((r << 3) ^ r) & 8);
 }
 #if LF_GINW90_V_STMATRIX
-GW90_DEVI uint32_t packV(const float* a, float scale, int g) {
-  const uint32_t lo = cvt_e4x2(a[0] * scale, a[1] * scale);
-  const uint32_t hi = cvt_e4x2(a[2] * scale, a[3] * scale);
+GW90_DEVI uint32_t packV(const float* a, float scale, int g, float bx = 0.f, float by = 0.f) {
+  const uint32_t lo = cvt_e4x2(fmaf(a[0], scale, -bx), fmaf(a[1], scale, -by));
+  const uint32_t hi = cvt_e4x2(fmaf(a[2], scale, -bx), fmaf(a[3], scale, -by));
   // [A0,A1,B0,B1] -> [A0,B0,A1,B1] (B first on odd g).
   return __byte_perm(lo | (hi << 16), 0u, (g & 1) ? 0x1302u : 0x3120u);
 }
@@ -1157,10 +1158,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
+            const float2 bv = p.vBias ? __ldg(reinterpret_cast<const float2*>(p.vBias + loc0 + 8 * c + 2 * q)) : make_float2(0.f, 0.f);
 #if LF_GINW90_V_STMATRIX
-            v8[c] = packV(acc + 4 * cc, invV, g);
+            v8[c] = packV(acc + 4 * cc, invV, g, bv.x, bv.y);
 #else
-            v8[c] = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
+            v8[c] = cvt_e4x2(fmaf(acc[4 * cc], invV, -bv.x), fmaf(acc[4 * cc + 1], invV, -bv.y))
+                  | (cvt_e4x2(fmaf(acc[4 * cc + 2], invV, -bv.x), fmaf(acc[4 * cc + 3], invV, -bv.y)) << 16);
 #endif
           }
           if (elect) { tma_wait_read1(); }
@@ -2094,7 +2097,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
-                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f) {
+                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr) {
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
@@ -2210,6 +2213,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n;
       if (!k8q8 || q0 || rows != N * N || wRows != rows || heads * 32 != C) { fprintf(stderr, "ginw90: packed keys and values asked for a part of the pair\n"); lfExit(1); }
       p.kvPack = kvPack;
+      p.vBias = vBias16;
       p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * BM;
       p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, N}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
       p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((N + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);

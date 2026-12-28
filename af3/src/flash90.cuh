@@ -215,6 +215,10 @@ inline LF_TLS const float* V_CORR = nullptr;
 #define LF_VSMOOTH_V8T 0      // 1: where --approx already packs V in 8 bits; 2: --fp8 alone packs it too. Off until scored.
 #endif
 static inline bool vsmoothV8tOn() { return LF_VSMOOTH_V8T >= 2 || (LF_VSMOOTH_V8T == 1 && pv8ApproxOn()); }
+#ifndef LF_VSMOOTH_WIDE
+#define LF_VSMOOTH_WIDE 0     // 1: wide-pair V-Smooth where --approx packs V in 8 bits; 2: --fp8 alone packs it too. Off until scored.
+#endif
+static inline bool vsmoothWideOn() { return LF_VSMOOTH_WIDE >= 2 || (LF_VSMOOTH_WIDE == 1 && pv8ApproxOn()); }
 inline LF_TLS bool Q_PACKED = false;
 inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
@@ -2793,6 +2797,8 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
     fprintf(stderr, "flash90: runGated8 requires gated Q8/K8/G8 from gin256/ginw90\n"); lfExit(1);
   }
   GATE_OUT.att = true;
+  const float* vCorr = V_CORR;
+  V_CORR = nullptr;
   const size_t W = (size_t)heads * D;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool rb = true;
@@ -2831,7 +2837,8 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.outSc = 1.f / GATE_OUT.vScale; p.e8Sc = outSc;
         p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * n * 4 * W);
         if (GATE_OUT.kvPack) {
-          if (at || r != rows || r != (size_t)n || !p.approx) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+          if (at || r != rows || r != (size_t)n || !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+          p.vCorr = vCorr;
           const uint64_t KT = ((uint64_t)n + 63) / 64;
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W }, { 32, 64, 4 },
                           CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(useRh ? 3 : 0));

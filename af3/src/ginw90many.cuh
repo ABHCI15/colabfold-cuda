@@ -346,10 +346,12 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
+            const float2 bv = p.vBias ? __ldg(reinterpret_cast<const float2*>(p.vBias + loc0 + 8 * c + 2 * q)) : make_float2(0.f, 0.f);
 #if LF_GINW90_V_STMATRIX
-            o[h][c] = packV(acc + 4 * cc, invV, g);
+            o[h][c] = packV(acc + 4 * cc, invV, g, bv.x, bv.y);
 #else
-            const uint32_t v = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
+            const uint32_t v = cvt_e4x2(fmaf(acc[4 * cc], invV, -bv.x), fmaf(acc[4 * cc + 1], invV, -bv.y))
+                             | (cvt_e4x2(fmaf(acc[4 * cc + 2], invV, -bv.x), fmaf(acc[4 * cc + 3], invV, -bv.y)) << 16);
             const uint32_t x = __shfl_xor_sync(0xffffffffu, v, 4);
             o[h][c] = (g & 1) ? __byte_perm(x, v, 0x7351u) : __byte_perm(v, x, 0x6240u);
 #endif
