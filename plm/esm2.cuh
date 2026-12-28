@@ -23,6 +23,10 @@
 #define PLM_ESM2_OPT 1
 #endif
 
+#ifndef LF_ESM2_FLASH
+#define LF_ESM2_FLASH 0
+#endif
+
 namespace esm2 {
 // a resident [in, out] int8 matrix (a blob's: a float32 scale per channel of `out` and per block of rows) expanded
 // to float16 into columns [col0, col0 + out) of a [in, ld] matrix. A row a blockIdx.y and columns across the
@@ -310,6 +314,23 @@ __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bia
   pv[0] += __ldg(bv);
   pv[32] += __ldg(bv + 32);
 }
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+// After biasRopeK, one chain of unscaled [Q | K | V]. Saturate finite
+// overflow only, leaving NaNs and infinities visible to the caller.
+__global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ packed, int C) {
+  const int c = (blockIdx.y * blockDim.x + threadIdx.x) * 2;
+  if (c >= C) return;
+  qkv += (size_t)blockIdx.x * 3 * C + c;
+  packed += (size_t)blockIdx.x * 4 * C + c;
+  auto limit = [](float x) { return isfinite(x) ? fminf(65504.f, fmaxf(-65504.f, x)) : x; };
+  #pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const float2 v = *reinterpret_cast<const float2*>(qkv + j * C);
+    *reinterpret_cast<half2*>(packed + j * C) = __floats2half2_rn(limit(v.x), limit(v.y));
+  }
+  *reinterpret_cast<half2*>(packed + 3 * C) = __float2half2_rn(65504.f);  // sigm = 1
+}
+#endif
 // 1-warp-per-row register-cached softmax for rows <= 32 * K_MAX (4 warps/CTA, zero barriers/SMEM).
 template <int K_MAX>
 __global__ void __launch_bounds__(128) softmaxWarpK(float* __restrict__ S, int rows, int totalRows, float scale) {
@@ -667,19 +688,33 @@ inline const float* qkvBias(int layer, int layers, int C) {
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
                        const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
   const int N = n + 2, R = N * chains, C = t.C;
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+  // Start beyond runSoftmax's warp path. h is idle until FC1 and must
+  // hold one [N, 4C] half pack. biasRopeK uses a signed index per pair.
+  const bool useFlash = N > 544 && state < 0 && !earlier && !proc().f32 && lfmath::allowApprox() &&
+                        t.heads > 0 && t.heads <= 65535 && C == t.heads * 64 && t.ffn >= 2 * C &&
+                        (size_t)N * C / 2 <= INT32_MAX && !FLASH_QLO && !FLASH_QHI &&
+                        !capturingNow() && !flashRegStaged() && fitsSmem(2 * faStage<64, 4, 48>());
+#else
+  constexpr bool useFlash = false;
+#endif
   float* x = cacheScratch<float>("esm2.x", (size_t)R * C);
 #if !PLM_ESM2_OPT
   float* xn = cacheScratch<float>("esm2.xn", (size_t)R * C);
 #endif
   float* qkv = cacheScratch<float>("esm2.qkv", (size_t)R * 3 * C);
-  float* ctx = cacheScratch<float>("esm2.ctx", (size_t)R * C);
+  float* ctx = cacheScratch<float>("esm2.ctx", useFlash ? (size_t)N : (size_t)R * C);
   float* h = cacheScratch<float>("esm2.h", (size_t)R * t.ffn);
   __half* xh = cacheScratch<__half>("esm2.xh", (size_t)R * std::max(C, t.ffn));
   // 🔴 the attention scores a GROUP of heads at a time, as many as fit what is free (each head's arithmetic is the same
   // either way): all forty at once are 160 bytes a residue pair, 64 GB for one 20,000-residue chain, and chai-1's fold
   // ran out there before the fit check could refuse it - a 4,000-residue chain is 2.6 GB of them (2026-12-01)
   int group = t.heads;
-  {
+  float* S = nullptr;
+  if (useFlash) {
+    // One zero bias row at stride 0, including the last 8-half load.
+    CK(cudaMemsetAsync(ctx, 0, (size_t)N * sizeof(float), STREAM));
+  } else {
     auto calcGroup = [&]() -> int {
       size_t f, tt; deviceMemInfo(&f, &tt);
       for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
@@ -697,8 +732,8 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       group = calcGroup();
     }
 #endif
+    S = cacheScratch<float>("esm2.scores", (size_t)group * N * N);
   }
-  float* S = cacheScratch<float>("esm2.scores", (size_t)group * N * N);
   float2* cosSin = reinterpret_cast<float2*>(cacheScratch<float>("esm2.rope", (size_t)N * 64));
   esm2RopeTableK<<<blocks((size_t)N * 32), 256, 0, STREAM>>>(cosSin, N);
   const size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
@@ -728,8 +763,19 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     // Position numbers and the softmax restart at every BOS. Reuse one chain's score buffer.
     for (int i = 0; i < chains; ++i) {
       float* qkvChain = qkv + (size_t)i * N * 3 * C;
-      float* ctxChain = ctx + (size_t)i * N * C;
       biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+      if (useFlash) {
+        half* packed = reinterpret_cast<half*>(h);
+        packQkvgK<<<dim3(N, (C + 511) / 512), 256, 0, STREAM>>>(qkvChain, packed, C);
+        // flashGrid2R accumulates QK in half even with A16=false. This
+        // form uses float for both products and scales Q inside the kernel.
+        flashGridHalfRun<64, 4, 48>(packed, reinterpret_cast<const half*>(ctx), 0, nullptr,
+                                    xh + (size_t)i * N * C, N, t.heads, 0, 1, false, 0.125f, nullptr);
+        continue;
+      }
+#endif
+      float* ctxChain = ctx + (size_t)i * N * C;
       // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
       for (int h0 = 0; h0 < t.heads; h0 += group) {
         const int g = std::min(group, t.heads - h0), o = h0 * 64;
@@ -740,7 +786,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
                                      (long long)N * N, &zero, ctxChain + o, C, 64, g));
       }
     }
-    toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
+    if (!useFlash) toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
     gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
     runLayerNorm(x, xh, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")), Wf(weight("attn_out", "bias")));
     gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
