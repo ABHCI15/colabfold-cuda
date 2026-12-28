@@ -1084,6 +1084,50 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
 #endif
+#if LF_DIFF_QK16_WIN
+  // C340 selects by the level a step ends at (before churn), not the noisy
+  // input tHat. Round the start forward to whole loop bodies even when
+  // frames, a short batch or limited memory make the host drive the steps.
+  int qkFirst = steps + 1, qkAfter = steps + 1;
+#if CUDART_VERSION >= 12040
+  if (dfOpt && diffqk::model && LF_QKV_ALLE8 && !LF_TOKW8 && !LF_QKV_HAD256 && !LF_QKV_X16 &&
+      DIFF_HALF && fp8Denoiser() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      sh::DLO < 0 && (size_t)dfOpt->n * ns >= 192 && TCACHE.nblocks >= 12 &&
+      !hasW("diffusion.transformer.superBlocks.0.blocks.0.ffwAToB")) {
+    for (int step = steps; step >= 1; --step) {
+      if (levels[step] < 8.2) qkFirst = step;
+      if (levels[step] < 0.08) qkAfter = step;
+    }
+    qkFirst = std::max(2, qkAfter - (qkAfter - qkFirst) / unroll * unroll);
+  }
+#endif
+  const bool qkEnabled = qkFirst < qkAfter;
+  // Keep the host-driven step's window graph local to this sample call.
+  // The ordinary graph and its eager shape must still match on exit.
+  struct QkStepGraphs {
+    DiffusionFold* fold;
+    bool swapped = false;
+    cudaGraphExec_t graph = nullptr;
+    const float *input = nullptr, *eager = nullptr;
+    int graphNs = 0, eagerNs = 0;
+    void select(bool wide) {
+      if (wide != swapped) {
+        std::swap(fold->graph, graph);
+        std::swap(fold->graphInput, input);
+        std::swap(fold->graphNs, graphNs);
+        std::swap(fold->eagerInput, eager);
+        std::swap(fold->eagerNs, eagerNs);
+        swapped = wide;
+      }
+      diffqk::active = wide;
+    }
+    ~QkStepGraphs() {
+      select(false);
+      diffqk::prime = false;
+      if (graph) (void)cudaGraphExecDestroy(graph);
+    }
+  } qkGraphs{dfOpt};
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -1099,7 +1143,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     // Step 1 eagerly (allocates every denoiser buffer).
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
+#if LF_DIFF_QK16_WIN
+    diffqk::prime = qkEnabled;
+#endif
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
+#if LF_DIFF_QK16_WIN
+    diffqk::prime = false;
+#endif
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
     }
@@ -1221,6 +1271,36 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       CK(cudaGraphDestroy(outer));
       return exec;
       };
+#if LF_DIFF_QK16_WIN
+      if (qkEnabled) {
+        // Three spans, each with at most one short head and one unrolled
+        // loop. Leave the step counter and centroid bridge in place across
+        // launches. Retain every executable until download drains STREAM.
+        struct Loops {
+          cudaGraphExec_t exec[6]{};
+          int count = 0;
+          ~Loops() { while (count) (void)cudaGraphExecDestroy(exec[--count]); }
+        } loops;
+        auto run = [&](int stop, int width) {
+          auto graph = buildLoop(stop, width);
+          loops.exec[loops.count++] = graph;
+          CK(cudaGraphLaunch(graph, STREAM));
+        };
+        auto span = [&](int first, int after, bool wide) {
+          int count = after - first;
+          if (count <= 0) return;
+          diffqk::active = wide;
+          int head = count % unroll;
+          if (first == 2 && unroll > 1 && count >= 4 * unroll) head += 2 * unroll;
+          if (head) run(first + head - 1, 1);
+          if (count > head) run(after - 1, unroll);
+        };
+        span(2, qkFirst, false);
+        span(qkFirst, qkAfter, true);
+        span(qkAfter, steps + 1, false);
+        return download(dX, all3);
+      }
+#endif
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       cudaGraphExec_t headExec = nullptr;
@@ -1237,6 +1317,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
+#if LF_DIFF_QK16_WIN
+      qkGraphs.select(step >= qkFirst && step < qkAfter);
+#endif
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
@@ -1255,6 +1338,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
+#if LF_DIFF_QK16_WIN
+    qkGraphs.select(step >= qkFirst && step < qkAfter);
+#endif
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);

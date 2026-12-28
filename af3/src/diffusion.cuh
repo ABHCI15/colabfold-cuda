@@ -4375,6 +4375,18 @@ inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 #define LF_QKV_ALLE8 1
 #endif
 namespace tokw8 { inline bool MODEL_ON = false; }
+
+// WARP C340 (09bc0a5e), adapted to the mixed Q/K and V/gate projection below.
+// Mask 1 = Protenix-2, 2 = OpenBind-0, 3 = both. The sampler selects the mode before recording each graph.
+#ifndef LF_DIFF_QK16_WIN
+#define LF_DIFF_QK16_WIN 0
+#endif
+#if LF_DIFF_QK16_WIN
+namespace diffqk {
+inline bool model = false;
+inline LF_TLS bool active = false, prime = false;
+}
+#endif
 struct QkHadSigns { uint64_t neg[48]; };
 // neg[d] bit j: H48[j][d] = -1. H48 = kron(H12, H4): H12 = I + S, S the skew Paley matrix of order 12 (first row +1, first
 // column -1, then the quadratic character of i - j mod 11), H4 = Sylvester. Checked once at first use (qkHadSignsOk).
@@ -5803,6 +5815,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       qkvAllE8 = LF_QKV_ALLE8 && qkvHyb && !anyUp;
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
     }
+#if LF_DIFF_QK16_WIN
+    const bool windowBlock = qkvAllE8 && b >= 6 && b < 12;
+    const bool primeHybrid = windowBlock && diffqk::prime;
+    if (windowBlock && diffqk::active) qkvAllE8 = false;  // AdaLN must also write the half rows for Q/K
+#endif
     // (--approx: the rows at a fixed x16 like the up projection's, in place of a scale a row written beside them and read back by the
     //  product. e4m3 keeps its relative precision at any scale; what a row's own scale buys is values past 28)
     bool x16 = false;
@@ -6022,8 +6039,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0, qk8Buf, useTokQk8 ? w8.qBiasSc : nullptr);
         qkvEarly = true;
       }
+#if LF_DIFF_QK16_WIN
+    }
+    // All-E8 is a subset of qkvHyb. On the first eager step prepare the
+    // hybrid's unpermuted V/gate weights and scales alongside the usual
+    // packs. Its projection runs only on actual hybrid steps.
+    if (qkvHyb) {
+      if constexpr (std::is_same_v<T, half>) if (!qkvAllE8 || primeHybrid) {
+#else
     } else if (qkvHyb) {
       if constexpr (std::is_same_v<T, half>) {
+#endif
         std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                                   {B + ".vProjection", Wd, false}})
                                  : qkvgWeight(B, C, Wd, false);
@@ -6065,12 +6091,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
           pdlMarkPack();
         }
-        if (!dualDone)
-          dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);
-        e8Sat("denoiser: QKV V+G AdaLN (per-row)", x8, (size_t)krows * C);
-        const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
-        dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
-        qkvEarly = true;
+#if LF_DIFF_QK16_WIN
+        if (!primeHybrid) {
+#endif
+          if (!dualDone)
+            dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);
+          e8Sat("denoiser: QKV V+G AdaLN (per-row)", x8, (size_t)krows * C);
+          const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
+          dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
+          qkvEarly = true;
+#if LF_DIFF_QK16_WIN
+        }
+#endif
       }
     } else if (qkv8) {
       if constexpr (std::is_same_v<T, half>) {
@@ -8285,6 +8317,12 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
+#if LF_DIFF_QK16_WIN
+  if (diffqk::prime) {  // The first loop step must run the packers outside capture, also on a later batch of the same shape.
+    ++f.calls; f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
+#endif
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   bool dcNeedRef = false;
