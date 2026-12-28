@@ -983,11 +983,12 @@ struct Nonbonded {
     // fslot (fslotD), which the caller reads and zeroes (ommOut)
     // fo: the forces straight into a caller's fixed-point buffer (OpenMM's) rather than the slots
     void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD, FixedOut fo = FixedOut{}, const float* qSep = nullptr) {
-        if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        if (withEnergy && energy) CK(cudaMemsetAsync(energy, 0, 8, st));
         if (n <= 0) return;
         double* en = withEnergy ? energy : nullptr;
+        if (!prm.dbl && !posq) omm::fail("omm: forcesAllPairs: posq is null");
         if (prm.dbl && !posqD) {
-            if (!posq) throw std::invalid_argument("forcesAllPairs: posqD and posq are both null");
+            if (!posq) omm::fail("omm: forcesAllPairs: posqD and posq are both null");
             widenPosq<<<(n + 255) / 256, 256, 0, st>>>(n, posq, qSep, sposD);
             posqD = sposD;
         }
