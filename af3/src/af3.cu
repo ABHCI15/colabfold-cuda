@@ -929,7 +929,9 @@ static int foldMain(int argc, char** argv) {
     // their pair, helixfold3's and protenix1's 128 hidden on 64 channels: the output projection there is not square)
     const std::string tmplOut = "trunk.template.blocks.0.triangleMultiplicationOutgoing.outputProjection";
     const size_t tmplLen = hasW(tmplOut) ? lenW(tmplOut) : 0, tmplSide = (size_t)std::llround(std::sqrt((double)tmplLen));
-    if (M.flag("confidence.hf3") || tmplSide * tmplSide != tmplLen) {
+    // Match the block count in trunk.cuh. Replicated trunks can still run the mixer.
+    if ((sh::ON && M.has("trunk.pairMixerBlocks.0.singleChannels")) ||
+        M.flag("confidence.hf3") || tmplSide * tmplSide != tmplLen) {
       if (mg::RANK == 0) fprintf(stderr, "this model has no split trunk yet: fold it on one GPU (no --gpus)\n");
       return 1;
     }
