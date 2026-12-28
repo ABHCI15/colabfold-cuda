@@ -1,4 +1,4 @@
-// tri_had64_i8.bean - CuBeans Exact Block-Diagonal Had64 Dense INT8 Triangle Contraction
+// tri_had64_i8.bean - Formal CuBeans Algorithmic Specification for Had64 Dense INT8 Triangle Contraction
 //
 // Mathematical identity (100% dense, zero dropped residues/ligands/ions, untouched weights on disk):
 //   Q_np = diag(H_64, ..., H_64, H_8, ..., H_8) for any np % 8 == 0,
@@ -7,31 +7,36 @@
 //     Outgoing: P[c, i, j] = sum_k A[c, i, k] * B[c, j, k] = sum_k (A Q_np)[c, i, k] * (B Q_np)[c, j, k]
 //     Incoming: P[c, i, j] = sum_k B[c, k, i] * A[c, k, j] = sum_k (B^T Q_np)[c, i, k] * (A^T Q_np)[c, j, k]
 //
-// Real OpenBind-0 (11 layers, N=907) empirical result:
-//   - Raw per-row INT8: out p99_row=0.160 / worst=4.10; in L2_max=0.0231 / p99_row=0.162.
-//   - Block-diagonal Had64: out L2_mean=0.0024 / p99_row=0.033 (4.9x lower!);
-//     in L2_mean=0.0026 / L2_max=0.0056 (4.2x lower!), p99_row=0.034 — half of BF16 ULP noise!
-//   - RTX 3090 (sm_86) paired steady-state speed (C=128, cChunk=32):
-//     N=768: 1.65x-1.90x | N=912: 1.85x-1.97x | N=1024: 1.91x-2.06x | N=1344: 2.36x-2.84x!
+// Note: Production CUDA kernels in af3/src/trihad64_i8.cuh implement this specification with
+// 1-pass bf16-SMEM H_64 + H_8 tail blocks (any np % 8 == 0), quiet-NaN scale propagation,
+// cChunk=min(C,32) channel chunking, and cublasGemmStridedBatchedEx INT8 IMMA.
 
 bean tri_had64_quant_row(
     X: bf16[C, N, N],
-    H64: f32[64, 64]
+    Qmat: f32[N, N]
 ) -> (
     Q: i8[C, N, N],
     S: f32[C, N]
 ) {
   par c in 0..C {
     par i in 0..N {
-      par b in 0..N/64 {
-        par j in 0..64 {
-          let (acc) = tile_fold k in 0..64 using (0.0) {
-            (acc + f32(X[c, i, b * 64 + k]) * H64[k, j])
-          }
-          Q[c, i, b * 64 + j] := i8(clamp_i8(acc))
+      // Pass 1: orthogonal rotation Y = X @ Qmat (Qmat = diag(H_64, ..., H_64, H_8, ..., H_8)) and row max
+      let mx = tile_fold j in 0..N using Max {
+        let y = tile_fold k in 0..N using Sum {
+          f32(X[c, i, k]) * Qmat[k, j]
         }
+        abs(y)
       }
-      S[c, i] := f32(0.0)
+      let sc = select(mx > 1e-30, mx / 127.0, 0.0)
+      let inv = select(mx > 1e-30, 127.0 / mx, 0.0)
+      S[c, i] := sc
+      // Pass 2: symmetric per-row INT8 quantization
+      par j in 0..N {
+        let y = tile_fold k in 0..N using Sum {
+          f32(X[c, i, k]) * Qmat[k, j]
+        }
+        Q[c, i, j] := i8(clamp_i8(y * inv))
+      }
     }
   }
 }

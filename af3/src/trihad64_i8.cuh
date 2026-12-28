@@ -128,6 +128,7 @@ quantOutHad64K(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
     out4.w = *reinterpret_cast<const uint32_t*>(&h3);
     sRow[idx8] = out4;
   }
+  __syncwarp();
 #pragma unroll
   for (int m = 16; m; m >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, m));
   const bool nonFin = (uMax >= 0x7f800000u);
@@ -258,6 +259,7 @@ quantInHad64_1PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
       out4.w = *reinterpret_cast<const uint32_t*>(&h3);
       sRow[idx8] = out4;
     }
+    __syncwarp();
 #pragma unroll
     for (int m = 16; m; m >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, m));
     const bool nonFin = (uMax >= 0x7f800000u);
