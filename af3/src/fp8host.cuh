@@ -163,17 +163,22 @@ inline bool toutTinG8SizeOk(int n) {
   // Fuse once 2x pair exceeds L2 (avoids L2-resident small-L overhead where unfused triIn8K already hits L2)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
-inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
-  if (!LF_TRIOUT_G8 || !LF_TOUT_TIN_G8 || !toutTinG8SizeOk(n) || !FUSE_TIN_G8.want ||
-      FUSE_TIN_G8.n != n || FUSE_TIN_G8.np != np || !FUSE_TIN_G8.WtIn8 ||
-      !fitsSmem(toutTinG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15))
-    return false;
+inline bool toutTinG8Ready() {
+  if (!LF_TRIOUT_G8 || !LF_TOUT_TIN_G8 || ccOf() != 89 || !fitsSmem(toutTinG8Smem())) return false;
   static LF_TLS int ready = -1;
   if (ready < 0) {
     if (capturingNow()) return false;
     ready = toutTinG8Compiled();
   }
   return ready == 1;
+}
+inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
+  if (!toutTinG8SizeOk(n) || !FUSE_TIN_G8.want ||
+      FUSE_TIN_G8.n != n || FUSE_TIN_G8.np != np || !FUSE_TIN_G8.WtIn8 ||
+      (np & 7) != 0 || np < ((n + 15) & ~15) ||
+      (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15))
+    return false;
+  return toutTinG8Ready();
 }
 inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat16* prodT, float* pair, F8* a8, F8* b8, int n, int np) {
   const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
@@ -211,27 +216,31 @@ inline int toutGinP16Mode() {
 }
 inline bool toutGinP16SizeOk(int n) {
   const int m = toutGinP16Mode();
-  if (m == 0) return false;
+  if (m == 0 || n > 2048) return false;
   if (m >= 2) return true;
   // Fuse once 2x pair exceeds L2 (below L2 capacity, 2-CTA/SM unfused gridInP16K hits L2 and beats 1-CTA/SM fused)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
+inline bool toutGinP16Ready(bool h16) {
+  if (!LF_TRIOUT_G8 || !LF_TOUT_GIN_P16 || !LF_TRIOUT_G8_SM89 || ccOf() != 89 || !fitsSmem(toutGinP16Smem()))
+    return false;
+  static LF_TLS int readyF = -1, readyH = -1;
+  int& r = h16 ? readyH : readyF;
+  if (r < 0) {
+    if (capturingNow()) return false;
+    r = toutGinP16Compiled(h16);
+  }
+  return r == 1;
+}
 inline bool toutGinP16Takes(const void* prod, const void* pair, int n) {
-  if (!LF_TRIOUT_G8 || !LF_TOUT_GIN_P16 || !LF_TRIOUT_G8_SM89 || !toutGinP16SizeOk(n) ||
-      ccOf() != 89 || !FUSE_GIN_G8.want || FUSE_GIN_G8.n != n || !fitsSmem(toutGinP16Smem()))
+  if (!toutGinP16SizeOk(n) || !FUSE_GIN_G8.want || FUSE_GIN_G8.n != n)
     return false;
   if (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)FUSE_GIN_G8.gLnScale | (uintptr_t)FUSE_GIN_G8.gLnOffset |
        (uintptr_t)FUSE_GIN_G8.Wq | (uintptr_t)FUSE_GIN_G8.Wb | (uintptr_t)FUSE_GIN_G8.out |
        (uintptr_t)FUSE_GIN_G8.kv8 | (uintptr_t)FUSE_GIN_G8.vt8 | (uintptr_t)FUSE_GIN_G8.bias) & 15)
     return false;
   if (FUSE_GIN_G8.qb && ((uintptr_t)FUSE_GIN_G8.qb & 7)) return false;
-  static LF_TLS int readyF = -1, readyH = -1;
-  int& r = FUSE_GIN_G8.h16 ? readyH : readyF;
-  if (r < 0) {
-    if (capturingNow()) return false;
-    r = toutGinP16Compiled(FUSE_GIN_G8.h16);
-  }
-  return r == 1;
+  return toutGinP16Ready(FUSE_GIN_G8.h16);
 }
 inline void toutGinP16(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np) {
   const E4& w = triTiles8(pre + ".triIn#8", wt, 128);

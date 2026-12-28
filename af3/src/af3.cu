@@ -2363,6 +2363,8 @@ static int foldMain(int argc, char** argv) {
         ST_PENDING = ST_FORK = false;
         SCRATCH_NS = nullptr;
 #endif
+        f8a::FUSE_TIN_G8 = {};
+        f8a::FUSE_GIN_G8 = {};
         NS = 1; affinityFirstX.clear();
       }
       freeTrunk(t); CHIRALITY = Chirality{};
