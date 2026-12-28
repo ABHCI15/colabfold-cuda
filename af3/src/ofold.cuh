@@ -651,9 +651,9 @@ inline int foldFlag(const std::string& a, Opts& o, bool& seedGiven, bool& defaul
   else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
   else if (!a.compare(0, 7, "--seed=")) { if (!lf::seedFlag(a.c_str() + 7, o.seed)) return -1; seedGiven = true; }
   else if (!a.compare(0, 10, "--samples=")) { if (!lf::samplesFlag(a.c_str() + 10, o.samples)) return -1; o.samplesGiven = true; }
-  else if (!a.compare(0, 8, "--steps=")) { o.steps = atoi(a.c_str() + 8); o.stepsGiven = true; }
-  else if (!a.compare(0, 11, "--recycles=")) { o.recycles = atoi(a.c_str() + 11); o.recyclesGiven = true; }
-  else if (!a.compare(0, 13, "--oracle-bar=")) ORACLE_BAR = atof(a.c_str() + 13);
+  else if (!a.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", a.c_str() + 8, o.steps, 1, 100000)) return -1; o.stepsGiven = true; }
+  else if (!a.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", a.c_str() + 11, o.recycles, 0, 1000)) return -1; o.recyclesGiven = true; }
+  else if (!a.compare(0, 13, "--oracle-bar=")) { if (!lf::doubleFlag("--oracle-bar", a.c_str() + 13, ORACLE_BAR, 0)) return -1; }
   else if (a == "--defaults") defaults = true;
   else if (a == "--af3-defaults") af3Defaults = true;
   else if (a == "--fold") {}
