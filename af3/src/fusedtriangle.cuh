@@ -2716,9 +2716,10 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   auto go1 = [&](auto pt, auto H, auto V, auto G) {
     using PT = decltype(pt);
 #if LF_TRIM16_SM89
+    using Ht = decltype(H); using Vt = decltype(V); using Gt = decltype(G);      // (named here: inside `launch` gcc 13 takes them for references)
     auto launch = [&](auto trimTag) {
-      constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && decltype(H)::value && C == 128 && NQ == 512 && MT == 1;
-      constexpr auto kern = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, decltype(H)::value, decltype(V)::value, decltype(G)::value, TR>;
+      constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && Ht::value && C == 128 && NQ == 512 && MT == 1;
+      constexpr auto kern = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, Ht::value, Vt::value, Gt::value, TR>;
       static LF_TLS bool attr = false, ptxOk = true;
       if (!attr) {
         if constexpr (TR) {
@@ -2730,7 +2731,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
       }
       if constexpr (TR) {
         if (!ptxOk) {
-          constexpr auto fb = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, decltype(H)::value, decltype(V)::value, decltype(G)::value, false>;
+          constexpr auto fb = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, Ht::value, Vt::value, Gt::value, false>;
           static LF_TLS bool attrFb = false;
           if (!attrFb) { smemAttr(fb, (int)smem); attrFb = true; }
           fb<<<blocksIn, 32 * WARPS, smem, STREAM>>>(pair, lnScale, lnOffset, WqT, out, n, q0, rows, tr, WbT, bias, heads, stride, swap, qb,
@@ -2749,7 +2750,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #endif
                                                   );
     };
-    if constexpr (decltype(H)::value && C == 128 && NQ == 512 && MT == 1) {
+    if constexpr (Ht::value && C == 128 && NQ == 512 && MT == 1) {
       if (!kv8 && proc().noFp8 && !fp8Tensor() && ccOf() == 89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) trim16::dispatch(launch);
       else launch(std::false_type{});
     } else {
