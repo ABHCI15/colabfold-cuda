@@ -240,6 +240,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
 #ifndef LF_FL_SP_DYN
 #define LF_FL_SP_DYN 1   // sparse launches claim items by an atomic ticket (BalSched::ticket, zeroed per launch)
 #endif
+#ifndef LF_FLASH90_GATED_LUT
+#define LF_FLASH90_GATED_LUT 1
+#endif
+
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false, int PAIR8 = 0, bool GATED = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
@@ -261,7 +265,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr int O_Q = O_ONES + 2048;
   constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
-  static_assert(TOTAL_B + (SPARSE ? 64 : 0) <= 232448, "streamRows8_4x4K smem");
+  constexpr int O_GLUT = ((TOTAL_B + (SPARSE ? 64 : 0) + 15) & ~15);
+  constexpr bool HAS_GATE_LUT = (LF_FLASH90_GATED_LUT != 0) && GATED && (O_GLUT + 1024 <= 232448);
+  static_assert(O_GLUT + (HAS_GATE_LUT ? 1024 : 0) <= 232448, "streamRows8_4x4K smem");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
@@ -312,6 +318,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const uint32_t onesH2 = asU32(__float2half2_rn(1.f / p.outSc));
     if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
   }
+  if constexpr (HAS_GATE_LUT) {
+    if (tid < 256) {
+      const uint16_t u16 = (uint16_t)tid;
+      uint32_t h2;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(u16));
+      const float fv = __low2float(asH2(h2));
+      float th;
+      asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * fv));
+      reinterpret_cast<float*>(smem + O_GLUT)[tid] = fmaf(0.5f, th, 0.5f);
+    }
+  }
+  const float* gateLut = HAS_GATE_LUT ? reinterpret_cast<const float*>(smem + O_GLUT) : nullptr;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -1011,9 +1029,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           STEP3_8_BS1F(tiles - 1, false, LAST, true, false, LAST, true); ++u;
         }
 #undef STEP3_8_BS1F
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut);
       } else if constexpr (QWG && V8T == 2 && !ONE_FENCE) {
         const int wgU = __shfl_sync(~0u, wg, 0);
         const int tqA = (wgU < 2) ? 0 : 2, rA0 = (wgU & 1) * 2;
@@ -1070,9 +1088,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_8_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8_BS
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<true, true, GATHER_E8, GATED>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut);
       } else if constexpr (BS3_8D) {
         const int wgU = __shfl_sync(~0u, wg, 0);
         const int tqA = (wgU < 2) ? 0 : 2, rA0 = (wgU & 1) * 2;
@@ -1130,9 +1148,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP3_8D_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_8D_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8D_BS
-        writeOut4x4<false, false, false, GATED>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<false, false, false, GATED>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<false, false, false, GATED>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut);
+        writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut);
+        writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut);
       } else {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -1175,9 +1193,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut);
       }
     } else if constexpr (QWG && V8T > 0) {
       const int bSlot = LF_FL8_4X4_OPT ? __shfl_sync(~0u, (PAIR8 && isPair) ? (wg & 1) : wg, 0) : ((PAIR8 && isPair) ? (wg & 1) : wg);
@@ -1279,10 +1297,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #undef STEP4_8_QWG
       const int outRow0 = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
       const int qOut = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u, gateLut);
     } else if constexpr (QWG && V8T == 0 && !APPROX) {
       const int wgU = __shfl_sync(~0u, wg, 0);
       const int bSlot = (PAIR8 && isPair) ? (wgU & 1) : wgU;
@@ -1368,10 +1386,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #undef STEP4_8D_QWG
       const int outRow0 = row0 + ((PAIR8 && isPair && wgU >= 2) ? 4 : 0);
       const int qOut = q0 + bSlot * BQ;
-      writeOut4x4<false, false, false, GATED>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<false, false, false, GATED>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<false, false, false, GATED>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<false, false, false, GATED>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u, gateLut);
+      writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u, gateLut);
+      writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u, gateLut);
+      writeOut4x4<false, false, false, GATED, false, HAS_GATE_LUT>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u, gateLut);
     } else {
       const uint32_t kdLoB = (PAIR8 && isPair) ? kd1Lo : kd0Lo;
       const uint32_t startBaseSB = (PAIR8 && isPair) ? startBaseS1 : startBaseS;
@@ -1424,10 +1442,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
       const int q3Out = (PAIR8 && isPair) ? (q0 + BQ) : (q0 + 3 * BQ);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u, gateLut);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut);
     }
   }
 #endif
@@ -1535,9 +1553,11 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   };
 #endif
   if (p.gate8) {           // (gated models - 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
+    constexpr size_t GLUT_B = (LF_FLASH90_GATED_LUT != 0) ? 1024u : 0u;
     auto launch = [&](auto k, int g, size_t sm, bool& ready) {
-      setSmemOnce4(k, ready, sm);
-      launchPdl4Bal(k, dim3((unsigned)g), dim3(640), sm, p, bal, st, stream, pdlUse);
+      const size_t smG = (sm + GLUT_B <= 232448u) ? (sm + GLUT_B) : sm;
+      setSmemOnce4(k, ready, smG);
+      launchPdl4Bal(k, dim3((unsigned)g), dim3(640), smG, p, bal, st, stream, pdlUse);
     };
     auto goG = [&](auto rhTag) {
       constexpr bool RH = decltype(rhTag)::value;
@@ -1548,8 +1568,8 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
 #if LF_FL_SP_PASSES != 0
         if (spRun && F1 && (usePair8 || !st.on)) {   // (split-tail launches stay dense)
           static thread_local bool s6 = false, s8 = false;
-          if (usePair8) launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, P8_M, true, true>, gridP8, SMEM8T_P8, s6);
-          else          launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, 0, true, true>, grid, SMEM8T, s8);
+          if (usePair8) launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, P8_M, true, true>, gridP8, SMEM8T_P8 + GLUT_B, s6);
+          else          launchSp(std::false_type{}, streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, 0, true, true>, grid, SMEM8T + GLUT_B, s8);
           return;
         }
 #endif
