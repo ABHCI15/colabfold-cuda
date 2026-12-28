@@ -938,7 +938,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     unparkShareEf2(T, C, shareKept);
     for (int k = 0; k < NSAMP; ++k) {
       if (k) restore(k);
-      scored(k, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair));
+      Confidence sample = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair);
+      if (!LF_EF2_PAE_SLAB || mg::RANK == 0) scored(k, std::move(sample));
     }
     finishSplit();
   } else {

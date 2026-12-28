@@ -401,6 +401,25 @@ inline void unparkShareEf2(int T, int C, bool kept) {
   if (bytes) CK(cudaMemcpyAsync(EF2_ZS->local, EF2_SHARE_HOST.p, bytes, cudaMemcpyHostToDevice, STREAM));
 }
 
+#ifndef LF_EF2_PAE_SLAB
+#define LF_EF2_PAE_SLAB 0   // rank 0 reads contiguous PAE rows from each device
+#endif
+// Every rank writes its own real rows starting at offset zero. Keep all slabs live and
+// unchanged until the writer has completed the blocking host copies, also between samples.
+inline void readPairSlabsEf2(const mg::Shared& slab, int T, std::vector<float>& out) {
+  if (mg::WORLD == 1) CK(cudaStreamSynchronize(STREAM));
+  else mg::hostFence();
+  if (mg::RANK == 0) {
+    out.resize((size_t)T * T);
+    for (int rank = 0; rank < mg::WORLD; ++rank) {
+      int first, end; sh::rowsOf(T, rank, first, end);
+      const size_t count = (size_t)sh::storedRows(T, rank) * T;
+      if (count) CK(cudaMemcpy(out.data() + (size_t)first * T, slab.peer[rank], count * sizeof(float), cudaMemcpyDefault));
+    }
+  }
+  mg::barrier();
+}
+
 // pair positions [p0, p0 + n) of z + z^T off this rank's rows of z and of z^T (both bf16, indexed by the global pair)
 __global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT, float* out, size_t p0, size_t n, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -463,8 +482,7 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
 // The confidence head across the ranks (confidence.cuh's, its EF2_Z16 form sharded): each rank builds the head's pair
 // on its rows of the trunk's - in place, a chunk of token rows at a time, the result kept as the residual (bf16, where the
 // trunk's share waited through the sampler) - the head's blocks run as the trunk's do (the sharded triangle, the transition on own rows), and the
-// pooling, the PAE and the pTM rows come off each rank's rows and are all-gathered. Every rank returns the same
-// Confidence; rank 0's is written.
+// pooling and pTM rows are all-gathered. With LF_EF2_PAE_SLAB only rank 0 assembles the PAE matrix.
 // shareKept: the trunk's share stayed on the device through the sampler (parkShareEf2's answer)
 // keepPair (--samples, ef2.cu): this rank's trunk share is the same on return, for the next sample's call. The blocks
 // must run on the share itself (the sharded triangle reads every rank's), so the residual's buffer holds the trunk's
@@ -573,12 +591,13 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   }
 #endif
   releaseScratch({ "ftri.", "ftr.", "trib." });
-  // the head's outputs off this rank's rows: the pooling's rows, the PAE and pTM rows - all-gathered
+  // The fallback all-gather moves 16-byte pieces. The local slabs need no row padding.
   const int pb = (int)dimOf("f/confidence/pae", 1), Tp = (T + 3) / 4 * 4;
   mg::Shared& pooledS = mg::shared("ef2.cf.pooled", (size_t)T * C * 4);
   mg::Shared& tmS = mg::shared("ef2.cf.tmrows", (size_t)T * 2 * 8);
-  mg::Shared& paeS = mg::shared("ef2.cf.pae", (size_t)T * Tp * 4);
-  float* pooled = (float*)pooledS.local; double* rowsD = (double*)tmS.local; float* paeAll = (float*)paeS.local;
+  const size_t paeCount = LF_EF2_PAE_SLAB ? (size_t)sh::maxStored(T) * T : (size_t)T * Tp;
+  mg::Shared& paeS = mg::shared("ef2.cf.pae", paeCount * sizeof(float));
+  float* pooled = (float*)pooledS.local; double* rowsD = (double*)tmS.local; float* paeBase = (float*)paeS.local;
   // ...and each anchor's AF3 INTERFACE TM terms summed per chain, for the chain-level scores (tmInterfaceK, tmChainRowsK)
   std::vector<int> asymH(T);
   CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
@@ -595,7 +614,8 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   {
     float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
     float* score = scratch<float>("cf.scoreRows", per); float* paeL = scratch<float>("cf.paeRows", per * pb);
-    float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
+    float* paeTmp = LF_EF2_PAE_SLAB ? nullptr : scratch<float>("cf.paeOutRows", per);
+    float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
     // Stage in xn whenever the first reader writes zc directly. On a fused rebuild xn stays
     // idle through buildRows, then confPairSum reads the rebuilt result rather than this input.
@@ -615,6 +635,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
         layerNorm(zc, xn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
         gemm(xn, F("confidence/pae"), paeL, n, C, pb);
       } else gemm(zc, F("confidence/pae"), paeL, n, C, pb);
+      float* paeD = LF_EF2_PAE_SLAB ? paeBase + ql : paeTmp;
       if (LF_EF2_FUSE_PAE_TM) {
         paeInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, tmI, n, (size_t)i0 * T, T, pb, width, d0, dChainOf, nc, itm.tables);
       } else {
@@ -624,7 +645,8 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T, i0);
       if (globalS) tmChainRowsK<<<b, 256, nc * sizeof(double), STREAM>>>(tmD, dChainOf, (double*)globalS->local, T, nc, i0);
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
-      CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
+      if (!LF_EF2_PAE_SLAB)
+        CK(cudaMemcpy2DAsync(paeBase + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
     releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows",
                      "cf.prodc" });
@@ -636,7 +658,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   mg::allGather(chainS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
   if (globalS) mg::allGather(*globalS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
   CK(cudaFree(dChainOf)); CK(cudaFree(itm.tables));
-  mg::allGather(paeS, (size_t)lo * Tp * 4, (size_t)rows * Tp * 4);
+  if (!LF_EF2_PAE_SLAB) mg::allGather(paeS, (size_t)lo * Tp * 4, (size_t)rows * Tp * 4);
   // the single and the per-atom pLDDT (confidenceHead's, on the gathered pooling) - every rank alike
   float* single = scratch<float>("cf.single", (size_t)T * Cs);
   gemm(pooled, F("confidence/poolingOutput"), single, T, C, Cs);
@@ -664,8 +686,11 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   if (globalS && mg::RANK == 0) out.pairChainsIptm = pairChainsIptm(itm.L, (double*)globalS->local);
   out.tmChainRows.resize((size_t)T * nc);
   CK(cudaMemcpy(out.tmChainRows.data(), chainRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));
-  out.pae.resize(P);
-  CK(cudaMemcpy2D(out.pae.data(), (size_t)T * 4, paeAll, (size_t)Tp * 4, (size_t)T * 4, T, cudaMemcpyDeviceToHost));
+  if (LF_EF2_PAE_SLAB) readPairSlabsEf2(paeS, T, out.pae);
+  else {
+    out.pae.resize(P);
+    CK(cudaMemcpy2D(out.pae.data(), (size_t)T * 4, paeBase, (size_t)Tp * 4, (size_t)T * 4, T, cudaMemcpyDeviceToHost));
+  }
   std::vector<double> rowsH(2 * (size_t)T);
   CK(cudaMemcpy(rowsH.data(), rowsD, rowsH.size() * 8, cudaMemcpyDeviceToHost));
   double ptm = -1e30, iptm = -1e30;
