@@ -364,6 +364,11 @@ inline const Chirals& chirals() {
   seen = id;
   printf("chirality: %zu stereocentre(s) held to their reference handedness (buffer %.5f rad, weight %.2f)\n",
          held.sign.size(), guide().chiralBuffer, guide().chiralWeight);
+  // 🔴 A WEIGHT OF 0 DOES NOT MEAN THE MODEL LEAVES CHIRALITY ALONE. Protenix applies this term by
+  // projection, not by gradient: ChiralAtomPotential._project (potentials.py:897) solves
+  // dx = -J^T (J J^T + eps I)^-1 v over the violated centres, 20 times a step, before the gradient
+  // terms, and `weight` scales only the gradient half. pxproject.cuh implements that, and the
+  // sampler runs it for this model, so the centres ARE held - just not by anything here.
   if (guide().chiralWeight == 0.0)
     std::fprintf(stderr, "[guide] chirality: gradient weight 0 for this model; the centres are held by the projection instead\n");
   return held;
