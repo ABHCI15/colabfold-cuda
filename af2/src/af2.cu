@@ -996,13 +996,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     cudaGraph_t g;
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
-      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-      graphKinds = maskKinds();
-      rest(false, 1);
+      g = lfCaptureJobGraph(STREAM, [&] {
+        graphKinds = maskKinds();
+        rest(false, 1);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
-      replayEndsIn = SCRIBBLE_LAST;
+        replayEndsIn = SCRIBBLE_LAST;
 #endif
-      CK(cudaStreamEndCapture(STREAM, &g));
+      });
     }
     CK(cudaGraphInstantiate(&graph, g, 0));
     CK(cudaGraphDestroy(g));
@@ -1570,7 +1570,31 @@ static int foldMain(int argc, char** argv) {
       } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
-      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
+      if (code) {
+        // Clear any pending device overflow before resetJobPvHacc forgets it.
+        (void)fl90::pvOverflowed();
+        fl90::resetJobPvHacc();
+        fl90::PV_HACC_HOLD = false;
+        PAIR16 = AF2_P16 = MSA16 = false;
+        fl90::GATE_OUT = {};
+        tout90::FUSE_GIN = {};
+        gout90::FUSE_GIN = {};
+        gout90::FUSE_TRANS = {};
+#if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
+        tout90::FUSE_TIN16 = {};
+#endif
+#if LF_AF2_PAIRFUSE80
+        af2pf80::FUSE_TIN = {};
+        af2pf80::FUSE_GIN = {};
+        af2pf80::FUSE_GOUT_GIN = {};
+        af2pf80::FUSE_TRANS = {};
+#endif
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+        af2_pair_ada::FUSE_TIN = {};
+        af2_pair_ada::FUSE_TRANS = {};
+#endif
+        releaseScratch();
+      }
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);

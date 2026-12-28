@@ -97,6 +97,24 @@ __global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d
 
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
+// On a failed sample, drain its copies while the host vectors are still alive.
+// Successful samples already synchronized and retain the checked destroy.
+struct SampleGraphGuard {
+  cudaGraphExec_t& graph;
+  cudaStream_t stream;
+  bool finished = false;
+  void finish() {
+    if (graph) CK(cudaGraphExecDestroy(graph));
+    finished = true;
+  }
+  ~SampleGraphGuard() noexcept {
+    if (!finished) {
+      (void)cudaStreamSynchronize(stream);
+      if (graph) (void)cudaGraphExecDestroy(graph);
+    }
+  }
+};
+
 inline std::function<void(const float*, int, int)> FRAME_HOOK;
 inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, uint64_t seed, int* stepsRun = nullptr) {
   int A = d.A;
@@ -110,6 +128,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
   float* dd = scratch<float>("samp.dd", (size_t)A * 3);
   int steps = (int)sched.size() - 1;
   cudaGraphExec_t graph = nullptr;
+  SampleGraphGuard graphGuard{graph, STREAM};
   double R[9], sh[3], nextR[9], nextSh[3];
   auto drawStep = [&](int idx, double* rot, double* shift, std::vector<float>& ns) {
     double sig = sched[idx], nxt = sched[idx + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
@@ -144,10 +163,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     if (i == 0 || EF2_SPLIT) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
-        cudaGraph_t g;
-        CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-        denoiseAtLevel(d, dx, dd);
-        CK(cudaStreamEndCapture(STREAM, &g));
+        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd); });
         CK(cudaGraphInstantiate(&graph, g, 0));
         CK(cudaGraphDestroy(g));
       }
@@ -167,7 +183,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
     for (int k = 0; k < A * 3; ++k) x[k] = (float)(x[k] + f * (x[k] - xd[k]));
   }
-  if (graph) CK(cudaGraphExecDestroy(graph));
+  graphGuard.finish();
   if (stepsRun) *stepsRun = steps;
   return x;
 }
@@ -264,26 +280,41 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
   cudaGraphExec_t gC = nullptr, gB[8] = {};
   auto captured = [&](cudaGraphExec_t& g, int part, const float* x, float* y) {
     if (!g) {
-      cudaGraph_t cg;
-      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-      DN_PART = part; denoiseAtLevel(d, x, y); DN_PART = 0;
-      CK(cudaStreamEndCapture(STREAM, &cg));
+      cudaGraph_t cg = lfCaptureJobGraph(STREAM, [&] {
+        DN_PART = part; denoiseAtLevel(d, x, y); DN_PART = 0;
+      });
       CK(cudaGraphInstantiate(&g, cg, 0));
       CK(cudaGraphDestroy(cg));
     }
     CK(cudaGraphLaunch(g, STREAM));
   };
-  auto done = [&] {
-    STREAM = mainS; H = mainH; SCRATCH_NS = nullptr; SCRATCH_TALLY = nullptr;
+  std::map<std::string, size_t> tally;     // first sample's eager scratch sizes
+  const char* const mainNs = SCRATCH_NS;
+  auto* const mainTally = SCRATCH_TALLY;
+  const int mainPart = DN_PART;
+  bool closed = false;
+  auto closeLanes = [&] {
+    if (closed) return;
+    closed = true;
+    STREAM = mainS; H = mainH; SCRATCH_NS = mainNs; SCRATCH_TALLY = mainTally; DN_PART = mainPart;
     CK(lfDeviceSynchronize());
     if (gC) CK(cudaGraphExecDestroy(gC));
     for (auto g : gB) if (g) CK(cudaGraphExecDestroy(g));
+  };
+  // Close before entering a smaller wave. On a throw close while w and tally
+  // are alive, leaving scratch release to the failed job's outer cleanup.
+  struct LaneGuard {
+    decltype(closeLanes)& close;
+    ~LaneGuard() noexcept { close(); }
+  } laneGuard{closeLanes};
+  auto done = [&] {
+    closeLanes();
     bool freed = false;     // (the other samples' scratch given back: the stages after the sampler have the card main gave them)
     for (auto& [name, slot] : SCRATCH)
       if (slot.first && name.find("@s") != std::string::npos) { scratchFree(slot.first); slot = {nullptr, 0}; freed = true; }
     if (freed) { ++SCRATCH_RELEASES; ++MEM_GEN; CK(lfDeviceSynchronize()); pages::keepCardFree(); }
   };
-  std::map<std::string, size_t> tally;     // (the first sample's body's scratch, asked for on its first step)
+
   for (int i = 0; i < steps; ++i) {
     const double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
     const double t = sigma * (1 + gamma);
@@ -440,6 +471,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   waitReady(1);
   CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
   cudaGraphExec_t graph = nullptr;
+  SampleGraphGuard graphGuard{graph, STREAM};
   for (int i = 0; i < steps; ++i) {
     double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
     waitReady(i + 2);
@@ -451,10 +483,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
     if (i == 0) denoiseAtLevel(d, dx, dd, false, S);
     else {
       if (!graph) {
-        cudaGraph_t g;
-        CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-        denoiseAtLevel(d, dx, dd, false, S);
-        CK(cudaStreamEndCapture(STREAM, &g));
+        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd, false, S); });
         CK(cudaGraphInstantiate(&graph, g, 0));
         CK(cudaGraphDestroy(g));
       }
@@ -468,7 +497,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   std::vector<float> flat((size_t)S * A * 3);
   CK(cudaMemcpyAsync(flat.data(), dx, (size_t)S * A * 12, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  if (graph) CK(cudaGraphExecDestroy(graph));
+  graphGuard.finish();
   if (stepsRun) *stepsRun = steps;
   std::vector<std::vector<float>> out(S);
   for (int k = 0; k < S; ++k)

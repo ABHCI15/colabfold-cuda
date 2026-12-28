@@ -169,6 +169,27 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   _exit(code);
 }
 
+// A served job can throw while recording. End its capture on the original
+// stream before callers synchronize or release storage during unwinding.
+template <class Body>
+inline cudaGraph_t lfCaptureJobGraph(cudaStream_t stream, Body body) {
+  cudaGraph_t graph = nullptr;
+  CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  try {
+    body();
+  } catch (...) {
+    const cudaError_t rc = cudaStreamEndCapture(stream, &graph);
+    if (rc == cudaSuccess) {
+      if (graph) CK(cudaGraphDestroy(graph));
+    } else if (rc == cudaErrorStreamCaptureInvalidated || rc == cudaErrorStreamCaptureUnjoined) {
+      (void)cudaGetLastError();    // interrupted recordings can leave a fork unjoined
+    } else CK(rc);
+    throw;
+  }
+  CK(cudaStreamEndCapture(stream, &graph));
+  return graph;
+}
+
 // Recoverable per-job failure: inside --serve (lfdone::path set), throw so the server cleans up the
 // job, writes its .done with `code`, and stays up for the next job; in a cold run, print and exit.
 struct JobFailure : std::runtime_error {
