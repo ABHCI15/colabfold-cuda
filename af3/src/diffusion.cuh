@@ -4701,11 +4701,26 @@ inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd) {
     if (!ok) { fprintf(stderr, "diffusion: the rotation of Q and K is not orthogonal\n"); lfExit(1); }
     const half* src = Wh(qkvgWeight(pre, C, Wd, false));
     const size_t total = (size_t)C * 4 * Wd;
+    // (first met inside a capture: made on a stream of its own and waited for, as ptc::kMajor makes its copy of this one - a kernel put
+    //  into the graph would not have run yet when that copy reads it)
     const bool cap = capturingNow();
-    half* d = cap ? dallocT<half>(total) : poolAllocT<half>(total);
-    if (!cap) WH_POOL.insert(d);
-    qkHadQkvgK<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd, QK_HAD_SIGNS);
-    pdlMarkPack();
+    half* d = nullptr;
+    if (cap) {
+      static LF_TLS cudaStream_t side = nullptr;
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+      if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+      d = dallocT<half>(total);
+      qkHadQkvgK<<<blocks(total), 256, 0, side>>>(src, d, C, Wd, QK_HAD_SIGNS);
+      CK(cudaGetLastError());
+      CK(cudaStreamSynchronize(side));
+      CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    } else {
+      d = poolAllocT<half>(total);
+      WH_POOL.insert(d);
+      qkHadQkvgK<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd, QK_HAD_SIGNS);
+      pdlMarkPack();
+    }
     WLEN[key] = total; WH[key] = d;
   }
   return key;
