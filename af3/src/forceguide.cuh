@@ -108,6 +108,45 @@ inline double unionLambda(double t) {
 }
 inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) / (double)steps; }
 
+// 2.0 A is both models' own buffer; --define=LF_PHYS_GUIDE_BUFFER=<A> moves it, for a test that
+// needs the term to actually bite on a pair the network already places correctly.
+#ifndef LF_PHYS_GUIDE_BUFFER
+#define LF_PHYS_GUIDE_BUFFER 2.0
+#endif
+
+// ---------------------------------------------------------------- the two models' constants
+// Boltz-2's are get_potentials (boltz/model/potentials/potentials.py); Protenix-2's are its
+// shipped preset, model_configs["sample_diffusion"]["guidance"] in configs/configs_base.py.
+//
+// 🔴 PROTENIX'S CLASS DEFAULTS ARE NOT WHAT IT RUNS. potentials.py gives ChiralAtomPotential a
+// buffer of 0.34906; the preset overrides it to 0.6155 and sets its weight to 0, so Protenix
+// ships chirality switched off. Read the preset, not the class.
+//
+// 🔴 AND ITS WHOLE GUIDANCE SHIPS DISABLED: that preset has enable=False, so Protenix-2 steers
+// nothing unless a caller turns it on.
+struct ModelGuidance {
+  double connWeight, connBuffer;
+  double chiralWeight, chiralBuffer;
+  double stereoWeight, stereoBuffer;
+  double vdwWeight, vdwBuffer;
+  int connInterval, chiralInterval, stereoInterval, vdwInterval;
+  bool vdwVina;        // Protenix's Vina energy rather than Boltz's flat bottom
+  bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
+};
+
+inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1, 1, 1, 5, false, true};
+inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
+    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 1, 1, 1, 1, true,  false};
+
+// Which model's column to use. The batch says so, because one program folds for either and a
+// build switch would have made it use one model's constants for the other.
+inline const ModelGuidance& guide() {
+  if (M.has("batch.guidanceModel") && M.len("batch.guidanceModel") >= 1 && M.f("batch.guidanceModel")[0] >= 0.5f)
+    return PROTENIX2_GUIDANCE;
+  return BOLTZ2_GUIDANCE;
+}
+
 // ---------------------------------------------------------------- inter-chain covalent bonds
 // boltz/model/potentials/potentials.py ConnectionsPotential and protenix/tfg/potentials.py
 // InterchainBondPotential, which agree:
@@ -117,14 +156,6 @@ inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) /
 // No union grouping and no negation, so a pair's gradient is its own: unit vector along the
 // pair, scaled by 1 where it is too far apart and 0 where it is not. Boltz keeps only bonds
 // across two chains (the featuriser applies that filter; constraints.h interchainBondPairs).
-// 2.0 A is both models' own buffer; --define=LF_PHYS_GUIDE_BUFFER=<A> moves it, for a test that
-// needs the term to actually bite on a pair the network already places correctly.
-#ifndef LF_PHYS_GUIDE_BUFFER
-#define LF_PHYS_GUIDE_BUFFER 2.0
-#endif
-constexpr double CONN_BUFFER = LF_PHYS_GUIDE_BUFFER;
-constexpr double CONN_WEIGHT = 0.15;
-constexpr int CONN_INTERVAL = 1;
 
 struct Conns { std::vector<int> a, b; bool any = false; };
 
@@ -135,13 +166,12 @@ struct Conns { std::vector<int> a, b; bool any = false; };
 //
 //   buffer 0.52360 rad (30 degrees; an ideal centre measures 0.6155), weight 0.10, every iteration
 //
-// Boltz-2's own values. Protenix ships this term at weight 0 with a projection instead, so its jobs carry no table.
-// The featuriser measures the sign on refPos with the same quadruple ordering used here, so the constraint means "keep
-// the reference handedness" whatever the ordering convention. Boltz indexes from RDKit's chiral tags instead, so this
-// is an equivalent constraint, not the same table.
-constexpr double CHIRAL_BUFFER = 0.52360;
-constexpr double CHIRAL_WEIGHT = 0.10;
-constexpr int CHIRAL_INTERVAL = 1;
+// The featuriser measures the sign on refPos with the same quadruple ordering used here, so the
+// constraint means "keep the reference handedness" whatever the ordering convention. Boltz indexes
+// from RDKit's chiral tags instead, so this is an equivalent constraint, not the same table.
+// Protenix ships this term at gradient weight 0 and enforces it by projection (pxproject.cuh), so
+// its jobs do carry the table - PLUMB's merged note said they carry none, which was true until the
+// projection existed.
 
 struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; };
 
@@ -156,9 +186,6 @@ struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; 
 //
 // AbsDihedralPotential takes |phi| and flips the gradient where phi was negative, which is the only
 // difference from the signed form the chirality term uses.
-constexpr double STEREO_BUFFER = 0.52360;
-constexpr double STEREO_WEIGHT = 0.05;
-constexpr int STEREO_INTERVAL = 1;
 
 struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false; };
 
@@ -174,17 +201,12 @@ struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false;
 //   g2  = -0.00516 * exp(-((s - 3) / 2)^2)
 //   rep =  0.840 * s^2   where s < 0
 //
-// --define=LF_STERIC_VINA=1 takes it for a protenix2 build; the default is Boltz-2's flat bottom.
+// The batch says which model it is (batch.guidanceModel), so one program folds for either; a
+// build switch would have made it use Protenix's energy for Boltz-2 as well (PLUMB, 8147025358).
 //
 // 🔴 ITS ENERGY IS DISCONTINUOUS AT THE THRESHOLD, and faithfully so: g1 and g2 are non-zero for
 // s > 0, but a pair beyond the threshold is not evaluated at all, so the energy steps there. That
 // is Protenix's own behaviour, not a transcription slip.
-#ifndef LF_STERIC_VINA
-#define LF_STERIC_VINA 0
-#endif
-constexpr double VDW_BUFFER = 0.225;
-constexpr double VDW_WEIGHT = 0.125;
-constexpr int VDW_INTERVAL = 5;
 
 // (conns() is defined below: the steric term reads it to leave covalently joined chains alone)
 inline const Conns& conns();
@@ -255,17 +277,22 @@ inline const Vdw& vdw() {
   }
   if (!eligible) { seen = id; return held; }
 
-  held.cell = std::max(2.0 * biggest * (1.0 - VDW_BUFFER), 1.0);
+  held.cell = std::max(2.0 * biggest * (1.0 - guide().vdwBuffer), 1.0);
   held.any = true;
   seen = id;
   printf("steric overlap: %zu atom(s) across %d chains checked for clashes, %s (buffer %.3f, weight %.3f, every %d iterations)\n",
-         held.live.size(), occupied, LF_STERIC_VINA ? "protenix2's Vina terms" : "boltz2's flat bottom",
-         VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
+         held.live.size(), occupied, guide().vdwVina ? "protenix2's Vina terms" : "boltz2's flat bottom",
+         guide().vdwBuffer, guide().vdwWeight, guide().vdwInterval);
   return held;
 }
 
-// PiecewiseStepFunction(thresholds=[0.4], values=[0.125, 0.0]): on once t has fallen to 0.4, the last 40% of the steps
-inline double vdwWeight(double t) { return t > 0.4 ? 0.0 : VDW_WEIGHT; }
+// PiecewiseStepFunction(thresholds=[0.4], values=[0.125, 0.0]): values[0] holds while t <= 0.4,
+// because Boltz advances only on t > threshold (schedules.py:35). My first version tested t < 0.4
+// and so was wrong at exactly 0.4; PLUMB's merge corrected it and that boundary is kept here.
+inline double vdwWeight(double t) {
+  const auto& g = guide();
+  return (!g.vdwScheduled || !(t > 0.4)) ? g.vdwWeight : 0.0;
+}
 
 inline bool stereoActive() { return LF_PHYS_GUIDE && M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
 
@@ -296,7 +323,7 @@ inline const Stereos& stereos() {
   held.any = !held.trans.empty();
   seen = id;
   printf("stereo bonds: %zu double bond(s) held to their reference geometry (buffer %.5f rad, weight %.2f)\n",
-         held.trans.size(), STEREO_BUFFER, STEREO_WEIGHT);
+         held.trans.size(), guide().stereoBuffer, guide().stereoWeight);
   return held;
 }
 
@@ -333,9 +360,17 @@ inline const Chirals& chirals() {
     held.sign.push_back(sg[k] >= 0 ? 1.f : -1.f);
   }
   held.any = !held.sign.empty();
+  // the family's own tolerance; the batch names it, so a served job cannot take the other's
   seen = id;
   printf("chirality: %zu stereocentre(s) held to their reference handedness (buffer %.5f rad, weight %.2f)\n",
-         held.sign.size(), CHIRAL_BUFFER, CHIRAL_WEIGHT);
+         held.sign.size(), guide().chiralBuffer, guide().chiralWeight);
+  // 🔴 A WEIGHT OF 0 DOES NOT MEAN THE MODEL LEAVES CHIRALITY ALONE. Protenix applies this term by
+  // projection, not by gradient: ChiralAtomPotential._project (potentials.py:897) solves
+  // dx = -J^T (J J^T + eps I)^-1 v over the violated centres, 20 times a step, before the gradient
+  // terms, and `weight` scales only the gradient half. pxproject.cuh implements that, and the
+  // sampler runs it for this model, so the centres ARE held - just not by anything here.
+  if (guide().chiralWeight == 0.0)
+    std::fprintf(stderr, "[guide] chirality: gradient weight 0 for this model; the centres are held by the projection instead\n");
   return held;
 }
 
@@ -394,7 +429,7 @@ inline const Conns& conns() {
   held.any = !held.a.empty();
   seen = id;
   printf("physical guidance: %zu inter-chain bond(s) held under %.1f A while sampling (weight %.2f, every iteration)\n",
-         held.a.size(), CONN_BUFFER, CONN_WEIGHT);
+         held.a.size(), guide().connBuffer, guide().connWeight);
   return held;
 }
 
@@ -437,10 +472,10 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     std::fill(upd.begin(), upd.end(), 0.0);
     for (int it = 0; it < GD_STEPS; ++it) {
       const bool contactIt = doContacts && (it % GUIDANCE_INTERVAL) == 0;
-      const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
-      const bool chiralIt = ch.any && (it % CHIRAL_INTERVAL) == 0;
-      const bool stereoIt = st.any && (it % STEREO_INTERVAL) == 0;
-      const bool vdwIt = doVdw && (it % VDW_INTERVAL) == 0;
+      const bool connIt = c.any && (it % guide().connInterval) == 0;
+      const bool chiralIt = ch.any && (it % guide().chiralInterval) == 0;
+      const bool stereoIt = st.any && (it % guide().stereoInterval) == 0;
+      const bool vdwIt = doVdw && (it % guide().vdwInterval) == 0;
       if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt) continue;   // (nothing of ours)
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
@@ -453,9 +488,9 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             len += r[q] * r[q];
           }
           len = std::sqrt(len);
-          if (!(len > CONN_BUFFER) || len <= 0) continue;    // (inside the bound: no energy, no gradient)
+          if (!(len > guide().connBuffer) || len <= 0) continue;    // (inside the bound: no energy, no gradient)
           for (int q = 0; q < 3; ++q) {
-            const double g1 = CONN_WEIGHT * r[q] / len;      // dE/dd = 1 above the bound
+            const double g1 = guide().connWeight * r[q] / len;      // dE/dd = 1 above the bound
             grad[ia + q] += g1;
             grad[ib + q] -= g1;
           }
@@ -468,12 +503,12 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           for (int v = 0; v < 4; ++v)
             for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
           const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
-          const double lo = ch.sign[k] > 0 ? CHIRAL_BUFFER : -INFINITY;
-          const double hi = ch.sign[k] > 0 ? INFINITY : -CHIRAL_BUFFER;
+          const double lo = ch.sign[k] > 0 ? guide().chiralBuffer : -INFINITY;
+          const double hi = ch.sign[k] > 0 ? INFINITY : -guide().chiralBuffer;
           const double dE = phi < lo ? -1.0 : (phi > hi ? 1.0 : 0.0);
           if (dE == 0.0) continue;
           for (int v = 0; v < 4; ++v)
-            for (int cc = 0; cc < 3; ++cc) grad[(size_t)q[v] * 3 + cc] += CHIRAL_WEIGHT * dE * g[v * 3 + cc];
+            for (int cc = 0; cc < 3; ++cc) grad[(size_t)q[v] * 3 + cc] += guide().chiralWeight * dE * g[v * 3 + cc];
         }
       // the stereo double bonds: a flat bottom on |phi|, the gradient flipped where phi was negative
       if (stereoIt)
@@ -485,13 +520,13 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
           const double a = phi < 0 ? -phi : phi;         // (AbsDihedralPotential's variable)
           const double flip = phi < 0 ? -1.0 : 1.0;      // (...and its gradient, flipped below zero)
-          const double lo = st.trans[k] > 0 ? 3.14159265358979323846 - STEREO_BUFFER : -INFINITY;
-          const double hi = st.trans[k] > 0 ? INFINITY : STEREO_BUFFER;
+          const double lo = st.trans[k] > 0 ? 3.14159265358979323846 - guide().stereoBuffer : -INFINITY;
+          const double hi = st.trans[k] > 0 ? INFINITY : guide().stereoBuffer;
           const double dE = a < lo ? -1.0 : (a > hi ? 1.0 : 0.0);
           if (dE == 0.0) continue;
           for (int v = 0; v < 4; ++v)
             for (int cc = 0; cc < 3; ++cc)
-              grad[(size_t)q[v] * 3 + cc] += STEREO_WEIGHT * dE * flip * g[v * 3 + cc];
+              grad[(size_t)q[v] * 3 + cc] += guide().stereoWeight * dE * flip * g[v * 3 + cc];
         }
       // steric overlap: every cross-chain pair that is too close, found on a uniform grid
       if (vdwIt) {
@@ -552,7 +587,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
               if (ca == cb) continue;                              // (same chain: not Boltz's business here)
               if (!vd.chainBig[(size_t)cb]) continue;
               if (vd.joined[(size_t)ca * vd.chains + cb]) continue;   // (chains a bond joins)
-              const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - VDW_BUFFER);
+              const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - guide().vdwBuffer);
               const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
               double r3[3], len = 0;
               for (int cc = 0; cc < 3; ++cc) {
@@ -561,18 +596,17 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
               }
               len = std::sqrt(len);
               if (!(len < bound) || !(len > 0)) continue;          // (beyond the threshold: not evaluated)
-#if LF_STERIC_VINA
-              // Vina's three terms on the surface distance, and their derivatives
-              const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
-              const double sd = len - sumR;
-              const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
-              const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
-              const double dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
-                                + -0.5 * e2 * (sd - 3.0)
-                                + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
-#else
-              const double dEdd = -1.0;                            // (Boltz: dE/dd = -1 below the bound)
-#endif
+              double dEdd = -1.0;                                  // (Boltz: dE/dd = -1 below the bound)
+              if (guide().vdwVina) {
+                // Protenix's Vina terms on the surface distance, and their derivatives
+                const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
+                const double sd = len - sumR;
+                const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
+                const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
+                dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
+                     + -0.5 * e2 * (sd - 3.0)
+                     + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
+              }
               for (int cc = 0; cc < 3; ++cc) {
                 const double g1 = wVdw * dEdd * r3[cc] / len;
                 grad[ia + cc] += g1;
