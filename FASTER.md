@@ -1000,6 +1000,14 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | cpp #359 | andorfc (MAIZE) | Featuriser | A `--template` aimed at a DNA or RNA chain is refused with a message. |
 | cpp #356, second part | yoakiyama (HOMIE) | Protenix guidance only (off) | The second stereo quartet on a double bond with four substituents. |
 | FoldBench runner | KITE, WARP, CODEX | `bench/foldbench` | `run.json` lists every target asked for, so one that failed counts as failed. A retry marks the old score as out of date. |
+| `LF_TRIM16_OB0`, on | WARP's trims (CZ, ANaka); by model CODEX | OpenBind-0 `--no-fp8 --approx` on Hopper | RoseTTAFold3's set of 16-bit trims, now for OpenBind-0 too. H200 trunk −1.2 / −4.4 / −5.1 / −6.5% at 400 / 600 / 1,000 / 1,400 tokens. FoldBench (fb86, fixed beforehand, corrected lookup): DockQ × 100 +0.12 [−0.77, +1.12]. These are the bytes of the scored settings at 13 lengths. Boltz-2 missed in the same run, −0.74 [−2.03, +0.40], and keeps the trims it had. |
+| `LF_DIFF_QK16_WIN`, off | WARP (C340, 09bc0a5e) | Denoiser, `--fp8 --approx` on Hopper | The token attention keeps Q and K in 16 bits over a range of noise levels (1 = Protenix-2, 2 = OpenBind-0, 3 = both). H100 denoiser 1 to 3% slower; served = cold. Not used with `--frames`. Protenix-2 is being scored with it. |
+| #1017 `LF_MXFP8_WIDE256_SM12`, off | an0308x (AKSHAY); bounds and rows KITE, CODEX | Protenix-2 and Chai-1 `--fp8` on Blackwell | The wide 8-bit pair transition packs its weights once. RTX PRO 6000 trunk at 400 / 600 / 1,000 tokens: Protenix-2 −1.5 / −1.9 / −1.6%, Chai-1 −1.0 / −1.0 / −1.1%. Other models keep their bytes. Not scored. |
+| #1018 `LF_GLU90_FUSED8`, off | zhencao2006 (CZ); review CODEX | Mol-1 and OpenDDE `--fp8` on Hopper | The wide 8-bit pair transition as one kernel over four blocks. Same products, sums in another order. Slower on an H100, trunk +4.5 to +5.9% at 400 to 1,400 tokens on both models. `--no-fp8` keeps its bytes. |
+| `--frames` with several seeds | PLUMB (also #1019 on main) | AF3 family | The contact maps of the first seed stay; later seeds wrote over them. |
+| `--frames` memory | CODEX | AF3 family, ESMFold2 | The large copy buffers go back when a job ends: at least 176 MiB each on the card and the host at 4,096 tokens and 11 passes (by count). |
+| AF2's lines for each pass | CODEX | `cf-af2`, long inputs | A fold that starts again after an overflow keeps its line for each pass. Coordinates are the same. |
+| AF2 logits a row at a time | CODEX | RFdiffusion's oracle | One row of the PAE logits is held instead of all of them. Same answers in the fixtures, also under the sanitizers. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
