@@ -10,7 +10,7 @@
 // With a COMPANION (propagation's conditioning frame) the frame takes the state's rotation and translation every
 // step, each centred on its own mean, and is the denoiser's coords_cond.
 // The draws are this port's own (a seeded mt19937 per particle), so a sample is a different sample from the
-// reference's; the denoiser is held to the reference's recorded inputs instead (oracle.py).
+// reference's; the denoiser is held to the reference's recorded inputs instead (oracle_input.py).
 //
 // 🔴 ALL PARTICLES STEP TOGETHER, WHICH IS THE SEAM STEERING NEEDS. BioEmu2's edm_gd/edm_fk/edm_fkc presets couple
 // the samples (Feynman-Kac resampling reorders particles mid-trajectory), so the loop is particle-inner: every
@@ -603,7 +603,7 @@ inline std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d,
   return frames;
 }
 
-// the records of pdb.template (export_input.mjs) with these coordinates
+// the records of pdb.template (bioemu2-featurise) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
   if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/bioemu2-featurise writes it)");

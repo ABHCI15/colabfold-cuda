@@ -8,8 +8,8 @@ namespace be2 {
 // ---------------------------------------------------------------- attentions
 
 
-// ...the same with four lanes a query, each a quarter of the 128 keys (its own online softmax), merged by shuffles:
-// 128 threads a (window, head) block where the form above has 32 - 9.5 ms of an 82 ms step at 494 tokens.
+// Sliding-window atom attention with four lanes a query, each a quarter of the 128 keys (its own online softmax),
+// merged by shuffles: 128 threads a (window, head) block (vs 32 at one lane/query) - 9.5 ms of an 82 ms step at 494 tokens.
 // Takes fused qkvg [rows, 4D] (q at [0, D), k at [D, 2D), v at [2D, 3D), g at [3D, 4D)) and fuses sigm(g) gating + TY output.
 template <int HD, class TY = float>
 __global__ void __launch_bounds__(128, 3)
@@ -708,7 +708,7 @@ inline void tokenAttention(const float* qkvg, const float* qBias, const float* b
 // one (null: the identity). The denoiser's atom stream is conditioned on its token's row of the single conditioning
 // broadcast to atoms, so its cond_2 is the same for every atom of a token - and every sample of a step: computed once
 // a token rather than once an atom of every sample, and exact, because a broadcast row is the row. (A padding atom
-// reads row 0; nothing reads a padding atom's result.)
+// reads the trailing zero row T; nothing reads a padding atom's result.)
 struct CondLayer { std::string p, att; int l; bool windowed; int heads; };
 inline const float* lw(const CondLayer& L, const std::string& n) { return L.l < 0 ? P(L.p + n) : PL(L.p + n, L.l); }
 inline const float* lwOpt(const CondLayer& L, const std::string& n) {

@@ -1,11 +1,11 @@
-"""The native BioEmu2's regression gate, three arms:
+"""The native BioEmu2's regression gate, four arms:
 
   oracles  - every fixtures/bioemu2 job that has a dump in oracle-dumps/bioemu2-<name>.json
              (tools/oracle/dump_bioemu2.py: af3-any-model's own port, stage by stage) folded with --oracle on the
-             float32 blob, in float32 and in --fast: every stage's relRMS (s_inputs, z_init, each trunk pass, the
-             distogram, the denoiser's static context, every denoise level and the propagation arm) held to
-             1e-5 in float32 (they are 1e-7..5e-6) and 5e-3 in --fast (2e-3..3e-3). A dump that is missing is
-             skipped and says so: dumps are gitignored, made by hand.
+             float32 blob, in float32 (--f32) and on the default fast path: every stage's relRMS (s_inputs, z_init,
+             each trunk pass, the distogram, the denoiser's static context, every denoise level and the propagation
+             arm) held to 1e-5 in float32 (they are 1e-7..5e-6) and 5e-3 on the fast path (2e-3..3e-3). A dump that is
+             missing is skipped and says so: dumps are gitignored, made by hand.
   folds    - real targets through ./cf-bioemu2 (the default path, the int8 blob, 200 steps, 5 samples, seed 0), held
              to gate-baseline.json: 6MRR's CA RMSD to its crystal (each sample's, the mean and the best), the
              bond geometry of a ligand, an atomised phosphoserine and two nucleic chains (af3/bonds.py: rms
@@ -15,7 +15,7 @@
   batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
              own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
 
-    python3 bioemu2/gate.py                 # both arms against the baseline
+    python3 bioemu2/gate.py                 # every arm against the baseline
     python3 bioemu2/gate.py --write         # re-record the fold baseline
     python3 bioemu2/gate.py --only=folds    # one arm (or a case name)
     python3 bioemu2/gate.py --tmp=<dir>     # its folds' files there (default /tmp/bioemu2-gate)
@@ -195,7 +195,7 @@ def kabsch_rmsd(p, q):
 
 
 def chain_ok(pdb):
-    """Every consecutive CA within 3.4-4.2 A, the chain check every port's gate makes (cis-prolines aside)."""
+    """Median consecutive CA-CA distance within 3.6-4.0 A (returns (median, ok))."""
     return _chain_spacing(ca(pdb))
 
 
