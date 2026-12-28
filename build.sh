@@ -9,8 +9,8 @@
 # built first and always. Each port is compiled for CUDA device zero (sm_75 a T4, sm_89 an L4, sm_80 an
 # A100), in parallel, each to a temporary file moved into place only when whole, so cf-<port> is either absent or a
 # finished binary. A port already built for this card from these sources is left alone. While a build runs,
-# /tmp/localfold-cuda-build holds this script's pid (LocalFold's Colab worker waits on it); the log is
-# /tmp/localfold-cuda-build.log.
+# build.pid beside this script holds its pid (and /tmp/localfold-cuda-build, for LocalFold's Colab worker, which waits
+# on it); the log is build.log there.
 #
 # For a binary that runs on other cards (no GPU needed to build):
 #   --archs="75 80 86 89 90"                   compile for each of these, plus PTX of the last for newer cards
@@ -161,8 +161,14 @@ if [ -n "$cc" ] && [ -z "$nvcc_bin" ]; then
     [ -z "$incremental" ] && [ -x "$here/cf-$port" ] && [ -s "$here/cf-$port.arch" ] || missing_nvcc
   done
 fi
-marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
-echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
+# (beside the script, not in /tmp: under fixed names there, a log left by one user of a shared machine could not be
+# written by the next, and two checkouts building at once shared one log)
+marker="$here/build.pid" log="$here/build.log"
+echo $$ > "$marker"
+# (LocalFold's Colab worker still waits on the old name; best effort, and another user's file there is left alone)
+oldmarker=/tmp/localfold-cuda-build
+[ -L "$oldmarker" ] || { echo $$ > "$oldmarker"; } 2>/dev/null || true
+trap 'rm -f "$marker"; [ "$(cat "$oldmarker" 2>/dev/null)" != $$ ] || rm -f "$oldmarker" 2>/dev/null || true' EXIT
 : > "$log"
 pids=()
 # every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved

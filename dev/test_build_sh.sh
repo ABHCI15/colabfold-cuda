@@ -22,7 +22,7 @@ make_sandbox() {
         "$root/cpp/rfd4p/featurise/superpose-probe.cpp" \
         "$root/cpp/rfd4p/src/assign.h" "$root/cpp/rfd4p/src/superpose.h" \
         "$root/cpp/rfd4p/src/schedule.h" "$root/cpp/rfd4p/src/metrics_tags.h"
-  # Redirect marker/log to the temp sandbox so we never touch /tmp/localfold-cuda-build*.
+  # Redirect the old marker to the temp sandbox so we never touch /tmp/localfold-cuda-build.
   sed "s|/tmp/localfold-cuda-build|$root/build-marker|g" "$TMP/clean_build.sh" > "$root/build.sh"
   chmod +x "$root/build.sh"
 }
@@ -238,7 +238,7 @@ chmod +x "$SB3/bin/mv"
 : > "$SB3/bin/nvcc.log"
 rc=0
 PATH="$SB3/bin:/usr/bin:/bin" timeout 10 bash "$SB3/build.sh" --archs=90a af3 >/dev/null 2>&1 || rc=$?
-if [ "$rc" != 1 ] || ! grep -q 'FAILED af3: no featuriser object' "$SB3/build-marker.log" ||
+if [ "$rc" != 1 ] || ! grep -q 'FAILED af3: no featuriser object' "$SB3/build.log" ||
    grep -q 'cf-af3.building' "$SB3/bin/nvcc.log"; then
   echo "FAIL: expected a prompt link failure on a missing host stamp (exit $rc)" >&2
   exit 1
