@@ -45,6 +45,9 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t c) {
 __device__ __forceinline__ void fence_barrier_init() {
   asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 }
+__device__ __forceinline__ void sync_wg(int wg) {
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+}
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
   asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n"
                :: "r"(smem_u32(b)), "r"(bytes) : "memory");
@@ -975,7 +978,7 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
               hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    __syncthreads();
+    sync_wg(wg);
     if (wiw == 0 && lane == 0) {
       tma_store_2d(&p.tmOut, sOut, n0, m0 + wg * 64);
       asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -996,7 +999,7 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
               hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    __syncthreads();
+    sync_wg(wg);
     if (wiw == 0 && lane == 0) {
       tma_store_2d(&p.tmOut, sOut, n0, m0 + wg * 64);
       asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -1320,7 +1323,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  __syncthreads();
+  sync_wg(wg);
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
@@ -1571,7 +1574,7 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  __syncthreads();
+  sync_wg(wg);
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
@@ -2307,7 +2310,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    __syncthreads();
+    sync_wg(wg);
     if (wiw == 0 && lane == 0) {
       tma_store_2d(&p.tmOut64, sOutBase, n0 + wg * 64, m0);
       tma_store_2d(&p.tmOut64, sOutBase + 8192, n0 + wg * 64, m0 + 64);
@@ -2475,7 +2478,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  __syncthreads();
+  sync_wg(wg);
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {

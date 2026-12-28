@@ -1501,7 +1501,7 @@ upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p) {
     }
   }
   fence_proxy_async();
-  __syncthreads();
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
