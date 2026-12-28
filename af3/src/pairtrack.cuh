@@ -4624,7 +4624,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
   if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
-    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out", "grid.sp.meta" });
+    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
   }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
