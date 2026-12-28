@@ -984,6 +984,9 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | AF2, two faults | found by ramithuh (R); fixed by CODEX | ColabFold, 8-bit | RTX 50: after an overflow, the grid attention's layer norm stayed in the wrong scale. Extra MSA attention: rows past the end no longer raise the overflow flag, and an infinity after the division does. |
 | Servers and failed jobs, from #1000 | kierandidi; adapted by CODEX | all ports | `--recycles`, `--samples` and `--steps` given to a server hold for a job that sets none or asks for the defaults. A job that fails ends its graph capture and leaves nothing behind for the next one. Malformed weight files are refused by name. |
 | cpp #354, #355 | g-rexceltech; CubeJerry (CUBE) | RFdiffusion, featuriser | One valence table for both. RFdiffusion writes its structures 30–42 times faster by the author's count, same bytes. |
+| #1008 `LF_GRAD_TC5_OPT`, on | an0308x (AKSHAY); test CODEX | B200, training only, pair attention from 256 tokens | The TMA kernel of the training forward. The softmax is scaled to its largest score plus 8, so no weight passes 1 and large values cannot overflow. AF3 pairformer block, forward + replay + backward, in ms: 4.5 → 4.3 at 256 tokens, 9.3 → 8.9 at 384, 16.5 → 15.9 at 512, 40.8 → 39.0 at 768. |
+| Fitted attention's Gram matrix | Darle19 (QUILL), KITE | L40S-class Ada, OpenBind-0 `--no-fp8 --approx` | One lane zeroed a value another could still have to read. That half is no longer written; nothing reads it. |
+| `--save-distogram` streamed | CODEX | AlphaFold 3 family, every card | The map goes to disk in slabs: up to 4 GiB less host memory at 4,096 tokens, same softmax. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
