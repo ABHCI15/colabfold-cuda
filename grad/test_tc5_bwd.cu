@@ -4,8 +4,6 @@
 // and narrowed into it) - every output compared, the two timed interleaved. B200 only (a binary with sm_100a code):
 //
 //   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_bwd.cu -o test-tc5-bwd -lcublas -lcublasLt -lcurand -ldl && ./test-tc5-bwd [nodb]
-#include "../af3/src/common.cuh"
-#include "../af3/src/flash.cuh"         // (with its flash_tc5.cuh: tc5a, bwdTc's helpers, as train_of3.cu has them)
 #include "ops.cuh"
 #include <algorithm>
 #include <curand.h>
@@ -101,7 +99,7 @@ static int variants(curandGenerator_t gen) {
 int main(int argc, char** argv) {
   const bool noDb = argc > 1 && !strcmp(argv[1], "nodb");   // (nodb: no bias gradient - the atomics' share)
   grad::init();
-  if (!tc5a::ready()) { printf("this device or binary has no tcgen05 (sm_100a): SKIP\n"); return 0; }
+  if (!flash::tc5::ready()) { printf("this device or binary has no tcgen05 (sm_100a): SKIP\n"); return 0; }
   curandGenerator_t gen; curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT); curandSetPseudoRandomGeneratorSeed(gen, 11);
   struct Case { int n; float sd; bool holes, deadRow; };
   int fails = 0;
