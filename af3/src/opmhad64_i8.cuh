@@ -377,6 +377,11 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
 
 #ifndef LF_OPM_HAD64_STANDALONE
 
+#if LF_OPM_HAD64_I8
+// Private across the output projection. Keep this outside the shared "opm." family.
+constexpr const char* workKey = "opm8.work";
+#endif
+
 struct Plan {
   bool active = false;
   int n = 0, O = 0, S = 0, Sp = 0, M = 0, Mp = 0, NpadL = 0;
@@ -386,6 +391,9 @@ struct Plan {
   float*  SR = nullptr;
   int32_t* Pi32 = nullptr;
   unsigned* ovf = nullptr;
+#if LF_OPM_HAD64_I8
+  int tileRow0 = -OPM_BISUB;  // first token row of the current Pi32 tile, local to this contraction
+#endif
 };
 
 inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, int qhi, bool isSharded) {
@@ -408,7 +416,7 @@ inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, 
   // One private allocation: a failed optional request must leave the ordinary GEMM viable.
   // Both quantizers finish on STREAM before the first GEMM overwrites the temporary H/U.
   // M is a multiple of 32 and Sp of 64, so all views are at least 128-byte aligned.
-  constexpr const char* key = "opm8.work";
+  constexpr const char* key = workKey;
   const size_t qBytes = ((size_t)NpadL + Mp) * Sp;
   const size_t scBytes = ((size_t)NpadL + Mp) * sizeof(float);
   const size_t hBytes = Sp > 1024 ? (size_t)M * Sp * sizeof(half) : 0;
@@ -461,11 +469,27 @@ inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, 
 #endif
 }
 
-inline void runChunk(const Plan& p, int i0, int bi, float down, half* P) {
+inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
 #if LF_OPM_HAD64_I8
   const int32_t ia = 1, ib = 0;
   const int nSub = OPM_BISUB * p.O; // 1024
-  for (int j0 = 0; j0 < bi; j0 += OPM_BISUB) {
+  auto rescale = [&](int j0, int sub, int skip) {
+    opmRescaleI32ToHalfK<<<(unsigned)(sub * p.O), 256, 0, STREAM>>>(
+        p.Pi32 + (size_t)skip * p.O * p.Mp, p.SL + (i0 + j0) * p.O, p.SR,
+        P + (size_t)j0 * p.O * p.M, sub * p.O, p.M, p.Mp, down, p.ovf);
+  };
+  // The previous GEMM computed all 32 rows, even where its output chunk
+  // ended early. Output projection reads P and leaves Pi32 intact. Consume
+  // the overlap before the next GEMM on STREAM, only if it saves a whole
+  // GEMM and thus pays for the prefix rescale without adding a launch.
+  const int overlap = p.tileRow0 + OPM_BISUB - i0;
+  const int needed = (bi - 1) % OPM_BISUB + 1;
+  int j0 = 0;
+  if (overlap >= needed && overlap < OPM_BISUB) {
+    j0 = std::min(bi, overlap);
+    rescale(0, j0, OPM_BISUB - overlap);
+  }
+  for (; j0 < bi; j0 += OPM_BISUB) {
     const int sub = std::min(OPM_BISUB, bi - j0);
     const int rOff = (i0 + j0) * p.O;
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, p.Mp, nSub, p.Sp, &ia,
@@ -473,9 +497,8 @@ inline void runChunk(const Plan& p, int i0, int bi, float down, half* P) {
                     p.Lq + (size_t)rOff * (size_t)p.Sp, CUDA_R_8I, p.Sp,
                     &ib, p.Pi32, CUDA_R_32I, p.Mp,
                     CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    opmRescaleI32ToHalfK<<<(unsigned)(sub * p.O), 256, 0, STREAM>>>(
-        p.Pi32, p.SL + rOff, p.SR, P + (size_t)j0 * (size_t)p.O * (size_t)p.M,
-        sub * p.O, p.M, p.Mp, down, p.ovf);
+    p.tileRow0 = i0 + j0;
+    rescale(j0, sub, 0);
   }
 #else
   (void)p; (void)i0; (void)bi; (void)down; (void)P;

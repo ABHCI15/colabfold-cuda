@@ -5165,7 +5165,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     releaseScratch({ "trunk.zBack" });
   });
   memReport("  trunk: MSA stack");
-  if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
+  if (tight) releaseScratch({ "msaatt.", "opm.",
+#if LF_OPM_HAD64_I8
+                              opmhad64_i8::workKey,
+#endif
+                              "gopm.", "trunk.zBeforeMsa", "trib." });
   onSeam("z_after_msa", t.pair, pairs * t.C);
   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;

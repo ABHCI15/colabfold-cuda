@@ -1313,6 +1313,14 @@ static int foldMain(int argc, char** argv) {
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
+#if LF_OPM_HAD64_I8
+    // The graph is gone and no later stage needs the INT8 contraction.
+    // If the MSA was shallow the private buffer can still be resident.
+    if (LEVERS.erase(opmhad64_i8::workKey)) {
+      SCRATCH_ASKED.erase(opmhad64_i8::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ opmhad64_i8::workKey });
+    }
+#endif
     if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave, rank 0 folds on alone
       mg::SPLIT = nullptr;
       mg::barrier();
