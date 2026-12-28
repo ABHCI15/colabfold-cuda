@@ -219,6 +219,10 @@ MG_DEVI void mgMmaOLH(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uin
 }
 #endif
 
+#ifndef LF_FLASH90_GATED_LUT
+#define LF_FLASH90_GATED_LUT 1
+#endif
+
 template <int QT, int LAST, bool E8>
 struct MedGatedLay {
   static_assert(QT >= 5 && QT <= 8);
@@ -251,7 +255,9 @@ struct MedGatedLay {
   static constexpr int O_ONES = (RB_P > RB_S) ? RB_P : RB_S;
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_BARS = O_QGS + QSLOTS * QGB;
-  static constexpr int BYTES = O_BARS + 256;
+  static constexpr bool HAS_GATE_LUT = (LF_FLASH90_GATED_LUT != 0) && E8 && (O_BARS + 256 + 1024 <= 232448);
+  static constexpr int O_GLUT = O_BARS + 256;
+  static constexpr int BYTES = O_BARS + 256 + (HAS_GATE_LUT ? 1024 : 0);
   static_assert(NST_P >= 3 && (!HAS_SOLO || NST_S >= 3), "medGated32K stage count");
   static_assert(O_ONES < (1 << 18), "medGated32K O_ONES must fit 14-bit WGMMA LDO");
   static_assert((O_BIAS_P & 1023) == 0 && (O_BIAS_S & 1023) == 0 && (BIAS_PLANE & 1023) == 0, "bias alignment");
@@ -338,6 +344,17 @@ medGated32K(const __grid_constant__ MedGatedP p) {
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   if (tid < 512) reinterpret_cast<uint32_t*>(smem + L::O_ONES)[tid] = 0x3C003C00u;
+  if constexpr (L::HAS_GATE_LUT) {
+    if (tid < 256) {
+      const uint16_t u16 = (uint16_t)tid;
+      uint32_t h2;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(u16));
+      const float fv = __low2float(mgAsH2(h2));
+      float th;
+      asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * fv));
+      reinterpret_cast<float*>(smem + L::O_GLUT)[tid] = fmaf(0.5f, th, 0.5f);
+    }
+  }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
@@ -823,14 +840,22 @@ medGated32K(const __grid_constant__ MedGatedP p) {
         const size_t dst = (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + (size_t)h * MG_D;
         auto evalGate = [&](int et) -> float2 {
           if constexpr (E8) {
-            const uint16_t u16 = (uint16_t)(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
-            uint32_t h2;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(u16));
-            const float2 fv = __half22float2(mgAsH2(h2));
-            float th0, th1;
-            asm("tanh.approx.f32 %0, %1;\n" : "=f"(th0) : "f"(0.03125f * fv.x));
-            asm("tanh.approx.f32 %0, %1;\n" : "=f"(th1) : "f"(0.03125f * fv.y));
-            return make_float2(fmaf(0.5f, th0, 0.5f), fmaf(0.5f, th1, 0.5f));
+            if constexpr (L::HAS_GATE_LUT) {
+              const uint32_t g32 = ga[et];
+              const uint32_t b0 = (side ? (g32 >> 16) : g32) & 0xFFu;
+              const uint32_t b1 = (side ? (g32 >> 24) : (g32 >> 8)) & 0xFFu;
+              const float* lut = reinterpret_cast<const float*>(smem + L::O_GLUT);
+              return make_float2(lut[b0], lut[b1]);
+            } else {
+              const uint16_t u16 = (uint16_t)(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
+              uint32_t h2;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(u16));
+              const float2 fv = __half22float2(mgAsH2(h2));
+              float th0, th1;
+              asm("tanh.approx.f32 %0, %1;\n" : "=f"(th0) : "f"(0.03125f * fv.x));
+              asm("tanh.approx.f32 %0, %1;\n" : "=f"(th1) : "f"(0.03125f * fv.y));
+              return make_float2(fmaf(0.5f, th0, 0.5f), fmaf(0.5f, th1, 0.5f));
+            }
           } else {
             const float2 fv = __half22float2(mgAsH2(side ? gb[et] : ga[et]));
             float th0, th1;
