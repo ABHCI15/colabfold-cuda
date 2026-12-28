@@ -1316,12 +1316,43 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
   }
   }
+  // A fused PAE writes its three maps directly. Plan before the room check so a PDE-free fold
+  // need not hold or evict anything for the fallback's projection buffers. Keep them for any
+  // dialect that may need extra TM terms until its actual chains are known below.
+  static const bool confOptOn = true;
+  const int NB = 64;
+  const int paeSm90Sms = p16 && CONF_HALF && hopperKernels() ? gemm16Sms() : 0;
+  const bool canPaeBase = confOptOn && paeSm90Sms > 0 && lfmath::allowApprox() && C == 128 && NB == 64 &&
+                          !hasW(P + ".paeLogitsBias") && lenW(P + ".paeLogits") == (size_t)C * NB;
+  const bool canPaeFused = canPaeBase &&
+                           hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
+                           !hasW(P + ".paeInterLogits");
+#if LF_PAE_INTER90 && !LF_PAIR_FP16
+  const bool canPaeInterFused = canPaeBase && gout90::tu_paeInter90Ready() &&
+                                !hasW(P + ".paeLogitsLnScale") && !hasW(P + ".paeLogitsLnOffset") &&
+                                hasW(P + ".paeInterLogits") && !hasW(P + ".paeInterLogitsBias") &&
+                                lenW(P + ".paeInterLogits") == (size_t)C * NB;
+#else
+  const bool canPaeInterFused = false;
+#endif
+  const bool fusedOnly = !needPde && (canPaeFused || canPaeInterFused) &&
+                         !M.flag("trunk.dialect.chaiConfidence") && !M.flag("trunk.dialect.rnaPtm");
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
   // (and where the pair is not short of room but the heads' whole forms do not fit beside the stack's scratch: Mol-1's
   // 448-wide blocks hold 19 GB of it at 1,033 tokens, and the heads' LayerNorm was 1.9 GB short on a 40 GB A100. The
   // heads' own go back at the end then, or the next sample's blocks meet them)
   const bool headsTight = !shortPair(pairs, C) && [&] {
+    if (fusedOnly) {
+      size_t missing = 0;
+      for (auto name : {"conf.pae", "conf.tmTerm", "conf.tmChain"}) {
+        auto it = SCRATCH.find(name);
+        if (it == SCRATCH.end() || !it->second.first || it->second.second < pairs * sizeof(float)) ++missing;
+      }
+      if (!missing) return false;
+      size_t f, tt; deviceMemInfo(&f, &tt);
+      return f < pairs * (missing + 2) * sizeof(float) + spareKept(tt, 20);
+    }
     auto ln = SCRATCH.find("conf.ln");
     if (ln != SCRATCH.end() && ln->second.first) return false;     // (held from the sample before: they fitted)
     size_t f, tt; deviceMemInfo(&f, &tt);
@@ -1340,10 +1371,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }
   }
   memReport("confidence: blocks done");
-  // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
-  static const bool confOptOn = true;
+  // The 64 error bins go up to 31 A, with a final step past the second-to-last.
   // (helixfold3's top edge is 32 A: colabfold-jax HELIXFOLD3_SETTINGS heads.confidence.max_error_bin)
-  const int NB = 64; double step = (M.has(P + ".maxErrorBin") ? M.meta(P + ".maxErrorBin") : 31.0) / (NB - 2);
+  double step = (M.has(P + ".maxErrorBin") ? M.meta(P + ".maxErrorBin") : 31.0) / (NB - 2);
   float dCentresBuf[128];
   for (int b = 0; b < NB - 1; ++b) dCentresBuf[b] = (float)(b * step + step / 2);
   dCentresBuf[NB - 1] = (float)(dCentresBuf[NB - 2] + step);
@@ -1408,10 +1438,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
   size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
-  float* ln = scratch<float>("conf.ln", rowsPer * C);
-  // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
-  // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
-  float* logits = scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB);
+  float* ln = fusedOnly ? nullptr : scratch<float>("conf.ln", rowsPer * C);
+  // Chunked projections reuse one chunk of logits. The fused kernel never materialises them.
+  float* logits = fusedOnly ? nullptr : scratch<float>("conf.logits", rowsPer * NB);
   ConfidenceOut out;
   // Only callers such as oracle comparisons and the sharded gather read PDE.
   float* pde = needPde ? scratch<float>("conf.pde", pairs) : nullptr;
@@ -1425,8 +1454,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   };
   // boltz2 splits each pair head into an intra-chain and an inter-chain projection
   const int* asymDev = Idev("batch.asymId");
-  float* interLogits = hasW(P + ".interHalfDistanceLogits") || hasW(P + ".paeInterLogits")
-    ? scratch<float>("conf.interLogits", (chunked ? rowsPer : pairs) * NB) : nullptr;
+  float* interLogits = !fusedOnly && (hasW(P + ".interHalfDistanceLogits") || hasW(P + ".paeInterLogits"))
+    ? scratch<float>("conf.interLogits", rowsPer * NB) : nullptr;
   auto project = [&](const float* x, const std::string& w, const std::string& inter) {
     linear<float, float>(x, logits, pairs, C, NB, P + "." + w);
     if (hasW(P + "." + w + "Bias")) addVectorK<<<blocks(pairs * NB), 256, 0, STREAM>>>(logits, W(P + "." + w + "Bias"), pairs, NB);
@@ -1502,36 +1531,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
     }
-    static const int paeFusedEnv = 1;
-    static const int paeSm90Sms = [] {
-      int dev = 0, maj = 0, sms = 0;
-      CK(cudaGetDevice(&dev));
-      CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
-      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-      return maj == 9 && hopperKernels() ? sms : 0;      // (the kernel is in a Hopper card's own build alone)
-    }();
-    const bool usePaeBase = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
-                            lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers && !tmRna &&
-                            !hasW(P + ".paeLogitsBias") &&
-                            lenW(P + ".paeLogits") == (size_t)C * NB;   // (another length: linear's own check names it)
-    const bool usePaeFused = usePaeBase &&
-                             hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
-                             !hasW(P + ".paeInterLogits");
-#if LF_PAE_INTER90 && !LF_PAIR_FP16
-    const bool usePaeInterFused = usePaeBase && gout90::tu_paeInter90Ready() &&
-                                  !hasW(P + ".paeLogitsLnScale") && !hasW(P + ".paeLogitsLnOffset") &&
-                                  hasW(P + ".paeInterLogits") && !hasW(P + ".paeInterLogitsBias") &&
-                                  lenW(P + ".paeInterLogits") == (size_t)C * NB;
-#else
-    const bool usePaeInterFused = false;
-#endif
-    if (usePaeFused) {
+    if (canPaeFused && !tmOthers && !tmRna) {
       gout90::tu_launchPaeFused90(pair, ptc::kMajor(Wh(P + ".paeLogits"), 128, 64),
                                   W(P + ".paeLogitsLnScale"), W(P + ".paeLogitsLnOffset"), pairMask,
                                   dCentres, dPerBin, ct.chainOf, ct.tables,
                                   pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
 #if LF_PAE_INTER90 && !LF_PAIR_FP16
-    } else if (usePaeInterFused) {
+    } else if (canPaeInterFused && !tmOthers && !tmRna) {
       gout90::tu_launchPaeInterFused90(pair, Wbf(P + ".paeLogits"), Wbf(P + ".paeInterLogits"), pairMask,
                                        dCentres, dPerBin, asymDev, ct.chainOf, ct.tables,
                                        pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
