@@ -57,10 +57,21 @@ template <class T2> __device__ __forceinline__ void t2St(T2* p, float x, float y
     *reinterpret_cast<half2*>(p) = __floats2half2_rn(x, y);
   }
 }
+#ifndef LF_SM12_MX8_UNIT_MMA
+#define LF_SM12_MX8_UNIT_MMA 1
+#endif
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+  asm volatile("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
+               "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, s, {0,0}, s, {0,0};\n}"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // Non-volatile mma8hZ allows overlapping ldsm4(fb1) with ks=0 MMAs; volatile mma8hC pins the per-n2 boundary
 // so ptxas cannot hoard t16 across unrolled n2 iterations and spill.

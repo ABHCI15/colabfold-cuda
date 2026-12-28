@@ -33,17 +33,35 @@ __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#ifndef LF_SM12_MX8_UNIT_MMA
+#define LF_SM12_MX8_UNIT_MMA 1
+#endif
 __device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+  asm("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
+      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, s, {0,0}, s, {0,0};\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t* a, uint32_t b0, uint32_t b1) {
   float d[2];
+#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+  asm("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
+      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000}, s, {0,0}, s, {0,0};\n}\n"
+      : "+f"(d0), "=f"(d[0]), "+f"(d2), "=f"(d[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000};\n"
                : "+f"(d0), "=f"(d[0]), "+f"(d2), "=f"(d[1])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
   asm volatile("" :: "f"(d[0]), "f"(d[1]));
 }
 __device__ __forceinline__ uint32_t ex2h2(uint32_t u) {
@@ -150,6 +168,79 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
     cpWait<0>(); __syncthreads();
     if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
     const uint8_t* Ks = Kst(st); const uint8_t* Vs = Vst(st); const half* Bs = Bst(st);
+#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      uint32_t sh[BK / 8][2];
+      const int qr = warp * 16 * MT + mt * 16 + bRowL;
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; nt += 2) {
+        uint32_t r4[4];
+        ldsm4(r4, Bs + qr * BK + bSwz(bRowL, nt + bCAdd));
+        sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
+      }
+      if (tile == tiles - 1) {
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; ++nt) {
+          const int jg = tile * BK + nt * 8 + tig * 2;
+          if (jg >= n) { sh[nt][0] = (sh[nt][0] & 0xFFFF0000u) | 0xFC00u; sh[nt][1] = (sh[nt][1] & 0xFFFF0000u) | 0xFC00u; }
+          if (jg + 1 >= n) { sh[nt][0] = (sh[nt][0] & 0xFFFFu) | 0xFC000000u; sh[nt][1] = (sh[nt][1] & 0xFFFFu) | 0xFC000000u; }
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; nt += 2) {
+        uint32_t kb[4];
+        const int qm = lane >> 3, key = nt * 8 + (qm >> 1) * 8 + (lane & 7);
+        ldsm4(kb, Ks + kOff(key, qm & 1));
+        mma8h(sh[nt], qa[mt], kb[0], kb[1]); mma8h(sh[nt + 1], qa[mt], kb[2], kb[3]);
+      }
+      __half2 x0 = *reinterpret_cast<__half2*>(&sh[0][0]), x1 = *reinterpret_cast<__half2*>(&sh[0][1]);
+#pragma unroll
+      for (int nt = 1; nt < BK / 8; ++nt) { x0 = __hmax2(x0, *reinterpret_cast<__half2*>(&sh[nt][0])); x1 = __hmax2(x1, *reinterpret_cast<__half2*>(&sh[nt][1])); }
+      __half2 hn0, hn1;
+      bool full = true;
+      if constexpr (SPEC) {
+        const bool over = fmaxf(__low2float(x0), __high2float(x0)) > mx[mt][0] + 0.5f || fmaxf(__low2float(x1), __high2float(x1)) > mx[mt][1] + 0.5f;
+        full = __any_sync(~0u, over);
+        if (!full) { hn0 = __float2half2_rn(mx[mt][0] - 8.f); hn1 = __float2half2_rn(mx[mt][1] - 8.f); }
+      }
+      if (full) {
+        float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
+        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        const float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0))), n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
+        const float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
+        mx[mt][0] = n0; mx[mt][1] = n1;
+#pragma unroll
+        for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+        lsum[mt][0] *= c0; lsum[mt][1] *= c1;
+        hn0 = __float2half2_rn(n0 - 8.f); hn1 = __float2half2_rn(n1 - 8.f);
+      }
+      uint32_t pa[BK / 32][4];
+      auto e = [&](int nt, int hr) {
+        __half2 d = __hsub2(*reinterpret_cast<__half2*>(&sh[nt][hr]), hr ? hn1 : hn0);
+        return e4m3x2(ex2h2(*reinterpret_cast<uint32_t*>(&d)));
+      };
+#pragma unroll
+      for (int t = 0; t < BK / 32; ++t) {
+        pa[t][0] = e(4 * t, 0) | (e(4 * t + 1, 0) << 16);
+        pa[t][1] = e(4 * t, 1) | (e(4 * t + 1, 1) << 16);
+        pa[t][2] = e(4 * t + 2, 0) | (e(4 * t + 3, 0) << 16);
+        pa[t][3] = e(4 * t + 2, 1) | (e(4 * t + 3, 1) << 16);
+      }
+#pragma unroll
+      for (int t = 0; t < BK / 32; ++t) {
+        mma8f_lsum(lsum[mt][0], lsum[mt][1], pa[t], 0x38383838u, 0x38383838u);
+#pragma unroll
+        for (int et = 0; et < D / 8; et += 2) {
+          uint32_t vb[4];
+          const int qm = lane >> 3, dim = et * 8 + (qm >> 1) * 8 + (lane & 7);
+          ldsm4(vb, Vs + vOff(dim, t * 2 + (qm & 1)));
+          mma8f(o[mt][et], pa[t], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[t], vb[2], vb[3]);
+        }
+      }
+    }
+#else
     uint32_t sh[MT][BK / 8][2];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -237,6 +328,7 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
         for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], paAll[t][mt], vb[0], vb[1]); mma8f(o[mt][et + 1], paAll[t][mt], vb[2], vb[3]); }
       }
     }
+#endif
   }
   __syncthreads();
   if (!live) return;

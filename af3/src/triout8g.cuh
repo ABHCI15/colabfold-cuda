@@ -136,7 +136,7 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) triOutG8K(const __nv_bfloat
         for (int e = 0; e < 2; ++e) {
           uint32_t f[4];
           ldB8(f, Wg, q * 32 + e * 16, ks, lane);
-          mma8f(gl[2 * e], la[ks], f[0], f[1]); mma8f(gl[2 * e + 1], la[ks], f[2], f[3]);
+          mma8fLegacy(gl[2 * e], la[ks], f[0], f[1]); mma8fLegacy(gl[2 * e + 1], la[ks], f[2], f[3]);
         }
       uint32_t gw[4];                                          // column pair: row g low, row g + 8 high
 #pragma unroll
