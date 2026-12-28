@@ -32,6 +32,17 @@ int main() {
     }
   }
 
+  // At 2^53 the spacing of doubles is 2. The offset w/2 rounds away,
+  // and centres 17 through 47 all round to the same interior double.
+  {
+    const double lo = 9007199254740992.0;
+    const int k = of3::nearestBin(lo + 2, lo, lo + 4, 64);
+    if (k != 17) {
+      std::fprintf(stderr, "FAIL nearestBin collapsed centres got %d, expected 17\n", k);
+      ++failures;
+    }
+  }
+
   // 2. Two protein tokens (N, CA, C, CB each). Token 0 is finite; token 1 has NaN/Inf on CB (rep) or CA.
   //    distogramLoss, pdeLoss, paeLoss, and plddtLoss must exclude non-finite atoms and emit zero gradients for them.
   {
