@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(256)
 packW2_1PK(const half* __restrict__ W2, uint8_t* __restrict__ W2_8, uint32_t* __restrict__ sfW2,
            int I, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
-  static_assert((C % 128) == 0, "1P W2 packer supports 128-multiple C (384)");
+  static_assert((C % 128) == 0, "1P W2 packer supports 128-multiple C (256, 384)");
   constexpr int W2_TILE_N = 128, W2_NTILES = C / W2_TILE_N, W2_WN = 64, NP = 4;
   const int nch = I / 64;
   const int total = nch * W2_NTILES * 2 * NP * 8;
@@ -246,6 +246,9 @@ struct Cfg1P {
   static_assert((C % 128) == 0 && (BM % (WM_W * 16)) == 0 && (BM % NW) == 0, "tile divisibility");
   static_assert((size_t)NW * 16 * 32 * 4 <= OFF_BAR, "epilogue staging fits in SMEM");
 };
+#if LF_MXFP8_WIDE256_SM12
+static_assert(Cfg1P<256,  64, 4, 3>::SMEM == SMEM_1P_256, "SMEM_1P_256 mismatch");
+#endif
 static_assert(Cfg1P<384,  64, 4, 3>::SMEM == SMEM_1P_384, "SMEM_1P_384 mismatch");
 
 template <int C, int BM, int WM_W, int NST, int MINB>
@@ -479,39 +482,73 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) sA[mt] = (uint32_t)sSfX[kc * BM + rA_sf + mt * 16];
 
-      const uint32_t sa0 = sw1.x, sa1 = sw1.x >> 16, sa2 = sw1.y, sa3 = sw1.y >> 16;
-      const uint32_t sb0 = sw1.z, sb1 = sw1.z >> 16, sb2 = sw1.w, sb3 = sw1.w >> 16;
+      if constexpr (MINB > 1) {
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+          uint32_t aReg[MT][4];
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[mt], xT + offA(mt, kk));
+          uint32_t b[4];
+          ldsm4(b, wT + offB(wn * 64 + 0, kk));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            if (kk == 0) { mx8<0>(ha[mt][0], aReg[mt], b[0], b[1], sA[mt], sw1.x); mx8<0>(ha[mt][1], aReg[mt], b[2], b[3], sA[mt], sw1.x >> 16); }
+            else         { mx8<1>(ha[mt][0], aReg[mt], b[0], b[1], sA[mt], sw1.x); mx8<1>(ha[mt][1], aReg[mt], b[2], b[3], sA[mt], sw1.x >> 16); }
+          }
+          ldsm4(b, wT + offB(wn * 64 + 16, kk));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            if (kk == 0) { mx8<0>(ha[mt][2], aReg[mt], b[0], b[1], sA[mt], sw1.y); mx8<0>(ha[mt][3], aReg[mt], b[2], b[3], sA[mt], sw1.y >> 16); }
+            else         { mx8<1>(ha[mt][2], aReg[mt], b[0], b[1], sA[mt], sw1.y); mx8<1>(ha[mt][3], aReg[mt], b[2], b[3], sA[mt], sw1.y >> 16); }
+          }
+          ldsm4(b, wT + offB(wn * 64 + 32, kk));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            if (kk == 0) { mx8<0>(hb[mt][0], aReg[mt], b[0], b[1], sA[mt], sw1.z); mx8<0>(hb[mt][1], aReg[mt], b[2], b[3], sA[mt], sw1.z >> 16); }
+            else         { mx8<1>(hb[mt][0], aReg[mt], b[0], b[1], sA[mt], sw1.z); mx8<1>(hb[mt][1], aReg[mt], b[2], b[3], sA[mt], sw1.z >> 16); }
+          }
+          ldsm4(b, wT + offB(wn * 64 + 48, kk));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            if (kk == 0) { mx8<0>(hb[mt][2], aReg[mt], b[0], b[1], sA[mt], sw1.w); mx8<0>(hb[mt][3], aReg[mt], b[2], b[3], sA[mt], sw1.w >> 16); }
+            else         { mx8<1>(hb[mt][2], aReg[mt], b[0], b[1], sA[mt], sw1.w); mx8<1>(hb[mt][3], aReg[mt], b[2], b[3], sA[mt], sw1.w >> 16); }
+          }
+        }
+      } else {
+        const uint32_t sa0 = sw1.x, sa1 = sw1.x >> 16, sa2 = sw1.y, sa3 = sw1.y >> 16;
+        const uint32_t sb0 = sw1.z, sb1 = sw1.z >> 16, sb2 = sw1.w, sb3 = sw1.w >> 16;
 
 #pragma unroll
-      for (int kk = 0; kk < 2; ++kk) {
-        uint32_t aReg[MT][4];
+        for (int kk = 0; kk < 2; ++kk) {
+          uint32_t aReg[MT][4];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[mt], xT + offA(mt, kk));
-        uint32_t b0[4], b1[4], b2[4], b3[4];
-        ldsm4(b0, wT + offB(wn * 64 + 0,  kk));
-        ldsm4(b1, wT + offB(wn * 64 + 16, kk));
-        ldsm4(b2, wT + offB(wn * 64 + 32, kk));
-        ldsm4(b3, wT + offB(wn * 64 + 48, kk));
+          for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[mt], xT + offA(mt, kk));
+          uint32_t b0[4], b1[4], b2[4], b3[4];
+          ldsm4(b0, wT + offB(wn * 64 + 0,  kk));
+          ldsm4(b1, wT + offB(wn * 64 + 16, kk));
+          ldsm4(b2, wT + offB(wn * 64 + 32, kk));
+          ldsm4(b3, wT + offB(wn * 64 + 48, kk));
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          if (kk == 0) {
-            mx8<0>(ha[mt][0], aReg[mt], b0[0], b0[1], sA[mt], sa0);
-            mx8<0>(ha[mt][1], aReg[mt], b0[2], b0[3], sA[mt], sa1);
-            mx8<0>(ha[mt][2], aReg[mt], b1[0], b1[1], sA[mt], sa2);
-            mx8<0>(ha[mt][3], aReg[mt], b1[2], b1[3], sA[mt], sa3);
-            mx8<0>(hb[mt][0], aReg[mt], b2[0], b2[1], sA[mt], sb0);
-            mx8<0>(hb[mt][1], aReg[mt], b2[2], b2[3], sA[mt], sb1);
-            mx8<0>(hb[mt][2], aReg[mt], b3[0], b3[1], sA[mt], sb2);
-            mx8<0>(hb[mt][3], aReg[mt], b3[2], b3[3], sA[mt], sb3);
-          } else {
-            mx8<1>(ha[mt][0], aReg[mt], b0[0], b0[1], sA[mt], sa0);
-            mx8<1>(ha[mt][1], aReg[mt], b0[2], b0[3], sA[mt], sa1);
-            mx8<1>(ha[mt][2], aReg[mt], b1[0], b1[1], sA[mt], sa2);
-            mx8<1>(ha[mt][3], aReg[mt], b1[2], b1[3], sA[mt], sa3);
-            mx8<1>(hb[mt][0], aReg[mt], b2[0], b2[1], sA[mt], sb0);
-            mx8<1>(hb[mt][1], aReg[mt], b2[2], b2[3], sA[mt], sb1);
-            mx8<1>(hb[mt][2], aReg[mt], b3[0], b3[1], sA[mt], sb2);
-            mx8<1>(hb[mt][3], aReg[mt], b3[2], b3[3], sA[mt], sb3);
+          for (int mt = 0; mt < MT; ++mt) {
+            if (kk == 0) {
+              mx8<0>(ha[mt][0], aReg[mt], b0[0], b0[1], sA[mt], sa0);
+              mx8<0>(ha[mt][1], aReg[mt], b0[2], b0[3], sA[mt], sa1);
+              mx8<0>(ha[mt][2], aReg[mt], b1[0], b1[1], sA[mt], sa2);
+              mx8<0>(ha[mt][3], aReg[mt], b1[2], b1[3], sA[mt], sa3);
+              mx8<0>(hb[mt][0], aReg[mt], b2[0], b2[1], sA[mt], sb0);
+              mx8<0>(hb[mt][1], aReg[mt], b2[2], b2[3], sA[mt], sb1);
+              mx8<0>(hb[mt][2], aReg[mt], b3[0], b3[1], sA[mt], sb2);
+              mx8<0>(hb[mt][3], aReg[mt], b3[2], b3[3], sA[mt], sb3);
+            } else {
+              mx8<1>(ha[mt][0], aReg[mt], b0[0], b0[1], sA[mt], sa0);
+              mx8<1>(ha[mt][1], aReg[mt], b0[2], b0[3], sA[mt], sa1);
+              mx8<1>(ha[mt][2], aReg[mt], b1[0], b1[1], sA[mt], sa2);
+              mx8<1>(ha[mt][3], aReg[mt], b1[2], b1[3], sA[mt], sa3);
+              mx8<1>(hb[mt][0], aReg[mt], b2[0], b2[1], sA[mt], sb0);
+              mx8<1>(hb[mt][1], aReg[mt], b2[2], b2[3], sA[mt], sb1);
+              mx8<1>(hb[mt][2], aReg[mt], b3[0], b3[1], sA[mt], sb2);
+              mx8<1>(hb[mt][3], aReg[mt], b3[2], b3[3], sA[mt], sb3);
+            }
           }
         }
       }
@@ -594,23 +631,44 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
       stepWaitPrefetch(s, ph);
       const uint32_t wT = sW_u + (uint32_t)(s * W_STG);
       const uint32_t* sf2Base = sfW2 + ((j * W2_NTILES + wt) * 2 + wn) * (W2_NP * 8) + g;
-      uint32_t sf2[W2_NP];
+      if constexpr (MINB > 1) {
 #pragma unroll
-      for (int p = 0; p < W2_NP; ++p) sf2[p] = __ldg(sf2Base + p * 8);
+        for (int p = 0; p < W2_NP; ++p) {
+          const uint32_t sf2p = __ldg(sf2Base + p * 8);
+          const int nt0 = wt * W2_N8 + 2 * p;
+          uint32_t b[4];
+          ldsm4(b, wT + offB(wn * W2_WN + p * 16, 0));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            mx8<0>(acc[mt][nt0],     hReg[0][mt], b[0], b[1], sH_sf[mt], sf2p);
+            mx8<0>(acc[mt][nt0 + 1], hReg[0][mt], b[2], b[3], sH_sf[mt], sf2p >> 16);
+          }
+          ldsm4(b, wT + offB(wn * W2_WN + p * 16, 1));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            mx8<1>(acc[mt][nt0],     hReg[1][mt], b[0], b[1], sH_sf[mt], sf2p);
+            mx8<1>(acc[mt][nt0 + 1], hReg[1][mt], b[2], b[3], sH_sf[mt], sf2p >> 16);
+          }
+        }
+      } else {
+        uint32_t sf2[W2_NP];
+#pragma unroll
+        for (int p = 0; p < W2_NP; ++p) sf2[p] = __ldg(sf2Base + p * 8);
 
 #pragma unroll
-      for (int p = 0; p < W2_NP; ++p) {
-        const uint32_t sfb0 = sf2[p], sfb1 = sf2[p] >> 16;
-        const int nt0 = wt * W2_N8 + 2 * p;
-        uint32_t b0[4], b1[4];
-        ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 0));
-        ldsm4(b1, wT + offB(wn * W2_WN + p * 16, 1));
+        for (int p = 0; p < W2_NP; ++p) {
+          const uint32_t sfb0 = sf2[p], sfb1 = sf2[p] >> 16;
+          const int nt0 = wt * W2_N8 + 2 * p;
+          uint32_t b0[4], b1[4];
+          ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 0));
+          ldsm4(b1, wT + offB(wn * W2_WN + p * 16, 1));
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          mx8<0>(acc[mt][nt0],     hReg[0][mt], b0[0], b0[1], sH_sf[mt], sfb0);
-          mx8<0>(acc[mt][nt0 + 1], hReg[0][mt], b0[2], b0[3], sH_sf[mt], sfb1);
-          mx8<1>(acc[mt][nt0],     hReg[1][mt], b1[0], b1[1], sH_sf[mt], sfb0);
-          mx8<1>(acc[mt][nt0 + 1], hReg[1][mt], b1[2], b1[3], sH_sf[mt], sfb1);
+          for (int mt = 0; mt < MT; ++mt) {
+            mx8<0>(acc[mt][nt0],     hReg[0][mt], b0[0], b0[1], sH_sf[mt], sfb0);
+            mx8<0>(acc[mt][nt0 + 1], hReg[0][mt], b0[2], b0[3], sH_sf[mt], sfb1);
+            mx8<1>(acc[mt][nt0],     hReg[1][mt], b1[0], b1[1], sH_sf[mt], sfb0);
+            mx8<1>(acc[mt][nt0 + 1], hReg[1][mt], b1[2], b1[3], sH_sf[mt], sfb1);
+          }
         }
       }
       stepRelease(s);
@@ -1255,15 +1313,26 @@ bool ready() {
     return false;
   }
   if (!lf_tu::tmaEncoder()) return false;
+#if LF_MXFP8_WIDE256_SM12
+  auto k1_256 = mx8Wide1PassK<256,  64, 4, 3, 2>;
+#endif
   auto k1_384 = mx8Wide1PassK<384,  64, 4, 3, 1>;
   auto k2_up  = mx8WideUpSwiglu12K<4>;
   auto k2_dn  = mx8WideDownRes12K<128, 4>;
-  if (cudaFuncGetAttributes(&a, k1_384) != cudaSuccess ||
+  if (
+#if LF_MXFP8_WIDE256_SM12
+      cudaFuncGetAttributes(&a, k1_256) != cudaSuccess ||
+#endif
+      cudaFuncGetAttributes(&a, k1_384) != cudaSuccess ||
       cudaFuncGetAttributes(&a, k2_up)  != cudaSuccess || cudaFuncGetAttributes(&a, k2_dn)  != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  if (cudaFuncSetAttribute(k1_384, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_384) != cudaSuccess ||
+  if (
+#if LF_MXFP8_WIDE256_SM12
+      cudaFuncSetAttribute(k1_256, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_256) != cudaSuccess ||
+#endif
+      cudaFuncSetAttribute(k1_384, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_384) != cudaSuccess ||
       cudaFuncSetAttribute(k2_up,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess ||
       cudaFuncSetAttribute(k2_dn,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess) {
     (void)cudaGetLastError();
@@ -1274,10 +1343,20 @@ bool ready() {
 
 void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,
             int C, int I, unsigned* ovf, cudaStream_t stream) {
+#if LF_MXFP8_WIDE256_SM12
+  if (C != 256 && C != 384) return;
+#else
   if (C != 384) return;
+#endif
   const size_t n1 = sf1Count1P(C, I);
   const size_t n2 = sf2Count1P(C, I);
   packW1_1PK<<<(unsigned)((n1 + 255) / 256), 256, 0, stream>>>(W1, w1_8, sf1, C, I, ovf);
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) {
+    packW2_1PK<256><<<(unsigned)((n2 + 255) / 256), 256, 0, stream>>>(W2, w2_8, sf2, I, ovf);
+    return;
+  }
+#endif
   packW2_1PK<384><<<(unsigned)((n2 + 255) / 256), 256, 0, stream>>>(W2, w2_8, sf2, I, ovf);
 }
 
@@ -1294,7 +1373,11 @@ void pack2P(const half* W1, const half* W2, uint8_t* w1_8, uint16_t* sf1, uint8_
 bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnOffset,
               const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
               size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream) {
+#if LF_MXFP8_WIDE256_SM12
+  if (rows == 0 || (C != 256 && C != 384) || I <= 0 || (I % 64) != 0) return false;
+#else
   if (rows == 0 || C != 384 || I <= 0 || (I % 64) != 0) return false;
+#endif
   CUtensorMap tmW1, tmW2;
   if (!encode2D_sw64(&tmW1, w1_8, C, 2 * I, 64u, 128u) ||
       !encode2D_sw64(&tmW2, w2_8, I, C, 64u, 128u))
@@ -1302,6 +1385,13 @@ bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnO
   const P16* xp = reinterpret_cast<const P16*>(x);
   P16* dp = reinterpret_cast<P16*>(dst);
   const unsigned grid = (unsigned)((rows + 63) / 64);
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) {
+    mx8Wide1PassK<256, 64, 4, 3, 2><<<grid, 256, SMEM_1P_256, stream>>>(
+        tmW1, tmW2, sf1, sf2, xp, dp, lnScale, lnOffset, rows, I, ovf);
+    return true;
+  }
+#endif
   mx8Wide1PassK<384, 64, 4, 3, 1><<<grid, 256, SMEM_1P_384, stream>>>(
       tmW1, tmW2, sf1, sf2, xp, dp, lnScale, lnOffset, rows, I, ovf);
   return true;
