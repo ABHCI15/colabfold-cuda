@@ -6463,7 +6463,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
 
 #ifndef LF_TOK_5S_B8_PRE
-#define LF_TOK_5S_B8_PRE 1
+#define LF_TOK_5S_B8_PRE 0
 #endif
   constexpr bool PRE_B8 = (LF_TOK_5S_B8_PRE != 0) && BIAS_E8;
   uint32_t bRaw[4];
