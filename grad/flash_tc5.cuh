@@ -368,7 +368,6 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
 #endif
 }
 
-#if LF_GRAD_TC5_OPT
 namespace tc5 {
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -400,18 +399,15 @@ inline bool makeMap3Bf(CUtensorMap& m, const void* p, std::array<uint64_t, 3> di
             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-inline bool makeMap2F32(CUtensorMap& m, const float* p, uint64_t d0, uint64_t d1, uint32_t b0, uint32_t b1) {
-  EncodeFn fn = tmaEncoder();
-  if (!fn) return false;
-  const cuuint64_t dims[2] = { d0, d1 }, strides[1] = { d0 * 4 };
-  const cuuint32_t box[2] = { b0, b1 }, es[2] = { 1, 1 };
-  return fn(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, const_cast<float*>(p), dims, strides, box, es,
-            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+constexpr uint32_t SW128 = 2, SW64 = 4;
+
+__device__ __forceinline__ void ld16nw(uint32_t addr, uint32_t* r) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
+                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]) : "r"(addr));
+#endif
 }
-
-constexpr uint32_t SW64 = 4;
-
 __device__ __forceinline__ void mmaTs(uint32_t d, uint32_t a, uint64_t b, uint32_t id, bool acc) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n\t}\n"
@@ -435,6 +431,20 @@ __device__ __forceinline__ void tma3(void* dst, const CUtensorMap* map, int c0, 
                :: "r"(sa(dst)), "l"((uint64_t)map), "r"(c0), "r"(c1), "r"(c2), "r"(sa(m)) : "memory");
 #endif
 }
+}  // namespace tc5
+
+#if LF_GRAD_TC5_OPT
+namespace tc5 {
+inline bool makeMap2F32(CUtensorMap& m, const float* p, uint64_t d0, uint64_t d1, uint32_t b0, uint32_t b1) {
+  EncodeFn fn = tmaEncoder();
+  if (!fn) return false;
+  const cuuint64_t dims[2] = { d0, d1 }, strides[1] = { d0 * 4 };
+  const cuuint32_t box[2] = { b0, b1 }, es[2] = { 1, 1 };
+  return fn(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, const_cast<float*>(p), dims, strides, box, es,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
 __device__ __forceinline__ void tma2(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* m) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
@@ -877,12 +887,7 @@ inline bool launchGridFwdTcTma(const Sdpa& a, const BiasTile& bt, const HSrc& qs
   return true;
 }
 #endif
-}  // namespace flash
-}  // namespace grad
 
-#if defined(LF_TC5A)
-namespace grad {
-namespace flash {
 // ---- bwdTc: the grid attention's backward on tcgen05 - bwdBf's short form (D 32, no clip, chain ids or fixed point; the
 // bias tile shared by the rows, any bias gradient a [h][q][k] one shared by the rows; Q and K multiples of 128). bwdBf was
 // L1-bound (76% of its throughput: the ldmatrix operands, dS through shared memory, the atomics) at 46% issue.
@@ -895,7 +900,7 @@ namespace flash {
 // gradients by red.f32 from the float ds (a warp's 32 keys one line). dV += P^T dO and dK += dS^T Q (dO, Q the MN-major B
 // operands - the same 64B-swizzled tiles S and dP read K-major), and every two tiles dQ = dS K (dS^T read MN-major: M the
 // two tiles' 128 queries, K the keys). The loads all asynchronous, four stages (TMA; the raw lse, log-sum, D_i by bulk
-// copies - blocking loads of them had starved the products). Needs af3's flash_tc5.cuh first (tc5a's helpers).
+// copies - blocking loads of them had starved the products). Self-contained on grad::flash::tc5 (no af3/ header required).
 // Warps: 0 the loads, 1 the products, 4-11 the softmax, 12-15 dQ's adds. (Measured: each MMA ~108 cycles here against ~45
 // alone - interference from the softmax's traffic on the SM. A two-CTAs-an-SM, single-buffered form with blocking per-query
 // loads ran 3.60 ms at 768 in isolation against this one's 3.78-3.84; it was not kept or timed in a training step.)
@@ -908,18 +913,20 @@ struct Lay {   // K, V [128][32] (64B rows); dS^T [2][128][64] (128B rows); a so
   static constexpr uint32_t K = 0, V = 8192, DS = 16384, QW = 49152, QWS = 32 * 16 + 32 * 8, ST = 57344, SQ = 0, SO = 4096,
                             SB = 8192, SR = 24576, STS = 25600, BAR = ST + NS * STS, BYTES = BAR + 256;
 };
-__host__ __device__ constexpr uint32_t idescBf(int M, int N) { return tc5a::idesc(M, N) | (1u << 7) | (1u << 10); }
+__host__ __device__ constexpr uint32_t idescBf(int M, int N) {
+  return (1u << 4) | (1u << 7) | (1u << 10) | ((uint32_t)(N >> 3) << 17) | ((uint32_t)(M >> 4) << 24);
+}
 constexpr uint32_t A_MN = 1u << 15, B_MN = 1u << 16;   // (the instruction descriptor's operand majors: MN-major)
 }
 __device__ __forceinline__ void bulk(void* dst, const void* src, uint32_t bytes, uint64_t* m) {   // a 1-d bulk copy
-#if LF_TC5A
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-               :: "r"(tc5a::sa(dst)), "l"(src), "r"(bytes), "r"(tc5a::sa(m)) : "memory");
+               :: "r"(tc5::sa(dst)), "l"(src), "r"(bytes), "r"(tc5::sa(m)) : "memory");
 #endif
 }
 __device__ __forceinline__ void red1(float* p, float x) { asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(x) : "memory"); }
 __device__ __forceinline__ void st8(uint32_t addr, const uint32_t* r) {
-#if LF_TC5A
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
                :: "r"(addr), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]) : "memory");
 #endif
@@ -930,8 +937,8 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
     const __grid_constant__ CUtensorMap mapB, Sdpa a, bool perH, const float* __restrict__ lse, const float* __restrict__ Di,
     float* __restrict__ dq, int lddq, DKV* __restrict__ dk, int lddk, DKV* __restrict__ dv, int lddv, bool accK, bool accV,
     uint16_t* __restrict__ dqo, int ldqo, unsigned* __restrict__ cnt) {
-#if LF_TC5A
-  using namespace tc5a;
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  using namespace tc5;
   constexpr int QT = tcb::QT, KB = tcb::KB, D = tcb::D; using L = tcb::Lay; using tcb::idescBf;
   // tensor memory: S^T [2], dP^T [2], dV, dK, dQ, P^T [2] (bf16 pairs)
   constexpr uint32_t CS = 0, CP = 128, CV = 256, CK = 288, CQ = 320, CT = 352;
@@ -952,11 +959,11 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
   }
   if (tid == 0) {
-    barInit(kvFull, 1);
-    for (int s = 0; s < NS; ++s) { barInit(tFull + s, 1); barInit(tFree + s, 9); }
-    for (int s = 0; s < 2; ++s) { barInit(sFull + s, 1); barInit(dsFree + s, 1); }
-    barInit(pFull, 8); barInit(dqFull, 1); barInit(dqFree, 4);
-    barInit(done, 1);
+    barInitN(kvFull, 1);
+    for (int s = 0; s < NS; ++s) { barInitN(tFull + s, 1); barInitN(tFree + s, 9); }
+    for (int s = 0; s < 2; ++s) { barInitN(sFull + s, 1); barInitN(dsFree + s, 1); }
+    barInitN(pFull, 8); barInitN(dqFull, 1); barInitN(dqFree, 4);
+    barInitN(done, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   fenceBefore();
@@ -973,7 +980,7 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
       tma3(smB + L::V, &mapV, h * D, k0, b, kvFull);
       for (int i = 0; i < nq; ++i) {
         const int s = i % NS, q0 = i * QT;
-        if (i >= NS) barWait(tFree + s, ((i / NS) - 1) & 1);
+        if (i >= NS) barWaitS(tFree + s, ((i / NS) - 1) & 1);
         unsigned char* st = smB + L::ST + s * L::STS;
         barExpect(tFull + s, 8192 + 16384 + 3 * QT * 4);
         tma3(st + L::SQ, &mapQ, h * D, q0, b, tFull + s);
@@ -991,18 +998,18 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
       const uint64_t dK = sdesc(base + L::K, 16, 512, SW64), dV = sdesc(base + L::V, 16, 512, SW64);
       const uint64_t dKmn = sdesc(base + L::K, 16, 512, SW64);   // (MN-major, N = d: one 32-wide atom; 8 keys 512 B apart)
       const uint64_t dSmn = sdesc(base + L::DS, 16384, 1024, SW128);   // (MN-major: the two tiles' 64 queries 16 KB apart)
-      barWait(kvFull, 0);
+      barWaitS(kvFull, 0);
       fenceAfter();
       auto issueS = [&](int t) {   // S^T and dP^T of tile t into buffer t & 1 (its previous tile's softmax is done)
         const int s = t & 1, ts = t % NS;
-        barWait(tFull + ts, (t / NS) & 1);
+        barWaitS(tFull + ts, (t / NS) & 1);
         fenceAfter();
         const uint32_t st = base + L::ST + ts * L::STS;
         const uint64_t dQ = sdesc(st + L::SQ, 16, 512, SW64), dO = sdesc(st + L::SO, 16, 512, SW64);
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-          mmaF16(tm + CS + s * 64, dK + (c * 32 >> 4), dQ + (c * 32 >> 4), IDS, c > 0);
-          mmaF16(tm + CP + s * 64, dV + (c * 32 >> 4), dO + (c * 32 >> 4), IDS, c > 0);
+          mma(tm + CS + s * 64, dK + (c * 32 >> 4), dQ + (c * 32 >> 4), IDS, c > 0);
+          mma(tm + CP + s * 64, dV + (c * 32 >> 4), dO + (c * 32 >> 4), IDS, c > 0);
         }
         commit(sFull + s);
       };
@@ -1012,19 +1019,19 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
         if (i + 1 < nq) issueS(i + 1);
         const uint32_t st = base + L::ST + (i % NS) * L::STS;
         const uint64_t dQ = sdesc(st + L::SQ, 16, 512, SW64), dO = sdesc(st + L::SO, 16, 512, SW64);
-        barWait(pFull, i & 1);
+        barWaitS(pFull, i & 1);
         fenceAfter();
         const uint64_t dST = sdesc(base + L::DS + s * 16384, 16, 1024, SW128);
 #pragma unroll
         for (int kk = 0; kk < QT / 16; ++kk) {
-          mmaF16ts(tm + CV, tm + CT + s * 32 + kk * 8, dO + (kk * 1024 >> 4), IDV, i > 0 || kk > 0);
-          mmaF16(tm + CK, dST + (kk * 32 >> 4), dQ + (kk * 1024 >> 4), IDV, i > 0 || kk > 0);
+          mmaTs(tm + CV, tm + CT + s * 32 + kk * 8, dO + (kk * 1024 >> 4), IDV, i > 0 || kk > 0);
+          mma(tm + CK, dST + (kk * 32 >> 4), dQ + (kk * 1024 >> 4), IDV, i > 0 || kk > 0);
         }
         if (i & 1) {
-          if (i >= 3) barWait(dqFree, ((i >> 1) - 1) & 1);
+          if (i >= 3) barWaitS(dqFree, ((i >> 1) - 1) & 1);
           fenceAfter();
 #pragma unroll
-          for (int kk = 0; kk < KB / 16; ++kk) mmaF16(tm + CQ, dSmn + (kk * 2048 >> 4), dKmn + (kk * 1024 >> 4), IDQ, kk > 0);
+          for (int kk = 0; kk < KB / 16; ++kk) mma(tm + CQ, dSmn + (kk * 2048 >> 4), dKmn + (kk * 1024 >> 4), IDQ, kk > 0);
           commit(dqFull);
           commit(dsFree);       // (both dS^T regions read: by dK of tiles i - 1, i and by this dQ)
           commit(dsFree + 1);
@@ -1048,9 +1055,9 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
     for (int i = 0; i < nq; ++i) {
       const int s = i & 1, q0 = i * QT;
       const int ts = i % NS;
-      barWait(sFull + s, (i >> 1) & 1);
-      barWait(tFull + ts, (i / NS) & 1);
-      if (i >= 2) barWait(dsFree + s, ((i >> 1) - 1) & 1);
+      barWaitS(sFull + s, (i >> 1) & 1);
+      barWaitS(tFull + ts, (i / NS) & 1);
+      if (i >= 2) barWaitS(dsFree + s, ((i >> 1) - 1) & 1);
       fenceAfter();
       const unsigned char* stg = smB + L::ST + ts * L::STS;
       const unsigned char* T = stg + L::SB + (kl >> 6) * 8192;
@@ -1076,8 +1083,8 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
                                          // element broke the overlap; the general form only in a tile that needs it)
         uint32_t sv[16], dp[16];
         const int qc = g * 32 + hh * 16;   // (the chunk's first query in the tile)
-        ld16(lt + CS + s * 64 + qc, sv);
-        ld16(lt + CP + s * 64 + qc, dp);
+        ld16nw(lt + CS + s * 64 + qc, sv);
+        ld16nw(lt + CP + s * 64 + qc, dp);
         ldWait();
         uint32_t pp[8], dd[8];
         float dr[16];
@@ -1090,12 +1097,12 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
           float p, Dq;
           if constexpr (SHORT) {   // (bwdBf's short form: 2^(s scale log2e + (key term + bias) log2e - c_q))
             const float2 v = qf[q];
-            p = ex2f(fmaf(sc, sl2, fmaf(bias, LOG2E, ckL - v.x)));
+            p = ex2(fmaf(sc, sl2, fmaf(bias, LOG2E, ckL - v.x)));
             Dq = v.y;
           } else {   // (a row whose every key is masked, max ~-1e9, takes the general form in natural units)
             const float4 v = qv[q];
             const float xs = fmaf(sc, sl2, fmaf(bias, LOG2E, ckL - v.x)), xg = fmaf(fmaf(sc, scale, kaR + bias) - v.z, LOG2E, -v.w);
-            p = ex2f(v.z > -1e8f ? xs : xg);
+            p = ex2(v.z > -1e8f ? xs : xg);
             Dq = v.y;
           }
           dr[j] = p * (__uint_as_float(dp[j]) - Dq);
@@ -1128,10 +1135,10 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
       __syncwarp();
       if (lane == 0) { barArrive(pFull); barArrive(tFree + ts); }
     }
-    barWait(done, 0);
+    barWaitS(done, 0);
     fenceAfter();
     uint32_t x[32];   // (group 0 writes dK, group 1 dV)
-    ld32(lt + (g ? CV : CK), x);
+    ld32nw(lt + (g ? CV : CK), x);
     ldWait();
     DKV* pr = g ? dv + ((size_t)b * a.K + kk_) * lddv + h * D : dk + ((size_t)b * a.K + kk_) * lddk + h * D;
     const float m = g ? 1.f : scale;
@@ -1147,10 +1154,10 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
     const uint32_t ta = tm + ((uint32_t)((warp & 3) * 32) << 16) + CQ;
     float* dqb = dq + (size_t)b * a.Q * lddq + h * D;
     for (int p = 0; p < nq / 2; ++p) {
-      barWait(dqFull, p & 1);
+      barWaitS(dqFull, p & 1);
       fenceAfter();
       uint32_t x[32];
-      ld32(ta, x);
+      ld32nw(ta, x);
       ldWait();
       fenceBefore();
       __syncwarp();
@@ -1194,27 +1201,53 @@ inline bool bwdTcRun(const Sdpa& a, const BiasTile& bt, const __nv_bfloat16* q, 
                      float* dq, int lddq, DKV* dk, int lddk, DKV* dv, int lddv, bool accK, bool accV, uint16_t* dqo, int ldqo,
                      unsigned* cnt) {
   using tcb::QT; using tcb::KB;
-  if (!TCB || !tc5a::ready() || a.D != 32 || a.Q % 128 || a.K % 128 || !bt.p || bt.sb != 0 || ldq % 8 || ldk % 8 || ldv % 8 ||
-      lddo % 8 || a.clip || a.seqQ || a.seqK || a.deterministic)
+  if (!TCB || a.B <= 0 || a.H <= 0 || a.Q <= 0 || a.K <= 0 || a.D != 32 || a.Q % 128 || a.K % 128 || !bt.p || bt.sb != 0 ||
+      ldq < a.H * 32 || ldk < a.H * 32 || ldv < a.H * 32 || lddo < a.H * 32 ||
+      ldq % 8 || ldk % 8 || ldv % 8 || lddo % 8 || (bt.ld & 7) != 0 || bt.ld < a.K ||
+      a.clip || a.seqQ || a.seqK || a.deterministic)
     return false;
   for (int j = 0; j < 2; ++j)
     if (a.bias[j].grad && (a.bias[j].sb != 0 || a.bias[j].sq == 0)) return false;
-  if ((dqo && !cnt) || ((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)dO) & 15) return false;
+  if ((dqo && !cnt) || ((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)dO | (uintptr_t)bt.p) & 15) return false;
+  const uint64_t grid64 = (uint64_t)a.B * (uint64_t)a.H * (uint64_t)(a.K / KB);
+  if (grid64 == 0 || grid64 > (uint64_t)INT_MAX) return false;
+  if (!tc5::ready()) return false;
+
+  static std::mutex mu;
+  static std::array<int8_t, 64> attrCache{};   // 0: uninit, 1: ok, -1: unavailable (per-device for multi-GPU DDP)
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return false; }
+  {
+    std::lock_guard<std::mutex> hold(mu);
+    int8_t st = dev < (int)attrCache.size() ? attrCache[dev] : int8_t(0);
+    if (st == 0) {
+      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+      if (STREAM && (cudaStreamIsCapturing(STREAM, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)) {
+        cudaGetLastError();
+        return false;
+      }
+      int optin = 0;
+      const bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                      (uint32_t)optin >= tcb::Lay::BYTES && tc5::tmaEncoder() != nullptr &&
+                      cudaFuncSetAttribute(bwdTc<DKV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tcb::Lay::BYTES) == cudaSuccess;
+      if (!ok) cudaGetLastError();
+      st = ok ? 1 : -1;
+      if (dev < (int)attrCache.size()) attrCache[dev] = st;
+    }
+    if (st < 0) return false;
+  }
+
   const int Npq = a.Q, Npk = a.K;   // (multiples of 128: biasBf's 64-padded tile is exactly Q x K)
-  const CUtensorMap mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, q, { (uint64_t)ldq, (uint64_t)a.Q, (uint64_t)a.B }, { (uint64_t)ldq * 2, (uint64_t)a.Q * ldq * 2 }, { 32, QT, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  const CUtensorMap mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dO, { (uint64_t)lddo, (uint64_t)a.Q, (uint64_t)a.B }, { (uint64_t)lddo * 2, (uint64_t)a.Q * lddo * 2 }, { 32, QT, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  const CUtensorMap mk = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, k, { (uint64_t)ldk, (uint64_t)a.K, (uint64_t)a.B }, { (uint64_t)ldk * 2, (uint64_t)a.K * ldk * 2 }, { 32, KB, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  const CUtensorMap mv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, v, { (uint64_t)ldv, (uint64_t)a.K, (uint64_t)a.B }, { (uint64_t)ldv * 2, (uint64_t)a.K * ldv * 2 }, { 32, KB, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  const uint64_t Hh = bt.sh ? (uint64_t)a.H : 1;
-  const CUtensorMap mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, bt.p, { (uint64_t)Npk, (uint64_t)Npq, Hh }, { (uint64_t)bt.ld * 2, (uint64_t)Npq * bt.ld * 2 }, { 64, QT, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  static bool attr = false;
-  if (!attr) { GK(cudaFuncSetAttribute(bwdTc<DKV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tcb::Lay::BYTES)); attr = true; }
-  const unsigned grid = (unsigned)((size_t)a.B * a.H * (a.K / KB));
-  bwdTc<DKV><<<grid, 32 * tcb::WARPS, tcb::Lay::BYTES, STREAM>>>(mq, mk, mv, mo, mb, a, bt.sh != 0, lse, Di, dq, lddq, dk, lddk, dv, lddv,
-                                                                accK, accV, dqo, ldqo, cnt);
-  GK(cudaGetLastError());
-  return true;
+  const uint64_t Hh = bt.sh ? (uint64_t)a.H : 1ull;
+  CUtensorMap mq{}, mo{}, mk{}, mv{}, mb{};
+  if (!tc5::makeMap3Bf(mq, q, { (uint64_t)ldq, (uint64_t)a.Q, (uint64_t)a.B }, { (uint64_t)ldq * 2, (uint64_t)a.Q * ldq * 2 }, { 32u, (uint32_t)QT, 1u }, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+  if (!tc5::makeMap3Bf(mo, dO, { (uint64_t)lddo, (uint64_t)a.Q, (uint64_t)a.B }, { (uint64_t)lddo * 2, (uint64_t)a.Q * lddo * 2 }, { 32u, (uint32_t)QT, 1u }, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+  if (!tc5::makeMap3Bf(mk, k, { (uint64_t)ldk, (uint64_t)a.K, (uint64_t)a.B }, { (uint64_t)ldk * 2, (uint64_t)a.K * ldk * 2 }, { 32u, (uint32_t)KB, 1u }, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+  if (!tc5::makeMap3Bf(mv, v, { (uint64_t)ldv, (uint64_t)a.K, (uint64_t)a.B }, { (uint64_t)ldv * 2, (uint64_t)a.K * ldv * 2 }, { 32u, (uint32_t)KB, 1u }, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+  if (!tc5::makeMap3Bf(mb, bt.p, { (uint64_t)Npk, (uint64_t)Npq, Hh }, { (uint64_t)bt.ld * 2, (uint64_t)Npq * bt.ld * 2 }, { 64u, (uint32_t)QT, 1u }, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  bwdTc<DKV><<<(unsigned)grid64, 32 * tcb::WARPS, tcb::Lay::BYTES, STREAM>>>(mq, mk, mv, mo, mb, a, bt.sh != 0, lse, Di, dq, lddq, dk, lddk, dv, lddv,
+                                                                              accK, accV, dqo, ldqo, cnt);
+  return cudaGetLastError() == cudaSuccess;
 }
 }  // namespace flash
 }  // namespace grad
-#endif
