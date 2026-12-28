@@ -153,17 +153,19 @@ inline bool toutTinG8SizeOk(int n) {
   // Fuse once 2x pair exceeds L2 (avoids L2-resident small-L overhead where unfused triIn8K already hits L2)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
-inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
-  if (!LF_TRIOUT_G8 || !LF_TOUT_TIN_G8 || !toutTinG8SizeOk(n) || !FUSE_TIN_G8.want ||
-      FUSE_TIN_G8.n != n || FUSE_TIN_G8.np != np || !FUSE_TIN_G8.WtIn8 ||
-      !fitsSmem(toutTinG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15))
-    return false;
+inline bool toutTinG8Ready() {
+  if (!fitsSmem(toutTinG8Smem())) return false;
   static LF_TLS int ready = -1;
   if (ready < 0) {
     if (capturingNow()) return false;
     ready = toutTinG8Compiled();
   }
   return ready == 1;
+}
+inline bool toutTinG8Takes(const void* prod, const void* pair, const void* a8, const void* b8, int n, int np) {
+  return LF_TRIOUT_G8 && LF_TOUT_TIN_G8 && FUSE_TIN_G8.want &&
+         FUSE_TIN_G8.n == n && FUSE_TIN_G8.np == np && FUSE_TIN_G8.WtIn8 &&
+         !(((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)a8 | (uintptr_t)b8) & 15);
 }
 inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat16* prodT, float* pair, F8* a8, F8* b8, int n, int np) {
   const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
@@ -193,25 +195,39 @@ struct FuseGinG8 {
 };
 inline LF_TLS FuseGinG8 FUSE_GIN_G8;
 inline bool toutGinP16SizeOk(int n) {
-  // Fuse once 2x pair exceeds L2 (below L2 capacity, 2-CTA/SM unfused gridInP16K hits L2 and beats 1-CTA/SM fused)
-  return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
+  // A fused grid input forces every row into one chunk. Respect grid.chain's upper limit.
+  return n <= 2048 && (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
-inline bool toutGinP16Takes(const void* prod, const void* pair, int n) {
-  if (!LF_TRIOUT_G8 || !LF_TOUT_GIN_P16 || !LF_TRIOUT_G8_SM89 || !toutGinP16SizeOk(n) ||
-      ccOf() != 89 || !FUSE_GIN_G8.want || FUSE_GIN_G8.n != n || !fitsSmem(toutGinP16Smem()))
-    return false;
-  if (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)FUSE_GIN_G8.gLnScale | (uintptr_t)FUSE_GIN_G8.gLnOffset |
-       (uintptr_t)FUSE_GIN_G8.Wq | (uintptr_t)FUSE_GIN_G8.Wb | (uintptr_t)FUSE_GIN_G8.out |
-       (uintptr_t)FUSE_GIN_G8.kv8 | (uintptr_t)FUSE_GIN_G8.vt8 | (uintptr_t)FUSE_GIN_G8.bias) & 15)
-    return false;
-  if (FUSE_GIN_G8.qb && ((uintptr_t)FUSE_GIN_G8.qb & 7)) return false;
+inline bool toutGinP16Ready(bool h16) {
+  if (!fitsSmem(toutGinP16Smem())) return false;
   static LF_TLS int readyF = -1, readyH = -1;
-  int& r = FUSE_GIN_G8.h16 ? readyH : readyF;
+  int& r = h16 ? readyH : readyF;
   if (r < 0) {
     if (capturingNow()) return false;
-    r = toutGinP16Compiled(FUSE_GIN_G8.h16);
+    r = toutGinP16Compiled(h16);
   }
   return r == 1;
+}
+inline bool toutGinP16Takes(const void* prod, const void* pair, int n) {
+  auto& f = FUSE_GIN_G8;
+  if (!LF_TRIOUT_G8 || !LF_TOUT_GIN_P16 || !LF_TRIOUT_G8_SM89 || !f.want || f.n != n || (f.h16 && !f.pvOvf)) return false;
+  if (((uintptr_t)prod | (uintptr_t)pair | (uintptr_t)f.gLnScale | (uintptr_t)f.gLnOffset |
+       (uintptr_t)f.Wq | (uintptr_t)f.Wb) & 15) return false;
+  if ((uintptr_t)f.qb & 7) return false;
+
+  // The incoming triangle has committed to the whole, unscaled product. Only now
+  // reserve the four inputs and the full gathered output (R = n in gridAttention).
+  constexpr int Wd = 128;
+  const size_t pairs = (size_t)n * n, nk = ((size_t)n + 63) / 64 * 64;
+  const size_t q = (pairs + 128) * 4 * Wd, k = pairs * Wd, v = (size_t)n * Wd * nk;
+  const size_t b = (size_t)f.heads * n * f.stride;
+  if (!leverForScratch("tg.fuseG8", { {"tg.qkvg", q * sizeof(half)}, {"tg.kv8", k}, {"tg.vt8", v},
+                                       {"tg.bias", b * sizeof(half)}, {"grid.gathered", pairs * Wd * sizeof(half)} })) return false;
+  f.bias = scratch<half>("tg.bias", b);
+  f.out = scratch<half>("tg.qkvg", q);
+  f.kv8 = scratch<uint8_t>("tg.kv8", k);
+  f.vt8 = scratch<uint8_t>("tg.vt8", v);
+  return !(((uintptr_t)f.out | (uintptr_t)f.kv8 | (uintptr_t)f.vt8 | (uintptr_t)f.bias) & 15);
 }
 inline void toutGinP16(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np) {
   const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
