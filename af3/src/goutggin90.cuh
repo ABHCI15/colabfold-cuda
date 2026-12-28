@@ -2049,7 +2049,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggHaccBase = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
   const bool canPackCol = (ggFold && (ggHaccBase || (k8 && fl90::vsmoothV8tOn()))) || biased;
   const int pv8 = fl90::pv8Level();
-  const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
+  // A biased column can pack without ggFold, but only ggFold can supply the V-Smooth correction.
+  const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 &&
+                          (fl90::pv8ApproxOn() || (ggFold && pv8 >= 6)) && fl90::pv8tWillConsume(n, 4, 32);
   const bool wantColKv816Pack = canPackCol && !wantColV8t && k8 && q8 && fl90::kv816PackWillConsume(n, 4, 32);
   const bool wantColKv16Pack = canPackCol && !k8 && fl90::kv16PackWillConsume(n, 4, 32);
   const int tail = n & 63;

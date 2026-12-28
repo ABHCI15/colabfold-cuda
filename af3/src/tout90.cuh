@@ -2306,8 +2306,6 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
-  const bool wantRowV8tPre = fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
-  const bool useEdge = !wantRowV8tPre && ((L % 64) >= 1 && (L % 64) <= 16);
   ParamsTG p{};
   if (prodE8) {
     p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp, plane },
@@ -2331,6 +2329,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   constexpr int lm = 0;
 #endif
   if (lm < 2 && (ob || gb)) return false;
+  // Without --approx the reader takes V8T only with the correction from a folded, packed projection.
+  const int pv8 = fl90::pv8Level();
+  const bool canDeferV = lm == 3 && pv8 >= 6;
+  const bool wantRowV8t = pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && (fl90::pv8ApproxOn() || canDeferV) &&
+                          fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
+  const bool useEdge = !(wantRowV8t && pv8 >= 6) && ((L % 64) >= 1 && (L % 64) <= 16);
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   static const int tgE8Env = 1;
@@ -2356,11 +2360,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm >= 2 ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                        { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
-  const bool wantRowV8tPack  = lm == 3 && fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
+  const bool wantRowV8tPack = wantRowV8t && canDeferV;
   const bool wantRowKv16Pack = lm == 3 && !FUSE_GIN.k8 && !useEdge && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
   const float vShift16 = (wantRowKv16Pack && lm == 3) ? gout90::pairVShift(L, FUSE_GIN.heads, 32) : 0.f;
-  const float vShift8  = (wantRowV8tPack  && lm == 3) ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
-  const bool deferV8 = wantRowV8tPack && lm == 3 && fl90::vsmoothV8tOn();
+  const float vShift8  = wantRowV8tPack ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
+  const bool deferV8 = wantRowV8tPack && fl90::vsmoothV8tOn();
   const float* vCorr8 = nullptr;
   if (lm == 3) {
     if (goE8 && (tgQkvE8Env > 0 ? (tgQkvE8Env >= 2 || L >= 384) : false)) {
@@ -2415,10 +2419,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.vs = FUSE_GIN.vScale;
   {
     fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
-    const int pv8 = fl90::pv8Level();
-    if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
+    if (wantRowV8t && !useEdge) {
       const int T = (L + 63) / 64;
-      const bool pack = (pv8 >= 6) && (lm == 3);
+      const bool pack = wantRowV8tPack;
       const int rg4 = (L + 3) >> 2;
       const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~1023u;
       uint8_t* buf = pack ? (reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes) : fl90::v8tScratch((size_t)L * T * 8192u);
