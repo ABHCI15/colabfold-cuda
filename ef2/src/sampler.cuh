@@ -10,7 +10,11 @@
 // The draws are this port's own (a seeded mt19937), so a fold is a different sample from the
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <random>
+#include <thread>
 #include "diffusion.cuh"
 
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
@@ -402,8 +406,58 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
 #ifndef LF_EF2_SAMPLES_BATCHED
 #define LF_EF2_SAMPLES_BATCHED 1       // (build.sh ef2 --define=LF_EF2_SAMPLES_BATCHED=0: sampleMany alone)
 #endif
+
+// Keep at most two pages of large host schedules. A page contains every
+// sample's frame and noise for consecutive steps. The launch thread waits
+// for the page's last H2D copy before letting any RNG worker refill it.
+// Small schedules use one slot per step and need no CUDA events.
+struct SampleNoisePages {
+  static constexpr size_t budget = size_t{64} << 20;
+  const int page, slots;
+  int writable;
+  std::mutex mu;
+  std::condition_variable cv;
+  cudaEvent_t copied[2]{};
+
+  // Leave room for the initial coordinates in their own slot. Even one
+  // very large step needs two working slots to overlap generation and DMA.
+  SampleNoisePages(int steps, size_t stepBytes)
+      : page(std::max(1, ((int)(budget / stepBytes) - 1) / 2)),
+        slots(std::min(steps, 2 * page)), writable(slots) {
+    if (steps > slots) for (auto& ev : copied)
+      CK(cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming));
+  }
+  ~SampleNoisePages() {
+    for (auto ev : copied) if (ev) (void)cudaEventDestroy(ev);
+  }
+  int slot(int i) const { return i < slots ? i : i % slots; }
+
+  bool waitForSpace(int i) {
+    if (i < slots || i % page) return true;
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&] { return writable < 0 || i < writable; });
+    return writable >= 0;
+  }
+  void cancel() {
+    if (!copied[0]) return;
+    { std::lock_guard<std::mutex> lock(mu); writable = -1; }
+    cv.notify_all();
+  }
+  void allowRefill(int i) {
+    if (i < slots || i % page) return;
+    CK(cudaEventSynchronize(copied[(i / page) & 1]));
+    { std::lock_guard<std::mutex> lock(mu); writable = i + page; }
+    cv.notify_all();
+  }
+  void afterCopies(int i, cudaStream_t stream) {
+    if (copied[0] && (i + 1) % page == 0)
+      CK(cudaEventRecord(copied[(i / page) & 1], stream));
+  }
+};
+
 inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr) {
   const int S = (int)seeds.size();
+  if (!S) return {};
   if (S > 5) {            // (the attention kernels take five rows of samples at most)
     std::vector<std::vector<float>> out;
     for (int k0 = 0; k0 < S; k0 += 5) {
@@ -419,21 +473,37 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   const size_t estBytes = (size_t)S * ((size_t)A * 192 + (size_t)d.T * 64 * 1024);
   if (!LF_EF2_SAMPLES_BATCHED || !FAST || !d.flashBias || FRAME_HOOK || EF2_SPLIT || steps <= 0 || !roomFor(estBytes))
     return sampleMany(d, s, seeds, stepsRun);
-  static LF_TLS float* pinned = nullptr; static LF_TLS size_t pinnedN = 0;
-  static LF_TLS StepFrame* pinnedFr = nullptr; static LF_TLS size_t pinnedFrN = 0;
-  const size_t need = (size_t)(steps + 1) * S * A * 3;  // slot 0..steps-1 = step noise; slot steps = initial x
-  if (need > pinnedN) { if (pinned) CK(cudaFreeHost(pinned)); CK(cudaMallocHost(&pinned, need * 4)); pinnedN = need; }
-  const size_t needFr = (size_t)steps * S;
-  if (needFr > pinnedFrN) { if (pinnedFr) CK(cudaFreeHost(pinnedFr)); CK(cudaMallocHost(&pinnedFr, needFr * sizeof(StepFrame))); pinnedFrN = needFr; }
+  SampleNoisePages pages(steps, (size_t)S * ((size_t)A * 3 * sizeof(float) + sizeof(StepFrame)));
+  // One high-water mark across jobs, even when the largest noise and frame
+  // arrays would have come from different batches. Frames need double alignment.
+  static LF_TLS char* storage = nullptr; static LF_TLS size_t capacity = 0;
+  const size_t noiseBytes = (size_t)(pages.slots + 1) * S * A * 3 * sizeof(float);
+  const size_t align = alignof(StepFrame);
+  const size_t framesAt = (noiseBytes + align - 1) / align * align;
+  const size_t need = framesAt + (size_t)pages.slots * S * sizeof(StepFrame);
+  if (need > capacity) {
+    if (storage) CK(cudaFreeHost(storage));
+    CK(cudaMallocHost(&storage, need));
+    capacity = need;
+  }
+  float* pinned = reinterpret_cast<float*>(storage);
+  StepFrame* pinnedFr = reinterpret_cast<StepFrame*>(storage + framesAt);
 
   // Parallel per-sample RNG workers produce each step's frame + noise ahead of the GPU queue
   std::vector<std::atomic<int>> ready(S);
   for (int k = 0; k < S; ++k) ready[k].store(0, std::memory_order_relaxed);
   std::vector<std::thread> workers;
   workers.reserve(S);
-  float* initX = pinned + (size_t)steps * S * A * 3;
+  float* initX = pinned + (size_t)pages.slots * S * A * 3;
   // (joined on the way out too: a thread that cannot be started, or a step that throws, must not end the server)
-  struct Join { std::vector<std::thread>& w; ~Join() { for (auto& th : w) if (th.joinable()) th.join(); } } joinWorkers{workers};
+  struct Join {
+    std::vector<std::thread>& w;
+    SampleNoisePages& pages;
+    ~Join() {
+      pages.cancel();    // an interrupted launch can leave producers waiting for a future page
+      for (auto& th : w) if (th.joinable()) th.join();
+    }
+  } joinWorkers{workers, pages};
   for (int k = 0; k < S; ++k) {
     workers.emplace_back([&, k, noise = pinned, frames = pinnedFr] {
       std::mt19937_64 rng(seeds[k]);
@@ -442,18 +512,20 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
       for (int a = 0; a < A * 3; ++a) x0[a] = (float)(sched[0] * N(rng));
       ready[k].store(1, std::memory_order_release);
       for (int i = 0; i < steps; ++i) {
+        if (!pages.waitForSpace(i)) return;
+        const int slot = pages.slot(i);
         double sig = sched[i], nxt = sched[i + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
         double q[4]; for (auto& v : q) v = N(rng);
         double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
         double qr = q[0] / qn, qi = q[1] / qn, qj = q[2] / qn, qk = q[3] / qn;
-        StepFrame& fr = frames[(size_t)i * S + k];
+        StepFrame& fr = frames[(size_t)slot * S + k];
         fr.R[0] = 1 - 2 * (qj * qj + qk * qk); fr.R[1] = 2 * (qi * qj - qk * qr); fr.R[2] = 2 * (qi * qk + qj * qr);
         fr.R[3] = 2 * (qi * qj + qk * qr);     fr.R[4] = 1 - 2 * (qi * qi + qk * qk); fr.R[5] = 2 * (qj * qk - qi * qr);
         fr.R[6] = 2 * (qi * qk - qj * qr);     fr.R[7] = 2 * (qj * qk + qi * qr);     fr.R[8] = 1 - 2 * (qi * qi + qj * qj);
         fr.sh[0] = N(rng); fr.sh[1] = N(rng); fr.sh[2] = N(rng);
         double t = sig * (1 + gam);
         double eps = s.noiseScale * sqrt(std::max(t * t - sig * sig, 0.0));
-        float* ns = noise + ((size_t)i * S + k) * A * 3;
+        float* ns = noise + ((size_t)slot * S + k) * A * 3;
         for (int a = 0; a < A * 3; ++a) ns[a] = (float)(eps * N(rng));
         ready[k].store(i + 2, std::memory_order_release);
       }
@@ -474,9 +546,12 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   SampleGraphGuard graphGuard{graph, STREAM};
   for (int i = 0; i < steps; ++i) {
     double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+    pages.allowRefill(i);
+    const int slot = pages.slot(i);
     waitReady(i + 2);
-    CK(cudaMemcpyAsync(dn, pinned + (size_t)i * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
-    CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)i * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dn, pinned + (size_t)slot * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)slot * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
+    pages.afterCopies(i, STREAM);
     samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
     double t = sigma * (1 + gamma);
     setLevel(d, (float)t);
