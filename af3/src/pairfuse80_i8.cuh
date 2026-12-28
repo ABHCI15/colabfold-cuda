@@ -96,6 +96,8 @@ typedef unsigned long long size_t;
 #define LF_PAIRFUSE80_I8_TRANS_M128 0
 #endif
 #define LF_PAIRFUSE80_I8_V2_ANY (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_TOUTTIN || LF_PAIRFUSE80_I8_TOUTGIN || LF_PAIRFUSE80_I8_GOUTGIN || LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
+// Keep the existing transition's lazy lever() admission completely untouched when only LF_PAIRFUSE80_I8_RHAD128 is enabled.
+#define LF_PAIRFUSE80_I8_TRANS_UPFRONT (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
 #define LF_PAIRFUSE80_I8_TRANS_ON ((LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128) && LF_PAIRFUSE80_I8_TRANS)
 #define LF_PAIRFUSE80_I8_ANY (LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_V2_ANY)
 #ifndef LN_VEC16
@@ -3448,7 +3450,10 @@ struct SlabHolder {
     evict(/*trimAfter=*/true);
     prepared = true;
   }
-#else
+#endif
+};
+
+struct LazySlabHolder {
   uint8_t* ptr_ = nullptr;
   size_t   bytes = 0;
   bool     fromPool = false;
@@ -3472,10 +3477,9 @@ struct SlabHolder {
     fromPool = false;
     prepared = false;
   }
-#endif
 };
 
-#if !LF_PAIRFUSE80_I8_V2_ANY
+#if !LF_PAIRFUSE80_I8_TRANS_UPFRONT
 inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
   p = nullptr;
   fromPool = false;
@@ -3501,7 +3505,11 @@ struct PairPackEntry {
 };
 
 struct PackCache {
+#if LF_PAIRFUSE80_I8_TRANS_UPFRONT
   SlabHolder transSlab;
+#else
+  LazySlabHolder transSlab;
+#endif
   std::map<std::tuple<const half*, const half*, const half*, int>, PairPackEntry> trans;
   int transPtx = 0;
 #if LF_PAIRFUSE80_I8_TRANS_M128_ON
@@ -3624,7 +3632,7 @@ inline bool ensureTransPtx() {
 inline bool prepareGoutTrans(bool forceRescan = false) {
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!ensureTransPtx()) return false;
-#if !LF_PAIRFUSE80_I8_V2_ANY
+#if !LF_PAIRFUSE80_I8_TRANS_UPFRONT
   (void)forceRescan;
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
@@ -4116,18 +4124,18 @@ inline void warm() {
   CACHE.ensureHook();
 #if LF_PAIRFUSE80_I8_TRANS_ON
   (void)ensureTransPtx();
-#if LF_PAIRFUSE80_I8_V2_ANY
+#if LF_PAIRFUSE80_I8_TRANS_UPFRONT
   if (fitsSmem(SMEM_GOUT_TRANS_I8)) (void)prepareGoutTrans();
 #endif
 #endif
 #if LF_PAIRFUSE80_I8_TIN
-  if (ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
+  if ((!LF_PAIRFUSE80_I8_RHAD128 || lfmath::allowApprox()) && ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GIN
-  if (ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
+  if ((!LF_PAIRFUSE80_I8_RHAD128 || lfmath::allowApprox()) && ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GOUT_GIN
-  if (ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
+  if ((!LF_PAIRFUSE80_I8_RHAD128 || lfmath::allowApprox()) && ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
 #endif
 #endif
 }
@@ -4228,7 +4236,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   if (!prepareGoutTrans()) return false;
   auto key = std::make_tuple(Wout, W1, W2, I);
   auto it = CACHE.trans.find(key);
-#if LF_PAIRFUSE80_I8_V2_ANY
+#if LF_PAIRFUSE80_I8_TRANS_UPFRONT
   if (it == CACHE.trans.end() && !capturingNow() && prepareGoutTrans(/*forceRescan=*/true))
     it = CACHE.trans.find(key);
 #endif
