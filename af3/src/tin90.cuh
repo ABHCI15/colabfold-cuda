@@ -1649,9 +1649,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
 #endif
   } else {
     // Only the explicit AF2 opt-in reorders prepacked weights for three groups.
-    static const bool skipRows = true;
     static const bool tin8HaccEnv = haccAllowed();
-    const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
+    const bool useEdge8 = sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
         ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
     const bool useTin8Hacc = tin8HaccEnv && L >= 384 && tin3 && tinSwz && tinFold && tinFast && !packedW && !af2Fold8 && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
@@ -1669,29 +1668,25 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }
 #endif
     // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
-    // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
-    // AF3_TIN_ROWS=0 runs them as before)
-    if (skipRows && L < Lp) {
+    // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.)
+    if (L < Lp) {
       static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
       static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
       (void)hookZ;
       if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
       }
-      // Skip padding column tiles past L on 128B-widened planes (WARP c2e089ff, AF3_TIN_LCOLS=1).
-      static const bool lcols = true;
-      if (lcols && (L + 63) / 64 < p.tilesRow && Lp - (L / 64) * 64 > 32) setTilesRow(p, (L + 63) / 64);
+      // Skip padding column tiles past L on 128B-widened planes (WARP c2e089ff).
+      if ((L + 63) / 64 < p.tilesRow && Lp - (L / 64) * 64 > 32) setTilesRow(p, (L + 63) / 64);
       p.tiles = L * p.tilesRow;
     }
     // Pack the final 1..16 positions of four rows into one 64-position tile.
     // These lengths save a wave at 228 workers. With no gate, mt is available
     // for the input map, whose strides put the short dimension first.
-    if (skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
-        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528))) {
+    if (useEdge8) {
       EdgeParams e{};
       static_cast<Params&>(e) = p;
-      static const bool tinWideEdge = true;
-      const bool wideE = tin3 && !af2W3 && tinWideEdge && Lp == (L / 64) * 64 + 32;
+      const bool wideE = tin3 && !af2W3 && Lp == (L / 64) * 64 + 32;
       e.a = wideE ? nullptr : a; e.b = wideE ? nullptr : b;
       setTilesRow(e, L / 64);
       e.body = L * e.tilesRow;
