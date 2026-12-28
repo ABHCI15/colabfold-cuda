@@ -94,9 +94,11 @@ __global__ void outerProductK(const float* __restrict__ a, const float* __restri
     reinterpret_cast<float4*>(out)[t] = make_float4(av.x * bv.x, av.y * bv.y, av.z * bv.z, av.w * bv.w);
     return;
   }
-  if (t >= n * C) return;
-  int c = (int)(t % C); size_t ij = p0 + t / C; int i = (int)(ij / T), j = (int)(ij % T);
-  out[t] = a[(size_t)i * C + c] * b[(size_t)j * C + c];
+  const size_t total = n * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t idx = t; idx < total; idx += stride) {
+    int c = (int)(idx % (size_t)C); size_t ij = p0 + idx / (size_t)C; int i = (int)(ij / (size_t)T), j = (int)(ij % (size_t)T);
+    out[idx] = a[(size_t)i * C + c] * b[(size_t)j * C + c];
+  }
 }
 // a warp a pair: its distance and bucket once (a ballot over the edges), then the row 16 bytes a lane - an
 // element a thread took the distance and walked every edge for each of the C channels (12 ms of a 1,044-token

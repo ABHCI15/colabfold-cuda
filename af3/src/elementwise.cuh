@@ -13,7 +13,8 @@ __global__ void addK(float* __restrict__ y, const float* __restrict__ x, size_t 
     }
     return;
   }
-  if (t < n) y[t] += x[t];
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) y[i] += x[i];
 }
 
 __global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
@@ -28,10 +29,11 @@ __global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, siz
     reinterpret_cast<float4*>(y)[t] = make_float4(yv.x + bv.x, yv.y + bv.y, yv.z + bv.z, yv.w + bv.w);
     return;
   }
-  size_t n = rows * C;
-  if (t >= n) return;
-  int c = ((C & (C - 1)) == 0) ? (int)(t & (size_t)(C - 1)) : (n <= UINT32_MAX ? (int)((unsigned)t % (unsigned)C) : (int)(t % C));
-  y[t] += __ldg(b + c);
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    int c = ((C & (C - 1)) == 0) ? (int)(i & (size_t)(C - 1)) : (n <= UINT32_MAX ? (int)((unsigned)i % (unsigned)C) : (int)(i % (size_t)C));
+    y[i] += __ldg(b + c);
+  }
 }
 
 __global__ void symmetriseK(const float* z, float* out, int T, int C) {
@@ -85,12 +87,13 @@ __global__ void gateMulAddK(float* __restrict__ pair, const float* __restrict__ 
     }
     return;
   }
-  if (t < n) {
-    int c = C ? (int)(t % C) : 0;
-    size_t gIdx = (ld != C && C) ? (t / C) * (size_t)ld + c : t;
-    float ov = out[t] + (outB ? __ldg(outB + c) : 0.f);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    int c = C ? (int)(i % (size_t)C) : 0;
+    size_t gIdx = (ld != C && C) ? (i / (size_t)C) * (size_t)ld + c : i;
+    float ov = out[i] + (outB ? __ldg(outB + c) : 0.f);
     float gv = gate[gIdx] + (gateB ? __ldg(gateB + c) : 0.f);
-    pair[t] += ov / (1.f + __expf(-gv));
+    pair[i] += ov / (1.f + __expf(-gv));
   }
 }
 
@@ -123,9 +126,11 @@ __global__ void gateMulAddHK(float* __restrict__ pair, const float* __restrict__
     reinterpret_cast<float4*>(pair)[t] = p;
     return;
   }
-  if (t >= pairs * C) return;
-  size_t r = t / C; int c = (int)(t % C);
-  pair[t] += out[t] / (1.f + __expf(-__half2float(gate[r * ld + c])));
+  const size_t n = pairs * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    size_t r = i / (size_t)C; int c = (int)(i % (size_t)C);
+    pair[i] += out[i] / (1.f + __expf(-__half2float(gate[r * (size_t)ld + c])));
+  }
 }
 
 __global__ void __launch_bounds__(256, 8)

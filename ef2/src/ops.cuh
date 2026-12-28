@@ -473,11 +473,14 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
     }
     return;
   }
-  if (t >= rows * F) return;
-  size_t r = t / F; int c = (int)(t % F);
-  float v = siluF(h[r * 2 * F + c]) * h[r * 2 * F + F + c];
-  if constexpr (std::is_same_v<TY, half>) g[t] = __float2half(v);
-  else g[t] = v;
+  const size_t n = rows * (size_t)F;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;     // (a quarter of the grid where F is a multiple of four)
+  for (size_t i = t; i < n; i += stride) {
+    size_t r = i / (size_t)F; int c = (int)(i % (size_t)F);
+    float v = siluF(h[r * 2 * (size_t)F + c]) * h[r * 2 * (size_t)F + (size_t)F + c];
+    if constexpr (std::is_same_v<TY, half>) { g[i] = __float2half(v); }
+    else { g[i] = v; }
+  }
 }
 
 // 16-byte vectorised SwiGLU of f16 rows (8 halves/thread): [rows][2F] -> [rows][F], (F & 7) == 0

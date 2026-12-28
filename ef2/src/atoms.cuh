@@ -113,10 +113,11 @@ __global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n)
     }
     return;
   }
-  if (t < n) {
-    float v = siluF(x[t]);
-    if constexpr (std::is_same_v<TY, half>) y[t] = __float2half(v);
-    else y[t] = v;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    float v = siluF(x[i]);
+    if constexpr (std::is_same_v<TY, half>) { y[i] = __float2half(v); }
+    else { y[i] = v; }
   }
 }
 // rms(x) * (1 + mod[scale]) + mod[shift], a warp a row (C = 128); optionally fuses x += dMod[gateWhich] * d first
@@ -736,13 +737,15 @@ __global__ void gateLiveK(const float* __restrict__ ctx, const float* __restrict
     }
     return;
   }
-  if (t >= A * C) return;
-  size_t a = t / C; int c = (int)(t % C);
-  size_t ma = A0 ? (a % A0) : a;
-  if (mask[ma] == 0.f) { out[t] = (TY)0.f; return; }
-  float val = ctx[t] / (1.f + expf(-gate[a * (size_t)gs + c]));
-  if constexpr (std::is_same_v<TY, half>) out[t] = __float2half(val);
-  else out[t] = val;
+  const size_t n = A * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    size_t a = i / (size_t)C; int c = (int)(i % (size_t)C);
+    size_t ma = A0 ? (a % A0) : a;
+    if (mask[ma] == 0.f) { out[i] = (TY)0.f; continue; }
+    float val = ctx[i] / (1.f + expf(-gate[a * (size_t)gs + c]));
+    if constexpr (std::is_same_v<TY, half>) { out[i] = __float2half(val); }
+    else { out[i] = val; }
+  }
 }
 template <bool MH = false, bool DH = false>
 __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, const float* __restrict__ d, int A, int C, int which, int A0 = 0) {
@@ -779,10 +782,12 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
     reinterpret_cast<float4*>(x)[t] = make_float4(xv.x + mv.x * dv.x, xv.y + mv.y * dv.y, xv.z + mv.z * dv.z, xv.w + mv.w * dv.w);
     return;
   }
-  if (t >= (size_t)A * C) return;
-  size_t a = t / C; int c = (int)(t % C);
-  size_t ma = A0 ? (a % (size_t)A0) : a;
-  x[t] += mod[ma * 6 * C + which * C + c] * d[t];
+  const size_t n = (size_t)A * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    size_t a = i / (size_t)C; int c = (int)(i % (size_t)C);
+    size_t ma = A0 ? (a % (size_t)A0) : a;
+    x[i] += mod[ma * 6 * C + which * C + c] * d[i];
+  }
 }
 
 struct AtomCtx { int A, C, heads, hidden; const float* mask; const int* rank; const float* cosT; const float* sinT;
@@ -984,7 +989,8 @@ __global__ void reluK(float* __restrict__ x, size_t n) {
     }
     return;
   }
-  if (t < n) x[t] = fmaxf(x[t], 0.f);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) x[i] = fmaxf(x[i], 0.f);
 }
 // mean over each token's atoms, weighted by the mask, into s_inputs' first C columns (row stride ld)
 __global__ void scatterMeanK(const float* __restrict__ v, const int* __restrict__ tokenStart,

@@ -95,7 +95,8 @@ __global__ void siluMulK(const float* __restrict__ a, const float* __restrict__ 
     }
     return;
   }
-  if (t < n) out[t] = siluF(a[t]) * b[t];
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) out[i] = siluF(a[i]) * b[i];
 }
 // TransitionLayer: x += out(silu(LN(x) @ a) * (LN(x) @ b)), over rows in chunks
 inline void transitionLayer(float* x, size_t rows, int C, const std::string& B) {
@@ -321,7 +322,8 @@ __global__ void addRowK(float* __restrict__ x, const float* __restrict__ row, si
     }
     return;
   }
-  if (t < rows * C) x[t] = src[t] + row[t % C];
+  const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) x[i] = src[i] + row[i % (size_t)C];
 }
 template <class TY = float>
 __global__ void coordsInputK(const float* x, const float* level, TY* out, int A) {   // [A, 6] = [x / denom | 0]
@@ -469,21 +471,24 @@ __global__ void gateAddK(float* __restrict__ a, const float* __restrict__ x, con
         __fadd_rn(av.w, __fmul_rn(xv.w, 1.f / (1.f + expf(-(gv.w + gbv.w))))));
     return;
   }
-  size_t n = T * (size_t)C;
-  if (t >= n) return;
-  size_t r; int c;
-  if (C == 768 && n <= UINT32_MAX) {
-    unsigned u = (unsigned)t, q = u / 768u;
-    r = q; c = (int)(u - q * 768u);
-  } else if (n <= UINT32_MAX) {
-    unsigned u = (unsigned)t, uc = (unsigned)C, q = u / uc;
-    r = q; c = (int)(u - q * uc);
-  } else {
-    r = t / C; c = (int)(t % C);
+  const size_t n = T * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    size_t r; int c;
+    if (C == 768 && n <= UINT32_MAX) {
+      unsigned u = (unsigned)i, q = u / 768u;
+      r = q; c = (int)(u - q * 768u);
+    } else if (n <= UINT32_MAX) {
+      unsigned u = (unsigned)i, uc = (unsigned)C, q = u / uc;
+      r = q; c = (int)(u - q * uc);
+    } else {
+      r = i / (size_t)C; c = (int)(i % (size_t)C);
+    }
+    size_t gr = T0 ? (r % T0) : r;
+    float xv = XH ? __half2float(__ldg(reinterpret_cast<const half*>(x) + i)) : __ldg(x + i);
+    float gv = GH ? __half2float(__ldg(reinterpret_cast<const half*>(g) + gr * (size_t)ld + c)) : __ldg(g + gr * (size_t)ld + c);
+    float o = __fmul_rn(xv, 1.f / (1.f + expf(-(gv + __ldg(gb + c)))));
+    a[i] = __fadd_rn(a[i], o);
   }
-  size_t gr = T0 ? (r % T0) : r;
-  float o = __fmul_rn(__ldg(x + t), 1.f / (1.f + expf(-(__ldg(g + gr * (size_t)ld + c) + __ldg(gb + c)))));
-  a[t] = __fadd_rn(a[t], o);
 }
 __global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, const float* __restrict__ gb, size_t T, int C, int ld) {   // x *= sigmoid(g (+ gb))
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -502,8 +507,11 @@ __global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, 
         xv.w / (1.f + expf(-(gv.w + gbv.w))));
     return;
   }
-  if (t >= T * C) return;
-  x[t] *= 1.f / (1.f + expf(-(g[(t / C) * ld + t % C] + (gb ? gb[t % C] : 0.f))));
+  const size_t n = T * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    int c = (int)(i % (size_t)C);
+    x[i] *= 1.f / (1.f + expf(-(g[(i / (size_t)C) * (size_t)ld + c] + (gb ? gb[c] : 0.f))));
+  }
 }
 // out[j] = x * scale[j] for each of n scales, [n, rows, C]
 __global__ void scaleCopiesK(const float* __restrict__ x, const float* __restrict__ scales, float* __restrict__ out,
@@ -520,9 +528,11 @@ __global__ void scaleCopiesK(const float* __restrict__ x, const float* __restric
     reinterpret_cast<float4*>(out)[t] = make_float4(xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w);
     return;
   }
-  if (t >= (size_t)n * rows * C) return;
-  size_t per = rows * C; int j = (int)(t / per); size_t r = t % per;
-  out[t] = x[r] * scales[(size_t)j * C + r % C];
+  const size_t per = rows * (size_t)C, total = (size_t)n * per, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < total; i += stride) {
+    int j = (int)(i / per); size_t r = i % per;
+    out[i] = x[r] * scales[(size_t)j * C + r % (size_t)C];
+  }
 }
 // scores [H, T, T] + bias [H, T, T], softmax per row
 template <class B>
@@ -684,7 +694,8 @@ __global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, s
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) y[i] = __float2half(x[i]);
 }
 __global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -698,7 +709,8 @@ __global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, 
     }
     return;
   }
-  if (t < n) y[t] = __half2float(x[t]);
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) y[i] = __half2float(x[i]);
 }
 __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __restrict__ atomToToken,
                               const float* __restrict__ mask, float* __restrict__ q, int A, int C, int A0 = 0, int T0 = 0) {
@@ -716,11 +728,13 @@ __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __r
     reinterpret_cast<float4*>(q)[t] = make_float4(qv.x + pv.x, qv.y + pv.y, qv.z + pv.z, qv.w + pv.w);
     return;
   }
-  if (t >= (size_t)A * C) return;
-  int a = (int)(t / C), c = (int)(t % C);
-  int s = A0 ? (a / A0) : 0, al = A0 ? (a % A0) : a;
-  int token = mask[al] != 0.f ? atomToToken[al] : 0;
-  q[t] += perToken[((size_t)s * T0 + token) * C + c];
+  const size_t n = (size_t)A * C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    int a = (int)(i / (size_t)C), c = (int)(i % (size_t)C);
+    int s = A0 ? (a / A0) : 0, al = A0 ? (a % A0) : a;
+    int token = mask[al] != 0.f ? atomToToken[al] : 0;
+    q[i] += perToken[((size_t)s * T0 + token) * C + c];
+  }
 }
 __global__ void edmCombineK(const float* xNoisy, const float* r, float* out, const float* level, int n) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
