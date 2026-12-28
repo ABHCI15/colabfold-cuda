@@ -101,13 +101,14 @@ inline uint64_t weightIdentityTag() {
 
 // Job-safe device allocation helper (zero lfExit(1)).
 template <class T>
-inline T* allocDevV2(size_t count, const char* what) {
+inline T* allocDevV2(size_t count, const char* what, bool optional = false) {
   if (count > SIZE_MAX / sizeof(T)) {
     lfFailJob(std::string("ofold graph80: allocation size overflow for ") + what);
   }
   const size_t bytes = std::max<size_t>(count, 1u) * sizeof(T);
   void* p = nullptr;
   cudaError_t err = devMalloc(&p, bytes);
+  if (optional && err != cudaSuccess && err != cudaErrorMemoryAllocation) CK(err);
   if (err != cudaSuccess) {
     cudaGetLastError();
 #if LF_OFOLD_GRAPH
@@ -118,6 +119,7 @@ inline T* allocDevV2(size_t count, const char* what) {
   }
   if (err != cudaSuccess) {
     cudaGetLastError();
+    if (optional && err == cudaErrorMemoryAllocation) return nullptr;
     scratchReportOOM(what, bytes);
     lfFailJob(std::string("ofold graph80: out of device memory for ") + what);
   }
@@ -408,13 +410,13 @@ __global__ void __launch_bounds__(256) paeGtermTmReduceWarpK(
     const int* __restrict__ chainOf, const float* __restrict__ tmTab,
     const float* __restrict__ centres, const double* __restrict__ gWeight,
     float* __restrict__ paeOut, double* __restrict__ gtermOut, float* __restrict__ tmTermOut,
-    int T, int B, int nc) {
+    int T, int B, int nc, size_t first, size_t count) {
   const size_t q = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;
-  const size_t P = (size_t)T * (size_t)T;
-  if (q >= P) return;
+  if (q >= count) return;
   const int lane = threadIdx.x & 31;
-  const int i = (int)(q / (size_t)T);
-  const int j = (int)(q - (size_t)i * (size_t)T);
+  const size_t pair = first + q;
+  const int i = (int)(pair / (size_t)T);
+  const int j = (int)(pair - (size_t)i * (size_t)T);
   const bool tokOk = (tokMask[i] != 0.f) && (tokMask[j] != 0.f);
   const int ca = chainOf[i];
   const int cb = chainOf[j];
@@ -427,7 +429,7 @@ __global__ void __launch_bounds__(256) paeGtermTmReduceWarpK(
     }
     return;
   }
-  const float* l = paeLogits + q * (size_t)B;
+  const float* l = paeLogits + pair * (size_t)B;
   float mx = -INFINITY;
   for (int b = lane; b < B; b += 32) mx = fmaxf(mx, l[b]);
   mx = warpMaxF32(mx);
@@ -1351,8 +1353,12 @@ inline std::vector<float> distogramContactV2(const Ctx& c, const Trunk& t) {
 }
 
 // Persistent device buffers for multi-sample GPU confidence reduction + CUDA Graph replay.
+#ifndef LF_OFOLD_CONF_V2_MAX_PAIRS
+#define LF_OFOLD_CONF_V2_MAX_PAIRS 0  // zero tries one full output slab first
+#endif
 struct ConfV2Workspace {
   int T = 0, A = 0, AP = 0, Bp = 0, Bpae = 0, nc = 0;
+  size_t pairCapacity = 0;
   float* dCoords = nullptr;
   int* dChainOf = nullptr;
   float* dTmTab = nullptr;
@@ -1394,12 +1400,25 @@ struct ConfV2Workspace {
     const size_t bCentres = align256((size_t)Bpae * sizeof(float));
     const size_t bGWeight = align256((size_t)Bpae * sizeof(double));
     const size_t bPlddt   = align256((size_t)A * sizeof(float));
-    const size_t bPae     = align256(P * sizeof(float));
-    const size_t bGterm   = align256(P * sizeof(double));
-    const size_t bTmTerm  = align256(P * sizeof(float));
-    const size_t total = bCoords + bChainOf + bTmTab + bCentres + bGWeight + bPlddt + bPae + bGterm + bTmTerm;
-
-    slab = allocDevV2<uint8_t>(total, "ofold confidence v2 workspace");
+    const size_t fixed = bCoords + bChainOf + bTmTab + bCentres + bGWeight + bPlddt;
+    pairCapacity = P;
+#if LF_OFOLD_CONF_V2_MAX_PAIRS > 0
+    pairCapacity = std::min(pairCapacity, (size_t)LF_OFOLD_CONF_V2_MAX_PAIRS);
+#endif
+    // The three pair outputs use 16 bytes per pair. If they won't fit,
+    // stream one MiB at a time. Keep the projection and warp sums unchanged.
+    const size_t small = std::min(pairCapacity, (size_t)65536);
+    auto allocate = [&](size_t count, bool optional) {
+      const size_t bytes = fixed + 2 * align256(count * sizeof(float)) + align256(count * sizeof(double));
+      return allocDevV2<uint8_t>(bytes, "ofold confidence v2 workspace", optional);
+    };
+    slab = allocate(pairCapacity, pairCapacity > small);
+    if (!slab) {
+      pairCapacity = small;
+      slab = allocate(pairCapacity, false);
+    }
+    const size_t bPae = align256(pairCapacity * sizeof(float));
+    const size_t bGterm = align256(pairCapacity * sizeof(double));
     uint8_t* p = static_cast<uint8_t*>(slab);
     dCoords  = reinterpret_cast<float*>(p);  p += bCoords;
     dChainOf = reinterpret_cast<int*>(p);    p += bChainOf;
@@ -1438,10 +1457,17 @@ struct ConfSampleGpuOut {
   std::vector<float> pae;
   std::vector<double> gterm;
   std::vector<float> term;
+
+  void copyPairs(const ConfV2Workspace& ws, size_t first, size_t count) {
+    CK(cudaMemcpyAsync(pae.data() + first, ws.dPae, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(gterm.data() + first, ws.dGterm, count * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(term.data() + first, ws.dTmTerm, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
 };
 
 template <class PT>
-inline void confidenceCoreV2T(const Ctx& c, const Trunk& t, const float* mask2T, const ConfV2Workspace& ws) {
+inline void confidenceCoreV2T(const Ctx& c, const Trunk& t, const float* mask2T, const ConfV2Workspace& ws,
+                              ConfSampleGpuOut* streamed) {
   using XT = typename XOf<PT>::T;
   const L h{"confidence_head/"};
   const size_t P = (size_t)c.T * (size_t)c.T;
@@ -1492,9 +1518,13 @@ inline void confidenceCoreV2T(const Ctx& c, const Trunk& t, const float* mask2T,
   float* lg = tmpf(P * (size_t)ws.Bpae);
   lin(zn, h("pair_projector/pae_projection/weight"), lg, P, t.Cz, ws.Bpae);
   fr(zn);
-  paeGtermTmReduceWarpK<<<blocks(P * (size_t)32u, 256), 256, 0, STREAM>>>(
-      lg, c.tokMask, ws.dChainOf, ws.dTmTab, ws.dCentres, ws.dGWeight,
-      ws.dPae, ws.dGterm, ws.dTmTerm, c.T, ws.Bpae, ws.nc);
+  for (size_t first = 0; first < P; first += ws.pairCapacity) {
+    const size_t count = std::min(ws.pairCapacity, P - first);
+    paeGtermTmReduceWarpK<<<blocks(count * (size_t)32u, 256), 256, 0, STREAM>>>(
+        lg, c.tokMask, ws.dChainOf, ws.dTmTab, ws.dCentres, ws.dGWeight,
+        ws.dPae, ws.dGterm, ws.dTmTerm, c.T, ws.Bpae, ws.nc, first, count);
+    if (streamed) streamed->copyPairs(ws, first, count);
+  }
   fr(lg);
 }
 
@@ -1502,14 +1532,21 @@ inline ConfSampleGpuOut runConfidenceSampleV2(const Ctx& c, const Trunk& t, cons
                                               const float* mask2T, const ConfV2Workspace& ws,
                                               bool allowGraph, bool anotherSample) {
   const size_t P = (size_t)c.T * (size_t)c.T;
+  ConfSampleGpuOut out;
+  out.plddt.resize((size_t)c.A);
+  out.pae.resize(P);
+  out.gterm.resize(P);
+  out.term.resize(P);
+  // Streamed copies target this sample's host vectors. Never capture them.
+  ConfSampleGpuOut* streamed = ws.pairCapacity < P ? &out : nullptr;
   CK(cudaMemcpyAsync(ws.dCoords, xsHost, (size_t)c.AP * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
 
   auto body = [&] {
-    if (t.z16) confidenceCoreV2T<__nv_bfloat16>(c, t, mask2T, ws);
-    else confidenceCoreV2T<float>(c, t, mask2T, ws);
+    if (t.z16) confidenceCoreV2T<__nv_bfloat16>(c, t, mask2T, ws, streamed);
+    else confidenceCoreV2T<float>(c, t, mask2T, ws, streamed);
   };
 
-  if (allowGraph) {
+  if (allowGraph && !streamed) {
     auto& st = state();
     ConfV2Key cur{};
     cur.T = c.T; cur.A = c.A; cur.AP = c.AP; cur.Cs = t.Cs; cur.Cz = t.Cz; cur.Ce = t.Ce;
@@ -1547,17 +1584,8 @@ inline ConfSampleGpuOut runConfidenceSampleV2(const Ctx& c, const Trunk& t, cons
     body();
   }
 
-  ConfSampleGpuOut out;
-  out.plddt.resize((size_t)c.A);
-  out.pae.resize(P);
-  out.gterm.resize(P);
-  out.term.resize(P);
   if (c.A > 0) CK(cudaMemcpyAsync(out.plddt.data(), ws.dPlddt, (size_t)c.A * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
-  if (P > 0) {
-    CK(cudaMemcpyAsync(out.pae.data(), ws.dPae, P * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(out.gterm.data(), ws.dGterm, P * sizeof(double), cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(out.term.data(), ws.dTmTerm, P * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
-  }
+  if (P > 0 && !streamed) out.copyPairs(ws, 0, P);
   CK(cudaStreamSynchronize(STREAM));
   return out;
 }
