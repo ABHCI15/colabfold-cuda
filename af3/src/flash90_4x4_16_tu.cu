@@ -1056,12 +1056,16 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         return;
       }
       if constexpr (!BT) {
-        if (useQwg) {
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>;
-          static thread_local bool ready = false;
-          setSmemOnce4(k, ready, SMEM);
-          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
-          return;
+        // With BS3 enabled, useQwg implies useBs3 and that branch already
+        // returned. Avoid instantiating the unreachable QWG-only kernels.
+        if constexpr (!fl16Bs3) {
+          if (useQwg) {
+            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>;
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SMEM);
+            launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+            return;
+          }
         }
         auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED, RF3>;
         static thread_local bool ready = false;
