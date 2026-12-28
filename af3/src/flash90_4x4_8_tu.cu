@@ -1437,9 +1437,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 }
 
 
-static inline uint32_t* flTicketDev() {
-  static LF_TLS uint32_t* d = nullptr;   // allocated on the first (eager, pre-capture) launch
-  if (!d && cudaMalloc(&d, 256) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket cudaMalloc failed\n"); exit(1); }
+// The ticket is allocated on the first claiming launch made outside graph capture. A launch captured before that
+// gets nullptr and keeps the static schedule (same output), so a pass that only starts claiming under capture is safe.
+static inline uint32_t* flTicketDev(cudaStream_t stream) {
+  static LF_TLS uint32_t* d = nullptr;
+  if (!d) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return nullptr;
+    if (cudaMalloc(&d, 256) != cudaSuccess) { d = nullptr; fprintf(stderr, "flash90_4x4: ticket cudaMalloc failed\n"); exit(1); }
+  }
   return d;
 }
 template <int LAST>
@@ -1450,8 +1456,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   auto ss4 = [&](auto kern, bool& ready, size_t bytes) { setSmemOnce4(kern, ready, bytes + DYN_SM); };
   auto lp4 = [&](auto kern, dim3 g, dim3 b, size_t sm, const Params& pp, BalSched bb, SplitTail ss, cudaStream_t strm, bool pdl) {
     const bool want = !pdl && !ss.on && ((pp.spBuf != nullptr) ? (dynSp != 0) : (dynDense != 0));
-    if (want) {
-      bb.ticket = flTicketDev();
+    if (want && (bb.ticket = flTicketDev(strm)) != nullptr) {
       if (cudaMemsetAsync(bb.ticket, 0, sizeof(uint32_t), strm) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket memset failed\n"); exit(1); }
     }
     launchPdl4Bal(kern, g, b, sm + DYN_SM, pp, bb, ss, strm, pdl);
