@@ -42,6 +42,7 @@
 #ifndef LF_RF3_PAIRFUSE80
 #define LF_RF3_PAIRFUSE80 0
 #endif
+#include "pair_mla.h"
 
 namespace pairfuse80 {
 
@@ -2788,6 +2789,9 @@ struct FuseGinState {
   half* out = nullptr;
   half* bias = nullptr;
   int n = 0, heads = 0, stride = 0;
+#if LF_PAIR_MLA
+  bool mla = false;
+#endif
 };
 struct FuseGoutGinState {
   bool want = false, done = false, swapBias = false;
@@ -2995,6 +2999,18 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        const half* Wout, const half* t2In, float* pair, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+  if (FUSE_GIN.mla) {
+    if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
+    const half* woutt = triangleOutTiles(Wout, 128, 32);
+    pair_mla::launchToutGin80Mla(prod, cnScale, cnOffset, woutt, t2In, pair,
+                                 FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
+                                 FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
+                                 n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, STREAM);
+    FUSE_GIN.done = true;
+    return true;
+  }
+#endif
   if (pairfuse80_i8::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
                                    FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
                                    FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,

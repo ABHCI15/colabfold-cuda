@@ -1149,6 +1149,9 @@ template <class T> T* wpool(size_t n) {
 #include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
 #include "ginw90.cuh"      // (Hopper: the grid attention's input projection at 384 / 512 channels)
 #include "pairfuse80.cuh"  // (Ampere sm_80..sm_87: C=128 cross-module pairformer fusion)
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+#include "pair_mla_host.cuh"
+#endif
 inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
@@ -3614,6 +3617,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool wantGo12 = false;
 #endif
         const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        bool mla16Done = false, mla8Done = false;
+        uint8_t* mlaQ8 = nullptr;
+        half* mlaG16 = nullptr;
+#endif
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -3642,6 +3650,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
           gout90::FUSE_GIN = {};
         } else if (fusedRowGin80 && whole && !kv8 && qkvgOut == pairfuse80::FUSE_GIN.out && bias == pairfuse80::FUSE_GIN.bias) {
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+          mla16Done = pairfuse80::FUSE_GIN.mla;
+#endif
           pairfuse80::FUSE_GIN = {};
           vtDone = false;
         } else if (fusedColGin80 && whole && !kv8 && qkvgOut == pairfuse80::FUSE_GOUT_GIN.out && bias == pairfuse80::FUSE_GOUT_GIN.bias) {
@@ -3652,6 +3663,37 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           GRID_Q8.done = true;
           vtDone = true;
           f8a::FUSE_GIN_G8 = {};
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        } else if (!f8 && !g128I8 && !fusedRowGin && !fusedColGin && pair_mla::active16(n) && !gateBias &&
+                   C == 128 && Wd == 128 && heads == 4 && D == 32 && (stride & 7) == 0 && !lean && glo == 0) {
+          const bool firstChunk = (r0 == (size_t)glo);
+          const bool hacc16 = lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+          pair_mla::launchGridIn16Mla(hacc16, reinterpret_cast<const __nv_bfloat16*>(pair),
+                                      W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                      pair_mla::wFor(tr), qkvgOut,
+                                      n, firstChunk ? 0 : (int)r0, firstChunk ? n : (int)rows, (int)rows, tr,
+                                      firstChunk ? Wh(wb) : nullptr, firstChunk ? bias : nullptr,
+                                      heads, stride, tr && swapBias,
+                                      hacc16 ? pair_mla::ovfDev() : nullptr, STREAM);
+          CK(cudaGetLastError());
+          if (hacc16) fl90::PV_HACC_USED = true;
+          mla16Done = true;
+        } else if (f8 && vtDone && vt8 && kv8 && pair_mla::active8(n) && !gateBias &&
+                   C == 128 && Wd == 128 && heads == 4 && D == 32 && (stride & 7) == 0 && !lean && glo == 0) {
+          const bool firstChunk = (r0 == (size_t)glo);
+          mlaQ8  = reinterpret_cast<uint8_t*>(qkvgOut);
+          mlaG16 = qkvgOut + ((((size_t)rows * n * 64u + 255u) & ~size_t(255)) >> 1);
+          pair_mla::launchGridInP16Q8Mla(reinterpret_cast<const __nv_bfloat16*>(pair),
+                                         W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                         pair_mla::wFor(tr), mlaQ8, mlaG16, kv8, vt8,
+                                         n, firstChunk ? 0 : (int)r0, firstChunk ? n : (int)rows, (int)rows, tr,
+                                         firstChunk ? Wh(wb) : nullptr, firstChunk ? bias : nullptr,
+                                         heads, stride, tr && swapBias,
+                                         scale * LOG2E, pair_mla::ovfDev(), STREAM);
+          CK(cudaGetLastError());
+          fl90::PV_HACC_USED = true;
+          mla8Done = true;
+#endif
         } else if (g128I8) {
           if (r0 == (size_t)glo)
             grid128_80::runIn(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, tr, tr && swapBias, 0, pairs, r0 * n, r0 * n + prs);
@@ -3710,6 +3752,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         const bool q8 = GRID_Q8.done, lines = GRID_Q8.lines;
         GRID_Q8 = GridQ8{};
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+        if (mla8Done) {
+          pair_mla::launchFlash8hBfwMla(mlaQ8, mlaG16, kv8, vt8, bias, stride, gathered,
+                                        n, (n + 63) / 64 * 64, heads, rows, n >= 3500 ? 4 : 0,
+                                        pair_mla::ovfDev(), STREAM);
+          CK(cudaGetLastError());
+        } else if (mla16Done) {
+          pair_mla::launchFg2r16Mla(qkvgOut, bias, stride, gathered, n, heads, scale, rows,
+                                    n >= 3500 ? 4 : FA2_SW_SMALL, STREAM);
+          CK(cudaGetLastError());
+        } else
+#endif
 #if LF_GRID_LINES
         if (lines) flash8LinesRun(qkvgOut, kv8, vt8, bias, stride, gathered, n, heads, rows);
         else
@@ -4917,6 +4971,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
   if (!pairfuse80::FUSE_TIN.done) pairfuse80::FUSE_TIN = {};
   if (!f8a::FUSE_TIN_G8.done) f8a::FUSE_TIN_G8 = {};
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    pair_mla::maybeSolve(pair, n, C, pre, !(MASK_ALL_ONES || !mask),
+                         M.flag("trunk.dialect.bf16TriAttBias"), mg::splitting(pair), RESIDUAL_INTO != nullptr);
+  }
+#endif
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutGinOn = true;
     const size_t pairs = (size_t)n * n;
@@ -5011,6 +5071,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
           pairfuse80::FUSE_GIN = { true, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                    Wh(qkvg), Wh(wb), qb, tgQkvg, tgBias, n, heads, stride };
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+          if (pair_mla::active16(n) && !qb && heads == 4 && D == 32 && (stride & 7) == 0) {
+            pairfuse80::FUSE_GIN.Wq = pair_mla::wFor(false);
+            pairfuse80::FUSE_GIN.mla = true;
+          }
+#endif
         }
       }
     }
