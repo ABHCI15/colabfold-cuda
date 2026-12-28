@@ -3353,7 +3353,16 @@ host-side predicate left the bf16 instances reading a `[k][n]` weight through `[
 product that cost 27 pLDDT, and it read as a 17.4% win while it was wrong. Two predicates that must agree were
 written in two places, and only one of them moved. A two-arm bisect found it in one round: with only the `gridOutK`
 switch on, the fold reproduced the whole error; with only the `flashGridHalf` switch on, it was exact to 0.007 A.
-The kernel-side `OM8` and the host-side `OMB` are now the same expression, and must stay so.
+The kernel-side `OM8` and the host-side `OMB` are now the same expression, and must stay so. That pair was
+cross-checked independently afterwards (KITE, on #885): all sixteen combinations of m8 availability x `PF` x
+`LF_ACC16` x `LF_GOUT_M8_BF16` agree between the two, given that the probe's virtual architecture matches
+`gridOutK`'s - a static check, so it holds only while both predicates are read the same way and that premise stands.
+
+The same review found the other guard of this round too wide. `FM8W` read `LF_FLASHGRID_M8 && (D == 48 || D == 64)`,
+but on sm_75 and up `LF_M8N8K4` is 0 and the m8 blocks are preprocessed out - so a build with the switch on would have
+had D 48's own m16n8k16 branch stand down for the generic QK with its two `ldsm2` tails, on cards where the m8 route
+does not exist at all. It now reads `LF_M8N8K4 && LF_FLASHGRID_M8 && (D == 48 || D == 64)`: a no-op wherever the m8
+route is compiled in, which is the only place it was measured.
 
 | a 261-residue monomer from 5CAJ's chain B (kernel time) | off | on | | |
 |---|---:|---:|---:|---:|

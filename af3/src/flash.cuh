@@ -436,8 +436,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   // [qlo, qhi): the queries this launch computes (qhi 0: all n) - several GPUs, each its own query rows; biasRows: the
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
-  // (D 48/64 take the m8 path only when LF_FLASHGRID_M8 asks for it; see dev/af3.md)
-  constexpr bool FM8W = LF_FLASHGRID_M8 && (D == 48 || D == 64);
+  // (D 48/64 take the m8 path only when LF_FLASHGRID_M8 asks for it, and only where that
+  // instruction exists at all: on sm_75 and up LF_M8N8K4 is 0, the m8 blocks are preprocessed
+  // out, and a true value here would stand D 48's own branch down for a generic QK it beats)
+  constexpr bool FM8W = LF_M8N8K4 && LF_FLASHGRID_M8 && (D == 48 || D == 64);
   static_assert(BK % 16 == 0, "a key tile is whole k16 steps of the PV product");
   constexpr size_t STAGE = faStage<D, WARPS, BK, MASKED || STRIDED || D != 48 || WARPS != 8>();      // (8 warps: tokWide12's, no room for a mask it does not read)
   extern __shared__ __align__(16) unsigned char smem[];
