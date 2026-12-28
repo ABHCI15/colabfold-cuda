@@ -174,7 +174,14 @@ class ScorePyTest(unittest.TestCase):
             extra = run / "pred/T3"
             extra.mkdir()
             (extra / "T3.cif").write_text("stale")
-            # Overwrite prediction with newer mtime and verify eval/post is regenerated.
+            # Overwrite prediction with newer mtime and verify eval/post is regenerated and stale detail cache is cleared.
+            detail_dir = run / "eval" / "run" / "detail"
+            detail_dir.mkdir(parents=True, exist_ok=True)
+            stale_ost = detail_dir / "T1_42_0_structure_ost.json"
+            stale_dq = detail_dir / "T1_42_0_A_B__dockqv2.json"
+            other_detail = detail_dir / "T2_42_0_structure_ost.json"
+            for p in (stale_ost, stale_dq, other_detail):
+                p.write_text("{}", encoding="utf-8")
             pred_cif = run / "pred" / "T1" / "T1_sample0.cif"
             time.sleep(0.05)
             pred_cif.write_text("V2", encoding="utf-8")
@@ -188,6 +195,9 @@ class ScorePyTest(unittest.TestCase):
             self.assertEqual(post_cif.read_text(encoding="utf-8"), "POST:V2")
             with (run / "eval/run/prediction_reference.csv").open() as f:
                 self.assertEqual([r["pdb_id"] for r in csv.DictReader(f)], ["T1"])
+            self.assertFalse(stale_ost.exists(), "stale OST detail cache was not cleared on refold")
+            self.assertFalse(stale_dq.exists(), "stale DockQ v2 detail cache was not cleared on refold")
+            self.assertTrue(other_detail.exists(), "unrelated target detail cache was unexpectedly deleted")
 
     def test_coverage_does_not_borrow_an_interface_from_another_sample(self):
         with tempfile.TemporaryDirectory() as td:
