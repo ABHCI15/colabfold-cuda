@@ -1208,7 +1208,11 @@ inline bool bwdTcRun(const Sdpa& a, const BiasTile& bt, const __nv_bfloat16* q, 
     return false;
   for (int j = 0; j < 2; ++j)
     if (a.bias[j].grad && (a.bias[j].sb != 0 || a.bias[j].sq == 0)) return false;
-  if ((dqo && !cnt) || ((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)dO | (uintptr_t)bt.p) & 15) return false;
+  // The three 1D bulk copies need 16-byte sources. dQ uses red.v4 for every row, even
+  // without a narrowed dqo. The ordinary path can handle scalar-aligned views.
+  if ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)dO | (uintptr_t)bt.p |
+        (uintptr_t)lse | (uintptr_t)Di | (uintptr_t)dq) & 15) || (lddq & 3)) return false;
+  if (dqo && (!cnt || ((uintptr_t)dqo & 7) || (ldqo & 3))) return false;
   const uint64_t grid64 = (uint64_t)a.B * (uint64_t)a.H * (uint64_t)(a.K / KB);
   if (grid64 == 0 || grid64 > (uint64_t)INT_MAX) return false;
   if (!tc5::ready()) return false;
