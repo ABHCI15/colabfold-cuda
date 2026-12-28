@@ -450,10 +450,12 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
         const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
-        uint32_t pA[4], pB[4];
+        uint32_t pA[4], pB[4], nan = 0;   // (nan: a NaN is 0x7fff here and rounds to -0, the one value whose sign the rounding flips: put back below)
         auto maskBf = [&](uint32_t u) -> uint32_t {
-          if constexpr (HACC) return p.bfMask == 0xffffffffu ? u : ((u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask);
-          else return u;                      // (the rounding and the f16 sums both come with --approx)
+          if constexpr (HACC) {
+            if (p.bfMask == 0xffffffffu) return u;
+            const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
+          } else return u;                      // (the rounding and the f16 sums both come with --approx)
         };
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
           uint32_t tv, r;
@@ -469,6 +471,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
           pA[m] = maskBf(pA[m]); pB[m] = maskBf(pB[m]);
         }
+        if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
         const uint32_t at = uXY + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ (ch & 7u)) << 4);
         asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");

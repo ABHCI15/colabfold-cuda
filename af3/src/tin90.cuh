@@ -679,7 +679,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
           const uint32_t mrow = lane & 7, mch = mrow >> 1;
           const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
-          uint32_t pA[4], pB[4];
+          uint32_t pA[4], pB[4], nan = 0;   // (nan: a NaN is 0x7fff here and rounds to -0, the one value whose sign the rounding flips: put back below)
           auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
             uint32_t t, r;
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
@@ -697,11 +697,12 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
             pA[m] = maskBf2(gate2H(pa, ga, hmA));
             pB[m] = maskBf2(gate2H(pb, gb, hmB));
           }
+          if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
           if constexpr (SWZ) {
             const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
             const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4) + chLoc;

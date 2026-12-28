@@ -3203,7 +3203,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         };
 #pragma unroll
         for (int n4 = 0; n4 < 8; n4 += 4) {
-          uint32_t hA[4], hB[4], pA[4], pB[4];
+          uint32_t hA[4], hB[4], pA[4], pB[4], nan = 0;   // (nan: a NaN is 0x7fff here and rounds to -0, the one value whose sign the rounding flips: put back below)
 #pragma unroll
           for (int m = 0; m < 4; ++m) {
             const int nb = n4 + m;
@@ -3219,11 +3219,12 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             const float2 fb2 = __half22float2(*reinterpret_cast<const __half2*>(&b16));
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
             pA[m] = maskBf2(packB(fa2.x, fa2.y));
             pB[m] = maskBf2(packB(fb2.x, fb2.y));
           }
+          if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
           const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
           const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
           const uint32_t rowBase = sYu + ((mrow & 1) ? 8192u : 0u) + ch * 128u;
