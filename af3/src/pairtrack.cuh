@@ -330,6 +330,11 @@ inline std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transp
                                           {pre + ".vProjection", Wd, false}, {pre + ".gatingQuery", Wd, transposedQkg}});
 }
 
+// From how many tokens the 128-channel triangle's product is written in e4m3 from the second pass on (Hopper, --fp8 --approx). WARP: 384.
+#ifndef LF_PROD8_MIN
+#define LF_PROD8_MIN 385
+#endif
+inline bool prod8Tokens(int n) { return n > 528 || n >= LF_PROD8_MIN; }
 // Pass-0 frozen-scale E4M3 triangle product state (--approx only, AF3_TRI_PROD8: 0 off, 1 out TT8, 2 in TG, 3 both).
 struct TriProdE8State {
   static constexpr int MAX_SITES = 256;
@@ -1951,7 +1956,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
           const bool prodE8Dir = outgoing ? ((TRI_PROD8.mode & 1) != 0) : ((TRI_PROD8.mode & 2) != 0);
           bool useProdE8 = false;
-          float* prodScPtr = (TRI_PROD8.enabled && prodE8Dir && (n > 528 || (mC == np8 && tc8::takes400P8(np8, n, C))) &&
+          float* prodScPtr = (TRI_PROD8.enabled && prodE8Dir && (prod8Tokens(n) || (mC == np8 && tc8::takes400P8(np8, n, C))) &&
                               tout90::canConsumeProdE8(n, np8, outgoing))
                                  ? TRI_PROD8.lookupOrAdd(pre, useProdE8)
                                  : nullptr;

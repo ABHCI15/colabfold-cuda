@@ -837,6 +837,12 @@ __device__ __forceinline__ uint32_t tt8E8x2(float lo, float hi) {
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi));
   return (uint32_t)r;
 }
+__device__ __forceinline__ void chainRS128e8H_tt(uint32_t (&acc)[32], const uint32_t (&af)[4][4], uint32_t lo, uint32_t hi) {
+  gout90::mma128e8hz<0>(acc, af[0], lo, hi);
+  gout90::mma128e8h<32>(acc, af[1], lo, hi);
+  gout90::mma128e8h<64>(acc, af[2], lo, hi);
+  gout90::mma128e8h<96>(acc, af[3], lo, hi);
+}
 __device__ __forceinline__ void chainRS128e8_tt(float (&acc)[64], const uint32_t (&af)[4][4], uint32_t lo, uint32_t hi) {
   gout90::mma128e8<0, 0>(acc, af[0], lo, hi);
   gout90::mma128e8<32, 1>(acc, af[1], lo, hi);
@@ -873,6 +879,7 @@ __device__ __forceinline__ uint32_t normH2ToE8x2(uint32_t xH2, uint32_t neg4M2, 
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(sc));
   return (uint32_t)e;
 }
+template <int XSC = 32>
 __device__ __forceinline__ void lnProdE8LocalToQ8(uint32_t (&q8)[4][4], const uint32_t (&raw)[4][4], float prodEps) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
@@ -898,8 +905,8 @@ __device__ __forceinline__ void lnProdE8LocalToQ8(uint32_t (&q8)[4][4], const ui
   va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
   vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
   const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-  const float rA = 32.f * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
-  const float rB = 32.f * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
+  const float rA = (float)XSC * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
+  const float rB = (float)XSC * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
   const uint32_t negMA2 = tr90::packH(-4.f * mA, -4.f * mA);
   const uint32_t negMB2 = tr90::packH(-4.f * mB, -4.f * mB);
   const uint32_t rA2 = tr90::packH(fminf(0.25f * rA, 65504.f), fminf(0.25f * rA, 65504.f));
@@ -969,13 +976,21 @@ __device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
   return __hblt2(__habs2(h), lim) ? r : u;
 }
 
-template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2>
+// toutGin90K's gate and output sums in f16 (--fp8 --approx, weights e4m3), as WARP's. Off until scored.
+#ifndef LF_TOUTGIN_HSUM
+#define LF_TOUTGIN_HSUM 0
+#endif
+template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false>
 __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutGin90K R=3 requires PROD_E8");
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
   static_assert(!QKV_E8 || (GO_E8 && K8 && Q8 && LM == 3 && !HACC && K136), "toutGin90K QKV_E8 constraints");
   static_assert(!PROD_E8 || (QKV_E8 && PACK_M >= 1), "toutGin90K PROD_E8 constraints");
+  // GO_H: the gate's and the output's sums in f16. The rows stay at scale 1 (32 with f32 sums): a normalised row of 128 is at most
+  // sqrt(128) long (1/16 more once in e4m3) and a weight at most 448, so a sum stays below 1.0625 * 128 * 448 = 60,928: no overflow.
+  static_assert(!GO_H || QKV_E8, "toutGin90K GO_H requires QKV_E8");
+  constexpr float XS = GO_H ? 1.f : 32.f;
   using namespace tr90;
   using LQ = std::conditional_t<R_ == 3, LayTGQ8R3, LayTGQ8>;
   using LY = std::conditional_t<QKV_E8, LQ, std::conditional_t<GO_E8, LayTGE8, LayTG>>;
@@ -1229,8 +1244,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
         vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
         const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-        const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
-        const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float rA = (GO_E8 ? XS : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float rB = (GO_E8 ? XS : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
         const float mArA = -mA * rA, mBrB = -mB * rB;
         if constexpr (GO_E8) {
 #pragma unroll
@@ -1291,14 +1306,16 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       }
     }
     float accA[(HACC && !GO_E8) ? 1 : 64];
-    uint32_t accAH[HACC ? 32 : 1];
+    uint32_t accAH[(HACC || GO_H) ? 32 : 1];
     if (k == 0) barWait(wBarG, 0);
     if constexpr (!GO_E8) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
     }
     wgFence();
-    if constexpr (GO_E8) {
+    if constexpr (GO_H) {
+      chainRS128e8H_tt(accAH, go8, wglo, wghi);
+    } else if constexpr (GO_E8) {
       chainRS128e8_tt(accA, go8, wglo, wghi);
     } else if constexpr (HACC) {
       chainRS128H(accAH, af, wglo, wghi);
@@ -1333,7 +1350,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     {
       if constexpr (PROD_E8) {
         uint32_t q8[4][4];
-        lnProdE8LocalToQ8(q8, rawP8, prodEps);
+        lnProdE8LocalToQ8<GO_H ? 1 : 32>(q8, rawP8, prodEps);
         shflQ8ToGo8(go8o, q8, g, q);
       } else if constexpr (LM >= 2) {
         if constexpr (!PROD_E8 && QKV_E8) {
@@ -1352,8 +1369,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
         vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
         const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-        const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
-        const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
+        const float rA = (GO_E8 ? XS : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
+        const float rB = (GO_E8 ? XS : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
         const float mArA = -mA * rA, mBrB = -mB * rB;
         if constexpr (GO_E8) {
 #pragma unroll
@@ -1415,7 +1432,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     }
     // 3) Finish Wg -> g16; run Wo WGMMA
     wgWait0();
-    if constexpr (HACC && !GO_E8) fenceU(accAH); else fenceF(accA);
+    if constexpr ((HACC && !GO_E8) || GO_H) fenceU(accAH); else fenceF(accA);
     if constexpr (GO_E8) {
 #pragma unroll
       for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -1424,9 +1441,12 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
     }
     uint32_t g16[32];
+    const uint32_t hgH = GO_H ? packH(p.e8hg * 32.f, p.e8hg * 32.f) : 0u;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      if constexpr (GO_E8) {
+      if constexpr (GO_H) {
+        g16[2 * nb] = accAH[2 * nb]; g16[2 * nb + 1] = accAH[2 * nb + 1];
+      } else if constexpr (GO_E8) {
         const float hg = p.e8hg;
         g16[2 * nb]     = packH(accA[4 * nb] * hg,     accA[4 * nb + 1] * hg);
         g16[2 * nb + 1] = packH(accA[4 * nb + 2] * hg, accA[4 * nb + 3] * hg);
@@ -1447,7 +1467,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     }
     wgFence();
-    if constexpr (GO_E8) {
+    if constexpr (GO_H) {
+      chainRS128e8H_tt(accAH, go8o, wolo, wohi);
+    } else if constexpr (GO_E8) {
       chainRS128e8_tt(accA, go8o, wolo, wohi);
     } else if constexpr (HACC) {
       chainRS128H(accAH, fa, wolo, wohi);
@@ -1465,7 +1487,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(t) : "r"(h));
         asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x3F003F00u));
       } else {
-        if constexpr (GO_E8) asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(sGb[4 * (gi >> 1) + q]));
+        if constexpr (GO_H) asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(hgH), "r"(sGb[4 * (gi >> 1) + q]));
+        else if constexpr (GO_E8) asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(sGb[4 * (gi >> 1) + q]));
         else if constexpr (LM >= 2) asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u), "r"(sGb[4 * (gi >> 1) + q]));
         else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
@@ -1474,7 +1497,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     }
 #endif
     wgWait0();
-    if constexpr (HACC && !GO_E8) fenceU(accAH); else fenceF(accA);
+    if constexpr ((HACC && !GO_E8) || GO_H) fenceU(accAH); else fenceF(accA);
     if constexpr (GO_E8) {
 #pragma unroll
       for (int s = 0; s < 4; ++s) fenceR4(go8o[s]);
@@ -1510,7 +1533,17 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
         float2 o0 = make_float2(0.f, 0.f), o1 = o0;
         if constexpr (LM >= 2) { o0 = *reinterpret_cast<const float2*>(sOb + 8 * nb0 + 2 * q); o1 = *reinterpret_cast<const float2*>(sOb + 8 * nb1 + 2 * q); }
-        if constexpr (GO_E8) {
+        if constexpr (GO_H) {
+          const float io = p.e8io * 32.f;
+          const float2 a0a = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb0]));
+          const float2 a0b = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb0 + 1]));
+          const float2 a1a = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb1]));
+          const float2 a1b = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb1 + 1]));
+          n0 = packB(fmaf(fmaf(a0a.x, io, o0.x), g0a.x, bflo(x0a)), fmaf(fmaf(a0a.y, io, o0.y), g0a.y, bfhi(x0a)));
+          n1 = packB(fmaf(fmaf(a0b.x, io, o0.x), g0b.x, bflo(x0b)), fmaf(fmaf(a0b.y, io, o0.y), g0b.y, bfhi(x0b)));
+          n2 = packB(fmaf(fmaf(a1a.x, io, o1.x), g1a.x, bflo(x1a)), fmaf(fmaf(a1a.y, io, o1.y), g1a.y, bfhi(x1a)));
+          n3 = packB(fmaf(fmaf(a1b.x, io, o1.x), g1b.x, bflo(x1b)), fmaf(fmaf(a1b.y, io, o1.y), g1b.y, bfhi(x1b)));
+        } else if constexpr (GO_E8) {
           const float io = p.e8io;
           n0 = packB(fmaf(fmaf(accA[4 * nb0], io, o0.x), g0a.x, bflo(x0a)), fmaf(fmaf(accA[4 * nb0 + 1], io, o0.y), g0a.y, bfhi(x0a)));
           n1 = packB(fmaf(fmaf(accA[4 * nb0 + 2], io, o0.x), g0b.x, bflo(x0b)), fmaf(fmaf(accA[4 * nb0 + 3], io, o0.y), g0b.y, bfhi(x0b)));

@@ -56,6 +56,30 @@ TR90_DEVI void mma136e8(float (&d)[68], const uint32_t (&a)[4], uint32_t lo, uin
   }
 }
 #endif
+template <int OFF>
+TR90_DEVI void mma128e8h(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+      "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+      "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]),
+      "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15]),
+      "=r"(d[16]), "=r"(d[17]), "=r"(d[18]), "=r"(d[19]), "=r"(d[20]), "=r"(d[21]), "=r"(d[22]), "=r"(d[23]),
+      "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
 }  // namespace gout90
 
 #define LF_TOUT90_TU 1
@@ -118,9 +142,18 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
     lf_tu::setSmemOnce(kern, a, (size_t)LayTGQ8R3::SMEM, nm);
     lf_tu::launchPdl(kern, dim3(grid3), dim3(LayTGQ8R3::NTHR), (size_t)LayTGQ8R3::SMEM, stream, usePdl, p);
   };
-  const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L >= 512 || (p.L > 384 && p.L <= 400));
+  const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L > 384);
   if (k8q8) {
     if (qkvE8 && lm == 3 && goE8) {
+#if LF_TOUTGIN_HSUM
+      // (the gate's factor as a normal f16 number)
+      if (pm == 2 && 32.f * p.e8hg >= 6.2e-5f) {
+        if (prodE8 && useR3) { static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3,GH>"); }
+        else if (prodE8)     { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 2, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,GH>"); }
+        else                 { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, false, 2, true>, a, "tout90::toutGin90K8<3,P2,QE8,GH>"); }
+        return;
+      }
+#endif
       if (useR3 && prodE8 && pm == 2) {
         static LF_TLS bool a = false; goQ3(toutGin90K<true, true, 3, true, 2, false, true, true, false, true, 3>, a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3>");
         return;
