@@ -103,6 +103,13 @@ DI8_DEV uint32_t q4f(float a, float b, float c, float d, float s) {
   return rb(a * s) | (rb(b * s) << 8) | (rb(c * s) << 16) | (rb(d * s) << 24);
 }
 
+// Keep the integer data zero on an invalid row or column, but preserve its
+// nonfinite status through dequantization so watchStore requests a retry.
+// A cached bad weight column must signal again on every use, including replay.
+DI8_DEV float storedScale(float mx, bool ok, bool bad) {
+  return bad ? __int_as_float(0x7fc00000) : (ok ? mx * (1.f / 127.f) : 0.f);
+}
+
 #if LF_DIFF_I8_HAD256
 // Exact in-warp orthonormal 256-point Walsh-Hadamard Transform: y = (1/16) * H_256 * x (0 B SMEM, 0 barriers).
 // Layout A (lane8): lane in 0..31 holds 8 consecutive elements [lane*8 + 0..7].
@@ -181,7 +188,7 @@ __device__ __noinline__ void quantRowHadF32Cold(const uint4* __restrict__ xr, in
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
   const bool ok = (!bad && mx > 1e-30f && isfinite(mx));
   const float qSc = ok ? (127.f / mx) : 0.f;
-  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+  if (lane == 0) outSc[row] = storedScale(mx, ok, bad);
   uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
   for (int i = lane; i < n8; i += 32) {
     uint2 q = make_uint2(0u, 0u);
@@ -406,7 +413,7 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
     for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     const bool ok = (!bad && mx > 1e-30f && isfinite(mx));
     const float qSc = ok ? (127.f / mx) : 0.f;
-    if (lane == 0) outSc[row] = ok ? (mx * (1.f / 127.f)) : 0.f;
+    if (lane == 0) outSc[row] = storedScale(mx, ok, bad);
     uint2* or8 = reinterpret_cast<uint2*>(out8 + (size_t)row * K);
     for (int i = lane; i < n8; i += 32) {
       uint2 q = make_uint2(0u, 0u);
@@ -492,7 +499,7 @@ DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst,
     const float rmx = sm[0];
     const bool ok = (!sBad && rmx > 1e-30f && isfinite(rmx));
     const float qSc = ok ? (127.f / rmx) : 0.f;
-    if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    if (tid == 0) wSc[n] = storedScale(rmx, ok, sBad);
     for (int k0 = 0; k0 < K; k0 += 256) {
       if (ok) {
         const float v = wht256_cta256(__half2float(W[(size_t)(k0 + tid) * ldW + col]), tid, sW);

@@ -2973,12 +2973,12 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     const float rmx = fmaxf(redMx[b][0], fmaxf(redMx[b][1], redMx[b][2]));
 #if LF_DIFF_I8_HAD256
     const bool rbad = (redBad[b][0] | redBad[b][1] | redBad[b][2]) != 0;
-    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
 #else
-    const bool ok = (rmx > 1e-30f && isfinite(rmx));
+    constexpr bool rbad = false;
 #endif
+    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
     const float qSc = ok ? (127.f / rmx) : 0.f;
-    if (threadIdx.x == 0) (b ? outSc_2 : outSc)[row] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    if (threadIdx.x == 0) (b ? outSc_2 : outSc)[row] = diffi8::storedScale(rmx, ok, rbad);
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       *reinterpret_cast<uint32_t*>((b ? out8_2 : out8) + base + h * 128) =
@@ -3148,24 +3148,26 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
   {
     const float rmx = fmaxf(rmx3[0][0], fmaxf(rmx3[0][1], rmx3[0][2]));
 #if LF_DIFF_I8_HAD256
-    const bool ok = (!((rbad3[0][0] | rbad3[0][1] | rbad3[0][2]) != 0) && rmx > 1e-30f && isfinite(rmx));
+    const bool rbad = (rbad3[0][0] | rbad3[0][1] | rbad3[0][2]) != 0;
 #else
-    const bool ok = (rmx > 1e-30f && isfinite(rmx));
+    constexpr bool rbad = false;
 #endif
+    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
     const float qSc = ok ? (127.f / rmx) : 0.f;
-    if (threadIdx.x == 0) outSc[r] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    if (threadIdx.x == 0) outSc[r] = diffi8::storedScale(rmx, ok, rbad);
     *reinterpret_cast<uint2*>(out8 + (size_t)r * 768 + c) =
         ok ? make_uint2(diffi8::q4f(vv[0], vv[1], vv[2], vv[3], qSc), diffi8::q4f(vv[4], vv[5], vv[6], vv[7], qSc)) : make_uint2(0u, 0u);
   }
   if constexpr (Dual) {
     const float rmx = fmaxf(rmx3[1][0], fmaxf(rmx3[1][1], rmx3[1][2]));
 #if LF_DIFF_I8_HAD256
-    const bool ok = (!((rbad3[1][0] | rbad3[1][1] | rbad3[1][2]) != 0) && rmx > 1e-30f && isfinite(rmx));
+    const bool rbad = (rbad3[1][0] | rbad3[1][1] | rbad3[1][2]) != 0;
 #else
-    const bool ok = (rmx > 1e-30f && isfinite(rmx));
+    constexpr bool rbad = false;
 #endif
+    const bool ok = (!rbad && rmx > 1e-30f && isfinite(rmx));
     const float qSc = ok ? (127.f / rmx) : 0.f;
-    if (threadIdx.x == 0) outSc_2[r] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    if (threadIdx.x == 0) outSc_2[r] = diffi8::storedScale(rmx, ok, rbad);
     *reinterpret_cast<uint2*>(out8_2 + (size_t)r * 768 + c) =
         ok ? make_uint2(diffi8::q4f(uu[0], uu[1], uu[2], uu[3], qSc), diffi8::q4f(uu[4], uu[5], uu[6], uu[7], qSc)) : make_uint2(0u, 0u);
   }
