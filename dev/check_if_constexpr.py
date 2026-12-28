@@ -30,19 +30,36 @@ PORTS = ("af2", "af3", "ef2", "bioemu2", "rfd4p", "msap", "mfold", "plm", "omm",
 
 
 def blank(text):
-    """Comments and strings as spaces, so that every offset stays."""
-    pattern = r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"'
+    """Comments, strings and character literals as spaces, so that every offset stays."""
+    pattern = (
+        r'//[^\n]*|/\*.*?\*/'
+        r'|R"([^\s()\\]{0,16})\(.*?\)\1"'
+        r'|"(?:\\.|[^"\\\n])*"'
+        r'|(?:(?<![0-9A-Za-z_])|\b(?:u8|[uUL]))\'(?:\\.|[^\'\\\n])+\''
+    )
     return re.sub(pattern, lambda m: re.sub(r"[^\n]", " ", m[0]), text, flags=re.S)
 
 
+def at_bol(t, i):
+    """Whether only horizontal white space precedes i on its line."""
+    bol = t.rfind("\n", 0, i) + 1
+    return t[bol:i].strip() == ""
+
+
 def skip(t, i):
-    """Past white space and #pragma lines."""
+    """Past white space and preprocessor directive lines."""
     while i < len(t):
         if t[i].isspace():
             i += 1
-        elif t.startswith("#pragma", i):
-            end = t.find("\n", i)
-            i = len(t) if end < 0 else end
+        elif t[i] == "#" and at_bol(t, i):
+            while i < len(t):
+                end = t.find("\n", i)
+                if end < 0:
+                    return len(t)
+                cont = t[i:end].rstrip("\r").endswith("\\")
+                i = end + 1
+                if not cont:
+                    break
         else:
             break
     return i
@@ -94,10 +111,14 @@ def risky(t, i):
     """Is the body at i unbraced, and a loop or switch with a block in it (or an `if` round one)?"""
     i = skip(t, i)
     w = word(t, i)
-    if w in ("for", "while", "switch"):
+    if w in ("for", "while", "switch", "do"):
         return "{" in t[i:statement(t, i)]
     if w == "if" and "constexpr" not in t[i:t.index("(", i)]:
-        return risky(t, head(t, i))
+        body = head(t, i)
+        if risky(t, body):
+            return True
+        after = skip(t, statement(t, body))
+        return word(t, after) == "else" and risky(t, after + 4)
     return False
 
 
@@ -117,10 +138,20 @@ def self_test():
     loop, after = "for (;;) { f(); }", "\n#pragma unroll\nfor (;;) g();"
     bad = ["if constexpr (A)\n" + loop + after, "if constexpr (A) { f(); } else\n#pragma unroll\n" + loop + after,
            "if constexpr (A) { } else if constexpr (B)\n" + loop, "if constexpr (A) for (;;)\nfor (;;) { f(); }",
-           "if constexpr (A) if (x) " + loop, "if constexpr (A) switch (x) { default: f(); }"]
+           "if constexpr (A) if (x) " + loop, "if constexpr (A) switch (x) { default: f(); }",
+           "if constexpr (A) if (x) f(); else " + loop,
+           "if constexpr (A) do { f(); } while (0);" + after,
+           "if constexpr (A)\n#ifdef FOO\n" + loop + "\n#endif\n",
+           "#if X\nif constexpr (A) { f(); } else\n#endif\n#pragma unroll 1\n" + loop,
+           "char q = '\"'; if constexpr (A)\n" + loop,
+           "int n = 1'000; if constexpr (A)\n" + loop + " // don't"]
     good = ["if constexpr (A) { " + loop + " }" + after, "if constexpr (A) f();" + after, "if constexpr (A) for (;;) f();",
             "if constexpr (A) { f(); } else { " + loop + " }", "if (x) " + loop + after,
-            "// if constexpr (A)\n" + loop, "if constexpr (A) { } else if constexpr (B) { " + loop + " }"]
+            "// if constexpr (A)\n" + loop, "if constexpr (A) { } else if constexpr (B) { " + loop + " }",
+            "if constexpr (A) do f(); while (0);",
+            "if constexpr (A) { f(); }\n#else\n" + loop + "\n#endif\n",
+            "const char* s = R\"(if constexpr (A) for (;;) { f(); })\";",
+            "char b = '{'; if constexpr (A) { " + loop + " }"]
     wrong = [s for s in bad if len(find(s)) != 1] + [s for s in good if find(s)]
     for s in wrong:
         print("wrong on:\n" + s)
