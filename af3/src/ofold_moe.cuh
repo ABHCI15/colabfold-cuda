@@ -18,7 +18,7 @@
 #define LF_OFOLD_MOE80_V2 0
 #endif
 #ifndef LF_OFOLD_MOE80_V3
-#define LF_OFOLD_MOE80_V3 0
+#define LF_OFOLD_MOE80_V3 1
 #endif
 #ifndef LF_OFOLD_MOE80_I8
 #define LF_OFOLD_MOE80_I8 0

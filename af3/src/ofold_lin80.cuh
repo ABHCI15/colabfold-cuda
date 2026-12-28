@@ -1,6 +1,6 @@
 // ofold_lin80.cuh - Ampere+ (sm_80+) Dense Linear Crusher & INT8 IMMA Engine for OFold (--model=ofold).
 //
-// Five independent opt-in compile-time flags (all default OFF, zero env-var lookups):
+// Five independent compile-time flags (LF_OFOLD_LIN80 on by default, the others off; zero env-var lookups):
 //   1. -DLF_OFOLD_LIN80=1         : 16-bit Dense Linear (cublasLt s16816,
 //                                   FP16 OPM/PWA, 2x/4x weight concat, folded AdaLN, batched diffusion gates).
 //   2. -DLF_OFOLD_LIN80_I8=1      : Native sm_80 INT8 IMMA Engine V1 (per-channel weight cache, dynamic per-row
@@ -20,7 +20,7 @@
 #pragma once
 
 #ifndef LF_OFOLD_LIN80
-#define LF_OFOLD_LIN80 0
+#define LF_OFOLD_LIN80 1
 #endif
 #ifndef LF_OFOLD_LIN80_ROUTER
 #define LF_OFOLD_LIN80_ROUTER 0
