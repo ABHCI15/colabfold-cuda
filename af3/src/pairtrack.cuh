@@ -3350,7 +3350,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
-            ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain()) &&
+            ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain() || pairfuse80::allowBiasChain()) &&
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))
           R = n;
       }
@@ -4750,7 +4750,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         if (n <= 2048 && R == maxR && R < (size_t)n) {
           const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half) +
                                (size_t)heads * n * (size_t)stride * sizeof(half);
-          if ((!hasW(gPre + ".outputProjectionBias") && !hasW(gPre + ".gatingQueryBias")) &&
+          if (((!hasW(gPre + ".outputProjectionBias") && !hasW(gPre + ".gatingQueryBias")) || pairfuse80::allowBiasChain()) &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))
             R = n;
         }
