@@ -4115,7 +4115,7 @@ inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 // The token attention at 577 to 1,408 tokens with every operand in bytes (tokw8.cuh: WARP's, 9c4de55c): --fp8 --approx on a Hopper card of
 // 128 SMs or more, five samples. MODEL_ON is set in af3.cu by the model's own name.
 #ifndef LF_TOKW8
-#define LF_TOKW8 1
+#define LF_TOKW8 0   // (built and timed; off until its FoldBench score is in)
 #endif
 // ...its Q and K weights rotated head by head by a fixed orthogonal matrix, so every code of a row carries a 48th of every channel: the
 // products q . k are the same, their rounding errors average (WARP #863h). 0: as the model has them
