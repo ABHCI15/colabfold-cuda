@@ -78,6 +78,14 @@ struct WeightCacheLock {
 
 namespace weightcache_detail {
 
+struct FdGuard {
+  int fd = -1;
+  explicit FdGuard(int f) noexcept : fd(f) {}
+  ~FdGuard() noexcept { if (fd >= 0) close(fd); }
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+};
+
 inline bool preadAll(int fd, void* dst, size_t n, uint64_t off) noexcept {
   auto* p = static_cast<unsigned char*>(dst);
   size_t got = 0;
@@ -172,6 +180,7 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
     int fd = open(path.c_str(), O_RDONLY);
     struct stat st;
     if (fd < 0) return {};
+    weightcache_detail::FdGuard fdGuard(fd);
     bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
                  (!expected || (uint64_t)st.st_size == expected);
     uint64_t at = 0, bytes = valid ? (uint64_t)st.st_size : 0;
@@ -216,7 +225,6 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
       }
       at += length;
     }
-    close(fd);
     if (!valid || at != bytes) return {};
     files.push_back(path);
   }
@@ -517,9 +525,9 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
   std::vector<unsigned char> bigHdr;
   for (size_t fi = 0; fi < shards.size(); ++fi) {
     int fd = open(shards[fi].c_str(), O_RDONLY);
+    weightcache_detail::FdGuard fdGuard(fd);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0) {
-      if (fd >= 0) close(fd);
       fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
     }
     const uint64_t bytes = (uint64_t)st.st_size;
@@ -527,16 +535,16 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
     uint64_t at = 0;
     while (bytes - at >= 20) {
       int32_t h[5];
-      if (!reader.ensure(at, sizeof h)) { close(fd); fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1); }
+      if (!reader.ensure(at, sizeof h)) { fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1); }
       std::memcpy(h, reader.ptr(at), sizeof h);
       if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0 ||
           h[0] > 65536 || h[1] > 65536 || h[2] > 256 || h[3] > 128) {
-        close(fd); fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
+        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
       }
       const uint64_t hdrLen = 20ull + (uint64_t)h[0] + (uint64_t)h[1] + (uint64_t)h[2] + 4ull * (uint64_t)h[3];
       const unsigned char* hp = nullptr;
       if (hdrLen > bytes - at || !reader.readHeaderBytes(at, (size_t)hdrLen, bigHdr, hp)) {
-        close(fd); fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
+        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
       }
       WeightCacheRecord rec;
       const size_t s0 = (size_t)h[0], s1 = (size_t)h[1], s2 = (size_t)h[2], nd = (size_t)h[3];
@@ -553,7 +561,7 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
         for (int32_t d : rec.shape) count *= (size_t)d;
         if (rec.dtype == "int32" && count == 1 && rec.bytes == 4) {
           if (!reader.ensure(at + hdrLen, 4)) {
-            close(fd); fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
+            fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); LF_WEIGHTCACHE_EXIT(1);
           }
           std::memcpy(&rec.convention, reader.ptr(at + hdrLen), 4);
           rec.hasConvention = true;
@@ -564,7 +572,6 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       if (step > bytes - at) break;
       at += step;
     }
-    close(fd);
   }
   return blobRecordsFromCache(shards, rawRecs, forWalk);
 }

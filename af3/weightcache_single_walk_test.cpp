@@ -157,7 +157,9 @@ void testParityAndOrder(const std::string& root) {
   // Large tensor (>4 KiB) + int8 with 2D __q_scale in same shard.
   appendRecord(s0, "trunk", "big_f16", "float16", {64, 64}, nullptr, 64 * 64 * 2);
   appendRecord(s0, "trunk", "w_q", "int8", {16, 8}, nullptr, 16 * 8);
+  const size_t wqOff = s0.size() - 16 * 8;
   appendRecord(s0, "trunk", "w_q__q_scale", "float32", {2, 8}, nullptr, 2 * 8 * 4);
+  const size_t wqScaleOff = s0.size() - 2 * 8 * 4;
   // Duplicate record overridden later in s1 and in NPZ (blob-then-NPZ last-wins order).
   appendRecord(s0, "trunk", "dup_in_blob", "float32", {4}, nullptr, 16);
   appendRecord(s0, "lm", "shared_override", "float32", {2}, nullptr, 8);
@@ -169,7 +171,9 @@ void testParityAndOrder(const std::string& root) {
   appendRecord(s1, "trunk", "dup_in_blob", "float32", {8}, nullptr, 32);
   // int8 with 1D __q_scale.
   appendRecord(s1, "trunk", "w_q1d", "int8", {4, 8}, nullptr, 32);
+  const size_t wq1dOff = s1.size() - 32;
   appendRecord(s1, "trunk", "w_q1d__q_scale", "float32", {8}, nullptr, 32);
+  const size_t wq1dScaleOff = s1.size() - 32;
 
   writeFile(blobRaw + "/000", s0);
   writeFile(blobRaw + "/001", s1);
@@ -194,18 +198,30 @@ void testParityAndOrder(const std::string& root) {
     const auto refEntries = blobRecords(shards, forWalk);
     require(entriesEqual(fastEntries, refEntries), "single-walk matches reference blobRecords identically");
 
-    // Verify last-wins order: dup_in_blob from shard 1 (len 8), lm/shared_override from shard 2 (NPZ, len 4).
-    bool sawDup = false, sawShared = false, sawConv = false, sawLong = false;
+    // Verify last-wins order and direct BRec fields (independent of blobRecordsFromCache).
+    bool sawDup = false, sawShared = false, sawConv = false, sawLong = false, sawWq = false, sawWq1d = false;
     for (const auto& [name, b, shape] : fastEntries) {
       if (name == "__meta__/__convention__") sawConv = true;
       if (name == "trunk/dup_in_blob") { sawDup = (b.file == 1 && b.elements == 8); }
       if (name == "lm/shared_override") { sawShared = (b.file == 2 && b.elements == 4); }
       if (name == "trunk/" + longName) { sawLong = (b.file == 1 && b.kind == 7 && b.elements == 8); }
+      if (name == "trunk/w_q") {
+        sawWq = (b.file == 0 && b.byteOffset == wqOff && b.scaleOffset == wqScaleOff &&
+                 b.elements == 128 && b.kind == 6 && b.block == 8 && b.rows == 16 && b.rowBlocks == 2 &&
+                 shape == std::vector<double>({16.0, 8.0}));
+      }
+      if (name == "trunk/w_q1d") {
+        sawWq1d = (b.file == 1 && b.byteOffset == wq1dOff && b.scaleOffset == wq1dScaleOff &&
+                   b.elements == 32 && b.kind == 6 && b.block == 8 && b.rows == 4 && b.rowBlocks == 1 &&
+                   shape == std::vector<double>({4.0, 8.0}));
+      }
     }
     require(sawConv == forWalk, "__meta__/__convention__ presence matches forWalk");
     require(sawDup, "last same-name record across blob shards wins");
     require(sawShared, "blob-then-NPZ last-wins order preserved");
     require(sawLong, "header > 4096 B parsed accurately via bigHdr path");
+    require(sawWq, "trunk/w_q direct BRec offsets, rows, block, and 2D rowBlocks exact");
+    require(sawWq1d, "trunk/w_q1d direct BRec offsets, rows, block, and 1D rowBlocks exact");
   }
 }
 
