@@ -67,14 +67,17 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_BRIDGES
 #define LF_PAIRFUSE80_I8_BRIDGES 0
 #endif
+#ifndef LF_PAIRFUSE80_I8_RHAD128
+#define LF_PAIRFUSE80_I8_RHAD128 0
+#endif
 #ifndef LF_PAIRFUSE80_I8_TOUTTIN
-#define LF_PAIRFUSE80_I8_TOUTTIN LF_PAIRFUSE80_I8_BRIDGES
+#define LF_PAIRFUSE80_I8_TOUTTIN (LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_RHAD128)
 #endif
 #ifndef LF_PAIRFUSE80_I8_TOUTGIN
-#define LF_PAIRFUSE80_I8_TOUTGIN LF_PAIRFUSE80_I8_BRIDGES
+#define LF_PAIRFUSE80_I8_TOUTGIN (LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_RHAD128)
 #endif
 #ifndef LF_PAIRFUSE80_I8_GOUTGIN
-#define LF_PAIRFUSE80_I8_GOUTGIN LF_PAIRFUSE80_I8_BRIDGES
+#define LF_PAIRFUSE80_I8_GOUTGIN (LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_RHAD128)
 #endif
 #ifndef LF_PAIRFUSE80_I8_TIN
 #define LF_PAIRFUSE80_I8_TIN (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TOUTTIN)
@@ -333,12 +336,184 @@ __host__ __device__ __forceinline__ int pf8_sw64b(int r, int c16) {
 }
 
 // -----------------------------------------------------------------------------
+// CuBeans-evolved exact orthogonal RHad128 (Q_128 = H_128 * D_128) helpers for C=128 bridges
+// (af3/src/bean/pairfuse80_i8_rhad128.bean):
+//   - Offline weight packers apply H_128 * D_128 in SMEM on logK = 0..127 (untouched weights on disk).
+//   - Runtime quantizers apply the identical H_128 * D_128 in-register on one row at a time
+//     (logK = ks*32 + tig*8 + e): local WHT_8 (e) + 2 quad shuffles (tig) + local WHT_4 (ks).
+//   - Phase-2 reloads the just-written L1-hot pair row directly instead of holding zNew[2][16]
+//     live across Phase 1 -> Phase 2 (-32 regs), guaranteeing strict 0 B spills on sm_75/80/86!
+// -----------------------------------------------------------------------------
+static constexpr uint64_t PF8_RHAD128_M0  = 0x965a3c69a5c3695aULL;
+static constexpr uint64_t PF8_RHAD128_M1  = 0x3c96a55a693cc3a5ULL;
+static constexpr float PF8_INV_SQRT128    = 0.08838834764831845f;
+
+__device__ __forceinline__ float pf8_rhad128_signScale(int logK) {
+  const uint64_t m = (logK < 64) ? PF8_RHAD128_M0 : PF8_RHAD128_M1;
+  const bool neg = ((m >> (logK & 63)) & 1ULL) != 0ULL;
+  return neg ? -PF8_INV_SQRT128 : PF8_INV_SQRT128;
+}
+
+__device__ __forceinline__ float pf8_rhad128_pack_smem(float wv, int logK) {
+  __shared__ float smW[C128];
+  smW[logK] = wv * pf8_rhad128_signScale(logK);
+  __syncthreads();
+#pragma unroll
+  for (int s = 1; s < C128; s <<= 1) {
+    const float a = smW[logK];
+    const float b = smW[logK ^ s];
+    __syncthreads();
+    smW[logK] = ((logK & s) != 0) ? (b - a) : (a + b);
+    __syncthreads();
+  }
+  return smW[logK];
+}
+
+template <bool FAST_RCP>
+__device__ __forceinline__ void pf8_finishRHad128Single(
+    float (&v)[4][8], bool isLive, int tig,
+    uint32_t& p00, uint32_t& p01, uint32_t& p10, uint32_t& p11,
+    uint32_t& p20, uint32_t& p21, uint32_t& p30, uint32_t& p31,
+    float& xInvOut) {
+  auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
+  const bool hi1 = (tig & 1) != 0;
+  const bool hi2 = (tig & 2) != 0;
+#pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+    const uint64_t m = (ks < 2) ? PF8_RHAD128_M0 : PF8_RHAD128_M1;
+    const uint32_t s8 = (uint32_t)((m >> (((ks & 1) * 32) + tig * 8)) & 0xffu);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      v[ks][e] *= ((s8 & (1u << e)) ? -PF8_INV_SQRT128 : PF8_INV_SQRT128);
+    }
+    bf(v[ks][0], v[ks][1]); bf(v[ks][2], v[ks][3]); bf(v[ks][4], v[ks][5]); bf(v[ks][6], v[ks][7]);
+    bf(v[ks][0], v[ks][2]); bf(v[ks][1], v[ks][3]); bf(v[ks][4], v[ks][6]); bf(v[ks][5], v[ks][7]);
+    bf(v[ks][0], v[ks][4]); bf(v[ks][1], v[ks][5]); bf(v[ks][2], v[ks][6]); bf(v[ks][3], v[ks][7]);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float o1 = __shfl_xor_sync(~0u, v[ks][e], 1);
+      v[ks][e] = hi1 ? (o1 - v[ks][e]) : (v[ks][e] + o1);
+      const float o2 = __shfl_xor_sync(~0u, v[ks][e], 2);
+      v[ks][e] = hi2 ? (o2 - v[ks][e]) : (v[ks][e] + o2);
+    }
+  }
+  uint32_t uMax = 0u;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    bf(v[0][e], v[1][e]);
+    bf(v[2][e], v[3][e]);
+    bf(v[0][e], v[2][e]);
+    bf(v[1][e], v[3][e]);
+    if (isLive) {
+      uMax = max(uMax, max(pf8_absBits(v[0][e]), pf8_absBits(v[1][e])));
+      uMax = max(uMax, max(pf8_absBits(v[2][e]), pf8_absBits(v[3][e])));
+    }
+  }
+  uMax = pf8_quadMaxBits(uMax);
+  const float mx = __uint_as_float(uMax);
+  const bool ok = isLive && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+  const float qs = ok ? (FAST_RCP ? (126.99f * pf8_rcpFast(mx)) : (126.999f * pf8_rcp(mx))) : 0.f;
+  xInvOut = !isLive ? 0.f : (uMax >= 0x7f800000u ? __int_as_float(0x7fc00000)
+                                                 : (ok ? mx * (FAST_RCP ? (1.f / 126.99f) : (1.f / 126.999f)) : 0.f));
+  p00 = ok ? pf8_packS8x4(v[0][0], v[0][1], v[0][2], v[0][3], qs) : 0u;
+  p01 = ok ? pf8_packS8x4(v[0][4], v[0][5], v[0][6], v[0][7], qs) : 0u;
+  p10 = ok ? pf8_packS8x4(v[1][0], v[1][1], v[1][2], v[1][3], qs) : 0u;
+  p11 = ok ? pf8_packS8x4(v[1][4], v[1][5], v[1][6], v[1][7], qs) : 0u;
+  p20 = ok ? pf8_packS8x4(v[2][0], v[2][1], v[2][2], v[2][3], qs) : 0u;
+  p21 = ok ? pf8_packS8x4(v[2][4], v[2][5], v[2][6], v[2][7], qs) : 0u;
+  p30 = ok ? pf8_packS8x4(v[3][0], v[3][1], v[3][2], v[3][3], qs) : 0u;
+  p31 = ok ? pf8_packS8x4(v[3][4], v[3][5], v[3][6], v[3][7], qs) : 0u;
+}
+
+template <int LDP>
+__device__ __forceinline__ void pf8_quantPs2RowsRHad128(
+    const __nv_bfloat16* __restrict__ Ps, const float* __restrict__ stat, int R,
+    const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+    int ra, int tig, uint32_t (&xa)[4][4], float (&xInv)[2]) {
+#pragma unroll 1
+  for (int h = 0; h < 2; ++h) {
+    const int r = ra + h * 8;
+    const float mean = stat[r];
+    const float inv  = stat[R + r];
+    float v[4][8];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int cBase = ks * 32 + tig * 8;
+      const float4 sc0 = __ldg(reinterpret_cast<const float4*>(cnScale + cBase));
+      const float4 sc1 = __ldg(reinterpret_cast<const float4*>(cnScale + cBase + 4));
+      const float4 of0 = __ldg(reinterpret_cast<const float4*>(cnOffset + cBase));
+      const float4 of1 = __ldg(reinterpret_cast<const float4*>(cnOffset + cBase + 4));
+      v[ks][0] = (__bfloat162float(Ps[(cBase + 0) * LDP + r]) - mean) * inv * sc0.x + of0.x;
+      v[ks][1] = (__bfloat162float(Ps[(cBase + 1) * LDP + r]) - mean) * inv * sc0.y + of0.y;
+      v[ks][2] = (__bfloat162float(Ps[(cBase + 2) * LDP + r]) - mean) * inv * sc0.z + of0.z;
+      v[ks][3] = (__bfloat162float(Ps[(cBase + 3) * LDP + r]) - mean) * inv * sc0.w + of0.w;
+      v[ks][4] = (__bfloat162float(Ps[(cBase + 4) * LDP + r]) - mean) * inv * sc1.x + of1.x;
+      v[ks][5] = (__bfloat162float(Ps[(cBase + 5) * LDP + r]) - mean) * inv * sc1.y + of1.y;
+      v[ks][6] = (__bfloat162float(Ps[(cBase + 6) * LDP + r]) - mean) * inv * sc1.z + of1.z;
+      v[ks][7] = (__bfloat162float(Ps[(cBase + 7) * LDP + r]) - mean) * inv * sc1.w + of1.w;
+    }
+    uint32_t p00, p01, p10, p11, p20, p21, p30, p31;
+    float xi;
+    pf8_finishRHad128Single<true>(v, true, tig, p00, p01, p10, p11, p20, p21, p30, p31, xi);
+    if (h == 0) {
+      xa[0][0] = p00; xa[0][2] = p01; xa[1][0] = p10; xa[1][2] = p11;
+      xa[2][0] = p20; xa[2][2] = p21; xa[3][0] = p30; xa[3][2] = p31;
+      xInv[0] = xi;
+    } else {
+      xa[0][1] = p00; xa[0][3] = p01; xa[1][1] = p10; xa[1][3] = p11;
+      xa[2][1] = p20; xa[2][3] = p21; xa[3][1] = p30; xa[3][3] = p31;
+      xInv[1] = xi;
+    }
+  }
+}
+
+__device__ __forceinline__ void pf8_quantGath2RowsRHad128(
+    const half* __restrict__ gatheredRow, size_t rIdx0, size_t rIdx1, bool live0, bool live1,
+    int tig, uint32_t (&xa)[4][4], float (&xInv)[2]) {
+#pragma unroll 1
+  for (int h = 0; h < 2; ++h) {
+    const bool isLive = (h == 0) ? live0 : live1;
+    const size_t rowIdx = (h == 0) ? rIdx0 : rIdx1;
+    float v[4][8];
+    const half* gp = gatheredRow + rowIdx * C128 + tig * 8;
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      if (isLive) {
+        const uint4 u = *reinterpret_cast<const uint4*>(gp + ks * 32);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+        v[ks][0] = f0.x; v[ks][1] = f0.y; v[ks][2] = f1.x; v[ks][3] = f1.y;
+        v[ks][4] = f2.x; v[ks][5] = f2.y; v[ks][6] = f3.x; v[ks][7] = f3.y;
+      } else {
+        v[ks][0] = 0.f; v[ks][1] = 0.f; v[ks][2] = 0.f; v[ks][3] = 0.f;
+        v[ks][4] = 0.f; v[ks][5] = 0.f; v[ks][6] = 0.f; v[ks][7] = 0.f;
+      }
+    }
+    uint32_t p00, p01, p10, p11, p20, p21, p30, p31;
+    float xi;
+    pf8_finishRHad128Single<true>(v, isLive, tig, p00, p01, p10, p11, p20, p21, p30, p31, xi);
+    if (h == 0) {
+      xa[0][0] = p00; xa[0][2] = p01; xa[1][0] = p10; xa[1][2] = p11;
+      xa[2][0] = p20; xa[2][2] = p21; xa[3][0] = p30; xa[3][2] = p31;
+      xInv[0] = xi;
+    } else {
+      xa[0][1] = p00; xa[0][3] = p01; xa[1][1] = p10; xa[1][3] = p11;
+      xa[2][1] = p20; xa[2][3] = p21; xa[3][1] = p30; xa[3][3] = p31;
+      xInv[1] = xi;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Offline Weight Packers (run once per layer outside CUDA Graph capture)
 // All packers separate zero/tiny (scale=0.f) from non-finite (scale=NAN) so
 // broken weights propagate NaN instead of silently zeroing outputs.
 // -----------------------------------------------------------------------------
 
 // 1. Pack Wout [128, 128] row-major half -> 2 chunks of [4 ks][64 r][32 B sw32] int8 (16 KB) + wScale[128] f32.
+template <bool RHAD = false>
 __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out) {
   const int bidx = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
@@ -346,7 +521,10 @@ __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__
   const int t32 = in64 >> 5, cl = in64 & 31;
   const int logCol = hh * 64 + t32 * 32 + pf8_perm32(cl);
   const int logK = pf8_klog128(kPhys);
-  const float wv = __half2float(Wout[(size_t)logK * C128 + logCol]);
+  float wv = __half2float(Wout[(size_t)logK * C128 + logCol]);
+  if constexpr (RHAD) {
+    wv = pf8_rhad128_pack_smem(wv, logK);
+  }
 
   __shared__ uint32_t mxu[C128];
   mxu[kPhys] = pf8_absBits(wv);
@@ -372,6 +550,7 @@ __global__ void packWoutI8K(const half* __restrict__ Wout, uint8_t* __restrict__
 }
 
 // 2a. Pack WtIn (tiled triInTiles layout) -> 20 stages x 4 KB + scales (standalone/compat entry point).
+template <bool RHAD = false>
 __global__ void packWtInI8K(const half* __restrict__ WtIn, uint8_t* __restrict__ out) {
   const int bidx = (int)blockIdx.x;
   const int kPhys = (int)threadIdx.x;
@@ -392,6 +571,9 @@ __global__ void packWtInI8K(const half* __restrict__ WtIn, uint8_t* __restrict__
     const int chunk = t4 * 2 + sub16;
     wv = __half2float(WtIn[(size_t)4 * C128 * C128 + ((size_t)chunk * C128 + logK) * 16 + c16]);
     scIdx = 512 + t4 * 32 + logIn32;
+  }
+  if constexpr (RHAD) {
+    wv = pf8_rhad128_pack_smem(wv, logK);
   }
 
   __shared__ uint32_t mxu[C128];
@@ -419,6 +601,7 @@ __global__ void packWtInI8K(const half* __restrict__ WtIn, uint8_t* __restrict__
 
 // 2b. Pack TriIn directly from raw model weights Wp[128,256], Wgate[128,256], Wg[128,128]
 //     (zero extra triInTiles allocation during upfront admission!).
+template <bool RHAD = false>
 __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                const half* __restrict__ Wg, uint8_t* __restrict__ out) {
   const int bidx = (int)blockIdx.x; // 0..639
@@ -437,6 +620,9 @@ __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restri
     const int logCol = t4 * 32 + pf8_perm32(r);
     wv = __half2float(Wg[(size_t)logK * C128 + logCol]);
     scIdx = 512 + logCol;
+  }
+  if constexpr (RHAD) {
+    wv = pf8_rhad128_pack_smem(wv, logK);
   }
 
   __shared__ uint32_t mxu[C128];
@@ -463,6 +649,7 @@ __global__ void packWtInRawI8K(const half* __restrict__ Wp, const half* __restri
 }
 
 // 3a. Pack Wq[128,512] + Wb[128,16] row-major half (standalone/compat entry point).
+template <bool RHAD = false>
 __global__ void packWqkvgWbI8K(const half* __restrict__ Wq, const half* __restrict__ Wb,
                                int heads, uint8_t* __restrict__ out) {
   const int bidx = (int)blockIdx.x;
@@ -478,6 +665,9 @@ __global__ void packWqkvgWbI8K(const half* __restrict__ Wq, const half* __restri
   } else {
     const int h = bidx - NQ128;
     if (h < heads) wv = __half2float(Wb[(size_t)logK * 16 + h]);
+  }
+  if constexpr (RHAD) {
+    wv = pf8_rhad128_pack_smem(wv, logK);
   }
 
   __shared__ uint32_t mxu[C128];
@@ -516,6 +706,7 @@ __global__ void packWqkvgWbI8K(const half* __restrict__ Wq, const half* __restri
 // 3b. Pack GridIn directly from raw model weights:
 //     WqProj(out,in), WkProj(out,in), WvProj(in,out), WgProj(out,in), WbRaw(in,heads)
 //     (zero concatColumns/paddedColumns FP16 allocation during upfront admission!).
+template <bool RHAD = false>
 __global__ void packWqkvgWbRawI8K(const half* __restrict__ WqProj, const half* __restrict__ WkProj,
                                   const half* __restrict__ WvProj, const half* __restrict__ WgProj,
                                   const half* __restrict__ WbRaw, int heads, uint8_t* __restrict__ out) {
@@ -536,6 +727,9 @@ __global__ void packWqkvgWbRawI8K(const half* __restrict__ WqProj, const half* _
   } else {
     const int h = bidx - NQ128;
     if (h < heads) wv = __half2float(WbRaw[(size_t)logK * heads + h]);
+  }
+  if constexpr (RHAD) {
+    wv = pf8_rhad128_pack_smem(wv, logK);
   }
 
   __shared__ uint32_t mxu[C128];
@@ -813,6 +1007,78 @@ __device__ __forceinline__ void pf8_lnQuantZNewFast(
   }
 }
 
+template <bool FAST_RCP>
+__device__ __forceinline__ void pf8_lnQuantPair2RowsRHad128(
+    const __nv_bfloat16* __restrict__ pair,
+    size_t prIdx0, size_t prIdx1, float sumZ0, float sumZ1, bool live0, bool live1,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+    int tig, uint32_t (&xa)[4][4], float (&xInv)[2]) {
+#pragma unroll 1
+  for (int h = 0; h < 2; ++h) {
+    const bool isLive = (h == 0) ? live0 : live1;
+    const size_t prIdx = (h == 0) ? prIdx0 : prIdx1;
+    float s = (h == 0) ? sumZ0 : sumZ1;
+    s += __shfl_xor_sync(~0u, s, 1); s += __shfl_xor_sync(~0u, s, 2);
+    const float mean = s * (1.f / 128.f);
+    float q = 0.f;
+    const __nv_bfloat16* pr = pair + (isLive ? prIdx : 0u) * C128 + tig * 8;
+    if (isLive) {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint4 u = *reinterpret_cast<const uint4*>(pr + ks * 32);
+        const float2 f0 = pf8_bf2f(u.x);
+        const float2 f1 = pf8_bf2f(u.y);
+        const float2 f2 = pf8_bf2f(u.z);
+        const float2 f3 = pf8_bf2f(u.w);
+        const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
+        const float d4 = f2.x - mean, d5 = f2.y - mean, d6 = f3.x - mean, d7 = f3.y - mean;
+        q += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;
+      }
+    }
+    q += __shfl_xor_sync(~0u, q, 1); q += __shfl_xor_sync(~0u, q, 2);
+    const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
+    float v[4][8];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      if (isLive) {
+        const int cBase = ks * 32 + tig * 8;
+        const float4 sc0 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase));
+        const float4 sc1 = __ldg(reinterpret_cast<const float4*>(lnScale + cBase + 4));
+        const float4 of0 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase));
+        const float4 of1 = __ldg(reinterpret_cast<const float4*>(lnOffset + cBase + 4));
+        const uint4 u = *reinterpret_cast<const uint4*>(pr + ks * 32);
+        const float2 f0 = pf8_bf2f(u.x);
+        const float2 f1 = pf8_bf2f(u.y);
+        const float2 f2 = pf8_bf2f(u.z);
+        const float2 f3 = pf8_bf2f(u.w);
+        v[ks][0] = (f0.x - mean) * inv * sc0.x + of0.x;
+        v[ks][1] = (f0.y - mean) * inv * sc0.y + of0.y;
+        v[ks][2] = (f1.x - mean) * inv * sc0.z + of0.z;
+        v[ks][3] = (f1.y - mean) * inv * sc0.w + of0.w;
+        v[ks][4] = (f2.x - mean) * inv * sc1.x + of1.x;
+        v[ks][5] = (f2.y - mean) * inv * sc1.y + of1.y;
+        v[ks][6] = (f3.x - mean) * inv * sc1.z + of1.z;
+        v[ks][7] = (f3.y - mean) * inv * sc1.w + of1.w;
+      } else {
+        v[ks][0] = 0.f; v[ks][1] = 0.f; v[ks][2] = 0.f; v[ks][3] = 0.f;
+        v[ks][4] = 0.f; v[ks][5] = 0.f; v[ks][6] = 0.f; v[ks][7] = 0.f;
+      }
+    }
+    uint32_t p00, p01, p10, p11, p20, p21, p30, p31;
+    float xi;
+    pf8_finishRHad128Single<FAST_RCP>(v, isLive, tig, p00, p01, p10, p11, p20, p21, p30, p31, xi);
+    if (h == 0) {
+      xa[0][0] = p00; xa[0][2] = p01; xa[1][0] = p10; xa[1][2] = p11;
+      xa[2][0] = p20; xa[2][2] = p21; xa[3][0] = p30; xa[3][2] = p31;
+      xInv[0] = xi;
+    } else {
+      xa[0][1] = p00; xa[0][3] = p01; xa[1][1] = p10; xa[1][3] = p11;
+      xa[2][1] = p20; xa[2][3] = p21; xa[3][1] = p30; xa[3][3] = p31;
+      xInv[1] = xi;
+    }
+  }
+}
+
 // Cold inline exact-FP32 fixup for GridIn (row or col) when FP16-max overshoot or NaN occurs.
 __device__ __forceinline__ void pf8_fixupGinWarp(
     const __nv_bfloat16* __restrict__ pair,
@@ -1058,6 +1324,12 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
 
   // Normalize & dynamically quantize prod -> xa[4][4] in k_log128 order
   const int ra = warp * 16 + g, rb = ra + 8;
+  float xInv[2];
+  uint32_t xa[4][4];
+#if LF_PAIRFUSE80_I8_RHAD128
+  (void)rb;
+  pf8_quantPs2RowsRHad128<LDP>(Ps, stat, R, cnScale, cnOffset, ra, tig, xa, xInv);
+#else
   const float ma = stat[ra], ia = stat[R + ra], mb = stat[rb], ib = stat[R + rb];
   uint32_t uMaxA = 0u, uMaxB = 0u;
 #pragma unroll
@@ -1085,11 +1357,8 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
   const bool okB = (uMaxB > 0x0d800000u && uMaxB < 0x7f800000u);
   const float qsA = okA ? (126.99f * pf8_rcpFast(mxA)) : 0.f;
   const float qsB = okB ? (126.99f * pf8_rcpFast(mxB)) : 0.f;
-  float xInv[2] = {
-    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f),
-    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f)
-  };
-  uint32_t xa[4][4];
+  xInv[0] = (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f);
+  xInv[1] = (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f);
 #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
     const int cBase = ks * 32 + tig * 8;
@@ -1104,6 +1373,7 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
     xa[ks][2] = okA ? pf8_packS8x4(nA(4, sc1.x, of1.x), nA(5, sc1.y, of1.y), nA(6, sc1.z, of1.z), nA(7, sc1.w, of1.w), qsA) : 0u;
     xa[ks][3] = okB ? pf8_packS8x4(nB(4, sc1.x, of1.x), nB(5, sc1.y, of1.y), nB(6, sc1.z, of1.z), nB(7, sc1.w, of1.w), qsB) : 0u;
   }
+#endif
   __syncthreads();
 
   auto issue8K = [&](const uint8_t* src, int st) {
@@ -1122,22 +1392,19 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
 
   size_t prIdx[2];
   bool live[2];
-  const __nv_bfloat16* pr2[2];
-  const half* gr2[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    const size_t row = row0 + warp * 16 + g + 8 * h;
-    prIdx[h] = pairAt(row);
+    prIdx[h] = pairAt(row0 + warp * 16 + g + 8 * h);
     live[h] = prIdx[h] != SIZE_MAX;
-    pr2[h] = reinterpret_cast<const __nv_bfloat16*>(pair) + (live[h] ? prIdx[h] : 0) * C + tig * 8;
-    gr2[h] = t2 + (live[h] ? row : 0) * C + tig * 8;
   }
 
   const float* wOutSc = reinterpret_cast<const float*>(wOutPack + 16384);
   const int bRowL = (lane & 7) + ((lane >> 4) << 3), bC16L = (lane >> 3) & 1;
   const uint32_t bSwL = (uint32_t)pf8_sw32(bRowL, bC16L);
 
+#if !LF_PAIRFUSE80_I8_RHAD128
   uint32_t zNew[2][16];
+#endif
   float sumZ[2] = { 0.f, 0.f };
 
 #pragma unroll
@@ -1146,10 +1413,13 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       if (live[h]) {
-        gw[h][0] = *reinterpret_cast<const uint4*>(gr2[h] + hh * 64);
-        gw[h][1] = *reinterpret_cast<const uint4*>(gr2[h] + hh * 64 + 32);
-        pw[h][0] = *reinterpret_cast<const uint4*>(pr2[h] + hh * 64);
-        pw[h][1] = *reinterpret_cast<const uint4*>(pr2[h] + hh * 64 + 32);
+        const size_t row = row0 + warp * 16 + g + 8 * h;
+        const __nv_bfloat16* pr = reinterpret_cast<const __nv_bfloat16*>(pair) + prIdx[h] * C + hh * 64 + tig * 8;
+        const half* gr = t2 + row * C + hh * 64 + tig * 8;
+        gw[h][0] = *reinterpret_cast<const uint4*>(gr);
+        gw[h][1] = *reinterpret_cast<const uint4*>(gr + 32);
+        pw[h][0] = *reinterpret_cast<const uint4*>(pr);
+        pw[h][1] = *reinterpret_cast<const uint4*>(pr + 32);
       }
     }
     if (hh == 0) { pf8_cpWait<1>(); __syncthreads(); }
@@ -1176,8 +1446,10 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         if (!live[h]) {
+#if !LF_PAIRFUSE80_I8_RHAD128
 #pragma unroll
           for (int s = 0; s < 4; ++s) zNew[h][(hh * 2 + h4) * 4 + s] = 0u;
+#endif
           continue;
         }
         const uint32_t ps[4] = { pw[h][h4].x, pw[h][h4].y, pw[h][h4].z, pw[h][h4].w };
@@ -1192,16 +1464,22 @@ toutTin80I8K(const __nv_bfloat16* __restrict__ prod,
           v.x += ox * pf8_sigm(g2.x);
           v.y += oy * pf8_sigm(g2.y);
           o[s] = pf8_packBf2(v.x, v.y);
+#if !LF_PAIRFUSE80_I8_RHAD128
           zNew[h][(hh * 2 + h4) * 4 + s] = o[s];
+#endif
           const float2 zf = pf8_bf2f(o[s]);
           sumZ[h] += zf.x + zf.y;
         }
-        *reinterpret_cast<uint4*>(const_cast<__nv_bfloat16*>(pr2[h]) + hh * 64 + h4 * 32) = make_uint4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(pair) + prIdx[h] * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
       }
     }
   }
 
+#if LF_PAIRFUSE80_I8_RHAD128
+  pf8_lnQuantPair2RowsRHad128<true>(reinterpret_cast<const __nv_bfloat16*>(pair), prIdx[0], prIdx[1], sumZ[0], sumZ[1], live[0], live[1], inLnScale, inLnOffset, tig, xa, xInv);
+#else
   pf8_lnQuantZNew(zNew, sumZ, live, inLnScale, inLnOffset, tig, xa, xInv);
+#endif
 
   // Phase 2: NC=64 (2 x 4KB stages together -> 16 channels per iter, 256 threads = 100% active coalesced stores)
   __nv_bfloat16* Ta = reinterpret_cast<__nv_bfloat16*>(smem + 2u * ST_8K);
@@ -1383,6 +1661,12 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
   __syncthreads();
 
   const int ra = warp * 16 + g, rb = ra + 8;
+  float xInv[2];
+  uint32_t xa[4][4];
+#if LF_PAIRFUSE80_I8_RHAD128
+  (void)rb;
+  pf8_quantPs2RowsRHad128<LDP>(Ps, stat, R, cnScale, cnOffset, ra, tig, xa, xInv);
+#else
   const float ma = stat[ra], ia = stat[R + ra], mb = stat[rb], ib = stat[R + rb];
   uint32_t uMaxA = 0u, uMaxB = 0u;
 #pragma unroll
@@ -1410,11 +1694,8 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
   const bool okB = (uMaxB > 0x0d800000u && uMaxB < 0x7f800000u);
   const float qsA = okA ? (126.99f * pf8_rcpFast(mxA)) : 0.f;
   const float qsB = okB ? (126.99f * pf8_rcpFast(mxB)) : 0.f;
-  float xInv[2] = {
-    (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f),
-    (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f)
-  };
-  uint32_t xa[4][4];
+  xInv[0] = (uMaxA >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okA ? mxA * (1.f / 126.99f) : 0.f);
+  xInv[1] = (uMaxB >= 0x7f800000u) ? __int_as_float(0x7fc00000) : (okB ? mxB * (1.f / 126.99f) : 0.f);
 #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
     const int cBase = ks * 32 + tig * 8;
@@ -1429,6 +1710,7 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
     xa[ks][2] = okA ? pf8_packS8x4(nA(4, sc1.x, of1.x), nA(5, sc1.y, of1.y), nA(6, sc1.z, of1.z), nA(7, sc1.w, of1.w), qsA) : 0u;
     xa[ks][3] = okB ? pf8_packS8x4(nB(4, sc1.x, of1.x), nB(5, sc1.y, of1.y), nB(6, sc1.z, of1.z), nB(7, sc1.w, of1.w), qsB) : 0u;
   }
+#endif
   __syncthreads();
 
   auto issue64 = [&](const uint8_t* src, int st) {
@@ -1454,7 +1736,9 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
   const int bRowL = (lane & 7) + ((lane >> 4) << 3), bC16L = (lane >> 3) & 1;
   const uint32_t bSwL = (uint32_t)pf8_sw32(bRowL, bC16L);
 
+#if !LF_PAIRFUSE80_I8_RHAD128
   uint32_t zNew[2][16];
+#endif
   float sumZ[2] = { 0.f, 0.f };
 
 #pragma unroll
@@ -1501,8 +1785,10 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         if (!live[h]) {
+#if !LF_PAIRFUSE80_I8_RHAD128
 #pragma unroll
           for (int s = 0; s < 4; ++s) zNew[h][(hh * 2 + h4) * 4 + s] = 0u;
+#endif
           continue;
         }
         const uint32_t ps[4] = { pw[h][h4].x, pw[h][h4].y, pw[h][h4].z, pw[h][h4].w };
@@ -1517,7 +1803,9 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
           v.x += ox * pf8_sigm(g2.x);
           v.y += oy * pf8_sigm(g2.y);
           o[s] = pf8_packBf2(v.x, v.y);
+#if !LF_PAIRFUSE80_I8_RHAD128
           zNew[h][(hh * 2 + h4) * 4 + s] = o[s];
+#endif
           const float2 zf = pf8_bf2f(o[s]);
           sumZ[h] += zf.x + zf.y;
         }
@@ -1526,7 +1814,11 @@ toutGin80I8K(const __nv_bfloat16* __restrict__ prod,
     }
   }
 
+#if LF_PAIRFUSE80_I8_RHAD128
+  pf8_lnQuantPair2RowsRHad128<true>(reinterpret_cast<const __nv_bfloat16*>(pair), prIdx[0], prIdx[1], sumZ[0], sumZ[1], live[0], live[1], gLnScale, gLnOffset, tig, xa, xInv);
+#else
   pf8_lnQuantZNewFast(zNew, sumZ, (live[0] ? 1u : 0u) | (live[1] ? 2u : 0u), gLnScale, gLnOffset, tig, xa, xInv);
+#endif
 
   const float* wQSc = reinterpret_cast<const float*>(wGinPack + 65536 + 2048);
   const float* wBSc = wQSc + NQ;
@@ -1688,16 +1980,21 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
   issue64(wOutPack, 0);
   issue64(wOutPack + ST_64, 1);
 
-  unsigned pi[2], pj[2];
   bool live[2];
-  size_t rowIdx[2], colIdx[2];
+  size_t rowIdx[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    live[h] = ijOf(warp * 16 + g + 8 * h, pi[h], pj[h]);
-    rowIdx[h] = live[h] ? (size_t)pi[h] * nu + pj[h] : 0;
-    colIdx[h] = live[h] ? (size_t)pj[h] * nu + pi[h] : 0;
+    unsigned pih, pjh;
+    live[h] = ijOf(warp * 16 + g + 8 * h, pih, pjh);
+    rowIdx[h] = live[h] ? (size_t)pih * nu + pjh : 0;
   }
 
+  float xInv[2];
+  uint32_t xa[4][4];
+#if LF_PAIRFUSE80_I8_RHAD128
+  pf8_quantGath2RowsRHad128(gatheredRow, rowIdx[0], rowIdx[1], live[0], live[1], tig, xa, xInv);
+  asm volatile("" ::: "memory");
+#else
   uint4 gv[2][4];
   uint32_t uMax[2] = { 0u, 0u };
 #pragma unroll
@@ -1726,11 +2023,8 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
   const bool ok1 = live[1] && (uMax[1] > 0x0d800000u && uMax[1] < 0x7f800000u);
   const float qs0 = ok0 ? (126.99f * pf8_rcpFast(mx0)) : 0.f;
   const float qs1 = ok1 ? (126.99f * pf8_rcpFast(mx1)) : 0.f;
-  float xInv[2] = {
-    !live[0] ? 0.f : (uMax[0] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok0 ? mx0 * (1.f / 126.99f) : 0.f)),
-    !live[1] ? 0.f : (uMax[1] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok1 ? mx1 * (1.f / 126.99f) : 0.f))
-  };
-  uint32_t xa[4][4];
+  xInv[0] = !live[0] ? 0.f : (uMax[0] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok0 ? mx0 * (1.f / 126.99f) : 0.f));
+  xInv[1] = !live[1] ? 0.f : (uMax[1] >= 0x7f800000u ? __int_as_float(0x7fc00000) : (ok1 ? mx1 * (1.f / 126.99f) : 0.f));
 #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
     const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&gv[0][ks].x));
@@ -1746,16 +2040,20 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
     xa[ks][2] = ok0 ? pf8_packS8x4(a2.x, a2.y, a3.x, a3.y, qs0) : 0u;
     xa[ks][3] = ok1 ? pf8_packS8x4(b2.x, b2.y, b3.x, b3.y, qs1) : 0u;
   }
+#endif
 
   const float* wOutSc = reinterpret_cast<const float*>(wOutPack + 16384);
   const int bRowL = (lane & 7) + ((lane >> 4) << 3), bC16L = (lane >> 3) & 1;
   const uint32_t bSwL = (uint32_t)pf8_sw32(bRowL, bC16L);
 
+#if !LF_PAIRFUSE80_I8_RHAD128
   uint32_t zNew[2][16];
+#endif
   float sumZ[2] = { 0.f, 0.f };
 
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
+#if !LF_PAIRFUSE80_I8_RHAD128
     uint4 pw[2][2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -1765,6 +2063,7 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
         pw[h][1] = *reinterpret_cast<const uint4*>(pr + 32);
       }
     }
+#endif
     if (hh == 0) { pf8_cpWait<1>(); __syncthreads(); }
     else         { pf8_cpWait<0>(); __syncthreads(); issue64(wGinPack, 0); }
 
@@ -1801,11 +2100,18 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         if (!live[h]) {
+#if !LF_PAIRFUSE80_I8_RHAD128
 #pragma unroll
           for (int s = 0; s < 4; ++s) zNew[h][(hh * 2 + h4) * 4 + s] = 0u;
+#endif
           continue;
         }
+#if LF_PAIRFUSE80_I8_RHAD128
+        const uint4 pwh = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + rowIdx[h] * C + colOff);
+        const uint32_t ps[4] = { pwh.x, pwh.y, pwh.z, pwh.w };
+#else
         const uint32_t ps[4] = { pw[h][h4].x, pw[h][h4].y, pw[h][h4].z, pw[h][h4].w };
+#endif
         uint32_t o[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -1813,7 +2119,9 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
           const float ox = pf8_i2f(acc[h4 * 4 + s][2 * h])     * (xInv[h] * ws[2 * s])     + ob[2 * s];
           const float oy = pf8_i2f(acc[h4 * 4 + s][2 * h + 1]) * (xInv[h] * ws[2 * s + 1]) + ob[2 * s + 1];
           o[s] = pf8_packBf2(v.x + ox, v.y + oy);
+#if !LF_PAIRFUSE80_I8_RHAD128
           zNew[h][(hh * 2 + h4) * 4 + s] = o[s];
+#endif
           const float2 zf = pf8_bf2f(o[s]);
           sumZ[h] += zf.x + zf.y;
         }
@@ -1822,7 +2130,19 @@ goutGin80I8K(const half* __restrict__ gatheredRow, const uint8_t* __restrict__ w
     }
   }
 
+#if LF_PAIRFUSE80_I8_RHAD128
+  pf8_lnQuantPair2RowsRHad128<true>(reinterpret_cast<const __nv_bfloat16*>(pair), rowIdx[0], rowIdx[1], sumZ[0], sumZ[1], live[0], live[1], gLnScale, gLnOffset, tig, xa, xInv);
+#else
   pf8_lnQuantZNewFast(zNew, sumZ, (live[0] ? 1u : 0u) | (live[1] ? 2u : 0u), gLnScale, gLnOffset, tig, xa, xInv);
+#endif
+
+  unsigned pi[2], pj[2];
+  size_t colIdx[2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    (void)ijOf(warp * 16 + g + 8 * h, pi[h], pj[h]);
+    colIdx[h] = live[h] ? (size_t)pj[h] * nu + pi[h] : 0;
+  }
 
   const float* wQSc = reinterpret_cast<const float*>(wGinPack + 65536 + 2048);
   const float* wBSc = wQSc + NQ;
@@ -3623,9 +3943,9 @@ inline bool prepareToutTin(bool forceRescan = false) {
   for (const auto& s : specs) {
     uint8_t* dOut = guard.slab.ptr + off; off += WOUT_PACKED_BYTES;
     uint8_t* dIn  = guard.slab.ptr + off; off += WTIN_PACKED_BYTES;
-    packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    packWoutI8K<LF_PAIRFUSE80_I8_RHAD128 != 0><<<128, 128, 0, STREAM>>>(s.Wout, dOut);
     CK(cudaGetLastError());
-    packWtInRawI8K<<<640, 128, 0, STREAM>>>(s.Wp, s.Wgate, s.Wg, dIn);
+    packWtInRawI8K<LF_PAIRFUSE80_I8_RHAD128 != 0><<<640, 128, 0, STREAM>>>(s.Wp, s.Wgate, s.Wg, dIn);
     CK(cudaGetLastError());
     *s.slot = { dOut, dIn };
   }
@@ -3727,9 +4047,9 @@ inline bool prepareGinBoundary(const std::string& woutSuffix,
   for (const auto& s : specs) {
     uint8_t* dOut = guard.slab.ptr + off; off += WOUT_PACKED_BYTES;
     uint8_t* dGin = guard.slab.ptr + off; off += WGIN_PACKED_BYTES;
-    packWoutI8K<<<128, 128, 0, STREAM>>>(s.Wout, dOut);
+    packWoutI8K<LF_PAIRFUSE80_I8_RHAD128 != 0><<<128, 128, 0, STREAM>>>(s.Wout, dOut);
     CK(cudaGetLastError());
-    packWqkvgWbRawI8K<<<528, 128, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.heads, dGin);
+    packWqkvgWbRawI8K<LF_PAIRFUSE80_I8_RHAD128 != 0><<<528, 128, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.heads, dGin);
     CK(cudaGetLastError());
     *s.slot = { dOut, dGin };
   }
@@ -3825,6 +4145,9 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
                           __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim, int Kout) {
 #if LF_PAIRFUSE80_I8_TIN && !LF_REG_STAGES
   (void)WtIn;
+#if LF_PAIRFUSE80_I8_RHAD128
+  if (!lfmath::allowApprox()) return false;
+#endif
   const size_t ctas = (cs + 127) / 128;
   if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutTin()) return false;
@@ -3850,6 +4173,9 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
                           const float* qb, half* qkvgOut, half* biasOut,
                           int n, int np, size_t cs, int heads, int stride, int Kout) {
 #if LF_PAIRFUSE80_I8_GIN && !LF_REG_STAGES
+#if LF_PAIRFUSE80_I8_RHAD128
+  if (!lfmath::allowApprox()) return false;
+#endif
   const size_t ctas = (cs + 127) / 128;
   if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutGin()) return false;
@@ -3875,6 +4201,9 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
                           const float* qbCol, half* qkvgCol, half* biasCol,
                           int n, int heads, int stride, bool swapBias) {
 #if LF_PAIRFUSE80_I8_GOUT_GIN && !LF_REG_STAGES
+#if LF_PAIRFUSE80_I8_RHAD128
+  if (!lfmath::allowApprox()) return false;
+#endif
   const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
   const int np2d = (n + 7) & ~7;
   if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;

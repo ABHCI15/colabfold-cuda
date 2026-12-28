@@ -1,0 +1,65 @@
+// pairfuse80_i8_rhad128.bean - Formal CuBeans Algorithmic Specification for In-Register RHad128
+// Orthogonal Rotation inside Fused Ampere Pairformer INT8 Bridges (toutTin, toutGin, goutGin, C=128).
+//
+// Discovered via 1,200-evaluation open-ended Bitter Lesson evolution (cbean_pairfuse_bridges_evo.py)
+// across all 5 real OpenBind-0 pairformer bridge GEMM families (TriOut Wout, TriIn, GridRow QKVg,
+// GridCol QKVg, GridRow Wout), trained on r0 and validated on 21 completely unseen r2/r3 GEMMs:
+//   - Root cause: real pairformer activations LN(z) exhibit 10.5x-10.8x row crest factors (single-channel
+//     outliers at 7x-8.5x median) and nonzero affine means, causing plain per-row INT8 (#895 bridges)
+//     to hit 4.20% p99 error on TriOut Wout and 2.79-logit max|dQK| distortion in Triangle Attention.
+//   - Evolved solution: exact 128-point Rademacher-Hadamard orthogonal transform Q_128 = H_128 * D_128
+//     (where D_128 = diag(s_0..s_127), s_k in {-1, +1} and H_128 = (1/sqrt(128)) * H_2^{\otimes 7}):
+//       X @ W = (X * Q_128^T) @ (Q_128 * W) = (H_128 D_128 x)^T (H_128 D_128 w) identically!
+//   - Unseen r2/r3 validation (21 real GEMMs):
+//       Plain I8 (#895):  worstRel 0.02993 | worstP99 0.04196 (triOut) | max|dQK| 2.793
+//       RHad128 (this):   worstRel 0.01017 | worstP99 0.01402 (triOut) | max|dQK| 0.570 (4.9x lower!)
+//     Slashes error 2.4x-3.0x across TriOut/TriIn/GridRow/GridCol with ZERO extra SMEM, ZERO extra DRAM,
+//     ZERO extra IMMA ops, ZERO extra launches, and 100% untouched weights on disk (offline load-time pack).
+//
+// Production CUDA implementation: af3/src/pairfuse80_i8.cuh behind opt-in LF_PAIRFUSE80_I8_RHAD128=0.
+// In the existing 4-thread-quad register layout (logK = ks*32 + tig*8 + e), RHad128 executes in-register
+// via local WHT_8 (e) + local WHT_4 (ks) + 2 quad __shfl_xor_sync(1, 2) butterflies (tig), reusing a
+// single 32-float buffer across the 2 rows per quad (0 B stack/spills across sm_75/80/86).
+
+bean pairfuse80_i8_rhad128(
+    X:    bf16[M, C],
+    W:    f16[C, N],
+    RH:   f32[C, C]
+) -> (
+    Y:    f16[M, N]
+) {
+  par m in 0..M {
+    let mx_x = tile_fold r in 0..C using Max {
+      let xr = tile_fold k in 0..C using Sum {
+        f32(X[m, k]) * RH[r, k]
+      }
+      abs(xr)
+    }
+    let sx    = mx_x / 126.99
+    let inv_x = 126.99 / max(mx_x, 1e-30)
+
+    par n in 0..N {
+      let mx_w = tile_fold r in 0..C using Max {
+        let wr = tile_fold k in 0..C using Sum {
+          f32(W[k, n]) * RH[r, k]
+        }
+        abs(wr)
+      }
+      let sw    = mx_w / 127.0
+      let inv_w = 127.0 / max(mx_w, 1e-30)
+
+      let dot_i32 = tile_fold r in 0..C using Sum {
+        let xr = tile_fold k in 0..C using Sum {
+          f32(X[m, k]) * RH[r, k]
+        }
+        let wr = tile_fold k in 0..C using Sum {
+          f32(W[k, n]) * RH[r, k]
+        }
+        let qx = f32(i8(max(-127.0, min(127.0, xr * inv_x))))
+        let qw = f32(i8(max(-127.0, min(127.0, wr * inv_w))))
+        qx * qw
+      }
+      Y[m, n] := f16(dot_i32 * (sx * sw))
+    }
+  }
+}
