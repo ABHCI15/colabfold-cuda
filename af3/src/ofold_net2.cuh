@@ -308,6 +308,7 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   // the row gate (scoring columns: polymer tokens, token mask)
   const L g = p.sub("row_gate");
   const int Hg = g.dim("msa_projection/weight", 0);
+  if (Hg > 64) lfFailJob("OpenFold: the MSA row gate has more than 64 channels");      // (rowGateK pools 64)
   float* qz = tmpf((size_t)T * Cm); float* qn = tmpf((size_t)T * Cm); float* q = tmpf((size_t)T * Hg);
   maskRows(qz, query, c.polyMask, T, Cm);          // (a column no row scores: every row's polymer mask is the same)
   ln(qz, qn, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
