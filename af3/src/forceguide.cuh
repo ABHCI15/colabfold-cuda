@@ -37,6 +37,7 @@
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
 #include "pxproject.cuh"
+#include <chrono>
 
 namespace lf::force {
 
@@ -497,13 +498,16 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     std::fill(upd.begin(), upd.end(), 0.0);
 
     if (!chainOf.empty()) {
+      double spentThisCall = 0.0;
       for (size_t k = 0; k < n3; ++k) px[k] = (double)x[k];
       std::fill(pdelta.begin(), pdelta.end(), 0.0);
       const int before = lf::pxproject::countViolated(px.data(), ch.q.data(), pOrient.data(),
                                                       pOrient.size(), guide().chiralBuffer);
+      const auto t0 = std::chrono::steady_clock::now();
       lf::pxproject::projectChiralityPasses(px.data(), atoms, ch.q.data(), pOrient.data(),
                                             pOrient.size(), chainOf.data(), guide().chiralBuffer,
                                             pdelta.data());
+      spentThisCall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       double moved = 0.0;
       for (size_t k = 0; k < n3; ++k) moved = std::fmax(moved, std::fabs(pdelta[k]));
       for (size_t k = 0; k < n3; ++k) px[k] += pdelta[k];
@@ -512,14 +516,23 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const int after = lf::pxproject::countViolated(px.data(), ch.q.data(), pOrient.data(),
                                                      pOrient.size(), guide().chiralBuffer);
       for (size_t k = 0; k < n3; ++k) x[k] = (float)px[k];
-      static int said = 0;
-      if (said < 1) {
-        ++said;
+      // How often this runs decides whether the cost is believable: one call is 20 dense solves of
+      // (violated x violated), so a fold that looks cheap may simply not be doing the work.
+      static int calls = 0, saidFirst = 0;
+      static double spent = 0.0;
+      ++calls;
+      spent += spentThisCall;
+      if (!saidFirst) {
+        saidFirst = 1;
         std::fprintf(stderr,
                      "[guide] chirality projection: %zu centre(s), %d violated before and %d after "
                      "%d passes, largest atom move %.4f A\n",
                      pOrient.size(), before, after, 2 * 10, moved);
       }
+      // Every 200th call only: the cost is worth seeing, but not once a diffusion step.
+      if (calls % 200 == 0)
+        std::fprintf(stderr, "[guide] chirality projection: %d call(s), %.2f s in the solver\n",
+                     calls, spent);
     }
 
     for (int it = 0; it < GD_STEPS; ++it) {
