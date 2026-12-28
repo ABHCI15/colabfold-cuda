@@ -567,9 +567,11 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* score = scratch<float>("cf.scoreRows", per); float* paeL = scratch<float>("cf.paeRows", per * pb);
     float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
-    B16* rh = shareKept ? nullptr : scratch<B16>("cf.residRows", per * C);
+    // Both paths widen the staged host rows into xn before writing zc.
+    // On a rebuild prodR is free again after its projection, before rounding.
+    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(zc);
     float* prodR = nullptr; B16* r16 = nullptr;
-    if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = scratch<B16>("cf.resid16", per * C); }
+    if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = reinterpret_cast<B16*>(prodR); }
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, ql = (size_t)(i0 - lo) * T;
       const B16* rs = resid + ql * C;
@@ -599,8 +601,8 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
-    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows", "cf.residRows",
-                     "cf.prodc", "cf.resid16" });
+    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows",
+                     "cf.prodc" });
     if (keepPair && held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));   // (the trunk's share again)
     if (shareKept) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(resid)); }
   }

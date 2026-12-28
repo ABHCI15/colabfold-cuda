@@ -526,6 +526,8 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     B16* stack = kept && !keepPair ? z16Kept : dallocT<B16>(P * C);
     // the head's input rows [p0, p0 + n) into zc (f32): the trunk pair's rows normalised, the single and bond terms, the
     // outer product and the distance embedding. Read from the trunk pair on the device, else from its parked copy
+    // Stage the parked rows in prodc until zNorm reads them. The outer product
+    // then fills prodc, and after GEMM the buffer is free for BF16 rounding.
     auto buildRows = [&](size_t p0, size_t n, float* zc, float* xn, float* prodc, B16* stage) {
       const B16* src = kept ? z16Kept + p0 * C : stage;
       if (!kept) { CK(cudaMemcpyAsync(stage, reinterpret_cast<const B16*>(PARK_HOST) + p0 * C, n * C * 2, cudaMemcpyHostToDevice, STREAM)); }
@@ -544,13 +546,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
         (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), p0, n, T, C);
     };
     float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
-    float* prodc = scratch<float>("cf.prodc", per * C); B16* stage = scratch<B16>("cf.z16", per * C);
+    float* prodc = scratch<float>("cf.prodc", per * C); B16* stage = reinterpret_cast<B16*>(prodc);
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
       buildRows(p0, n, zc, xn, prodc, stage);
       ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stack + p0 * C, n * C);
     }
-    releaseScratch({ "cf.zc", "cf.xn", "cf.prodc", "cf.z16" });
+    releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
     B16* resid = keepPair ? nullptr : kept ? dallocT<B16>(P * C) : reinterpret_cast<B16*>(PARK_HOST);
     if (resid) CK(cudaMemcpyAsync(resid, stack, P * C * 2, cudaMemcpyDefault, STREAM));
     float* mask = scratch<float>("trunk.mask", P);
@@ -570,13 +572,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
         releaseScratch({ "ftri.", "ftr.", "trib." });
         s = nullptr; singles();
         float* rzc = scratch<float>("cf.zc", per * C); float* rxn = scratch<float>("cf.xn", per * C);
-        float* rprod = scratch<float>("cf.prodc", per * C); B16* rstage = scratch<B16>("cf.z16", per * C);
+        float* rprod = scratch<float>("cf.prodc", per * C); B16* rstage = reinterpret_cast<B16*>(rprod);
         for (size_t p0 = 0; p0 < P; p0 += per) {
           size_t n = std::min(per, P - p0);
           buildRows(p0, n, rzc, rxn, rprod, rstage);
           ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, stack + p0 * C, n * C);
         }
-        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc", "cf.z16" });
+        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
         mask = scratch<float>("trunk.mask", P);
         fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
       }
@@ -604,9 +606,10 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     }
     zc = scratch<float>("cf.zc", per * C); xn = scratch<float>("cf.xn", per * C);
     float* score = scratch<float>("cf.scoreRows", per);
-    B16* rh = kept || keepPair ? nullptr : scratch<B16>("cf.residRows", per * C);
+    // A parked residual is widened into xn before zc receives the stack.
+    B16* rh = kept || keepPair ? nullptr : reinterpret_cast<B16*>(zc);
     float* prodR = nullptr; B16* stageR = nullptr;
-    if (keepPair) { s = nullptr; singles(); prodR = scratch<float>("cf.prodc", per * C); stageR = scratch<B16>("cf.z16", per * C); }
+    if (keepPair) { s = nullptr; singles(); prodR = scratch<float>("cf.prodc", per * C); stageR = reinterpret_cast<B16*>(prodR); }
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
       if (keepPair) {       // (the residual as it would have been stored: built again, rounded to bf16, widened)
@@ -633,7 +636,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     if (keepPair) CK(cudaFree(stack));          // (the trunk pair untouched: the caller's)
     else if (kept) CK(cudaFree(resid));         // (a kept pair is the caller's, freed with z)
     else CK(cudaFree(stack));
-    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.residRows", "cf.prodc", "cf.z16",
+    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.prodc",
                      "cf.paeRows", "cf.tmRows1", "cf.tmInterfaceRows" });
     if (streamPae) paeDone = true;
   }
