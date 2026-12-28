@@ -4,6 +4,7 @@
 #pragma once
 #include "q16bytes.h"
 #include "sparsegrid80.h"
+#include "grid_chunks.h"
 #if LF_O16_BYTES == 2
 #include "o16bprobe.h"
 #endif
@@ -4388,17 +4389,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool ada64 = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 64 && gridTotal > R && R >= 16 &&
                      !GRID_JOIN.want && (MASK_ALL_ONES || !mask) && !FLASH_QHI && ccOf() == 89 && !flashRegStaged();
   // On Ada, changing the row limit by one moved a two-row tail between Mol-1 blocks and changed the output.
-  // Keep chunks aligned and borrow 16 rows for a short tail. directOut already requires MASK_ALL_ONES.
-  const bool adaWide = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 32 && C >= 256 && gridTotal > R && evenR >= 32 &&
+  // Keep chunks aligned and borrow 16 rows for a short tail when the cap permits it. At 16..31 rows,
+  // use 16-row chunks and a fixed tail: OpenDDE's 29/28-row cold/warm budgets otherwise changed its output.
+  // directOut already requires MASK_ALL_ONES.
+  const bool adaWide = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 32 && C >= 256 && gridTotal > R && evenR >= 16 &&
                        !GRID_JOIN.want && PAIR16 && directOut && ccOf() == 89;
   const size_t pairR = R / 2 * 2;
   const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {
     if (keep64) return std::min(R, left - 64 * ((left - 1) / R));
-    if (adaWide) {
-      if (left <= evenR) return left;
-      return left - evenR < 16 ? evenR - 16 : evenR;
-    }
+    if (adaWide) return adaWideChunkRows(left, evenR);
     if (ada64) {
       const size_t cap = paired ? pairR : R;
       if (left <= cap) return left;
