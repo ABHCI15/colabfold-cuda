@@ -253,6 +253,11 @@ inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<
       pos = (pos + 1) & pairHashMask;
     }
   };
+  auto insertPairKey = [&](uint64_t pk) {
+    size_t pos = (size_t)detail::mix64(pk) & pairHashMask;
+    while (pairHash[pos] != 0ull && pairHash[pos] != pk) pos = (pos + 1) & pairHashMask;
+    pairHash[pos] = pk;
+  };
   auto recordPair = [&](int c1, int c2) {
     if (densePairs) {
       pairMat[(size_t)c1 * C + (size_t)c2] = 1;
@@ -260,9 +265,16 @@ inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<
     } else {
       const uint32_t lo = (uint32_t)std::min(c1, c2), hi = (uint32_t)std::max(c1, c2);
       const uint64_t pk = ((uint64_t)(lo + 1u) << 32) | (uint64_t)(hi + 1u);
-      size_t pos = (size_t)detail::mix64(pk) & pairHashMask;
-      while (pairHash[pos] != 0ull && pairHash[pos] != pk) pos = (pos + 1) & pairHashMask;
-      pairHash[pos] = pk;
+      // Each distinct pair contributes one output. The count can grow quadratically
+      // in C, so leave empty slots for the next lookup even on well-connected inputs.
+      if (out.size() >= pairHash.size() / 2) {
+        if (pairHash.size() > pairHash.max_size() / 2) throw std::length_error("Too many chain pairs");
+        std::vector<uint64_t> old(pairHash.size() * 2, 0ull);
+        pairHash.swap(old);
+        pairHashMask = pairHash.size() - 1;
+        for (uint64_t k : old) if (k) insertPairKey(k);
+      }
+      insertPairKey(pk);
     }
     const int ch1 = rawChain[(size_t)c1], ch2 = rawChain[(size_t)c2];
     out.push_back({std::min(ch1, ch2), std::max(ch1, ch2)});

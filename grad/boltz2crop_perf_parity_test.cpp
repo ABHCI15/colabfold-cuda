@@ -306,6 +306,35 @@ static b2crop::Entry buildSyntheticB2Entry(uint64_t seed, int nChains, int resPe
 }
 
 int main(int argc, char** argv) {
+  {
+    b2crop::Entry e;
+    assertB2CropParity("empty_entry", e, 2, 0, 9);
+    e.tok = {{7, 0, {0., 0., 0.}, true, 1}};
+    e.chains = {7};
+    assertB2CropParity("one_token_chain", e, 1, 0, 10);
+    assertB2CropParity("missing_interface_side", e, 1, 0, 11, -1, {2, 7});
+    e.tok.push_back({9, 0, {1., 0., 0.}, true, 1});
+    e.tok.push_back({3, 0, {-1., 0., 0.}, true, 1});
+    e.tok.push_back({1, 0, {0., 1., 0.}, true, 1});
+    e.chains = {7, 9, 3, 1};
+    assertB2CropParity("no_interface_draws", e, 2, 0, 12);
+    assertB2CropParity("distance_tie_at_limit", e, 2, 0, 13, 7, {-1, -1}, 0, 0);
+  }
+  {
+    // Exercise sparse indexing and two growths with 49 groups of 41 and one of 40.
+    std::vector<std::array<double, 3>> points;
+    std::vector<int> chains;
+    for (int i = 0; i < 2049; ++i) {
+      points.push_back({16.0 * (i / 41), 0.0, 0.0});
+      chains.push_back(2048 - i);
+    }
+    const auto expected = ref_b2crop::interfaces(points, chains, 5.0);
+    const auto actual = b2crop::interfaces(points, chains, 5.0);
+    if (expected.size() != 40960 || actual != expected) {
+      std::fprintf(stderr, "FAIL sparse chain pair growth or ordering\n");
+      return 1;
+    }
+  }
   std::printf("Running adversarial, extreme-scale, and boundary tests for boltz2crop.h...\n");
 
   // 1. 15 A -> 20 A fallback and > 20 A interface error parity, including large (> 2048 pair) voxel path.
