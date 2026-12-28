@@ -56,7 +56,7 @@
 #define LF_GRID80_F16 1
 #endif
 #ifndef LF_GRID80_I8_SM89
-#define LF_GRID80_I8_SM89 0
+#define LF_GRID80_I8_SM89 1
 #endif
 #ifndef LF_GRID80_I8_SM89_ALL
 #define LF_GRID80_I8_SM89_ALL 0

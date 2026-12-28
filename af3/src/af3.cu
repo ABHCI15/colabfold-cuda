@@ -704,7 +704,7 @@ static int foldMain(int argc, char** argv) {
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
     pairfuse80_i8::warm();      // (prime ptxReady & smemAttr outside any capture: cold process and graph capture see identical state)
-    grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "protenix2" || m == "mol1" || m == "opendde_v2";
+    grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "mol1";   // (Protenix-2 missed its score with it, OpenDDE-v2 has none: LF_GRID80_I8_SM89_ALL)
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
 #endif
