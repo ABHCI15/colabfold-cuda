@@ -10,7 +10,7 @@
 #pragma once
 
 #ifndef LF_FL_SP_SEER
-#define LF_FL_SP_SEER 1
+#define LF_FL_SP_SEER 0
 #endif
 
 #if LF_FL_SP_SEER != 0
