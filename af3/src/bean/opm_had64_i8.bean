@@ -1,4 +1,4 @@
-// opm_had64_i8.bean - Formal CuBeans Algorithmic Specification for Ampere Had64 Dense INT8
+// opm_had64_i8.bean - Algorithmic reference for Ampere Had64 Dense INT8
 // Outer Product Mean (OPM) Contraction: P[(i, c), (j, e)] = down * sum_{s=0}^{S-1} L[s, i, c] * R[s, j, e]
 //
 // Mathematical identity (100% dense, zero dropped MSA sequences, untouched weights on disk):
@@ -7,8 +7,12 @@
 //   Q_Sp * Q_Sp^T = I_Sp identically, so for every (r, c) in [0, M) x [0, M) (M = n * O):
 //     sum_{s=0}^{S-1} L[s, r] * R[s, c] = sum_{k=0}^{Sp-1} (L^T Q_Sp)[r, k] * (R^T Q_Sp)[c, k]
 //   Had64 spreads sparse/spiky MSA row magnitudes (e.g., unmasked query row s=0 vs gapped rows)
-//   across 64-lane blocks before symmetric per-column INT8 quantization (max_abs / 127; quiet NaN
-//   on non-finite inputs, 0.0 on zero/tiny columns).
+//   across 64-lane blocks before symmetric per-column INT8 quantization.
+//   Qsp contains the first S rows of Q_Sp and all SP = ceil(S/64)*64 columns.
+//   The input sums omit the zero rows. The output sums need all SP terms.
+//   Example: at S = 1025 a unit impulse in the last row on each side yields
+//   64 products of 1/64 before scaling. Truncating the rotation to S keeps one.
+//   This describes the finite, representable path. CUDA retries on invalid range.
 //
 // Production CUDA kernels in af3/src/opmhad64_i8.cuh implement this specification with:
 //   - opmHad64Quant1PassK<USE_HAD64>: 1-pass coalesced 16-col transpose + Had64 + INT8 quant (Sp <= 1024)
@@ -19,33 +23,37 @@
 bean opm_had64_i8_contract(
     L: f16[S, M],
     R: f16[S, M],
-    Qsp: f32[S, S],
+    Qsp: f32[S, SP],
     down: f32
 ) -> (
     P: f16[M, M]
 ) {
   par r in 0..M {
-    let mxL = tile_fold k in 0..S using Max {
-      abs(tile_fold s in 0..S using Sum { f32(L[s, r]) * Qsp[s, k] })
+    let mxL = tile_fold k in 0..SP using Max {
+      let vL = tile_fold s in 0..S using Sum { f32(L[s, r]) * Qsp[s, k] }
+      abs(f32(f16(vL)))
     }
     let sL = mxL / 127.0
     let invL = 127.0 / (mxL + 1e-30)
 
     par c in 0..M {
-      let mxR = tile_fold k in 0..S using Max {
-        abs(tile_fold s in 0..S using Sum { f32(R[s, c]) * Qsp[s, k] })
+      let mxR = tile_fold k in 0..SP using Max {
+        let vR = tile_fold s in 0..S using Sum { f32(R[s, c]) * Qsp[s, k] }
+        abs(f32(f16(vR)))
       }
       let sR = mxR / 127.0
       let invR = 127.0 / (mxR + 1e-30)
 
-      let acc = tile_fold k in 0..S using Sum {
+      let acc = tile_fold k in 0..SP using Sum {
         let yL = tile_fold s in 0..S using Sum { f32(L[s, r]) * Qsp[s, k] }
         let yR = tile_fold s in 0..S using Sum { f32(R[s, c]) * Qsp[s, k] }
-        let qL = clamp(yL * invL, -127.0, 127.0)
-        let qR = clamp(yR * invR, -127.0, 127.0)
+        // The FP32 spacing at 1.5 * 2^23 is one. Match the bias used by
+        // opm_pack4_s8 to round the staged inputs to signed integer codes.
+        let qL = i32(f32(f32(f16(yL)) * invL + 12582912.0) - 12582912.0)
+        let qR = i32(f32(f32(f16(yR)) * invR + 12582912.0) - 12582912.0)
         qL * qR
       }
-      P[r, c] := f16(acc * (sL * down * sR))
+      P[r, c] := f16(f32(acc) * (sL * down * sR))
     }
   }
 }
