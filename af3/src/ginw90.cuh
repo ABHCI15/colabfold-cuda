@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
 
@@ -86,7 +87,9 @@ struct Params {
   bool tr, swap;
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
+#if LF_VSMOOTH_WIDE
   const float* vBias = nullptr;
+#endif
   float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
   // The LayerNorm moments the producing gout wrote, in pair-element order. null = reduce here.
   const float2* statsIn = nullptr;
@@ -161,9 +164,15 @@ GW90_DEVI int packSlot(int r) {
   return (r & ~9) | ((r >> 3) & 1) | (((r << 3) ^ r) & 8);
 }
 #if LF_GINW90_V_STMATRIX
+#if LF_VSMOOTH_WIDE
 GW90_DEVI uint32_t packV(const float* a, float scale, int g, float bx = 0.f, float by = 0.f) {
   const uint32_t lo = cvt_e4x2(fmaf(a[0], scale, -bx), fmaf(a[1], scale, -by));
   const uint32_t hi = cvt_e4x2(fmaf(a[2], scale, -bx), fmaf(a[3], scale, -by));
+#else
+GW90_DEVI uint32_t packV(const float* a, float scale, int g) {
+  const uint32_t lo = cvt_e4x2(a[0] * scale, a[1] * scale);
+  const uint32_t hi = cvt_e4x2(a[2] * scale, a[3] * scale);
+#endif
   // [A0,A1,B0,B1] -> [A0,B0,A1,B1] (B first on odd g).
   return __byte_perm(lo | (hi << 16), 0u, (g & 1) ? 0x1302u : 0x3120u);
 }
@@ -1158,12 +1167,20 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
             const int cc = 8 * h + c;
+#if LF_VSMOOTH_WIDE
             const float2 bv = p.vBias ? __ldg(reinterpret_cast<const float2*>(p.vBias + loc0 + 8 * c + 2 * q)) : make_float2(0.f, 0.f);
 #if LF_GINW90_V_STMATRIX
             v8[c] = packV(acc + 4 * cc, invV, g, bv.x, bv.y);
 #else
             v8[c] = cvt_e4x2(fmaf(acc[4 * cc], invV, -bv.x), fmaf(acc[4 * cc + 1], invV, -bv.y))
                   | (cvt_e4x2(fmaf(acc[4 * cc + 2], invV, -bv.x), fmaf(acc[4 * cc + 3], invV, -bv.y)) << 16);
+#endif
+#else
+#if LF_GINW90_V_STMATRIX
+            v8[c] = packV(acc + 4 * cc, invV, g);
+#else
+            v8[c] = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
+#endif
 #endif
           }
           if (elect) { tma_wait_read1(); }
@@ -2213,7 +2230,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n;
       if (!k8q8 || q0 || rows != N * N || wRows != rows || heads * 32 != C) { fprintf(stderr, "ginw90: packed keys and values asked for a part of the pair\n"); lfExit(1); }
       p.kvPack = kvPack;
+#if LF_VSMOOTH_WIDE
       p.vBias = vBias16;
+#endif
       p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * BM;
       p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, N}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
       p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((N + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);

@@ -3360,32 +3360,38 @@ inline bool gridChainF8(int n) {
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "gridin_wide_ada_host.cuh"
 #endif
-__global__ void wideVCorrK(const half* __restrict__ wKm, const float* __restrict__ beta,
+__global__ void wideVCorrK(const half* __restrict__ Wq, const float* __restrict__ beta,
                            float* __restrict__ outV, float* __restrict__ outV16, int C, int Wd) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= Wd) return;
-  const half* row = wKm + (size_t)(2 * Wd + j) * C;
+  // fp8TriHopper() keeps the full half weights. Adjacent lanes read adjacent V
+  // columns directly, without retaining a transposed copy of all four projections.
+  const half* v = Wq + 2 * Wd + j;
   float acc = 0.f;
-  for (int k = 0; k < C; ++k) acc = fmaf(beta[k], __half2float(row[k]), acc);
+  for (int k = 0; k < C; ++k) acc = fmaf(beta[k], __half2float(v[(size_t)k * 4 * Wd]), acc);
   outV[j] = acc;
   outV16[j] = acc * 0.0625f;
 }
 static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, const float* beta, int C, int Wd) {
-  static LF_TLS std::map<const half*, std::pair<float*, float*>> cache;
+  struct Entry { float* v = nullptr; bool eager = false; };
+  static LF_TLS std::map<std::tuple<const half*, const float*, int, int>, Entry> cache;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
-    for (auto& kv : cache) { CK(cudaFree(kv.second.first)); CK(cudaFree(kv.second.second)); }
+    for (auto& kv : cache) if (kv.second.v) CK(lfFree(kv.second.v));
     cache.clear();
   }), true);
   (void)hook;
-  auto it = cache.find(Wq);
-  if (it != cache.end()) return it->second;
-  const half* km = ptc::kMajor(Wq, C, 4 * Wd);
-  float *v = nullptr, *v16 = nullptr;
-  CK(keptMalloc(&v, (size_t)Wd * sizeof(float)));
-  CK(keptMalloc(&v16, (size_t)Wd * sizeof(float)));
-  wideVCorrK<<<(unsigned)((Wd + 63) / 64), 64, 0, STREAM>>>(km, beta, v, v16, C, Wd);
-  cache[Wq] = {v, v16};
-  return {v, v16};
+  auto& entry = cache[std::make_tuple(Wq, beta, C, Wd)];
+  if (!entry.v) CK(keptMalloc(&entry.v, (size_t)2 * Wd * sizeof(float)));
+  if (!entry.eager) {
+    // A capture may be discarded before launch. Keep the fill on the reader's
+    // stream, and reuse it across captures only after an eager enqueue.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    wideVCorrK<<<(unsigned)((Wd + 63) / 64), 64, 0, STREAM>>>(Wq, beta, entry.v, entry.v + Wd, C, Wd);
+    CK(cudaGetLastError());
+    entry.eager = cap == cudaStreamCaptureStatusNone;
+  }
+  return {entry.v, entry.v + Wd};
 }
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
@@ -4020,13 +4026,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
   static const bool g256Stream = true;
-// (--fp8 --approx, Protenix-2's eight 32-wide heads where the 4 x 4 kernel runs: ginw90 instead of gin256, for its packed keys
-// and values. Every other mode, length and card keeps gin256: ginw90 has no 16-bit form at 256 channels)
+  // Select the producer before sizing the chunks. A different row budget during
+  // capture must not send this weight through a new packer for the first time.
 #ifndef LF_G256_W90
 #define LF_G256_W90 1
 #endif
+#ifndef LF_G256_4X4
+#define LF_G256_4X4 1        // (the 4 x 4 kernel on 256 channels' eight 32-wide heads, Protenix-2's; Chai-1's are 64 wide)
+#endif
+#ifndef LF_GRID_PACK
+#define LF_GRID_PACK 1
+#endif
   if constexpr (std::is_same_v<T, half>) {
-    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && MASK_ALL_ONES &&
+    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && MASK_ALL_ONES &&
+                          (lfmath::allowApprox() || (LF_GRID_PACK && LF_G256_4X4 && fl90::vsmoothWideOn() &&
+                           !flashRegStaged() && !FLASH_QHI && !hasW(pre + ".outputProjectionBias"))) &&
                           fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
     g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
@@ -4371,17 +4385,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                             prs <= (size_t)INT_MAX;
         const bool gated16 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOutWhole || trOutChunk) && C % 16 == 0 && Wd % 16 == 0 &&
                              prs <= (size_t)INT_MAX && !fp8TriHopper() && (g256 || ginw90::mode16() >= 2) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
-#ifndef LF_G256_4X4
-#define LF_G256_4X4 1        // (the 4 x 4 kernel on 256 channels' eight 32-wide heads, Protenix-2's; Chai-1's are 64 wide)
-#endif
         // (not under --fp8 --approx: there FoldBench put its mean DockQ at -0.99 x 100, [-3.67, +1.15], where the bound is -2)
         const bool g4x4 = !g256 || (LF_G256_4X4 && !(fp8TriHopper() && lfmath::allowApprox()));
         const float vs = g4x4 && ((g256K8 && gated8) || gated16) ? (D == 64 ? (gated16 ? fl90::d64f16VScale(n, heads) : 1.f) : fl90::gated4x4VScale(n, heads, D)) : 1.f;
         fl90::GATE_OUT.vScale = vs;
-#ifndef LF_GRID_PACK
-#define LF_GRID_PACK 1
-#endif
-        // (--approx: keys and values straight into the attention's blocks, the values e4m3; what it leaves of qkvg's room holds them)
+        // Only a whole pass can store packed keys and values in the remaining QKVG space.
         uint8_t* kvPack = nullptr;
         if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && r0 == 0 && rows == (size_t)n) {
           const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)n + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;

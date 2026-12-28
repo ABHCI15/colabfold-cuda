@@ -1,4 +1,5 @@
 #pragma once
+#include "vsmooth_wide.h"
 #include "flash90_kern.cuh"
 #include "q16bytes.h"
 #include "hacc.h"
@@ -219,9 +220,6 @@ inline LF_TLS const float* V_CORR = nullptr;
 #endif
 inline LF_TLS bool VSMOOTH_MODEL_ON = false;      // (the models whose FoldBench score it was tested on: af3.cu)
 static inline bool vsmoothV8tOn() { return VSMOOTH_MODEL_ON && (LF_VSMOOTH_V8T >= 2 || (LF_VSMOOTH_V8T == 1 && pv8ApproxOn())); }
-#ifndef LF_VSMOOTH_WIDE
-#define LF_VSMOOTH_WIDE 0     // 1: wide-pair V-Smooth where --approx packs V in 8 bits; 2: --fp8 alone packs it too. Off until scored.
-#endif
 static inline bool vsmoothWideOn() { return LF_VSMOOTH_WIDE >= 2 || (LF_VSMOOTH_WIDE == 1 && pv8ApproxOn()); }
 inline LF_TLS bool Q_PACKED = false;
 inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)

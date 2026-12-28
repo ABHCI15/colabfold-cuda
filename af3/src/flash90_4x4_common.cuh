@@ -1,4 +1,5 @@
 #pragma once
+#include "vsmooth_wide.h"
 // Separate translation unit for Hopper 4-row x 4-query (4x4) PV_HACC triangle attention kernels.
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -1215,13 +1216,16 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
       gw = lanes4x4(tig, gw.x, gw.y);
       const float num = inv * p.e8Sc;
+#if LF_VSMOOTH_WIDE
       const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
+#endif
       uint32_t e[4];
 #pragma unroll
       for (int et = 0; et < 4; ++et) {
         const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
         const uint32_t gh = (et & 2) ? gw.y : gw.x;
         const float2 gv = e4x2f((et & 1) ? (gh >> 16) : (gh & 0xffffu));
+#if LF_VSMOOTH_WIDE
         float ox = fv.x * num, oy = fv.y * num;
         if constexpr (VSUB) {
           if (p.vCorr) {
@@ -1232,6 +1236,10 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         }
         uint16_t q;
         asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q) : "f"(ox * gate16(gv.x)), "f"(oy * gate16(gv.y)));
+#else
+        uint16_t q;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q) : "f"(fv.x * num * gate16(gv.x)), "f"(fv.y * num * gate16(gv.y)));
+#endif
         e[et] = q;
       }
       const uint2 out2 = lanes4x4(tig, e[0] | (e[1] << 16), e[2] | (e[3] << 16));
