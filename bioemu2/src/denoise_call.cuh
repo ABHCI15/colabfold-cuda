@@ -6,7 +6,7 @@
 
 namespace be2 {
 
-// the row maps of `samples` stacked samples: each atom to its token's conditioning row (padding atoms to 0), each
+// the row maps of `samples` stacked samples: each atom to its token's conditioning row (padding to zero row T), each
 // token to its own
 struct RowMaps { int samples = 0; int* atomTok = nullptr; int* tok = nullptr; };
 inline RowMaps ROW_MAPS;

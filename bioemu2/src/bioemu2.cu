@@ -447,7 +447,7 @@ static int foldInput(const Opts& given) {
     }
     contacts = download(probs, Pn);
   }
-  // (the denoiser side - its static context and every call - on the f16 tensor cores under --fast; the trunk keeps TF32)
+  // (the denoiser side - its static context and every call - enables GEMM_HALF on the fast path; trunk's linear() stays TF32)
   GEMM_HALF = FAST_PATH;
   releaseScratch();
   // GD and FK need only the forward context. The FKC corrector still needs the

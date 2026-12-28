@@ -1,4 +1,4 @@
-// bioemu2/src/steer.h on the host, as JSON, for tools/check-native-bioemu2-steering.mjs to hold to
+// cpp/bioemu2/src/steer.h on the host, as JSON, for tools/check-native-bioemu2-steering.mjs to hold to
 // shared/bioemu2/potentials.js and sampler.js (and to af3-any-model's recorded run):
 //
 //   steer-probe potentials <topology dump>                 every default potential's energy and gradient, one-hot
@@ -7,7 +7,7 @@
 //   steer-probe specs <potentials.yaml>                    the file's potentials and their parameters over t
 //   steer-probe bench <topology dump> [--shrink=<f>]       each potential's gradient, timed (the frame scaled by f: a
 //                                                          collapsed early estimate, where the overlap sums are dense)
-//   steer-probe toy <steering dump> <steps> [--compact]    a whole steered run on the toy denoiser (--compact: it
+//   steer-probe toy <topology dump> <steps> [--compact]    a whole steered run on the toy denoiser (--compact: it
 //                                                          returns the reference outright at every sigma)
 //
 // The tables are the dump's own host tables (tools/oracle/dump_bioemu2_topology.py), as the JavaScript checks read

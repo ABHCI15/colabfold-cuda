@@ -1,7 +1,7 @@
 // BioEmu2's building blocks: the weights read straight out of af3-any-model's blob (one scope,
 // diffuser/~/bioemu2, the vendor's PyTorch names and (out, in) layouts - converters/bioemu2.py is a rename), and
-// the kernels every stage shares. float32 throughout on the reference path (bioemu2/oracle.py); --fast
-// takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is af3's, and the
+// the kernels every stage shares. float32 throughout on the --f32 reference path (bioemu2/oracle_input.py); the default
+// fast path takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is af3's, and the
 // LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
 #include "../../ef2/src/ops.cuh"
@@ -200,8 +200,8 @@ inline void linear(const float* X, const float* Wt, float* Y, size_t rows, int i
   CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wt, in, X, ldx ? ldx : in, &beta, Y,
                  ldy ? ldy : out));
 }
-// ...from an input already in f16 / bf16 (written so by the kernel that made it: halfLn, adaLnTo, sigmoidMulTo,
-// swigluTo), so no conversion pass runs between
+// ...from an input already in f16 / bf16 (written so by the kernel that made it: lnTo, adaLn, sigmoidMulToK,
+// swigluInterleaved8K / swigluToK), so no conversion pass runs between
 template <class TH, class TY = float>
 inline void linearPre(const TH* Xh, const TH* Wh, TY* Y, size_t rows, int in, int out,
                       float beta = 0.f, int ldy = 0, float alpha = 1.f) {
@@ -415,7 +415,7 @@ inline void lnTo(const float* x, TH* y, size_t rows, int C, const float* scale, 
   if (C == 896) { lnToRegK<TH, 28, APPLY_SILU><<<g, 256, 0, STREAM>>>(x, y, rows, scale, offset, lx); return; }
   lnToK<TH, APPLY_SILU><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, lx);
 }
-// the SwiGLU's product from fc1|fc2's [rows, 2I] f16 output, into fc3's bf16 input.
+// the SwiGLU's product from fc1|fc2's [rows, 2I] f16 output, into fc3's f16 (/64) or bf16 input.
 // When fc1 and fc2 rows are interleaved in groups of 4 rows in w12 (interleavedSwigluMirror),
 // each pair of uint4s (16 halfs) in h12 holds [a0..a3, b0..b3, a4..a7, b4..b7], so swigluInterleaved8K
 // is a flat 1D stream kernel with zero row/col division or modulo.
@@ -1019,8 +1019,8 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
                   (xv[k].w - mean) * inv * (1.f + av.w) + bv.w);
   }
 }
-// rows of a token tensor broadcast to atoms (zero on padding atoms); and each token's centre atom (zero on
-// padding tokens)
+// rows of a token tensor broadcast to atoms (zero on padding atoms),
+// optionally accumulating with beta into out
 // (several samples stacked: `samples` blocks of N atoms and of T tokens)
 __global__ void tokensToAtomsK(const float* __restrict__ tok, const int* __restrict__ atomTok,
                                const int* __restrict__ atomPad, float* __restrict__ out,
@@ -1070,8 +1070,8 @@ inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo
 // ---------------------------------------------------------------- the SwiGLU transition
 // out = fc3(silu(fc1 x') * fc2 x'), x' = LN(x) when the module has a norm; with `residual` the output is added to
 // `out` (beta 1). A chunk of rows at a time: the widened rows are 2I a row.
-// GEMM_HALF: the input in f16 (from the caller's kernel, `xh`, or normed/converted here), fc1 | fc2 as ONE GEMM over
-// their stacked mirror, the SwiGLU into fc3's bf16 input
+// GEMM_HALF: the input in f16 (from the caller's kernel, `xh`, or normed/converted here), fc1 | fc2 fused or as ONE GEMM,
+// the SwiGLU into fc3's f16 (/64, recovered by alpha=64) or fallback bf16 input
 // fc1 | fc2 (torch [I][C] f32 each) as glu80's PLAIN weight, [2I][C] f16 in its column order: column n is tile n / BN, warp
 // column (n % BN) / 64, then 32 of fc1's rows and the matching 32 of fc2's
 __global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restrict__ w2, int C, int I, half* __restrict__ wt) {
@@ -1106,7 +1106,7 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
   size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2));
   half* c = xh ? nullptr : scratch<half>("be2.tr.xh", std::min(rows, chunk) * C);
   int lx = ldx ? ldx : C;
-  // (fc1 | fc2's output in bf16: the SwiGLU reads it once and it is the widest tensor of the layer - written f32 it was
+  // (fc1 | fc2's output in f16: the SwiGLU reads it once and it is the widest tensor of the layer - written f32 it was
   // 9 ms of an 82 ms step at 494 tokens)
   half* h12 = plain ? nullptr : scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
   __nv_bfloat16* g = scratch<__nv_bfloat16>("be2.tr.g", std::min(rows, chunk) * I);
