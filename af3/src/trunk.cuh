@@ -1903,7 +1903,7 @@ void templateEmbedding(Trunk& t, float* out) {
       }
     }
     // chai-1's fused projection's bias, once on the stack's input (af3-any-model FUSED_TEMPLATE_FEATURE_BIAS)
-    if (hasW(P + "templateFeatureBias")) addBiasK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, W(P + "templateFeatureBias"), pairs, Ct);
+    if (hasW(P + "templateFeatureBias")) launchAddBiasK(act, W(P + "templateFeatureBias"), pairs, Ct);
     if (outer) CK(cudaMemcpyAsync(before, act, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     // (and a sharded rank's share: the stack holds three 64-channel f32 shares and the triangle's operand share beside
     // it - 12,350 tokens on 4 ran out here)
@@ -2033,7 +2033,7 @@ void templateEmbedding(Trunk& t, float* out) {
       fusedExit = true;
       continue;
     }
-    if (outer) addK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, before, pairs * Ct);
+    if (outer) launchAddK(act, before, pairs * Ct);
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
     // reading an element before writing it)
     layerNorm2<float, float>(act, act, pairs, Ct, P + "outputLayerNormScale", P + "outputLayerNormOffset");
@@ -4987,7 +4987,7 @@ inline void distogramHalf(const float* pair, float* half_, size_t rows, int C, i
     linear<float, float>(pair, half_, rows, C, bins, D + "halfLogits");
   }
   // (a bias is in each half, so twice in the symmetrised logit - what those checkpoints were trained with)
-  if (hasW(D + "halfLogitsBias")) addBiasK<<<blocks(rows * bins), 256, 0, STREAM>>>(half_, W(D + "halfLogitsBias"), rows, bins);
+  if (hasW(D + "halfLogitsBias")) launchAddBiasK(half_, W(D + "halfLogitsBias"), rows, bins);
 }
 // ...from a bf16 pair (t.p16): its rows converted a chunk at a time
 inline void distogramHalfP(const float* pair, bool p16, float* half_, size_t rows, int C, int bins) {
@@ -5320,7 +5320,7 @@ inline float* contactProbabilitiesDevice(Trunk& t, size_t pairs) {
       distogramHalfP(own, t.p16, a, rows, C, bins);
       gatherTransposedK<<<blocks(rows * C * e / 16), 256, 0, STREAM>>>(t.pair, rowsT, n, C, r0, r, e);
       distogramHalfP(rowsT, t.p16, b, rows, C, bins);
-      addK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, b, rows * bins);
+      launchAddK(a, b, rows * bins);
       if (distogramSymScale() != 1.f) scaleK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, distogramSymScale(), rows * bins);
       contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + r0 * n, t.pairMask + r0 * n,
                                                       out + r0 * n, rows, bins);
@@ -5383,7 +5383,7 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
     size_t r = std::min(R, (size_t)t.shardRows - r0), rows = r * n;
     distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C), true, a, rows, C, bins);
     distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(zT.local) + r0 * n * C), true, b, rows, C, bins);
-    addK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, b, rows * bins);
+    launchAddK(a, b, rows * bins);
     if (distogramSymScale() != 1.f) scaleK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, distogramSymScale(), rows * bins);
     contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + hf + r0 * n, t.pairMask + hf + r0 * n,
                                                     (float*)outS.local + r0 * n, rows, bins);

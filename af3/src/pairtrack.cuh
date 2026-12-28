@@ -5032,7 +5032,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     float* o = scratch<float>("grid.out", prs * C);
     linear<T, float>(gathered, o, prs, Wd, C, pre + ".outputProjection");
-    if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
+    if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
   if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {

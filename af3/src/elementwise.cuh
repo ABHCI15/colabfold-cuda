@@ -36,6 +36,16 @@ __global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, siz
   }
 }
 
+// Match each vector path's number of workers. Slices can start on a scalar boundary.
+inline void launchAddK(float* y, const float* x, size_t n) {
+  bool wide = (n & 3) == 0 && (((uintptr_t)y | (uintptr_t)x) & 15) == 0;
+  addK<<<blocks(wide ? n >> 2 : n), 256, 0, STREAM>>>(y, x, n);
+}
+inline void launchAddBiasK(float* y, const float* b, size_t rows, int C) {
+  bool wide = (C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0;
+  addBiasK<<<blocks(rows * (wide ? C >> 2 : C)), 256, 0, STREAM>>>(y, b, rows, C);
+}
+
 __global__ void symmetriseK(const float* z, float* out, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t n = (size_t)T * T * C;

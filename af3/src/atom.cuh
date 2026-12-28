@@ -2989,7 +2989,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
     linear<float, float>(ln, proj, sh.tokens, Cs, C, E + ".embedTrunkSingleCond");
     float* perQuery = scratch<float>("enc.perQuery", qRows * C);
     convert(gatherOf("batch.tokensToQueries"), proj, perQuery, C);
-    addK<<<blocks(qRows * C), 256, 0, STREAM>>>(o.qCond, perQuery, qRows * C);
+    launchAddK(o.qCond, perQuery, qRows * C);
   }
   if (chai) {                 // chai: cond = LN(a [+ the trunk term]), affine-free, before the mask
     float* n = scratch<float>("enc.condLn", qRows * C);

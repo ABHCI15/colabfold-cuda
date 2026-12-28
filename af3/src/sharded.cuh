@@ -757,7 +757,7 @@ inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, i
     flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES && fast ? nullptr : mask, gathered, n, heads, D, r0, rows, false, scale);
     float* o = scratch<float>("grid.o", std::min<size_t>(R, rowsHere) * n * C);
     linear<T, float>(gathered, o, prs, Wd, C, pre + ".outputProjection");
-    if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
+    if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, false));
   }
   releaseIfShort(n, C, { "grid." });

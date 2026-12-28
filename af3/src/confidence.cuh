@@ -1497,7 +1497,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
         if (p16) transposedRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
         else transposedRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
         layerNorm2<float, float>(sym2, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
-        addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, ln2, cnt * C);
+        launchAddK(ln, ln2, cnt * C);
       }
       chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
@@ -1948,7 +1948,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
     } else {
       layerNormPairRows(pair, true, r0, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
       layerNormPairRows(trn, true, r0, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
-      addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, ln2, cnt * C);
+      launchAddK(ln, ln2, cnt * C);
     }
     chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
     expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f);
