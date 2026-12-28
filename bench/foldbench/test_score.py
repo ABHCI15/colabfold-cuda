@@ -92,6 +92,8 @@ class ScorePyTest(unittest.TestCase):
                 w = csv.DictWriter(f, fieldnames=fields)
                 w.writeheader()
                 w.writerows(rows)
+        (fb / "evaluation").mkdir(exist_ok=True)      # (the function foldbench_eval.py replaces)
+        (fb / "evaluation" / "eval_by_ost.py").write_text("def get_structure_value(*a):\n    return None\n", encoding="utf-8")
         (fb / "evaluate.py").write_text(eval_body, encoding="utf-8")
         (fb / "task_score_summary.py").write_text(
             "import argparse, pathlib\n"
