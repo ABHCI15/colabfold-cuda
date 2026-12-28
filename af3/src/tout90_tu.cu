@@ -242,7 +242,7 @@ void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool
   }
 }
 
-void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8) {
+void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8) {
   if (out8) {
     if (useEdge) {
       static LF_TLS bool a = false;
@@ -255,7 +255,6 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
     }
     return;
   }
-  static const bool ttHacc = haccAllowed();
   if (useEdge) {
     if (fold && ttHacc) {
       static LF_TLS bool a = false;

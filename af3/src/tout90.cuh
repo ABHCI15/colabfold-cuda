@@ -3354,7 +3354,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #endif
 }
 #else
-void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
+void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
 void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl);
 #endif
 
@@ -3470,7 +3470,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), out8);
+  tu_launchToutTin16(useEdge, fold, fl90::trunkHacc16(), p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), out8);
 #else
   if (out8) {
     if (useEdge) {
