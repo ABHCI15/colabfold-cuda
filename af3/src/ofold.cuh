@@ -930,7 +930,8 @@ inline int ofoldMain(int argc, char** argv) {
   // Let only that temporary source spill. compactWeights replaces it with a device allocation.
   for (int i = 0; i < (int)M.segs.size(); ++i) {
     auto& s = M.segs[i];
-    if (!f32 && pages::cardFree() < s.deviceBytes + s.deviceBytes / 2) {
+    // (256 MiB more: the FP32 weights that stay are copied while both are live, and the copies are padded)
+    if (!f32 && pages::cardFree() < s.deviceBytes + s.deviceBytes / 2 + ((size_t)256 << 20)) {
       int dev, concurrent;
       CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, dev));
