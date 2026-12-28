@@ -101,6 +101,32 @@ inline void endBlock() {
   s.armedN = 0;
 }
 
+// Shared device/mode/shape eligibility predicate used by both maybeSolve() and af3.cu's pass-4 graph rebuild.
+inline bool canRun(bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
+  if (!pair16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded) return false;
+  if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (ccOf() != 89) return false;
+  const bool f8 = fp8Attn();
+  if (f8) {
+    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return false;
+    if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return false;
+  } else {
+    if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return false;
+    if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return false;
+  }
+  if (shortPair((size_t)n * n, C)) return false;
+  return true;
+}
+
+// True iff LF_PAIR_MLA_LATE can actually activate at pass == LATE_PASS_MIN (avoids wasted trunkGraph rebuild).
+inline bool lateEligible(bool fast, bool pair16, int n, int C, bool hasMask, bool hasRawBias, bool isSharded) {
+  const HostState& s = STATE;
+  const int bit = fp8Attn() ? 2 : 1;
+  return LF_PAIR_MLA_LATE != 0 && fast && !s.declined &&
+         (s.ready < 0 || (s.ready & bit) != 0) &&
+         canRun(pair16, n, C, hasMask, hasRawBias, isSharded);
+}
+
 // Called inside pairUpdates<half> right after tri.out and BEFORE pairfuse80::FUSE_GIN arms & tri.in runs.
 // Solves fresh per-block/pass D_QK=16 weights for BOTH row and col directions on STREAM.
 inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
@@ -123,19 +149,9 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
     if (s.pass < 0 || s.blockIdx < b0 || s.blockIdx >= BLOCK_END) return;
     zone = (isLate && s.blockIdx < BLOCK_START) ? 1 : 0;
   }
-  if (!PAIR16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded || hasResidualInto) return;
-  if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
   if (!s.inConf && s.pass < PASS_MIN && s.storage) return;
-  if (ccOf() != 89) return;
+  if (hasResidualInto || !canRun(PAIR16, n, C, hasMask, hasRawBias, isSharded)) return;
   const bool f8 = fp8Attn();
-  if (f8) {
-    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return;
-    if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return;
-  } else {
-    if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return;
-    if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return;
-  }
-  if (shortPair((size_t)n * n, C)) return;
 
   const std::string p1 = pre + ".pairAttention1", p2 = pre + ".pairAttention2";
   if (!M.has(p1 + ".heads") || !M.has(p2 + ".heads") ||

@@ -1241,7 +1241,9 @@ static int foldMain(int argc, char** argv) {
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
-      if (pass == pair_mla::LATE_PASS_MIN && trunkGraph) {
+      if (pass == pair_mla::LATE_PASS_MIN && trunkGraph &&
+          pair_mla::lateEligible(fast, t.p16, t.n, t.C, !(MASK_ALL_ONES || !t.pairMask),
+                                 M.flag("trunk.dialect.bf16TriAttBias"), sharded(t))) {
         CK(cudaGraphExecDestroy(trunkGraph));
         trunkGraph = nullptr;
       }
