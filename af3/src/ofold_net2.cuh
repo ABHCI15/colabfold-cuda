@@ -111,6 +111,39 @@ template <class PT>
 inline void opm(const L& p, const float* m, const float* mm, const float* count, PT* z, int S, int T, int Cm, int Cz) {
   const int K = p.dim("left_projection/weight", 0);
   const size_t R = (size_t)S * T;
+#if LF_OFOLD_LIN80
+  const Wp wL = p("left_projection/weight"), wR = p("right_projection/weight"), wO = p("output_projection/weight");
+  if (!EXACT && wL.h && wR.h && wO.h) {
+    if (const half* wLR = lin80::getConcat2Half(wL.h, K, wR.h, K, Cm)) {
+      half* xH = tmp<half>(R * (size_t)Cm);
+      half* lrH = tmp<half>(R * (size_t)(2 * K));
+      ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+      lin80::gemmHalfOutRaw(xH, wLR, lrH, R, Cm, 2 * K);
+      fr(xH);
+      half* lH = tmp<half>(R * (size_t)K);
+      half* rH = tmp<half>(R * (size_t)K);
+      lin80::scaleSplitToHalfK<<<blocks(R * (size_t)K), 256, 0, STREAM>>>(lH, rH, lrH, mm, R, K);
+      fr(lrH);
+      const size_t rowBytes = (size_t)K * (size_t)T * (size_t)K * 4;
+      const int ci = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / rowBytes));
+      float* O = tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
+      half* outerH = tmp<half>((size_t)ci * (size_t)T * (size_t)K * (size_t)K);
+      float* y = tmpf((size_t)ci * (size_t)T * (size_t)Cz);
+      for (int i0 = 0; i0 < T; i0 += ci) {
+        const int n = std::min(ci, T - i0);
+        lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
+        lin80::opmRearrangeToHalfK<<<blocks((size_t)n * (size_t)T * (size_t)K * (size_t)K), 256, 0, STREAM>>>(
+            outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
+        lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
+        opmFinishMeanK<<<blocks((size_t)n * (size_t)T * (size_t)Cz), 256, 0, STREAM>>>(
+            z + (size_t)i0 * (size_t)T * (size_t)Cz, y, p("output_projection/bias"),
+            count + (size_t)i0 * (size_t)T, (size_t)n * (size_t)T, Cz, 1e-3f);
+      }
+      fr(lH); fr(rH); fr(O); fr(outerH); fr(y);
+      return;
+    }
+  }
+#endif
   float* x = tmpf(R * Cm); float* l = tmpf(R * K); float* r = tmpf(R * K);
   ln(m, x, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
   lin(x, p("left_projection/weight"), l, R, Cm, K); scaleRows(l, l, mm, R, K);
@@ -154,6 +187,40 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
   using XT = typename XOf<PT>::T;
   const int H = p.dim("pair_projection/weight", 0), inner = p.dim("value_projection/weight", 0), hs = inner / H;
   const size_t R = (size_t)S * T, P = (size_t)T * T;
+#if LF_OFOLD_LIN80
+  const Wp wV = p("value_projection/weight"), wG = p("gate_projection/weight"), wO = p("output_projection/weight");
+  if (!EXACT && wV.h && wG.h && wO.h) {
+    half* xH = tmp<half>(R * (size_t)Cm);
+    float* v = tmpf(R * (size_t)inner);
+    XT* zn = tmp<XT>(P * (size_t)Cz);
+    float* lg = tmpf(P * (size_t)H);
+    float* w = tmpf(P * (size_t)H);
+    ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+    lin(xH, wV, v, R, Cm, inner);
+    ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
+    lin(zn, p("pair_projection/weight"), lg, P, Cz, H);
+    fr(zn);
+    perm(w, lg, H, T, T, 1, (long long)T * H, H);
+    softmaxRows(w, (size_t)H * (size_t)T, T, mask2, T, -1e6f);
+    half* wH = tmp<half>(P * (size_t)H);
+    toHalfRowsK<float><<<blocks(P * (size_t)H), 256, 0, STREAM>>>(w, wH, P, H, H);
+    half* vhH = tmp<half>(R * (size_t)inner);
+    lin80::perm4ToHalfK<<<blocks(R * (size_t)inner), 256, 0, STREAM>>>(
+        vhH, v, T, S, hs, hs, inner, (long long)T * inner, 1, R * (size_t)inner);
+    float* oh = tmpf(R * (size_t)inner);
+    bgemm16(wH, vhH, oh, T, S * hs, T, H, (long long)P, (long long)T * S * hs, (long long)T * S * hs,
+            false, false, T, S * hs, S * hs);
+    fr(wH); fr(vhH);
+    perm4(v, oh, S, T, H, hs, hs, (long long)S * hs, (long long)T * S * hs, 1);
+    float* g = tmpf(R * (size_t)inner);
+    lin(xH, wG, g, R, Cm, inner);
+    half* vH = tmp<half>(R * (size_t)inner);
+    lin80::gateSigToHalf(vH, g, v, R * (size_t)inner);
+    lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
+    fr(xH); fr(v); fr(lg); fr(w); fr(oh); fr(g); fr(vH);
+    return;
+  }
+#endif
   float* x = tmpf(R * Cm); float* v = tmpf(R * inner); XT* zn = tmp<XT>(P * Cz); float* lg = tmpf(P * H); float* w = tmpf(P * H);
   ln(m, x, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
   lin(x, p("value_projection/weight"), v, R, Cm, inner);

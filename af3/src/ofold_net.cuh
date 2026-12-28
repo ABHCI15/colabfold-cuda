@@ -105,6 +105,35 @@ inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int
   }
   fr(g); fr(v);
 }
+#if LF_OFOLD_LIN80
+inline void swigluDenseH(const L& p, const half* xH, float* out, size_t rows, int C, float beta) {
+  const int Hd = p.dim("gate_projection/weight", 0);
+  const Wp wG = p("gate_projection/weight"), wV = p("value_projection/weight"), wO = p("output_projection/weight");
+  const half* wGV = lin80::getConcat2Half(wG.h, Hd, wV.h, Hd, C);
+  const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)128 << 20) / Hd));
+  if (wGV) {
+    half* gvH = tmp<half>(std::min(rows, page) * (size_t)(2 * Hd));
+    half* sH = tmp<half>(std::min(rows, page) * (size_t)Hd);
+    for (size_t r0 = 0; r0 < rows; r0 += page) {
+      const size_t n = std::min(page, rows - r0);
+      lin80::gemmHalfOutRaw(xH + r0 * (size_t)C, wGV, gvH, n, C, 2 * Hd);
+      lin80::swigluHalfSplit(gvH, sH, n, Hd);
+      lin(sH, wO, out + r0 * (size_t)C, n, Hd, C, nullptr, beta);
+    }
+    fr(gvH); fr(sH);
+    return;
+  }
+  float* g = tmpf(std::min(rows, page) * Hd); float* v = tmpf(std::min(rows, page) * Hd);
+  for (size_t r0 = 0; r0 < rows; r0 += page) {
+    const size_t n = std::min(page, rows - r0);
+    lin(xH + r0 * (size_t)C, wG, g, n, C, Hd);
+    lin(xH + r0 * (size_t)C, wV, v, n, C, Hd);
+    gate(g, g, v, n * Hd, 1);
+    lin(g, wO, out + r0 * (size_t)C, n, Hd, C, nullptr, beta);
+  }
+  fr(g); fr(v);
+}
+#endif
 // MoETransition (unconditioned), residual: x += MoE(LN(x * valid)); groups / valid repeat with period gRows.
 // A stack built without experts (the confidence head's) is a plain Transition: x += SwiGLU(LN(x)), no mask.
 // (rows a page at a time, each ~0.5 GB of float32 - positions are routed and transformed independently - so a pair
@@ -112,8 +141,28 @@ inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int
 template <class TX>
 inline void moeTransition(const L& p, TX* x, size_t rows, int C, const int* groups, const float* valid) {
   const size_t page = std::max<size_t>(65536, std::min<size_t>(rows, ((size_t)128 << 20) / C));
-  float* h = tmpf(std::min(rows, page) * C);
   const bool dense = !p.has("feed_forward/router/weight");
+#if LF_OFOLD_LIN80
+  if (dense && !EXACT && p.sub("feed_forward")("gate_projection/weight").h &&
+      p.sub("feed_forward")("value_projection/weight").h && p.sub("feed_forward")("output_projection/weight").h) {
+    half* hH = tmp<half>(std::min(rows, page) * (size_t)C);
+    float* o = std::is_same_v<TX, float> ? nullptr : tmpf(std::min(rows, page) * (size_t)C);
+    for (size_t r0 = 0; r0 < rows; r0 += page) {
+      const size_t n = std::min(page, rows - r0);
+      TX* xp = x + r0 * (size_t)C;
+      ln(xp, hH, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+      if constexpr (std::is_same_v<TX, float>) {
+        swigluDenseH(p.sub("feed_forward"), hH, xp, n, C, 1.f);
+      } else {
+        swigluDenseH(p.sub("feed_forward"), hH, o, n, C, 0.f);
+        add(xp, o, n * (size_t)C);
+      }
+    }
+    fr(hH); fr(o);
+    return;
+  }
+#endif
+  float* h = tmpf(std::min(rows, page) * C);
   float* o = dense && std::is_same_v<TX, float> ? nullptr : tmpf(std::min(rows, page) * C);
   for (size_t r0 = 0; r0 < rows; r0 += page) {
     const size_t n = std::min(page, rows - r0);
@@ -150,6 +199,54 @@ template <class TX>
 inline void mha(const L& a, const TX* qin, const TX* kvin, int B, int Lq, int Lk, int Cq, int Ckv, int H,
                 AttnP ap, float* upd) {
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
+#if LF_OFOLD_LIN80
+  const Wp wQ = a("query_projection/weight"), wK = a("key_projection/weight"),
+           wV = a("value_projection/weight"), wG = a("gate_projection/weight"), wO = a("output_projection/weight");
+  if (!EXACT && wQ.h && wK.h && wV.h && wG.h && wO.h) {
+    const size_t nqRows = (size_t)B * (size_t)Lq;
+    const size_t nkRows = (size_t)B * (size_t)Lk;
+    const float* qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
+    if (qin == kvin && Cq == Ckv && Lq == Lk) {
+      if (const half* wQKVg = lin80::getConcat4Half(wQ.h, inner, wK.h, inner, wV.h, inner, wG.h, inner, Cq)) {
+        float* qkvg = tmpf(nqRows * (size_t)(4 * inner));
+        float* o = tmpf(nqRows * (size_t)inner);
+        lin80::gemmFloatOutRaw(qin, wQKVg, qkvg, nqRows, Cq, 4 * inner);
+        if (qBias) lin80::addBiasStrided(qkvg, qBias, nqRows, inner, 4 * inner);
+        ap.q = qkvg; ap.k = qkvg + inner; ap.v = qkvg + 2 * inner; ap.o = o;
+        ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
+        ap.ldq = ap.ldk = ap.ldv = 4 * inner; ap.ldo = inner;
+        attention(ap);
+        half* oH = tmp<half>(nqRows * (size_t)inner);
+        lin80::mulSigStridedToHalf(oH, o, qkvg + 3 * inner, nqRows, inner, 4 * inner);
+        fr(o); fr(qkvg);
+        lin(oH, wO, upd, nqRows, inner, Cout);
+        fr(oH);
+        return;
+      }
+    } else {
+      const half* wQG = lin80::getConcat2Half(wQ.h, inner, wG.h, inner, Cq);
+      const half* wKV = lin80::getConcat2Half(wK.h, inner, wV.h, inner, Ckv);
+      if (wQG && wKV) {
+        float* qg = tmpf(nqRows * (size_t)(2 * inner));
+        float* kv = tmpf(nkRows * (size_t)(2 * inner));
+        float* o = tmpf(nqRows * (size_t)inner);
+        lin80::gemmFloatOutRaw(qin, wQG, qg, nqRows, Cq, 2 * inner);
+        if (qBias) lin80::addBiasStrided(qg, qBias, nqRows, inner, 2 * inner);
+        lin80::gemmFloatOutRaw(kvin, wKV, kv, nkRows, Ckv, 2 * inner);
+        ap.q = qg; ap.k = kv; ap.v = kv + inner; ap.o = o;
+        ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
+        ap.ldq = 2 * inner; ap.ldk = ap.ldv = 2 * inner; ap.ldo = inner;
+        attention(ap);
+        half* oH = tmp<half>(nqRows * (size_t)inner);
+        lin80::mulSigStridedToHalf(oH, o, qg + inner, nqRows, inner, 2 * inner);
+        fr(o); fr(qg); fr(kv);
+        lin(oH, wO, upd, nqRows, inner, Cout);
+        fr(oH);
+        return;
+      }
+    }
+  }
+#endif
   float* q = tmpf((size_t)B * Lq * inner); float* g = tmpf((size_t)B * Lq * inner);
   float* k = tmpf((size_t)B * Lk * inner); float* v = tmpf((size_t)B * Lk * inner); float* o = tmpf((size_t)B * Lq * inner);
   lin(qin, a("query_projection/weight"), q, (size_t)B * Lq, Cq, inner, a.opt("query_projection/bias"));
@@ -401,24 +498,72 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
     const size_t P_pad = (size_t)Tp * (size_t)Tp;
     half* x = tmp<half>(P * (size_t)C);
     ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
-    float* a = tmpf(P * (size_t)Hm);
-    float* ag = tmpf(P * (size_t)Hm);
-    half* lh = tmp<half>(P_pad * (size_t)Hm);
-    lin(x, p("left_projection/weight"), a, P, C, Hm);
-    lin(x, p("left_gate_projection/weight"), ag, P, C, Hm);
-    triGatePerm16(lh, a, ag, mask2, T, Tp, Hm);
-    half* rh = tmp<half>(P_pad * (size_t)Hm);
-    lin(x, p("right_projection/weight"), a, P, C, Hm);
-    lin(x, p("right_gate_projection/weight"), ag, P, C, Hm);
-    triGatePerm16(rh, a, ag, mask2, T, Tp, Hm);
-    fr(a); fr(ag);
-    float* u = tmpf(P_pad * (size_t)Hm);
-    bgemm16(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
-            !outgoing, outgoing, Tp, Tp, Tp);
-    fr(lh); fr(rh);
-    half* ah = tmp<half>(P * (size_t)Hm);
-    triTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
-    fr(u);
+    half* ah = nullptr;
+#if LF_OFOLD_LIN80 && LF_OFOLD_TRIMULT80_I8
+    const half* wLR4I8 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+    const int maxRowsI8 = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+    if (wLR4I8 && T >= 128 && Hm == 128 && lin80::ready80() && (outgoing || maxRowsI8 >= 256)) {
+      const int rowsPerPage = outgoing ? std::min(T, maxRowsI8) : std::min(T, (maxRowsI8 / 256) * 256);
+      const int Kp = (T + 63) & ~63;
+      const int nChunks = outgoing ? 1 : ((Kp + 255) >> 8);
+      int8_t* aI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+      int8_t* bI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+      float* aSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+      float* bSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+      half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+      for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
+        const int nr = std::min(rowsPerPage, T - r0);
+        lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4I8, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
+        lin80::triGatePermI8LR(aI8, aSc, bI8, bSc, lr4, mask2, r0, nr, T, Kp, Hm, outgoing, outgoing ? 0 : (r0 >> 8));
+      }
+      fr(lr4);
+      __nv_bfloat16* ub = tmp<__nv_bfloat16>(P_pad * (size_t)Hm);
+      lin80::triContractI8<__nv_bfloat16>(aI8, aSc, bI8, bSc, ub, T, Kp, Hm, Tp, (long long)P_pad, outgoing ? 0 : 256);
+      fr(aI8); fr(bI8); fr(aSc); fr(bSc);
+      ah = tmp<half>(P * (size_t)Hm);
+      lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ub, ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
+      fr(ub);
+    } else
+#endif
+    {
+      half* lh = tmp<half>(P_pad * (size_t)Hm);
+      half* rh = tmp<half>(P_pad * (size_t)Hm);
+#if LF_OFOLD_LIN80
+      const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+      if (wLR4) {
+        const int rowsPerPage = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))));
+        half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+        for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
+          const int nr = std::min(rowsPerPage, T - r0);
+          lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
+          const int nrGrid = (r0 + nr == T) ? (Tp - r0) : nr;
+          dim3 grid((Tp + 31) / 32, nrGrid, (Hm + 31) / 32);
+          lin80::triGatePerm16LRK<<<grid, dim3(32, 8), 0, STREAM>>>(lh, rh, lr4, mask2, r0, nr, T, Tp, Hm);
+        }
+        fr(lr4);
+      } else
+#endif
+      {
+        float* a = tmpf(P * (size_t)Hm);
+        float* ag = tmpf(P * (size_t)Hm);
+        lin(x, p("left_projection/weight"), a, P, C, Hm);
+        lin(x, p("left_gate_projection/weight"), ag, P, C, Hm);
+        triGatePerm16(lh, a, ag, mask2, T, Tp, Hm);
+        lin(x, p("right_projection/weight"), a, P, C, Hm);
+        lin(x, p("right_gate_projection/weight"), ag, P, C, Hm);
+        triGatePerm16(rh, a, ag, mask2, T, Tp, Hm);
+        fr(a); fr(ag);
+      }
+      float* u = tmpf(P_pad * (size_t)Hm);
+      bgemm16(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
+              !outgoing, outgoing, Tp, Tp, Tp);
+      fr(lh); fr(rh);
+      ah = tmp<half>(P * (size_t)Hm);
+      triTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
+      fr(u);
+    }
     const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)128 << 20) / C));
     half* o = tmp<half>(std::min(P, page) * (size_t)C);
     half* g = tmp<half>(std::min(P, page) * (size_t)C);

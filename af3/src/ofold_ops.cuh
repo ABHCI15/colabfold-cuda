@@ -19,6 +19,21 @@ namespace ofo {
 #ifndef LF_OFOLD_TRIMULT80
 #define LF_OFOLD_TRIMULT80 1
 #endif
+#ifndef LF_OFOLD_LIN80
+#define LF_OFOLD_LIN80 0
+#endif
+#ifndef LF_OFOLD_LIN80_I8
+#define LF_OFOLD_LIN80_I8 0
+#endif
+#ifndef LF_OFOLD_LIN80_I8_V2
+#define LF_OFOLD_LIN80_I8_V2 0
+#endif
+#ifndef LF_OFOLD_LIN80_I8_V3
+#define LF_OFOLD_LIN80_I8_V3 0
+#endif
+#ifndef LF_OFOLD_TRIMULT80_I8
+#define LF_OFOLD_TRIMULT80_I8 0
+#endif
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
 inline LF_TLS std::vector<void*> FOLD_OWNED;
@@ -374,6 +389,9 @@ __global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size
   if (t >= rows * (size_t)in) return;
   y[t] = __float2half_rn(ldf(x[(t / in) * ldx + t % in]));
 }
+}  // namespace ofo
+#include "ofold_lin80.cuh"
+namespace ofo {
 template <class TX>
 inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
                  float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0) {
@@ -385,7 +403,20 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
   if (!rows || !out) return;
   const float one = 1.f;
   ldx = ldx ? ldx : in; ldy = ldy ? ldy : out; ldw = ldw ? ldw : in;
+#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+  if (lin80::tryLinI8<TX, float>(X, w.h, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
+#endif
   if constexpr (std::is_same_v<TX, half>) {
+#if LF_OFOLD_LIN80
+    if (lin80::tryGemm16LtS16816(X, w.h, Y, false, rows, in, out, beta, ldx, ldy, ldw)) {
+#if LF_OFOLD_FUSE_ELEM
+      if (bias) addBiasDispatch(Y, bias, rows, out, ldy);
+#else
+      if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+#endif
+      return;
+    }
+#endif
     const size_t step = (size_t)1 << 30;
     for (size_t r0 = 0; r0 < rows; r0 += step) {
       const int n = (int)std::min(step, rows - r0);
@@ -410,6 +441,9 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
 #else
       toHalfRowsK<<<blocks(n * in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
 #endif
+#if LF_OFOLD_LIN80
+      if (!lin80::tryGemm16LtS16816(xh, w.h, Y + r0 * ldy, false, n, in, out, beta, in, ldy, ldw))
+#endif
       CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)n, in, &one, w.h, CUDA_R_16F, ldw, xh, CUDA_R_16F, in, &beta,
                       Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
@@ -424,6 +458,9 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
 // the router's logits: float32 on every path (routing near-ties are what a narrower product would move)
 inline void gemmF32(const float* X, const float* Wt, float* Y, size_t rows, int in, int out) {
   if (!rows || !out) return;
+#if LF_OFOLD_LIN80
+  if (!EXACT && lin80::tryRouterGemm80(X, Wt, Y, rows, in, out)) return;
+#endif
   const float one = 1.f, zero_ = 0.f;
   CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &one, Wt, CUDA_R_32F, in, X, CUDA_R_32F, in, &zero_, Y,
                   CUDA_R_32F, out, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
@@ -449,11 +486,15 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
   else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, &one, B, CUDA_R_32F, ldb, A, CUDA_R_32F, lda, &zero_, C,
                        CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
-#if LF_OFOLD_TRIMULT80
+#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
 // FP16-in / FP16-out GEMM with FP32 Tensor Core accumulation: Y[rows, out] = X[rows, in] * W[out, in]^T
 inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in, int out,
                         int ldx = 0, int ldy = 0, int ldw = 0) {
   if (!rows || !out) return;
+#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+  lin80::gemmHalfOutRaw(X, w.h, Y, rows, in, out, ldx, ldy, ldw);
+  return;
+#else
   const float one = 1.f, zero_ = 0.f;
   ldx = ldx ? ldx : in; ldy = ldy ? ldy : out; ldw = ldw ? ldw : in;
   const size_t step = (size_t)1 << 30;
@@ -462,12 +503,33 @@ inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &one, w.h, CUDA_R_16F, ldw, X + r0 * ldx, CUDA_R_16F, ldx,
                     &zero_, Y + r0 * ldy, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
+#endif
 }
+#endif
+#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+// Pre-quantized INT8 GEMM convenience wrappers taking Wp.
+inline bool gemmPreQuantI8(const int8_t* xI8, const float* xScale, const Wp& w, half* Y,
+                           size_t rows, int in, int out, const float* bias = nullptr,
+                           float beta = 0.f, int ldy = 0) {
+  if (EXACT || !w.h) return false;
+  return lin80::gemmPreQuantI8<half>(xI8, xScale, w.h, Y, rows, in, out, bias, beta, ldy);
+}
+inline bool gemmPreQuantI8(const int8_t* xI8, const float* xScale, const Wp& w, float* Y,
+                           size_t rows, int in, int out, const float* bias = nullptr,
+                           float beta = 0.f, int ldy = 0) {
+  if (EXACT || !w.h) return false;
+  return lin80::gemmPreQuantI8<float>(xI8, xScale, w.h, Y, rows, in, out, bias, beta, ldy);
+}
+#endif
+#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8
 // Strided batched FP16-in / FP32-out GEMM with FP32 Tensor Core accumulation (s16816 on sm_80+, HMMA on sm_75+):
 // Row-major C[b] (m x n, ldc) = op(A[b]) * op(B[b]), where op(X) = X^T if trans else X
 inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k, int batch, long long sA, long long sB,
                     long long sC, bool transA, bool transB, int lda, int ldb, int ldc) {
   if (!m || !n || !k || !batch) return;
+#if LF_OFOLD_TRIMULT80_I8
+  if (!EXACT && lin80::tryTriBgemm16I8(A, B, C, m, n, k, batch, sA, sB, sC, transA, transB, lda, ldb, ldc)) return;
+#endif
   const float one = 1.f, zero_ = 0.f;
   CB(cublasGemmStridedBatchedEx(H, transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
                                 n, m, k, &one, B, CUDA_R_16F, ldb, sB, A, CUDA_R_16F, lda, sA, &zero_,

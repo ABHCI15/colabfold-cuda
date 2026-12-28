@@ -473,20 +473,68 @@ inline void adaLNDual(const L& p, const float* x, size_t rows, int C, const floa
 inline void mhaFusedH(const L& a, const half* qinH, const half* kvinH, int B, int Lq, int Lk, int Cq, int Ckv, int H,
                       AttnP ap, float* upd) {
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
-  const size_t qn = (size_t)B * (size_t)Lq * (size_t)inner;
+  const size_t nqRows = (size_t)B * (size_t)Lq;
+  const size_t nkRows = (size_t)B * (size_t)Lk;
+  const size_t qn = nqRows * (size_t)inner;
+#if LF_OFOLD_LIN80
+  const Wp wQ = a("query_projection/weight"), wK = a("key_projection/weight"),
+           wV = a("value_projection/weight"), wG = a("gate_projection/weight"), wO = a("output_projection/weight");
+  if (!EXACT && wQ.h && wK.h && wV.h && wG.h && wO.h) {
+    const float* qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
+    if (qinH == kvinH && Cq == Ckv && Lq == Lk) {
+      if (const half* wQKVg = lin80::getConcat4Half(wQ.h, inner, wK.h, inner, wV.h, inner, wG.h, inner, Cq)) {
+        float* qkvg = tmpf(nqRows * (size_t)(4 * inner));
+        float* o = tmpf(qn);
+        lin80::gemmFloatOutRaw(qinH, wQKVg, qkvg, nqRows, Cq, 4 * inner);
+        if (qBias) lin80::addBiasStrided(qkvg, qBias, nqRows, inner, 4 * inner);
+        ap.q = qkvg; ap.k = qkvg + inner; ap.v = qkvg + 2 * inner; ap.o = o;
+        ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
+        ap.ldq = ap.ldk = ap.ldv = 4 * inner; ap.ldo = inner;
+        attention(ap);
+        half* oH = tmp<half>(qn);
+        lin80::mulSigStridedToHalf(oH, o, qkvg + 3 * inner, nqRows, inner, 4 * inner);
+        fr(o); fr(qkvg);
+        lin(oH, wO, upd, nqRows, inner, Cout);
+        fr(oH);
+        return;
+      }
+    } else {
+      const half* wQG = lin80::getConcat2Half(wQ.h, inner, wG.h, inner, Cq);
+      const half* wKV = lin80::getConcat2Half(wK.h, inner, wV.h, inner, Ckv);
+      if (wQG && wKV) {
+        float* qg = tmpf(nqRows * (size_t)(2 * inner));
+        float* kv = tmpf(nkRows * (size_t)(2 * inner));
+        float* o = tmpf(qn);
+        lin80::gemmFloatOutRaw(qinH, wQG, qg, nqRows, Cq, 2 * inner);
+        if (qBias) lin80::addBiasStrided(qg, qBias, nqRows, inner, 2 * inner);
+        lin80::gemmFloatOutRaw(kvinH, wKV, kv, nkRows, Ckv, 2 * inner);
+        ap.q = qg; ap.k = kv; ap.v = kv + inner; ap.o = o;
+        ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
+        ap.ldq = 2 * inner; ap.ldk = ap.ldv = 2 * inner; ap.ldo = inner;
+        attention(ap);
+        half* oH = tmp<half>(qn);
+        lin80::mulSigStridedToHalf(oH, o, qg + inner, nqRows, inner, 2 * inner);
+        fr(o); fr(qg); fr(kv);
+        lin(oH, wO, upd, nqRows, inner, Cout);
+        fr(oH);
+        return;
+      }
+    }
+  }
+#endif
   float* q = tmpf(qn); float* g = tmpf(qn);
-  float* k = tmpf((size_t)B * (size_t)Lk * (size_t)inner); float* v = tmpf((size_t)B * (size_t)Lk * (size_t)inner);
+  float* k = tmpf(nkRows * (size_t)inner); float* v = tmpf(nkRows * (size_t)inner);
   float* o = tmpf(qn);
-  lin(qinH, a("query_projection/weight"), q, (size_t)B * (size_t)Lq, Cq, inner, a.opt("query_projection/bias"));
-  lin(kvinH, a("key_projection/weight"), k, (size_t)B * (size_t)Lk, Ckv, inner);
-  lin(kvinH, a("value_projection/weight"), v, (size_t)B * (size_t)Lk, Ckv, inner);
-  lin(qinH, a("gate_projection/weight"), g, (size_t)B * (size_t)Lq, Cq, inner);
+  lin(qinH, a("query_projection/weight"), q, nqRows, Cq, inner, a.opt("query_projection/bias"));
+  lin(kvinH, a("key_projection/weight"), k, nkRows, Ckv, inner);
+  lin(kvinH, a("value_projection/weight"), v, nkRows, Ckv, inner);
+  lin(qinH, a("gate_projection/weight"), g, nqRows, Cq, inner);
   ap.q = q; ap.k = k; ap.v = v; ap.o = o; ap.B = B; ap.Lq = Lq; ap.Lk = Lk; ap.H = H; ap.D = D;
   ap.ldq = ap.ldk = ap.ldv = ap.ldo = inner;
   attention(ap);
   half* oH = tmp<half>(qn);
   mulSigToHalf(oH, o, g, qn);
-  lin(oH, a("output_projection/weight"), upd, (size_t)B * (size_t)Lq, inner, Cout);
+  lin(oH, a("output_projection/weight"), upd, nqRows, inner, Cout);
   fr(oH); fr(q); fr(g); fr(k); fr(v); fr(o);
 }
 inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const float* cond, int C, int NS,
@@ -504,6 +552,80 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
   half* kbH = tmp<half>(R * (size_t)C);
   half* kwH = tmp<half>(KW * (size_t)C);
   float* upd = tmpf(R * (size_t)C);
+#if LF_OFOLD_LIN80
+  const L lp0{tr.p + "blocks/", 0};
+  const Wp wOutAll = lp0("output_gate_projection/weight");
+  const Wp wCondAll = lp0("transition/conditioning_gate_projection/weight");
+  const bool batchGates = (!EXACT && nb > 1 && wOutAll.h && wCondAll.h && (size_t)c.AP * (size_t)nb * (size_t)C <= ((size_t)64 << 20));
+  half* outGateAllH = batchGates ? tmp<half>((size_t)c.AP * (size_t)(nb * C)) : nullptr;
+  half* condGateAllH = batchGates ? tmp<half>((size_t)c.AP * (size_t)(nb * C)) : nullptr;
+  if (batchGates) {
+    lin80::gemmHalfOutRaw(condH, wOutAll.h, outGateAllH, c.AP, C, nb * C);
+    lin80::gemmHalfOutRaw(cmH, wCondAll.h, condGateAllH, c.AP, C, nb * C);
+  }
+  const half* wAdaC = (batchGates && (size_t)c.AP * (size_t)nb * (size_t)(2 * C) <= ((size_t)64 << 20))
+                          ? lin80::getFoldedAdaHalf(lp0("conditioned_norm/conditioning_projection/weight").h,
+                                                    (const float*)lp0("conditioned_norm/conditioning_norm/weight"), nb, 2 * C, C)
+                          : nullptr;
+  const half* wAdaK = wAdaC ? lin80::getFoldedAdaHalf(lp0("key_value_norm/conditioning_projection/weight").h,
+                                                      (const float*)lp0("key_value_norm/conditioning_norm/weight"), nb, 2 * C, C)
+                            : nullptr;
+  const half* wAdaT = wAdaK ? lin80::getFoldedAdaHalf(lp0("transition/conditioned_norm/conditioning_projection/weight").h,
+                                                      (const float*)lp0("transition/conditioned_norm/conditioning_norm/weight"), nb, 2 * C, C)
+                            : nullptr;
+  half* adaAllCH = wAdaT ? tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C)) : nullptr;
+  half* adaAllKH = wAdaT ? tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C)) : nullptr;
+  half* adaAllTH = wAdaT ? tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C)) : nullptr;
+  if (wAdaT) {
+    half* cLnH = tmp<half>((size_t)c.AP * (size_t)C);
+    ln(cond, cLnH, c.AP, C);
+    lin80::gemmHalfOutRaw(cLnH, wAdaC, adaAllCH, c.AP, C, nb * 2 * C);
+    lin80::gemmHalfOutRaw(cLnH, wAdaK, adaAllKH, c.AP, C, nb * 2 * C);
+    ln(cm, cLnH, c.AP, C);
+    lin80::gemmHalfOutRaw(cLnH, wAdaT, adaAllTH, c.AP, C, nb * 2 * C);
+    fr(cLnH);
+  }
+  float* g = batchGates ? nullptr : tmpf((size_t)c.AP * (size_t)C);
+  for (int b = 0; b < nb; ++b) {
+    const L lp{tr.p + "blocks/", b};
+    if (wAdaT) {
+      lin80::lnAdaFinishDualHalfSS(nq, nqH, h, adaAllCH + (size_t)b * (size_t)(2 * C),
+                                   lp("conditioned_norm/conditioning_scale_bias"), R, C, c.AP, nb * 2 * C);
+      lin80::lnAdaFinishHalfSS<half, false>(kbH, nq, nullptr, adaAllKH + (size_t)b * (size_t)(2 * C),
+                                            lp("key_value_norm/conditioning_scale_bias"), R, C, c.AP, nb * 2 * C);
+    } else {
+      adaLNDual(lp.sub("conditioned_norm"), h, R, C, cond, c.AP, C, nq, nqH);
+      adaLNToHalf(lp.sub("key_value_norm"), nq, R, C, cond, c.AP, C, kbH);
+    }
+    gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
+    AttnP ap = noBias();
+    ap.bias = bias + (size_t)b * c.NW * WQ * WK * H; ap.bP = c.NW; ap.bB = (long long)WQ * WK * H; ap.bH = 1;
+    ap.bQ = (long long)WK * H; ap.bK = H;
+    ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
+    mhaFusedH(lp.sub("attention/projection"), nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
+    if (batchGates) {
+      lin80::mulSigPeriodBiasHalf(h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), R, C, c.AP, nb * C);
+    } else {
+      lin(condH, lp("output_gate_projection/weight"), g, c.AP, C, C);
+      mulSigPeriodBias(h, upd, g, lp("output_gate_projection/bias"), R, C, c.AP);
+    }
+    const L tp = lp.sub("transition");
+    if (wAdaT) {
+      lin80::lnAdaFinishHalfSS<float, true>(nq, h, validNS, adaAllTH + (size_t)b * (size_t)(2 * C),
+                                            tp("conditioned_norm/conditioning_scale_bias"), R, C, c.AP, nb * 2 * C);
+    } else {
+      adaLNMaskedF32(tp.sub("conditioned_norm"), h, validNS, R, C, cm, c.AP, C, nq);
+    }
+    moeSwiglu(tp.sub("feed_forward"), nq, upd, R, C, groupsNS, validNS);
+    if (batchGates) {
+      lin80::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)C, tp("conditioning_gate_projection/bias"), R, C, c.AP, nb * C);
+    } else {
+      lin(cmH, tp("conditioning_gate_projection/weight"), g, c.AP, C, C);
+      mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, C, c.AP);
+    }
+  }
+  fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH); fr(g);
+#else
   float* g = tmpf((size_t)c.AP * (size_t)C);
   for (int b = 0; b < nb; ++b) {
     const L lp{tr.p + "blocks/", b};
@@ -523,7 +645,9 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
     lin(cmH, tp("conditioning_gate_projection/weight"), g, c.AP, C, C);
     mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, C, c.AP);
   }
-  fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd); fr(g);
+  fr(g);
+#endif
+  fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd);
 }
 #endif
 // the token encoder (24 PairBiasedConditioned blocks) on h [NS*T, Ct], conditioned on ds [T, Cs]
@@ -539,6 +663,75 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
     half* nrmH = tmp<half>(R * (size_t)d.Ct);
     float* nrmF = tmpf(R * (size_t)d.Ct);
     float* upd = tmpf(R * (size_t)d.Ct);
+#if LF_OFOLD_LIN80
+    const L bp0{"coordinate_denoiser/token_refiner/token_encoder/blocks/", 0};
+    const Wp wOutAll = bp0("output_gate_projection/weight");
+    const Wp wCondAll = bp0("transition/conditioning_gate_projection/weight");
+    const bool batchGates = (d.nTok > 1 && wOutAll.h && wCondAll.h && (size_t)c.T * (size_t)d.nTok * (size_t)d.Ct <= ((size_t)64 << 20));
+    half* outGateAllH = batchGates ? tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct)) : nullptr;
+    half* condGateAllH = batchGates ? tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct)) : nullptr;
+    if (batchGates) {
+      lin80::gemmHalfOutRaw(dsH, wOutAll.h, outGateAllH, c.T, d.Cs, d.nTok * d.Ct);
+      lin80::gemmHalfOutRaw(cmH, wCondAll.h, condGateAllH, c.T, d.Cs, d.nTok * d.Ct);
+    }
+    const half* wAdaA = (batchGates && (size_t)c.T * (size_t)d.nTok * (size_t)(2 * d.Ct) <= ((size_t)96 << 20))
+                            ? lin80::getFoldedAdaHalf(bp0("conditioned_norm/conditioning_projection/weight").h,
+                                                      (const float*)bp0("conditioned_norm/conditioning_norm/weight"),
+                                                      d.nTok, 2 * d.Ct, d.Cs)
+                            : nullptr;
+    const half* wAdaT = wAdaA ? lin80::getFoldedAdaHalf(bp0("transition/conditioned_norm/conditioning_projection/weight").h,
+                                                        (const float*)bp0("transition/conditioned_norm/conditioning_norm/weight"),
+                                                        d.nTok, 2 * d.Ct, d.Cs)
+                              : nullptr;
+    half* adaAllAH = wAdaT ? tmp<half>((size_t)c.T * (size_t)(d.nTok * 2 * d.Ct)) : nullptr;
+    half* adaAllTH = wAdaT ? tmp<half>((size_t)c.T * (size_t)(d.nTok * 2 * d.Ct)) : nullptr;
+    if (wAdaT) {
+      half* cLnH = tmp<half>((size_t)c.T * (size_t)d.Cs);
+      ln(ds, cLnH, c.T, d.Cs);
+      lin80::gemmHalfOutRaw(cLnH, wAdaA, adaAllAH, c.T, d.Cs, d.nTok * 2 * d.Ct);
+      ln(cm, cLnH, c.T, d.Cs);
+      lin80::gemmHalfOutRaw(cLnH, wAdaT, adaAllTH, c.T, d.Cs, d.nTok * 2 * d.Ct);
+      fr(cLnH);
+    }
+    float* g = batchGates ? nullptr : tmpf((size_t)c.T * (size_t)d.Ct);
+    for (int b = 0; b < d.nTok; ++b) {
+      const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
+      if (wAdaT) {
+        lin80::lnAdaFinishHalfSS<half, false>(nrmH, h, nullptr, adaAllAH + (size_t)b * (size_t)(2 * d.Ct),
+                                              bp("conditioned_norm/conditioning_scale_bias"), R, d.Ct, c.T, d.nTok * 2 * d.Ct);
+      } else {
+        adaLNToHalf(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrmH);
+      }
+      AttnP ap = noBias();
+      if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
+      else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
+      ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+      mhaFusedH(bp.sub("attention/projection"), nrmH, nrmH, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
+      if (batchGates) {
+        lin80::mulSigPeriodBiasHalf(h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"),
+                                    R, d.Ct, c.T, d.nTok * d.Ct);
+      } else {
+        lin(dsH, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
+        mulSigPeriodBias(h, upd, g, bp("output_gate_projection/bias"), R, d.Ct, c.T);
+      }
+      const L tp = bp.sub("transition");
+      if (wAdaT) {
+        lin80::lnAdaFinishHalfSS<float, true>(nrmF, h, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
+                                              tp("conditioned_norm/conditioning_scale_bias"), R, d.Ct, c.T, d.nTok * 2 * d.Ct);
+      } else {
+        adaLNMaskedF32(tp.sub("conditioned_norm"), h, d.tokValidNS, R, d.Ct, cm, c.T, d.Cs, nrmF);
+      }
+      moeSwiglu(tp.sub("feed_forward"), nrmF, upd, R, d.Ct, d.tokGroupsNS, d.tokValidNS);
+      if (batchGates) {
+        lin80::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)d.Ct, tp("conditioning_gate_projection/bias"),
+                                    R, d.Ct, c.T, d.nTok * d.Ct);
+      } else {
+        lin(cmH, tp("conditioning_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
+        mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
+      }
+    }
+    fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH); fr(g);
+#else
     float* g = tmpf((size_t)c.T * (size_t)d.Ct);
     for (int b = 0; b < d.nTok; ++b) {
       const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
@@ -556,7 +749,9 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
       lin(cmH, tp("conditioning_gate_projection/weight"), g, c.T, d.Cs, d.Ct);
       mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
     }
-    fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd); fr(g);
+    fr(g);
+#endif
+    fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd);
     (void)te;
     return;
   }
