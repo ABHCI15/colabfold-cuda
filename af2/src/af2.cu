@@ -1185,7 +1185,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   }
   CK(cudaStreamSynchronize(STREAM));
   if (fl90::pvOverflowed()) {
-    if (tapPasses) TAP().shrink((size_t)64 << 20);     // (the discarded passes' lines out first)
+    // The retry reuses the slots reserved before the loop. Shrinking here
+    // can leave no slot for any of the replacement pass summaries.
+    if (tapPasses) TAP().drain();
     fprintf(stderr, "warning: the attention's half-precision accumulators overflowed; folding again with f32 accumulators\n");
     fl90::PV_HACC_OFF = again = true;
     if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
