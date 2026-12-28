@@ -2066,6 +2066,9 @@ void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream
 #if !defined(LF_GINW3)
 #define LF_GINW3 1                       // (ginw90many.cuh; 0: ginw90K256 at every size)
 #endif
+#if !defined(LF_GINW3_384_WAVE)
+#define LF_GINW3_384_WAVE 1              // (384-ch wave-parity gate below 400*400; 0: keep 400*400 cutoff)
+#endif
 struct PackedW {
   uint8_t* w8 = nullptr;
   unsigned* mx = nullptr; // [0] = mxQ, [1] = mxB
@@ -2211,15 +2214,20 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, N}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
       p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((N + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
     }
-    const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
+    const int sms = tri90::smCount();
+    const unsigned grid = (unsigned)std::min(p.tiles, sms);
     static const bool pp = true;
 #if LF_GINW3 && defined(LF_AF3_MAIN_TU)
-    // three consumer warpgroups where they were as fast or faster on an H100 SXM: at every length to 320 channels, from 400 tokens at 384, from
+    // three consumer warpgroups where they were as fast or faster on an H100 SXM: at every length to 320 channels, from
+    // 400 tokens at 384 (plus shorter sizes where 3-WG uses no more 64-row slabs per SM than 2-WG: 3*w3 <= 2*w2), from
     // 700 above (448 channels at 400: +5%)
-    if (k8q8 && rows >= (C <= 320 ? (size_t)0 : C == 384 ? (size_t)400 * 400 : (size_t)700 * 700)) {
+    const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
+    const int t3 = (t64 + 2) / 3;
+    const bool wave384 = LF_GINW3_384_WAVE && C == 384 && t64 > 0 && p.tiles > 0 &&
+                         3 * ((t3 + sms - 1) / sms) <= 2 * ((p.tiles + sms - 1) / sms);
+    if (k8q8 && (wave384 || rows >= (C <= 320 ? (size_t)0 : C == 384 ? (size_t)400 * 400 : (size_t)700 * 700))) {
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
                           {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-      const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
       // Only the COLUMN direction has a producer ahead of it: pairtrack runs pairAttention1 (row,
       // tr=false) and then pairAttention2 (column, tr=true), so the row gout's output is exactly
       // what the column gin normalises. The row gin is fed by the triangle update and has no
@@ -2243,7 +2251,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         fprintf(stderr, "ginw90: LF_GIN_VERIFY=1 but the compare counter could not be allocated; refusing to run the unverified arm\n");
         lfExit(1);
       }
-      launchE4_ManyTU(C, (unsigned)std::min((t64 + 2) / 3, tri90::smCount()), kvPack != nullptr, p, STREAM);
+      launchE4_ManyTU(C, (unsigned)std::min(t3, sms), kvPack != nullptr, p, STREAM);
       return true;
     }
 #endif
