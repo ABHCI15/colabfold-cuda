@@ -11,6 +11,27 @@ namespace fl90 {
 #ifndef LF_FL16_4X4_4P
 #define LF_FL16_4X4_4P 1
 #endif
+#ifndef LF_FLASH90_GATED_LUT
+#define LF_FLASH90_GATED_LUT 1
+#endif
+
+template <bool IS_P8, bool APPROX, bool GATED>
+struct Fl16SmemCfg {
+  static constexpr int D = 32, NST = 2, QSLOTS = 1;
+  static constexpr int KV_ROW = BK * D * 4;
+  static constexpr int KV0_OFF = IS_P8 ? (6 * BIAS_B) : (4 * BIAS_B);
+  static constexpr int KV1_OFF = 2 * BIAS_B;
+  static constexpr int STG = KV0_OFF + 4 * KV_ROW;
+  static constexpr int Q_TILE = 4 * BQ * D * 2;
+  static constexpr int Q_QUAD = 4 * Q_TILE;
+  static constexpr int O_ONES = NST * STG;
+  static constexpr int O_Q = O_ONES + 2048;
+  static constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
+  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
+  static constexpr int O_GLUT = (TOTAL_B + 15) & ~15;
+  static constexpr bool HAS_GATE_LUT = (LF_FLASH90_GATED_LUT != 0) && GATED && APPROX && (LF_Q16_BYTES != 0) && (O_GLUT + 1024 <= 232448);
+  static constexpr size_t SMEM_B = (size_t)(HAS_GATE_LUT ? (O_GLUT + 1024) : TOTAL_B);
+};
 
 // X85/X120: 16-bit R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=2, QSLOTS=1, 198,704 B SMEM).
 // When QWG=true, quads assign 1 query tile per consumer WG across 4 rows (4x fewer bias ldmatrix loads,
@@ -20,18 +41,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #if LF_FL90
   constexpr bool IS_P8 = (PAIR8 > 0);
   static_assert(!IS_P8 || (!SPLIT && ((QWG && BS3) || (!APPROX && !QWG))), "PAIR8 requires (!SPLIT && (QWG+BS3 or !APPROX))");
-  constexpr int D = 32, NST = 2, QSLOTS = 1;
-  constexpr int KV_ROW = BK * D * 4;
-  constexpr int KV0_OFF = IS_P8 ? (6 * BIAS_B) : (4 * BIAS_B);
-  constexpr int KV1_OFF = 2 * BIAS_B;
-  constexpr int STG = KV0_OFF + 4 * KV_ROW;
-  constexpr int Q_TILE = 4 * BQ * D * 2;
-  constexpr int Q_QUAD = 4 * Q_TILE;
-  constexpr int O_ONES = NST * STG;
-  constexpr int O_Q = O_ONES + 2048;
-  constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
-  constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
-  static_assert(TOTAL_B <= 232448, "streamRows16_4x4K smem");
+  using Sm = Fl16SmemCfg<IS_P8, APPROX, GATED>;
+  constexpr int D = Sm::D, NST = Sm::NST, QSLOTS = Sm::QSLOTS;
+  constexpr int KV_ROW = Sm::KV_ROW, KV0_OFF = Sm::KV0_OFF, KV1_OFF = Sm::KV1_OFF, STG = Sm::STG;
+  constexpr int Q_TILE = Sm::Q_TILE, Q_QUAD = Sm::Q_QUAD;
+  constexpr int O_ONES = Sm::O_ONES, O_Q = Sm::O_Q, O_BARS = Sm::O_BARS, TOTAL_B = Sm::TOTAL_B;
+  constexpr int O_GLUT = Sm::O_GLUT;
+  constexpr bool HAS_GATE_LUT = Sm::HAS_GATE_LUT;
+  static_assert(Sm::SMEM_B <= 232448, "streamRows16_4x4K smem");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
@@ -56,6 +73,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   }
   const uint32_t onesH2 = asU32(__float2half2_rn(1.f / p.outSc));
   if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
+  if constexpr (HAS_GATE_LUT) {
+    if (p.qBytes && tid < 256) {
+      uint32_t h2;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)tid));
+      const float fv = __low2float(asH2(h2));
+      float th;
+      asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * fv));
+      reinterpret_cast<float*>(smem + O_GLUT)[tid] = fmaf(0.5f, th, 0.5f);
+    }
+  }
+  const float* gateLut = HAS_GATE_LUT ? reinterpret_cast<const float*>(smem + O_GLUT) : nullptr;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -600,9 +628,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         STEP3_16_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_16_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_16_BS
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0)>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        const GPre4x4 gpre0_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig);
+        const GPre4x4 gpre0_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
+        const GPre4x4 gpre0_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre0_0);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre0_1);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre0_2);
       } else {
       const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
       const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE;
@@ -655,9 +686,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       STEP3_16(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_16(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_16
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      const GPre4x4 gpre1_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig);
+      const GPre4x4 gpre1_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig);
+      const GPre4x4 gpre1_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre1_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre1_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre1_2);
       }
     } else if constexpr (QWG) {
       const int wgU = __shfl_sync(~0u, wg, 0);
@@ -902,10 +936,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #undef STEP4_16_QWG
       const int outRow0 = row0 + ((PAIR8 && isPair && wgU >= 2) ? 4 : 0);
       const int qOff = q0 + bSlot * BQ;
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, outRow0, 0, h, qOff, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, outRow0, 1, h, qOff, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, outRow0, 2, h, qOff, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0)>(p, outRow0, 3, h, qOff, warp, g, tig, a3, ovfMask, 64u);
+      const GPre4x4 gpre2_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 0, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 1, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 2, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_3 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 3, h, qOff, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, outRow0, 0, h, qOff, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre2_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, outRow0, 1, h, qOff, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre2_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, outRow0, 2, h, qOff, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre2_2);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT>(p, outRow0, 3, h, qOff, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre2_3);
     } else {
       const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
       const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE, q3Addr = q0Addr + 3u * Q_TILE;
@@ -971,10 +1009,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
       const int q3Out = (PAIR8 && isPair) ? (q0 + BQ) : (q0 + 3 * BQ);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u);
+      const GPre4x4 gpre3_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig);
+      const GPre4x4 gpre3_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig);
+      const GPre4x4 gpre3_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, rowB, wg, h, q2Out, warp, g, tig);
+      const GPre4x4 gpre3_3 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, rowB, wg, h, q3Out, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre3_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre3_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre3_2);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre3_3);
     }
   }
 #endif
@@ -983,7 +1025,6 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 
 template <int LAST, bool GATED>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
-  constexpr size_t SMEM = 198704;
   static const bool fl192s = true;
   static const int flSplit16Env = -1;
   const bool flSplit16 = (flSplit16Env >= 0) ? (flSplit16Env != 0) : (sms >= 132);
@@ -1023,11 +1064,12 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
-  constexpr size_t SMEM_P8 = 231552;
   auto go = [&](auto rhTag, auto apTag, auto trimTag, auto spTag, auto btTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
     constexpr bool BT = decltype(btTag)::value;
+    constexpr size_t SMEM = Fl16SmemCfg<false, AP, GATED>::SMEM_B;
+    constexpr size_t SMEM_P8 = Fl16SmemCfg<true, AP, GATED>::SMEM_B;
     if constexpr (AP) {
       if (useBs3) {
         if constexpr (!decltype(spTag)::value) {

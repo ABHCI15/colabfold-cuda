@@ -1158,8 +1158,12 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
 #ifndef LF_FL8_GPRE
 #define LF_FL8_GPRE 1
 #endif
-// The gate words of one writeOut4x4 call (GATED == 1), loaded ahead so an item's loads are all in flight before its first
-// store: p.out and p.gate8 may alias as far as the compiler knows, so otherwise every load waits behind the previous store.
+#ifndef LF_FL16_GPRE
+#define LF_FL16_GPRE 1
+#endif
+// The gate words of one writeOut4x4 call (GATED == 1, or GATED == 2 with E4M3 p.qBytes), loaded ahead so an item's
+// loads are all in flight before its first store: p.out and p.gate8 may alias as far as the compiler knows, so
+// otherwise every load waits behind the previous store.
 struct GPre4x4 { uint2 w[2]; };
 template <bool VSUB, int GATED>
 FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff, int warp, int g, int tig) {
@@ -1172,6 +1176,19 @@ FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff,
       const int i = qOff + warp * 16 + side * 8 + g;
       r.w[side] = make_uint2(0u, 0u);
       if (live && i < p.n) r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
+    }
+  } else if constexpr (GATED == 2 && LF_FL16_GPRE && LF_Q16_BYTES != 0 && VSUB) {
+    if (p.qBytes) {
+      const bool live = row0 + wg < p.rows;
+      const size_t W2 = (size_t)p.heads * 32;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int i = qOff + warp * 16 + side * 8 + g;
+        r.w[side] = make_uint2(0u, 0u);
+        if (live && i < p.n) {
+          r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+        }
+      }
     }
   }
   return r;
@@ -1194,14 +1211,27 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       if constexpr (LF_Q16_BYTES != 0 && APPROX) {
         if (p.qBytes) {
           uint2 gw = make_uint2(0u, 0u);
-          if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+          if (LF_FL16_GPRE && gp) {
+            gw = gp->w[side];
+          } else if (on) {
+            gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+          }
           gw = lanes4x4(tig, gw.x, gw.y);
 #pragma unroll
           for (int et = 0; et < 4; ++et) {
             const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
             const uint32_t gh = (et & 2) ? gw.y : gw.x;
-            const float2 gv = e4x2fWord(gh, (et & 1) != 0);
-            const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gate16(gv.x), fv.y * inv * gate16(gv.y));
+            float g0, g1;
+            if constexpr (HAS_GLUT) {
+              const uint32_t u16 = (et & 1) ? (gh >> 16) : (gh & 0xffffu);
+              g0 = gateLut[u16 & 0xffu];
+              g1 = gateLut[u16 >> 8];
+            } else {
+              const float2 gv = e4x2fWord(gh, (et & 1) != 0);
+              g0 = gate16(gv.x);
+              g1 = gate16(gv.y);
+            }
+            const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * g0, fv.y * inv * g1);
             r[et] = *reinterpret_cast<const uint32_t*>(&b);
           }
         } else {
