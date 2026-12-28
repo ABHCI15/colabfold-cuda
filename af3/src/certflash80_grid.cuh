@@ -13,19 +13,17 @@
 //     {seed0, seed1} FIRST via an O(1) disjoint-transposition cyclic bijection (CertTileMap) over
 //     [0, nFull), while peeling any partial tail tile (n % 64 != 0) to the final gate-overlapped
 //     iteration so the hot loop runs with compile-time isLast=false.
-//   - Visiting high-logit diagonal + contact/ligand bias tiles first locks mxh[mt] onto the true
-//     global row maximum in steps 0..3, eliminating redundant online-softmax rescaling AND boosting
-//     warp-32 BK=64 L2 SFU+PV skip rate by +13%..+40% over unseeded linear scan while keeping the
-//     dense V-pipelined HMMA+HYB_EXP loop 100% unbroken (zero dense-regime overhead).
-//   - Strict Rule-1 NaN/Inf propagation: __hmax2_nan + unordered __hgeu2 never skip non-finite
-//     Q/K/B (and keep -TAU equality/rounding ties live for strict > TAU gap), and any skipped BK=64
-//     tile verifies V is finite via conflict-free LDS.128 + HMNMX2.NAN so NaN/Inf in Q, K, V, or B
-//     ALWAYS reaches output.
+//   - The seeds try to raise the reference early. It can lag the maximum seen
+//     so far. For finite scores this makes the per-key cutoff conservative.
+//     Many small weights can still add up to appreciable probability mass.
+//   - Unordered comparisons keep NaN differences live. A tile with any
+//     nonfinite V entry also takes the ordinary PV path.
 //   - 64 KB 2-stage double-buffered SMEM (2 CTAs/SM = 16 warps/SM on 164 KB sm_80), <= 128 regs,
 //     0 B stack/spills, STL=0 / LDL=0, composes cleanly with HYB_EXP=1 (25% HFMA2 minimax exp2).
 //
 // Compile-time switches (pass via build.sh --define=NAME=VALUE; default OFF -> identical to base):
-//   LF_CERTFLASH80_GRID         : 0 (default: compiled out), 1 (opt-in, --approx ONLY, C=128)
+//   LF_CERTFLASH80_GRID         : 0 (compiled out), 1 (RoseTTAFold-3, --approx, C=128)
+//   LF_CERTFLASH80_GRID_OB_B2   : additionally test OpenBind-0 and Boltz-2
 //   LF_CERTFLASH80_GRID_TAU     : log2 skip threshold in [6, 16] (default 8)
 //   LF_CERTFLASH80_GRID_MIN_N   : minimum sequence length n (default 512)
 //   LF_CERTFLASH80_GRID_HYB_EXP : 0=pure hardware ex2h2, 1=25% HFMA2 minimax exp2 (default 1)
@@ -33,6 +31,9 @@
 
 #ifndef LF_CERTFLASH80_GRID
 #define LF_CERTFLASH80_GRID 0
+#endif
+#ifndef LF_CERTFLASH80_GRID_OB_B2
+#define LF_CERTFLASH80_GRID_OB_B2 0
 #endif
 #ifndef LF_CERTFLASH80_GRID_TAU
 #define LF_CERTFLASH80_GRID_TAU 8
@@ -46,7 +47,12 @@
 
 #if LF_CERTFLASH80_GRID
 
+// flash.cuh includes flash90.cuh, which defines these flags, after this file.
+namespace fl90 { extern LF_TLS bool PV_HACC_OFF, PV_HACC_HOLD; }
+
 namespace certflash80_grid {
+
+inline LF_TLS bool MODEL_ON = false;
 
 __device__ __forceinline__ void cf80Cp16(uint32_t d, const void* s, bool ok) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -535,6 +541,7 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
                                  asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       const __half2 diff = __hsub2(asH2(bm[mt]), mxh[mt]);
       overBits |= asU32(__hgtu2(diff, h4));
+      // Keep rounded ties. A gap just below 8 can round to exactly 8 in FP16.
       liveBits |= asU32(__hgeu2(diff, hSkip));
     }
 
@@ -752,7 +759,7 @@ inline bool run32(const half* qkvg, const half* bias, int stride, OT* out, int n
   static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
   // Strictly --approx ONLY and C=128 narrow pair track (heads == 4, D == 32):
   // exact mode (--approx=0) and wide C>=256 tracks (heads >= 8) NEVER enter this path.
-  if (!lfmath::allowApprox()) return false;
+  if (!MODEL_ON || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (!bias || qBias || n < LF_CERTFLASH80_GRID_MIN_N || n < 256 || n > 65408 ||
       heads != 4 || rows < 16 || stride < n || (stride % 8) != 0)
     return false;

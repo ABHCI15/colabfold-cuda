@@ -709,7 +709,11 @@ static int foldMain(int argc, char** argv) {
     flash80_64k::warm();
 #endif
 #if LF_CERTFLASH80_GRID
-    certflash80_grid::warm();
+    // Keep the OpenBind-0 and Boltz-2 dense fallback (including early
+    // blocks) intact while scoring this path on RoseTTAFold-3.
+    certflash80_grid::MODEL_ON = m == "rosettafold3" ||
+        (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2"));
+    if (certflash80_grid::MODEL_ON && lfmath::allowApprox()) certflash80_grid::warm();
 #endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
@@ -735,7 +739,7 @@ static int foldMain(int argc, char** argv) {
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
 #if LF_SPARSE_GRID80_WIDE_SM80
     sparsegrid80::WIDE_ON = lfmath::allowApprox() &&
-        (m == "openbind0" || m == "boltz2") &&   // FoldBench on A100: RoseTTAFold-3, Protenix-2 and Mol-1 missed; OpenDDE not judged
+        (m == "openbind0" || m == "boltz2") &&   // FoldBench on A100: RoseTTAFold-3, Protenix-2, Mol-1 and OpenDDE missed
         sparsegrid80::wideReady();
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
