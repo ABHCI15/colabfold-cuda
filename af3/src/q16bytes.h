@@ -1,5 +1,16 @@
 #pragma once
 #include <stdint.h>
+// Low FP16 bits rounded away in the 16-bit triangle attention's keys, values and queries (Hopper, --no-fp8 --approx; NaN and Inf kept).
+// 6, 8, 8 = the bits WARP keeps (#1170, there by truncation of shifted keys). Fewer switching bits: clock at the power limit
+#ifndef LF_KTRIM16
+#define LF_KTRIM16 4
+#endif
+#ifndef LF_VTRIM16
+#define LF_VTRIM16 5
+#endif
+#ifndef LF_QTRIM16
+#define LF_QTRIM16 0
+#endif
 namespace bytes16 {
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
 
@@ -8,7 +19,7 @@ inline bool MODEL = false;      // (the loaded model stores these as bytes: all 
 // unchanged if its rounded magnitude would reach infinity, including 0x7bff.
 template <int Drop>
 __device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
-  static_assert(Drop == 4 || Drop == 5);
+  static_assert(Drop >= 1 && Drop <= 8);
   constexpr uint32_t one = 0x00010001u, sign = 0x80008000u;
   constexpr uint32_t bias = ((1u << (Drop - 1)) - 1u) * one;
   constexpr uint32_t mask = ~(((1u << Drop) - 1u) * one);

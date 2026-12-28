@@ -1964,11 +1964,15 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              r0 = bytes16::roundKV16x2<4>(r0); r1 = bytes16::roundKV16x2<4>(r1);
-              r2 = bytes16::roundKV16x2<4>(r2); r3 = bytes16::roundKV16x2<4>(r3);
+              r0 = bytes16::roundKV16x2<LF_KTRIM16>(r0); r1 = bytes16::roundKV16x2<LF_KTRIM16>(r1);
+              r2 = bytes16::roundKV16x2<LF_KTRIM16>(r2); r3 = bytes16::roundKV16x2<LF_KTRIM16>(r3);
             } else if (blk == 2) {
-              r0 = bytes16::roundKV16x2<5>(r0); r1 = bytes16::roundKV16x2<5>(r1);
-              r2 = bytes16::roundKV16x2<5>(r2); r3 = bytes16::roundKV16x2<5>(r3);
+              r0 = bytes16::roundKV16x2<LF_VTRIM16>(r0); r1 = bytes16::roundKV16x2<LF_VTRIM16>(r1);
+              r2 = bytes16::roundKV16x2<LF_VTRIM16>(r2); r3 = bytes16::roundKV16x2<LF_VTRIM16>(r3);
+            }
+            if constexpr (LF_QTRIM16 > 0) if (blk == 0) {
+              r0 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r0); r1 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r1);
+              r2 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r2); r3 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r3);
             }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"

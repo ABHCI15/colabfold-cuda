@@ -1723,11 +1723,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              h0 = bytes16::roundKV16x2<4>(h0); h1 = bytes16::roundKV16x2<4>(h1);
-              h2 = bytes16::roundKV16x2<4>(h2); h3 = bytes16::roundKV16x2<4>(h3);
+              h0 = bytes16::roundKV16x2<LF_KTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_KTRIM16>(h1);
+              h2 = bytes16::roundKV16x2<LF_KTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_KTRIM16>(h3);
             } else if (blk == 2) {
-              h0 = bytes16::roundKV16x2<5>(h0); h1 = bytes16::roundKV16x2<5>(h1);
-              h2 = bytes16::roundKV16x2<5>(h2); h3 = bytes16::roundKV16x2<5>(h3);
+              h0 = bytes16::roundKV16x2<LF_VTRIM16>(h0); h1 = bytes16::roundKV16x2<LF_VTRIM16>(h1);
+              h2 = bytes16::roundKV16x2<LF_VTRIM16>(h2); h3 = bytes16::roundKV16x2<LF_VTRIM16>(h3);
+            }
+            if constexpr (LF_QTRIM16 > 0) if (blk == 0) {
+              h0 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(h0); h1 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(h1);
+              h2 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(h2); h3 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(h3);
             }
           }
           const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
