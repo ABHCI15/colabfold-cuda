@@ -132,12 +132,13 @@ struct ModelGuidance {
   bool vdwVina;        // Protenix's Vina energy rather than Boltz's flat bottom
   bool lastStep;       // guides the last step as well (Protenix; Boltz: step_idx < num_sampling_steps - 1)
   bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
+  bool stereoAtan2;    // Protenix uses a signed atan2 and regularised derivatives
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
-    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true};
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
-    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false};
+    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true};
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
@@ -180,7 +181,7 @@ struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; 
 //   reference trans -> |phi| held in [pi - buffer, +inf)
 //   reference cis   -> |phi| held in (-inf, buffer]
 //
-// k = 1, buffer 0.52360 rad, Boltz-2's weight 0.05. (Protenix takes the same bound at weight 0.25: not applied here.)
+// k = 1, buffer 0.52360 rad, Boltz-2's weight 0.05 and Protenix-2's 0.25.
 //
 // AbsDihedralPotential takes |phi| and flips the gradient where phi was negative, which is the only
 // difference from the signed form the chirality term uses.
@@ -364,7 +365,8 @@ inline const Chirals& chirals() {
 }
 
 // phi and dphi/dx for one quadruple, as DihedralPotential has them. g is four xyz triples.
-inline double dihedral(const double* xi, const double* xj, const double* xk, const double* xl, double* g) {
+inline double dihedral(const double* xi, const double* xj, const double* xk, const double* xl, double* g,
+                       bool stereoAtan2 = false) {
   double rij[3], rkj[3], rkl[3];
   for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
   auto cross = [](const double* a, const double* b, double* o) {
@@ -373,6 +375,22 @@ inline double dihedral(const double* xi, const double* xj, const double* xk, con
   auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
   double nijk[3], njkl[3], cr[3];
   cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+  if (stereoAtan2) {
+    // protenix/tfg/potentials.py, _dihedral_value_and_grad. Our three differences have the
+    // opposite sign, so both normals agree and -sign(r_ij . n) becomes sign(rij . njkl).
+    // sign(0) is zero even for antiparallel normals. The Jacobian is evaluated there too.
+    constexpr double eps = 1e-8;
+    const double ip = dot(rij, njkl);
+    const double phi = std::atan2(std::sqrt(dot(cr, cr)), dot(nijk, njkl) + eps);
+    const double k2 = dot(rkj, rkj), inv = 1.0 / std::sqrt(k2 + eps);
+    const double a = dot(rij, rkj) * (inv * inv), b = dot(rkl, rkj) * (inv * inv);
+    const double mi = k2 * inv / (dot(nijk, nijk) + eps), ml = -k2 * inv / (dot(njkl, njkl) + eps);
+    for (int c = 0; c < 3; ++c) {
+      const double gi = mi * nijk[c], gl = ml * njkl[c], s = a * gi - b * gl;
+      g[c] = gi; g[3 + c] = s - gi; g[6 + c] = -gl - s; g[9 + c] = gl;
+    }
+    return ip > 0 ? phi : (ip < 0 ? -phi : 0.0);
+  }
   const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
   if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
   double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
@@ -507,7 +525,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           double xs[4][3], g[12];
           for (int v = 0; v < 4; ++v)
             for (int cc = 0; cc < 3; ++cc) xs[v][cc] = (double)x[(size_t)q[v] * 3 + cc] + upd[(size_t)q[v] * 3 + cc];
-          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g);
+          const double phi = dihedral(xs[0], xs[1], xs[2], xs[3], g, G.stereoAtan2);
           const double a = phi < 0 ? -phi : phi;         // (AbsDihedralPotential's variable)
           const double flip = phi < 0 ? -1.0 : 1.0;      // (...and its gradient, flipped below zero)
           const double lo = st.trans[k] > 0 ? 3.14159265358979323846 - G.stereoBuffer : -INFINITY;
@@ -585,6 +603,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
                 len += r3[cc] * r3[cc];
               }
               len = std::sqrt(len);
+              if (G.vdwVina && len < 1e-8) len = 1e-8;  // Vina clamps both the distance and the unit-vector divisor.
               if (!(len < bound) || !(len > 0)) continue;          // (beyond the threshold: not evaluated)
               double dEdd = -1.0;                                  // (Boltz: dE/dd = -1 below the bound)
               if (G.vdwVina) {
