@@ -4190,6 +4190,11 @@ inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 #ifndef LF_TOKW8_HAD
 #define LF_TOKW8_HAD 1
 #endif
+// The denoiser's Q and K weights and rows in e4m3 too, beside V's and the gate's, where Boltz-2 keeps them f16 (qkvAllE8 below).
+// 0: f16 for every model, being scored on OpenBind-0
+#ifndef LF_QKV_ALLE8
+#define LF_QKV_ALLE8 1
+#endif
 namespace tokw8 { inline bool MODEL_ON = false; }
 struct QkHadSigns { uint64_t neg[48]; };
 // neg[d] bit j: H48[j][d] = -1. H48 = kron(H12, H4): H12 = I + S, S the skew Paley matrix of order 12 (first row +1, first
@@ -5491,7 +5496,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // ...and Q and K e4m3 with them, but on Boltz-2 (the up-gated transition's model), which keeps them f16: its pLDDT fell by
       // 0.6 - 1.3 at 400 - 1,400 tokens and comes back to within 0.3 of the 16-bit mode's from 600 (0.1 - 0.5 under at 400) for 1% of a fold
       // (H100, 8 seeds a length; VBIO's and WARP's finding). RoseTTAFold3, Chai-1, OpenDDE, Protenix-2, IntelliFold-2: no difference
-      qkvAllE8 = qkvHyb && !anyUp;
+      qkvAllE8 = LF_QKV_ALLE8 && qkvHyb && !anyUp;
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
     }
     // (--approx: the rows at a fixed x16 like the up projection's, in place of a scale a row written beside them and read back by the
