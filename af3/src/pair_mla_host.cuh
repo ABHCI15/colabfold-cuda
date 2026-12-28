@@ -99,12 +99,13 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   if (ccOf() != 89) return;
   const bool f8 = fp8Attn();
   if (f8) {
-    if (n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return;
+    if (!LF_GRID_VT16 || n < MIN_L8 || gemm16Sms() < 140 /* an L40S; no RTX 4090 has timed it */) return;
     if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return;
   } else {
     if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return;
     if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return;
   }
+  if (shortPair((size_t)n * n, C)) return;
 
   const std::string p1 = pre + ".pairAttention1", p2 = pre + ".pairAttention2";
   if (!M.has(p1 + ".heads") || !M.has(p2 + ".heads") ||
