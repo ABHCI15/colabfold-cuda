@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Find the unbraced `if constexpr` / `else` bodies that can make nvcc delete the loop after them. Needs no GPU.
+"""Find the unbraced `if constexpr` / `else` bodies that can make nvcc delete the code after them. Needs no GPU.
 
-CUDA 12.8 and 13.0 compile this, with A false, as though the second loop were not there, and say nothing:
+CUDA 12.8 to 13.5 compile this, with A false, as though the second loop were not there, and say nothing:
 
     if constexpr (A)
       for (...) { ... }
@@ -9,9 +9,11 @@ CUDA 12.8 and 13.0 compile this, with A false, as though the second loop were no
     for (...) ...            // gone
 
 It takes three things: the branch is discarded; its body is an unbraced loop or switch holding a {...} block (or an
-unbraced `if` around one); and the next statement is a loop opened by #pragma unroll. A pragma on the discarded body
-itself changes nothing. Braces round the body cure it. This reports the first two, whatever follows today, since the
-next edit may add the third.
+unbraced `if` around one); and the next statement is a loop opened by an unroll pragma (`unroll`, `unroll N` or
+`nounroll`). CUDA 12.2 and 12.3 do not need the third: after an `if constexpr` body, not an `else`, they delete ANY next
+statement, `y[0] = x[0];` too. 12.4 to 12.6 delete nothing. (760 small variants, PTX with and without braces, #774.) A
+pragma on the discarded body itself changes nothing. Braces round the body cure it. This reports the first two, whatever
+follows today, since the next edit may add the third.
 
     python3 dev/check_if_constexpr.py                 the ports' sources; exits 1 if it finds one
     python3 dev/check_if_constexpr.py --self-test     the scanner on small cases
@@ -159,7 +161,7 @@ def main():
     files = sorted(f for p in PORTS for e in ("*.cu", "*.cuh", "*.h") for f in (ROOT / p).rglob(e))
     hits = [(f, n) for f in files for n in find(f.read_text(errors="replace"))]
     for f, n in hits:
-        print("%s:%d: brace this body: nvcc can delete a #pragma unroll loop that follows it" % (f.relative_to(ROOT), n))
+        print("%s:%d: brace this body: nvcc can delete the code that follows it" % (f.relative_to(ROOT), n))
     print("%d files, %d to brace" % (len(files), len(hits)))
     return bool(hits)
 
