@@ -437,11 +437,18 @@ static bool bitEqVec(const std::vector<double>& a, const std::vector<double>& b,
 }
 
 static void verifyBoltz2(const char* label, const of3::PermInput& P, const std::vector<int>& keep,
-                         const std::vector<double>& xp, const std::vector<std::string>& standard, uint64_t seed = 42) {
+                         const std::vector<double>& xp, const std::vector<std::string>& standard, uint64_t seed = 42,
+                         int eligible = -1) {
   std::mt19937_64 gOpt(seed), gRef(seed);
   std::vector<double> xtOpt, gmOpt, xtRef, gmRef;
   const b2::SymReport rOpt = b2::symmetryTruth(P, keep, xp, standard, gOpt, xtOpt, gmOpt);
   const b2::SymReport rRef = ref::symmetryTruth(P, keep, xp, standard, gRef, xtRef, gmRef);
+  if (eligible >= 0 && (rOpt.combos != std::min(100, eligible) ||
+                        (gOpt != std::mt19937_64(seed)) != (eligible > 100))) {
+    std::fprintf(stderr, "FAIL %s (eligible=%d, retained=%d, shuffled=%d)\n",
+                 label, eligible, rOpt.combos, (int)(gOpt != std::mt19937_64(seed)));
+    ++gFailures;
+  }
   if (rOpt.combos != rRef.combos || rOpt.chosen != rRef.chosen || rOpt.atomSwaps != rRef.atomSwaps ||
       !bitEq(rOpt.lddt, rRef.lddt) || gOpt != gRef) {
     std::fprintf(stderr,
@@ -741,6 +748,28 @@ static void runBoltz2AdversarialTests() {
     }
     verifyBoltz2("b2_stage2_overflow_rebuild_and_mask_swap", P, keep, xp, std::vector<std::string>(P.n, ""));
   }
+
+  // Four chains drawn from five give 120 distinct assignments in 625 raw tuples.
+  // Also cover a reversed crop with a repeated token, suggested by #823.
+  {
+    of3::PermInput P; P.n = 5; P.dense = 1;
+    P.ent.assign(5, 1); P.asym = {0, 1, 2, 3, 4}; P.ri.assign(5, 1);
+    P.name.assign(5, "X"); P.gm.assign(5, 1.0);
+    P.xt = {0,0,0, 1,0,0, 3,0,0, 6,0,0, 10,0,0};
+    verifyBoltz2("b2_four_of_five_shuffle", P, {3,2,1,0}, {1,0,0, 10,0,0, 3,0,0, 6,0,0},
+                 std::vector<std::string>(4, "UNK"), 777, 120);
+    verifyBoltz2("b2_reversed_duplicate_shuffle", P, {3,2,1,0,2}, {1,0,0, 10,0,0, 3,0,0, 6,0,0, 7,0,0},
+                 std::vector<std::string>(5, "UNK"), 777, 120);
+  }
+
+  // An already open component includes its later token even if standard is set.
+  {
+    of3::PermInput P; P.n = 3; P.dense = 1;
+    P.ent = {1,1,1}; P.asym = {1,1,1}; P.ri = {1,1,2};
+    P.name = {"X","Y","Z"}; P.gm = {1,1,1}; P.xt = {0,0,0, 10,0,0, 1,0,0};
+    P.perms[{1,1}] = {{"X","Y"}, {"Y","X"}};
+    verifyBoltz2("b2_component_mixed_standard", P, {0,1,2}, {10,0,0, 0,0,0, 1,0,0}, {"","UNK","UNK"});
+  }
 }
 
 static grad::af2loss::Truth makeSyntheticAf2Truth(int L, const std::vector<int>& aa, const std::vector<double>& ri,
@@ -868,15 +897,15 @@ int main(int argc, char** argv) {
 
   auto pdb = loadPdb(pdbPath);
 
-  // Real 5CAJ parity: 4-chain x ~1000-atom tetramer, partial crop, and 5-chain >100 combos (120 -> shuffled 100)
+  // Real 5CAJ parity for a tetramer, a partial crop and a pentamer.
   auto bTet = makeBoltzMultimer(pdb, 4, 1000, false);
   verifyBoltz2("b2_5caj_tetramer_4x1000", bTet.P, bTet.keep, bTet.xp, bTet.standard, 42);
 
   auto bPartial = makeBoltzMultimer(pdb, 3, 250, true);
   verifyBoltz2("b2_5caj_partial_crop", bPartial.P, bPartial.keep, bPartial.xp, bPartial.standard, 99);
 
-  auto bPent = makeBoltzMultimer(pdb, 5, 120, false);  // 5! = 120 > 100 combos -> exercises gen shuffle!
-  verifyBoltz2("b2_5caj_pentamer_gt100_combos", bPent.P, bPent.keep, bPent.xp, bPent.standard, 777);
+  auto bPent = makeBoltzMultimer(pdb, 5, 120, false);  // First 1,000 of 5^5 raw tuples contain 36 permutations.
+  verifyBoltz2("b2_5caj_pentamer_capped_product", bPent.P, bPent.keep, bPent.xp, bPent.standard, 777, 36);
 
   // Real 5CAJ AF2 violationLoss parity (510 residues, crystal + perturbed, with & without dx, pre-seeded -0.0 dx)
   const int L = (int)pdb.size();
