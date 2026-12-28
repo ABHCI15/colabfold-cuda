@@ -12,7 +12,7 @@
 // Opt out at compile time with -DLF_DIFFGLU80_SM80=0.
 //
 // Pure-16-bit Ampere Rescue (default OFF, independently switchable):
-//   - LF_DIFF16_BOLTZ_UP_SM80 (default 0): Exact FP16-in / FP32-accum 4-warp (2x2) fused 3-branch SwiGLU
+//   - LF_DIFF16_BOLTZ_UP_SM80 (default 1): Exact FP16-in / FP32-accum 4-warp (2x2) fused 3-branch SwiGLU
 //     up-projection (upSwiglu3_80K, BN3=96, H_tile=32, BM in {96, 128, 160, 192, 224}) for Boltz-2
 //     (ffwAToB: out[r, h] = silu(X Wa) * (X Wb) * (X Wu)), eliminating the [rows, 3*I] FP16 intermediate
 //     HBM round-trip and unfused swigluK<half, true> launches.
@@ -33,7 +33,7 @@
 #define LF_DIFFGLU80_SM12 1
 #endif
 #ifndef LF_DIFF16_BOLTZ_UP_SM80
-#define LF_DIFF16_BOLTZ_UP_SM80 0
+#define LF_DIFF16_BOLTZ_UP_SM80 1
 #endif
 #ifndef LF_DIFF16_OPENDDE_SM80
 #define LF_DIFF16_OPENDDE_SM80 0

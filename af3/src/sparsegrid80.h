@@ -37,7 +37,8 @@
 //                                  zero skipped single-token ligands/metals; 2 or 4 also valid)
 //   LF_SPARSE_GRID80_WIDE_SM80   : 1 enables zero-PairBias_sel pure-16-bit Tensor Core sparse grid attention on
 //                                  sm_80 (A100/A30) under --approx for H in [4..16], D=32 (both FP16 and BF16
-//                                  pair/output, incl. OpenDDE structural.refine); default 0 (compiled out).
+//                                  pair/output, incl. OpenDDE structural.refine); default 1, for the models
+//                                  that kept FoldBench alone (af3.cu: OpenBind-0, Boltz-2).
 //   LF_SPARSE_GRID80_WIDE_MIN_N  : minimum N for LF_SPARSE_GRID80_WIDE_SM80 (default 600)
 //   LF_SPARSE_GRID80_WIDE_K      : kept keys for wide kernel when N <= 1536, multiple of 64 in [64, 256] (default 128)
 //   LF_SPARSE_GRID80_WIDE_K_LONG : kept keys for wide kernel when N > 1536 (e.g. 2x structural.refine),
@@ -81,7 +82,7 @@
 #define LF_SPARSE_GRID80_ALL_SM80 0
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_SM80
-#define LF_SPARSE_GRID80_WIDE_SM80 0
+#define LF_SPARSE_GRID80_WIDE_SM80 1
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_MIN_N
 #define LF_SPARSE_GRID80_WIDE_MIN_N 600

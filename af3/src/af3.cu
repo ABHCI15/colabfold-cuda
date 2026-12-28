@@ -732,8 +732,7 @@ static int foldMain(int argc, char** argv) {
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
 #if LF_SPARSE_GRID80_WIDE_SM80
     sparsegrid80::WIDE_ON = lfmath::allowApprox() &&
-        (m == "openbind0" || m == "boltz2" || m == "rosettafold3" ||
-         m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2") &&
+        (m == "openbind0" || m == "boltz2") &&   // FoldBench on A100: RoseTTAFold-3, Protenix-2 and Mol-1 missed; OpenDDE not judged
         sparsegrid80::wideReady();
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
