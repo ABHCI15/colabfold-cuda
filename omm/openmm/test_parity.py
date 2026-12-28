@@ -45,7 +45,7 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
     rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
     if control:
         Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
-        frel = max(2 * ctl, 3e-5); ediff = max(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
+        frel = max(2 * ctl, 3e-5); ediff = worsen(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
     report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
 
@@ -66,6 +66,10 @@ if want('switching'):
     on = mm.XmlSerializer.clone(S0); _, n2 = nbOf(on); n2.setEwaldErrorTolerance(1e-6); n2.setUseSwitchingFunction(True); n2.setSwitchingDistance(0.75)
     F1, E1 = state(off, 'double'); F2, E2 = state(on, 'double')
     print(f'{"":<22}      (the switch at 0.75 itself: forces {np.linalg.norm(F2 - F1) / np.linalg.norm(F1):.2e} relative, energy {E2 - E1:+.1f} kJ/mol)')
+
+def worsen(worst, v):
+    """v into worst, a non-finite v the worst there is (max(x, nan) keeps x, so a nan would go unseen)"""
+    return float('inf') if not np.isfinite(v) else max(worst, v)
 
 def withOmm(s):
     """s with its NonbondedForce as omm's (and that omm force)"""
@@ -98,7 +102,7 @@ if want('offsets'):
     for lam in (None, 0.2, 1.0, 0.0):
         if lam is not None: cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
-        worst = max(worst, rel); msg.append(f'{0.5 if lam is None else lam}: {rel:.2e} {E - Er:+.2f}')
+        worst = worsen(worst, rel); msg.append(f'{0.5 if lam is None else lam}: {rel:.2e} {E - Er:+.2f}')
         if lam == 1.0: e1 = Er
         if lam == 0.0: e0 = Er
     del cr, co
@@ -262,7 +266,7 @@ if want('cutoff-nonperiodic'):
     X = np.array(VPOS.value_in_unit(u.nanometer)); c0 = X.mean(0); msg, worst = [], 0.0
     for scale in (1.0, 3.0, 1.0):
         P = (c0 + scale * (X - c0)) * u.nanometer; cr.setPositions(P); co.setPositions(P)
-        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{scale:g} {rel:.2e} {E - Er:+.2f}')
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worsen(worst, rel); msg.append(f'x{scale:g} {rel:.2e} {E - Er:+.2f}')
     del cr, co
     report('cutoff-nonperiodic grow', worst < 1e-4, 'spread threefold and back (forces rel RMS, energy diff): ' + '; '.join(msg))
     # OpenMM's atom order: the all-pairs path reads OpenMM's positions where they are when its order is the system's,
@@ -355,7 +359,7 @@ if want('ljpme'):
     cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision); worst, msg = 0.0, []
     for lam in (0.5, 0.0):
         cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
-        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'{lam}: {rel:.2e} {E - Er:+.2f}')
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worsen(worst, rel); msg.append(f'{lam}: {rel:.2e} {E - Er:+.2f}')
     del cr, co
     report('ljpme offsets', worst < 5e-4 and all(abs(float(m.split()[-1])) < bar for m in msg), 'lambda -> forces rel RMS, energy diff: ' + '; '.join(msg))
     if a.system == 'dhfr':
@@ -427,7 +431,7 @@ if want('contexts'):
     def sw(nb): nb.setUseSwitchingFunction(True); nb.setSwitchingDistance(0.75)
     A = mk(lambda nb: None); B = mk(sw); msg, worst = [], 0.0
     for name, (cr, co) in (('A', A), ('B', B), ('A', A), ('B', B)):
-        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'{name} {rel:.2e} {E - Er:+.2f}')
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worsen(worst, rel); msg.append(f'{name} {rel:.2e} {E - Er:+.2f}')
     del A, B
     report('contexts', worst < 5e-4, 'two contexts, evaluated in turn (forces rel RMS, energy diff): ' + '; '.join(msg))
 
@@ -539,7 +543,7 @@ if want('sizes'):
     X = np.array(m.positions.value_in_unit(u.nanometer)); msg, worst = [], 0.0
     for f in (1.0, 0.93, 1.0):
         for c in (co, cr): c.setPeriodicBoxVectors(mm.Vec3(2 * f, 0, 0), mm.Vec3(0, 2 * f, 0), mm.Vec3(0, 0, 2 * f)); c.setPositions(X * f * u.nanometer)
-        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{f:g} {rel:.2e} {E - Er:+.2f}')
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worsen(worst, rel); msg.append(f'x{f:g} {rel:.2e} {E - Er:+.2f}')
     del co, cr
     report('sizes squeeze', worst < 5e-4, 'the 2.0 nm box squeezed to 1.86 and back (forces rel RMS, energy diff): ' + '; '.join(msg))
     # (1x1x24, 149 nm tall: past the spread tile's shared memory, the spread without tiles)
