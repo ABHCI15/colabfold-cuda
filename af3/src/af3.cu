@@ -968,7 +968,7 @@ static int foldMain(int argc, char** argv) {
       fl90::TRI_KEY_PLAN.fusedReady = false;
       fl90::TRI_KEY_PASS = false;
       fl90::TRI_KEY_CALLS = 0;
-      const int tkG = fl90::triKeyGroupEnv();
+      int tkG = fl90::triKeyGroupFor(t.n);
       const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
       const bool tkLenOk = t.n >= tkMinN && (!fp8TriHopper() || t.n <= fl90::flFastMax(true));
       if (tkG > 0 && fast && !trunkRedo && !pvRedo && !sharded(t) &&
@@ -991,32 +991,43 @@ static int foldMain(int argc, char** argv) {
           if (isMod && isMod[i]) return false;
           return true;
         };
-        std::vector<int> h_m0, h_m1;
-        h_m0.reserve(n); h_m1.reserve(n);
-        if (tkG == 1) {
-          for (int i = 0; i < n; ++i) { h_m0.push_back(i); h_m1.push_back(i); }
-        } else if (asymId) {
-          int i = 0;
-          while (i < n) {
-            if (!isStdProt(i)) { h_m0.push_back(i); h_m1.push_back(i); ++i; continue; }
-            int segEnd = i + 1;
-            const int chain = asymId[i];
-            while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == chain) ++segEnd;
-            const int segLen = segEnd - i;
-            int p = i, pEnd = segEnd;
-            // (@hat8 #866 a77065a4: segLen >= 2 preserves termini on 2- and 3-residue segments too)
-            if (segLen >= 2) { h_m0.push_back(p); h_m1.push_back(p); ++p; pEnd = segEnd - 1; }
-            while (tkG > 2 && p + tkG <= pEnd) { h_m0.push_back(p); h_m1.push_back(p + tkG - 1); p += tkG; }
-            while (p + 1 < pEnd) { h_m0.push_back(p); h_m1.push_back(p + 1); p += 2; }
-            while (p < segEnd) { h_m0.push_back(p); h_m1.push_back(p); ++p; }
-            i = segEnd;
-          }
-        }
-        int km = (int)h_m0.size();
         const int origTiles = (n + 63) / 64;
         const int lastOrig = (n - 1) % 64 + 1;
         const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : 64;
-        const int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+        auto buildSorted = [&](int gWant, std::vector<int>& m0, std::vector<int>& m1) {
+          m0.clear(); m1.clear();
+          m0.reserve(n); m1.reserve(n);
+          if (gWant == 1) {
+            for (int i = 0; i < n; ++i) { m0.push_back(i); m1.push_back(i); }
+          } else if (asymId) {
+            int i = 0;
+            while (i < n) {
+              if (!isStdProt(i)) { m0.push_back(i); m1.push_back(i); ++i; continue; }
+              int segEnd = i + 1;
+              const int chain = asymId[i];
+              while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == chain) ++segEnd;
+              const int segLen = segEnd - i;
+              int p = i, pEnd = segEnd;
+              if (segLen >= 2) { m0.push_back(p); m1.push_back(p); ++p; pEnd = segEnd - 1; }
+              while (gWant >= 8 && p + 8 <= pEnd) { m0.push_back(p); m1.push_back(p + 7); p += 8; }
+              while (gWant >= 4 && p + 4 <= pEnd) { m0.push_back(p); m1.push_back(p + 3); p += 4; }
+              while (p + 1 < pEnd) { m0.push_back(p); m1.push_back(p + 1); p += 2; }
+              while (p < segEnd) { m0.push_back(p); m1.push_back(p); ++p; }
+              i = segEnd;
+            }
+          }
+        };
+        std::vector<int> h_m0, h_m1;
+        buildSorted(tkG, h_m0, h_m1);
+        int km = (int)h_m0.size();
+        int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+        // (ChatGPT 05:51 guard: if G=8 yields fewer than 3 tiles, fall back to G=4 automatically)
+        if (tkG == 8 && tM < 3) {
+          tkG = 4;
+          buildSorted(tkG, h_m0, h_m1);
+          km = (int)h_m0.size();
+          tM = 1 + (std::max(0, km - lastW) + 63) / 64;
+        }
         // (ChatGPT #1223b review: at fixed tM, peel merged groups back toward 1:1 from termini inward until km fits cap = (tM-1)*64 + lastW;
         //  gives more exact tokens at zero extra tile cost and guarantees the last tile is never all-padding)
         if (tkG >= 2 && km > 0 && tM >= 3 && tM < origTiles) {
@@ -1072,8 +1083,8 @@ static int foldMain(int argc, char** argv) {
           CK(cudaMemcpyAsync(pl.d_m1, h_m1.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
           pl.n = n; pl.km = km; pl.kg = tkG; pl.ready = true;
           pl.fusedReady = false;
-          // (#1223b Stage 2: build permuted fused-producer plan for G=4 using ChatGPT 04:50 out(x) V8T layout)
-          if (tkG == 4 && fl90::triKeyFuseEnv() && asymId && origTiles >= 6) {
+          // (#1223b Stage 2/3: build permuted fused-producer plan for G=4 or G=8; G=8 pairs even/odd tiles into disjoint uint2 V8T halves)
+          if ((tkG == 4 || tkG == 8) && fl90::triKeyFuseEnv() && asymId && origTiles >= 6) {
             std::vector<int> h_tileSlot(origTiles, -1), regTiles, irregTiles;
             regTiles.reserve(origTiles); irregTiles.reserve(origTiles);
             for (int t = 0; t < origTiles; ++t) {
@@ -1087,15 +1098,35 @@ static int foldMain(int argc, char** argv) {
               if (reg) { h_tileSlot[t] = (int)regTiles.size(); regTiles.push_back(t); }
               else     { h_tileSlot[t] = -1 - (int)irregTiles.size(); irregTiles.push_back(t); }
             }
+            if (tkG == 8 && (regTiles.size() & 1u) != 0u) {
+              const int moved = regTiles.back();
+              regTiles.pop_back();
+              h_tileSlot[moved] = -1 - (int)irregTiles.size();
+              irregTiles.push_back(moved);
+            }
             const int nReg = (int)regTiles.size(), nIrreg = (int)irregTiles.size();
+            const int regPerTile = (tkG == 8) ? 8 : 16;
+            const int regKm = regPerTile * nReg;
             if (nReg >= 4 && nIrreg >= 1) {
-              std::vector<int> h_fm0(16 * nReg), h_fm1(16 * nReg), h_im0(16 * nReg, -1), h_im1(16 * nReg, -1);
-              for (int r = 0; r < nReg; ++r) {
-                const int j0 = regTiles[r] * 64;
-                for (int x = 0; x < 16; ++x) {
-                  const int out = 2 * (x >> 2) + (x & 1) + 8 * ((x >> 1) & 1);
-                  h_fm0[16 * r + out] = j0 + 4 * x;
-                  h_fm1[16 * r + out] = j0 + 4 * x + 3;
+              std::vector<int> h_fm0(regKm), h_fm1(regKm), h_im0(regKm, -1), h_im1(regKm, -1);
+              if (tkG == 4) {
+                for (int r = 0; r < nReg; ++r) {
+                  const int j0 = regTiles[r] * 64;
+                  for (int x = 0; x < 16; ++x) {
+                    const int out = 2 * (x >> 2) + (x & 1) + 8 * ((x >> 1) & 1);
+                    h_fm0[16 * r + out] = j0 + 4 * x;
+                    h_fm1[16 * r + out] = j0 + 4 * x + 3;
+                  }
+                }
+              } else {
+                for (int r = 0; r < nReg; ++r) {
+                  const int j0 = regTiles[r] * 64;
+                  const int chunkBase = 16 * (r >> 1);
+                  for (int x = 0; x < 8; ++x) {
+                    const int out = (r & 1) * 4 + (x >> 1) + 8 * (x & 1);
+                    h_fm0[chunkBase + out] = j0 + 8 * x;
+                    h_fm1[chunkBase + out] = j0 + 8 * x + 7;
+                  }
                 }
               }
               for (int ir = 0; ir < nIrreg; ++ir) {
@@ -1120,6 +1151,11 @@ static int foldMain(int argc, char** argv) {
                     ++p;
                   }
                   if (isEnd && p < pEnd) --pEnd;
+                  while (tkG >= 8 && p + 8 <= pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 7);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 7 - lo));
+                    p += 8;
+                  }
                   while (p + 4 <= pEnd) {
                     h_fm0.push_back(p); h_fm1.push_back(p + 3);
                     h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 3 - lo));
@@ -1144,12 +1180,12 @@ static int foldMain(int argc, char** argv) {
                 // Peel boundary groups toward 1:1 to fill capKmF = min(n, (tMF-1)*64 + lastW)
                 const int capKmF = std::min(n, (tMF - 1) * 64 + lastW);
                 int slackF = capKmF - kmF;
-                if (slackF > 0 && kmF > 16 * nReg) {
-                  std::vector<int> nfm0(h_fm0.begin(), h_fm0.begin() + 16 * nReg);
-                  std::vector<int> nfm1(h_fm1.begin(), h_fm1.begin() + 16 * nReg);
-                  std::vector<int> nim0(h_im0.begin(), h_im0.begin() + 16 * nReg);
-                  std::vector<int> nim1(h_im1.begin(), h_im1.begin() + 16 * nReg);
-                  for (int g = 16 * nReg; g < kmF; ++g) {
+                if (slackF > 0 && kmF > regKm) {
+                  std::vector<int> nfm0(h_fm0.begin(), h_fm0.begin() + regKm);
+                  std::vector<int> nfm1(h_fm1.begin(), h_fm1.begin() + regKm);
+                  std::vector<int> nim0(h_im0.begin(), h_im0.begin() + regKm);
+                  std::vector<int> nim1(h_im1.begin(), h_im1.begin() + regKm);
+                  for (int g = regKm; g < kmF; ++g) {
                     const int a = h_fm0[g], b = h_fm1[g], ia = h_im0[g], cnt = b - a + 1;
                     const int gain = std::min(slackF, cnt - 1);
                     slackF -= gain;
@@ -1851,7 +1887,7 @@ static int foldMain(int argc, char** argv) {
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
     if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
-      releaseScratch({ "pre.", "toma." });
+      releaseScratch({ "pre.", "toma.", "atoma." });
       df.preSingle = df.preSnProj = nullptr;
     } else if (df.preSingle) {
       df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)

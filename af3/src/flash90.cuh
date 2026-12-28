@@ -10514,11 +10514,11 @@ __global__ void triKeyPoolBiasK(const half* __restrict__ src, half* __restrict__
     const int m0 = d_m0[g], m1 = d_m1[g];
     const half* row = src + ((size_t)h * (size_t)n + (size_t)q) * (size_t)stride;
     if (m0 == m1) { dst[idx] = row[m0]; return; }
-    float vals[4];
+    float vals[8];
     const int cnt = m1 - m0 + 1;
     float mx = -1e30f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < 8; ++c) {
       if (c < cnt) {
         const float v = __half2float(row[m0 + c]);
         vals[c] = v;
@@ -10528,7 +10528,7 @@ __global__ void triKeyPoolBiasK(const half* __restrict__ src, half* __restrict__
     if (!isfinite(mx) || mx < -60000.f) { dst[idx] = __ushort_as_half(0xfc00u); return; }
     float s = 0.f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < 8; ++c) {
       if (c < cnt) s += exp2f(vals[c] - mx);
     }
     dst[idx] = __float2half_rn(mx + log2f(s));
@@ -10544,11 +10544,11 @@ __global__ void triKeyPoolBiasK(const half* __restrict__ src, half* __restrict__
     const int m0 = d_m0[g], m1 = d_m1[g];
     const half* head = src + (size_t)h * (size_t)n * (size_t)stride;
     if (m0 == m1) { dst[idx] = head[(size_t)m0 * (size_t)stride + (size_t)q]; return; }
-    float vals[4];
+    float vals[8];
     const int cnt = m1 - m0 + 1;
     float mx = -1e30f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < 8; ++c) {
       if (c < cnt) {
         const float v = __half2float(head[(size_t)(m0 + c) * (size_t)stride + (size_t)q]);
         vals[c] = v;
@@ -10558,7 +10558,7 @@ __global__ void triKeyPoolBiasK(const half* __restrict__ src, half* __restrict__
     if (!isfinite(mx) || mx < -60000.f) { dst[idx] = __ushort_as_half(0xfc00u); return; }
     float s = 0.f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < 8; ++c) {
       if (c < cnt) s += exp2f(vals[c] - mx);
     }
     dst[idx] = __float2half_rn(mx + log2f(s));
@@ -11101,11 +11101,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const half* biasUse = bias;
   int biasD0 = stride, biasD1 = n;
   if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
-    const int tkG = triKeyGroupEnv();
+    const int tkG = triKeyGroupFor(n);
     if (tkFusedIrreg != nullptr && TRI_KEY_PASS && TRI_KEY_PLAN.ready && TRI_KEY_PLAN.fusedReady && TRI_KEY_PLAN.n == n && heads == 4 && rows == (size_t)n && GATE_OUT.in) {
       const int tM = TRI_KEY_PLAN.tM;
-      const int regKm = 16 * TRI_KEY_PLAN.nReg;
-      const int firstTail = TRI_KEY_PLAN.nReg >> 2;
+      const int regKm = (TRI_KEY_PLAN.kg == 8 ? 8 : 16) * TRI_KEY_PLAN.nReg;
+      const int firstTail = regKm >> 6;
       const int nTail = tM - firstTail;
       const int strideM = tM * BK;
       const bool bT = GATE_OUT.k8 ? biasTArmed : bt16G.armed;

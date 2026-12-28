@@ -561,8 +561,22 @@ inline bool triKeyExplicitEnv() {
   return v;
 }
 inline int triKeyGroupEnv() {
-  static const int v = getenv("AF3_TRIA_KG") ? std::clamp(atoi(getenv("AF3_TRIA_KG")), 0, 4) : 4;
+  static const int v = [] {
+    const char* s = getenv("AF3_TRIA_KG");
+    if (!s || !*s) return -1;
+    const int a = atoi(s);
+    if (a <= 0) return 0;
+    if (a == 1) return 1;
+    if (a == 2) return 2;
+    if (a >= 8) return 8;
+    return 4;
+  }();
   return v;
+}
+inline int triKeyGroupFor(int n) {
+  const int e = triKeyGroupEnv();
+  if (e >= 0) return e;
+  return (n >= 768) ? 8 : 4;
 }
 inline uint8_t* triKeyScratch(int slot, size_t need) {   // (slot 0: pooled K/V, slot 1: pooled bias)
   static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
@@ -610,10 +624,10 @@ inline LF_TLS int TRI_KEY_FUSED_NIRREG = 0;
 inline std::pair<int, int> triKeyRangeEnv() {
   static const std::pair<int, int> r = []() -> std::pair<int, int> {
     const char* s = getenv("AF3_TRIA_RANGE");
-    if (!s || !*s) return { -1, -1 };
+    if (!s || !*s) return { 0, 10 };
     int a = 0, b = 0;
     if (sscanf(s, "%d:%d", &a, &b) == 2 && a >= 0 && b >= a) return { a, b };
-    return { -1, -1 };
+    return { 0, 10 };
   }();
   return r;
 }
