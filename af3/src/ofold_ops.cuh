@@ -566,7 +566,7 @@ __global__ void lnK(const TI* x, TO* y, size_t rows, int C, int ldx, int ldy,
 // Single-read register-cached LayerNorm for OFold's warp-aligned widths (C = K * 32): preserves exact warp-stride-32
 // reduction order (0-ULP bit-exact vs lnK) while eliminating 2 of 3 global reads of x.
 template <class TI, class TO, int K>
-__global__ void lnRegK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int ldx, int ldy,
+__global__ void lnRegK(const TI* x, TO* y, size_t rows, int ldx, int ldy,
                        const float* __restrict__ w, const float* __restrict__ b, float eps) {
   constexpr int C = K * 32;
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -634,7 +634,8 @@ __global__ void gateK(float* y, const float* a, const float* b, size_t n, int ac
   y[t] = v;
 }
 #if LF_OFOLD_FUSE_ELEM
-__global__ void gateVec4NoMaskK(float* __restrict__ y, const float* __restrict__ a, const float* __restrict__ b,
+// Both gate(g, g, v, ...) and gate(v, g, v, ...) load the two vectors before replacing one.
+__global__ void gateVec4NoMaskK(float* y, const float* a, const float* b,
                                 size_t n4, int act) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
