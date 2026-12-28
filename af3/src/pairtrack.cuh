@@ -3360,6 +3360,33 @@ inline bool gridChainF8(int n) {
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "gridin_wide_ada_host.cuh"
 #endif
+__global__ void wideVCorrK(const half* __restrict__ wKm, const float* __restrict__ beta,
+                           float* __restrict__ outV, float* __restrict__ outV16, int C, int Wd) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= Wd) return;
+  const half* row = wKm + (size_t)(2 * Wd + j) * C;
+  float acc = 0.f;
+  for (int k = 0; k < C; ++k) acc = fmaf(beta[k], __half2float(row[k]), acc);
+  outV[j] = acc;
+  outV16[j] = acc * 0.0625f;
+}
+static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, const float* beta, int C, int Wd) {
+  static LF_TLS std::map<const half*, std::pair<float*, float*>> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
+    for (auto& kv : cache) { CK(cudaFree(kv.second.first)); CK(cudaFree(kv.second.second)); }
+    cache.clear();
+  }), true);
+  (void)hook;
+  auto it = cache.find(Wq);
+  if (it != cache.end()) return it->second;
+  const half* km = ptc::kMajor(Wq, C, 4 * Wd);
+  float *v = nullptr, *v16 = nullptr;
+  CK(keptMalloc(&v, (size_t)Wd * sizeof(float)));
+  CK(keptMalloc(&v16, (size_t)Wd * sizeof(float)));
+  wideVCorrK<<<(unsigned)((Wd + 63) / 64), 64, 0, STREAM>>>(km, beta, v, v16, C, Wd);
+  cache[Wq] = {v, v16};
+  return {v, v16};
+}
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
@@ -3999,7 +4026,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_G256_W90 1
 #endif
   if constexpr (std::is_same_v<T, half>) {
-    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && lfmath::allowApprox() && MASK_ALL_ONES &&
+    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && MASK_ALL_ONES &&
                           fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
     g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
@@ -4356,7 +4383,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         // (--approx: keys and values straight into the attention's blocks, the values e4m3; what it leaves of qkvg's room holds them)
         uint8_t* kvPack = nullptr;
-        if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && lfmath::allowApprox() && D == 32 && r0 == 0 && rows == (size_t)n) {
+        if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && r0 == 0 && rows == (size_t)n) {
           const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)n + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
           if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
         }
@@ -4379,9 +4406,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
         } else {
+          const float* vBias16 = nullptr;
+          if (kvPack && fl90::vsmoothWideOn() && Wd == C) {
+            auto vc = wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd);
+            vBias16 = vc.second;
+            fl90::V_CORR = vc.first;
+          }
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
-                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s);
+                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16);
           if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
         }
