@@ -1395,7 +1395,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             // the 4-step unrolled ToMA loop (AF3_TOMA_HEAD_MAXR=0 disables, default 3200 8-bit / 2240 16-bit).
             static const int maxREnv = getenv("AF3_TOMA_HEAD_MAXR") ? atoi(getenv("AF3_TOMA_HEAD_MAXR")) : -1;
             const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : (fp8TriHopper() ? 3200u : 2240u);
-            const size_t tomaRows = (size_t)ns * (size_t)dfOpt->n;
+            const size_t tomaRows = (size_t)std::max(5, ns) * (size_t)dfOpt->n;
             const bool finishToma = phToma && cuts[ci] == c0 && c0 <= steps && spanLen <= 36 && tomaRows <= maxR;
             const int headN = finishToma ? spanLen : (spanLen % unroll + 2 * unroll);
             lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine;
