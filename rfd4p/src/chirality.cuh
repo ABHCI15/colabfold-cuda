@@ -124,7 +124,7 @@ __global__ void chiralApplyK(const float* __restrict__ chir, const int* __restri
                              const float* __restrict__ mask, float* __restrict__ seqF, int n, int S,
                              int fdim, int chirOff) {
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
-  if (id >= n * S || chirOff < 0 || chirOff + S * 3 > fdim) return;
+  if (id >= n * S || chirOff < 0 || (long long)chirOff + (long long)S * 3 > fdim) return;
   const int i = id / S, s = id % S;
   float* dst = seqF + (size_t)i * fdim + chirOff + s * 3;
   const size_t o = (size_t)i * 18 + s * 3;
@@ -143,7 +143,7 @@ inline void alignChirality(const float* chir, const int* frames, const int* owne
                            const float* xtBbCa, const float* mask, float* seqF, int n, int F,
                            int fdim, int chirOff) {
   const int S = MAX_CHIRAL_SLOTS;
-  if (n <= 0 || F < 2 || chirOff < 0 || chirOff + S * 3 > fdim) return;
+  if (n <= 0 || F < 2 || chirOff < 0 || (long long)chirOff + (long long)S * 3 > fdim) return;
   double* rot = scratch<double>("rfd4p.chir.rot", (size_t)n * S * 9);
   int* live = scratch<int>("rfd4p.chir.live", (size_t)n * S);
   chiralFramesK<<<blocks((size_t)n * S, 128), 128, 0, STREAM>>>(chir, frames, xtBbCa, mask, rot, live, n,

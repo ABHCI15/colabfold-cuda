@@ -34,7 +34,6 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <set>
 

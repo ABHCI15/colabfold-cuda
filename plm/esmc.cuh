@@ -892,7 +892,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   const unsigned gx = (unsigned)((out + 255) / 256);
   if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
     ResidentInt8 r = M.residentInt8(k);
-    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
@@ -1025,7 +1025,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
   if (TOWER_FP8 == 1) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   if (const std::string k = towerKey(w); M.isResident(k)) {
     ResidentInt8 r = M.residentInt8(k);
-    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     __half* w16 = scratch<__half>("tower.w16", r.elements);
@@ -1055,7 +1055,7 @@ inline void towerGemm(const float* X, const std::string& w, float* Y, size_t row
       return;
     }
     ResidentInt8 r = M.residentInt8(k);
-    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     float* w32 = scratch<float>("tower.w32", r.elements);
