@@ -7412,15 +7412,31 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   uint32_t bFold = 0u, ovfBad = 0u;
   int cs = 0; uint32_t cph = 0, cStOff = 0, cSD = 0;
 
+  // (the barrier wait and the first four packed words of the NEXT bias tile, while the P V product runs)
+  uint32_t raw[4];
+  auto loadRaw = [&](int bar, uint32_t bph, uint32_t bS) __attribute__((always_inline)) {
+    barWait(full + bar, bph);
+    ldsm4x(raw, bS + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+  };
+  auto biasFromRaw = [&](uint32_t bS, auto& S, auto keysTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value;
+    tokDecB8Pair(raw[0], S[0], S[2]); tokDecB8Pair(raw[1], S[1], S[3]);
+    if constexpr (keys >= 32) { tokDecB8Pair(raw[2], S[4], S[6]); tokDecB8Pair(raw[3], S[5], S[7]); }
+    if constexpr (keys > 32) {
+      uint32_t r[4]; ldsm4x(r, bS + brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+      tokDecB8Pair(r[0], S[8], S[10]); tokDecB8Pair(r[1], S[9], S[11]);
+      if constexpr (keys == 64) { tokDecB8Pair(r[2], S[12], S[14]); tokDecB8Pair(r[3], S[13], S[15]); }
+    }
+  };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
     constexpr int LAST_M = decltype(lastTag)::value;
     uint32_t S[keys / 4];
-    barWait(full + cs, cph);
+    if constexpr (!B8) barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
     if constexpr (B8) {
-      tokLoadBiasB8<keys>(bS, brow, bkb, S);
+      biasFromRaw(bS, S, keysTag);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -7586,10 +7602,12 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       }
       l0 += p0; l1 += p1;
     }
+    if constexpr (B8 && !LAST_M) { const bool wr = cs + 1 == NST; loadRaw(wr ? 0 : cs + 1, wr ? cph ^ 1u : cph, smBase7 + (wr ? 0u : cStOff + STAGE_B) + bOffStage); }
     wgWait0(); fenceR(S); acc.fence();
     if (lane == 0) barArrive(empty + cs);
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
   };
+  if constexpr (B8) loadRaw(0, 0u, smBase7 + bOffStage);
   doStep(0, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
   if constexpr (GTMA) {
 #pragma unroll 1
@@ -8577,17 +8595,25 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   uint32_t bFold = 0u;
   int cs = 0; uint32_t cph = 0, cStOff = 0, cSD = 0;
 
+  // (the barrier wait and the first four packed words of the NEXT bias tile, while the P V product runs; the other four after it:
+  //  all eight at once leave ptxas no register and it serialises every product, C7512)
+  uint32_t raw[4];
+  auto loadRaw = [&](int s, uint32_t sph, uint32_t stOff) __attribute__((always_inline)) {
+    barWait(full + s, sph);
+    ldsm4x(raw, su(smem) + stOff + bOffStage + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+  };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
     constexpr int LAST_M = decltype(lastTag)::value;
     uint32_t S[keys / 4];
-    barWait(full + cs, cph);
+    if constexpr (!B8) barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
     if constexpr (B8) {
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
+        if (B8 && nb0 == 0) { for (int q = 0; q < 4; ++q) r4[q] = raw[q]; }
+        else ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
         tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
         tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
@@ -8687,10 +8713,13 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
       if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
     }
-    wgCommit(); wgWait0(); fenceR14(acc);
+    wgCommit();
+    if constexpr (B8 && !LAST_M) { const bool wr = cs + 1 == NST; loadRaw(wr ? 0 : cs + 1, wr ? cph ^ 1u : cph, wr ? 0u : cStOff + STAGE_B); }
+    wgWait0(); fenceR14(acc);
     if (lane == 0) barArrive(empty + cs);
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
   };
+  if constexpr (B8) loadRaw(0, 0u, 0u);
   doStep(0, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 2; ++t)
@@ -10436,14 +10465,24 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     return (uint32_t)(((smBaseV + (uint32_t)(L::KV_OFF + 5 * Q_B + s * VT_SLAB)) >> 4) & 0x3fffu);
   };
 
+  // (the barrier wait and the first four packed words of the NEXT bias tile, while the P V product runs; the other four after it:
+  //  all eight at once leave ptxas no register and it serialises every product, C7512)
+  // The pair path (800, 1,000) gains nothing from it and keeps its order.
+  constexpr bool AHEAD = B8 && !PAIR_ONLY;
+  uint32_t raw[4];
+  auto loadRaw = [&](int bs, uint32_t bph) __attribute__((always_inline)) {
+    barWait(bFull + bs, bph);
+    ldsm4x(raw, bA0 + (uint32_t)bs * 4096u);
+  };
   auto loadBiasVT = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
-    barWait(bFull + bs, bph);
+    if constexpr (!AHEAD) barWait(bFull + bs, bph);
     if constexpr (B8) {
       const uint32_t bS = smBaseV + (uint32_t)bs * 4096u;
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+        if (AHEAD && nb0 == 0) { for (int q = 0; q < 4; ++q) r4[q] = raw[q]; }
+        else ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
         tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
         tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
@@ -10721,7 +10760,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   uint32_t bu = 0; int cks = 0; uint32_t ckph = 0;
 
   auto doQ = [&](int tq, int t, uint32_t kSD, uint32_t (&acc)[14], __half2& peaks, __half2& threshold, uint32_t& bFold,
-                 auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
+                 auto keysTag, auto firstTag, auto lastTag, bool more) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     const int bs = (int)(bu & 3u);
     const uint32_t bph = (bu >> 2) & 1u;
@@ -10737,17 +10776,19 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       if (lane == 0) barArrive(bEmpty + bs);
     }
     runSoftPVVT(vd0 + kSD, S, acc, peaks, threshold, bFold, keysTag, firstTag);
+    if constexpr (AHEAD) { if (more) loadRaw((int)(bu & 3u), (bu >> 2) & 1u); }
     wgWait0(); fenceR14(acc);
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     const uint32_t kSD = (uint32_t)cks * KV_D;
     barWait(kvFull + cks, ckph);
-    doQ(0, t, kSD, acc0, peaks0, thresh0, bFold0, keysTag, firstTag, lastTag);
-    doQ(1, t, kSD, acc1, peaks1, thresh1, bFold1, keysTag, firstTag, lastTag);
-    if (hasQ2) doQ(2, t, kSD, acc2, peaks2, thresh2, bFold2, keysTag, firstTag, lastTag);
+    doQ(0, t, kSD, acc0, peaks0, thresh0, bFold0, keysTag, firstTag, lastTag, true);
+    doQ(1, t, kSD, acc1, peaks1, thresh1, bFold1, keysTag, firstTag, lastTag, hasQ2 || !decltype(lastTag)::value);
+    if (hasQ2) doQ(2, t, kSD, acc2, peaks2, thresh2, bFold2, keysTag, firstTag, lastTag, !decltype(lastTag)::value);
     if (lane == 0) barArrive(kvEmpty + cks);
     if (++cks == NKV) { cks = 0; ckph ^= 1u; }
   };
+  if constexpr (AHEAD) loadRaw(0, 0u);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
@@ -11069,18 +11110,34 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   int cks = 0; uint32_t ckph = 0;
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
 
+  // (the barrier wait and the first four packed words of the NEXT bias tile, while the P V product runs)
+  uint32_t raw[4];
+  auto loadRaw = [&](int bar, uint32_t bph, uint32_t bS) __attribute__((always_inline)) {
+    barWait(bFull + bar, bph);
+    ldsm4x(raw, bS + bT0);
+  };
+  auto biasFromRaw = [&](uint32_t bS, auto& S, auto keysTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value;
+    tokDecB8Pair(raw[0], S[0], S[2]); tokDecB8Pair(raw[1], S[1], S[3]);
+    if constexpr (keys >= 32) { tokDecB8Pair(raw[2], S[4], S[6]); tokDecB8Pair(raw[3], S[5], S[7]); }
+    if constexpr (keys > 32) {
+      uint32_t r[4]; ldsm4x(r, bS + bT1);
+      tokDecB8Pair(r[0], S[8], S[10]); tokDecB8Pair(r[1], S[9], S[11]);
+      if constexpr (keys == 64) { tokDecB8Pair(r[2], S[12], S[14]); tokDecB8Pair(r[3], S[13], S[15]); }
+    }
+  };
   auto doQ = [&](int tq, int t, int qOff, uint32_t kSD, uint32_t vSD, int ksRel, int vsWait, uint32_t vphWait,
                  TokPvAcc<PV_HACC, ONES>& acc, __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
-                 auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
+                 auto keysTag, auto firstTag, auto lastTag, bool more) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value, LAST_M = decltype(lastTag)::value;
     const int bs = (int)(bu & (uint32_t)(NB - 1));
     const uint32_t bph = (bu >> (B8 ? 2 : 1)) & 1u;
     ++bu;
-    barWait(bFull + bs, bph);
+    if constexpr (!B8) barWait(bFull + bs, bph);
     uint32_t S[keys / 4];
     const uint32_t bS = smBase + (uint32_t)bs * B_SLOT;
     if constexpr (B8) {
-      tokLoadBiasB8T<keys>(bS + bT0, bS + bT1, S);
+      biasFromRaw(bS, S, keysTag);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -11172,18 +11229,21 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
                      "+r"(acc.ol[0]), "+r"(acc.ol[1])
                    : "r"(z[0]), "r"(z[1]), "r"(z[2]), "r"(z[3]), "l"(dv));
     }
-    wgCommit(); wgWait0(); fenceR(S); acc.fence();
+    wgCommit();
+    if constexpr (B8) { if (more) { const int bn = (int)(bu & (uint32_t)(NB - 1)); loadRaw(bn, (bu >> 2) & 1u, smBase + (uint32_t)bn * B_SLOT); } }
+    wgWait0(); fenceR(S); acc.fence();
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     const int kSlot = cks; const uint32_t kPh = ckph; advCK();
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
     barWait(kvFull + kSlot, kPh);
-    doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad, keysTag, firstTag, lastTag);
-    doQ(1, t, qt1 * BQ, kSD, vSD, hasQ2 ? -1 : kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad, keysTag, firstTag, lastTag);
-    if (hasQ2) doQ(2, t, qt2 * BQ, kSD, vSD, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, ovfBad, keysTag, firstTag, lastTag);
+    doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad, keysTag, firstTag, lastTag, true);
+    doQ(1, t, qt1 * BQ, kSD, vSD, hasQ2 ? -1 : kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad, keysTag, firstTag, lastTag, hasQ2 || !decltype(lastTag)::value);
+    if (hasQ2) doQ(2, t, qt2 * BQ, kSD, vSD, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, ovfBad, keysTag, firstTag, lastTag, !decltype(lastTag)::value);
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
+  if constexpr (B8) loadRaw(0, 0u, smBase);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
@@ -11634,12 +11694,32 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
     rIdx1 += 2; if (rIdx1 >= 3) { rIdx1 -= 3; rPh1 ^= 1u; }
   };
 
+  // (the barrier wait and the first four packed words of the NEXT bias tile, while the P V product runs)
+  uint32_t raw[4];
+  auto loadRaw = [&](int bar, uint32_t bph, uint32_t bS) __attribute__((always_inline)) {
+    barWait(bFull + bar, bph);
+    ldsm4x(raw, bS + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+  };
+  auto biasFromRaw = [&](uint32_t bS, auto& S, auto keysTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value;
+    tokDecB8Pair(raw[0], S[0], S[2]); tokDecB8Pair(raw[1], S[1], S[3]);
+    if constexpr (keys >= 32) { tokDecB8Pair(raw[2], S[4], S[6]); tokDecB8Pair(raw[3], S[5], S[7]); }
+    if constexpr (keys > 32) {
+      uint32_t r[4]; ldsm4x(r, bS + brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+      tokDecB8Pair(r[0], S[8], S[10]); tokDecB8Pair(r[1], S[9], S[11]);
+      if constexpr (keys == 64) { tokDecB8Pair(r[2], S[12], S[14]); tokDecB8Pair(r[3], S[13], S[15]); }
+    }
+  };
+  auto rawNext = [&](int t) __attribute__((always_inline)) {
+    const int bs = isSpill ? 0 : ((t & 1) * 3 + bjA);
+    loadRaw(bs, isSpill ? (uint32_t)(t & 1) : (uint32_t)((t >> 1) & 1), smBase + (isSpill ? ((uint32_t)wg * B_SLOT) : ((uint32_t)bs * B_SLOT)));
+  };
   auto loadBiasAddr = [&](uint32_t bOff, int barIdx, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag, bool relB) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
-    barWait(bFull + barIdx, bph);
+    if constexpr (!B8) barWait(bFull + barIdx, bph);
     const uint32_t bS = smBase + bOff;
     if constexpr (B8) {
-      tokLoadBiasB8<keys>(bS, brow, bkb, S);
+      biasFromRaw(bS, S, keysTag);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -11761,6 +11841,7 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
     wgWait0(); fenceR(S);
     if (!hasB && lane == 0) barArrive(kvEmpty + kSlot);
     doSoftPVS192(0, qA * BQ, kdA_0 + vSD, vSlot, vPh, S, acc0, keysTag, firstTag);
+    if constexpr (B8) { if (hasB) { const int bn = sameQ ? bsA : ((t & 1) * 3 + 1); loadRaw(bn, bphA, smBase + (uint32_t)bn * B_SLOT); } else if (!decltype(lastTag)::value) rawNext(t + 1); }
     wgWait0(); acc0.fence();
     if (hasB) {
       const int bsB = B8 ? (sameQ ? bsA : ((t & 1) * 3 + 1)) : (sameQ ? bsA : s1r);
@@ -11770,11 +11851,13 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       wgWait0(); fenceR(S);
       if (lane == 0) barArrive(kvEmpty + kSlot);
       doSoftPVS192(1, qB * BQ, kdB_0 + vSD, -1, 0u, S, acc1, keysTag, firstTag);
+      if constexpr (B8 && !decltype(lastTag)::value) rawNext(t + 1);
       wgWait0(); acc1.fence();
     }
     if constexpr (!B8) advR3Step();
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
+  if constexpr (B8) rawNext(0);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
@@ -12111,14 +12194,20 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
 
   barWait(qFull, 0);
 
+  // (the barrier wait and all eight packed words of the NEXT bias tile, while the P V product runs)
+  uint32_t raw[4], raw2[4];
+  auto loadRaw = [&](int bs, uint32_t bph) __attribute__((always_inline)) {
+    barWait(bFull + bs, bph);
+    ldsm4x(raw, bA0 + (uint32_t)bs * 4096u); ldsm4x(raw2, bA1 + (uint32_t)bs * 4096u);
+  };
   auto loadBiasVT = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag, bool relB) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
-    barWait(bFull + bs, bph);
+    if constexpr (!B8) barWait(bFull + bs, bph);
     if constexpr (B8) {
       const uint32_t bS = smBaseV + (uint32_t)bs * 4096u;
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
-        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+        for (int q = 0; q < 4; ++q) r4[q] = (nb0 == 0) ? raw[q] : raw2[q];
         tokDecB8Pair(r4[0], S[2 * nb0 + 0], S[2 * nb0 + 2]);
         tokDecB8Pair(r4[1], S[2 * nb0 + 1], S[2 * nb0 + 3]);
         if (nb0 + 2 < keys / 8) {
@@ -12219,6 +12308,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   __half2 peaks0 = __float2half2_rn(-INFINITY), thresh0{}; uint32_t bFold0 = 0u;
   __half2 peaks1 = __float2half2_rn(-INFINITY), thresh1{}; uint32_t bFold1 = 0u;
   int cks = 0; uint32_t ckph = 0;
+  auto rawNext = [&](int t) __attribute__((always_inline)) { loadRaw(isSpill ? bjA : ((t & 1) * 3 + bjA), isSpill ? (uint32_t)(t & 1) : (uint32_t)((t >> 1) & 1)); };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     const uint32_t kSD = (uint32_t)cks * KV_D;
@@ -12230,17 +12320,20 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     runQK8(q64A, k64A, kSD, S, keysTag);
     wgWait0(); fenceR(S);
     runSoftPVVT(vdA + kSD, S, acc0, peaks0, thresh0, bFold0, keysTag, firstTag);
+    if constexpr (B8) { if (hasB) loadRaw(sameQ ? bsA : ((t & 1) * 3 + 1), bph); else if (!decltype(lastTag)::value) rawNext(t + 1); }
     wgWait0(); fenceR14(acc0);
     if (hasB) {
       loadBiasVT(sameQ ? bsA : ((t & 1) * 3 + 1), bph, t, S, keysTag, lastTag, true);
       runQK8(q64B, k64B, kSD, S, keysTag);
       wgWait0(); fenceR(S);
       runSoftPVVT(vdB + kSD, S, acc1, peaks1, thresh1, bFold1, keysTag, firstTag);
+      if constexpr (B8 && !decltype(lastTag)::value) rawNext(t + 1);
       wgWait0(); fenceR14(acc1);
     }
     if (lane == 0) barArrive(kvEmpty + cks);
     if (++cks == NKV) { cks = 0; ckph ^= 1u; }
   };
+  if constexpr (B8) rawNext(0);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)

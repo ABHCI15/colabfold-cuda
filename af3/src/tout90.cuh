@@ -355,14 +355,12 @@ __device__ __forceinline__ void lnProdE8ToFa16(uint32_t (&fa)[NF][4], const uint
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     uint32_t hA0, hA2, hB0, hB2, hA1, hA3, hB1, hB3;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA0) : "h"((uint16_t)(raw8[j][0] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA2) : "h"((uint16_t)(raw8[j][0] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB0) : "h"((uint16_t)(raw8[j][1] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB2) : "h"((uint16_t)(raw8[j][1] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA1) : "h"((uint16_t)(raw8[j][2] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA3) : "h"((uint16_t)(raw8[j][2] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB1) : "h"((uint16_t)(raw8[j][3] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB3) : "h"((uint16_t)(raw8[j][3] >> 16)));
+    auto decP = [](uint32_t w, uint32_t& lo, uint32_t& hi) __attribute__((always_inline)) {
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+          : "=r"(lo), "=r"(hi) : "r"(w));
+    };
+    decP(raw8[j][0], hA0, hA2); decP(raw8[j][1], hB0, hB2);
+    decP(raw8[j][2], hA1, hA3); decP(raw8[j][3], hB1, hB3);
     fa[2 * j][0] = hA0; fa[2 * j][1] = hB0; fa[2 * j][2] = hA2; fa[2 * j][3] = hB2;
     fa[2 * j + 1][0] = hA1; fa[2 * j + 1][1] = hB1; fa[2 * j + 1][2] = hA3; fa[2 * j + 1][3] = hB3;
     const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&hA0));
