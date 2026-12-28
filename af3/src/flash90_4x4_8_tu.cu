@@ -847,6 +847,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
+      // Eleven items a group on 132 blocks: every full wave gave the paired tail to the same twelve blocks. A group lies in one
+      // wave, so turning it by the wave's number passes the tail around and still takes each item once.
+      if constexpr (LAST == 64 && V8T == 2 && PAIR8 == 1 && !SPARSE && !GATED && !ROW_HEADS) {
+        if (perSgP8 == 11 && G == 132) qi = (int)((unsigned)(qi + k) % 11u);
+      }
 #if LF_FL8_4X4_OPT
       if constexpr (V8T == 2) {
         if (p8Rem1) {
