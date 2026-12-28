@@ -1779,10 +1779,10 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 #endif
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES
-  if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448) &&
+  if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
                 WARPS == 4 && (NCO == 16 || NCO == 32) && std::is_same_v<TP, __nv_bfloat16> &&
                 (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
-    if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 89 || ccOf() == 120 || ccOf() == 121)) {
+    if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 89 || (C != 512 && (ccOf() == 120 || ccOf() == 121)))) {
       constexpr int MB12 = C == 128 ? 4 : C <= 320 ? 2 : 1;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
       const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
