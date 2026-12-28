@@ -91,7 +91,14 @@ inline const W8& trans2W(const std::string& pre, int I) {
 }
 
 // the block's own answer: the model, the shape and the card - and, after a job whose FP16 sums overflowed, no
+// (as lastTrunkTransition: what the denoiser reads next is written in 16-bit)
+inline bool refinerIn16(const std::string& pre) {
+  static const std::string head = "refiner.blocks.";
+  if (LF_ADA384_REFINER >= 2 || pre.compare(0, head.size(), head) != 0) return false;
+  return LF_ADA384_REFINER == 0 || !M.has(head + std::to_string(std::atoi(pre.c_str() + head.size()) + 1) + ".singleChannels");
+}
 inline bool blockOn(const std::string& pre) {
+  if (refinerIn16(pre)) return false;
   const std::string tr = pre + ".pairTransition";
   for (const char* t : { ".triangleMultiplicationOutgoing", ".triangleMultiplicationIncoming" }) {
     const std::string p = pre + t;

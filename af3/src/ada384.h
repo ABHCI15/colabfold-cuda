@@ -6,6 +6,9 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#ifndef LF_ADA384_REFINER
+#define LF_ADA384_REFINER 0      // OpenDDE's refiner, whose pair the denoiser reads next: 0 all of it in 16-bit, 1 its last block, 2 none
+#endif
 #ifndef LF_ADA384
 #define LF_ADA384 0      // 0: the pair's updates one by one (pairtrack.cuh)
 #endif
