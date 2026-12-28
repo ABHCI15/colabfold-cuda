@@ -3237,7 +3237,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         const uint32_t hmA = packB(0.5f * mkA, 0.5f * mkA), hmB = packB(0.5f * mkB, 0.5f * mkB);
 #pragma unroll
         for (int n4 = 0; n4 < 8; n4 += 4) {
-          uint32_t pA[4], pB[4];
+          uint32_t pA[4], pB[4], nan = 0;   // (nan: as below: the rounding flips a sign only on a NaN)
 #pragma unroll
           for (int m = 0; m < 4; ++m) {
             const int nb = n4 + m, nbb = nb ^ 1;
@@ -3251,7 +3251,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             };
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
             pA[m] = (mkA != 0.f) ? maskBf2(gate2(acc[4 * nb], acc[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA)) : 0u;
             pB[m] = (mkB != 0.f) ? maskBf2(gate2(acc[4 * nb + 2], acc[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB)) : 0u;
@@ -3260,6 +3260,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             pB[m] = (mkB != 0.f) ? packB(acc[4 * nb + 2] * sg(gates[4 * nb + 2]) * mkB, acc[4 * nbb + 3] * sg(gates[4 * nbb + 3]) * mkB) : 0u;
 #endif
           }
+          if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
           const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
           const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
           const uint32_t rowBase = sYu + ((mrow & 1) ? 8192u : 0u) + ch * 128u;

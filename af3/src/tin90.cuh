@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         const uint32_t hmA = packB2(0.5f * mA, 0.5f * mA), hmB = packB2(0.5f * mB, 0.5f * mB);
 #pragma unroll
         for (int n4 = 0; n4 < count; n4 += 4) {
-          uint32_t pA[4], pB[4];
+          uint32_t pA[4], pB[4], nan = 0;   // (nan: as below: the rounding flips a sign only on a NaN)
 #pragma unroll
           for (int m = 0; m < 4; ++m) {
             const int nb = n4 + m;
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             }
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
             if (!AF2_BIAS && p.pk && (FOLD || !p.bias)) {
               auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
@@ -502,6 +502,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               pB[m] = maskBf2(packB2((accP[4 * nb + 2] + bp.x) * sg(gates[4 * nb + 2] + bg.x) * mB, (accP[4 * nbb + 3] + bp.y) * sg(gates[4 * nbb + 3] + bg.y) * mB));
             }
           }
+          if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
           if constexpr (SWZ) {
             const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
             const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
@@ -905,7 +906,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
           const uint32_t mrow = lane & 7, mch = mrow >> 1;
           const uint32_t hmA = packB2(0.5f * mA, 0.5f * mA), hmB = packB2(0.5f * mB, 0.5f * mB);
-          uint32_t pA[4], pB[4];
+          uint32_t pA[4], pB[4], nan = 0;   // (nan: as below: the rounding flips a sign only on a NaN)
           if constexpr (PK) {
             auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
               uint32_t t, r;
@@ -916,7 +917,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             };
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -927,7 +928,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           } else {
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+              const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
             };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -936,6 +937,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               pB[m] = maskBf2(packB2(acc[4 * nb + 2] * sg(acc[4 * ng + 2]) * mB, acc[4 * nbb + 3] * sg(acc[4 * ngb + 3]) * mB));
             }
           }
+          if (nan & 0x80008000u) pA[0] = 0x7fff7fffu;
           if constexpr (SWZ) {
             const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
             const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
