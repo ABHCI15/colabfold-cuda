@@ -1,6 +1,7 @@
 // OFold's MSA stack, trunk pass, coordinate denoiser, confidence head and distogram (colabfold-jax network/ofold.py).
 #pragma once
 #include "ofold_net.cuh"
+#include "ofold_pairfuse80.cuh"
 
 namespace ofo {
 
@@ -157,7 +158,10 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
   float* x = tmpf(R * Cm); float* v = tmpf(R * inner); XT* zn = tmp<XT>(P * Cz); float* lg = tmpf(P * H); float* w = tmpf(P * H);
   ln(m, x, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
   lin(x, p("value_projection/weight"), v, R, Cm, inner);
-  ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
+#if LF_OFOLD_PAIRFUSE80
+  if (!pairfuse80::tryLnBf16ToHalf512(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias")))
+#endif
+    ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(zn, p("pair_projection/weight"), lg, P, Cz, H);
   fr(zn);
   perm(w, lg, H, T, T, 1, (long long)T * H, H);            // [h][i][j]
@@ -226,11 +230,17 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
     opm(lp.sub("outer_product_mean"), m, mm, count, z, S, T, Cm, Cz);
     pairWeightedAverage(lp.sub("msa_update/msa_pair_weighted_averaging"), m, z, c.pairMask, S, T, Cm, Cz);
     moeTransition(lp.sub("msa_update/transition"), m, R, Cm, mp.groups, mp.valid);
-    pairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+#if LF_OFOLD_PAIRFUSE80
+    if (!pairfuse80::tryPairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
+#endif
+      pairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
   }
   const L fp = p.sub("final_pair_update");
   opm(fp.sub("outer_product_mean"), m, mm, count, z, S, T, Cm, Cz);
-  pairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+#if LF_OFOLD_PAIRFUSE80
+  if (!pairfuse80::tryPairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
+#endif
+    pairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
   fr(query); fr(m); fr(score); fr(root); fr(mm); fr(count);
 }
 

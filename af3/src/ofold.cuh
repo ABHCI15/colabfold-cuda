@@ -509,6 +509,9 @@ inline int foldOne(const Opts& o) {
     moeSeam("pf0_pair", L{"pairformer_stack/blocks/pair_update/transition/feed_forward/", 0});
     moeSeam("pf0_single", L{"pairformer_stack/blocks/single_transition/feed_forward/", 0});
   }
+#if LF_OFOLD_PAIRFUSE80_V3
+  pairfuse80::ready80();
+#endif
   Trunk& t = storage.t;
   trunkInit(c, t);
   if (oracle) {
