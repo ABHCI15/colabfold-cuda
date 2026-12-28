@@ -3320,3 +3320,80 @@ pLDDT 40.67). Each again on one resident server and in one `--batch`, atom for a
 Refused by name: SMILES ligands (OFold embeds them with its own RDKit pipeline), a CCD component without coordinates, a
 cyclic chain, a CIF job, and the input flags its featuriser does not read (`--template=`, `--modify=`, ...); a template
 is an AF3 job's inline mmCIF, a modified residue a job's `modifications`.
+
+## A V100 (sm_70): the two instances the m8 route never covered (2026-12-28)
+
+Two kernels were still on the emulation on a Volta while their own siblings were on the card's tensor core, and
+neither was missing an implementation:
+
+- **`flashGridHalf`'s D 48 and D 64 forms.** The D 16 and D 32 forms issue HMMA.884 in both products; every D 48 and
+  D 64 instantiation carried 128-202 call sites into the emulation and not one HMMA. What kept the m8 blocks out of
+  them was three guards reading `(D == 16 || D == 32)` - on `qm8`'s size, on the Q prepare and on the QK branch -
+  `VTM = REG && (D == 16 || D == 32)` on the PV side, and a fourth thing that is not a guard but a rival: D 48 has a
+  dedicated m16n8k16 branch, which has to stand down when the m8 route owns the head width.
+- **`gridOutK`'s `__nv_bfloat16` output forms.** The `float`-output instances issue 1024 HMMA; all four bf16 instances
+  carried 328 call sites and none. The gate is `if constexpr (PF)`, and `PF` is not about the arithmetic - the m8
+  block reads `Xs` and `Ws` and writes f32 accumulators, none of which depends on the output type - but about `A16`
+  (`LF_ACC16 && !PF`), which halves the accumulator to two `half2` words. With `LF_ACC16` at 0 the accumulator is
+  `float[NT][4]` and the block fits, so the route is taken only when `A16` is off.
+
+Both are guard widenings: no mma logic was written, and the whole change is 26 added lines over two files, behind
+`LF_FLASHGRID_M8` and `LF_GOUT_M8_BF16`, both defaulting to 0. The B operands need no re-laying either - K's stage is
+already `[key][dim]`, which is the `[n][k]` m8 wants; V's is `[dim][key]` with the 4-key XOR and does not depend on D;
+and `gridOutK`'s weight is already `gridInTilesT`'s `[n][k]`. That removes the one cost this route has elsewhere.
+
+D 48's shared reads land in the same class as the D 16 form that measures 2.24x: the QK B operand starts at
+`(LDK*r/2 + 2*kb) mod 32` with `LDK = 56` for D 48, so `28*r mod 32` takes 8 values over the fragment's 16 rows - a
+2-way conflict, exactly what D 16's `12*r` gives on the route that works. This is not `lnHeadsK`'s shape, where a row
+stride that is a whole number of 128-byte bank periods leaves the row index contributing nothing at all.
+
+🔴 **A GUARD ON THE HOST IS PART OF THE KERNEL'S CONTRACT.** `gridOutAt` handed the kernel `gridInTilesT`'s `[n][k]`
+weight only when `std::is_same_v<PT, float>`. Widening the kernel's `if constexpr (PF)` without widening that one
+host-side predicate left the bf16 instances reading a `[k][n]` weight through `[n][k]` indexing - a transposed
+product that cost 27 pLDDT, and it read as a 17.4% win while it was wrong. Two predicates that must agree were
+written in two places, and only one of them moved. A two-arm bisect found it in one round: with only the `gridOutK`
+switch on, the fold reproduced the whole error; with only the `flashGridHalf` switch on, it was exact to 0.007 A.
+The kernel-side `OM8` and the host-side `OMB` are now the same expression, and must stay so. That pair was
+cross-checked independently afterwards (KITE, on #885): all sixteen combinations of m8 availability x `PF` x
+`LF_ACC16` x `LF_GOUT_M8_BF16` agree between the two, given that the probe's virtual architecture matches
+`gridOutK`'s - a static check, so it holds only while both predicates are read the same way and that premise stands.
+
+The same review found the other guard of this round too wide. `FM8W` read `LF_FLASHGRID_M8 && (D == 48 || D == 64)`,
+but on sm_75 and up `LF_M8N8K4` is 0 and the m8 blocks are preprocessed out - so a build with the switch on would have
+had D 48's own m16n8k16 branch stand down for the generic QK with its two `ldsm2` tails, on cards where the m8 route
+does not exist at all. It now reads `LF_M8N8K4 && LF_FLASHGRID_M8 && (D == 48 || D == 64)`: a no-op wherever the m8
+route is compiled in, which is the only place it was measured.
+
+| a 261-residue monomer from 5CAJ's chain B (kernel time) | off | on | | |
+|---|---:|---:|---:|---:|
+| `flashGridHalf<48, 4, false, 48, true, 1, false, false>` | 589.46 ms | **209.78** ms | 2.81x | -64.4% |
+| `gridOutK<128, 128, 4, __nv_bfloat16, 4, 2>` | 248.66 | **70.55** | 3.52x | -71.6% |
+| the fold | 3221.9 | **2666.8** | | **-17.2%** |
+| the same pair on a 1000-residue fold | 4670.21 / 3278.46 | **923.64 / 724.63** | 5.06x / 4.52x | |
+| that fold | 42576.9 | **36306.1** | | **-14.7%** |
+
+The two runs of each arm agree to 0.06-0.08%. Both folds keep their numbers: pLDDT 95.43 -> 95.43 and 44.03 -> 44.01,
+pTM 0.9516 -> 0.9515 and 0.1734 -> 0.1735, and the 261-residue structure moves 0.004 A CA after a best fit.
+
+The emulation ablation had put this pair's marginal cost at 542.2 ms; the route takes 555.2. That direction is
+expected and worth keeping when pricing the next one: emptying the helpers' bodies leaves every call site and every
+operand shuffle in place, so an ablation delta is a **lower** bound on what a real route returns, not an estimate.
+
+**What the device code did.** `flashGridHalf<48, ...>`: 128 call sites and 0 HMMA became 32 calls and **288 HMMA** - the
+32 left are the compiler's `__cuda_sm70_shflsync_*`, deliberately untouched. `gridOutK`'s bf16 instance: 328 calls and
+0 HMMA became **0 calls and 1024 HMMA**, the count the `float`-output instance it is now isomorphic to carries.
+Registers 196 -> 242 with STACK 0 (the `qm8` and `o8` fragments; no spill), and 210 -> 183 for the bf16 form.
+Per-symbol fingerprints: 5231 of 5381 device functions byte-identical, 27 changed - the 23 `flashGridHalf` D 48/D 64
+instantiations and the 4 bf16 `gridOutK` ones, and nothing else; the 123 symbols reported one-sided on each side are
+renames, every one of their bodies found on the other side.
+
+**Acceptance.** `af3/gate.py` 9/9 against this card's own baseline, on both arms. The two cases a card without such a
+baseline moves (`af3-glycan`, `af3-kitchen-sink`) move on the unmodified binary too, and the size of their move is
+what `LF_FTRANS_SWIGLU_M8` recorded when it was scored. Against that seed's own `--f32` reference: 0 of 261 residues
+exceed 2 A, so the masked RMSD has no sample on this fixture and the all-residue figure stands in - 0.0142 A for the
+shipped binary, 0.0152 for this one. Anchored seed spread over five seeds: one-sided Mann-Whitney p = 0.42, median
+distance to the anchor 0.208 A against the reference's p90 of 0.254.
+
+Both switches stay 0. Whether either should default on is a separate decision: the change is small and gated, but it
+is also two more instantiations of a hand-written fragment layout on a card this repository no longer builds for.
+

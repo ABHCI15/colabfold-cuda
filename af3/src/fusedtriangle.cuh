@@ -1817,6 +1817,13 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 // WQ 4 (a T4's): the weight streamed through one buffer a quarter of K at a time (32 rows, 9 KB) where it was held whole (35 KB) -
 // the block 26 KB, two an SM where the 52 KB form held one (4 warps); each quarter's copy behind a barrier, the second block
 // hiding it
+// LF_GOUT_M8_BF16: the m8 output product of gridOutK, which the float-output instances
+// already take, extended to PT = __nv_bfloat16. Only when LF_ACC16 is off: that switch
+// halves the accumulator to two half2 words, which is the real reason bf16 was excluded.
+#ifndef LF_GOUT_M8_BF16
+#define LF_GOUT_M8_BF16 0
+#endif
+
 template <int C, int WD, int WARPS, class PT = float, int WQ = 1,
           int MINB = (C == 128 && WD == 128 && WARPS == 4 && WQ == 1) ? (LF_ACC16 && !std::is_same_v<PT, float> ? 4 : 3) : (C <= 128 && WARPS == 4 && WQ == 4) ? 2 : 1>
 #if LF_REG_STAGES
@@ -1880,6 +1887,9 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   __syncthreads();
   // (LF_ACC16: the 16 x C output accumulated in f16 over WD - AF2's 128 - 32 registers where f32 took 64)
   constexpr bool A16 = LF_ACC16 && !PF;
+  // (the m8 product writes four f32 accumulators, so it is only reachable with A16 off;
+  // maybe_unused because its only reader sits inside the m8 #if, which is empty off Volta)
+  [[maybe_unused]] constexpr bool OM8 = PF || (LF_GOUT_M8_BF16 && !A16);
   using AT = std::conditional_t<A16, uint32_t, float>;
   AT acc[NT][A16 ? 2 : 4] = {};
 #if LF_REG_STAGES
@@ -1907,7 +1917,7 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   // a V100 (sm_70): Volta's own tensor core on 16 x 16 output blocks over four of k. The weight arrives in
   // gridInTilesT's [n][k] layout, where the WQ quarters split the OUTPUT COLUMNS - 32 contiguous n a quarter, one
   // contiguous copy - so each quarter accumulates over every k and A stays resident in Xs throughout, read WQ times.
-  if constexpr (PF) {
+  if constexpr (OM8) {
     constexpr int QB = C / WQ / 16;
     static_assert(C / WQ % 16 == 0 && QB * WQ * 2 == NT, "a quarter is whole 16-column blocks of the output");
     const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
@@ -2742,7 +2752,8 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
   size_t smem = (size_t)WD / WQ * (C + 8) * 2 + (size_t)R * (WD + 8) * 2;
   WITH_PAIR_T(
     // a Volta: the kernel reads this weight from gridInTilesT's [n][k] stage layout (once a weight, cached)
-    const half* WoutT = (m8Runnable() && std::is_same_v<PT, float>) ? gridInTilesT(Wout, WD, C, C, C) : Wout;
+    constexpr bool OMB = std::is_same_v<PT, float> || (LF_GOUT_M8_BF16 && !LF_ACC16);
+    const half* WoutT = (m8Runnable() && OMB) ? gridInTilesT(Wout, WD, C, C, C) : Wout;
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridOutK<C, WD, WARPS, PT, WQ>), (int)smem); attr = true; }
     gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, WoutT, pair, n, q0, rows, tr, ob));

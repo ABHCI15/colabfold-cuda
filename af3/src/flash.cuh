@@ -340,6 +340,13 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 #else
 #define LF_M8N8K4 0
 #endif
+
+// LF_FLASHGRID_M8: the m8 QK/PV path (the one D 16 and D 32 already take) extended to D 48 /
+// D 64 - the head widths this tree builds and the profile still finds on the emulation. Off:
+// every instantiation compiles exactly as before. dev/af3.md has the B-operand analysis.
+#ifndef LF_FLASHGRID_M8
+#define LF_FLASHGRID_M8 0
+#endif
 #if LF_M8N8K4
 __device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
@@ -429,6 +436,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   // [qlo, qhi): the queries this launch computes (qhi 0: all n) - several GPUs, each its own query rows; biasRows: the
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
+  // (D 48/64 take the m8 path only when LF_FLASHGRID_M8 asks for it, and only where that
+  // instruction exists at all: on sm_75 and up LF_M8N8K4 is 0, the m8 blocks are preprocessed
+  // out, and a true value here would stand D 48's own branch down for a generic QK it beats)
+  constexpr bool FM8W = LF_M8N8K4 && LF_FLASHGRID_M8 && (D == 48 || D == 64);
   static_assert(BK % 16 == 0, "a key tile is whole k16 steps of the PV product");
   constexpr size_t STAGE = faStage<D, WARPS, BK, MASKED || STRIDED || D != 48 || WARPS != 8>();      // (8 warps: tokWide12's, no room for a mask it does not read)
   extern __shared__ __align__(16) unsigned char smem[];
@@ -570,7 +581,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   // a V100 (sm_70) at D 16 or 32: the PV product's B fragment wants four KEYS of one dim, so V is staged
   // transposed - [dim][key] with key contiguous, the 4-key group XOR the same one flashGrid2R's PV uses. sm_70 has
   // no cp.async, so the launched form is the register-staged one; this leaves every other arch untouched.
-  constexpr bool VTM = REG && (D == 16 || D == 32);
+  constexpr bool VTM = REG && (D == 16 || D == 32 || FM8W);
   auto vtOffH = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
 #endif
   auto storeR = [&]() {
@@ -620,8 +631,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   // compile-time shuffles: a shuffle carrying the source lane's own choice hands back the wrong element.
   // Q does not depend on the key block, so this happens once a launch. `qa` holds 16 k a group (its four
   // registers are the two rows' halves at e and e + 8), so a group is a `ks`, and 32 k is two of them.
-  uint32_t qm8[(D == 16 || D == 32) ? D / 4 : 1][2] = {};
-  if constexpr (D == 16 || D == 32) {
+  uint32_t qm8[(D == 16 || D == 32 || FM8W) ? D / 4 : 1][2] = {};
+  if constexpr (D == 16 || D == 32 || FM8W) {
     const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
 #pragma unroll
     for (int ks = 0; ks < D / 16; ++ks) {
@@ -665,7 +676,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
 #else
         ldsm4(r4, rowp + nt * 8);
 #endif
-        if constexpr (D == 48) {
+        if constexpr (D == 48 && !FM8W) {   // the m8 path, when on, owns this head width
           uint32_t kb0[4], kb1[4], kb2[4];
           ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
           ldsm4(kb1, K + ((nt + 1) * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
@@ -706,7 +717,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
             sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
           }
 #if LF_M8N8K4
-          if constexpr (D == 16 || D == 32) {
+          if constexpr (D == 16 || D == 32 || FM8W) {
             // m8n8k4 covers 16 queries x 16 keys over four of k, so D 16 is four of them and D 32 eight, all into
             // one accumulator; m8Retile then puts the 16x16 grid onto sv's two 8-key accumulators. The bias and the
             // last tile's mask are already in sv, in f32, so the product is ADDED to them - flashGrid2R's QK form,
