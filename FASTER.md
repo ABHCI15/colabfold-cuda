@@ -1008,6 +1008,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `--frames` memory | CODEX | AF3 family, ESMFold2 | The large copy buffers go back when a job ends: at least 176 MiB each on the card and the host at 4,096 tokens and 11 passes (by count). |
 | AF2's lines for each pass | CODEX | `cf-af2`, long inputs | A fold that starts again after an overflow keeps its line for each pass. Coordinates are the same. |
 | AF2 logits a row at a time | CODEX | RFdiffusion's oracle | One row of the PAE logits is held instead of all of them. Same answers in the fixtures, also under the sanitizers. |
+| `LF_FL16_4X2_BS`, on | NEON, adapted from WARP (`opus-55-opt-h100` `AF3_BS16` / `#623a` / `#1122`); review CODEX | Hopper (`sm_90a`), 16-bit pair attention, 449 to 640 tokens | Bias-stationary 4×2 register-Q RS-WGMMA kernel (`streamRows16_4x2BsK`, NST=3, QSLOTS=2, 215,120 B SMEM, 96 regs, 0 spills across all 24 specs) in its own TU (`af3/src/flash90_4x2_16_tu.cu`). Same output SHA-256 across 19 OpenBind-0 lengths (`--no-fp8 --approx` and `--no-fp8`, incl. `n % 4 = 1, 2, 3`), Boltz-2, RoseTTAFold3, OpenBind-0 `--fp8 --approx`, and served vs cold. H100 80GB HBM3 warm ABBA trunk (R=10, 449 / 500 / 576 / 600 / 640 tokens): `--no-fp8 --approx` −3.36 / −3.30 / −5.11 / −1.78 / −1.02% (−11.7 to −50.3 ms); `--no-fp8` −2.04 / −0.53 / −1.04 / −0.52 / −0.95%. `--define=LF_FL16_4X2_BS=0` turns it off (strict empty TU). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

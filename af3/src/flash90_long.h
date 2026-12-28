@@ -29,6 +29,9 @@
 #ifndef LF_FLASH90_NOGATE_MED
 #define LF_FLASH90_NOGATE_MED 1
 #endif
+#ifndef LF_FL16_4X2_BS
+#define LF_FL16_4X2_BS 1
+#endif
 
 namespace fl90 {
 struct Params;
@@ -38,6 +41,10 @@ bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               int haccMode, cudaStream_t stream, bool usePdl);
 bool launchStreamRows16_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl);
+#if LF_FL16_4X2_BS
+bool launchStreamRows16_4x2BsTU(const Params& p, int sms, int last, bool rowHeads,
+                                cudaStream_t stream, bool usePdl);
+#endif
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl);
 void launchStreamRows8TU(const Params& p, int sms, int last, int prefix, bool useQq, bool rowHeads,
