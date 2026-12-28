@@ -3213,14 +3213,14 @@ struct DTrim16 {
     return (w + add) & mask;
   }
 };
-// (#1176-diff / #1184) Zero-instruction 8a2 diffusion E4M3 subnormal deadzone (host scales only, early/late DTRIM_LATE split; default X8=8/0, H8=8/0, O8=6/0; 0 = bit-exact off)
-inline int diffX8ShEarly() { static const int v = getenv("AF3_DIFF_X8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH")), 0, 12) : 8; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+// (#1176-diff / #1184) Zero-instruction 8a2 diffusion E4M3 subnormal deadzone (host scales only, early/late DTRIM_LATE split; default 0/0 since C339: the early 8/8/6 cost mean DockQ, 88 complexes x 6 seeds: 0 against 8/8/6 +.0124 [+.0036, +.0223]; 0 = bit-exact off)
+inline int diffX8ShEarly() { static const int v = getenv("AF3_DIFF_X8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH")), 0, 12) : 0; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffX8ShLate()  { static const int v = getenv("AF3_DIFF_X8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH_LATE")), 0, 12) : (getenv("AF3_DIFF_X8_SH") ? -1 : 0); if (v < 0) return diffX8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffX8Sh()      { return lfmath::DTRIM_LATE ? diffX8ShLate() : diffX8ShEarly(); }
-inline int diffH8ShEarly() { static const int v = getenv("AF3_DIFF_H8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH")), 0, 12) : 8; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffH8ShEarly() { static const int v = getenv("AF3_DIFF_H8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH")), 0, 12) : 0; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffH8ShLate()  { static const int v = getenv("AF3_DIFF_H8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH_LATE")), 0, 12) : (getenv("AF3_DIFF_H8_SH") ? -1 : 0); if (v < 0) return diffH8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffH8Sh()      { return lfmath::DTRIM_LATE ? diffH8ShLate() : diffH8ShEarly(); }
-inline int diffO8ShEarly() { static const int v = getenv("AF3_DIFF_O8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_O8_SH")), 0, 12) : 6; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffO8ShEarly() { static const int v = getenv("AF3_DIFF_O8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_O8_SH")), 0, 12) : 0; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffO8ShLate()  { static const int v = getenv("AF3_DIFF_O8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_O8_SH_LATE")), 0, 12) : (getenv("AF3_DIFF_O8_SH") ? -1 : 0); if (v < 0) return diffO8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
 inline int diffO8Sh()      { return lfmath::DTRIM_LATE ? diffO8ShLate() : diffO8ShEarly(); }
 inline int wRoundEarlyT(int t) { static const int v = getenv("AF3_WROUND16_EARLY") ? std::clamp(atoi(getenv("AF3_WROUND16_EARLY")), 0, 8) : 8; return v ? v : t; }
