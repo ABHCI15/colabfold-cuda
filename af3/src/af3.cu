@@ -674,10 +674,16 @@ static int foldMain(int argc, char** argv) {
   }
   if (!embeddingsOnly && !validateDiffusionOptions(diffusion, steps)) return 1;
   DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
+  bool seerOpenBind = false;
+#endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
+    seerOpenBind = m == "openbind0";
+#endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
@@ -1265,10 +1271,11 @@ static int foldMain(int argc, char** argv) {
     const int flSpLimit = (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_SEER != 0
-    // Allocate Seer scratch deterministically before graph capture, only for eligible jobs (0 B for L < MIN_N / ineligible).
-    if (fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N &&
-        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-        lfmath::allowApprox() && flSpLimit > 0) {
+    // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
+    const bool seerJob = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
+                         t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
+                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
+    if (seerJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
     }
@@ -1290,13 +1297,13 @@ static int foldMain(int argc, char** argv) {
       }
 #endif
 #if LF_FL_SP_PASSES != 0
-      const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N &&
 #if LF_FL_SP_SEER != 0
-                            t.n <= seer::MAX_N &&
-#endif
-                            !sharded(t) &&
+      const bool wantFlSp = seerJob && pass < flSpLimit;
+#else
+      const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
                             recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             lfmath::allowApprox() && (pass < flSpLimit);
+#endif
       if (pass == 0) {
         fl90::SPARSE_PASS = wantFlSp;
       } else if (wantFlSp != fl90::SPARSE_PASS) {
@@ -1326,11 +1333,11 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
-          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N &&
-#if LF_FL_SP_SEER != 0
-           t.n <= seer::MAX_N && lfmath::allowApprox() &&
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
+          (seerJob && !trunkGraph && pass == lastPass) ||
+#else
+          (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
 #endif
-           recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;

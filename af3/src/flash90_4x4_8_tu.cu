@@ -2,7 +2,8 @@
 #include "flash90_4x4_common.cuh"
 #include "seer_meta.cuh"
 
-#if LF_FL_SP_SEER != 0
+// The three LAST wrappers also include this file. Define the selector and its host entry point once.
+#if LF_FL_SP_SEER != 0 && !defined(FL8_4X4_LAST)
 namespace seer {
 
 // v2 Selector Stage 1A: 1-pass coalesced half2 bias tile stats (grid = tiles x tiles x heads, 0 memsets, 0 atomics).
