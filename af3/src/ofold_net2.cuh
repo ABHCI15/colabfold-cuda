@@ -226,19 +226,38 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
     ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
     lin(xH, wV, v, R, Cm, inner);
     half* vhH = tmp<half>(R * (size_t)inner);
-    lin80::perm4ToHalfK<<<blocks(R * (size_t)inner), 256, 0, STREAM>>>(
-        vhH, v, T, S, hs, hs, inner, (long long)T * inner, 1, R * (size_t)inner);
+#if LF_OFOLD_LIN80_PWA4
+    // All operands are arena or cudaMalloc temporaries, aligned to 256 bytes.
+    const size_t n4 = R * (size_t)inner / 4;
+    const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && n4 > 0 && n4 <= 0xffffffffu;
+    if (vec) {
+      lin80::pairHead4K<false><<<blocks(n4), 256, 0, STREAM>>>(vhH, v, nullptr, (unsigned)n4, S, T, inner / 4, hs / 4);
+      fr(v);
+    } else
+#endif
+    {
+      lin80::perm4ToHalfK<<<blocks(R * (size_t)inner), 256, 0, STREAM>>>(
+          vhH, v, T, S, hs, hs, inner, (long long)T * inner, 1, R * (size_t)inner);
+    }
     float* oh = tmpf(R * (size_t)inner);
     bgemm16(wH, vhH, oh, T, S * hs, T, H, (long long)P, (long long)T * S * hs, (long long)T * S * hs,
             false, false, T, S * hs, S * hs);
     fr(wH); fr(vhH);
-    perm4(v, oh, S, T, H, hs, hs, (long long)S * hs, (long long)T * S * hs, 1);
+#if LF_OFOLD_LIN80_PWA4
+    if (vec) std::swap(v, oh);  // v was released after packing, keep the batched buffer for the gate
+    else
+#endif
+      perm4(v, oh, S, T, H, hs, hs, (long long)S * hs, (long long)T * S * hs, 1);
     fr(oh);
     float* g = tmpf(R * (size_t)inner);
     lin(xH, wG, g, R, Cm, inner);
     fr(xH);
     half* vH = tmp<half>(R * (size_t)inner);
-    lin80::gateSigToHalf(vH, g, v, R * (size_t)inner);
+#if LF_OFOLD_LIN80_PWA4
+    if (vec) lin80::pairHead4K<true><<<blocks(n4), 256, 0, STREAM>>>(vH, v, g, (unsigned)n4, S, T, inner / 4, hs / 4);
+    else
+#endif
+      lin80::gateSigToHalf(vH, g, v, R * (size_t)inner);
     fr(g); fr(v);
     lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
     fr(vH);

@@ -46,6 +46,7 @@
 #include <cstring>
 #include <map>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include <algorithm>
 #include <cuda_fp16.h>
@@ -593,6 +594,32 @@ scaleSplitToHalfK(half* __restrict__ lH, half* __restrict__ rH, const half* __re
   lH[t] = __float2half_rn(__half2float(lrH[base]) * s);
   rH[t] = __float2half_rn(__half2float(lrH[base + (size_t)K]) * s);
 }
+
+#ifndef LF_OFOLD_LIN80_PWA4
+#define LF_OFOLD_LIN80_PWA4 0
+#endif
+#if LF_OFOLD_LIN80_PWA4
+// [S,T,H,D] <-> [H,T,S,D] in groups of four channels. On the return
+// trip read the batched result directly and apply the gate before packing.
+template <bool Gate>
+__global__ void __launch_bounds__(256)
+pairHead4K(half* __restrict__ dst, const float* __restrict__ src, const float* __restrict__ g,
+           unsigned n4, unsigned S, unsigned T, unsigned inner4, unsigned d4) {
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const unsigned row = t / inner4, col = t - row * inner4;
+  const unsigned s = row / T, i = row - s * T;
+  const unsigned h = col / d4, d = col - h * d4;
+  const unsigned u = ((h * T + i) * S + s) * d4 + d;
+  float4 v = reinterpret_cast<const float4*>(src)[Gate ? u : t];
+  if constexpr (Gate) {
+    const float4 gate = reinterpret_cast<const float4*>(g)[t];
+    v.x = sigmF(gate.x) * v.x; v.y = sigmF(gate.y) * v.y;
+    v.z = sigmF(gate.z) * v.z; v.w = sigmF(gate.w) * v.w;
+  }
+  reinterpret_cast<uint2*>(dst)[Gate ? t : u] = make_uint2(packH2(v.x, v.y), packH2(v.z, v.w));
+}
+#endif
 
 // 4-axis strided copy directly from float -> half (for pairWeightedAverage bgemm16).
 __global__ void __launch_bounds__(256)
