@@ -2351,18 +2351,37 @@ static int foldMain(int argc, char** argv) {
       CK(cudaDeviceSynchronize());
       if (code) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
+        // A throw inside a pair update skips the normal resets. A later template
+        // stack reads its float pair before the trunk sets PAIR16 again.
+        PAIR16 = TIGHT_STACK = RESIDUAL_UNTRANSPOSED = false;
+        RESIDUAL_INTO = nullptr;
+        GRID_JOIN = {};
+        GRID_Q8 = {};
+        fl90::GATE_OUT = {};
+#if LF_GATE_OUT_SM12
+        go12::GATE_OUT12 = {};
+#endif
+        TRANS_HEADS = {};
+        TRI_PROD8.end();
+        // The streams have finished. Drop callbacks before freeing their buffers.
+        pairfuse80::FUSE_TIN = {};
+        pairfuse80::FUSE_GIN = {};
+        pairfuse80::FUSE_GOUT_GIN = {};
+        pairfuse80::FUSE_TRANS = {};
+#if LF_GOUT_TRANS8H_ADA && defined(LF_AF3_MAIN_TU)
+        gout_trans8h_ada::FUSE = {};
+#endif
 #if LF_GT3_TIN8
-        // A host exception between blocks bypasses the usual loop-end resets.
-        // The side stream has finished. Drop callbacks before freeing their buffers.
         gout90::FUSE_TIN8 = {};
+#endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};
         tout90::FUSE_TIN8 = {};
+        tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
         tin90::LNH = {};
         ST_PENDING = ST_FORK = false;
         SCRATCH_NS = nullptr;
-#endif
         NS = 1; affinityFirstX.clear();
       }
       freeTrunk(t); CHIRALITY = Chirality{};
