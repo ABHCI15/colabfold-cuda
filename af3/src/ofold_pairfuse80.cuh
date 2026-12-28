@@ -39,6 +39,7 @@
 
 #if LF_OFOLD_PAIRFUSE80
 #define PF80_HAS_LIN_I8 (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3)
+#include <algorithm>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -3925,6 +3926,13 @@ struct FoldAdaCache {
     }
     cache.clear();
   }
+  // Roll back an unpublished entry. Cached pointers stay valid for captured graphs.
+  void discardHeld(void* p) {
+    auto it = std::find(held.begin(), held.end(), p);
+    if (it == held.end()) return;
+    CK(cudaFreeAsync(p, STREAM));
+    held.erase(it);
+  }
   void* allocHeld(size_t bytes) {
     if (!hooked) {
       hooked = true;
@@ -3952,19 +3960,19 @@ inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int 
   if (it != st.cache.end()) return it->second;
   if (capturingNow()) return nullptr;
   const size_t total = (size_t)nb * (size_t)outPerBlk * (size_t)in;
-  half* dst = static_cast<half*>(st.allocHeld(total * sizeof(half)));
+  // Keep the overflow flag in the same allocation. A second pool
+  // allocation could fail after we had reserved the entire weight.
+  const size_t flagOffset = (total + 1u) & ~size_t(1);  // half elements, aligned for int
+  half* dst = static_cast<half*>(st.allocHeld(flagOffset * sizeof(half) + sizeof(int)));
   if (!dst) return nullptr;
-  int* dBad = nullptr;
-  if (cudaMallocAsync(&dBad, sizeof(int), STREAM) != cudaSuccess) {
-    cudaGetLastError();
-    return nullptr;
-  }
-  cudaMemsetAsync(dBad, 0, sizeof(int), STREAM);
+  int* dBad = reinterpret_cast<int*>(dst + flagOffset);
+  CK(cudaMemsetAsync(dBad, 0, sizeof(int), STREAM));
   foldAdaWeightHalfK<<<blocks(total), 256, 0, STREAM>>>(wBase, lnBase, dst, nb, outPerBlk, in, dBad);
+  CK(cudaGetLastError());
   int hBad = 1;
-  cudaMemcpyAsync(&hBad, dBad, sizeof(int), cudaMemcpyDeviceToHost, STREAM);
-  cudaStreamSynchronize(STREAM);
-  cudaFreeAsync(dBad, STREAM);
+  CK(cudaMemcpyAsync(&hBad, dBad, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  if (hBad) st.discardHeld(dst);
   const half* res = (hBad == 0) ? dst : nullptr;
   st.cache.emplace(key, res);
   return res;
