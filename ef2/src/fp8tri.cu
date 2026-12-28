@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <type_traits>
 #include "fp8tri.h"
+#include "../../af3/src/fp8smem.cuh"
 #include "fp8peak.cuh"
 #ifndef LF_EF2_TRIIN8_AB_STMATRIX
 #define LF_EF2_TRIIN8_AB_STMATRIX 1
@@ -455,12 +456,10 @@ void launchAbsMaxHalf(const half* w, size_t n, unsigned* out, cudaStream_t strea
 size_t triIn8Smem256(int form) {
   return form == ROUNDS16 ? smemOf<16, 1, 8>() : form == WHOLE8 ? smemOf<8, 1, 1>() : smemOf<4, 2, 1>();
 }
-template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
-  if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
-}
-void launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair, const float* mask, const float* lnScale,
+cudaError_t launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair, const float* mask, const float* lnScale,
                       const float* lnOffset, const F8* Wt8, float inv, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
                       cudaStream_t stream) {
+  cudaError_t status = cudaSuccess;
   auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag, auto htag) {
     constexpr int WARPS = decltype(wtag)::value, MT = decltype(mtag)::value, XROUNDS = decltype(xtag)::value, MINB = decltype(btag)::value;
     constexpr bool HACC = decltype(htag)::value;
@@ -468,13 +467,13 @@ void launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair,
     constexpr int R = 16 * WARPS * MT;
     const size_t smem = smemOf<WARPS, MT, XROUNDS>();
     const float alpha = inv / (HACC ? XN_SCALE_H : XN_SCALE);
-    static thread_local bool done = false;
+    static thread_local size_t ready = 0;
     if constexpr (HACC) {
-      smemOnce(triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>, done, smem);
+      if ((status = lf_fp8::smemOnce(triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>, ready, smem)) != cudaSuccess) return;
       triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
         pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
     } else {
-      smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, done, smem);
+      if ((status = lf_fp8::smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, ready, smem)) != cudaSuccess) return;
       triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
         pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
     }
@@ -496,5 +495,6 @@ void launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair,
   else if (ovf) types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, std::true_type{}); });
 #endif
   else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, F{}); });
+  return status;
 }
 }  // namespace f8t

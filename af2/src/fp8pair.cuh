@@ -31,8 +31,8 @@ inline bool gridIn8(const std::string& key, const float* pair, const float* lnSc
   if (!fitsSmem(gridIn8Smem(warps))) return false;
   const f8m::W& w = f8m::weight(key + "/qkvg", Wq, C, NQ);
   const f8m::W* wb = bias ? &f8m::weight(key + "/feat2d", Wb, C, 16) : nullptr;
-  launchGridIn8(PAIR16, warps, pair, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, out, n, q0, rows, tr, wb ? wb->wt : nullptr,
-                wb ? wb->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, STREAM);
+  CK(launchGridIn8(PAIR16, warps, pair, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, out, n, q0, rows, tr, wb ? wb->wt : nullptr,
+                wb ? wb->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, STREAM));
   return true;
 }
 __global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, int C, float s) {
@@ -73,7 +73,7 @@ inline bool triIn8(const std::string& key, const float* pair, const float* mask,
   if (!triIn8Applies(C)) return false;
   const f8m::W& w = triTiles8(key, wt, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
-  launchTriIn8(PAIR16, pair, mask, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3, n, np, cs, bias, r, STREAM);
+  CK(launchTriIn8(PAIR16, pair, mask, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3, n, np, cs, bias, r, STREAM));
   return true;
 }
 // the pair transition x += ReLU(LN(x) W1 + b1) W2 + b2 at C 128 through pairTransition8K on an FP8 card; false where it does
@@ -86,7 +86,7 @@ inline bool transition8(const std::string& key, float* x, size_t rows, int C, in
   if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor() || C != 128 || I % 32 || !fitsSmem(pairTransition8Smem(WM))) return false;
   const f8m::W& w1 = f8m::weight(key + "/w1", W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous
   const f8m::W& w2 = f8m::weight(key + "/w2", W2, I, C);      // [C][I] e4m3: a chunk 32 bytes of each row
-  launchPairTransition8(PAIR16, WM, x, lnS, lnO, w1.wt, w2.wt, rows, I, b1, b2, w1.inv / XN_SCALE, w2.inv / f8m::MID_SCALE, STREAM);
+  CK(launchPairTransition8(PAIR16, WM, x, lnS, lnO, w1.wt, w2.wt, rows, I, b1, b2, w1.inv / XN_SCALE, w2.inv / f8m::MID_SCALE, STREAM));
   return true;
 }
 }  // namespace f8p

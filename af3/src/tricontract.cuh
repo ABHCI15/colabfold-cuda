@@ -728,7 +728,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
   if (triProd8Takes(np, ldA, csA, ldC, csC, a, b, p)) {
-    f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM);
+    CK(f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM));
     return;
   }
 #endif

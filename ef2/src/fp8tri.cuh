@@ -51,7 +51,7 @@ inline bool triIn(const std::string& Tn, const float* pair, const float* mask, c
 #if LF_EF2_TRIIN8_H16 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
   if (form() == TILES4) ovf = ef2tr12::halfSumsOvf();
 #endif
-  launchTriIn8_256(form(), PAIR16, ovf, pair, mask, lnScale, lnOffset, w.wt, w.inv, a, b, t2, n, np, cs, r, STREAM);
+  CK(launchTriIn8_256(form(), PAIR16, ovf, pair, mask, lnScale, lnOffset, w.wt, w.inv, a, b, t2, n, np, cs, r, STREAM));
   return true;
 }
 }  // namespace f8t

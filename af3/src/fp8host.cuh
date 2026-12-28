@@ -93,8 +93,8 @@ inline bool gridIn8(const std::string& pre, const std::string& wq, const float* 
   if (!fitsSmem(gridIn8Smem(warps))) return false;
   const E4& w = weight(wq + "#8", Wh(wq), C, NQ);
   const E4* b = bias ? &weight(wb + "#8", Wh(wb), C, 16) : nullptr;
-  launchGridIn8(PAIR16, warps, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), w.wt, w.inv / XN_SCALE, out, n, q0, rows, tr,
-                b ? b->wt : nullptr, b ? b->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, nullptr, wlo, whi, STREAM);
+  CK(launchGridIn8(PAIR16, warps, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), w.wt, w.inv / XN_SCALE, out, n, q0, rows, tr,
+                b ? b->wt : nullptr, b ? b->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, nullptr, wlo, whi, STREAM));
   return true;
 }
 inline bool triIn8Applies(int C) { return on() && C == 128 && fitsSmem(triIn8Smem()); }
@@ -104,8 +104,8 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
   if (!triIn8Applies(C)) return false;
   const E4& w = triTiles8(pre + ".triIn#8", wt, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
-  launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
-               n, np, cs, r, STREAM);
+  CK(launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
+               n, np, cs, r, STREAM));
   return true;
 }
 // the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
@@ -253,14 +253,14 @@ inline bool transition8(float* x, size_t rows, int C, int I, const std::string& 
 #if LF_PTRANS8H_SM12 && !LF_PAIR_FP16
   if (lfmath::allowApprox() && ((LF_HACC_SM89 && ccOf() == 89) || ccOf() == 120 || ccOf() == 121) && fitsSmem(transition8hSmem()) && transition8hReady()) {
     if (unsigned* ovf = pvHaccAcquire()) {
-      launchTransition8h(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
-                         w1.wt, Wh(pre + ".transition2"), rows, I, w1.inv / XN_SCALE_H, ovf, STREAM);
+      CK(launchTransition8h(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                         w1.wt, Wh(pre + ".transition2"), rows, I, w1.inv / XN_SCALE_H, ovf, STREAM));
       return true;
     }
   }
 #endif
-  launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
-                    w1.inv / XN_SCALE, STREAM);
+  CK(launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
+                    w1.inv / XN_SCALE, STREAM));
   return true;
 }
 }  // namespace f8a

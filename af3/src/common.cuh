@@ -1397,10 +1397,15 @@ struct Model {
   // a bundle onto the device: each shard's bytes up as they are (read into pinned memory, two buffers so
   // one shard is read while the last is copied and decoded), decoded there into the float32 copy
   static bool bundleUp(Segment& s) {
-    cudaStream_t st; if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
     size_t most = 0;
     std::vector<size_t> sizes;
-    for (auto& f : s.files) { struct stat sb; stat(shardPath(s, f).c_str(), &sb); sizes.push_back((size_t)sb.st_size + 2); most = std::max(most, sizes.back()); }
+    for (const auto& f : s.files) {
+      struct stat sb;
+      if (stat(shardPath(s, f).c_str(), &sb) != 0) return false;
+      if (sb.st_size < 0 || (std::uintmax_t)sb.st_size > SIZE_MAX - 2) { errno = EFBIG; return false; }
+      sizes.push_back((size_t)sb.st_size + 2);
+      most = std::max(most, sizes.back());
+    }
     // each shard read through a small ring of pinned pieces, kept for the process, into its device buffer:
     // pinning costs ~0.8 ms a MB here, so the two shard-sized pinned buffers this used were 0.4 s to allocate
     // and 0.16 to free for 256 MB shards - more than the whole read (AF3's cold start 1.7 -> 1.25 s, Chai-1's
@@ -1408,11 +1413,47 @@ struct Model {
     constexpr size_t PIECE = (size_t)4 << 20; constexpr int NP = 4;
     static LF_TLS unsigned char* ring[NP]; static LF_TLS cudaEvent_t freed[NP];
     static LF_TLS std::mutex ringMu; std::lock_guard<std::mutex> ringHeld(ringMu);   // (uploadAsync: a thread a segment)
-    if (!ring[0])
-      for (int b = 0; b < NP; ++b)
-        if (cudaHostAlloc(&ring[b], PIECE, cudaHostAllocDefault) != cudaSuccess ||
-            cudaEventCreateWithFlags(&freed[b], cudaEventDisableTiming) != cudaSuccess) return false;
-    unsigned char* raw[2]; BDecode* dt[2]; cudaEvent_t done[2];
+    if (!ring[0]) {
+      std::lock_guard<std::recursive_mutex> lock(CAPTURE_MU);
+      for (int b = 0; b < NP; ++b) {
+        if (cudaHostAlloc(&ring[b], PIECE, cudaHostAllocDefault) == cudaSuccess &&
+            cudaEventCreateWithFlags(&freed[b], cudaEventDisableTiming) == cudaSuccess) continue;
+        // ring[0] means all four host buffers and their events are usable.
+        for (int j = 0; j <= b; ++j) {
+          if (freed[j]) cudaEventDestroy(freed[j]);
+          if (ring[j]) lfFreeHost(ring[j]);
+          freed[j] = nullptr; ring[j] = nullptr;
+        }
+        return false;
+      }
+    }
+    // Keep the host tables and the ring lock through the last copy, including on a short read.
+    std::vector<std::vector<BDecode>> tables(2), scratchTables(2);
+    std::vector<GPartD> pd;
+    unsigned char* raw[2]{}; BDecode* dt[2]{}; cudaEvent_t done[2]{};
+    float* scratch = nullptr; BDecode* sdt[2]{}; GPartD* pt = nullptr;
+    const bool needResident = s.residentBytes && !s.resident;   // uploadAsync may already own it
+    bool ok = false;
+    cudaStream_t st;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    auto cleanup = [&] {
+      int saved = errno;
+      if (!ok) {
+        cudaStreamSynchronize(st);
+        if (needResident && s.resident) { lfFree(s.resident); s.resident = nullptr; }
+      }
+      if (pt) lfFree(pt);
+      if (scratch) lfFree(scratch);
+      for (int k = 0; k < 2; ++k) {
+        if (sdt[k]) lfFree(sdt[k]);
+        if (raw[k]) lfFree(raw[k]);
+        if (dt[k]) lfFree(dt[k]);
+        if (done[k]) cudaEventDestroy(done[k]);
+      }
+      cudaStreamDestroy(st);
+      errno = saved;
+    };
+    struct Guard { decltype(cleanup)& release; ~Guard() { release(); } } guard{cleanup};
     constexpr size_t BDECODE_CHUNK = 65536;
     size_t maxRecs = 0, maxSrcRecs = 0;
     for (const BRec& b : s.recs) maxRecs += std::max<size_t>(1, (b.elements + BDECODE_CHUNK - 1) / BDECODE_CHUNK);
@@ -1422,11 +1463,8 @@ struct Model {
           devMalloc(&dt[k], std::max<size_t>(maxRecs, 1) * sizeof(BDecode)) != cudaSuccess || cudaEventCreateWithFlags(&done[k], cudaEventDisableTiming) != cudaSuccess)
         return false;
     size_t piece = 0;                                        // pieces issued, over every shard
-    std::vector<std::vector<BDecode>> tables(2), scratchTables(2);
-    if (s.residentBytes && !s.resident && devMalloc(&s.resident, s.residentBytes) != cudaSuccess) return false;
-    float* scratch = nullptr;
+    if (needResident && devMalloc(&s.resident, s.residentBytes) != cudaSuccess) return false;
     if (s.scratchElems && devMalloc(&scratch, s.scratchElems * 4) != cudaSuccess) return false;
-    BDecode* sdt[2] = {nullptr, nullptr};
     for (int k = 0; k < 2 && !s.srcRecs.empty(); ++k) if (devMalloc(&sdt[k], std::max<size_t>(maxSrcRecs, 1) * sizeof(BDecode)) != cudaSuccess) return false;
     for (size_t fi = 0; fi < s.files.size(); ++fi) {
       int k = (int)(fi & 1);
@@ -1438,7 +1476,12 @@ struct Model {
         int b = (int)(piece % NP);
         if (piece >= NP && cudaEventSynchronize(freed[b]) != cudaSuccess) { close(fd); return false; }
         size_t len = std::min(PIECE, n - off), got = 0;
-        while (got < len) { ssize_t r = read(fd, ring[b] + got, len - got); if (r <= 0) { close(fd); return false; } got += (size_t)r; }
+        while (got < len) {
+          ssize_t r = read(fd, ring[b] + got, len - got);
+          if (r < 0 && errno == EINTR) continue;
+          if (r <= 0) { int e = r ? errno : EIO; close(fd); errno = e; return false; }
+          got += (size_t)r;
+        }
         if (cudaMemcpyAsync(raw[k] + off, ring[b], len, cudaMemcpyHostToDevice, st) != cudaSuccess ||
             cudaEventRecord(freed[b], st) != cudaSuccess) { close(fd); return false; }
       }
@@ -1477,11 +1520,9 @@ struct Model {
       }
       if (cudaEventRecord(done[k], st) != cudaSuccess) return false;
     }
-    GPartD* pt = nullptr;
     if (!s.parts.empty()) {
       for (const BRec& b : s.recs) if (b.kind == 5 && cudaMemsetAsync(s.device + b.dst, 0, b.elements * 4, st) != cudaSuccess) return false;
       constexpr size_t GATHER_CHUNK = 4096;
-      std::vector<GPartD> pd;
       for (const GPart& g : s.parts) {
         GPartD d{}; d.n = 1; d.rank = g.rank; d.op = g.op; d.dst = s.recs[g.rec].dst + g.dst;
         for (int k = 0; k < g.rank; ++k) { d.dims[k] = g.dims[k]; d.n *= g.dims[k]; d.ds[k] = g.dstStride[k]; }
@@ -1502,10 +1543,7 @@ struct Model {
     for (const BRec& b : s.recs)            // a map's literal tensors, as they are
       if (b.kind == 8 && cudaMemcpyAsync(s.device + b.dst, s.consts[b.byteOffset].data(), b.elements * 4,
                                          cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
-    bool ok = cudaStreamSynchronize(st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
-    lfFree(pt); lfFree(scratch); lfFree(sdt[0]); lfFree(sdt[1]);
-    for (int k = 0; k < 2; ++k) { lfFree(raw[k]); lfFree(dt[k]); cudaEventDestroy(done[k]); }
-    cudaStreamDestroy(st);
+    ok = cudaStreamSynchronize(st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
     return ok;
   }
   // a bundle tensor the host reads (a few small ones: ESM-C's mix weights), decoded as the device does
@@ -1786,7 +1824,13 @@ struct Model {
         }
       };
       for (const auto& r : s.residentRecs) {
-        if (r.b.file != file) { if (fd >= 0) close(fd); file = r.b.file; fd = open(shardPath(s, s.files[file]).c_str(), O_RDONLY); }
+        if (r.b.file != file) {
+          if (fd >= 0) close(fd);
+          file = r.b.file;
+          auto path = shardPath(s, s.files[file]);
+          fd = open(path.c_str(), O_RDONLY);
+          if (fd < 0) { fprintf(stderr, "cannot open %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+        }
         upload(r.codes, r.b.byteOffset, r.b.elements);
         upload(r.scales, r.b.scaleOffset, residentScaleBytes(r.b));
       }

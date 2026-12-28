@@ -63,21 +63,21 @@ void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale,
 bool triProd8Compiled();
 constexpr size_t triProd8Smem() { return (size_t)3 * (128 + 128) * 64; }
 // p[c][i][j] = alpha sum_k a[c][i][k] b[c][j][k] over C channels: a, b e4m3 [np][ld] at stride csA, p bf16 [np][ldC] at stride csC
-void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
+cudaError_t launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
                     int C, float alpha, cudaStream_t stream);
 // the SwiGLU transition at C 128, wm row tiles of 16 a block: the rows, two stages of a's, b's and W2's chunks, the
 // residual's staging
 size_t transition8Smem(int wm);
-void launchGridIn8(bool pairBf16, int warps, const float* pair, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W8,
+cudaError_t launchGridIn8(bool pairBf16, int warps, const float* pair, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W8,
                    float alpha, half* out, int n, size_t q0, size_t rows, bool tr, const __nv_fp8_e4m3* Wb8, float alphaB, half* bias,
                    int heads, int stride, bool swap, const float* qb, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, cudaStream_t stream);
 // t2: the gate, f16 or (t2e4m3) e4m3; no biases (AF3's lineage)
-void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
+cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,
                   cudaStream_t stream);
 // x += SwiGLU(LN(x) W1) W2 at C 128, the hybrid form: W1t [2 I][C] e4m3 (a's rows then b's) at scale s1 (with the rows'),
 // the intermediate f16 and W2 f16 as stored ([I][C], W2h)
-void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
+cudaError_t launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
 #ifndef LF_PTRANS8H_SM12
 #define LF_PTRANS8H_SM12 1
@@ -85,6 +85,6 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
 constexpr float XN_SCALE_H = 1.f;
 constexpr size_t transition8hSmem() { return 32768; }
 bool transition8hReady();
-void launchTransition8h(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
+cudaError_t launchTransition8h(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                         const half* W2h, size_t rows, int I, float s1, unsigned* pvOvf, cudaStream_t stream);
 }
