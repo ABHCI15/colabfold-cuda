@@ -139,6 +139,7 @@ struct Params {
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
   uint32_t* spBuf = nullptr; // (block-sparse 8-bit pair attention tile mask / score scratch buffer)
+  const float* vCorr = nullptr; // (V-Smooth: [heads*32] slice-invariant static b_V - vShift restored in writeOut4x4)
 };
 
 #define FL90_DEVI __device__ __forceinline__
