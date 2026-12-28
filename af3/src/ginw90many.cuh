@@ -309,7 +309,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
       if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
     };
 
-    auto epilogue128 = [&](float (&acc)[64], int b) {
+    auto epilogue128 = [&](float (&acc)[64], int b, auto&& mid, auto&& post) {
       fence_regs(acc);
       const int mtx = lane >> 3;
       const int srow = V_STM ? 16 * wiw + packRow(lane & 15) : 16 * wiw + (lane & 7) + 8 * (mtx & 1);
@@ -373,7 +373,8 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
           }
         }
       }
-      if (elect) { tma_wait_all(); }
+      mid();
+      tma_wait_all();
       named_bar_sync(bar, 128);
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -408,6 +409,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
       }
       fence_proxy_async();
       named_bar_sync(bar, 128);
+      post();
       if (elect && wide) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -462,14 +464,44 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 
     if (row0 < p.wRows) {
       float acc[64];
-#pragma unroll 1
-      for (int b = 0; b < NB; ++b) {
-        products([&](int kc, uint64_t dx, uint64_t dw) {
+      
+      auto issue = [&]() {
+#pragma unroll
+        for (int kc = 0; kc < KC; ++kc, ++w) {
+          const int s = w % NSL;
+          mbar_wait(wFull + s, (w / NSL) & 1);
+          wgmma_fence();
+          const uint64_t dx = smem_desc128(sX_u + (uint32_t)kc * SLAB + (uint32_t)(cw * 8192)), dw = smem_desc128(sW_u + (uint32_t)(s * SLOT));
           if (kc == 0) chunk128s8z(acc, dx, dw);
           else if ((C % 128) == 64 && kc == KC - 1) chunk128s8Half(acc, dx, dw);
           else chunk128s8<0>(acc, dx, dw);
-        });
-        epilogue128(acc, b);
+          wgmma_commit();
+        }
+      };
+      auto retire = [&]() {
+        wgmma_wait0();
+        __syncwarp();
+        if (lane == 0) {
+#pragma unroll
+          for (int k = KC; k >= 1; --k) mbar_arrive(wEmpty + (w - k) % NSL);
+        }
+      };
+      if constexpr (NSL >= 2 * KC) {     // 256-384 channels: the producer stays a full block ahead
+        issue();
+        retire();
+#pragma unroll 1
+        for (int b = 0; b < NB - 1; ++b) epilogue128(acc, b, issue, retire);
+        epilogue128(acc, NB - 1, [] {}, [] {});
+      } else {                           // 448/512: KC=4 in five slots - holding a block's slots starves the ring
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+          products([&](int kc, uint64_t dx, uint64_t dw) {
+            if (kc == 0) chunk128s8z(acc, dx, dw);
+            else if ((C % 128) == 64 && kc == KC - 1) chunk128s8Half(acc, dx, dw);
+            else chunk128s8<0>(acc, dx, dw);
+          });
+          epilogue128(acc, b, [] {}, [] {});
+        }
       }
     }
     if (p.bias) {
