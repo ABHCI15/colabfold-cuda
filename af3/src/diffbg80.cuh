@@ -59,14 +59,15 @@ inline bool eligible(int cc, int n, int heads, int dHead) {
 }
 
 struct BlockPersistLayout {
-  size_t offRowLse, offTileMax, offColW, totalBytes;
+  size_t offRowMax, offRowW32, offTileMax, offColW, totalBytes;
 };
 
 inline BlockPersistLayout blockPersistLayout(int n) {
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
   BlockPersistLayout l{};
   size_t cur = 0;
-  l.offRowLse  = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half));
+  l.offRowMax  = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half));
+  l.offRowW32  = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half));
   l.offTileMax = cur; cur = align16(cur + (size_t)HEADS * (size_t)nq * (size_t)nk * sizeof(half));
   l.offColW    = cur; cur = align16(cur + (size_t)HEADS * (size_t)nk * 32u * sizeof(float));
   l.totalBytes = cur;
@@ -154,10 +155,15 @@ __device__ __forceinline__ uint32_t packH2(float a, float b) {
 
 // ----------------------------------------------------------------------------
 // 1. Static Per-Fold Bias Precompute (runs ONCE per fold from tc.biasHalf[b])
+//    Factorizes tile log2-sum-exp as 2^(bRowMax + 5) * bRowW32 where
+//    bRowMax = max_{k in tile} B[q, k] and bRowW32 = (1/32) * sum_{k in tile} 2^(B[q, k] - bRowMax) in [1/32, 1].
+//    This keeps the +5 block multiplicity out of the absolute FP16 bias (preventing half(-32768 + 5) == -32768
+//    and half(+65504 + 5) == +inf) while allowing exp2(delta + 5) * bRowW32 after subtracting the running max
+//    so subnormal tail tiles (e.g. delta = -26, W = 32 -> 2^-21) do not underflow before W acts.
 // ----------------------------------------------------------------------------
-__global__ void prepStaticBiasRowLseK(const half* __restrict__ bias, int biasStride,
-                                      half* __restrict__ bRowLse, int nkPad,
-                                      int n, int heads, int nk) {
+__global__ void prepStaticBiasRowMaxWK(const half* __restrict__ bias, int biasStride,
+                                       half* __restrict__ bRowMax, half* __restrict__ bRowW32,
+                                       int nkPad, int n, int heads, int nk) {
   const int kb = (int)blockIdx.x;
   const int q  = (int)blockIdx.y;
   const int h  = (int)blockIdx.z;     // (its own axis: 16 heads x 4,096 rows is one more than an axis can launch)
@@ -173,8 +179,11 @@ __global__ void prepStaticBiasRowLseK(const half* __restrict__ bias, int biasStr
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) e += __shfl_xor_sync(0xffffffffu, e, m);
   if (lane == 0) {
-    float lse = (mx != mx) ? mx : ((e > 0.f) ? (mx + log2f(e)) : -1e4f);
-    bRowLse[((size_t)h * (size_t)n + (size_t)q) * (size_t)nkPad + (size_t)kb] = __float2half(lse);
+    const size_t idx = ((size_t)h * (size_t)n + (size_t)q) * (size_t)nkPad + (size_t)kb;
+    const bool badNonNeg = !isfinite(mx) && !(mx < 0.f);
+    const bool hasMass = (e > 0.f);
+    bRowMax[idx] = __float2half(badNonNeg ? mx : (hasMass ? mx : -65504.f));
+    bRowW32[idx] = __float2half(badNonNeg ? mx : (hasMass ? (e * (1.f / 32.f)) : 0.f));
   }
 }
 
@@ -448,7 +457,7 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
 __global__ void __launch_bounds__(64, 6)
 diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                 const half* __restrict__ kBar, const half* __restrict__ vBar,
-                const half* __restrict__ bRowLse, int nkPad,
+                const half* __restrict__ bRowMax, const half* __restrict__ bRowW32, int nkPad,
                 const uint16_t* __restrict__ actCnt,
                 const uint8_t* __restrict__ actList,
                 const uint64_t* __restrict__ actMask,
@@ -477,7 +486,8 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
   const half* biasHead = bias + (size_t)h * (size_t)n * biasStride;
   const half* kbHead   = kBar + (size_t)rh * (size_t)nkPad * D_HEAD;
   const half* vbHead   = vBar + (size_t)rh * (size_t)nkPad * D_HEAD;
-  const half* brHead   = bRowLse + (size_t)h * (size_t)n * nkPad;
+  const half* brHead   = bRowMax + (size_t)h * (size_t)n * nkPad;
+  const half* bwHead   = bRowW32 + (size_t)h * (size_t)n * nkPad;
 
   const int nAct = (int)actCnt[rowId];
   const uint8_t* aList = actList + rowId * (size_t)nk;
@@ -603,8 +613,9 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
 
   bool isFirst = true;
   const __half2 h8 = __float2half2_rn(4.f);
+  const __half2 h5 = __float2half2_rn(5.f);
 
-  auto processTile = [&](int st, uint32_t validMask32) {
+  auto processTile = [&](int st, uint32_t validMask32, bool isBg, int bgTile) {
     const uint32_t sBase = sb + (st ? STAGE_BYTES : 0u);
     uint32_t sh[4][2];
     // 1) Seed sh[0..3][0..1] directly from Bias SMEM via 2x ldmatrix.x4!
@@ -698,11 +709,31 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
     const __half2 h01 = bgAsH2(__byte_perm(mu, mu, 0x3232u));
     __half2 lsH0 = bgAsH2(0u), lsH1 = bgAsH2(0u);
 
+    auto loadW32 = [&](int qr, int colOff) -> __half2 {
+      const int gr = q0 + qr;
+      const int kb = bgTile * 32 + colOff;
+      if (gr < n && kb < nk) {
+        return *reinterpret_cast<const __half2*>(bwHead + (size_t)gr * nkPad + kb);
+      }
+      return __float2half2_rn(0.f);
+    };
+    const int pQr0 = warp * 16 + g, pQr1 = pQr0 + 8;
+
+    auto evalP = [&](uint32_t sRaw, __half2 mRow, int qr, int nt) -> uint32_t {
+      __half2 d = __hsub2(bgAsH2(sRaw), mRow);
+      if (!isBg) {
+        return ex2h2(bgAsU32(d));
+      } else {
+        const __half2 e = bgAsH2(ex2h2(bgAsU32(__hadd2(d, h5))));
+        return bgAsU32(__hmul2(e, loadW32(qr, nt * 8 + tig * 2)));
+      }
+    };
+
     uint32_t pa[4];
-    pa[0] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][0]), h00)));
-    pa[1] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[0][1]), h01)));
-    pa[2] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][0]), h00)));
-    pa[3] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[1][1]), h01)));
+    pa[0] = evalP(sh[0][0], h00, pQr0, 0);
+    pa[1] = evalP(sh[0][1], h01, pQr1, 0);
+    pa[2] = evalP(sh[1][0], h00, pQr0, 1);
+    pa[3] = evalP(sh[1][1], h01, pQr1, 1);
 
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
@@ -718,10 +749,10 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       mma16816f(oAcc[4], pa, vb0[0], vb0[1]);
       mma16816f(oAcc[5], pa, vb0[2], vb0[3]);
       if (t == 0) {
-        pa[0] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][0]), h00)));
-        pa[1] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[2][1]), h01)));
-        pa[2] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][0]), h00)));
-        pa[3] = ex2h2(bgAsU32(__hsub2(bgAsH2(sh[3][1]), h01)));
+        pa[0] = evalP(sh[2][0], h00, pQr0, 2);
+        pa[1] = evalP(sh[2][1], h01, pQr1, 2);
+        pa[2] = evalP(sh[3][0], h00, pQr0, 3);
+        pa[3] = evalP(sh[3][1], h01, pQr1, 3);
       }
     }
     const float2 s0 = __half22float2(lsH0), s1 = __half22float2(lsH1);
@@ -767,7 +798,7 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
       }
       __syncthreads();
       const uint32_t vmask = validMaskFor(step);
-      if (vmask != 0u) processTile(cur, vmask);
+      if (vmask != 0u) processTile(cur, vmask, step >= nAct, step - nAct);
       __syncthreads();
     }
   }
@@ -815,7 +846,7 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
                    (gr1 < n && ((bad1 & 0x80008000u) || !isfinite(l1) || !(l1 > 0.f)));
   if (__any_sync(0xffffffffu, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #else
-  (void)qkvg; (void)bias; (void)biasStride; (void)kBar; (void)vBar; (void)bRowLse;
+  (void)qkvg; (void)bias; (void)biasStride; (void)kBar; (void)vBar; (void)bRowMax; (void)bRowW32;
   (void)nkPad; (void)actCnt; (void)actList; (void)actMask; (void)out;
   (void)n; (void)heads; (void)nq; (void)nk; (void)scale; (void)qBias; (void)ovf;
 #endif
@@ -877,14 +908,16 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
 inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
   const BlockPersistLayout l = blockPersistLayout(n);
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
-  half*  bRowLse = reinterpret_cast<half*>(persistBlk + l.offRowLse);
+  half*  bRowMax = reinterpret_cast<half*>(persistBlk + l.offRowMax);
+  half*  bRowW32 = reinterpret_cast<half*>(persistBlk + l.offRowW32);
   half*  bMaxNat = reinterpret_cast<half*>(persistBlk + l.offTileMax);
   float* bColW   = reinterpret_cast<float*>(persistBlk + l.offColW);
   if (nkPad > nk) {
-    cudaMemsetAsync(bRowLse, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
+    cudaMemsetAsync(bRowMax, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
+    cudaMemsetAsync(bRowW32, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
   }
-  prepStaticBiasRowLseK<<<dim3((unsigned)nk, (unsigned)n, (unsigned)HEADS), 32, 0, stream>>>(
-      biasHalf, biasStride, bRowLse, nkPad, n, HEADS, nk);
+  prepStaticBiasRowMaxWK<<<dim3((unsigned)nk, (unsigned)n, (unsigned)HEADS), 32, 0, stream>>>(
+      biasHalf, biasStride, bRowMax, bRowW32, nkPad, n, HEADS, nk);
   prepStaticBiasTileMaxK<<<dim3((unsigned)nk, (unsigned)(HEADS * nq)), 128, 0, stream>>>(
       biasHalf, biasStride, bMaxNat, n, HEADS, nq, nk);
   prepStaticBiasColWK<<<dim3((unsigned)nk, (unsigned)HEADS), 32, 0, stream>>>(
@@ -899,7 +932,8 @@ inline void run(const half* qkvg, const half* biasHalf, int biasStride,
   const StepTmpLayout tl = stepTmpLayout(rows, n);
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
 
-  const half*  bRowLse = reinterpret_cast<const half*>(persistBlk + pl.offRowLse);
+  const half*  bRowMax = reinterpret_cast<const half*>(persistBlk + pl.offRowMax);
+  const half*  bRowW32 = reinterpret_cast<const half*>(persistBlk + pl.offRowW32);
   const half*  bMaxNat = reinterpret_cast<const half*>(persistBlk + pl.offTileMax);
   const float* bColW   = reinterpret_cast<const float*>(persistBlk + pl.offColW);
 
@@ -919,7 +953,7 @@ inline void run(const half* qkvg, const half* biasHalf, int biasStride,
       qBar, qRad, kBar, kRad, bMaxNat, actCnt, actList, actMask,
       HEADS, nq, nk, nkPad, scale, EVOLVED_CRAD, EVOLVED_MEAN_MUL, MIN_FINE);
   diffAttn48Bg80K<<<dim3((unsigned)rows, (unsigned)(nq * HEADS)), 64, SMEM_BYTES, stream>>>(
-      qkvg, biasHalf, biasStride, kBar, vBar, bRowLse, nkPad,
+      qkvg, biasHalf, biasStride, kBar, vBar, bRowMax, bRowW32, nkPad,
       actCnt, actList, actMask, out, n, HEADS, nq, nk, scale, qBias, ovf);
 }
 
