@@ -82,6 +82,9 @@ struct LayGGE8 {
 #ifndef LF_GG3_QKV8
 #define LF_GG3_QKV8 1
 #endif
+#ifndef LF_GG3_QKV8_EDGE
+#define LF_GG3_QKV8_EDGE 0
+#endif
 struct LayGGE8R3 {
   static constexpr int RW = 3, NTHR = RW * 128, HTILE = 16384;
   static constexpr int WOUT_O   = 0;
@@ -293,7 +296,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   using L = LayGG_<RW>;
   constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
   constexpr bool BIASED = gridbias90::biased<PT>;
-  static_assert(!QKV_E8 || !EDGE, "goutgGin90K QKV_E8 non-edge only");
+  static_assert(!QKV_E8 || !EDGE || (RW == 3 && !X_E8), "goutgGin90K QKV_E8 edge requires 3-WG FP16 X");
   constexpr bool SEP_X = QKV_E8 && (RW == 3);
   constexpr bool HAS_SB = QKV_E8 && (RW == 2 || X_E8);
   constexpr int NST_BUF = (QKV_E8 && RW == 2) ? 2 : 1;
@@ -460,7 +463,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if constexpr (LF_GOUT_RECIP != 0) {
         const uint32_t tb = (uint32_t)(t - p.bodyTiles);
         uint32_t q, r;
-        if constexpr (!GO_E8) {
+        if constexpr (!GO_E8 || SEP_X) {
           q = __umulhi(tb, tcMul); r = tb - q * tcDiv;
           if (r >= tcDiv) { ++q; r -= tcDiv; }
         } else {
@@ -1924,7 +1927,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       // When v8tOnly, V writes sY[0..8191] (disjoint from K's sY[8192..16383]) -> wait_group.read 1 drains Q without waiting for K.
       {
         const float wbScL = __ldg(p.wb8Sc + q) * LOG2E, wbBiL = __ldg(p.wb8Bi + q) * LOG2E;
-        const int rowA = ar, bbA = b0 + (int)rl, bbB = bbA + 8;
+        int rowA = ar, bbA = b0 + (int)rl;
+        if constexpr (EDGE) {
+          if (isEdge) {
+            rowA = ar + (p.er == 4 ? wiw : (wiw >> 1));
+            bbA  = b0 + (p.er == 4 ? 0 : ((wiw & 1) * 16)) + g;
+          }
+        }
+        const int bbB = bbA + 8;
         if (rowA < p.n) {
           if (bbA < p.n) {
             const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
@@ -1953,7 +1963,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       fenceU(accKH);
       const float myA = __low2float(*reinterpret_cast<const __half2*>(&accKH[32]));
       const float myB = __low2float(*reinterpret_cast<const __half2*>(&accKH[33]));
-      const int rowA = ar, bbA = b0 + (int)rl, bbB = bbA + 8;
+      int rowA = ar, bbA = b0 + (int)rl;
+      if constexpr (EDGE) {
+        if (isEdge) {
+          rowA = ar + (p.er == 4 ? wiw : (wiw >> 1));
+          bbA  = b0 + (p.er == 4 ? 0 : ((wiw & 1) * 16)) + g;
+        }
+      }
+      const int bbB = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
@@ -2029,8 +2046,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   // the biased specialization keeps gate, output and pair-bias sums in FP32.
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
   static const int ggHaccEnv = haccAllowed() ? 1 : 0;
-  const bool ggHacc = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
-  const bool canPackCol = (ggFold && ggHacc) || biased;
+  const bool ggHaccBase = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
+  const bool canPackCol = (ggFold && ggHaccBase) || biased;
   const int pv8 = fl90::pv8Level();
   const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
   const bool wantColKv816Pack = canPackCol && !wantColV8t && k8 && q8 && fl90::kv816PackWillConsume(n, 4, 32);
@@ -2042,10 +2059,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const int wavesEdge  = (n * (n / 64) + (n + er - 1) / er + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const bool useEdge = !wantColV8t && !wantColKv816Pack && !wantColKv16Pack && (tail >= 1 && (tail <= 16 || (ggE32 && tail <= 32)) && n >= 64 && wavesEdge < wavesPlain);
+  const bool ggHacc = ggHaccBase || (LF_GG3_QKV8_EDGE && useEdge && k8 && q8 && ggHaccEnv == 1 && n >= 192);
   static const int ggE8Env = 1;
   static const int ggQkvE8Env = 1;
   const bool wantGoE8 = k8 && q8 && ggFold && ggHacc && (ggE8Env != 0);
-  const bool wantQkvE8 = wantGoE8 && !useEdge && (ggQkvE8Env > 0 ? (ggQkvE8Env >= 2 || n >= 384) : false);
+  const bool wantQkvE8 = wantGoE8 && (ggQkvE8Env > 0 ? (ggQkvE8Env >= 2 || (!useEdge ? (n >= 384) : (LF_GG3_QKV8_EDGE && n >= 192))) : false);
   const float vShift16 = (wantColKv16Pack && ggFold) ? pairVShift(n, 4, 32) : 0.f;
   const float vShift8  = (wantColV8t && pv8 >= 6 && ggFold) ? pairVShift8(n, 4, 32) : 0.f;
   bool goE8 = false, qkvE8 = false;
@@ -2163,7 +2181,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
     static const bool ggDyn522 = true;
-    const bool useDyn = ggDyn522 && ggFold && (n >= 384) && (n <= 640) && (p.tiles >= 6 * sms);
+    const bool useDyn = !qkvE8 && ggDyn522 && ggFold && (n >= 384) && (n <= 640) && (p.tiles >= 6 * sms);
     if (useDyn) {
       static LF_TLS uint32_t* ctrRing = nullptr;
       static LF_TLS uint32_t ctrIdx = 0;
@@ -2176,10 +2194,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     static const int ggK136Env = -1;
     const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
 #if LF_RF3_FUSE
-    if (biased) tu_launchGoutGinBias(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), false, go.qb ? go.qb + 384 : nullptr, ob);
+    if (biased) tu_launchGoutGinBias(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, qkvE8, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), false, go.qb ? go.qb + 384 : nullptr, ob);
     else
 #endif
-    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse());
+    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, qkvE8, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse());
 #else
     if (k8 && q8) {
       if (useDyn && ggHacc) {
