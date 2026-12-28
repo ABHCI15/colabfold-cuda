@@ -49,7 +49,7 @@ struct Fl16SmemCfg {
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st) {
 #if LF_FL90
-#if defined(LF_FL8_ONLY)
+#if LF_FL8_ONLY
   if constexpr (true) { __trap(); } else {
 #endif
   constexpr bool IS_P8 = (PAIR8 > 0);
@@ -1032,7 +1032,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre3_3);
     }
   }
-#if defined(LF_FL8_ONLY)
+#if LF_FL8_ONLY
   }
 #endif
 #endif
