@@ -290,9 +290,54 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
   lin(v, p("output_projection/weight"), m, R, inner, Cm, nullptr, 1.f);
   fr(x); fr(v); fr(lg); fr(w); fr(vh); fr(oh); fr(g);
 }
-__global__ void siluInPlaceK(float* x, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) x[t] = silu(x[t]);
+// The query covers one [T,H] row. Add it to each hidden row at the
+// original float rounding point before applying SiLU.
+template <class V>
+__global__ void msaQuerySiluK(V* __restrict__ hid, const V* __restrict__ q, size_t stride, unsigned rows) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= stride) return;
+  const V b = q[i];
+  for (size_t s = blockIdx.y; s < rows; s += gridDim.y) {
+    const size_t j = s * stride + i;
+    V v = hid[j];
+    if constexpr (std::is_same_v<V, float>) {
+      v = silu(__fadd_rn(v, b));
+    } else {
+      v.x = silu(__fadd_rn(v.x, b.x)); v.y = silu(__fadd_rn(v.y, b.y));
+      v.z = silu(__fadd_rn(v.z, b.z)); v.w = silu(__fadd_rn(v.w, b.w));
+    }
+    hid[j] = v;
+  }
+}
+
+// The embedding has consumed query. Both trunk paths can reuse it in place.
+inline float* msaGateHidden(const Ctx& c, const L& g, float* query, const float* m, int S, int Cm, int H) {
+  const int T = c.T;
+  const size_t R = (size_t)S * T, row = (size_t)T * H;
+  maskRows(query, query, c.polyMask, T, Cm);
+  ln(query, query, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
+  float* q = tmpf(row);
+  lin(query, g("query_projection/weight"), q, T, Cm, H);
+  float* mz = tmpf(R * Cm);
+  maskRows(mz, m, c.polyMask, R, Cm, T);
+  ln(mz, mz, R, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
+  float* hid = tmpf(R * H);
+  lin(mz, g("msa_projection/weight"), hid, R, Cm, H, g("msa_projection/bias"));
+  fr(mz);
+  if (S > 0 && row) {
+    const unsigned gy = (unsigned)std::min(S, 65535);
+#if LF_OFOLD_FUSE_ELEM
+    if ((row & 3u) == 0 && isAligned16(q) && isAligned16(hid)) {
+      msaQuerySiluK<<<dim3(blocks(row / 4), gy), 256, 0, STREAM>>>(
+          reinterpret_cast<float4*>(hid), reinterpret_cast<const float4*>(q), row / 4, (unsigned)S);
+    } else
+#endif
+    {
+      msaQuerySiluK<<<dim3(blocks(row), gy), 256, 0, STREAM>>>(hid, q, row, (unsigned)S);
+    }
+  }
+  fr(q);
+  return hid;
 }
 __global__ void outerMaskK(float* mm, const float* root, const float* tokMask, int S, int T) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -313,22 +358,8 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   // the row gate (scoring columns: polymer tokens, token mask)
   const L g = p.sub("row_gate");
   const int Hg = rowGateWidth(g);
-  float* qz = tmpf((size_t)T * Cm); float* qn = tmpf((size_t)T * Cm); float* q = tmpf((size_t)T * Hg);
-  maskRows(qz, query, c.polyMask, T, Cm);          // (a column no row scores: every row's polymer mask is the same)
-  ln(qz, qn, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
-  lin(qn, g("query_projection/weight"), q, T, Cm, Hg);
-  float* mz = tmpf(R * Cm); float* hid = tmpf(R * Hg);
-  maskRows(mz, m, c.polyMask, R, Cm, T);
-  ln(mz, mz, R, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
-  lin(mz, g("msa_projection/weight"), hid, R, Cm, Hg, g("msa_projection/bias"));
-  {   // silu(... + q[t])
-    float* qt = tmpf(R * Hg);
-    perm(qt, q, S, T, Hg, 0, Hg, 1);
-    add(hid, qt, R * Hg);
-    siluInPlaceK<<<blocks(R * Hg), 256, 0, STREAM>>>(hid, R * Hg);
-    fr(qt);
-  }
-  fr(qz); fr(qn); fr(q); fr(mz);
+  float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
+  fr(query);
   float* score = tmpf(S); float* root = tmpf(S);
   rowGateK<<<S, 256, 0, STREAM>>>(hid, mp.tok, mp.del, c.queryTok, c.polyMask, c.tokMask, S, T, Hg, g("score_projection/weight"),
                                   g("score_projection/bias"), score);
@@ -355,7 +386,7 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   if (!pairfuse80::tryPairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
 #endif
     pairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
-  fr(query); fr(m); fr(score); fr(root); fr(mm); fr(count);
+  fr(m); fr(score); fr(root); fr(mm); fr(count);
 }
 
 }  // namespace ofo

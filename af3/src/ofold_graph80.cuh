@@ -976,25 +976,7 @@ inline void msaTrunkV2T(const Ctx& c, const MsaPass& mp, PT* z, const float* emb
   msaEmbedK<<<blocks(R * (size_t)Cm), 256, 0, STREAM>>>(m, p("msa_projection/weight"), mp.tok, mp.del, query, S, T, Cm, Wd);
   const L g = p.sub("row_gate");
   const int Hg = rowGateWidth(g);
-  float* qz = tmpf((size_t)T * Cm);
-  float* qn = tmpf((size_t)T * Cm);
-  float* q = tmpf((size_t)T * Hg);
-  maskRows(qz, query, c.polyMask, T, Cm);
-  ln(qz, qn, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
-  lin(qn, g("query_projection/weight"), q, T, Cm, Hg);
-  float* mz = tmpf(R * (size_t)Cm);
-  float* hid = tmpf(R * (size_t)Hg);
-  maskRows(mz, m, c.polyMask, R, Cm, T);
-  ln(mz, mz, R, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
-  lin(mz, g("msa_projection/weight"), hid, R, Cm, Hg, g("msa_projection/bias"));
-  {
-    float* qt = tmpf(R * (size_t)Hg);
-    perm(qt, q, S, T, Hg, 0, Hg, 1);
-    add(hid, qt, R * (size_t)Hg);
-    siluInPlaceK<<<blocks(R * (size_t)Hg), 256, 0, STREAM>>>(hid, R * (size_t)Hg);
-    fr(qt);
-  }
-  fr(qz); fr(qn); fr(q); fr(mz);
+  float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
   float* score = work.score;
   float* root = work.root;
   rowGateK<<<S, 256, 0, STREAM>>>(hid, mp.tok, mp.del, c.queryTok, c.polyMask, c.tokMask, S, T, Hg,
