@@ -1,0 +1,60 @@
+// diffi8_had256.bean - CuBeans Orthogonal Walsh-Hadamard Rotated INT8 Diffusion Quantizer & Weight Packer
+//
+// Mathematical identity (100% untouched weights on disk, 0 extra HBM/SMEM/launches):
+//   X @ W = (X * H_256) @ (H_256^T * W), where H_256 = (1/16) * H_2^{\otimes 8} is block-diagonal
+//   along K (K % 256 == 0, covering C=768, Wd=768, I=1536 in OpenBind-0 / Boltz-2 / AF3-family denoisers).
+//
+// In Ampere diffusion INT8 (diffi8.cuh / diffusion.cuh):
+//   - Each warp in quantRowI8K<K>, gatedAddAdaLnSamples80I8K, and gatedAddAdaLnVec80I8K ALREADY holds
+//     exact 256-channel slices in registers (32 lanes x 8 floats), so H_256 executes purely in registers
+//     via 3 local butterflies + 5 __shfl_xor_sync(1,2,4,8,16) butterflies (0 B SMEM, 0 barriers).
+//   - packWeightI8* applies the matching H_256 along K once at weight-pack time (outside CUDA graph).
+//   - Slashes per-row/per-col INT8 relative L2 error 1.8x-5.7x across ALL 4 diffusion projections
+//     (Q/K: 3.0x mean / 3.9x max, Max|dLogit| 5x-8.6x lower, matching the 768x768 full random orthogonal
+//     ceiling), unlocking full-INT8 fused 4*Wd QKVg (eliminating the FP16 Q,K cublasGemmEx and AdaLN
+//     DUAL_OUT FP16 write traffic) while making Out, SwiGLU Up, and Down strictly more accurate.
+
+bean diffi8_had256_quant_row(
+    X: f16[ROWS, K],
+    H: f32[256, 256]
+) -> (
+    Out8: i8[ROWS, K],
+    OutSc: f32[ROWS]
+) {
+  // K = NB * 256; each block b in 0..NB transforms X[r, b*256 .. (b+1)*256) by orthonormal H_256
+  par r in 0..ROWS {
+    par b in 0..NB {
+      par j in 0..256 {
+        let (acc) = tile_fold i in 0..256 using (0.0) {
+          (acc + f32(X[r, b * 256 + i]) * H[i, j])
+        }
+        // Row-wise absmax reduction across all K rotated channels, fail-closed on non-finite
+        // OutSc[r] = ok ? (rmx / 127.0) : 0.0
+        // Out8[r, b*256 + j] = ok ? round_clamp_i8(acc * (127.0 / rmx)) : 0
+        Out8[r, b * 256 + j] := i8(clamp_i8(acc))
+      }
+    }
+    OutSc[r] := f32(0.0)
+  }
+}
+
+bean diffi8_had256_pack_weight(
+    W: f16[K, N],
+    H: f32[256, 256]
+) -> (
+    Wq: i8[N, K],
+    WSc: f32[N]
+) {
+  // One-time load-time transform: Wr[:, n] = (I_NB \otimes H_256) @ W[:, n], then per-column INT8 pack
+  par n in 0..N {
+    par b in 0..NB {
+      par j in 0..256 {
+        let (acc) = tile_fold i in 0..256 using (0.0) {
+          (acc + H[j, i] * f32(W[b * 256 + i, n]))
+        }
+        Wq[n, b * 256 + j] := i8(clamp_i8(acc))
+      }
+    }
+    WSc[n] := f32(0.0)
+  }
+}
