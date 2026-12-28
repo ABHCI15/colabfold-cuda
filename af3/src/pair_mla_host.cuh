@@ -130,7 +130,7 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   static LF_TLS int loggedN = -1;
   static LF_TLS bool logged8 = false;
   if (loggedN != n || logged8 != f8) {
-    fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d; opt-out AF3_PAIR_MLA=0)\n",
+    fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d)\n",
             f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
     loggedN = n; logged8 = f8;
   }
