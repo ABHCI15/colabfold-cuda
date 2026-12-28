@@ -16,7 +16,7 @@
 // Merge the widening passes and the final add. A rebuilt residual still
 // crosses the same bf16 rounding boundary, now in registers.
 #ifndef LF_EF2_CONF_SUM
-#define LF_EF2_CONF_SUM 0
+#define LF_EF2_CONF_SUM 1
 #endif
 
 #if LF_EF2_CONF_SUM
@@ -568,7 +568,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     if (!consume) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); lfExit(1); }
     using B16 = __nv_bfloat16;
     const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
-    const size_t per = (size_t)rb * T;
+    const size_t per = std::min(P, (size_t)rb * T);
     // the trunk's pair on the device (z16Kept) - the stack built over it in place, a chunk read before it is
     // written - or parked; the residual is the stack as its blocks take it (bf16), kept on the device beside a kept
     // pair, else in the parked pair's own pinned buffer once read (an f32 residual pinned of its own was 6.3 s of a
@@ -577,9 +577,10 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     B16* stack = kept && !keepPair ? z16Kept : dallocT<B16>(P * C);
     // the head's input rows [p0, p0 + n) into zc (f32): the trunk pair's rows normalised, the single and bond terms, the
     // outer product and the distance embedding. Read from the trunk pair on the device, else from its parked copy
-    // Stage the parked rows in prodc until zNorm reads them. The outer product
-    // then fills prodc, and after GEMM the buffer is free for BF16 rounding.
-    auto buildRows = [&](size_t p0, size_t n, float* zc, float* xn, float* prodc, B16* stage) {
+    // Before the outer product, prodc can hold either the BF16 source of the fused norm or
+    // the widened input of the ordinary norm. Stage in zc when the widening writes prodc.
+    auto buildRows = [&](size_t p0, size_t n, float* zc, float* prodc) {
+      auto* stage = reinterpret_cast<B16*>(C == 256 ? prodc : zc);
       const B16* src = kept ? z16Kept + p0 * C : stage;
       if (!kept) { CK(cudaMemcpyAsync(stage, reinterpret_cast<const B16*>(PARK_HOST) + p0 * C, n * C * 2, cudaMemcpyHostToDevice, STREAM)); }
       if (C == 256) {
@@ -587,8 +588,8 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
             reinterpret_cast<const float*>(src), zc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
             relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, p0, n, T, true);
       } else {
-        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
-        layerNorm(xn, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
+        ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, prodc, n * C);
+        layerNorm(prodc, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
         confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, p0, n, T, C);
       }
       outerProductK<<<blocks((C & 3) == 0 ? n * (size_t)(C >> 2) : n * C), 256, 0, STREAM>>>(l, rr, prodc, p0, n, T, C);
@@ -596,14 +597,14 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
         (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), p0, n, T, C);
     };
-    float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
-    float* prodc = scratch<float>("cf.prodc", per * C); B16* stage = reinterpret_cast<B16*>(prodc);
+    float* zc = scratch<float>("cf.zc", per * C);
+    float* prodc = scratch<float>("cf.prodc", per * C);
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
-      buildRows(p0, n, zc, xn, prodc, stage);
+      buildRows(p0, n, zc, prodc);
       ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stack + p0 * C, n * C);
     }
-    releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
+    releaseScratch({ "cf.zc", "cf.prodc" });
     B16* resid = keepPair ? nullptr : kept ? dallocT<B16>(P * C) : reinterpret_cast<B16*>(PARK_HOST);
     if (resid) CK(cudaMemcpyAsync(resid, stack, P * C * 2, cudaMemcpyDefault, STREAM));
     float* mask = scratch<float>("trunk.mask", P);
@@ -622,14 +623,14 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       } else {
         releaseScratch({ "ftri.", "ftr.", "trib." });
         s = nullptr; singles();
-        float* rzc = scratch<float>("cf.zc", per * C); float* rxn = scratch<float>("cf.xn", per * C);
-        float* rprod = scratch<float>("cf.prodc", per * C); B16* rstage = reinterpret_cast<B16*>(rprod);
+        float* rzc = scratch<float>("cf.zc", per * C);
+        float* rprod = scratch<float>("cf.prodc", per * C);
         for (size_t p0 = 0; p0 < P; p0 += per) {
           size_t n = std::min(per, P - p0);
-          buildRows(p0, n, rzc, rxn, rprod, rstage);
+          buildRows(p0, n, rzc, rprod);
           ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, stack + p0 * C, n * C);
         }
-        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
+        releaseScratch({ "cf.zc", "cf.prodc" });
         mask = scratch<float>("trunk.mask", P);
         fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
       }
@@ -655,7 +656,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     } else {
       paeL16 = scratch<float>("cf.pae", P * pb);
     }
-    zc = scratch<float>("cf.zc", per * C); xn = scratch<float>("cf.xn", per * C);
+    zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
     float* score = scratch<float>("cf.scoreRows", per);
     // The fused sum writes zc while reading the staged residual. The
     // separate widening pass instead writes xn, so stage in the other buffer.
@@ -665,7 +666,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
       const B16* rs = nullptr;
-      if (keepPair) buildRows(p0, n, zc, xn, prodR, stageR);
+      if (keepPair) buildRows(p0, n, zc, prodR);
       else {
         rs = resid + p0 * C;
         if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }

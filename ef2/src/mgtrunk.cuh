@@ -489,7 +489,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   };
   singles();
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
-  const size_t per = (size_t)rb * T;
+  const size_t per = std::max<size_t>(1, std::min(held, (size_t)rb * T));
   // the residual: the head's pair rows as its blocks take them (bf16) - on the device where the trunk's share stayed
   // through the sampler, else in the share's pinned host buffer, free again once the share is back (an f32 copy pinned
   // of its own was 2.1 s of a 3.3 s head at 4,940 tokens on 8, and 35 GB of host memory a rank at 16,549)
@@ -498,9 +498,10 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   if (keepPair && shareKept && held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   // the head's input rows [i0, i0 + b) into zc (f32) off the trunk's rows at src: normalised, the single and bond terms,
   // the outer product and the distance embedding
-  auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* xn, float* prodc) {
-      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
-      layerNorm(xn, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
+  // The norm finishes reading prodc on STREAM before the outer product fills it.
+  auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, prodc, n * C);
+      layerNorm(prodc, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
       confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, C);
       outerProductK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
       gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
@@ -508,14 +509,14 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
         (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
   };
   {
-    float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
+    float* zc = scratch<float>("cf.zc", per * C);
     float* prodc = scratch<float>("cf.prodc", per * C);
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
-      buildRows(zl + ql * C, n, q0, zc, xn, prodc);
+      buildRows(zl + ql * C, n, q0, zc, prodc);
       ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, zl + ql * C, n * C);
     }
-    releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
+    releaseScratch({ "cf.zc", "cf.prodc" });
     if (held && !keepPair) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDefault, STREAM));
   }
   const float* mask = nullptr;                                   // (every pair real)
@@ -539,14 +540,14 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       if (keepPair) {
         releaseScratch({ "ftri.", "ftr.", "trib." });
         singles();
-        float* rzc = scratch<float>("cf.zc", per * C); float* rxn = scratch<float>("cf.xn", per * C);
+        float* rzc = scratch<float>("cf.zc", per * C);
         float* rprod = scratch<float>("cf.prodc", per * C);
         for (int i0 = lo; i0 < lo + rows; i0 += rb) {
           const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
-          buildRows(zl + ql * C, n, q0, rzc, rxn, rprod);
+          buildRows(zl + ql * C, n, q0, rzc, rprod);
           ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
         }
-        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
+        releaseScratch({ "cf.zc", "cf.prodc" });
       }
       PAIR16 = true;
       for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b) {
@@ -585,7 +586,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* score = scratch<float>("cf.scoreRows", per); float* paeL = scratch<float>("cf.paeRows", per * pb);
     float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
-    // A rebuild always reads the parked input into xn before writing zc.
+    // A rebuild widens the parked input into prodR before writing zc.
     // Only the direct fused sum needs xn for staging while it writes zc.
     B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(LF_EF2_CONF_SUM && !keepPair ? xn : zc);
     float* prodR = nullptr; B16* r16 = nullptr;
@@ -594,7 +595,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, ql = (size_t)(i0 - lo) * T;
       const B16* rs = resid + ql * C;
       if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
-      if (keepPair) buildRows(rs, n, (size_t)i0 * T, zc, xn, prodR);
+      if (keepPair) buildRows(rs, n, (size_t)i0 * T, zc, prodR);
       confPairSum(zl + ql * C, rs, zc, xn, r16, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)b, 256, 0, STREAM>>>(zc, score, pooled + (size_t)i0 * C, T, C);
