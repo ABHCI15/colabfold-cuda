@@ -862,9 +862,14 @@ shortGated32K(const __grid_constant__ ShortGatedP p) {
               const float* lut = reinterpret_cast<const float*>(smem + L::O_GLUT);
               return make_float2(lut[b0], lut[b1]);
             } else {
-              const uint16_t u16 = (uint16_t)(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
               uint32_t h2;
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+              if (side) asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(h2) : "r"(ga[et]));
+              else      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(h2) : "r"(ga[et]));
+#else
+              const uint16_t u16 = (uint16_t)(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
               asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(u16));
+#endif
               const float2 fv = __half22float2(sgAsH2(h2));
               float th0, th1;
               asm("tanh.approx.f32 %0, %1;\n" : "=f"(th0) : "f"(0.03125f * fv.x));

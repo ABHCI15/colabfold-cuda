@@ -889,10 +889,15 @@ __device__ __forceinline__ void lnProdE8LocalToQ8(uint32_t (&q8)[4][4], const ui
     for (int hh = 0; hh < 2; ++hh) {
       uint32_t h0, h2, h1, h3;
       const uint32_t uA = raw[st][2 * hh], uB = raw[st][2 * hh + 1];
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h2) : "r"(uA));
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h1), "=r"(h3) : "r"(uB));
+#else
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(uA & 0xffffu)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(uA >> 16)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(uB & 0xffffu)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(uB >> 16)));
+#endif
       const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
       const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
       const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
@@ -918,10 +923,15 @@ __device__ __forceinline__ void lnProdE8LocalToQ8(uint32_t (&q8)[4][4], const ui
     for (int hh = 0; hh < 2; ++hh) {
       uint32_t h0, h2, h1, h3;
       const uint32_t uA = raw[st][2 * hh], uB = raw[st][2 * hh + 1];
+#if !defined(LF_E8_UNPACK_MOV) || LF_E8_UNPACK_MOV
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h2) : "r"(uA));
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h1), "=r"(h3) : "r"(uB));
+#else
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(uA & 0xffffu)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(uA >> 16)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(uB & 0xffffu)));
       asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(uB >> 16)));
+#endif
       q8[st][2 * hh]     = normH2ToE8x2(h0, negMA2, rA2) | (normH2ToE8x2(h2, negMA2, rA2) << 16);
       q8[st][2 * hh + 1] = normH2ToE8x2(h1, negMB2, rB2) | (normH2ToE8x2(h3, negMB2, rB2) << 16);
     }
