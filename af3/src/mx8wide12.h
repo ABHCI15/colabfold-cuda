@@ -15,6 +15,12 @@
 #ifndef LF_MXFP8_WIDE256_SM12
 #define LF_MXFP8_WIDE256_SM12 0   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a; off until FoldBench-scored)
 #endif
+#ifndef LF_MXFP8_WIDE256_PROTENIX
+#define LF_MXFP8_WIDE256_PROTENIX 1  // (per-model sub-gates under LF_MXFP8_WIDE256_SM12 so Protenix-2 and Chai-1 toggle independently)
+#endif
+#ifndef LF_MXFP8_WIDE256_CHAI
+#define LF_MXFP8_WIDE256_CHAI 1
+#endif
 #if LF_MXFP8_WIDE_SM12
 #include <cstdint>
 #include <cstddef>
