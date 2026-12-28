@@ -43,6 +43,7 @@ class CoverageTests(unittest.TestCase):
             a, b = (Path(path) / name for name in ("old", "new"))
             for root in (a, b):
                 (root / "eval").mkdir(parents=True)
+                (root / "run.json").write_text('{"targets":["a"]}')
             specs = [f"{a}:{a}", f"{b}:{b}"]
             self.assertEqual(len(pool.checked_pairs(specs)), 2)
             marker = b / "eval" / "lookup.txt"

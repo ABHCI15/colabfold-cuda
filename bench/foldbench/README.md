@@ -66,7 +66,10 @@ so MSA search is held constant rather than benchmarked.
 
 **6. Compare two modes: `pool.py`.**
 - Takes a default run and a mode's run for each model, and pools the paired change in the share of acceptable interfaces.
-- An 8-bit or approximate mode passes when the whole 95% interval of that change is above -2 points.
+- Both runs must have been asked for the same targets (`run.json`). `--subset=<file>` compares the targets of one list.
+- This share is the second number. A mode passes for a model when the whole 95% interval of its change in mean DockQ is above
+  -0.02: `compare.py` in [colabfold-agents-foldbench](https://github.com/sokrypton/colabfold-agents-foldbench) computes it.
+  That repo also has the inputs and the ground truth ready to use, so it is the easier place to start.
 
 ## Setup
 

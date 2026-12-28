@@ -1,5 +1,6 @@
 """CPU-only regressions for the identity of FoldBench's top-ranked sample."""
 import csv
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,10 +13,11 @@ else:
     import pool
 
 
-def write_run(root, name, ranks, scores):
+def write_run(root, name, ranks, scores, targets=("8abc",)):
     run = root / name
     table = run / "eval" / "run"
     (table / "raw").mkdir(parents=True, exist_ok=True)
+    (run / "run.json").write_text(json.dumps({"targets": list(targets)}))
     with (table / "prediction_reference.csv").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["pdb_id", "seed", "sample", "ranking_score"])
@@ -57,6 +59,25 @@ class PoolIdentityTests(unittest.TestCase):
     def test_fractional_reference_cannot_select_an_integer_sample(self):
         result = self.compare([(42, "0.25", 0.9)], [(42, 0, 0.9)])
         self.assert_rejected(result, "sample")
+
+    def test_a_target_one_side_was_not_asked_for_is_refused(self):
+        write_run(self.root, "default", self.reference, [(42, 0, 0.8)], ["8abc", "9xyz"])
+        self.assert_rejected(self.compare(self.reference, [(42, 0, 0.8)]), "different targets")
+
+    def test_a_subset_compares_what_both_sides_were_asked_for(self):
+        write_run(self.root, "default", self.reference, [(42, 0, 0.8)], ["8abc", "9xyz"])
+        write_run(self.root, "mode", self.reference, [(42, 0, 0.8)])
+        (self.root / "list.txt").write_text("8abc\n")
+        result = subprocess.run([sys.executable, pool.__file__, "default:mode", "--subset=list.txt"],
+                                cwd=self.root, capture_output=True, text=True)
+        self.assertIn("[+0.00, +0.00]", result.stdout, result.stderr)
+
+    def test_a_seed_given_twice_is_refused(self):
+        write_run(self.root, "mode", self.reference, [(42, 0, 0.8)])
+        result = subprocess.run([sys.executable, pool.__file__, "default,default:mode,mode"],
+                                cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("PASS", result.stdout)
 
     def test_seed_pairing_rejects_fractional_seeds(self):
         other = write_run(self.root, "other", [("42.0000000000000001", 0, 1)], [])
