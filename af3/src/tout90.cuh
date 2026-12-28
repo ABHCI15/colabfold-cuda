@@ -4993,7 +4993,7 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
   const uint64_t plane = (uint64_t)Lp * Lp;
   if (L < Lp) {
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
     (void)hookZ;
     if (zeroed.insert(std::make_tuple((const void*)FUSE_TIN16.a16, (const void*)FUSE_TIN16.b16, L, Lp)).second) {
       CK(cudaMemsetAsync(FUSE_TIN16.a16, 0, plane * C * 2, STREAM));
@@ -5434,7 +5434,7 @@ inline bool runGatedTin16_3WgPb8(const __nv_bfloat16* prodT, const float* gc, co
   const uint64_t plane = (uint64_t)Lp * Lp;
   if (L < Lp) {
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
     (void)hookZ;
     if (zeroed.insert(std::make_tuple((const void*)FUSE_TIN16.a16, (const void*)FUSE_TIN16.b16, L, Lp)).second) {
       CK(cudaMemsetAsync(FUSE_TIN16.a16, 0, plane * C * 2, STREAM));

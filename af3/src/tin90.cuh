@@ -1430,7 +1430,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   if (!attr) { smemAttrNamed((tin90K<false, 2, Params, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
     (void)hookZ;
     if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
       CK(cudaMemsetAsync(a, 0, plane * C * 2, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C * 2, STREAM));
@@ -1826,7 +1826,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // AF3_TIN_ROWS=0 runs them as before)
     if (skipRows && L < Lp) {
       static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;   // (per thread, as run16's: AF2 --multi workers)
-      static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+      static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
       (void)hookZ;
       if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));

@@ -3356,6 +3356,12 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+// fable #1222 (opt-in AF3_CONF_TOMA=g): the confidence head's pair blocks on merged tokens. A second pair length inside one
+// process: the zero-once padding caches (tin90 / tout90) forget whenever the length changes. Off (default): nothing runs.
+inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
+inline LF_TLS int GEOM_N = 0;
+inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
+inline int confTomaGroup() { static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2; return v; }
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

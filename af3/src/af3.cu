@@ -958,6 +958,7 @@ static int foldMain(int argc, char** argv) {
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
     lfmath::TRUNK_COARSE = false;
+    if (confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: the padded operand planes may have served the head at its merged length)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; AF3_TRIA_KG=0 off, default 4 under --approx=2)
     // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
@@ -2034,7 +2035,8 @@ static int foldMain(int argc, char** argv) {
       std::future<void> scoringStarted;
       matrixjson::WaitAll waitScoring(scoringStarted);       // (it reads samplesFast and this block's pointers)
       scoringStarted = matrixjson::spawn(startAllScoring);
-      const bool useConfP8 = confP8On() && cn >= 2 && !proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() &&
+      const int nConfBlocks = confTomaPlan(t.n);     // (fable #1222: the head's blocks at the merged length; n where it is not merged)
+      const bool useConfP8 = confP8On() && cn >= 2 && !proc().noFp8 && nConfBlocks >= 384 && lfmath::allowApprox2() &&
                              !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && TRUNK_PAIR16 && CONF_HALF &&
                              triP8Mode() > 0 && hopperKernels();
       static const bool confOptForGraph = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));

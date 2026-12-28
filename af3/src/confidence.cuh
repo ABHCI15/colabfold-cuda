@@ -999,6 +999,122 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   for (size_t i = 0; i < out.plddt.size(); ++i) if (mask[i]) { sum += out.plddt[i]; count += 1; }
   out.meanPlddt = sum / std::max(count, 1.0);
 }
+
+// ---- fable #1222 (opt-in AF3_CONF_TOMA=g, default off; level 2 only): the head's pair blocks on merged tokens ----
+// Groups = up to g consecutive standard-protein tokens of one chain (everything else 1:1). The blocks run on the group means;
+// the CHANGE they make is added back to the full-resolution pair and single, which the heads then read as before.
+template <class PT>
+__global__ void __launch_bounds__(256)
+confTomaPoolPairK(const PT* __restrict__ pair, PT* __restrict__ pm, PT* __restrict__ pm0,
+                  const int* __restrict__ gs, const int* __restrict__ gl, int n, int nm) {
+  const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+  const size_t ab = idx >> 4;
+  if (ab >= (size_t)nm * nm) return;
+  const int c = (int)(idx & 15) << 3;
+  const int a = (int)(ab / (size_t)nm), b = (int)(ab - (size_t)a * nm);
+  const int i0 = gs[a], li = gl[a], j0 = gs[b], lj = gl[b];
+  float v[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+  for (int di = 0; di < li; ++di) {
+    for (int dj = 0; dj < lj; ++dj) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(pair + ((size_t)(i0 + di) * n + (j0 + dj)) * 128 + c);
+      const PT* sp = reinterpret_cast<const PT*>(&raw);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) { v[k] += toF<PT>(sp[k]); }
+    }
+  }
+  const float s = 1.f / (float)(li * lj);
+  uint4 out4;
+  PT* dp = reinterpret_cast<PT*>(&out4);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) { dp[k] = fromF<PT>(v[k] * s); }
+  *reinterpret_cast<uint4*>(pm + ab * 128 + c) = out4;
+  *reinterpret_cast<uint4*>(pm0 + ab * 128 + c) = out4;
+}
+template <class PT>
+__global__ void __launch_bounds__(256)
+confTomaUnpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pm, const PT* __restrict__ pm0,
+                    const int* __restrict__ t2m, int n, int nm, float alpha) {
+  const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+  const size_t ij = idx >> 4;
+  if (ij >= (size_t)n * n) return;
+  const int c = (int)(idx & 15) << 3;
+  const int i = (int)(ij / (size_t)n), j = (int)(ij - (size_t)i * n);
+  const size_t ab = (size_t)t2m[i] * nm + t2m[j];
+  const uint4 rp = *reinterpret_cast<const uint4*>(pair + ij * 128 + c);
+  const uint4 r1 = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
+  const uint4 r0 = *reinterpret_cast<const uint4*>(pm0 + ab * 128 + c);
+  const PT* p = reinterpret_cast<const PT*>(&rp);
+  const PT* m1 = reinterpret_cast<const PT*>(&r1);
+  const PT* m0 = reinterpret_cast<const PT*>(&r0);
+  uint4 out4;
+  PT* dp = reinterpret_cast<PT*>(&out4);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) { dp[k] = fromF<PT>(toF<PT>(p[k]) + alpha * (toF<PT>(m1[k]) - toF<PT>(m0[k]))); }
+  *reinterpret_cast<uint4*>(pair + ij * 128 + c) = out4;
+}
+__global__ void confTomaPoolSingleK(const float* __restrict__ single, float* __restrict__ sm, float* __restrict__ sm0,
+                                    const int* __restrict__ gs, const int* __restrict__ gl, int nm, int Cs) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)nm * Cs) return;
+  const int a = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)a * Cs);
+  float v = 0.f;
+  for (int d = 0; d < gl[a]; ++d) v += single[(size_t)(gs[a] + d) * Cs + c];
+  v /= (float)gl[a];
+  sm[idx] = v; sm0[idx] = v;
+}
+__global__ void confTomaUnpoolSingleK(float* __restrict__ single, const float* __restrict__ sm, const float* __restrict__ sm0,
+                                      const int* __restrict__ t2m, int n, int Cs, float alpha) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)n * Cs) return;
+  const int i = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)i * Cs);
+  const size_t m = (size_t)t2m[i] * Cs + c;
+  single[idx] += alpha * (sm[m] - sm0[m]);
+}
+__global__ void confTomaMaskK(const float* __restrict__ seqMask, const float* __restrict__ pairMask, float* __restrict__ seqM,
+                              float* __restrict__ pairM, const int* __restrict__ gs, const int* __restrict__ gl, int n, int nm) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)nm * nm) return;
+  const int a = (int)(idx / (size_t)nm), b = (int)(idx - (size_t)a * nm);
+  float v = 0.f;
+  for (int di = 0; di < gl[a]; ++di) for (int dj = 0; dj < gl[b]; ++dj) v = fmaxf(v, pairMask[(size_t)(gs[a] + di) * n + gs[b] + dj]);
+  pairM[idx] = v;
+  if (b == 0) { float s = 0.f; for (int d = 0; d < gl[a]; ++d) s = fmaxf(s, seqMask[gs[a] + d]); seqM[a] = s; }
+}
+
+// One predicate for the head (which planes its blocks run on) and for af3.cu (the head's 8-bit state follows the blocks' length):
+// the merged length, or n where the head is not merged. Fills the host maps the head uploads.
+struct ConfTomaPlan { int n = 0, nm = 0; std::vector<int> gs, gl, t2m; };
+inline LF_TLS ConfTomaPlan CONF_TOMA_PLAN;
+inline int confTomaPlan(int n) {
+  ConfTomaPlan& p = CONF_TOMA_PLAN;
+  p.n = n; p.nm = n; p.gs.clear(); p.gl.clear(); p.t2m.assign(n, 0);
+  const int g = confTomaGroup();
+  if (g <= 1 || !lfmath::allowApprox2() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
+      fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
+  const int C = (int)M.meta("confidence.pairChannels");
+  if (C != 128 || shortPair((size_t)n * n, C)) return n;
+  const int* asymId = M.i("batch.asymId");
+  const float* hSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t hSeqLen = hSeq ? M.len("batch.seqMask") : 0;
+  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  auto stdProt = [&](int i) -> bool {
+    if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) return false;
+    return !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
+  };
+  for (int i = 0; i < n;) {
+    int len = 1;
+    if (stdProt(i)) while (len < g && i + len < n && stdProt(i + len) && asymId[i + len] == asymId[i]) ++len;
+    for (int d = 0; d < len; ++d) p.t2m[i + d] = (int)p.gs.size();
+    p.gs.push_back(i); p.gl.push_back(len); i += len;
+  }
+  const int nm = (int)p.gs.size();
+  if (nm >= 16 && nm < n) p.nm = nm;
+  return p.nm;
+}
+
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
                                     bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {},
@@ -1098,6 +1214,38 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   foldDualOutputs();
   memReport("confidence: pair initialised");
   int nb = 0; while (M.has(P + ".blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
+  // fable #1222 (AF3_CONF_TOMA=g): the blocks below run on merged tokens (nB of them); see the kernels above
+  int nB = n; float* pairB = pair; float* singleB = single; const float* pairMaskB = pairMask; const float* seqMaskB = seqMask;
+  int *ctGs = nullptr, *ctGl = nullptr, *ctT2m = nullptr; float *ctPm0 = nullptr, *ctSm0 = nullptr;
+  if (!reembed && p16 && C == 128 && confTomaPlan(n) != n) {
+    const int g = confTomaGroup();
+    const std::vector<int>& hGs = CONF_TOMA_PLAN.gs; const std::vector<int>& hGl = CONF_TOMA_PLAN.gl; const std::vector<int>& hT2m = CONF_TOMA_PLAN.t2m;
+    const int nm = CONF_TOMA_PLAN.nm;
+    {
+      cudaStreamCaptureStatus capT; CK(cudaStreamIsCapturing(STREAM, &capT));
+      ctGs = scratchNamed<int>("conf.toma.gs", n); ctGl = scratchNamed<int>("conf.toma.gl", n); ctT2m = scratchNamed<int>("conf.toma.t2m", n);
+      if (capT == cudaStreamCaptureStatusNone) {     // (the eager first sample of a fold uploads; the captured head finds them)
+        CK(cudaMemcpyAsync(ctGs, hGs.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(ctGl, hGl.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(ctT2m, hT2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      }
+      const size_t pm = (size_t)nm * nm;
+      float* ctPm = scratchNamed<float>("conf.toma.pair", pm * C / 2);
+      ctPm0 = scratchNamed<float>("conf.toma.pair0", pm * C / 2);
+      float* ctSm = scratchNamed<float>("conf.toma.single", (size_t)nm * Cs);
+      ctSm0 = scratchNamed<float>("conf.toma.single0", (size_t)nm * Cs);
+      float* ctSeq = scratchNamed<float>("conf.toma.seq", nm);
+      float* ctPmask = scratchNamed<float>("conf.toma.pmask", pm);
+      WITH_P16(confTomaPoolPairK<PT><<<blocks(pm * 16), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(pair), reinterpret_cast<PT*>(ctPm),
+        reinterpret_cast<PT*>(ctPm0), ctGs, ctGl, n, nm));
+      confTomaPoolSingleK<<<blocks((size_t)nm * Cs), 256, 0, STREAM>>>(single, ctSm, ctSm0, ctGs, ctGl, nm, Cs);
+      confTomaMaskK<<<blocks(pm), 256, 0, STREAM>>>(seqMask, pairMask, ctSeq, ctPmask, ctGs, ctGl, n, nm);
+      geomEnter(nm);
+      static LF_TLS bool said = false;
+      if (!said && getenv("AF3_CONF_TOMA_SAY")) { fprintf(stderr, "conf toma: %d tokens -> %d groups (g %d)\n", n, nm, g); said = true; }
+      nB = nm; pairB = ctPm; singleB = ctSm; pairMaskB = ctPmask; seqMaskB = ctSeq;
+    }
+  }
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
   {
@@ -1114,14 +1262,14 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // (ChatGPT 15:52: ST_EAGER_LOOP has no approximation check, so level 2 is asked here - the fork changes the head's rounding
   // (LNH-fused logits), pLDDT up to .02 - and the trunk's own fork conditions: p16, more than one block, a pair not short)
   const bool cfFork = CONF_HALF && p16 && nb > 1 && ST_EAGER_LOOP && lfmath::allowApprox2() && hopperKernels() && mg::WORLD == 1 &&
-                      !STAGES && !shortPair((size_t)n * n, C) && !stForkOff && (cfEnv >= 0 ? cfEnv != 0 : n >= 961);
+                      !STAGES && !shortPair((size_t)nB * nB, C) && !stForkOff && (cfEnv >= 0 ? cfEnv != 0 : nB >= 961);
   // (v3, Gemini SXM 16:38: the following job's diffusion paid +2.4 ms at 600 (4/4) and the job total +0.6 ms at 200, while 1,000 /
   // 1,400 won -1.6 / -4.5 ms with clean diffusion: forked by default from 961 tokens; AF3_CONF_ST_FORK=1 forces it at any length)
   struct ForkScope { bool was; explicit ForkScope(bool on) : was(ST_FORK) { if (on) ST_FORK = true; } ~ForkScope() { ST_FORK = was; } } forkScope(cfFork);
   for (int k = 0; k < nb; ++k) {
     LastScope last(guard && k + 1 == nb);
     const std::string nextB = (k + 1 < nb) ? (P + ".blocks." + std::to_string(k + 1)) : std::string();
-    if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
+    if (CONF_HALF) pairformerBlockAt<half>(pairB, singleB, pairMaskB, seqMaskB, nB, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     if (cfFork && k + 1 == nb) {
       if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
@@ -1130,6 +1278,12 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }
   }
   gout90::FUSE_TIN8 = {};
+  }
+  if (nB != n) {     // (fable #1222: the blocks' change back onto the full-resolution planes; AF3_CONF_TOMA_ALPHA=0 = a CONTROL that drops it, never a setting)
+    static const float ctAlpha = getenv("AF3_CONF_TOMA_ALPHA") ? (float)atof(getenv("AF3_CONF_TOMA_ALPHA")) : 1.f;
+    WITH_P16(confTomaUnpoolPairK<PT><<<blocks(pairs * 16), 256, 0, STREAM>>>(reinterpret_cast<PT*>(pair), reinterpret_cast<const PT*>(pairB),
+      reinterpret_cast<const PT*>(ctPm0), ctT2m, n, nB, ctAlpha));
+    confTomaUnpoolSingleK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, singleB, ctSm0, ctT2m, n, Cs, ctAlpha);
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
