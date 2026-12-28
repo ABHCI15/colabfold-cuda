@@ -879,7 +879,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   bool useE8 = false) {
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Ffn = true;
-  if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80) {
+  if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80 &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
     struct PackedE8 { uint8_t *up = nullptr, *dn = nullptr; half* upSc = nullptr; float* dnSc = nullptr; };
     static std::map<const half*, PackedE8> packedE8;
     static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
@@ -907,6 +908,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     pe.roundOut = roundOut; pe.act16Out = act16Out;
     pe.gate16 = gate16; pe.scale16 = scale16; pe.shift16 = shift16; pe.tg16 = tg16; pe.actBf16 = actBf16;
     pe.cond16 = cond16; pe.actIn16 = actIn16; pe.actOut16 = actOut16;
+    pe.pvOvf = fl90::pvOvfDev();
+    fl90::PV_HACC_USED = true;
     tu_launchFfnLnE8(pe, A, q1, hasTr2, fresh, STREAM, pdlOn());
     return;
   }

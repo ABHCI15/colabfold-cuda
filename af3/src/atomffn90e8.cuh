@@ -45,6 +45,7 @@ struct LnE8Params {
   const __nv_bfloat16 *shift16;
   __nv_bfloat16 *actBf16;
   bool cond16, actIn16, actOut16;
+  unsigned* pvOvf;
 };
 
 #if !defined(LF_ATOM90_TU)
@@ -913,12 +914,21 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
           o1H[2 * c0 + 0], o1H[2 * c0 + 1], o1H[2 * c0 + 2], o1H[2 * c0 + 3]);
   }
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
+  // Wdn is normalized to 16, but the packed SwiGLU output can exceed 16.
+  // Check both partial sums only on rows consumed by the epilogue.
+  __half2 peak = __float2half2_rn(0.f);
+  auto absMax = [](uint2 x) {
+    return __hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&x.x)),
+                       __habs2(*reinterpret_cast<const __half2*>(&x.y)));
+  };
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
     const int srow = cwarp * RW + r, row = rowOf(r);
     if (okOf(r)) {
-      const float4 v0 = u2f4(*reinterpret_cast<const uint2*>(sO0h + srow * OSTRH + lane * 8));
-      const float4 v1 = u2f4(*reinterpret_cast<const uint2*>(sO1h + srow * OSTRH + lane * 8));
+      const uint2 a = *reinterpret_cast<const uint2*>(sO0h + srow * OSTRH + lane * 8);
+      const uint2 b = *reinterpret_cast<const uint2*>(sO1h + srow * OSTRH + lane * 8);
+      peak = __hmax2_nan(peak, __hmax2_nan(absMax(a), absMax(b)));
+      const float4 v0 = u2f4(a), v1 = u2f4(b);
       float4 xv = ldActS(r, srow);
       const int c = ci(r);
       float4 tgv;
@@ -945,6 +955,8 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
       }
     }
   }
+  const unsigned bits = *reinterpret_cast<const unsigned*>(&peak);
+  if (((bits & 0x7c007c00u) + 0x04000400u) & 0x80008000u) atomicExch(p.pvOvf, 1u);
 #else
   if (threadIdx.x == 0) __trap();
 #endif

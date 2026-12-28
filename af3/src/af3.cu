@@ -698,7 +698,8 @@ static int foldMain(int argc, char** argv) {
     diffqk::model = ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
                     ((LF_DIFF_QK16_WIN & 2) && m == "openbind0");
 #endif
-    if (tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a capture)
+    if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
+      (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
