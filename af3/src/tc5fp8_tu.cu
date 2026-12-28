@@ -33,6 +33,11 @@ struct GinVt8Lay {
   static_assert(BYTES <= 232448, "GinVt8Lay SMEM exceeds B200 opt-in limit");
 };
 
+// 2-slot ping-pong AB staging in triInTc2F8K: cuts epiSync() 16 -> 8 per tile while keeping chunk overlap.
+#ifndef LF_TC5_TRIIN_AB2
+#define LF_TC5_TRIIN_AB2 1
+#endif
+
 struct Tri2F8Lay {
   enum : uint32_t {
     A     = 0,            // 2 x 32 KB = 64 KB
@@ -40,10 +45,11 @@ struct Tri2F8Lay {
     WG    = WP + 32768,   // 128 x 128 f16 = 32 KB
     WL    = WG + 32768,   // 64 x 128 f16 = 16 KB
     T2    = WL + 16384,   // 32 KB dedicated t2 TMA store staging
-    AB    = T2 + 32768,   // 2 x (16 x 144 B) = 4,608 B padded to 5,120 B
-    LN    = AB + 5120,    // 1 KB
+    AB    = T2 + 32768,   // 1 or 2 slots of 2 x (16 x 144 B) = 4,608 B (padded to 1 KB)
+    AB_STRIDE = 4608,
+    LN    = AB + (LF_TC5_TRIIN_AB2 ? 9728 : 5120), // 1 KB (2x4608=9216 -> 9728; total 191,488 B)
     BAR   = LN + 1024,    // 512 B (12 barriers + tmBase)
-    BYTES = BAR + 512     // 186,880 B <= 232,448 B
+    BYTES = BAR + 512     // 186,880 B (AB1) or 191,488 B (AB2) <= 232,448 B
   };
   static_assert(BYTES <= 232448, "Tri2F8Lay SMEM exceeds B200 opt-in limit");
 };
@@ -522,8 +528,6 @@ triInTc2F8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CU
     int u0 = 0, u1 = 0;
     auto wait = [&](int h, int& u) { barWait(dFull + h, u & 1); fenceAfter(); ++u; };
     auto release = [&](int h) { fenceBefore(); __syncwarp(); if (lane == 0) arriveEven(dFree + h); };
-    uint8_t* sa8 = sm + L::AB;
-    uint8_t* sb8 = sm + L::AB + 2304;
     for (int k = 0; k < mine; ++k) {
       int i, b0; bool vt; tileOf(k, i, b0, vt);
       const int j = b0 + rl;
@@ -531,6 +535,9 @@ triInTc2F8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CU
       if (vt && i < n && j < n) m = mask ? mask[T ? (size_t)j * n + i : (size_t)i * n + j] : 1.f;
       wait(0, u0); wait(1, u1);
       for (int c = 0; c < 8; ++c) {
+        const uint32_t slot = LF_TC5_TRIIN_AB2 ? (uint32_t)(c & 1) : 0u;
+        uint8_t* sa8 = sm + L::AB + slot * L::AB_STRIDE;
+        uint8_t* sb8 = sa8 + 2304;
         uint32_t p[32], g[32];
         ld32(tm + lane0 + c * 32, p);
         ld32(tm + lane0 + 256 + c * 32, g);
@@ -553,7 +560,7 @@ triInTc2F8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CU
             *reinterpret_cast<uint4*>(b8 + off) = *reinterpret_cast<const uint4*>(sb8 + ch * 144 + jblk);
           }
         }
-        epiSync();
+        if constexpr (!LF_TC5_TRIIN_AB2) epiSync();
       }
       wait(0, u0);
       if (T0) bulkWaitRead<0>();
