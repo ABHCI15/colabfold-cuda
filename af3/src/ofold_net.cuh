@@ -821,22 +821,24 @@ inline void pairformerStack(const std::string& prefix, float* s, PT* z, int T, c
 
 // ---------------------------------------------------------------- relative position, z_init
 // relative_embedding: the 139-wide projection's columns as tables; buckets [4][T*T] (residue, token, entity, chain)
+__device__ __forceinline__ float relValue(const float* w, const int* bk, size_t P, size_t q, int c) {
+  const float* wr = w + (size_t)c * 139;
+  return wr[bk[q]] + wr[66 + bk[P + q]] + wr[133 + bk[3 * P + q]] + (bk[2 * P + q] ? wr[132] : 0.f);
+}
 __global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * (size_t)C) return;
-  size_t q = t / C; int c = (int)(t % C);
-  const float* wr = w + (size_t)c * 139;
-  float v = wr[bk[q]] + wr[66 + bk[P + q]] + wr[133 + bk[3 * P + q]] + (bk[2 * P + q] ? wr[132] : 0.f);
-  z[t] = v;
+  if (t < rows * (size_t)C) z[t] = relValue(w, bk, P, t / C, (int)(t % C));
 }
 // z_init = (left s)[i] + (right s)[j] + rel + bonds * w_bond, masked by the pair mask
-__global__ void zInitK(float* z, const float* left, const float* right, const float* wb, const float* bonds,
-                       const float* mask2, int T, int C) {
+template <class PT>
+__global__ void zInitK(PT* z, const float* left, const float* right, const float* wb, const float* bonds,
+                      const float* mask2, int T, int C, const float* rw, const int* bk) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
-  float v = left[(size_t)i * C + c] + right[(size_t)j * C + c] + z[t] + bonds[q] * wb[c];
-  z[t] = v * mask2[q];
+  const float rel = bk ? relValue(rw, bk, (size_t)T * T, q, c) : ldf(z[t]);
+  float v = left[(size_t)i * C + c] + right[(size_t)j * C + c] + rel + bonds[q] * wb[c];
+  z[t] = stf<PT>(v * mask2[q]);
 }
 
 // ---------------------------------------------------------------- the atom side
@@ -956,8 +958,21 @@ __global__ void tokenMeanK(float* out, const float* x, const int* start, const i
 struct Trunk {
   float *emb, *sInit, *s; void *zInit, *z; bool z16; int Cs, Cz, Ce;
   template <class PT> PT* Z() const { return (PT*)z; }
-  template <class PT> PT* ZInit() const { return (PT*)zInit; }
+  // Above 2000 tokens in bf16, zInit owns the two float [T,Cz] projections.
+  // The graph key already records T, z16 and this allocation's address.
+  bool factoredInit(int T) const { return z16 && T > 2000; }
 };
+template <class PT>
+inline void restorePairInit(const Ctx& c, const Trunk& t, PT* z) {
+  const size_t n = (size_t)c.T * c.T * t.Cz;
+  if (!t.factoredInit(c.T)) {
+    copyT(z, static_cast<const PT*>(t.zInit), n);
+    return;
+  }
+  const float* l = static_cast<const float*>(t.zInit);
+  zInitK<<<blocks(n), 256, 0, STREAM>>>(z, l, l + (size_t)c.T * t.Cz, P_("token_bond_projection/weight"),
+      c.bonds, c.pairMask, c.T, t.Cz, P_("relative_position_embedder/output_projection/weight"), c.buckets);
+}
 template <class TD, class TS>
 __global__ void cvtK(TD* d, const TS* s, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1010,17 +1025,24 @@ inline void trunkInit(const Ctx& c, Trunk& t) {
   const size_t P = (size_t)c.T * c.T;
   t.z16 = !EXACT;
   t.sInit = odalloc((size_t)c.T * t.Cs);
-  float* zi = t.z16 ? tmpf(P * t.Cz) : odalloc(P * t.Cz);
+  const bool factored = t.factoredInit(c.T);
+  float* zi = factored ? nullptr : (t.z16 ? tmpf(P * t.Cz) : odalloc(P * t.Cz));
   lin(t.emb, P_("single_init_projection/weight"), t.sInit, c.T, t.Ce, t.Cs);
-  float* l = tmpf((size_t)c.T * t.Cz); float* r = tmpf((size_t)c.T * t.Cz);
+  const size_t cols = (size_t)c.T * t.Cz;
+  float* l = factored ? odalloc(2 * cols) : tmpf(cols);
+  float* r = factored ? l + cols : tmpf(cols);
   lin(t.sInit, P_("pair_left_projection/weight"), l, c.T, t.Cs, t.Cz);
   lin(t.sInit, P_("pair_right_projection/weight"), r, c.T, t.Cs, t.Cz);
-  relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, P);
-  zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz);
-  fr(l); fr(r);
+  if (factored) {
+    t.zInit = l;
+  } else {
+    relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, P);
+    zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz, nullptr, nullptr);
+    fr(l); fr(r);
+    if (t.z16) { t.zInit = odallocT<bf16>(P * t.Cz); cvt((bf16*)t.zInit, zi, P * t.Cz); fr(zi); }
+    else t.zInit = zi;
+  }
   const size_t pb = t.z16 ? 2 : 4;
-  if (t.z16) { t.zInit = odallocT<bf16>(P * t.Cz); cvt((bf16*)t.zInit, zi, P * t.Cz); fr(zi); }
-  else t.zInit = zi;
   t.s = odalloc((size_t)c.T * t.Cs); t.z = t.z16 ? (void*)odallocT<bf16>(P * t.Cz) : (void*)odalloc(P * t.Cz);
   zero(t.s, (size_t)c.T * t.Cs * 4); zero(t.z, P * t.Cz * pb);
 }

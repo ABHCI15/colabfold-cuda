@@ -95,7 +95,7 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
   if (!pairfuse80::tryLnBf16ToHalf512(z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias")))
 #endif
     ln(z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias"));
-  copyT(z, t.ZInit<PT>(), P * t.Cz);
+  restorePairInit(c, t, z);
   linInto(zn, P_("pair_recycle_projection/weight"), z, P, t.Cz, t.Cz);
   fr(zn);
   if (c.NT) templateEmbedder(c, z, t.Cz, mask2T);

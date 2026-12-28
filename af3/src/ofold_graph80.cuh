@@ -496,6 +496,8 @@ struct TrunkV2Key {
   const void* sInit = nullptr;
   const void* z = nullptr;
   const void* zInit = nullptr;
+  const void* bonds = nullptr;
+  const void* buckets = nullptr;
   const void* pairMask = nullptr;
   const void* mask2T = nullptr;
   const void* pairGroup = nullptr;
@@ -512,6 +514,7 @@ struct TrunkV2Key {
     return T == o.T && A == o.A && Cs == o.Cs && Cz == o.Cz && NT == o.NT &&
            z16 == o.z16 && exact == o.exact &&
            s == o.s && sInit == o.sInit && z == o.z && zInit == o.zInit &&
+           bonds == o.bonds && buckets == o.buckets &&
            pairMask == o.pairMask && mask2T == o.mask2T && pairGroup == o.pairGroup &&
            tokGroup == o.tokGroup && tokMask == o.tokMask &&
            tDist == o.tDist && tPb == o.tPb && tUv == o.tUv && tFr == o.tFr &&
@@ -1033,6 +1036,7 @@ inline void trunkPassV2T(const Ctx& c, Trunk& t, const MsaPass& mp, const float*
     cur.T = c.T; cur.A = c.A; cur.Cs = t.Cs; cur.Cz = t.Cz; cur.NT = c.NT;
     cur.z16 = t.z16; cur.exact = EXACT;
     cur.s = t.s; cur.sInit = t.sInit; cur.z = t.z; cur.zInit = t.zInit;
+    if (t.factoredInit(c.T)) { cur.bonds = c.bonds; cur.buckets = c.buckets; }
     cur.pairMask = c.pairMask; cur.mask2T = mask2T; cur.pairGroup = c.pairGroup;
     cur.tokGroup = c.tokGroup; cur.tokMask = c.tokMask;
     cur.tDist = c.tDist; cur.tPb = c.tPb; cur.tUv = c.tUv; cur.tFr = c.tFr;
@@ -1052,7 +1056,7 @@ inline void trunkPassV2T(const Ctx& c, Trunk& t, const MsaPass& mp, const float*
     if (!pairfuse80::tryLnBf16ToHalf512(z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias")))
 #endif
       ln(z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias"));
-    copyT(z, t.ZInit<PT>(), P * (size_t)t.Cz);
+    restorePairInit(c, t, z);
     linInto(zn, P_("pair_recycle_projection/weight"), z, P, t.Cz, t.Cz);
     fr(zn);
     if (c.NT) templateEmbedder(c, z, t.Cz, mask2T);
