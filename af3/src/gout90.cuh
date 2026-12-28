@@ -5317,7 +5317,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
-      if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
+      if (go.gatherE8 && !goE8) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
 #if LF_GT3_TIN8
       if (goE8 && useW1h && !biased && gtTinEdgeOn(n) && FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
           FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8) {
@@ -5460,7 +5460,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
-      if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
+      if (go.gatherE8 && !goE8) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
 #if LF_GT3_TIN8
       if (goE8 && useW1h && !biased && FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
           FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8) {
@@ -5569,6 +5569,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 }
 #endif
 
+#ifndef LF_GG_E8_F32
+#define LF_GG_E8_F32 0
+#endif
+inline bool ggE8F32On() {
+  return (LF_GG_E8_F32 != 0) && (LF_VSMOOTH_V8T >= 2);
+}
 #include "goutggin90.cuh"
 
 #if !defined(LF_GOUT90_TU)
@@ -5582,7 +5588,8 @@ inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
 }
 inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
   static const bool on = true;
-  if (!on || !lfmath::allowApprox() || !hopperKernels() || !fp8TriHopper()) return false;
+  const bool e8f32 = ggE8F32On() && !hasOb && !hasQb;
+  if (!on || !(lfmath::allowApprox() || e8f32) || !hopperKernels() || !fp8TriHopper()) return false;
   if (((hasOb || hasQb) && !gridbias90::enabled()) || n < 64 || n < h90Min()) return false;
   if (fl90::pv8Level() < 6 || !fl90::pv8tWillConsume(n, 4, 32)) return false;
   static const int fl8_1f = 1;
@@ -5604,7 +5611,7 @@ inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
     static const int ggQkvE8Env = 1;
     const bool ggHacc = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
     const bool wantQkvE8 = ggQkvE8Env > 0 && (ggQkvE8Env >= 2 || n >= 384);
-    return ggOn && k8on && q8on && FUSE_GIN.qs > 0.f && ggSm && ggFoldEnv && ggHacc && (ggE8Env != 0) && wantQkvE8;
+    return ggOn && k8on && q8on && FUSE_GIN.qs > 0.f && ggSm && ggFoldEnv && (ggHacc || (e8f32 && n >= 384)) && (ggE8Env != 0) && wantQkvE8;
   } else {
     if (!FUSE_TRANS.want) return false;
     static const bool enabled = true;

@@ -3747,7 +3747,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
-                                      fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
+                                      fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && (lfmath::allowApprox() || gout90::ggE8F32On()) &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
 #if LF_O16_BYTES
