@@ -1257,6 +1257,14 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
     }
   }
 }
+
+// Both OFold W6 switches take 0 (off), 1 (all eligible devices) or 2 (Ampere only).
+// Check the physical device here. The kernel probes still check the loaded image.
+inline bool useW6OnDevice(int mode) {
+  if (mode != 2) return mode != 0;
+  const int cc = ccOf();
+  return cc == 80 || cc == 86 || cc == 87;
+}
 }  // namespace ofo
 #include "ofold_flash80.cuh"
 namespace ofo {

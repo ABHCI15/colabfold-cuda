@@ -49,7 +49,7 @@
 #define LF_OFOLD_FLASH80_SPARSE_K 256
 #endif
 // Wave-6D opt-in switches (default OFF -> verbatim PR #921 baseline):
-//   LF_OFOLD_FLASH80_W6          : 0 (default), 1 (exact-safe: 64KB RR=2 shared-bias cp.async +
+//   LF_OFOLD_FLASH80_W6          : 0 off, 1 all eligible devices, 2 Ampere only (64KB RR=2 shared-bias cp.async +
 //                                  FP16 QK^T / exact FP32 PV + <=1-ULP ex2Deg3 DualPipe-Exp2 +
 //                                  V2W6K<48> + HaccW6K<48> + 24KB localAtomW6K + BG=16 Sparse32K)
 //   LF_OFOLD_FLASH80_W6_CERT     : 0 (default), 1 (--approx/HACC ONLY: QK-certified __hgeu2
@@ -6752,7 +6752,7 @@ inline bool readyV2() {
   }
   bool ok = (a.ptxVersion >= 80);
 #if LF_OFOLD_FLASH80_W6
-  if (ok) {
+  if (ok && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
     cudaFuncAttributes aw{}, aw2{};
 #if LF_OFOLD_FLASH80_HACC
     err = cudaFuncGetAttributes(&aw, localAtomFlash80W6K<true, true>);
@@ -6764,8 +6764,9 @@ inline bool readyV2() {
     if (err != cudaSuccess || err2 != cudaSuccess) { cudaGetLastError(); ok = false; }
     else ok = (aw.ptxVersion >= 80 && aw2.ptxVersion >= 80);
   }
-#elif LF_OFOLD_FLASH80_V4
-  if (ok) {
+#endif
+#if LF_OFOLD_FLASH80_V4
+  if (ok && !ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
     cudaFuncAttributes a4{};
 #if LF_OFOLD_FLASH80_HACC
     err = cudaFuncGetAttributes(&a4, localAtomFlash80K<true, true>);
@@ -6778,7 +6779,7 @@ inline bool readyV2() {
 #endif
   state = ok ? 1 : 0;
 #if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
-  if (state == 1) (void)readyW6RR2();
+  if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
 #endif
 #if LF_OFOLD_FLASH80_SPARSE
   if (state == 1) (void)readySparse();
@@ -6810,83 +6811,85 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   if (p.D == 32) {
 #if LF_OFOLD_FLASH80_W6
-    auto makeGridRR2 = [&]() -> dim3 {
-      const unsigned nq = (unsigned)((p.Lq + 127) / 128);
-      const unsigned numRP = (unsigned)((p.B + 1) / 2);
-      return dim3(nq * numRP, (unsigned)p.H, 1u);
-    };
-    const bool rr2Ok = (LF_OFOLD_FLASH80_W6_RR2 != 0 && p.bP == 1 && p.B >= 16 && p.ldk == p.ldv &&
-                        (size_t)p.B * (size_t)p.Lk * (size_t)p.ldk <= 0x7fffffffu &&
-                        (size_t)p.H * (size_t)p.bH <= 0x7fffffffu &&
-                        (!HAS_MASK || (size_t)p.mP * (size_t)p.mB <= 0x7fffffffu) &&
-                        readyW6RR2());
+    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
+      auto makeGridRR2 = [&]() -> dim3 {
+        const unsigned nq = (unsigned)((p.Lq + 127) / 128);
+        const unsigned numRP = (unsigned)((p.B + 1) / 2);
+        return dim3(nq * numRP, (unsigned)p.H, 1u);
+      };
+      const bool rr2Ok = (LF_OFOLD_FLASH80_W6_RR2 != 0 && p.bP == 1 && p.B >= 16 && p.ldk == p.ldv &&
+                          (size_t)p.B * (size_t)p.Lk * (size_t)p.ldk <= 0x7fffffffu &&
+                          (size_t)p.H * (size_t)p.bH <= 0x7fffffffu &&
+                          (!HAS_MASK || (size_t)p.mP * (size_t)p.mB <= 0x7fffffffu) &&
+                          readyW6RR2());
 #if LF_OFOLD_FLASH80_HACC
 #if LF_OFOLD_FLASH80_W6_CERT == 1
-    if (rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256 && p.Lk <= 65408) {
-      const int nq = (p.Lq + 127) / 128;
-      uint16_t* seedBuf = ofo::tmp<uint16_t>((size_t)p.H * (size_t)nq * 2u);
-      dim3 sGrid((unsigned)nq, (unsigned)p.H, 1u);
-      ofoldCertBiasSeedK<<<sGrid, 256, 0, STREAM>>>(p.biasH, p.bH, p.bQ, seedBuf, p.Lq, p.Lk, p.H);
-      ofoldFlash80HaccRR2K<HAS_MASK, LF_OFOLD_FLASH80_W6_CERT_TAU><<<makeGridRR2(), 256, 65536, STREAM>>>(p, seedBuf);
-      ofo::fr(seedBuf);
-      return;
-    }
-    if (!rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
-      const size_t n8c = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
-      if (n8c >= 320) {
-        ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+      if (rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256 && p.Lk <= 65408) {
+        const int nq = (p.Lq + 127) / 128;
+        uint16_t* seedBuf = ofo::tmp<uint16_t>((size_t)p.H * (size_t)nq * 2u);
+        dim3 sGrid((unsigned)nq, (unsigned)p.H, 1u);
+        ofoldCertBiasSeedK<<<sGrid, 256, 0, STREAM>>>(p.biasH, p.bH, p.bQ, seedBuf, p.Lq, p.Lk, p.H);
+        ofoldFlash80HaccRR2K<HAS_MASK, LF_OFOLD_FLASH80_W6_CERT_TAU><<<makeGridRR2(), 256, 65536, STREAM>>>(p, seedBuf);
+        ofo::fr(seedBuf);
         return;
       }
-    }
+      if (!rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
+        const size_t n8c = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
+        if (n8c >= 320) {
+          ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+          return;
+        }
+      }
 #endif
 #if LF_OFOLD_FLASH80_SPARSE
-    if (tryLaunchSparse32<HAS_MASK>(p)) return;
+      if (tryLaunchSparse32<HAS_MASK>(p)) return;
 #endif
 #if LF_OFOLD_FLASH80_W6_CERT >= 2
-    if (rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256 && p.Lk <= 65408) {
-      const int nq = (p.Lq + 127) / 128;
-      uint16_t* seedBuf = ofo::tmp<uint16_t>((size_t)p.H * (size_t)nq * 2u);
-      dim3 sGrid((unsigned)nq, (unsigned)p.H, 1u);
-      ofoldCertBiasSeedK<<<sGrid, 256, 0, STREAM>>>(p.biasH, p.bH, p.bQ, seedBuf, p.Lq, p.Lk, p.H);
-      ofoldFlash80HaccRR2K<HAS_MASK, LF_OFOLD_FLASH80_W6_CERT_TAU><<<makeGridRR2(), 256, 65536, STREAM>>>(p, seedBuf);
-      ofo::fr(seedBuf);
-      return;
-    }
-    if (!rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
-      const size_t n8c = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
-      if (n8c >= 320) {
-        ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+      if (rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256 && p.Lk <= 65408) {
+        const int nq = (p.Lq + 127) / 128;
+        uint16_t* seedBuf = ofo::tmp<uint16_t>((size_t)p.H * (size_t)nq * 2u);
+        dim3 sGrid((unsigned)nq, (unsigned)p.H, 1u);
+        ofoldCertBiasSeedK<<<sGrid, 256, 0, STREAM>>>(p.biasH, p.bH, p.bQ, seedBuf, p.Lq, p.Lk, p.H);
+        ofoldFlash80HaccRR2K<HAS_MASK, LF_OFOLD_FLASH80_W6_CERT_TAU><<<makeGridRR2(), 256, 65536, STREAM>>>(p, seedBuf);
+        ofo::fr(seedBuf);
         return;
       }
-    }
+      if (!rr2Ok && p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
+        const size_t n8c = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
+        if (n8c >= 320) {
+          ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+          return;
+        }
+      }
 #endif
-    if (rr2Ok) {
-      ofoldFlash80HaccRR2K<HAS_MASK, 0><<<makeGridRR2(), 256, 65536, STREAM>>>(p, nullptr);
-      return;
-    }
-    {
-      const size_t n8w = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
-      if (n8w >= 320) {
-        ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, 0, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+      if (rr2Ok) {
+        ofoldFlash80HaccRR2K<HAS_MASK, 0><<<makeGridRR2(), 256, 65536, STREAM>>>(p, nullptr);
         return;
       }
-    }
+      {
+        const size_t n8w = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
+        if (n8w >= 320) {
+          ofoldFlash80HaccW6K<32, 4, 2, 64, 3, HAS_MASK, false, 0, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+          return;
+        }
+      }
 #else  // Exact 16-bit W6 D=32
-    if (rr2Ok) {
-      ofoldFlash80V2RR2K<HAS_MASK><<<makeGridRR2(), 256, 65536, STREAM>>>(p);
+      if (rr2Ok) {
+        ofoldFlash80V2RR2K<HAS_MASK><<<makeGridRR2(), 256, 65536, STREAM>>>(p);
+        return;
+      }
+      const size_t n8W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
+      const size_t n4W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
+      if (n8W6 >= 320) {
+        ofoldFlash80V2W6K<32, 4, 2, 64, 3, HAS_MASK, false, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
+      } else if (n4W6 >= 320) {
+        ofoldFlash80V2W6K<32, 4, 1, 64, 3, HAS_MASK, false, 4><<<makeGrid(64), 128, 0, STREAM>>>(p);
+      } else {
+        ofoldFlash80V2W6K<32, 2, 1, 64, 2, HAS_MASK, false, 6><<<makeGrid(32), 64, 0, STREAM>>>(p);
+      }
       return;
-    }
-    const size_t n8W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
-    const size_t n4W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
-    if (n8W6 >= 320) {
-      ofoldFlash80V2W6K<32, 4, 2, 64, 3, HAS_MASK, false, 4><<<makeGrid(128), 128, 0, STREAM>>>(p);
-    } else if (n4W6 >= 320) {
-      ofoldFlash80V2W6K<32, 4, 1, 64, 3, HAS_MASK, false, 4><<<makeGrid(64), 128, 0, STREAM>>>(p);
-    } else {
-      ofoldFlash80V2W6K<32, 2, 1, 64, 2, HAS_MASK, false, 6><<<makeGrid(32), 64, 0, STREAM>>>(p);
-    }
-    return;
 #endif
+    }
 #endif  // LF_OFOLD_FLASH80_W6
 #if LF_OFOLD_FLASH80_SPARSE
     if (tryLaunchSparse32<HAS_MASK>(p)) return;
@@ -6910,53 +6913,57 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   } else if (p.D == 48) {
 #if LF_OFOLD_FLASH80_W6
-    if (p.Lq <= 16) {
+    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
+      if (p.Lq <= 16) {
 #if LF_OFOLD_FLASH80_HACC
-      ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
+        ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
 #else
-      ofoldFlash80V2W6K<48, 1, 1, 32, 3, HAS_MASK, false, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
+        ofoldFlash80V2W6K<48, 1, 1, 32, 3, HAS_MASK, false, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
 #endif
-    } else {
-      const size_t n8 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
-      const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
-      const size_t n2 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 31) / 32);
+      } else {
+        const size_t n8 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
+        const size_t n4 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
+        const size_t n2 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 31) / 32);
 #if LF_OFOLD_FLASH80_HACC
 #if LF_OFOLD_FLASH80_W6_CERT > 0
-      if (p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
+        if (p.Lk >= LF_OFOLD_FLASH80_W6_CERT_MIN_N && p.Lk >= 256) {
+          if (n8 >= 310) {
+            ofoldFlash80HaccW6K<48, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
+          } else if (n4 >= 310) {
+            ofoldFlash80HaccW6K<48, 2, 2, 64, 2, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 6><<<makeGrid(64), 64, 0, STREAM>>>(p);
+          } else if (n2 >= 290) {
+            ofoldFlash80HaccW6K<48, 2, 1, 64, 2, HAS_MASK, true, LF_OFOLD_FLASH80_W6_CERT_TAU, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
+          } else {
+            ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
+          }
+          return;
+        }
+#endif
         if (n8 >= 310) {
-          ofoldFlash80HaccW6K<48, 4, 2, 64, 3, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
+          ofoldFlash80HaccW6K<48, 4, 2, 64, 3, HAS_MASK, false, 0, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
         } else if (n4 >= 310) {
-          ofoldFlash80HaccW6K<48, 2, 2, 64, 2, HAS_MASK, false, LF_OFOLD_FLASH80_W6_CERT_TAU, 6><<<makeGrid(64), 64, 0, STREAM>>>(p);
+          ofoldFlash80HaccW6K<48, 2, 2, 64, 2, HAS_MASK, false, 0, 6><<<makeGrid(64), 64, 0, STREAM>>>(p);
         } else if (n2 >= 290) {
-          ofoldFlash80HaccW6K<48, 2, 1, 64, 2, HAS_MASK, true, LF_OFOLD_FLASH80_W6_CERT_TAU, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
+          ofoldFlash80HaccW6K<48, 2, 1, 64, 2, HAS_MASK, true, 0, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
         } else {
           ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
         }
-        return;
-      }
-#endif
-      if (n8 >= 310) {
-        ofoldFlash80HaccW6K<48, 4, 2, 64, 3, HAS_MASK, false, 0, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
-      } else if (n4 >= 310) {
-        ofoldFlash80HaccW6K<48, 2, 2, 64, 2, HAS_MASK, false, 0, 6><<<makeGrid(64), 64, 0, STREAM>>>(p);
-      } else if (n2 >= 290) {
-        ofoldFlash80HaccW6K<48, 2, 1, 64, 2, HAS_MASK, true, 0, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
-      } else {
-        ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
-      }
 #else  // Exact 16-bit W6 D=48
-      if (n8 >= 310) {
-        ofoldFlash80V2W6K<48, 4, 2, 64, 3, HAS_MASK, false, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
-      } else if (n4 >= 310) {
-        ofoldFlash80V2W6K<48, 4, 1, 64, 3, HAS_MASK, false, 4><<<makeGrid(64), 128, 0, STREAM>>>(p);
-      } else if (n2 >= 290) {
-        ofoldFlash80V2W6K<48, 2, 1, 64, 2, HAS_MASK, true, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
-      } else {
-        ofoldFlash80V2W6K<48, 1, 1, 32, 3, HAS_MASK, false, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
-      }
+        if (n8 >= 310) {
+          ofoldFlash80V2W6K<48, 4, 2, 64, 3, HAS_MASK, false, 3><<<makeGrid(128), 128, 0, STREAM>>>(p);
+        } else if (n4 >= 310) {
+          ofoldFlash80V2W6K<48, 4, 1, 64, 3, HAS_MASK, false, 4><<<makeGrid(64), 128, 0, STREAM>>>(p);
+        } else if (n2 >= 290) {
+          ofoldFlash80V2W6K<48, 2, 1, 64, 2, HAS_MASK, true, 5><<<makeGrid(32), 64, 0, STREAM>>>(p);
+        } else {
+          ofoldFlash80V2W6K<48, 1, 1, 32, 3, HAS_MASK, false, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
+        }
 #endif
+      }
+      return;
     }
-#elif LF_OFOLD_FLASH80_V4 && LF_OFOLD_FLASH80_HACC
+#endif
+#if LF_OFOLD_FLASH80_V4 && LF_OFOLD_FLASH80_HACC
     if (p.Lq <= 16) {
       ofoldFlash80HaccK<48, 1, 1, 32, 3, HAS_MASK, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
     } else {
@@ -7006,7 +7013,7 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   } else {  // D == 64 (localAtomAttention: Lq=32, Lk=128)
 #if LF_OFOLD_FLASH80_W6
-    if (p.Lq <= 32 && p.Lk <= 128) {
+    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) && p.Lq <= 32 && p.Lk <= 128) {
       const bool sampleSwiz = (p.bP > 0 && p.B > p.bP && (p.B % p.bP) == 0);
       const int nw = sampleSwiz ? p.bP : p.B;
       const int ns = sampleSwiz ? (p.B / p.bP) : 1;
@@ -7018,7 +7025,8 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
       return;
     }
-#elif LF_OFOLD_FLASH80_V4
+#endif
+#if LF_OFOLD_FLASH80_V4
     if (p.Lq <= 32 && p.Lk <= 128) {
       const bool sampleSwiz = (p.bP > 0 && p.B > p.bP && (p.B % p.bP) == 0);
       const int nw = sampleSwiz ? p.bP : p.B;

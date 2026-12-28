@@ -26,6 +26,7 @@
 #ifndef LF_OFOLD_MOE80_I8_V2
 #define LF_OFOLD_MOE80_I8_V2 0
 #endif
+// 0 off, 1 all eligible devices, 2 Ampere only. Independent of LF_OFOLD_FLASH80_W6.
 #ifndef LF_OFOLD_MOE80_W6
 #define LF_OFOLD_MOE80_W6 0
 #endif
@@ -5139,7 +5140,7 @@ inline bool ready80() {
       probeKernel80(groupedDown80V2K<32, 64, 3>) &&
       probeKernel80(groupedDown80V2K<16, 64, 3>)
 #endif
-#if LF_OFOLD_MOE80_I8_ANY
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1
       && probeKernel80(routeAndPrep80K<32, true>) &&
       probeKernel80(routeAndPrep80K<16, true>) &&
       probeKernel80(packMoeWeightI8K) &&
@@ -5231,14 +5232,12 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8V2K<16, 64, 3, 32, true, false>)
 #endif
 #if LF_OFOLD_MOE80_W6
-      && probeKernel80(routeAndPrep80W6K<32, true>) &&
+      && (!useW6OnDevice(LF_OFOLD_MOE80_W6) || (
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1
+      probeKernel80(routeAndPrep80W6K<32, true>) &&
       probeKernel80(routeAndPrep80W6K<16, true>) &&
-      probeKernel80(routeAndPrep80W6K<32, false>) &&
-      probeKernel80(routeAndPrep80W6K<16, false>) &&
       probeKernel80(combine80H16W6K<16>) &&
       probeKernel80(combine80H16W6K<32>) &&
-      probeKernel80(combine80S16W6K<16, 64>) &&
-      probeKernel80(combine80S16W6K<32, 64>) &&
       probeKernel80(groupedUp80I8W6K<128, 64, 3, false>, 49152) &&
       probeKernel80(groupedUp80I8W6K<64, 64, 3, false>) &&
       probeKernel80(groupedUp80I8W6K<32, 64, 3, false>) &&
@@ -5270,6 +5269,11 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8W6K<32, 128, 3, 32, true, false, false>) &&
       probeKernel80(groupedDown80I8W6K<32, 64, 3, 32, true, false, false>) &&
       probeKernel80(groupedDown80I8W6K<16, 64, 3, 32, true, false, false>) &&
+#endif
+      probeKernel80(routeAndPrep80W6K<32, false>) &&
+      probeKernel80(routeAndPrep80W6K<16, false>) &&
+      probeKernel80(combine80S16W6K<16, 64>) &&
+      probeKernel80(combine80S16W6K<32, 64>) &&
       probeKernel80(groupedUp80F16W6K<128, 64, 3, false>, 49152) &&
       probeKernel80(groupedUp80F16W6K<64, 64, 3, false>) &&
       probeKernel80(groupedUp80F16W6K<32, 64, 3, false>) &&
@@ -5286,7 +5290,7 @@ inline bool ready80() {
       probeKernel80(groupedDown80F16S16W6K<32, 128, 3, true>) &&
       probeKernel80(groupedDown80F16S16W6K<64, 64, 3, true>) &&
       probeKernel80(groupedDown80F16S16W6K<32, 64, 3, true>) &&
-      probeKernel80(groupedDown80F16S16W6K<16, 64, 3, true>)
+      probeKernel80(groupedDown80F16S16W6K<16, 64, 3, true>)))
 #endif
       ;
   if (!ok) {
@@ -6521,12 +6525,14 @@ inline bool moeSwiglu80F16W6(const L& ff, const float* x, float* out, size_t P, 
 inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
 #if LF_OFOLD_MOE80_W6
-  const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
+  if (useW6OnDevice(LF_OFOLD_MOE80_W6)) {
+    const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
 #if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
-  if (!EXACT && !fusedSmallW6 && moeSwiglu80I8W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+    if (!EXACT && !fusedSmallW6 && moeSwiglu80I8W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
-  return moeSwiglu80F16W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
-#else
+    return moeSwiglu80F16W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
+  }
+#endif
 #if LF_OFOLD_MOE80_I8_V2
   const bool fusedSmallI8V2 = (C == 64 && (Hd == 16 || Hd == 32));
   if (!EXACT && !fusedSmallI8V2 && moeSwiglu80I8V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
@@ -6534,7 +6540,7 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
   const bool fusedSmallI8 = (C == 64 && (Hd == 16 || Hd == 32));
   if (!EXACT && !fusedSmallI8 && moeSwiglu80I8(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
-#if LF_OFOLD_MOE80_V3_ANY
+#if LF_OFOLD_MOE80_V3 || LF_OFOLD_MOE80_I8_V2
   return moeSwiglu80V3(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
 #elif LF_OFOLD_MOE80_V2 || LF_OFOLD_MOE80_I8
   return moeSwiglu80V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
@@ -6666,7 +6672,6 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
   fr(iBuf); fr(fBuf); fr(hBuf);
   return true;
 #endif
-#endif  // LF_OFOLD_MOE80_W6
 }
 
 }  // namespace moe80
