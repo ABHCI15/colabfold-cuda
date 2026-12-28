@@ -560,6 +560,7 @@ triInTc2F8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CU
             *reinterpret_cast<uint4*>(b8 + off) = *reinterpret_cast<const uint4*>(sb8 + ch * 144 + jblk);
           }
         }
+        // AB2: c+1's epiSync fences c's reads before c+2 overwrites slot c&1; T2's epiSync fences tile k->k+1.
         if constexpr (!LF_TC5_TRIIN_AB2) epiSync();
       }
       wait(0, u0);
