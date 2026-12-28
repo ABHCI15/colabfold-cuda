@@ -1971,8 +1971,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
               r2 = bytes16::roundKV16x2<LF_VTRIM16>(r2); r3 = bytes16::roundKV16x2<LF_VTRIM16>(r3);
             }
             if constexpr (LF_QTRIM16 > 0) if (blk == 0) {
-              r0 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r0); r1 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r1);
-              r2 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r2); r3 = bytes16::roundKV16x2<LF_QTRIM16 > 0 ? LF_QTRIM16 : 1>(r3);
+              r0 = bytes16::roundKV16x2<LF_QTRIM16>(r0); r1 = bytes16::roundKV16x2<LF_QTRIM16>(r1);
+              r2 = bytes16::roundKV16x2<LF_QTRIM16>(r2); r3 = bytes16::roundKV16x2<LF_QTRIM16>(r3);
             }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"

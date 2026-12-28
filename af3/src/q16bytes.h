@@ -19,7 +19,9 @@ inline bool MODEL = false;      // (the loaded model stores these as bytes: all 
 // unchanged if its rounded magnitude would reach infinity, including 0x7bff.
 template <int Drop>
 __device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
-  static_assert(Drop >= 1 && Drop <= 8);
+  static_assert(Drop >= 0 && Drop <= 8);
+  if constexpr (Drop == 0) return u;
+  else {
   constexpr uint32_t one = 0x00010001u, sign = 0x80008000u;
   constexpr uint32_t bias = ((1u << (Drop - 1)) - 1u) * one;
   constexpr uint32_t mask = ~(((1u << Drop) - 1u) * one);
@@ -28,6 +30,7 @@ __device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
   const uint32_t ok = ~(r + 0x04000400u) & sign;
   const uint32_t change = ok - (ok >> 15);  // 0x7fff for a finite result, 0 otherwise
   return (u & ~change) | (r & change & mask);
+  }
 }
 }  // namespace bytes16
 
