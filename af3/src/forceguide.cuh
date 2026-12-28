@@ -150,19 +150,12 @@ constexpr int CHIRAL_INTERVAL = 1;
 
 struct Chirals { std::vector<int> q; std::vector<float> sign; bool any = false; double buffer = CHIRAL_BUFFER_BOLTZ2; };
 
-// Boltz runs the chirality term only under its `physical_guidance_update` steering argument, and
-// unlike `force` no job flag selects it: left always on, a build would steer every fold that has a
-// stereocentre in it. AF3_PHYSICAL_GUIDANCE=1 is that switch, off unless asked for.
-inline bool physicalGuidanceAsked() {
-  static const bool on = [] {
-    const char* v = getenv("AF3_PHYSICAL_GUIDANCE");
-    return v && *v && !(v[0] == '0' && v[1] == 0);
-  }();
-  return on;
-}
-inline bool chiralActive() {
-  return physicalGuidanceAsked() && M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4;
-}
+// Boltz runs every one of these under its `physical_guidance_update` steering argument, and
+// --physical-guidance is that argument here. The featuriser exports a guidance table only when the
+// fold asks (af3_export.h), so there is nothing to gate on this side: a job that did not ask
+// carries no table, and a job that did carries its own. That is also what keeps an asked job and an
+// unasked one byte-identical in a batch or on a server - no state of ours crosses between them.
+inline bool chiralActive() { return M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4; }
 
 inline const Chirals& chirals() {
   static const Chirals NONE;
