@@ -1046,6 +1046,19 @@ struct ConfDeferred {
   size_t tmOthersMeanOff = 0, tmOthersHasOff = 0;
 #endif
 #endif
+
+  // The caller has joined the previous reader of this slot. A failed grow
+  // in a server must leave neither its old pointer nor its old capacity.
+  void prepare(size_t need) {
+    if (cap < need) {
+      if (pin) CK(cudaFreeHost(pin));
+      pin = nullptr; cap = 0;
+      float* next = nullptr;
+      CK(cudaMallocHost(reinterpret_cast<void**>(&next), need * sizeof(float)));
+      pin = next; cap = need;
+    }
+    if (!ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+  }
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
@@ -1567,6 +1580,11 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   if (hf3) hf3ConfidencePlddt(out, single, hf3Enc, n, Cs);
   else confidencePlddt(out, single, n, Cs, headNorm);
+  // When the heads borrowed the next sample's block scratch, return their
+  // large buffers on both deferred exits too. Only the tight path synchronizes.
+  auto releaseTight = [&] {
+    if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
+  };
   if (CONF_DEFER) {
     ConfDeferred& d = *CONF_DEFER;
     const size_t pd = (size_t)n * std::min(dense, 24);
@@ -1592,8 +1610,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
         need = tmOHasOff + ((size_t)n * 2 + 3) / 4;
       }
 #endif
-      if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
-      if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+      d.prepare(need);
       CK(cudaMemcpyAsync(d.pin, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
       CK(cudaMemcpyAsync(d.pin + pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
       if (needPde) CK(cudaMemcpyAsync(d.pin + 2 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
@@ -1611,6 +1628,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = tmSeqMask; d.hasPde = needPde;
       d.gpuTm = true; d.tmMeanOff = tmMeanOff; d.tmHasOff = tmHasOff;
       d.seqBuf.clear(); d.hostSeq = nullptr;
+      releaseTight();
       return out;
     }
     d.gpuTm = false;
@@ -1620,8 +1638,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #endif
     const size_t nMat = needPde ? 4 : 3;
     const size_t need = nMat * pairs + pd;
-    if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
-    if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+    d.prepare(need);
     CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaMemcpyAsync(d.pin + pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaMemcpyAsync(d.pin + 2 * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
@@ -1630,6 +1647,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     CK(cudaEventRecord(d.ev, STREAM));
     d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde;
     d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
+    releaseTight();
     return out;
   }
 #if LF_CONF_TM_GPU
@@ -1683,7 +1701,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       out.ptmRna = any ? std::max(out.ptmRna, tot / cnt) : tot / cnt; any = true;
     }
   }
-  if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
+  releaseTight();
   return out;
 }
 
