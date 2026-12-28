@@ -6376,7 +6376,7 @@ inline bool moeSwiglu80F16W6(const L& ff, const float* x, float* out, size_t P, 
   float* yScale = wsel + nWsel;
   float* YbF = yScale;
   float* sg = YbF;
-  float* sv = sg + nSgv;
+  float* sv = fusedSmall ? sg + nSgv : nullptr;
 
   int16_t* YbS16 = fusedSmall ? nullptr : tmp<int16_t>(maxSlots * (size_t)C);
 
