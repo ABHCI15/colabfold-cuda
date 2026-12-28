@@ -44,7 +44,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
   uint64_t* sBar = reinterpret_cast<uint64_t*>(smem + 65536);
   float* sLse = reinterpret_cast<float*>(smem + 65536 + 64);          // [32] tile-level true-mass log2 LSE
   uint32_t* sMeta = reinterpret_cast<uint32_t*>(smem + 65536 + 256);  // [0]=badFlag, [1]=baseMask, [2]=rescueMask
-  float* sRowLse = reinterpret_cast<float*>(smem + 65536 + 512);      // [64][32] = 8,192 B per-query-row tile log2 LSE
+  // Different rows of one tile are read by different lanes of the same warp.
+  // Pad by one word so the 32 lanes address distinct banks in both directions.
+  constexpr int rowPitch = 33;
+  static_assert(512 + 64 * rowPitch * sizeof(float) <= 9216, "row LSE fits selector scratch");
+  float* sRowLse = reinterpret_cast<float*>(smem + 65536 + 512);
   if (tid == 0) {
     barInit(sBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -120,7 +124,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
           esum += __shfl_xor_sync(~0u, esum, 1);
           esum += __shfl_xor_sync(~0u, esum, 2);
           if (qValid && tig == 0) {
-            sRowLse[q_loc * 32 + kt] = (hasFin && esum > 0.f) ? (rmx + log2f(esum)) : -1e30f;
+            sRowLse[q_loc * rowPitch + kt] = (hasFin && esum > 0.f) ? (rmx + log2f(esum)) : -1e30f;
           }
         }
       } else {
@@ -145,7 +149,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
               if (!isnan(v) && !isinf(v)) esum += exp2f(v - rmx);
             }
           }
-          sRowLse[q_loc * 32 + kt] = (hasFin && esum > 0.f) ? (rmx + log2f(esum)) : -1e30f;
+          sRowLse[q_loc * rowPitch + kt] = (hasFin && esum > 0.f) ? (rmx + log2f(esum)) : -1e30f;
         }
       }
     }
@@ -157,12 +161,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
   // Tile-level true-mass log2 LSE (exact equivalent of log2(sum_{r,k} 2^{B[r,k]} / (qcnt * 64)))
   for (int kt = warp; kt < tiles; kt += 20) {
     float mxR = -1e30f;
-    for (int r = lane; r < qcnt; r += 32) mxR = fmaxf(mxR, sRowLse[r * 32 + kt]);
+    for (int r = lane; r < qcnt; r += 32) mxR = fmaxf(mxR, sRowLse[r * rowPitch + kt]);
     mxR = warpMax(mxR);
     float sumR = 0.f;
     if (mxR > -1e20f) {
       for (int r = lane; r < qcnt; r += 32) {
-        const float v = sRowLse[r * 32 + kt];
+        const float v = sRowLse[r * rowPitch + kt];
         if (v > -1e20f) sumR += exp2f(v - mxR);
       }
       sumR = warpSum(sumR);
@@ -201,7 +205,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
   if (baseM != fullM && rowTileFrac > 0.f && rowTileFrac < 1.f) {
     uint32_t myRescue = 0u;
     for (int r = warp; r < qcnt; r += 20) {
-      const float rl = (lane < tiles) ? sRowLse[r * 32 + lane] : -1e30f;
+      const float rl = (lane < tiles) ? sRowLse[r * rowPitch + lane] : -1e30f;
       const int badLane = (lane < tiles) && (isnan(rl) || isinf(rl));
       const float rowMax = warpMax(rl);
       const float w = (lane < tiles && rl > -1e20f && rowMax > -1e20f) ? exp2f(rl - rowMax) : 0.f;

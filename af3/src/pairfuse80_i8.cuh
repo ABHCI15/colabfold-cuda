@@ -3854,7 +3854,9 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
 #if LF_PAIRFUSE80_I8_TRANS_M128
   const unsigned gx128 = (unsigned)((n + 7) / 8), gy128 = (unsigned)((rowsChunk + 15) / 16);
   const int npTrans = (n + 7) & ~7;
-  if (ccOf() < 89 && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) && m128PairWavesOk(npTrans)) {
+  // The transition can run on a short final row chunk even for a large square.
+  if (ccOf() < 89 && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
+      m128PairWavesOk(npTrans) && m128WavesOk((size_t)gx128 * gy128)) {
     const dim3 grid128(gx128, gy128, 1u);
 #if LF_PAIRFUSE80_I8_TRANS_HEADS
     if (hOut && hScale && hOffset && Wh) {
