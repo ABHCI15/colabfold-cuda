@@ -1,7 +1,7 @@
 // fg2r48l2_tu.cu - GeForce/Workstation Blackwell (sm_120 / sm_121, Ada sm_89-ready) 2-CTA/SM 42 KB
 // 48-wide token diffusion attention (uint8_t E4M3 x2 and half outputs; exact FP32 and 2x HMMA.F16 P*V).
 // Guarded strictly by #if LF_FG2R48_L2_SM12 (empty TU when 0) and device body guarded by sm_89/sm_120/sm_121
-// so multi-arch builds (sm_75,80,86,89,90a,100a,120,120a,121,121a) stay 100% clean with zero TMA and zero spills.
+// so multi-arch builds need no TMA. Opt-in Ada E8 trades some spills for a third resident CTA.
 #include "fg2r48l2.h"
 #if LF_FG2R48_L2_SM12
 #include <algorithm>
@@ -11,6 +11,12 @@
 namespace fg2r48l2 {
 static_assert(SMEM <= 49152 && (size_t)MINB * (SMEM + 1024) <= 101376, "2 CTAs/SM in 100 KB SMEM");
 static_assert((size_t)WARPS * 16 * 96 <= SMEM, "swizzled epilogue fits stages");
+
+// Non-packed E8 stores one byte per bias. The smaller stages need a matching register budget for three CTAs.
+constexpr size_t E8_STAGE = 2 * KV_BYTES + (size_t)BQ * BK;
+constexpr size_t E8_SMEM = 2 * E8_STAGE;
+static_assert(3 * (E8_SMEM + 1024) <= 101376, "3 E8 CTAs/SM in 100 KB SMEM");
+static_assert((size_t)WARPS * 16 * 96 <= E8_SMEM, "swizzled epilogue fits E8 stages");
 
 #if defined(__CUDA_ARCH__) && ((LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890) || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define FG2R48L2_DEV 1
@@ -107,7 +113,11 @@ template <class OT, bool A16, bool PACK = false, bool BIAS_E8 = false>
 #else
 template <class OT, bool A16, bool PACK = false>
 #endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__global__ void __launch_bounds__(WARPS * 32, (BIAS_E8 && !PACK ? 3 : MINB))
+#else
 __global__ void __launch_bounds__(WARPS * 32, MINB)
+#endif
 fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         int n, int heads, float scale, const float* qBias, size_t rowsTotal, unsigned* pvOvf) {
 #if FG2R48L2_DEV
@@ -139,7 +149,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const size_t Wd = (size_t)heads * D, W4 = 4 * Wd;
   const half* base = qkvg + rl * (size_t)n * W4 + (size_t)h * D;
   const int q0 = PACK ? (int)((at + warp - own * T2) * 32) - warp * 32 + (own < units ? 0 : 1 << 28) : (int)qt * BQ;
-  constexpr uint32_t ST = PACK ? (uint32_t)(4 * KV_BYTES) : (uint32_t)STAGE;
+  constexpr uint32_t ST = PACK ? (uint32_t)(4 * KV_BYTES) : (uint32_t)(BIAS_E8 ? E8_STAGE : STAGE);
   const uint32_t kvSlot = PACK && b != u0 ? (uint32_t)(2 * KV_BYTES) : 0u;
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
   const half* biasHead = BIAS_E8 ? nullptr : bias + (size_t)h * (size_t)n * (size_t)biasStride;
@@ -674,7 +684,7 @@ bool readyE8(int cc) {
   auto one = [&](auto* f) {
     cudaFuncAttributes a{};
     ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion == 89 &&
-         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)E8_SMEM) == cudaSuccess;
   };
   one(fg2r48K<uint8_t, false, false, true>); one(fg2r48K<uint8_t, true, false, true>);
   one(fg2r48K<half, false, false, true>); one(fg2r48K<half, true, false, true>);
@@ -696,11 +706,11 @@ static void launchImplE8(bool useA16, const half* qkvg, const uint8_t* biasE8, i
     const size_t r = std::min(per, rows - at);
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(r * (size_t)heads));
     if (useA16) {
-      fg2r48K<OT, true, false, true><<<grid, 32 * WARPS, SMEM, stream>>>(
+      fg2r48K<OT, true, false, true><<<grid, 32 * WARPS, E8_SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
           n, heads, scale, qBias, r, pvOvf);
     } else {
-      fg2r48K<OT, false, false, true><<<grid, 32 * WARPS, SMEM, stream>>>(
+      fg2r48K<OT, false, false, true><<<grid, 32 * WARPS, E8_SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
           n, heads, scale, qBias, r, pvOvf);
     }
