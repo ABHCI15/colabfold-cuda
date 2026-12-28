@@ -849,6 +849,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | Multi-GPU room checks | CODEX, from AKSHAY's and KITE's reports | several GPUs | Runs that cannot be split (Chai-1, OpenDDE, a served job, Mol-1's pair mixer) are refused before anything is allocated; the confidence head and a deep alignment ask for the room they use. |
 | #820 | rdk | RTX 40, L40S | #791's 8-bit form asks for CUDA 12.8, which its instruction needs. |
 | Atom tables | CODEX | every card but Hopper, `--approx` | Eight arrays an atom block that no kernel read are not built any more. |
+| `LF_PAIRFUSE80_F16_V2`, `LF_RF3_PAIRFUSE80` (**off**) | CUBE (CubeJerry, #830); review CODEX | A100, A30, A10G and other Ampere cards, pair width 128, `--no-fp8` (the second: both precisions) | 128-row tiles for the four 16-bit pair bridges, half the weight traffic; the second chains RoseTTAFold-3's grid rows past 724 tokens. The author's A100: trunk -0.5 to -3.3% (V2), RoseTTAFold-3 at 1,000 -2.0% (16-bit) / -4.3% (8-bit); outputs unchanged. Not timed here yet. Before switching the second on, limit it to RoseTTAFold-3 by name |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
