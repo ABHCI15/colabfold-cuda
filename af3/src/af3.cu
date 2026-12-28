@@ -726,7 +726,7 @@ static int foldMain(int argc, char** argv) {
     pairfuse80_i8::SM89_MODEL_ON = m == "openbind0";   // (Boltz-2 and RoseTTAFold3 missed theirs by under half a point: FASTER.md, #726)
     pairfuse80_i8::warm();      // (prime ptxReady & smemAttr outside any capture: cold process and graph capture see identical state)
 #ifndef LF_PV8T_OB0
-#define LF_PV8T_OB0 1      // 0: OpenBind-0's pair attention keeps its values in FP16 from 577 tokens too, as AlphaFold 2's monomer models do
+#define LF_PV8T_OB0 1      // 0: OpenBind-0's pair attention keeps its values in FP16 from 385 tokens too, as AlphaFold 2's monomer models do
 #endif
     fl90::PV8T_REFUSED = !LF_PV8T_OB0 && m == "openbind0";
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
