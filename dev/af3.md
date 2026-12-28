@@ -120,10 +120,14 @@ is the model's own.
 
 ### Watching a fold
 
-`--frames=<dir>` writes each intermediate result while the fold runs - what the website draws live:
-`contacts-PP-of-NN.u8` after every trunk pass (an n x n byte map of contact probability x 255) and
-`frame-SSSS.pdb` for every diffusion step's prediction. Files land complete (written then renamed), so a viewer
-can poll the directory.
+`--frames=<dir>` writes `contacts-PP-of-NN.u8` after each trunk pass when the model supplies contact classes
+(an n × n byte map of contact probability × 255). For the first sample of the first seed, it schedules up to 25
+`frame-SSSS.pdb` predictions at regular intervals, always including the last step. Files are renamed into place
+once complete, so a viewer can poll the directory.
+
+A frame already shown cannot be withdrawn. This option skips kernels that rely on repeating a seed group after
+an overflow. On Hopper it also keeps the host in charge of the steps being recorded. The final coordinates can
+therefore differ from a run without `--frames`, even with the same seed.
 
 ### The CCD
 
@@ -2604,7 +2608,7 @@ From the README's Fold options, Precision, GPUs and memory, Diagnostics:
 | `--chai-second-order` | | chai-1's two denoiser calls a step (chai-lab's own sampler) |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: each diffusion step's denoised estimate has the listed atoms put at their target coordinates, the target first fitted rigidly onto the estimate's own atoms (so the motif keeps its shape and the fold chooses where it sits). Lines `<token> <atom> <x> <y> <z>`, a token 0-based or `-<asym id>` for a whole chain (a ligand's atoms by name), three at least. `--motif-until` stops it below that noise level, so the last steps are the model's own |
-| `--frames=<dir>` | | every intermediate result as it lands (below) |
+| `--frames=<dir>` | | stream contact maps and up to 25 structure predictions. See [Watching a fold](#watching-a-fold) for the effect on the final coordinates |
 | `--save-embeddings`, `--save-distogram` | | what AlphaFold 3's flags of the same names write (below) |
 
 #### Precision

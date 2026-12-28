@@ -1086,8 +1086,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
 #if LF_DIFF_QK16_WIN
   // C340 selects by the level a step ends at (before churn), not the noisy
-  // input tHat. Round the start forward to whole loop bodies even when
-  // frames, a short batch or limited memory make the host drive the steps.
+  // input tHat. Round the start forward to whole loop bodies even if the
+  // host drives the steps. Frames set PV_HACC_HOLD before the trunk and
+  // keep the window off for the whole job, including later samples.
   int qkFirst = steps + 1, qkAfter = steps + 1;
 #if CUDART_VERSION >= 12040
   if (dfOpt && diffqk::model && LF_QKV_ALLE8 && !LF_TOKW8 && !LF_QKV_HAD256 && !LF_QKV_X16 &&
@@ -1471,7 +1472,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   return order;
 }
 
-// --frames=DIR: each sampler step's prediction (the denoised positions, the picture the page draws) written to
+// --frames=DIR: selected sampler predictions (the denoised positions, the picture the page draws) written to
 // DIR/frame-NNNN.pdb WITHOUT the fold waiting for it. The compute stream only snapshots the positions into a
 // free slot of a small device ring (a device-to-device copy of a few hundred KB at most) and records an
 // event; a second stream - the copy engine - waits on that event and copies the slot to pinned host memory;

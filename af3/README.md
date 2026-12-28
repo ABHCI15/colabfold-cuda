@@ -219,7 +219,7 @@ than fetched. Folds are byte-identical either way.
 | `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, Protenix-v1, OpenDDE, OpenDDE-v2, HelixFold3, OFold, Helico and Nucleo 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
 | `--native-sampler` | | match the model's upstream diffusion sampler and per-pass MSA draw where unset: `--update=euler --schedule=karras --msa-draw=pass` (plus `--chai-second-order` for Chai-1). Combine with `--defaults` or `--af3-defaults` for full upstream reproducibility |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
-| `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)). A result already written cannot be taken back, so such a fold leaves out the kernels that may have to be run again: its structure is as good, but not the bytes of the same fold without `--frames` |
+| `--frames=<dir>` | | stream contact maps and up to 25 structure predictions. This can change the final coordinates (see [Output](#output)) |
 | `--save-plm-embeddings` | | save [per-residue ESM2 states for Chai-1](../plm/README.md#during-folding) for a single local job |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
 | `--affinity=<chain>` | | `boltz2`: that ligand chain's binding affinity, as genuine Boltz-2 2.2.1 predicts it. After the fold, a second pass folds the best sample cropped to the 256 tokens nearest the ligand (Boltz's `AffinityCropper`, featurised again in `cpp/featurise/boltz_affinity.h`: method "other", no templates, the whole alignment) at Boltz's affinity settings - 5 recycles, 200 steps, 3 samples - and Boltz-2's two affinity modules read its trunk and its best-ipTM sample. Takes a job or a sequence, one GPU, and a blob that carries the head (af3-any-model `e576f94a` on). On a resident server it is each job's flag (`cf-af3 --server=<dir> --affinity=<chain> ...`), not the server's; a featurised directory takes it when `af3-featurise` was given the same `--affinity=<chain>`, which records the input's flags in `affinity.args` for the second featurisation. In a `--batch`, give it on a line, or on the command for every line that names none (one target, many ligands). An mmCIF job takes it as a JSON job does. Not on several GPUs |
@@ -294,9 +294,14 @@ with ipTM 0 for one chain.
 Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone. Give that
 seed with `--seed` if the first run used it, and with `--seeds` otherwise: only `--seed` also draws the reference conformers.
 
-**Watching a fold.** `--frames=<dir>` writes each intermediate result while the fold runs: `contacts-PP-of-NN.u8`
-after every trunk pass (an n x n byte map of contact probability x 255) and `frame-SSSS.pdb` for every diffusion
-step's prediction. Files land complete (written, then renamed), so a viewer can poll the directory.
+**Watching a fold.** `--frames=<dir>` writes `contacts-PP-of-NN.u8` after each trunk pass when the model supplies contact classes
+(an n × n byte map of contact probability × 255). For the first sample of the first seed, it schedules up to 25
+`frame-SSSS.pdb` predictions at regular intervals, always including the last step. Files are renamed into place
+once complete, so a viewer can poll the directory.
+
+A frame already shown cannot be withdrawn. This option skips kernels that rely on repeating a seed group after
+an overflow. On Hopper it also keeps the host in charge of the steps being recorded. The final coordinates can
+therefore differ from a run without `--frames`, even with the same seed.
 
 ## Weights and licence
 
