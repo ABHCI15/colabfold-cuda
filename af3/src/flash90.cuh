@@ -1858,7 +1858,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
-                launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+#if LF_FL16_4X2_BS
+                if (!launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+#endif
+                  launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
               } else {
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
