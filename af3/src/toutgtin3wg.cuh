@@ -227,10 +227,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(tt3::lo(srcP[ks][0]), rA, mArA), fmaf(tt3::hi(srcP[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(tt3::lo(srcP[ks][1]), rB, mBrB), fmaf(tt3::hi(srcP[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(tt3::lo(srcP[ks][2]), rA, mArA), fmaf(tt3::hi(srcP[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(tt3::lo(srcP[ks][3]), rB, mBrB), fmaf(tt3::hi(srcP[ks][3]), rB, mBrB));
+            af[ks][0] = trim16::row<HACC>(packH(fmaf(tt3::lo(srcP[ks][0]), rA, trim16::off<HACC>(mArA)), fmaf(tt3::hi(srcP[ks][0]), rA, trim16::off<HACC>(mArA))));
+            af[ks][1] = trim16::row<HACC>(packH(fmaf(tt3::lo(srcP[ks][1]), rB, trim16::off<HACC>(mBrB)), fmaf(tt3::hi(srcP[ks][1]), rB, trim16::off<HACC>(mBrB))));
+            af[ks][2] = trim16::row<HACC>(packH(fmaf(tt3::lo(srcP[ks][2]), rA, trim16::off<HACC>(mArA)), fmaf(tt3::hi(srcP[ks][2]), rA, trim16::off<HACC>(mArA))));
+            af[ks][3] = trim16::row<HACC>(packH(fmaf(tt3::lo(srcP[ks][3]), rB, trim16::off<HACC>(mBrB)), fmaf(tt3::hi(srcP[ks][3]), rB, trim16::off<HACC>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -327,10 +327,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+            af[ks][0] = trim16::row<HACC>(packH(fmaf(bflo(af[ks][0]), rA, trim16::off<HACC>(mArA)), fmaf(bfhi(af[ks][0]), rA, trim16::off<HACC>(mArA))));
+            af[ks][1] = trim16::row<HACC>(packH(fmaf(bflo(af[ks][1]), rB, trim16::off<HACC>(mBrB)), fmaf(bfhi(af[ks][1]), rB, trim16::off<HACC>(mBrB))));
+            af[ks][2] = trim16::row<HACC>(packH(fmaf(bflo(af[ks][2]), rA, trim16::off<HACC>(mArA)), fmaf(bfhi(af[ks][2]), rA, trim16::off<HACC>(mArA))));
+            af[ks][3] = trim16::row<HACC>(packH(fmaf(bflo(af[ks][3]), rB, trim16::off<HACC>(mBrB)), fmaf(bfhi(af[ks][3]), rB, trim16::off<HACC>(mBrB))));
             fenceR4(af[ks]);
           }
         }
@@ -430,10 +430,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
       const float mArA = fmaf(-meanA, rA, 0.25f), mBrB = fmaf(-meanB, rB, 0.25f);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        pOrig[ks][0] = packH(fmaf(tt3::lo(pOrig[ks][0]), rA, mArA), fmaf(tt3::hi(pOrig[ks][0]), rA, mArA));
-        pOrig[ks][1] = packH(fmaf(tt3::lo(pOrig[ks][1]), rB, mBrB), fmaf(tt3::hi(pOrig[ks][1]), rB, mBrB));
-        pOrig[ks][2] = packH(fmaf(tt3::lo(pOrig[ks][2]), rA, mArA), fmaf(tt3::hi(pOrig[ks][2]), rA, mArA));
-        pOrig[ks][3] = packH(fmaf(tt3::lo(pOrig[ks][3]), rB, mBrB), fmaf(tt3::hi(pOrig[ks][3]), rB, mBrB));
+        pOrig[ks][0] = trim16::row<HACC>(packH(fmaf(tt3::lo(pOrig[ks][0]), rA, trim16::off<HACC>(mArA)), fmaf(tt3::hi(pOrig[ks][0]), rA, trim16::off<HACC>(mArA))));
+        pOrig[ks][1] = trim16::row<HACC>(packH(fmaf(tt3::lo(pOrig[ks][1]), rB, trim16::off<HACC>(mBrB)), fmaf(tt3::hi(pOrig[ks][1]), rB, trim16::off<HACC>(mBrB))));
+        pOrig[ks][2] = trim16::row<HACC>(packH(fmaf(tt3::lo(pOrig[ks][2]), rA, trim16::off<HACC>(mArA)), fmaf(tt3::hi(pOrig[ks][2]), rA, trim16::off<HACC>(mArA))));
+        pOrig[ks][3] = trim16::row<HACC>(packH(fmaf(tt3::lo(pOrig[ks][3]), rB, trim16::off<HACC>(mBrB)), fmaf(tt3::hi(pOrig[ks][3]), rB, trim16::off<HACC>(mBrB))));
         fenceR4(pOrig[ks]);
       }
 
@@ -449,19 +449,24 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+        constexpr bool PT = HACC && LF_PTRIM16;
+        constexpr float hs = PT ? 0.5f * trim16::PSC : 0.5f;
+        const uint32_t hmA = packH(hs * mA, hs * mA), hmB = packH(hs * mB, hs * mB);
         uint32_t pA[4], pB[4], nan = 0;   // (nan: a NaN is 0x7fff here and rounds to -0, the one value whose sign the rounding flips: put back below)
         auto maskBf = [&](uint32_t u) -> uint32_t {
-          if constexpr (HACC) {
+          if constexpr (PT) return trim16::plane(u);
+          else if constexpr (HACC) {
             if (p.bfMask == 0xffffffffu) return u;
             const uint32_t r = (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask; nan |= r ^ u; return r;
-          } else return u;                      // (the rounding and the f16 sums both come with --approx)
+          }
+          else return u;                      // (the rounding and the f16 sums both come with --approx)
         };
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
           uint32_t tv, r;
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
           asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hm));
-          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          if constexpr (HACC && LF_PTRIM16) r = trim16::gated(p2, tv);
+          else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
           const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
           return packB(f.x, f.y);
         };

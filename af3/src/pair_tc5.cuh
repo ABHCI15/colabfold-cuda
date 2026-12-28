@@ -32,12 +32,15 @@ __device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
   if ((r & 0x7c00u) == 0x7c00u) r = (uint16_t)(u & ~mask);
   return *reinterpret_cast<const half*>(&r);
 }
+#ifndef LF_TRUNK_WBITS16
+#define LF_TRUNK_WBITS16 6      // mantissa bits the trunk's 16-bit weights keep under --no-fp8 --approx (WARP: 2)
+#endif
 #ifndef LF_DROP_HOPPER_ONLY
 #define LF_DROP_HOPPER_ONLY 1
 #endif
 inline int f16WeightDropBits(int catBit) {
 #if defined(LF_AF3_MAIN_TU)
-  static const int wbits  = 6;
+  static const int wbits  = LF_TRUNK_WBITS16;
   static const int wbitsD = 5;
   static const int wmask  = 15;
   const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;

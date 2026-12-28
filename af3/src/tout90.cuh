@@ -7,6 +7,7 @@
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
 #include "tu_common.cuh"
+#include "trim16.h"
 #include "q16bytes.h"
 #if !defined(LF_TOUT90_TU)
 #include "gin90.cuh"
@@ -1265,10 +1266,10 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         } else {
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            af[ks][0] = packH(fmaf(bflo(raw[ks][0]), rA, mArA), fmaf(bfhi(raw[ks][0]), rA, mArA));
-            af[ks][1] = packH(fmaf(bflo(raw[ks][1]), rB, mBrB), fmaf(bfhi(raw[ks][1]), rB, mBrB));
-            af[ks][2] = packH(fmaf(bflo(raw[ks][2]), rA, mArA), fmaf(bfhi(raw[ks][2]), rA, mArA));
-            af[ks][3] = packH(fmaf(bflo(raw[ks][3]), rB, mBrB), fmaf(bfhi(raw[ks][3]), rB, mBrB));
+            af[ks][0] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(raw[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(raw[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+            af[ks][1] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(raw[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(raw[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
+            af[ks][2] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(raw[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(raw[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+            af[ks][3] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(raw[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(raw[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
           }
         }
       } else {
@@ -1390,10 +1391,10 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         } else {
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
-            fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-            fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-            fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-            fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+            fa[ks][0] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(fa[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(fa[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+            fa[ks][1] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(fa[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(fa[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
+            fa[ks][2] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(fa[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(fa[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+            fa[ks][3] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(fa[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(fa[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
           }
         }
       } else {
@@ -1632,10 +1633,10 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       const float mArA = fmaf(-mA, rA, 0.25f), mBrB = fmaf(-mB, rB, 0.25f);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        ax[ks][0] = packH(fmaf(bflo(ax[ks][0]), rA, mArA), fmaf(bfhi(ax[ks][0]), rA, mArA));
-        ax[ks][1] = packH(fmaf(bflo(ax[ks][1]), rB, mBrB), fmaf(bfhi(ax[ks][1]), rB, mBrB));
-        ax[ks][2] = packH(fmaf(bflo(ax[ks][2]), rA, mArA), fmaf(bfhi(ax[ks][2]), rA, mArA));
-        ax[ks][3] = packH(fmaf(bflo(ax[ks][3]), rB, mBrB), fmaf(bfhi(ax[ks][3]), rB, mBrB));
+        ax[ks][0] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(ax[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(ax[ks][0]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+        ax[ks][1] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(ax[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(ax[ks][1]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
+        ax[ks][2] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(ax[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA)), fmaf(bfhi(ax[ks][2]), rA, trim16::off<KV_RND && !K8 && !QKV_E8>(mArA))));
+        ax[ks][3] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(ax[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB)), fmaf(bfhi(ax[ks][3]), rB, trim16::off<KV_RND && !K8 && !QKV_E8>(mBrB))));
         fenceR4(ax[ks]);
       }
     } else {

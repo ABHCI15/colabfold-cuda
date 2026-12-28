@@ -6,6 +6,7 @@
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
 #include "tu_common.cuh"
+#include "trim16.h"
 #include "q16bytes.h"
 #include <cuda/annotated_ptr>
 #include "gridbias90.cuh"
@@ -4725,7 +4726,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       barWait(xFull + cw, it & 1);
       const uint32_t row = (uint32_t)(16 * wiw + (ln & 15));
       const uint32_t rsw = row & 7u, hi16 = (uint32_t)(ln >> 4), rb = uXw + row * 128u;
-      const __half2 hh = __float2half2_rn(0.5f);
+      const __half2 hh = __float2half2_rn(trim16::half<true>());
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const uint32_t ch = (uint32_t)(2 * (u & 3)) + hi16;
@@ -4741,10 +4742,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         const __half2 g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&accH[4 * u + 1]), h1);
         const __half2 g2 = __hfma2(h2, *reinterpret_cast<const __half2*>(&accH[4 * u + 2]), h2);
         const __half2 g3 = __hfma2(h3, *reinterpret_cast<const __half2*>(&accH[4 * u + 3]), h3);
-        af[u][0] = *reinterpret_cast<const uint32_t*>(&g0);
-        af[u][1] = *reinterpret_cast<const uint32_t*>(&g1);
-        af[u][2] = *reinterpret_cast<const uint32_t*>(&g2);
-        af[u][3] = *reinterpret_cast<const uint32_t*>(&g3);
+        af[u][0] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g0));
+        af[u][1] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g1));
+        af[u][2] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g2));
+        af[u][3] = trim16::cut5<true>(*reinterpret_cast<const uint32_t*>(&g3));
       }
     } else {
     barWait(xFull + cw, it & 1);
@@ -4831,8 +4832,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const float n0 = fmaf(-m0, i0, 0.25f), n1 = fmaf(-m1, i1, 0.25f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(bflo(x0[nb]), i0, n0), fmaf(bfhi(x0[nb]), i0, n0));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(bflo(x1[nb]), i1, n1), fmaf(bfhi(x1[nb]), i1, n1));
+        af[nb >> 1][(nb & 1) * 2]     = trim16::row<HACC_W2>(packH(fmaf(bflo(x0[nb]), i0, trim16::off<HACC_W2>(n0)), fmaf(bfhi(x0[nb]), i0, trim16::off<HACC_W2>(n0))));
+        af[nb >> 1][(nb & 1) * 2 + 1] = trim16::row<HACC_W2>(packH(fmaf(bflo(x1[nb]), i1, trim16::off<HACC_W2>(n1)), fmaf(bfhi(x1[nb]), i1, trim16::off<HACC_W2>(n1))));
       }
     }
 #pragma unroll

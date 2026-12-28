@@ -653,8 +653,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             go8[st][2 * hh]     |= e8x2(fmaf(bflo(x0[nb]), i0, mi0), fmaf(bfhi(x0[nb]), i0, mi0)) << sh;
             go8[st][2 * hh + 1] |= e8x2(fmaf(bflo(x1[nb]), i1, mi1), fmaf(bfhi(x1[nb]), i1, mi1)) << sh;
           } else {
-            af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(bflo(x0[nb]), i0, mi0), fmaf(bfhi(x0[nb]), i0, mi0));
-            af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(bflo(x1[nb]), i1, mi1), fmaf(bfhi(x1[nb]), i1, mi1));
+            af[nb >> 1][(nb & 1) * 2]     = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0)), fmaf(bfhi(x0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0))));
+            af[nb >> 1][(nb & 1) * 2 + 1] = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1)), fmaf(bfhi(x1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1))));
           }
         }
       } else {
@@ -1222,8 +1222,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int c = 8 * nb + 2 * q;
         uint32_t h0, h1;
         if constexpr (FOLD) {
-          h0 = packH(fmaf(bflo(p0[nb]), i0, mi0), fmaf(bfhi(p0[nb]), i0, mi0));
-          h1 = packH(fmaf(bflo(p1[nb]), i1, mi1), fmaf(bfhi(p1[nb]), i1, mi1));
+          h0 = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0)), fmaf(bfhi(p0[nb]), i0, trim16::off<KV_RND && !K8 && !QKV_E8>(mi0))));
+          h1 = trim16::row<KV_RND && !K8 && !QKV_E8>(packH(fmaf(bflo(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1)), fmaf(bfhi(p1[nb]), i1, trim16::off<KV_RND && !K8 && !QKV_E8>(mi1))));
         } else {
           const float2 gm = SM ? *reinterpret_cast<const float2*>(sGmQ + c) : __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
           const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
