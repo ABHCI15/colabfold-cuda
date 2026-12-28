@@ -209,7 +209,7 @@ struct Vdw {
   bool any = false;
 };
 
-inline bool vdwActive() { return M.has("batch.vdwRadius") && M.len("batch.vdwRadius") > 0; }
+inline bool vdwActive() { return LF_PHYS_GUIDE && M.has("batch.vdwRadius") && M.len("batch.vdwRadius") > 0; }
 
 inline const Vdw& vdw() {
   static const Vdw NONE;
@@ -272,7 +272,7 @@ inline const Vdw& vdw() {
 // PiecewiseStepFunction(thresholds=[0.4], values=[0.125, 0.0]): below the threshold, then above
 inline double vdwWeight(double t) { return t < 0.4 ? VDW_WEIGHT : 0.0; }
 
-inline bool stereoActive() { return M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
+inline bool stereoActive() { return LF_PHYS_GUIDE && M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
 
 inline const Stereos& stereos() {
   static const Stereos NONE;
@@ -310,7 +310,7 @@ inline const Stereos& stereos() {
 // fold asks (af3_export.h), so there is nothing to gate on this side: a job that did not ask
 // carries no table, and a job that did carries its own. That is also what keeps an asked job and an
 // unasked one byte-identical in a batch or on a server - no state of ours crosses between them.
-inline bool chiralActive() { return M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4; }
+inline bool chiralActive() { return LF_PHYS_GUIDE && M.has("batch.chiralIndex") && M.len("batch.chiralIndex") >= 4; }
 
 inline const Chirals& chirals() {
   static const Chirals NONE;
