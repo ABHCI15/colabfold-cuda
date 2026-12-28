@@ -1355,11 +1355,83 @@ routeAndPrep80K(const float* __restrict__ xp, const float* __restrict__ wRouter,
   if (tid < NE && sCounts[tid]) atomicAdd(&counts[tid], sCounts[tid]);
 }
 
+// Vectorized fixed-order combine (bit-exact with stock combineK):
+// out[p, :] = (out[p, :] + sum_{k=0..TOPK-1} wsel[p, k] * Y[posSlot[p, k], :]) * valid[p]
+// Requires C % 4 == 0 (always true when canDispatch80(C, Hd) since C % 64 == 0).
+// Uses 1 warp (32 lanes, float4 = 128 floats/iter) per position for C >= 128,
+// or 1 half-warp (16 lanes, float4 = 64 floats) per position for C == 64.
+template <int SUB_W>
+__global__ void __launch_bounds__(128, 4)
+combine80K(float* __restrict__ out, const float* __restrict__ Y,
+           const int* __restrict__ posSlot, const float* __restrict__ wsel,
+           const float* __restrict__ valid, size_t P, int C) {
+  static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
+  constexpr int POS_PER_CTA = 128 / SUB_W;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int sl = tid & (SUB_W - 1);
+  const int localPos = tid / SUB_W;
+  const size_t p = (size_t)blockIdx.x * (size_t)POS_PER_CTA + (size_t)localPos;
+  if (p >= P) return;
+
+  const int c4Max = C >> 2;
+  float4* outRow = reinterpret_cast<float4*>(out + p * (size_t)C);
+  if (valid && valid[p] == 0.f) {
+    const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int c4 = sl; c4 < c4Max; c4 += SUB_W) outRow[c4] = z;
+    return;
+  }
+
+  const unsigned mask = (SUB_W == 32) ? 0xffffffffu : (0xffffu << ((lane >> 4) * 16));
+  int sLane = -1;
+  float wLane = 0.f;
+  if (sl < TOPK) {
+    sLane = posSlot[p * (size_t)TOPK + (size_t)sl];
+    wLane = wsel[p * (size_t)TOPK + (size_t)sl];
+  }
+  int sArr[TOPK];
+  float wArr[TOPK];
+#pragma unroll
+  for (int k = 0; k < TOPK; ++k) {
+    sArr[k] = __shfl_sync(mask, sLane, k, SUB_W);
+    wArr[k] = __shfl_sync(mask, wLane, k, SUB_W);
+  }
+
+  const size_t stride4 = (size_t)c4Max;
+  const float4* y4 = reinterpret_cast<const float4*>(Y);
+  for (int c4 = sl; c4 < c4Max; c4 += SUB_W) {
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) {
+      const int s = sArr[k];
+      if (s >= 0) {
+        const float w = wArr[k];
+        const float4 yv = __ldg(y4 + (size_t)s * stride4 + (size_t)c4);
+        acc.x += w * yv.x;
+        acc.y += w * yv.y;
+        acc.z += w * yv.z;
+        acc.w += w * yv.w;
+      }
+    }
+    const float4 o = outRow[c4];
+    outRow[c4] = make_float4(o.x + acc.x, o.y + acc.y, o.z + acc.z, o.w + acc.w);
+  }
+}
+
+inline void launchCombine80(float* op, const float* Yb, const int* posSlot, const float* wsel,
+                            const float* vp, size_t np, int C) {
+  if (C == 64) {
+    combine80K<16><<<blocks(np, 8), 128, 0, STREAM>>>(op, Yb, posSlot, wsel, vp, np, C);
+  } else {
+    combine80K<32><<<blocks(np, 4), 128, 0, STREAM>>>(op, Yb, posSlot, wsel, vp, np, C);
+  }
+}
+
 // Fast 256-thread scan80V2K: warp-shuffle parallel prefix sum (no 64-step serial div loop) + coalesced tail-fill.
 __global__ void __launch_bounds__(256)
 scan80V2K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cursor,
           int* __restrict__ tileExpert, int* __restrict__ nTiles,
-          int* __restrict__ slotPos, float* __restrict__ slotWeight, int bmShift) {
+          int* __restrict__ slotPos, int bmShift) {
   __shared__ int off[NE + 1];
   __shared__ int cnt[NE];
   __shared__ int wSum[2];
@@ -1400,242 +1472,7 @@ scan80V2K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ 
   for (int t = t0 + sub; t < t1; t += 4) tileExpert[t] = e;
   for (int s = o0 + cnt[e] + sub; s < o1; s += 4) {
     slotPos[s] = -1;
-    slotWeight[s] = 0.f;
   }
-}
-
-// Block-aggregated slot assignment: 128 threads/CTA for high 108-SM wave fill, reduces global atomicAdd
-// contention on cursor[64] by up to 128x and stores slotWeight[s] directly alongside slotPos[s].
-__global__ void __launch_bounds__(128)
-assign80V2K(const int* __restrict__ sel, const float* __restrict__ wsel, const int* __restrict__ offset,
-          int* __restrict__ cursor, int* __restrict__ slotPos, float* __restrict__ slotWeight, uint32_t tot) {
-  __shared__ int sCnt[NE];
-  __shared__ int sBase[NE];
-  const int tid = threadIdx.x;
-  if (tid < NE) sCnt[tid] = 0;
-  __syncthreads();
-
-  const uint32_t t = (uint32_t)blockIdx.x * 128u + (uint32_t)tid;
-  int e = -1;
-  int loc = 0;
-  float w = 0.f;
-  if (t < tot) {
-    e = sel[t];
-    if (e >= 0) {
-      w = wsel[t];
-      loc = atomicAdd(&sCnt[e], 1);
-    }
-  }
-  __syncthreads();
-  if (tid < NE && sCnt[tid]) {
-    sBase[tid] = offset[tid] + atomicAdd(&cursor[tid], sCnt[tid]);
-  }
-  __syncthreads();
-  if (e >= 0) {
-    const int s = sBase[e] + loc;
-    slotPos[s] = (int)(t / (uint32_t)TOPK);
-    slotWeight[s] = w;
-  }
-}
-
-
-// Zero-Hb Fused Up+Gate+SiLU+Down+ScatterAdd for C=64, HD in {16, 32} (Template 64->16->64 & MSA Seq 64->32->64).
-// Keeps intermediate Hb entirely in SMEM (0 HBM round-trips for Hb and Yb!).
-template <int BM, int HD>
-__global__ void __launch_bounds__((BM / 16) * 32, 2)
-groupedFusedSmall80V2K(const half* __restrict__ A, const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
-                     const half* __restrict__ W1, const half* __restrict__ W2, const half* __restrict__ W3,
-                     const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  constexpr int NTHR = (BM / 16) * 32;
-  constexpr int R_STEP = NTHR >> 2;
-  constexpr int PA = BM / R_STEP;
-  constexpr int NJ_UP = HD / 16;
-
-  const int tile = (int)blockIdx.x;
-  if (tile >= *nTiles) return;
-  const int e = tileExpert[tile];
-  const half* w1 = W1 + (long long)e * (long long)(HD * 64);
-  const half* w2 = W2 + (long long)e * (long long)(HD * 64);
-  const half* w3 = W3 + (long long)e * (long long)(64 * HD);
-
-  __shared__ __align__(16) union {
-    struct {
-      half A0[BM * 32];
-      half A1[BM * 32];
-      half W10[HD * 32];
-      half W11[HD * 32];
-      half W20[HD * 32];
-      half W21[HD * 32];
-    } p1;
-    struct {
-      half Hs[BM * 32];
-      half W3s[64 * 32];
-    } p2;
-    float epi[BM * 64];
-  } sm;
-  __shared__ int rows[BM];
-  __shared__ float wts[BM];
-
-  const int tid = threadIdx.x;
-  if (tid < BM) {
-    const size_t s = (size_t)tile * BM + tid;
-    rows[tid] = slotPos[s];
-    wts[tid] = slotWeight[s];
-  }
-  __syncthreads();
-
-  const int warp = tid >> 5, lane = tid & 31;
-  const int c8 = (tid & 3) << 3, r0 = tid >> 2;
-
-  // Phase 1: load A[BM, 64], W1[HD, 64], W2[HD, 64] via cp.async into sw32 panels.
-  const uint32_t dA0 = su32(sm.p1.A0) + (uint32_t)(sw32(r0, c8) * 2);
-  const uint32_t dA1 = su32(sm.p1.A1) + (uint32_t)(sw32(r0, c8) * 2);
-#pragma unroll
-  for (int p = 0; p < PA; ++p) {
-    const int r = rows[r0 + p * R_STEP];
-    const bool ok = (r >= 0);
-    const half* src = A + (size_t)(ok ? r : 0) * 64u + c8;
-    cp16(dA0 + (uint32_t)(p * R_STEP * 64), src, ok);
-    cp16(dA1 + (uint32_t)(p * R_STEP * 64), src + 32, ok);
-  }
-  if constexpr (HD >= R_STEP) {
-    constexpr int PW = HD / R_STEP;
-    const uint32_t d10 = su32(sm.p1.W10) + (uint32_t)(sw32(r0, c8) * 2);
-    const uint32_t d11 = su32(sm.p1.W11) + (uint32_t)(sw32(r0, c8) * 2);
-    const uint32_t d20 = su32(sm.p1.W20) + (uint32_t)(sw32(r0, c8) * 2);
-    const uint32_t d21 = su32(sm.p1.W21) + (uint32_t)(sw32(r0, c8) * 2);
-#pragma unroll
-    for (int p = 0; p < PW; ++p) {
-      const size_t off = (size_t)(r0 + p * R_STEP) * 64u + c8;
-      cp16(d10 + (uint32_t)(p * R_STEP * 64), w1 + off, true);
-      cp16(d11 + (uint32_t)(p * R_STEP * 64), w1 + off + 32, true);
-      cp16(d20 + (uint32_t)(p * R_STEP * 64), w2 + off, true);
-      cp16(d21 + (uint32_t)(p * R_STEP * 64), w2 + off + 32, true);
-    }
-  } else {
-    if (r0 < HD) {
-      const size_t off = (size_t)r0 * 64u + c8;
-      const uint32_t swOff = (uint32_t)(sw32(r0, c8) * 2);
-      cp16(su32(sm.p1.W10) + swOff, w1 + off, true);
-      cp16(su32(sm.p1.W11) + swOff, w1 + off + 32, true);
-      cp16(su32(sm.p1.W20) + swOff, w2 + off, true);
-      cp16(su32(sm.p1.W21) + swOff, w2 + off + 32, true);
-    }
-  }
-  cp_commit();
-  cp_wait<0>();
-  __syncthreads();
-
-  float c1[2 * NJ_UP][4] = {};
-  float c2[2 * NJ_UP][4] = {};
-  const int aRow = warp * 16 + (lane & 15), aCol = (lane >> 4) << 3;
-  const int bRow = (lane & 7) + ((lane >> 4) << 3), bCol = ((lane >> 3) & 1) << 3;
-
-  auto upPanel = [&](const half* AsP, const half* W1P, const half* W2P) {
-    const uint32_t aB = su32(AsP);
-    const uint32_t b1B = su32(W1P);
-    const uint32_t b2B = su32(W2P);
-#pragma unroll
-    for (int kk = 0; kk < 32; kk += 16) {
-      uint32_t af[4];
-      ldsm4(af, aB + (uint32_t)(sw32(aRow, aCol + kk) * 2));
-#pragma unroll
-      for (int nj = 0; nj < NJ_UP; ++nj) {
-        uint32_t bf[4];
-        ldsm4(bf, b1B + (uint32_t)(sw32(bRow, bCol + kk) * 2) + (uint32_t)(nj * 1024));
-        mmaH(c1[2 * nj],     af, bf[0], bf[1]);
-        mmaH(c1[2 * nj + 1], af, bf[2], bf[3]);
-        ldsm4(bf, b2B + (uint32_t)(sw32(bRow, bCol + kk) * 2) + (uint32_t)(nj * 1024));
-        mmaH(c2[2 * nj],     af, bf[0], bf[1]);
-        mmaH(c2[2 * nj + 1], af, bf[2], bf[3]);
-      }
-    }
-  };
-  upPanel(sm.p1.A0, sm.p1.W10, sm.p1.W20);
-  upPanel(sm.p1.A1, sm.p1.W11, sm.p1.W21);
-  __syncthreads();
-
-  // Phase 2: write SwiGLU half into sm.p2.Hs (sw32 layout) and async-load W3[64, HD] into sm.p2.W3s.
-  const int g = lane >> 2, tig = lane & 3;
-  const int rA = warp * 16 + g, rB = rA + 8;
-#pragma unroll
-  for (int nj = 0; nj < 2 * NJ_UP; ++nj) {
-    const int col = nj * 8 + tig * 2;
-    const int col8 = col & ~7;
-    const int colIn = col & 7;
-    float v0 = c1[nj][0], v1 = c1[nj][1], v2 = c1[nj][2], v3 = c1[nj][3];
-    v0 = (v0 / (1.f + expf(-v0))) * c2[nj][0];
-    v1 = (v1 / (1.f + expf(-v1))) * c2[nj][1];
-    v2 = (v2 / (1.f + expf(-v2))) * c2[nj][2];
-    v3 = (v3 / (1.f + expf(-v3))) * c2[nj][3];
-    *reinterpret_cast<half2*>(&sm.p2.Hs[sw32(rA, col8) + colIn]) = __floats2half2_rn(v0, v1);
-    *reinterpret_cast<half2*>(&sm.p2.Hs[sw32(rB, col8) + colIn]) = __floats2half2_rn(v2, v3);
-  }
-  if constexpr (HD == 32) {
-    constexpr int PW3 = 64 / R_STEP;
-    const uint32_t dW3 = su32(sm.p2.W3s) + (uint32_t)(sw32(r0, c8) * 2);
-#pragma unroll
-    for (int p = 0; p < PW3; ++p) {
-      cp16(dW3 + (uint32_t)(p * R_STEP * 64), w3 + (size_t)(r0 + p * R_STEP) * 32u + c8, true);
-    }
-  } else {
-    // HD == 16: 2 chunks of 8 halves per row, 64 rows = 128 cp16 total.
-    constexpr int R3_STEP = NTHR >> 1;
-    constexpr int PW3 = 64 / R3_STEP;
-    const int r3 = tid >> 1, c3 = (tid & 1) << 3;
-    const uint32_t dW3 = su32(sm.p2.W3s) + (uint32_t)(sw32(r3, c3) * 2);
-#pragma unroll
-    for (int p = 0; p < PW3; ++p) {
-      cp16(dW3 + (uint32_t)(p * R3_STEP * 64), w3 + (size_t)(r3 + p * R3_STEP) * 16u + c3, true);
-    }
-  }
-  cp_commit();
-  cp_wait<0>();
-  __syncthreads();
-
-  float acc[8][4] = {};
-  const uint32_t hB = su32(sm.p2.Hs);
-  const uint32_t w3B = su32(sm.p2.W3s);
-#pragma unroll
-  for (int kk = 0; kk < HD; kk += 16) {
-    uint32_t af[4];
-    ldsm4(af, hB + (uint32_t)(sw32(aRow, aCol + kk) * 2));
-    const uint32_t bBase = w3B + (uint32_t)(sw32(bRow, bCol + kk) * 2);
-#pragma unroll
-    for (int nj = 0; nj < 4; ++nj) {
-      uint32_t bf[4];
-      ldsm4(bf, bBase + (uint32_t)(nj * 1024));
-      mmaH(acc[2 * nj],     af, bf[0], bf[1]);
-      mmaH(acc[2 * nj + 1], af, bf[2], bf[3]);
-    }
-  }
-  __syncthreads();
-
-  // Phase 3: stage 16x64 per warp into sm.epi and warp-coalesced scatter-add into out[p, 0..63].
-#pragma unroll
-  for (int nj = 0; nj < 8; ++nj) {
-    const int col = nj * 8 + tig * 2;
-    sm.epi[rA * 64 + col]     = acc[nj][0];
-    sm.epi[rA * 64 + col + 1] = acc[nj][1];
-    sm.epi[rB * 64 + col]     = acc[nj][2];
-    sm.epi[rB * 64 + col + 1] = acc[nj][3];
-  }
-  __syncwarp();
-  for (int i = 0; i < 16; ++i) {
-    const int r = warp * 16 + i;
-    const int p = rows[r];
-    if (p < 0) continue;
-    const float w = wts[r];
-    float* dst = out + (size_t)p * 64u;
-    atomicAdd(dst + lane,      w * sm.epi[r * 64 + lane]);
-    atomicAdd(dst + lane + 32, w * sm.epi[r * 64 + lane + 32]);
-  }
-#else
-  (void)A; (void)slotPos; (void)slotWeight; (void)W1; (void)W2; (void)W3;
-  (void)tileExpert; (void)nTiles; (void)out;
-  __trap();
-#endif
 }
 
 
@@ -1824,12 +1661,12 @@ groupedUp80V2K(const half* __restrict__ A, const int* __restrict__ slotPos,
 #endif
 }
 
-// V2 FP16 Down-projection + fused weighted scatter-accumulate:
-//   - Tile-major grid dim3(nTiles, tiles) for 4x L2 reuse of Hb + L2-pinned W3.
-//   - Bank-conflict-free epilogue (EPI_LD = BN + 4) + hoisted bounds check.
+// V2 FP16 Down-projection writing unweighted private slots Yb[slot, 0..N-1] (deterministic combine80K):
+//   - Tile-major grid dim3(tiles, nDn) for L2-pinned W3.
+//   - Bank-conflict-free epilogue (EPI_LD = BN + 4) + coalesced float4 (BN=128) / float2 (BN=64) direct stores skipping padded slots.
 template <int BM, int BN, int ST>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
-groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                  const half* __restrict__ W3, long long wStride, int N, int K,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1860,13 +1697,11 @@ groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos, c
   half* stagePtr = (BM == 128) ? reinterpret_cast<half*>(dynSmem) : staticSmem;
   float* epiPtr = reinterpret_cast<float*>(stagePtr);
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
     const size_t s = (size_t)tile * (size_t)BM + (size_t)tid;
     rows[tid] = slotPos[s];
-    wts[tid] = slotWeight[s];
   }
   __syncthreads();
 
@@ -1982,24 +1817,25 @@ groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos, c
     __syncthreads();
     for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
       const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-      const int p = rows[gr];
-      if (p < 0) continue;
-      const float w = wts[gr];
-      float* dstRow = out + (size_t)p * (size_t)N + n0;
-      if (fullN) {
-#pragma unroll
-        for (int c = lane; c < BN; c += 32) atomicAdd(dstRow + c, w * epiPtr[rl * EPI_LD + c]);
+      if (rows[gr] < 0) continue;
+      const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+      float* dstRow = out + s * (size_t)N + n0;
+      if constexpr (BN == 128) {
+        if (fullN || n0 + lane * 4 < N) {
+          *reinterpret_cast<float4*>(dstRow + lane * 4) =
+              *reinterpret_cast<const float4*>(&epiPtr[rl * EPI_LD + lane * 4]);
+        }
       } else {
-#pragma unroll
-        for (int c = lane; c < BN; c += 32) {
-          if (n0 + c < N) atomicAdd(dstRow + c, w * epiPtr[rl * EPI_LD + c]);
+        if (fullN || n0 + lane * 2 < N) {
+          *reinterpret_cast<float2*>(dstRow + lane * 2) =
+              *reinterpret_cast<const float2*>(&epiPtr[rl * EPI_LD + lane * 2]);
         }
       }
     }
     if (mi + 1 < MI) __syncthreads();
   }
 #else
-  (void)Hb; (void)slotPos; (void)slotWeight; (void)W3; (void)wStride; (void)N; (void)K;
+  (void)Hb; (void)slotPos; (void)W3; (void)wStride; (void)N; (void)K;
   (void)tileExpert; (void)nTiles; (void)out;
   __trap();
 #endif
@@ -2284,12 +2120,12 @@ groupedUp80I8K(const int8_t* __restrict__ A, const float* __restrict__ xScale, c
 #endif
 }
 
-// Native sm_80 INT8 IMMA (m16n8k32) Down-projection + fused per-group dequant + weighted scatter-add (or direct store for SHARED).
+// Native sm_80 INT8 IMMA (m16n8k32) Down-projection + fused per-group dequant + direct slot store (Yb for routed, op for SHARED).
 // Supports ANY K % 32 == 0 (incl. K=96 via predicated cp.async.cg zero-fill on the tail k-slice!) and GRP in {32, 64}.
 template <int BM, int BN, int ST, int GRP, bool SHARED>
 __global__ void __launch_bounds__((BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128, 2)
 groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScale,
-                 const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+                 const int* __restrict__ slotPos,
                  const int8_t* __restrict__ W3, const float* __restrict__ W3s,
                  long long wStride, int N, int K,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
@@ -2326,7 +2162,7 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
   int8_t* stagePtr = staticSmem;
   float* epiPtr = reinterpret_cast<float*>(stagePtr);
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
+  __shared__ float wts[SHARED ? BM : 1];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
@@ -2337,7 +2173,6 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
       wts[tid] = (okS && (!valid || valid[s] != 0.f)) ? 1.f : 0.f;
     } else {
       rows[tid] = slotPos[s];
-      wts[tid] = slotWeight[s];
     }
   }
   __syncthreads();
@@ -2478,14 +2313,7 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
   cp_wait<0>();
   __syncthreads();
 
-  // Epilogue: multiply by w3s[n0 + c] * slotWeight[r] and warp-coalesced atomicAdd (or direct store for SHARED).
-  constexpr int C_ITERS = BN / 32;
-  float ws[C_ITERS];
-#pragma unroll
-  for (int ci = 0; ci < C_ITERS; ++ci) {
-    const int c = ci * 32 + lane;
-    ws[ci] = (n0 + c < N) ? __ldg(w3s + n0 + c) : 0.f;
-  }
+  // Epilogue: multiply by w3s[n0 + c] and vectorized direct store to private slot Yb[s, :] (or op[s, :] for SHARED).
   const bool fullN = (n0 + BN <= N);
 
 #pragma unroll
@@ -2501,38 +2329,53 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
       epiPtr[rB * EPI_LD + col + 1] = facc[mi][nj][3];
     }
     __syncthreads();
-    for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
-      const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-      const int p = rows[gr];
-      if (p < 0) continue;
-      const float w = wts[gr];
-      float* dstRow = out + (size_t)p * (size_t)N + n0;
-      if constexpr (SHARED) {
-        if (w == 0.f) {
-#pragma unroll
-          for (int ci = 0; ci < C_ITERS; ++ci) {
-            const int c = ci * 32 + lane;
-            if (fullN || n0 + c < N) dstRow[c] = 0.f;
-          }
-        } else {
-#pragma unroll
-          for (int ci = 0; ci < C_ITERS; ++ci) {
-            const int c = ci * 32 + lane;
-            if (fullN || n0 + c < N) dstRow[c] = epiPtr[rl * EPI_LD + c] * ws[ci];
-          }
+    if constexpr (BN == 128) {
+      const float4 wv = fullN ? __ldg(reinterpret_cast<const float4*>(w3s + n0 + lane * 4))
+                              : make_float4((n0 + lane * 4 + 0 < N) ? __ldg(w3s + n0 + lane * 4 + 0) : 0.f,
+                                            (n0 + lane * 4 + 1 < N) ? __ldg(w3s + n0 + lane * 4 + 1) : 0.f,
+                                            (n0 + lane * 4 + 2 < N) ? __ldg(w3s + n0 + lane * 4 + 2) : 0.f,
+                                            (n0 + lane * 4 + 3 < N) ? __ldg(w3s + n0 + lane * 4 + 3) : 0.f);
+      for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
+        const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float* dstRow = out + s * (size_t)N + n0;
+        float4 ov = make_float4(0.f, 0.f, 0.f, 0.f);
+        bool keep = true;
+        if constexpr (SHARED) {
+          keep = (wts[gr] != 0.f);
         }
-      } else {
-#pragma unroll
-        for (int ci = 0; ci < C_ITERS; ++ci) {
-          const int c = ci * 32 + lane;
-          if (fullN || n0 + c < N) atomicAdd(dstRow + c, (w * ws[ci]) * epiPtr[rl * EPI_LD + c]);
+        if (keep) {
+          const float4 ev = *reinterpret_cast<const float4*>(&epiPtr[rl * EPI_LD + lane * 4]);
+          ov = make_float4(ev.x * wv.x, ev.y * wv.y, ev.z * wv.z, ev.w * wv.w);
         }
+        if (fullN || n0 + lane * 4 < N) *reinterpret_cast<float4*>(dstRow + lane * 4) = ov;
+      }
+    } else {
+      const float2 wv = fullN ? __ldg(reinterpret_cast<const float2*>(w3s + n0 + lane * 2))
+                              : make_float2((n0 + lane * 2 + 0 < N) ? __ldg(w3s + n0 + lane * 2 + 0) : 0.f,
+                                            (n0 + lane * 2 + 1 < N) ? __ldg(w3s + n0 + lane * 2 + 1) : 0.f);
+      for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
+        const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float* dstRow = out + s * (size_t)N + n0;
+        float2 ov = make_float2(0.f, 0.f);
+        bool keep = true;
+        if constexpr (SHARED) {
+          keep = (wts[gr] != 0.f);
+        }
+        if (keep) {
+          const float2 ev = *reinterpret_cast<const float2*>(&epiPtr[rl * EPI_LD + lane * 2]);
+          ov = make_float2(ev.x * wv.x, ev.y * wv.y);
+        }
+        if (fullN || n0 + lane * 2 < N) *reinterpret_cast<float2*>(dstRow + lane * 2) = ov;
       }
     }
     if (mi + 1 < MI) __syncthreads();
   }
 #else
-  (void)Hb; (void)hbScale; (void)slotPos; (void)slotWeight; (void)W3; (void)W3s;
+  (void)Hb; (void)hbScale; (void)slotPos; (void)W3; (void)W3s;
   (void)wStride; (void)N; (void)K; (void)tileExpert; (void)nTiles; (void)sharedP; (void)valid; (void)out;
   __trap();
 #endif
@@ -3136,12 +2979,12 @@ groupedUp80V3K(const half* __restrict__ A, const int* __restrict__ slotPos,
 #endif
 }
 
-// V3 FP16 Down-projection + fused weighted scatter-accumulate with adaptive grid order:
+// V3 FP16 Down-projection writing unweighted private slots Yb[slot, 0..N-1] (deterministic combine80K):
 //   - TILE_X=false: dim3(nDn, tiles) for BM=128 & Hd>=256 (large Hb > L2 -> sibling N-tiles share Hb in L2).
 //   - TILE_X=true:  dim3(tiles, nDn) for Atom/TokRef/BM<=64 (small Hb fits L2 -> tile-major maximizes W3[e] L2 reuse).
 template <int BM, int BN, int ST, bool TILE_X>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
-groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                  const half* __restrict__ W3, long long wStride, int N, int K,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -3172,13 +3015,11 @@ groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos, c
   half* stagePtr = (BM == 128) ? reinterpret_cast<half*>(dynSmem) : staticSmem;
   float* epiPtr = reinterpret_cast<float*>(stagePtr);
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
     const size_t s = (size_t)tile * (size_t)BM + (size_t)tid;
     rows[tid] = slotPos[s];
-    wts[tid] = slotWeight[s];
   }
   __syncthreads();
 
@@ -3294,24 +3135,25 @@ groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos, c
     __syncthreads();
     for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
       const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-      const int p = rows[gr];
-      if (p < 0) continue;
-      const float w = wts[gr];
-      float* dstRow = out + (size_t)p * (size_t)N + n0;
-      if (fullN) {
-#pragma unroll
-        for (int c = lane; c < BN; c += 32) atomicAdd(dstRow + c, w * epiPtr[rl * EPI_LD + c]);
+      if (rows[gr] < 0) continue;
+      const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+      float* dstRow = out + s * (size_t)N + n0;
+      if constexpr (BN == 128) {
+        if (fullN || n0 + lane * 4 < N) {
+          *reinterpret_cast<float4*>(dstRow + lane * 4) =
+              *reinterpret_cast<const float4*>(&epiPtr[rl * EPI_LD + lane * 4]);
+        }
       } else {
-#pragma unroll
-        for (int c = lane; c < BN; c += 32) {
-          if (n0 + c < N) atomicAdd(dstRow + c, w * epiPtr[rl * EPI_LD + c]);
+        if (fullN || n0 + lane * 2 < N) {
+          *reinterpret_cast<float2*>(dstRow + lane * 2) =
+              *reinterpret_cast<const float2*>(&epiPtr[rl * EPI_LD + lane * 2]);
         }
       }
     }
     if (mi + 1 < MI) __syncthreads();
   }
 #else
-  (void)Hb; (void)slotPos; (void)slotWeight; (void)W3; (void)wStride; (void)N; (void)K;
+  (void)Hb; (void)slotPos; (void)W3; (void)wStride; (void)N; (void)K;
   (void)tileExpert; (void)nTiles; (void)out;
   __trap();
 #endif
@@ -3553,15 +3395,15 @@ groupedUp80I8V2K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
 
 // High-Throughput BN=128 Native sm_80 INT8 IMMA (m16n8k32) Down-projection V2:
 //   - Upgrades BM=128 to BN=128 (256 threads = 4x2 warps, BK=64, ST=3, 48 KB dyn SMEM + 1 KB static -> 2 CTAs/SM on sm_80/sm_86!):
-//     cuts Hb_i8 reads 2x, halves CTA launches, halves atomicAdd tiles!
+//     cuts Hb_i8 reads 2x, halves CTA launches!
 //   - Adaptive grid order (TILE_X):
 //       * TILE_X=false: dim3(nDn, tiles) for BM=128 & Hd>=256 or SHARED (large Hb -> sibling N-tiles share Hb_i8 in L2).
 //       * TILE_X=true:  dim3(tiles, nDn) for Atom/TokRef/BM<=64 (small Hb fits L2 -> tile-major maximizes W3[e] L2 reuse).
-//   - Zero-I2F fi64Fast (0x4B400000u + n) dequant + hoisted w3s loads + branchless group-major hbScale + float4 STG.128 for SHARED!
+//   - Zero-I2F fi64Fast (0x4B400000u + n) dequant + hoisted w3s loads + branchless group-major hbScale + float4 STG.128 / float2 STG.64 direct slot stores!
 template <int BM, int BN, int ST, int GRP, bool SHARED, bool TILE_X>
 __global__ void __launch_bounds__((BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128, 2)
 groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScale, size_t hbStride,
-                   const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+                   const int* __restrict__ slotPos,
                    const int8_t* __restrict__ W3, const float* __restrict__ W3s,
                    long long wStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
@@ -3600,7 +3442,7 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
   int8_t* stagePtr = USE_DYN ? reinterpret_cast<int8_t*>(dynSmem) : staticSmem;
   float* epiPtr = reinterpret_cast<float*>(stagePtr);
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
+  __shared__ float wts[SHARED ? BM : 1];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
@@ -3611,7 +3453,6 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
       wts[tid] = (okS && (!valid || valid[s] != 0.f)) ? 1.f : 0.f;
     } else {
       rows[tid] = slotPos[s];
-      wts[tid] = slotWeight[s];
     }
   }
   __syncthreads();
@@ -3804,9 +3645,8 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
   cp_wait<0>();
   __syncthreads();
 
-  // Epilogue: multiply by w3s * slotWeight and coalesced atomicAdd (or vectorized float4 direct store for SHARED).
+  // Epilogue: multiply by w3s and vectorized direct store to private slot Yb[s, :] (or op[s, :] for SHARED).
   const int g = lane >> 2, tig = lane & 3;
-  constexpr int C_ITERS = BN / 32;
   const bool fullN = (n0 + BN <= N);
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
@@ -3821,7 +3661,7 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
       epiPtr[rB * EPI_LD + col + 1] = facc[mi][nj][3];
     }
     __syncthreads();
-    if constexpr (SHARED && BN == 128) {
+    if constexpr (BN == 128) {
       const float4 wv = fullN ? __ldg(reinterpret_cast<const float4*>(w3s + n0 + lane * 4))
                               : make_float4((n0 + lane * 4 + 0 < N) ? __ldg(w3s + n0 + lane * 4 + 0) : 0.f,
                                             (n0 + lane * 4 + 1 < N) ? __ldg(w3s + n0 + lane * 4 + 1) : 0.f,
@@ -3829,65 +3669,45 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
                                             (n0 + lane * 4 + 3 < N) ? __ldg(w3s + n0 + lane * 4 + 3) : 0.f);
       for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
         const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-        const int p = rows[gr];
-        if (p < 0) continue;
-        const float w = wts[gr];
-        float* dstRow = out + (size_t)p * (size_t)N + n0;
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float* dstRow = out + s * (size_t)N + n0;
         float4 ov = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (w != 0.f) {
+        bool keep = true;
+        if constexpr (SHARED) {
+          keep = (wts[gr] != 0.f);
+        }
+        if (keep) {
           const float4 ev = *reinterpret_cast<const float4*>(&epiPtr[rl * EPI_LD + lane * 4]);
           ov = make_float4(ev.x * wv.x, ev.y * wv.y, ev.z * wv.z, ev.w * wv.w);
         }
         if (fullN || n0 + lane * 4 < N) *reinterpret_cast<float4*>(dstRow + lane * 4) = ov;
       }
     } else {
-      float ws[C_ITERS];
-#pragma unroll
-      for (int ci = 0; ci < C_ITERS; ++ci) {
-        const int c = ci * 32 + lane;
-        ws[ci] = (fullN || n0 + c < N) ? __ldg(w3s + n0 + c) : 0.f;
-      }
+      const float2 wv = fullN ? __ldg(reinterpret_cast<const float2*>(w3s + n0 + lane * 2))
+                              : make_float2((n0 + lane * 2 + 0 < N) ? __ldg(w3s + n0 + lane * 2 + 0) : 0.f,
+                                            (n0 + lane * 2 + 1 < N) ? __ldg(w3s + n0 + lane * 2 + 1) : 0.f);
       for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
         const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-        const int p = rows[gr];
-        if (p < 0) continue;
-        const float w = wts[gr];
-        float* dstRow = out + (size_t)p * (size_t)N + n0;
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float* dstRow = out + s * (size_t)N + n0;
+        float2 ov = make_float2(0.f, 0.f);
+        bool keep = true;
         if constexpr (SHARED) {
-          if (w == 0.f) {
-#pragma unroll
-            for (int ci = 0; ci < C_ITERS; ++ci) {
-              const int c = ci * 32 + lane;
-              if (fullN || n0 + c < N) dstRow[c] = 0.f;
-            }
-          } else {
-#pragma unroll
-            for (int ci = 0; ci < C_ITERS; ++ci) {
-              const int c = ci * 32 + lane;
-              if (fullN || n0 + c < N) dstRow[c] = epiPtr[rl * EPI_LD + c] * ws[ci];
-            }
-          }
-        } else {
-          if (fullN) {
-#pragma unroll
-            for (int ci = 0; ci < C_ITERS; ++ci) {
-              const int c = ci * 32 + lane;
-              atomicAdd(dstRow + c, (w * ws[ci]) * epiPtr[rl * EPI_LD + c]);
-            }
-          } else {
-#pragma unroll
-            for (int ci = 0; ci < C_ITERS; ++ci) {
-              const int c = ci * 32 + lane;
-              if (n0 + c < N) atomicAdd(dstRow + c, (w * ws[ci]) * epiPtr[rl * EPI_LD + c]);
-            }
-          }
+          keep = (wts[gr] != 0.f);
         }
+        if (keep) {
+          const float2 ev = *reinterpret_cast<const float2*>(&epiPtr[rl * EPI_LD + lane * 2]);
+          ov = make_float2(ev.x * wv.x, ev.y * wv.y);
+        }
+        if (fullN || n0 + lane * 2 < N) *reinterpret_cast<float2*>(dstRow + lane * 2) = ov;
       }
     }
     if (mi + 1 < MI) __syncthreads();
   }
 #else
-  (void)Hb; (void)hbScale; (void)hbStride; (void)slotPos; (void)slotWeight; (void)W3; (void)W3s;
+  (void)Hb; (void)hbScale; (void)hbStride; (void)slotPos; (void)W3; (void)W3s;
   (void)wStride; (void)N; (void)K; (void)tileExpert; (void)nTiles; (void)sharedP; (void)valid; (void)out;
   __trap();
 #endif
@@ -3944,12 +3764,9 @@ inline bool ready80() {
 #if LF_OFOLD_MOE80_V2_ANY
       && probeKernel80(routeAndPrep80K<32, false>) &&
       probeKernel80(routeAndPrep80K<16, false>) &&
+      probeKernel80(combine80K<16>) &&
+      probeKernel80(combine80K<32>) &&
       probeKernel80(scan80V2K) &&
-      probeKernel80(assign80V2K) &&
-      probeKernel80(groupedFusedSmall80V2K<64, 16>) &&
-      probeKernel80(groupedFusedSmall80V2K<16, 16>) &&
-      probeKernel80(groupedFusedSmall80V2K<64, 32>) &&
-      probeKernel80(groupedFusedSmall80V2K<16, 32>) &&
       probeKernel80(groupedUp80V2K<128, 64, 3, false>, 49152) &&
       probeKernel80(groupedUp80V2K<64, 64, 3, false>) &&
       probeKernel80(groupedUp80V2K<32, 64, 3, false>) &&
@@ -4110,16 +3927,21 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
   const PackedWeightI8* psw3 = getPackedWeightI8(sw3.h, (size_t)C, Hd);
   if (!pw1 || !pw2 || !pw3 || !psw1 || !psw2 || !psw3) return false;
 
-  // L2-optimal page sizing: keep xi8 <= 12 MB (50% of A30 24 MB L2, 30% of A100 40 MB L2) -> 24,576 for C=512, 16,384 for C=768.
-  const size_t maxByHb = ((size_t)128 << 20) / std::max<size_t>(1, (size_t)TOPK * (size_t)Hd);
+  // Deterministic page sizing within 192 MiB scratch cap (depends only on P, C, Hd — never free VRAM).
+  const int grp = (Hd % 64 == 0) ? 64 : 32;
+  const int numGroups = (Hd + grp - 1) / grp;
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 4 * ((size_t)C + (size_t)numGroups) + (size_t)Hd);
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
+                      + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * ((size_t)numGroups + (size_t)C))
+                      + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+  if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = ((size_t)12 << 20) / std::max<size_t>(1, (size_t)C);
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(maxByHb, std::min<size_t>(maxByL2, (size_t)24576))));
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, std::min<size_t>(maxByL2, (size_t)24576))));
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
   const size_t maxTileCap = (page * TOPK + (size_t)NE * minBm + minBm - 1u) / minBm;
-  const int grp = (Hd % 64 == 0) ? 64 : 32;
-  const int numGroups = (Hd + grp - 1) / grp;
 
   auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
@@ -4134,14 +3956,14 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
 
   const size_t hbRows = std::max(maxSlots, (page + 127u) & ~size_t(127u));
   const size_t nWsel = align64(page * TOPK);
-  const size_t nSlotW = align64(maxSlots);
   const size_t nXScale = align64(page);
-  const size_t nFlt = nWsel + nSlotW + nXScale + hbRows * (size_t)numGroups;
+  const size_t nHbScale = align64(hbRows * (size_t)numGroups);
+  const size_t nFlt = nWsel + nXScale + nHbScale + maxSlots * (size_t)C;
   float* fBuf = tmpf(nFlt);
   float* wsel = fBuf;
-  float* slotWeight = wsel + nWsel;
-  float* xScale = slotWeight + nSlotW;
+  float* xScale = wsel + nWsel;
   float* hbScale = xScale + nXScale;
+  float* Yb = hbScale + nHbScale;
 
   const size_t xBytes = (page * (size_t)C + 255u) & ~size_t(255u);
   const size_t hbBytes = hbRows * (size_t)Hd;
@@ -4181,11 +4003,10 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
             sel, wsel, counts, nullptr, xi8, xScale, np, C);
       }
     }
-    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, slotWeight, bmShiftOf(bm));
-    assign80V2K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotWeight,
-                                                          (uint32_t)(np * TOPK));
+    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
+    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
-    // Shared expert: BN=128 split Up+Down with float4 STG.128 (empirically 1.17x-1.22x faster than Wave-2 and faster than BM=64 fused).
+    // Shared expert: BN=128 split Up+Down with float4 STG.128 directly into op (zero atomics).
     {
       const int sbm = chooseSharedBM80(np, C, Hd);
       const unsigned sTiles = (unsigned)((np + (size_t)sbm - 1u) / (size_t)sbm);
@@ -4195,32 +4016,32 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
           groupedUp80I8V2K<128, 64, 3, true><<<dim3(nUp, sTiles), 256, 49152, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           groupedDown80I8V2K<128, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 256, 49152, STREAM>>>(
-              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         } else if (sbm == 64) {
           groupedUp80I8V2K<64, 64, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           if (C % 128 == 0) {
             groupedDown80I8V2K<64, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 256, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           } else {
             groupedDown80I8V2K<64, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           }
         } else if (sbm == 32) {
           groupedUp80I8V2K<32, 64, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           if (C % 128 == 0) {
             groupedDown80I8V2K<32, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 128, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           } else {
             groupedDown80I8V2K<32, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           }
         } else {
           groupedUp80I8V2K<16, 64, 3, true><<<dim3(nUp, sTiles), 64, 0, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           groupedDown80I8V2K<16, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         }
       } else {
         const unsigned nUp = (unsigned)((Hd + 31) / 32);
@@ -4228,22 +4049,22 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
           groupedUp80I8V2K<16, 32, 3, true><<<dim3(nUp, sTiles), 64, 0, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           groupedDown80I8V2K<16, 64, 3, 32, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         } else {
           groupedUp80I8V2K<32, 32, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
               xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
           if (C % 128 == 0) {
             groupedDown80I8V2K<32, 128, 3, 32, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 128, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           } else {
             groupedDown80I8V2K<32, 64, 3, 32, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
-                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+                Hb, hbScale, hbRows, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
           }
         }
       }
     }
 
-    // Routed experts: tile-major Up + BN=128 Down with adaptive grid order (nX for large Pair Hb, tileX for Atom/TokRef/BM<=64)!
+    // Routed experts: write unweighted private slots to Yb, then fixed-order combine80K into op.
     if (grp == 64) {
       const unsigned nUp = (unsigned)((Hd + 63) / 64);
       if (bm == 128) {
@@ -4253,12 +4074,12 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
         const unsigned nDn = (unsigned)((C + 127) / 128);
         if (Hd >= 256) {
           groupedDown80I8V2K<128, 128, 3, 64, false, false><<<dim3(nDn, tiles), 256, 49152, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8V2K<128, 128, 3, 64, false, true><<<dim3(tiles, nDn), 256, 49152, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       } else if (bm == 64) {
         groupedUp80I8V2K<64, 64, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
@@ -4266,12 +4087,12 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
             tileExpert, nTiles, 0, Hb, hbScale, hbRows);
         if (C % 128 == 0) {
           groupedDown80I8V2K<64, 128, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 256, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8V2K<64, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       } else if (bm == 32) {
         groupedUp80I8V2K<32, 64, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
@@ -4279,20 +4100,20 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
             tileExpert, nTiles, 0, Hb, hbScale, hbRows);
         if (C % 128 == 0) {
           groupedDown80I8V2K<32, 128, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8V2K<32, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       } else {
         groupedUp80I8V2K<16, 64, 3, false><<<dim3(nUp, tiles), 64, 0, STREAM>>>(
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale, hbRows);
         groupedDown80I8V2K<16, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-            Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-            tileExpert, nTiles, 0, nullptr, op);
+            Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, Yb);
       }
     } else {
       const unsigned nUp = (unsigned)((Hd + 31) / 32);
@@ -4301,23 +4122,24 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale, hbRows);
         groupedDown80I8V2K<16, 64, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-            Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-            tileExpert, nTiles, 0, nullptr, op);
+            Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, Yb);
       } else {
         groupedUp80I8V2K<32, 32, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale, hbRows);
         if (C % 128 == 0) {
           groupedDown80I8V2K<32, 128, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8V2K<32, 64, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-              Hb, hbScale, hbRows, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, hbRows, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       }
     }
+    launchCombine80(op, Yb, sel, wsel, vp, np, C);
   }
   fr(iBuf); fr(fBuf); fr(i8Buf);
   return true;
@@ -4325,12 +4147,18 @@ inline bool moeSwiglu80I8V2(const L& ff, const float* x, float* out, size_t P, i
 #endif
 
 #if LF_OFOLD_MOE80_V3_ANY
-inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
+inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                           const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   const bool fusedSmall = (C == 64 && (Hd == 16 || Hd == 32));
-  const size_t maxByHb = ((size_t)128 << 20) / std::max<size_t>(1, (size_t)TOPK * (size_t)Hd);
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 4 * (size_t)C + 2 * (size_t)Hd);
+  const size_t work = fusedSmall ? std::max<size_t>(2 * (size_t)Hd, (size_t)TOPK * (size_t)C)
+                                 : ((size_t)TOPK * (size_t)C);
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1) + 4 * ((size_t)TOPK + work)
+                      + 2 * ((size_t)C + (fusedSmall ? (size_t)Hd : (size_t)TOPK * (size_t)Hd));
+  if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = fusedSmall ? (size_t)65536 : (size_t)16384;
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByHb, maxByL2)));
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByL2, (cap - fixed) / perRow)));
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
@@ -4348,13 +4176,13 @@ inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
 
   const size_t nWsel = align64(page * TOPK);
-  const size_t nSlotW = align64(maxSlots);
   const size_t nSgv = align64(page * (size_t)Hd);
-  const size_t nFlt = nWsel + nSlotW + (fusedSmall ? (2 * nSgv) : 0);
+  const size_t nWork = fusedSmall ? std::max(2 * nSgv, maxSlots * (size_t)C) : (maxSlots * (size_t)C);
+  const size_t nFlt = nWsel + nWork;
   float* fBuf = tmpf(nFlt);
   float* wsel = fBuf;
-  float* slotWeight = wsel + nWsel;
-  float* sg = slotWeight + nSlotW;
+  float* Yb = wsel + nWsel;
+  float* sg = Yb;
   float* sv = sg + nSgv;
 
   const size_t nXph = align64(page * (size_t)C);
@@ -4399,9 +4227,8 @@ inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
             sel, wsel, counts, xph, nullptr, nullptr, np, C);
       }
     }
-    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, slotWeight, bmShiftOf(bm));
-    assign80V2K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotWeight,
-                                                          (uint32_t)(np * TOPK));
+    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
+    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     if (fusedSmall) {
       gemm(xph, sw1, sg, np, C, Hd);
@@ -4435,21 +4262,21 @@ inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
     if (fusedSmall) {
       if (Hd == 16) {
         if (bm == 16)
-          groupedFusedSmall80V2K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80V2K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       } else {
         if (bm == 16)
-          groupedFusedSmall80V2K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80V2K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       }
     } else {
       if (bm == 16) {
         groupedUp80V3K<16, 32, 3, false><<<dim3((unsigned)((Hd + 31) / 32), tiles), 64, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, 0, Hb);
         groupedDown80V3K<16, 64, 3, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-            Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+            Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
       } else if (bm == 32) {
         if (Hd % 64 == 0) {
           groupedUp80V3K<32, 64, 3, false><<<dim3((unsigned)((Hd + 63) / 64), tiles), 128, 0, STREAM>>>(
@@ -4460,10 +4287,10 @@ inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
         }
         if (C % 128 == 0) {
           groupedDown80V3K<32, 128, 3, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80V3K<32, 64, 3, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       } else if (bm == 128) {
         groupedUp80V3K<128, 64, 3, false><<<dim3((unsigned)((Hd + 63) / 64), tiles), 256, 49152, STREAM>>>(
@@ -4471,25 +4298,27 @@ inline void moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
         const unsigned nDn = (unsigned)((C + 127) / 128);
         if (Hd >= 256) {
           groupedDown80V3K<128, 128, 3, false><<<dim3(nDn, tiles), 256, 49152, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80V3K<128, 128, 3, true><<<dim3(tiles, nDn), 256, 49152, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       } else {
         groupedUp80V3K<64, 64, 3, false><<<dim3((unsigned)((Hd + 63) / 64), tiles), 128, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, 0, Hb);
         if (C % 128 == 0) {
           groupedDown80V3K<64, 128, 3, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80V3K<64, 64, 3, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       }
     }
+    launchCombine80(op, Yb, sel, wsel, vp, np, C);
   }
   fr(iBuf); fr(fBuf); fr(hBuf);
+  return true;
 }
 #endif
 
@@ -4508,14 +4337,19 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
   const PackedWeightI8* psw3 = getPackedWeightI8(sw3.h, (size_t)C, Hd);
   if (!pw1 || !pw2 || !pw3 || !psw1 || !psw2 || !psw3) return false;
 
-  const size_t maxByHb = ((size_t)128 << 20) / std::max<size_t>(1, (size_t)TOPK * (size_t)Hd);
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(maxByHb, (size_t)12288)));
+  const int grp = (Hd % 64 == 0) ? 64 : 32;
+  const int numGroups = (Hd + grp - 1) / grp;
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 4 * ((size_t)C + (size_t)numGroups) + (size_t)Hd);
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
+                      + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * ((size_t)numGroups + (size_t)C))
+                      + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+  if (fixed >= cap || perRow > cap - fixed) return false;
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, (size_t)12288)));
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
   const size_t maxTileCap = (page * TOPK + (size_t)NE * minBm + minBm - 1u) / minBm;
-  const int grp = (Hd % 64 == 0) ? 64 : 32;
-  const int numGroups = (Hd + grp - 1) / grp;
 
   auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
@@ -4530,14 +4364,14 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
 
   const size_t hbRows = std::max(page, maxSlots);
   const size_t nWsel = align64(page * TOPK);
-  const size_t nSlotW = align64(maxSlots);
   const size_t nXScale = align64(page);
-  const size_t nFlt = nWsel + nSlotW + nXScale + hbRows * (size_t)numGroups;
+  const size_t nHbScale = align64(hbRows * (size_t)numGroups);
+  const size_t nFlt = nWsel + nXScale + nHbScale + maxSlots * (size_t)C;
   float* fBuf = tmpf(nFlt);
   float* wsel = fBuf;
-  float* slotWeight = wsel + nWsel;
-  float* xScale = slotWeight + nSlotW;
+  float* xScale = wsel + nWsel;
   float* hbScale = xScale + nXScale;
+  float* Yb = hbScale + nHbScale;
 
   const size_t xBytes = (page * (size_t)C + 255u) & ~size_t(255u);
   const size_t hbBytes = hbRows * (size_t)Hd;
@@ -4563,9 +4397,8 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
           xp, ff("router/weight"), groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
           sel, wsel, counts, nullptr, xi8, xScale, np, C);
     }
-    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, slotWeight, bmShiftOf(bm));
-    assign80V2K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotWeight,
-                                                          (uint32_t)(np * TOPK));
+    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
+    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     const int sbm = chooseSharedBM80(np, C, Hd);
     const unsigned sTiles = (unsigned)((np + (size_t)sbm - 1u) / (size_t)sbm);
@@ -4575,32 +4408,32 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
         groupedUp80I8K<128, 64, 3, true><<<dim3(sTiles, nUp), 256, 49152, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         groupedDown80I8K<128, 64, 3, 64, true><<<dim3(sTiles, (C + 63) / 64), 256, 0, STREAM>>>(
-            Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+            Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
       } else if (sbm == 64) {
         groupedUp80I8K<64, 64, 3, true><<<dim3(sTiles, nUp), 128, 0, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<64, 128, 3, 64, true><<<dim3(sTiles, (C + 127) / 128), 256, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         } else {
           groupedDown80I8K<64, 64, 3, 64, true><<<dim3(sTiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         }
       } else if (sbm == 32) {
         groupedUp80I8K<32, 64, 3, true><<<dim3(sTiles, nUp), 128, 0, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<32, 128, 3, 64, true><<<dim3(sTiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         } else {
           groupedDown80I8K<32, 64, 3, 64, true><<<dim3(sTiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         }
       } else {
         groupedUp80I8K<16, 64, 3, true><<<dim3(sTiles, nUp), 64, 0, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         groupedDown80I8K<16, 64, 3, 64, true><<<dim3(sTiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+            Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
       }
     } else {
       const unsigned nUp = (unsigned)((Hd + 31) / 32);
@@ -4608,16 +4441,16 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
         groupedUp80I8K<16, 32, 3, true><<<dim3(sTiles, nUp), 64, 0, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         groupedDown80I8K<16, 64, 3, 32, true><<<dim3(sTiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+            Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
       } else {
         groupedUp80I8K<32, 32, 3, true><<<dim3(sTiles, nUp), 128, 0, STREAM>>>(
             xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<32, 128, 3, 32, true><<<dim3(sTiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         } else {
           groupedDown80I8K<32, 64, 3, 32, true><<<dim3(sTiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
+              Hb, hbScale, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, op);
         }
       }
     }
@@ -4629,20 +4462,20 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale);
         groupedDown80I8K<128, 64, 3, 64, false><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(
-            Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-            tileExpert, nTiles, 0, nullptr, op);
+            Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, Yb);
       } else if (bm == 64) {
         groupedUp80I8K<64, 64, 3, false><<<dim3(tiles, nUp), 128, 0, STREAM>>>(
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<64, 128, 3, 64, false><<<dim3(tiles, (C + 127) / 128), 256, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8K<64, 64, 3, 64, false><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       } else if (bm == 32) {
         groupedUp80I8K<32, 64, 3, false><<<dim3(tiles, nUp), 128, 0, STREAM>>>(
@@ -4650,20 +4483,20 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
             tileExpert, nTiles, 0, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<32, 128, 3, 64, false><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8K<32, 64, 3, 64, false><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       } else {
         groupedUp80I8K<16, 64, 3, false><<<dim3(tiles, nUp), 64, 0, STREAM>>>(
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale);
         groupedDown80I8K<16, 64, 3, 64, false><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-            tileExpert, nTiles, 0, nullptr, op);
+            Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, Yb);
       }
     } else {
       const unsigned nUp = (unsigned)((Hd + 31) / 32);
@@ -4672,23 +4505,24 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale);
         groupedDown80I8K<16, 64, 3, 32, false><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-            tileExpert, nTiles, 0, nullptr, op);
+            Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, Yb);
       } else {
         groupedUp80I8K<32, 32, 3, false><<<dim3(tiles, nUp), 128, 0, STREAM>>>(
             xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
             tileExpert, nTiles, 0, Hb, hbScale);
         if (C % 128 == 0) {
           groupedDown80I8K<32, 128, 3, 32, false><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         } else {
           groupedDown80I8K<32, 64, 3, 32, false><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, hbScale, slotPos, slotWeight, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
-              tileExpert, nTiles, 0, nullptr, op);
+              Hb, hbScale, slotPos, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, Yb);
         }
       }
     }
+    launchCombine80(op, Yb, sel, wsel, vp, np, C);
   }
   fr(iBuf); fr(fBuf); fr(i8Buf);
   return true;
@@ -4696,12 +4530,18 @@ inline bool moeSwiglu80I8(const L& ff, const float* x, float* out, size_t P, int
 #endif
 
 #if LF_OFOLD_MOE80_V2 || LF_OFOLD_MOE80_I8
-inline void moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
+inline bool moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                           const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   const bool fusedSmall = (C == 64 && (Hd == 16 || Hd == 32));
-  const size_t maxByHb = ((size_t)128 << 20) / std::max<size_t>(1, (size_t)TOPK * (size_t)Hd);
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 4 * (size_t)C + 2 * (size_t)Hd);
+  const size_t work = fusedSmall ? std::max<size_t>(2 * (size_t)Hd, (size_t)TOPK * (size_t)C)
+                                 : ((size_t)TOPK * (size_t)C);
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1) + 4 * ((size_t)TOPK + work)
+                      + 2 * ((size_t)C + (fusedSmall ? (size_t)Hd : (size_t)TOPK * (size_t)Hd));
+  if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = fusedSmall ? (size_t)65536 : (size_t)16384;
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByHb, maxByL2)));
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByL2, (cap - fixed) / perRow)));
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
@@ -4719,13 +4559,13 @@ inline void moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
 
   const size_t nWsel = align64(page * TOPK);
-  const size_t nSlotW = align64(maxSlots);
   const size_t nSgv = align64(page * (size_t)Hd);
-  const size_t nFlt = nWsel + nSlotW + (fusedSmall ? (2 * nSgv) : 0);
+  const size_t nWork = fusedSmall ? std::max(2 * nSgv, maxSlots * (size_t)C) : (maxSlots * (size_t)C);
+  const size_t nFlt = nWsel + nWork;
   float* fBuf = tmpf(nFlt);
   float* wsel = fBuf;
-  float* slotWeight = wsel + nWsel;
-  float* sg = slotWeight + nSlotW;
+  float* Yb = wsel + nWsel;
+  float* sg = Yb;
   float* sv = sg + nSgv;
 
   const size_t nXph = align64(page * (size_t)C);
@@ -4756,9 +4596,8 @@ inline void moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
           xp, ff("router/weight"), groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
           sel, wsel, counts, xph, nullptr, nullptr, np, C);
     }
-    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, slotWeight, bmShiftOf(bm));
-    assign80V2K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotWeight,
-                                                          (uint32_t)(np * TOPK));
+    scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
+    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     if (fusedSmall) {
       gemm(xph, sw1, sg, np, C, Hd);
@@ -4792,21 +4631,21 @@ inline void moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
     if (fusedSmall) {
       if (Hd == 16) {
         if (bm == 16)
-          groupedFusedSmall80V2K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80V2K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       } else {
         if (bm == 16)
-          groupedFusedSmall80V2K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80V2K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       }
     } else {
       if (bm == 16) {
         groupedUp80V2K<16, 32, 3, false><<<dim3(tiles, (Hd + 31) / 32), 64, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, 0, Hb);
         groupedDown80V2K<16, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+            Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
       } else if (bm == 32) {
         if (Hd % 64 == 0) {
           groupedUp80V2K<32, 64, 3, false><<<dim3(tiles, (Hd + 63) / 64), 128, 0, STREAM>>>(
@@ -4817,30 +4656,32 @@ inline void moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
         }
         if (C % 128 == 0) {
           groupedDown80V2K<32, 128, 3><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80V2K<32, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       } else if (bm == 128) {
         groupedUp80V2K<128, 64, 3, false><<<dim3(tiles, (Hd + 63) / 64), 256, 49152, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, 0, Hb);
         groupedDown80V2K<128, 128, 3><<<dim3(tiles, (C + 127) / 128), 256, 49152, STREAM>>>(
-            Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+            Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
       } else {
         groupedUp80V2K<64, 64, 3, false><<<dim3(tiles, (Hd + 63) / 64), 128, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, 0, Hb);
         if (C % 128 == 0) {
           groupedDown80V2K<64, 128, 3><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80V2K<64, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       }
     }
+    launchCombine80(op, Yb, sel, wsel, vp, np, C);
   }
   fr(iBuf); fr(fBuf); fr(hBuf);
+  return true;
 }
 #endif
 
@@ -4849,17 +4690,15 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
 #if LF_OFOLD_MOE80_I8_V2
   const bool fusedSmallI8V2 = (C == 64 && (Hd == 16 || Hd == 32));
-  if (!fusedSmallI8V2 && moeSwiglu80I8V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+  if (int8Asked() && !fusedSmallI8V2 && moeSwiglu80I8V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #elif LF_OFOLD_MOE80_I8
   const bool fusedSmallI8 = (C == 64 && (Hd == 16 || Hd == 32));
-  if (!fusedSmallI8 && moeSwiglu80I8(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+  if (int8Asked() && !fusedSmallI8 && moeSwiglu80I8(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
 #if LF_OFOLD_MOE80_V3_ANY
-  moeSwiglu80V3(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
-  return true;
+  return moeSwiglu80V3(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
 #elif LF_OFOLD_MOE80_V2 || LF_OFOLD_MOE80_I8
-  moeSwiglu80V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
-  return true;
+  return moeSwiglu80V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
 #else
   const bool fusedSmall = (C == 64 && (Hd == 16 || Hd == 32));
   // Bound all three requests together. Reserve 128 rows per expert for tile padding
