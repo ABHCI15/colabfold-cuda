@@ -4,9 +4,9 @@
 // Discovered by open-ended CuBeans elementary-DAG evolution on real OpenBind-0 24-block dumps
 // (CuBeans/pfkernels/cbean_diff_fresh_cta_bg_evo.py & cbean_diff_fresh_p999_evo.py):
 //   - 100% single-step fresh (zero cross-step state), 100% sample-independent (S=1 == S=5).
-//   - Evolved P99.9 worst-token-safe tile selector (immune to single-tile sel_max spikes):
+//   - Evolved shift-invariant P99.9 worst-token-safe tile selector (invariant to any bias shift B -> B + C):
 //       S_sel(qb, kb) = (Q_bar[qb] . K_bar[kb]) * scale + 1.659 * (Q_rad[qb] * K_rad[kb]) * scale + B_max[qb, kb]
-//       T_thr(qb)     = 0.9586 * mean_kb(S_sel)
+//       T_thr(qb)     = mean_kb(S_sel) - 0.08 * (max_kb(S_sel) - mean_kb(S_sel))
 //   - Evolved PM=2 static bias-marginal exp-weighted coarse pooling:
 //       w_bm[h, kb, r] = softmax_r(mean_q(B[h, q, kb*32 + r]))
 //       K_bar[kb] = sum_r w_bm * K[kb*32 + r],  V_bar[kb] = sum_r w_bm * V[kb*32 + r]
