@@ -18,6 +18,9 @@
 #ifndef LF_FG2R48_L2_SM89
 #define LF_FG2R48_L2_SM89 1
 #endif
+#ifndef LF_DIFF_BIAS_E8_SM89
+#define LF_DIFF_BIAS_E8_SM89 0
+#endif
 #if LF_FG2R48_L2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +65,22 @@ bool readyPack(int cc); // as ready(): sm_120 (or sm_89 if LF_TOK_PACK_SM89) cod
 template <class OT>
 void launchPack(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out, int n, int heads, float scale, const float* qBias,
                 size_t rows, unsigned* pvOvf, cudaStream_t stream);
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+// Returns true iff native sm_89 device code for both FP16 (ready(89)) and E4M3 bias paths is configured.
+bool readyE8(int cc);
+void launchOut8E8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, uint8_t* out,
+                  int n, int heads, float scale, const float* qBias, size_t rows,
+                  unsigned* pvOvf, cudaStream_t stream);
+void launchHalfE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, half* out,
+                  int n, int heads, float scale, const float* qBias, size_t rows,
+                  unsigned* pvOvf, cudaStream_t stream);
+#if LF_TOK_PACK12
+bool readyPackE8(int cc);
+template <class OT>
+void launchPackE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, OT* out, int n, int heads, float scale,
+                  const float* qBias, size_t rows, unsigned* pvOvf, cudaStream_t stream);
+#endif
 #endif
 }  // namespace fg2r48l2
 #endif
