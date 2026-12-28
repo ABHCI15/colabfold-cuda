@@ -21,6 +21,10 @@ struct FuseGin {
   float qs = 0.f;
   float vScale = 1.f;
   bool biasChain = false;  // includes a bias on the following attention
+#if LF_FL_SP_SEER != 0
+  bool sparseOk = false;
+  int heads = 0;
+#endif
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -154,6 +158,11 @@ struct ParamsGG {
   float e8hg = 0.f, e8io = 0.f;
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
+#if LF_FL_SP_SEER != 0
+  half* seerQ = nullptr;
+  uint16_t* seerK = nullptr;
+  int seerT = 0;
+#endif
 };
 
 struct ParamsGGE : ParamsGG {
@@ -1560,6 +1569,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                              :: "l"(gBase + (uint64_t)hh * (uint64_t)slotB), "r"(su(Ys) + (uint32_t)hh * 2048u) : "memory");
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if constexpr (!EDGE) {
+              if (p.seerK && p.tt) seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+            }
+#endif
             return;
           }
         }
@@ -1639,6 +1653,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             issueP(k + NST_BUF);
           }
         }
+#if LF_FL_SP_SEER != 0
+        if constexpr (!EDGE) {
+          if (blk == 0 && p.seerQ && p.tt) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+        }
+#endif
         return;
       }
       const uint32_t Ysu = su(Ys);
@@ -2213,6 +2232,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   };
 
   if (useEdge) {
+#if LF_FL_SP_SEER != 0
+    fl90::SEER_READY = false;
+#endif
     if (go.gatherE8) { fprintf(stderr, "runGateGin<edge>: unconsumed gatherE8\n"); lfExit(1); }
     ParamsGGE p{};
     const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + er - 1) / er;
@@ -2422,6 +2444,19 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.tt = true;
     fl90::KV16_BUF = buf; fl90::KV16_L = n; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
   }
+#if LF_FL_SP_SEER != 0
+  fl90::SEER_READY = false;
+  if (fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      n >= LF_FL_SP_MIN_N && n <= seer::MAX_N && p.tt && p.kvPack != nullptr &&
+      k8 && q8 && p.v8t) {
+    auto& sm = seer::metaDev();
+    p.seerQ = sm.qMean;
+    p.seerK = sm.kBox;
+    p.seerT = (n + 63) / 64;
+    fl90::SEER_READY = true;
+  }
+#endif
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   static const int ggK136Env2 = -1;
   const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
