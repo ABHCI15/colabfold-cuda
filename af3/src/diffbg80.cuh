@@ -36,11 +36,11 @@ static constexpr float BG_LOG2E = 1.4426950408889634f;
 static constexpr float BG_LN2   = 0.6931471805599453f;
 
 #if LF_DIFF_BG80 == 2
-static constexpr float EVOLVED_CRAD     = 1.659f;
-static constexpr float EVOLVED_MEAN_MUL = 1.0000f;
+static constexpr float EVOLVED_CRAD       = 1.659f;
+static constexpr float EVOLVED_SPREAD_MUL = 0.000f;
 #else
-static constexpr float EVOLVED_CRAD     = 1.659f;
-static constexpr float EVOLVED_MEAN_MUL = 0.9586f;
+static constexpr float EVOLVED_CRAD       = 1.659f;
+static constexpr float EVOLVED_SPREAD_MUL = 0.080f;
 #endif
 
 // SMEM per stage: KA(32x32=2048) + KB(32x16=1024) + VA(32x32=2048) + VB(32x16=1024) + B(32x32=2048) = 8192 B
@@ -158,8 +158,9 @@ __device__ __forceinline__ uint32_t packH2(float a, float b) {
 //    Factorizes tile log2-sum-exp as 2^(bRowMax + 5) * bRowW32 where
 //    bRowMax = max_{k in tile} B[q, k] and bRowW32 = (1/32) * sum_{k in tile} 2^(B[q, k] - bRowMax) in [1/32, 1].
 //    This keeps the +5 block multiplicity out of the absolute FP16 bias (preventing half(-32768 + 5) == -32768
-//    and half(+65504 + 5) == +inf) while allowing exp2(delta + 5) * bRowW32 after subtracting the running max
-//    so subnormal tail tiles (e.g. delta = -26, W = 32 -> 2^-21) do not underflow before W acts.
+//    and half(+65504 + 5) == +65504, with overflow starting at 65520) while allowing exp2(delta + 5) * bRowW32
+//    after subtracting the running max so subnormal tail tiles (e.g. delta = -26, W = 32 -> 2^-21) do not underflow
+//    before W acts.
 // ----------------------------------------------------------------------------
 __global__ void prepStaticBiasRowMaxWK(const half* __restrict__ bias, int biasStride,
                                        half* __restrict__ bRowMax, half* __restrict__ bRowW32,
@@ -345,7 +346,7 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
                                uint8_t* __restrict__ actList,
                                uint64_t* __restrict__ actMask,
                                int heads, int nq, int nk, int nkPad,
-                               float scale, float cRad, float meanMul, int minFine) {
+                               float scale, float cRad, float spreadMul, int minFine) {
   // grid = ((nq + 3) / 4, rows * heads), 128 threads (4 warps): all 4 warps share K_bar in SMEM!
   const int rh   = (int)blockIdx.y;
   const int h    = rh % heads;
@@ -380,6 +381,7 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
 
   float sSel[4];
   float sumSel = 0.f;
+  float maxSel = -INFINITY;
 
 #pragma unroll
   for (int it = 0; it < 4; ++it) {
@@ -398,6 +400,7 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
       const float sc  = qkb + cRad * qkr + bmx;
       sSel[it] = sc;
       sumSel  += sc;
+      maxSel   = nanMaxf(maxSel, sc);
     } else {
       sSel[it] = -1e30f;
     }
@@ -406,9 +409,12 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) {
     sumSel += __shfl_xor_sync(0xffffffffu, sumSel, m);
+    maxSel  = nanMaxf(maxSel, __shfl_xor_sync(0xffffffffu, maxSel, m));
   }
-  const float thr   = meanMul * (sumSel / (float)nk);
-  const bool readAll = !isfinite(thr);     // (a score past FP16 as well: the row then reads every block, the dense answer)
+  const float meanSel = sumSel / (float)nk;
+  // Shift-invariant threshold: invariant to any additive constant shift B -> B + C.
+  const float thr     = meanSel - spreadMul * (maxSel - meanSel);
+  const bool readAll  = !isfinite(thr);    // (a score past FP16 as well: the row then reads every block, the dense answer)
 
   uint32_t m0 = __ballot_sync(0xffffffffu, (lane < nk)      && (readAll || sSel[0] >= thr));
   uint32_t m1 = __ballot_sync(0xffffffffu, (lane + 32 < nk) && (readAll || sSel[1] >= thr));
@@ -891,6 +897,7 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
       float score = __half2float(bias[((size_t)h * n + i) * stride + j0 + j]);
 #pragma unroll
       for (int d = 0; d < D; ++d) score = fmaf(q[d], K[j][d], score);
+      if (score == -INFINITY) continue;
       const float next = fmaxf(m, score), prior = exp2f(m - next), p = exp2f(score - next);
       sum = sum * prior + p;
 #pragma unroll
@@ -899,10 +906,11 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
     }
   }
   if (!live) return;
+  const float invSum = (sum != sum) ? sum : ((sum > 0.f) ? (1.f / sum) : 0.f);
   const half* gate = base + (size_t)i * W4 + 3 * Wd;
 #pragma unroll
   for (int d = 0; d < D; ++d)
-    out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] / sum) / (1.f + expf(-__half2float(gate[d]))));
+    out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] * invSum) / (1.f + expf(-__half2float(gate[d]))));
 }
 
 inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
@@ -951,7 +959,7 @@ inline void run(const half* qkvg, const half* biasHalf, int biasStride,
       qkvg, qBias, bColW, qBar, qRad, kBar, kRad, vBar, n, HEADS, nk, nkPad);
   selectTiles32K<<<dim3((unsigned)((nq + 3) / 4), (unsigned)rh), 128, 0, stream>>>(
       qBar, qRad, kBar, kRad, bMaxNat, actCnt, actList, actMask,
-      HEADS, nq, nk, nkPad, scale, EVOLVED_CRAD, EVOLVED_MEAN_MUL, MIN_FINE);
+      HEADS, nq, nk, nkPad, scale, EVOLVED_CRAD, EVOLVED_SPREAD_MUL, MIN_FINE);
   diffAttn48Bg80K<<<dim3((unsigned)rows, (unsigned)(nq * HEADS)), 64, SMEM_BYTES, stream>>>(
       qkvg, biasHalf, biasStride, kBar, vBar, bRowMax, bRowW32, nkPad,
       actCnt, actList, actMask, out, n, HEADS, nq, nk, scale, qBias, ovf);
