@@ -6,6 +6,7 @@
 // triangles exchange. The pair stays sharded for the distogram and denoiser setup. Each rank keeps its
 // share on the device or parks it on the host while sampling. confidenceHeadSharded uses the shares
 // again. After scoring the last sample, finishSplit() releases the buffers and the nonzero ranks leave.
+#include <utility>
 #include "inference.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
@@ -53,6 +54,11 @@ inline void shardedBlocksEf2(mg::Shared& S, size_t held, int T, int C, const std
 inline const float* EF2_MG_SINPUTS = nullptr;
 inline int EF2_MG_SI = 0;
 inline B16Host EF2_ZI_HOST{};                 // this rank's rows of the encoder's pair, pinned: added into the injection every pass
+// At a boundary where both old contents are dead, borrow the larger pinned
+// allocation. If both are short, grow the larger one and retain the smaller.
+inline void preferEf2Host(B16Host& dst, B16Host& spare, size_t bytes) {
+  if (dst.have < bytes && spare.have > dst.have) std::swap(dst, spare);
+}
 __global__ void opmAddClamped16K(__nv_bfloat16* pair, const float* X, const float* b, const float* count, int bi, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
@@ -239,6 +245,10 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
   for (int loop = 0; loop < loops; ++loop) {
     size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
     const bool park = !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
+    // Only move an MSA allocation before its first use. A later pass may
+    // need that first result, even when it does not call the encoder.
+    if (msa && loop == 0 && !park) preferEf2Host(EF2_ZI_HOST, EF2_SHARE_HOST, heldBytes);
+    if (!msa && park) preferEf2Host(EF2_SHARE_HOST, EF2_ZI_HOST, heldBytes);
     if (park) {                                        // z waits in host memory through the encoders' blocks
       if (heldBytes) CK(cudaMemcpyAsync(shareHost(heldBytes), zl, heldBytes, cudaMemcpyDeviceToHost, STREAM));
       mg::release({ "sh.z" }, mg::FREE);
@@ -373,6 +383,9 @@ inline bool parkShareEf2(int T, int C) {
   const size_t bytes = (size_t)sh::storedRows(T, mg::RANK) * T * C * 2;
   size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
   if (mg::everyRankHas(bytes + sh::wholeFormBytes(T, C, 2) + t / 8)) return true;
+  // The last MSA read has been enqueued on STREAM. Parking writes on
+  // that same stream, and overwrites the share size below.
+  preferEf2Host(EF2_SHARE_HOST, EF2_ZI_HOST, bytes);
   shareHost(bytes);
   EF2_SHARE_HOST.bytes = EF2_ZS->bytes;
   if (bytes) CK(cudaMemcpyAsync(EF2_SHARE_HOST.p, EF2_ZS->local, bytes, cudaMemcpyDeviceToHost, STREAM));
