@@ -4143,8 +4143,9 @@ inline std::vector<std::string> matrixText2(const float* m, int L) {
 inline void appendMatrix2(std::string& j, const float* m, int L) { for (const auto& piece : matrixText2(m, L)) j += piece; }
 inline std::vector<float> download(const float* d, size_t n) {
   std::vector<float> h(n);
+  // (one wait, not two: the copy runs behind the work already on STREAM, which is not always the thread's default stream)
+  CK(cudaMemcpyAsync(h.data(), d, n * 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  CK(cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost));
   return h;
 }
 // Compare a device tensor against an exported oracle tensor, if that oracle exists.
