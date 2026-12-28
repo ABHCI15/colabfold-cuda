@@ -4731,6 +4731,9 @@ static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 #ifndef LF_TOK_7WG_PRE
 #define LF_TOK_7WG_PRE 1
 #endif
+#ifndef LF_TOK_7WG_B8_PRE
+#define LF_TOK_7WG_B8_PRE 1
+#endif
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p) {
 #if LF_FL90
@@ -4893,6 +4896,13 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
   uint32_t bFold = 0x05f405f4u;
   int cs = 0; uint32_t cph = 0, cStOff = 0, cSD = 0;
+  constexpr bool PRE_B8 = (LF_TOK_7WG_B8_PRE != 0) && BIAS_E8;
+  const uint32_t bRowOff0 = PRE_B8 ? (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)) : 0u;
+  uint32_t bRaw[4];
+  auto loadRaw7 = [&](int s, uint32_t ph, uint32_t stOff) __attribute__((always_inline)) {
+    barWait(full + s, ph);
+    ldsm4x(bRaw, su(smem) + stOff + bOffStage + bRowOff0);
+  };
 
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
@@ -4904,9 +4914,29 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       issueStage(ns, t + 2);
     }
     uint32_t S[keys / 4];
-    barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
-    loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+    if constexpr (PRE_B8) {
+      if constexpr (FIRST_M == 1) loadRaw7(cs, cph, cStOff);
+      e4m3x4ToF16x2Pair(bRaw[0], S[0], S[2]);
+      e4m3x4ToF16x2Pair(bRaw[1], S[1], S[3]);
+      if constexpr (keys >= 32) {
+        e4m3x4ToF16x2Pair(bRaw[2], S[4], S[6]);
+        e4m3x4ToF16x2Pair(bRaw[3], S[5], S[7]);
+      }
+      if constexpr (keys >= 48) {
+        uint32_t r4[4];
+        ldsm4x(r4, bS + brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+        e4m3x4ToF16x2Pair(r4[0], S[8],  S[10]);
+        e4m3x4ToF16x2Pair(r4[1], S[9],  S[11]);
+        if constexpr (keys >= 64) {
+          e4m3x4ToF16x2Pair(r4[2], S[12], S[14]);
+          e4m3x4ToF16x2Pair(r4[3], S[13], S[15]);
+        }
+      }
+    } else {
+      barWait(full + cs, cph);
+      loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+    }
     if constexpr (LAST_M == 1) {
       constexpr int firstMask = keys / 8 - 2;
 #pragma unroll
@@ -4974,6 +5004,12 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
         p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
       }
       l0 += p0; l1 += p1;
+    }
+    if constexpr (PRE_B8 && LAST_M == 0) {
+      const int ns1 = (cs + 1 == NST) ? 0 : (cs + 1);
+      const uint32_t ph1 = (cs + 1 == NST) ? (cph ^ 1u) : cph;
+      const uint32_t stOff1 = (cs + 1 == NST) ? 0u : (cStOff + STAGE_B);
+      loadRaw7(ns1, ph1, stOff1);
     }
     wgWait0(); fenceR(S); acc.fence();
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
