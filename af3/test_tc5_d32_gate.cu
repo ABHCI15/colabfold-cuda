@@ -3,8 +3,8 @@
 //        af3/test_tc5_d32_gate.cu af3/src/tc5attn2_tu.cu -Iaf3 -o test-tc5-d32-gate -lcublas -lcublasLt -ldl
 //   ./test-tc5-d32-gate
 // Verifies:
-//   1. Strided trOut=1 720+8 chunk split exactness (n=728, H=8) and non-multiple-of-3 row tail handling (rows=33, 65).
-//   2. Half and BF16 output orientation parity (trOut=0 vs trOut=1 transposed) and relRMS against float64 reference.
+//   1. Forced BF16 kernel split parity for strided trOut=1 (720+8 at n=728, H=8).
+//   2. Gate + A16 fallback, FP16/BF16 orientation and sampled error at 8, 31, 32, 33 and 65 rows.
 //   3. Interleaved median timings for flashGrid2R(A16) vs flashTc32F16R3K across n in [192, 512], H in {4, 8, 10, 12}.
 #include "src/common.cuh"
 #include "src/flash.cuh"
@@ -46,13 +46,13 @@ static void launchTc32Force(const half* qkvg, const half* bias, int stride, OT* 
 template <class OT>
 static double sampleRelRms(const std::vector<half>& hq, const std::vector<half>& hb, const std::vector<float>& hqb,
                            const std::vector<OT>& out, int n, int heads, size_t rows, int stride, float scale,
-                           size_t ors, size_t ops) {
+                           size_t ors, size_t ops, bool checkTail = false) {
   constexpr double LOG2E_D = 1.4426950408889634;
   const int D = 32, W = heads * D;
   double num = 0, den = 0;
-  for (int t = 0; t < 256; ++t) {
-    const size_t r = (size_t)(t * 2654435761u) % rows;
-    const int i = (t * 40503) % n, h = t % heads;
+  for (int t = 0; t < (checkTail ? 257 : 256); ++t) {
+    const size_t r = t == 256 ? rows - 1 : (size_t)(t * 2654435761u) % rows;
+    const int i = t == 256 ? n - 1 : (t * 40503) % n, h = t == 256 ? heads - 1 : t % heads;
     std::vector<double> sc(n);
     double mx = -1e30;
     for (int j = 0; j < n; ++j) {
@@ -77,6 +77,66 @@ static double sampleRelRms(const std::vector<half>& hq, const std::vector<half>&
     }
   }
   return std::sqrt(num / std::max(den, 1e-30));
+}
+
+// View the beginning of the 728-token fixture as a compact QKVG input at
+// each smaller n. Keep the original padded bias stride. Both workspaces
+// are raw cudaMalloc storage for at least capN * capN * heads * 32 words.
+template <class OT>
+static bool checkGateRows(const half* qkvg, const half* bias, const float* qb, void* raw0, void* raw1,
+                          const std::vector<half>& hq, const std::vector<half>& hb, const std::vector<float>& hqb,
+                          int capN, int heads, int stride, float scale) {
+  static_assert(sizeof(OT) == 2);
+  OT *o0 = static_cast<OT*>(raw0), *o1 = static_cast<OT*>(raw1);
+  const char* type = std::is_same_v<OT, half> ? "half" : "bf16";
+  const size_t W = (size_t)heads * 32;
+  const int cut = LF_TC5_D32_MIN_N;
+  std::vector<int> lengths{192, 193};
+  if (cut > 1) lengths.push_back(cut - 1);
+  lengths.push_back(cut);
+  std::sort(lengths.begin(), lengths.end());
+  lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
+  for (int n : lengths) {
+    if (n <= 0 || n > capN) continue;
+    for (int rows : {8, 31, 32, 33, 65}) {
+      if (rows > n) continue;
+      const size_t words = (size_t)rows * n * W, bytes = words * sizeof(OT);
+      const bool expect = n >= cut && rows >= 32;
+      CK(cudaMemsetAsync(o0, 0xff, bytes, STREAM));
+      CK(cudaMemsetAsync(o1, 0x5a, bytes, STREAM));
+      for (int tr : {0, 1}) {
+        const size_t rs = tr ? W : n * W, ps = tr ? rows * W : W;
+        OT* out = tr ? o1 : o0;
+        const bool took = tc5attn2::flashTc32DirectRun(qkvg, bias, stride, out, n, heads, rows, scale, qb, rs, ps);
+        if (took != expect) {
+          std::fprintf(stderr, "FAIL: %s n=%d rows=%d tr=%d gate=%d expected=%d\n", type, n, rows, tr, took, expect);
+          return false;
+        }
+        // A declined chunk must be handled separately. Use the benchmark's
+        // A16 comparator without pulling the entire AF3 dispatcher into this TU.
+        if (!took)
+          flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(
+              qkvg, bias, stride, out, n, heads, rows, scale, qb, n * 4 * W, 4 * W, rs, ps);
+      }
+      CK(cudaStreamSynchronize(STREAM));
+      std::vector<OT> normal(words), transposed(words);
+      CK(cudaMemcpy(normal.data(), o0, bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(transposed.data(), o1, bytes, cudaMemcpyDeviceToHost));
+      for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < n; ++i)
+          if (std::memcmp(&normal[((size_t)r * n + i) * W], &transposed[((size_t)i * rows + r) * W], W * sizeof(OT))) {
+            std::fprintf(stderr, "FAIL: %s n=%d rows=%d transpose mismatch at (%d,%d)\n", type, n, rows, r, i);
+            return false;
+          }
+      const double rms = sampleRelRms(hq, hb, hqb, normal, n, heads, rows, stride, scale, n * W, W, true);
+      if (!(rms < (expect ? 3e-3 : 4e-3))) {
+        std::fprintf(stderr, "FAIL: %s n=%d rows=%d gate=%d relRMS=%.3e\n", type, n, rows, expect, rms);
+        return false;
+      }
+    }
+  }
+  std::printf("PASS %s D32 gate, orientation and numerical checks\n", type);
+  return true;
 }
 
 int main() {
@@ -112,15 +172,9 @@ int main() {
     CK(cudaMemcpy(bias, hb.data(), nb * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(qb, hqb.data(), W * 4, cudaMemcpyHostToDevice));
 
-    // Gate dispatch boundary checks: n=192 declines, n=193 accepts (rows >= 32)
-    if (tc5attn2::flashTc32DirectRun(qkvg, bias, stride, oWhole, 192, heads, 192, scale, qb, (size_t)192 * W, (size_t)W)) {
-      std::fprintf(stderr, "FAIL: n=192 should decline flashTc32DirectRun\n");
+    if (!checkGateRows<half>(qkvg, bias, qb, oWhole, oSplit, hq, hb, hqb, n, heads, stride, scale) ||
+        !checkGateRows<__nv_bfloat16>(qkvg, bias, qb, oWhole, oSplit, hq, hb, hqb, n, heads, stride, scale))
       return 1;
-    }
-    if (!tc5attn2::flashTc32DirectRun(qkvg, bias, stride, oWhole, 193, heads, 33, scale, qb, (size_t)193 * W, (size_t)W)) {
-      std::fprintf(stderr, "FAIL: n=193 rows=33 should accept flashTc32DirectRun\n");
-      return 1;
-    }
 
     const size_t ors = W, ops = (size_t)n * W;
     CK(cudaMemsetAsync(oWhole, 0x5A, rows * n * W * 2, STREAM));
@@ -146,7 +200,7 @@ int main() {
           return 1;
         }
     const double rms = sampleRelRms(hq, hb, hqb, hw, n, heads, rows, stride, scale, ors, ops);
-    std::printf("PASS n=728 (720+8) trOut=1 split & trOut=0/1 bit-parity (relRMS=%.3e)\n", rms);
+    std::printf("PASS forced bf16 n=728 (720+8) trOut=1 split & trOut=0/1 bit-parity (relRMS=%.3e)\n", rms);
     if (!(rms < 3e-3)) return 1;
     CK(cudaFree(qkvg)); CK(cudaFree(bias)); CK(cudaFree(qb));
     CK(cudaFree(oWhole)); CK(cudaFree(oSplit)); CK(cudaFree(oTr0));
