@@ -152,17 +152,18 @@ struct ParamsGG {
   bool tt = false, v8t = false, v8tOnly = false, qPk = false;
   bool q16b = false;         // (LF_Q16_BYTES: 16-bit mode, the queries stored e4m3 through mo8)
   uint32_t v8sc = 0x3c003c00u;
+#if LF_FL_SP_SEER != 0
+  // Use the gap ahead of the aligned tensor map. Preserve the dense bias parameter offsets.
+  half* seerQ = nullptr;
+  uint16_t* seerK = nullptr;
+  int seerT = 0;
+#endif
   CUtensorMap mv8t;
   uint8_t* kvPack = nullptr;
   int kvT = 0;
   float e8hg = 0.f, e8io = 0.f;
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
-#if LF_FL_SP_SEER != 0
-  half* seerQ = nullptr;
-  uint16_t* seerK = nullptr;
-  int seerT = 0;
-#endif
 };
 
 struct ParamsGGE : ParamsGG {
