@@ -695,6 +695,13 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
+#if LF_SPARSE_GRID80_WIDE_SM80
+    sparsegrid80::WIDE_ON = lfmath::allowApprox() &&
+        (m == "openbind0" || m == "boltz2" || m == "rosettafold3" ||
+         m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2") &&
+        sparsegrid80::wideReady();
+    if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
+#endif
 #endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";

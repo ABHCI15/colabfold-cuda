@@ -3430,7 +3430,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // token pass
       size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row), spFixed = 0;
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+      const bool spWide128 = LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) &&
+                             !mg::splitting(pair) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                             sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, pre.c_str());
+      if (spWide128) {
+        perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
+      } else if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
         perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
       }
 #endif
@@ -3504,7 +3509,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // (the sparse form chooses its keys for eight rows together: a chunk ends between two such groups, or the room at hand
       // would change the choice - KITE's finding)
       if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > (size_t)sparsegrid80::RB &&
-          sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str())) R -= R % sparsegrid80::RB;
+          (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % sparsegrid80::RB;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
@@ -3667,7 +3672,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-        else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
+        else if (spWide128 && !q8 && !fl90::GATE_OUT.in
+#if LF_GATE_OUT_SM12
+                 && !go12::GATE_OUT12.in
+#endif
+                 && (R >= (size_t)n || R % sparsegrid80::RB == 0) &&
+                 r0 % sparsegrid80::RB == 0 && (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi) &&
+                 sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
+          if (sparsegrid80::launchWide<half>(qkvgOut, bias, stride, gathered, n, heads, rows, scale, false,
+                                             spMeta, fl90::pvOvfDev(), STREAM)) {
+            fl90::PV_HACC_USED = true;
+            CK(cudaGetLastError());
+          } else {
+            flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+          }
+        } else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
@@ -4031,7 +4051,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool needAct = !mx8PairIn && !gridWaFull && ((streamNorm && !gFused && !anyFused80) || (tr && !streamNorm && !normTransposed && !gFused && !anyFused80));
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
-  const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
+  size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
+  size_t spWidePerRow = 0, spWideFixed = 0;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
+  const bool spWide = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
+                      (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
+                      MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
+                      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                      sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, pre.c_str());
+  if (spWide) {
+    spWidePerRow = sparsegrid80::bytesPerRowWide(n, heads);
+    perRow += spWidePerRow;
+    spWideFixed = sparsegrid80::fixedBytesWide(n, heads);
+  }
+#endif
   // (a tail chunk below minDirectRows falls back from flashGrid2RDirect to grid.out16 while the prior chunk's larger
   // qkvg/gathered buffers stay in scratch; reserve that worst-case tail out16 buffer up front)
   const size_t tailOutReserve = (LF_GRID_DIRECT && directOut && minDirectRows > 1)
@@ -4064,7 +4097,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                               perRow * (size_t)n <= cardBytes() / 4;
   const bool anyStreamWhole = g80StreamWhole || g16StreamWhole;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
-  const size_t baseSpare = spareKept(cardBytes(), 16);
+  const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else {
     // (anyStreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
@@ -4073,9 +4106,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve)));
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
-      const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T);
+      const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T) + spWidePerRow;
       R = std::min<size_t>(R, std::max<size_t>(1, leverRows("grid.rows", perRowFb, maxR, baseSpare)));
     }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
+    if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::RB) R -= R % sparsegrid80::RB;
+#endif
   }
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
@@ -4466,7 +4502,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           continue;
         }
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
-        if (flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
+        bool directDone = false;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
+        if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::RB == 0) &&
+            (r0 % sparsegrid80::RB == 0) && (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi) &&
+            sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
+          if (sparsegrid80::launchWide<P16>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut,
+                                            spMeta, fl90::pvOvfDev(), STREAM)) {
+            fl90::PV_HACC_USED = true;
+            CK(cudaGetLastError());
+            directDone = true;
+          }
+        }
+#endif
+        if (!directDone)
+          directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+        if (directDone) {
           endG256K8();
           if (trOutChunk) {
             bool didOut = false;
@@ -4564,7 +4616,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
   if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
-    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out", "grid.sp.meta" });
   }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
@@ -4855,7 +4907,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         size_t perRow = (size_t)n * (5 * Wd * 2), spFixed = 0;
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         // (the row attention this arms runs every row at once: its sparse form's two buffers are in the plan too - CODEX's finding)
-        if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
+        if (LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && (MASK_ALL_ONES || !mask) &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, gPre.c_str())) {
+          perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
+        } else if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
           perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
         }
 #endif
