@@ -12,9 +12,19 @@
 // assembled here from the shared atoms instead: entry (a,b) is the dot of the two rows over the
 // atoms they have in common. Same matrix, without the N*3 columns of zeros.
 //
-// 🔴 THE DIHEDRAL IS NOT THE ONE WE USE FOR BOLTZ. Protenix takes r_ij = x_j - x_i where Boltz (and
-// our forceguide.cuh dihedral) takes x_i - x_j. That flips sign(ipr) and so the sign of phi. Do not
-// reuse one for the other; the orientations are derived under each model's own convention.
+// On the dihedral, correcting what this header first said. Protenix takes r_ij = x_j - x_i where
+// Boltz (and our featuriser) takes x_i - x_j, and I wrote that this flips the sign of phi. It does
+// not. Negating all three vectors leaves m = r_ij x r_kj and n = r_kj x r_kl unchanged, and Boltz's
+// acos form carries its own flip (dot(cr, rkj) < 0) that compensates for the one in sign(ipr).
+// Measured over random quadruples of both handednesses: same sign every time, so the orientations
+// the featuriser stores can be reused here as they are.
+//
+// They do differ in precision: acos loses accuracy where |cos| approaches 1, and the two forms part
+// company by up to ~1e-9 there. That is far below any buffer, but it is why this file computes phi
+// with atan2 as Protenix does, rather than calling the featuriser's version.
+//
+// The GRADIENTS are genuinely different code and are not interchangeable: Protenix's is the GROMACS
+// form transcribed below, and ours for Boltz is a finite-difference-free form of its own.
 #pragma once
 #include <algorithm>
 #include <cmath>
