@@ -4,6 +4,7 @@
 // and narrowed into it) - every output compared, the two timed interleaved. B200 only (a binary with sm_100a code):
 //
 //   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_bwd.cu -o test-tc5-bwd -lcublas -lcublasLt -lcurand -ldl && ./test-tc5-bwd [nodb]
+#define LF_GRAD_TEST_REQUIRE_TC_BWD
 #include "ops.cuh"
 #include <algorithm>
 #include <curand.h>

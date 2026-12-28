@@ -1713,6 +1713,13 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
       return;
     }
   }
+#if defined(LF_GRAD_TEST_REQUIRE_TC_BWD)
+  // All enabled cases in test_tc5_bwd are eligible. A fallback here would compare bwdBf to itself.
+  if (TCB) {
+    fprintf(stderr, "test_tc5_bwd: bwdTc declined B=%d H=%d Q=%d K=%d D=%d\n", a.B, a.H, a.Q, a.K, D);
+    exit(1);
+  }
+#endif
   // the bias gradients summed over CR rows on the chip first (a cluster of CR rows' CTAs): at the triangle's shape,
   // every [q][k] element took one atomic a row - 537 M a call at 512 tokens, the kernel L2-bound at 80% of it
   bool rowShared = a.bias[0].grad || a.bias[1].grad;

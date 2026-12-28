@@ -1247,7 +1247,10 @@ inline bool bwdTcRun(const Sdpa& a, const BiasTile& bt, const __nv_bfloat16* q, 
   if (!tc5::makeMap3Bf(mb, bt.p, { (uint64_t)Npk, (uint64_t)Npq, Hh }, { (uint64_t)bt.ld * 2, (uint64_t)Npq * bt.ld * 2 }, { 64u, (uint32_t)QT, 1u }, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
   bwdTc<DKV><<<(unsigned)grid64, 32 * tcb::WARPS, tcb::Lay::BYTES, STREAM>>>(mq, mk, mv, mo, mb, a, bt.sh != 0, lse, Di, dq, lddq, dk, lddk, dv, lddv,
                                                                               accK, accV, dqo, ldqo, cnt);
-  return cudaGetLastError() == cudaSuccess;
+  // Once submitted this kernel may already be adding into dq and the bias gradients.
+  // A pending CUDA error cannot tell us it is safe to run the fallback on the same buffers.
+  GK(cudaGetLastError());
+  return true;
 }
 }  // namespace flash
 }  // namespace grad
