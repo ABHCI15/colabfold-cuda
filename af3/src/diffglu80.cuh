@@ -18,7 +18,7 @@
 //     HBM round-trip and unfused swigluK<half, true> launches.
 //   - LF_DIFF16_OPENDDE_SM80 (default 0): Rescues 2-branch upSwiglu80K on wide/long models (OpenDDE-v2
 //     N=1000 S=5 & N=960 S=1) where trunk C=512 sets SCRATCH_DIRECT=true, replacing !SCRATCH_DIRECT /
-//     roomFor() / lazy 24-alloc cache with static (shape, card) wave-fill dispatch (cardBytes >= 12 GiB,
+//     roomFor() / lazy 24-alloc cache with static (shape, card) wave-fill dispatch (cardBytes >= 11 GiB,
 //     rows >= 768, >= 85% wave fill on A100/A30), a single load-time pre-primed contiguous heldPool() slab
 //     with evict()-before-alloc + FORGET_HOOKS + clean OOM decline (0 lfFailJob/lfExit), and ptxVersion in [80, 89).
 #pragma once
@@ -543,7 +543,7 @@ inline void setSlabModel(const std::string& name) {
 }
 
 // Static Ampere (sm_80..sm_87) readiness with static card VRAM floor (>= 11 GiB, what a 12 GB card reports: protects 8 and 10 GB cards
-// like Protenix-2@600 without any per-fold SCRATCH_DIRECT / roomFor() free-memory dependence).
+// without any per-fold SCRATCH_DIRECT / roomFor() free-memory dependence).
 inline bool sm80SlabOk() {
   if (slabModel == SlabModel::None || !DIFF_HALF) return false;
   static const bool ok = [] {
