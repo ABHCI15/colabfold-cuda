@@ -15,6 +15,12 @@
 // that were tuned there (an RTX PRO 6000's 16-warp forms, an L4's, a B200's): taken only on compute capability 8.0.
 inline bool smallSetsCard() { return ccOf() == 80 && bf16Kernels(); }     // (not a T4's build run on an A100)
 #include "flash.cuh"
+#include "trim16_mode.h"
+#if LF_TRIM16_SM89
+#include "trim16.h"
+#include "q16bytes.h"
+#include <cstring>
+#endif
 #include <cuda_bf16.h>
 
 // LayerNorm of a block's R rows into shared memory as f16, a warp a row and several rows' loads in
@@ -83,12 +89,20 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
 #define LN_ROWS_IN_FLIGHT 8
 #endif
 // EIGHT false: never ln8.cuh's form, whose registers a kernel of four blocks an SM does not have
+#if LF_TRIM16_SM89
+template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, bool TRIM16 = false, class RowOf>
+#else
 template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, class RowOf>
+#endif
 __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                                const float* __restrict__ offset, half* Xs, int LDX, int warp, int lane) {
 #if LN8_DEVICE
   if constexpr (EIGHT && C == 128 && std::is_same_v<PT, __nv_bfloat16> && !FAST_VAR && (R / WARPS) % 8 == 0 && MAX_B == LN_ROWS_IN_FLIGHT) {
+#if LF_TRIM16_SM89
+    ln8Group<R / WARPS, WARPS, TRIM16>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
+#else
     ln8Group<R / WARPS, WARPS>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
+#endif
       const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
       *reinterpret_cast<uint2*>(Xs + r * LDX + c) = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
     });
@@ -98,7 +112,11 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
   constexpr int RPW = R / WARPS, B = MAX_B > 0 && RPW % MAX_B == 0 ? MAX_B
                                   : (MAX_B >= 4 && RPW % 4 == 0) ? 4 : ((MAX_B >= 2 && RPW % 2 == 0) ? 2 : 1), K = C / 32;
 #if LN_VEC16
+#if LF_TRIM16_SM89
+  if constexpr (!std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1 && !TRIM16) {
+#else
   if constexpr (!std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1) {
+#endif
     // a bf16 row 4/8/16 bytes a lane (including C 384 -> K 12 -> VEC 4 uint2 loads/stores, where K % 8 == 0 left
     // OpenDDE's 384-channel triangleOutK and transitionUpK on 2-byte scalar loads): a lane's channels
     // (lane + 32 kk) * VEC .. + VEC-1, one load and one store each (opendde transitionUpK<384> 56.1 -> 45.0 ms,
@@ -210,7 +228,24 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
       for (int k = 0; k < K; ++k) {
         float sk = MAX_B > 1 ? sc[k] : scale[lane + 32 * k];
         float ok = MAX_B > 1 ? of[k] : offset[lane + 32 * k];
+#if LF_TRIM16_SM89
+        float z = (v[k] - mean) * inv;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if constexpr (TRIM16) {
+          const half q = __float2half_rn(trim16::off<true, true>(z));
+          uint16_t u;
+          memcpy(&u, &q, 2);
+          uint32_t r = trim16::row<true, true>((uint32_t)u);
+          uint16_t ru = (uint16_t)r;
+          half qh;
+          memcpy(&qh, &ru, 2);
+          z = __half2float(qh);
+        }
+#endif
+        xrow[32 * k] = __float2half(z * sk + ok);
+#else
         xrow[32 * k] = __float2half((v[k] - mean) * inv * sk + ok);
+#endif
       }
     }
   }
@@ -1314,7 +1349,11 @@ constexpr int gridInMinB(int C, int WARPS, int NCI, int MT) {
 template <int C, int NQ, int WARPS, class PT = float, int NCI = 64, int MT = 1,
           int MINB = gridInMinB(C, WARPS, NCI, MT), bool HACC = false,
           bool VT16 = false,   // VT16 (with vt8, whole grid rows): a tile's 16 rows are 16 aligned keys of one grid row, so v is stored 16 bytes at a time
-          bool NOGATE = false> // NOGATE: go12's (flash.cuh) - q, k and v alone, the gate quarter neither staged, multiplied nor written
+          bool NOGATE = false // NOGATE: go12's (flash.cuh) - q, k and v alone, the gate quarter neither staged, multiplied nor written
+#if LF_TRIM16_SM89
+          , bool TRIM16 = false // RF3 sm_89 opt-in (-DLF_TRIM16_SM89=1): Q/K/V mantissa trims (+ optional pre-affine 1/16 LN when LF_TRIM16_SM89_LN=1)
+#endif
+          >
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, NCI, C))) gridInK(const float* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap,
@@ -1404,7 +1443,11 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     if (mt > 0) __syncthreads();
+#if LF_TRIM16_SM89
+    lnRowsToShared<C, XR, WARPS, PT, false, LN_ROWS_IN_FLIGHT, true, TRIM16 && HACC16 && LF_TRIM16_SM89_LN>(pair, [&](int r) {
+#else
     lnRowsToShared<C, XR, WARPS, PT>(pair, [&](int r) {
+#endif
         size_t q;
         if constexpr (VT16) { int len; q = tileAt(r >> 4, len) + (r & 15); if ((r & 15) >= len) return (size_t)SIZE_MAX; }
         else q = row0 + (MT == 1 ? r : ((r >> 4) * MT + mt) * 16 + (r & 15));
@@ -1698,8 +1741,31 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
           int r = i * (32 / (NC / 8)) + r_base;
           size_t row = tileRow0 + r;
+#if LF_TRIM16_SM89
+          if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen)) {
+            uint4 v = *reinterpret_cast<const uint4*>(Ys + r * LDW + c_out);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+            if constexpr (TRIM16 && HACC16) {
+              using Round = bytes16::RoundBits<true>;
+              const int col = j * NC;
+              if (col < WQ) {
+                v.x = bytes16::roundKV16x2<Round::q>(v.x); v.y = bytes16::roundKV16x2<Round::q>(v.y);
+                v.z = bytes16::roundKV16x2<Round::q>(v.z); v.w = bytes16::roundKV16x2<Round::q>(v.w);
+              } else if (col < 2 * WQ) {
+                v.x = bytes16::roundKV16x2<Round::k>(v.x); v.y = bytes16::roundKV16x2<Round::k>(v.y);
+                v.z = bytes16::roundKV16x2<Round::k>(v.z); v.w = bytes16::roundKV16x2<Round::k>(v.w);
+              } else if (col < 3 * WQ) {
+                v.x = bytes16::roundKV16x2<Round::v>(v.x); v.y = bytes16::roundKV16x2<Round::v>(v.y);
+                v.z = bytes16::roundKV16x2<Round::v>(v.z); v.w = bytes16::roundKV16x2<Round::v>(v.w);
+              }
+            }
+#endif
+            *reinterpret_cast<uint4*>(out + (row - wlo) * outStride + j * NC + gateBase + c_out) = v;
+          }
+#else
           if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen))
             *reinterpret_cast<uint4*>(out + (row - wlo) * outStride + j * NC + gateBase + c_out) = *reinterpret_cast<const uint4*>(Ys + r * LDW + c_out);
+#endif
         }
       }
     }
@@ -2649,6 +2715,47 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   // one form of the kernel (PT: the pair's type; H, V, G: gridInK's HACC, VT16, NOGATE)
   auto go1 = [&](auto pt, auto H, auto V, auto G) {
     using PT = decltype(pt);
+#if LF_TRIM16_SM89
+    auto launch = [&](auto trimTag) {
+      constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && decltype(H)::value && C == 128 && NQ == 512 && MT == 1;
+      constexpr auto kern = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, decltype(H)::value, decltype(V)::value, decltype(G)::value, TR>;
+      static LF_TLS bool attr = false, ptxOk = true;
+      if (!attr) {
+        if constexpr (TR) {
+          cudaFuncAttributes fa{};
+          if (cudaFuncGetAttributes(&fa, kern) != cudaSuccess || fa.ptxVersion < 89) { (void)cudaGetLastError(); ptxOk = false; }
+        }
+        if (ptxOk) smemAttr(kern, (int)smem);
+        attr = true;
+      }
+      if constexpr (TR) {
+        if (!ptxOk) {
+          constexpr auto fb = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, decltype(H)::value, decltype(V)::value, decltype(G)::value, false>;
+          static LF_TLS bool attrFb = false;
+          if (!attrFb) { smemAttr(fb, (int)smem); attrFb = true; }
+          fb<<<blocksIn, 32 * WARPS, smem, STREAM>>>(pair, lnScale, lnOffset, WqT, out, n, q0, rows, tr, WbT, bias, heads, stride, swap, qb,
+                                                     kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f
+#if LF_GRID_QG_PACK
+                                                     , false
+#endif
+                                                     );
+          return;
+        }
+      }
+      kern<<<blocksIn, 32 * WARPS, smem, STREAM>>>(pair, lnScale, lnOffset, WqT, out, n, q0, rows, tr, WbT, bias, heads, stride, swap, qb,
+                                                  kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f
+#if LF_GRID_QG_PACK
+                                                  , kv8 && GRID_Q8.qs != 0.f && GRID_Q8.qgPack
+#endif
+                                                  );
+    };
+    if constexpr (decltype(H)::value && C == 128 && NQ == 512 && MT == 1) {
+      if (!kv8 && proc().noFp8 && !fp8Tensor() && ccOf() == 89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) trim16::dispatch(launch);
+      else launch(std::false_type{});
+    } else {
+      launch(std::false_type{});
+    }
+#else
     constexpr auto kern = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, decltype(H)::value, decltype(V)::value, decltype(G)::value>;
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr(kern, (int)smem); attr = true; }
@@ -2658,6 +2765,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
                                                 , kv8 && GRID_Q8.qs != 0.f && GRID_Q8.qgPack
 #endif
                                                 );
+#endif
     if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
   };
   using F = std::false_type; using T = std::true_type;

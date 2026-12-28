@@ -5,6 +5,12 @@
 #ifndef LF_TRIM16_RF3
 #define LF_TRIM16_RF3 1
 #endif
+#ifndef LF_TRIM16_SM89
+#define LF_TRIM16_SM89 0
+#endif
+#ifndef LF_TRIM16_SM89_LN
+#define LF_TRIM16_SM89_LN 0
+#endif
 
 namespace trim16 {
 #if LF_TRIM16_RF3

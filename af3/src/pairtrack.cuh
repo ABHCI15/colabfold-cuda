@@ -1019,11 +1019,25 @@ template <int CC = 256, class F> void wideWarps(int C, F f) {
   }
 }
 // triIn256K's template for a warp count (the rounded form at TRIIN_ROUNDED)
+#if LF_TRIM16_SM89
+template <int CC, int WI, class TA, class PT = float, bool TRIM16 = false> constexpr auto triIn256For() {
+#if LF_TRICONTRACT_H16_SM12
+  if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT, 1, triInDefaultMinB(CC, WI, TRIIN_XROUNDS, 1), half, false, TRIM16>;
+  else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2, triInDefaultMinB(CC, 4, 1, 2), half, false, TRIM16>;
+  else return triIn256K<CC, WI, TA, 1, false, PT, 1, triInDefaultMinB(CC, WI, 1, 1), half, false, TRIM16>;
+#else
+  if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT, 1, triInDefaultMinB(CC, WI, TRIIN_XROUNDS, 1), half, TRIM16>;
+  else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2, triInDefaultMinB(CC, 4, 1, 2), half, TRIM16>;
+  else return triIn256K<CC, WI, TA, 1, false, PT, 1, triInDefaultMinB(CC, WI, 1, 1), half, TRIM16>;
+#endif
+}
+#else
 template <int CC, int WI, class TA, class PT = float> constexpr auto triIn256For() {
   if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT>;
   else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2>;
   else return triIn256K<CC, WI, TA, 1, false, PT>;
 }
+#endif
 inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction stays f16 into f32)
   static LF_TLS int major = ccMajor();
   return major >= 8;
@@ -1351,7 +1365,11 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
         if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
         auto in = [&](RectMap rm, size_t rows, TQ* ao, TQ* bo, half* t2o) {
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false);
+            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false
+#if LF_TRIM16_SM89
+            , nullptr
+#endif
+            );
         };
         RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
         in(whole, cs, nullptr, b, nullptr);
@@ -1442,7 +1460,11 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
         if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
         auto in = [&](RectMap rm, size_t rows, B16* ao, B16* bo, half* t2o) {
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false);
+            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false
+#if LF_TRIM16_SM89
+            , nullptr
+#endif
+            );
         };
         RectMap rmWhole{}; if (K < C) rmWhole.ab1 = K / 8;
         in(rmWhole, cs, nullptr, b, nullptr);
@@ -2094,7 +2116,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 constexpr auto kern = triIn256For<CC, WI, F8, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs8 + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn, /*m8tile=*/false));
+                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn, /*m8tile=*/false
+#if LF_TRIM16_SM89
+                  , nullptr
+#endif
+                  ));
             });
           }
 #if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
@@ -2312,11 +2338,49 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               constexpr int WI = decltype(warps)::value;
               RectMap rmIn{}; if (products < C) rmIn.ab1 = (products + 7) / 8;
               WITH_PAIR_T(
+#if LF_TRIM16_SM89
+                auto launchTriIn = [&](auto trimTag) {
+                  constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && CC == 128;
+                  static LF_TLS bool attr = false, ptxOk = true;
+                  constexpr auto kern = triIn256For<CC, WI, __nv_bfloat16, PT, TR>();
+                  if (!attr) {
+                    if constexpr (TR) {
+                      cudaFuncAttributes fa{};
+                      if (cudaFuncGetAttributes(&fa, kern) != cudaSuccess || fa.ptxVersion < 89) { (void)cudaGetLastError(); ptxOk = false; }
+                    }
+                    if (ptxOk) smemAttr(kern, (int)wideTriInSmemW(CC, WI));
+                    attr = true;
+                  }
+                  if constexpr (TR) {
+                    if (!ptxOk) {
+                      constexpr auto fb = triIn256For<CC, WI, __nv_bfloat16, PT, false>();
+                      static LF_TLS bool attrFb = false;
+                      if (!attrFb) { smemAttr(fb, (int)wideTriInSmemW(CC, WI)); attrFb = true; }
+                      fb<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+                        pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, nullptr);
+                      return;
+                    }
+                    fl90::PV_HACC_USED = true;
+                    kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+                      pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, fl90::pvOvfDev());
+                    return;
+                  }
+                  kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+                    pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false, nullptr);
+                };
+                if constexpr (CC == 128) {
+                  if (C == 128 && proc().noFp8 && !fp8Tensor() && ccOf() == 89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) trim16::dispatch(launchTriIn);
+                  else launchTriIn(std::false_type{});
+                } else {
+                  launchTriIn(std::false_type{});
+                });
+#else
                 static LF_TLS bool attr = false;
                 constexpr auto kern = triIn256For<CC, WI, __nv_bfloat16, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn, /*m8tile=*/false));
+#endif
             });
           }
           triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
@@ -2357,7 +2421,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             constexpr auto kern = triIn256For<CC, WI, half, PT>();
             if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
             kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-              pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, RectMap{}, /*m8tile=*/false));
+              pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, RectMap{}, /*m8tile=*/false
+#if LF_TRIM16_SM89
+              , nullptr
+#endif
+              ));
         });
         contract();
         triangleOutRun<CC, WO>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), t2, into(pair), n, np);
