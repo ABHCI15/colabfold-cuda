@@ -265,6 +265,12 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fast-affinity")) fastAffinity = true;
     else if (!strncmp(argv[i], "--affinity=", 11)) affinityChain = argv[i] + 11;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
+#if LF_PHYS_GUIDE
+    // boltz2's and protenix2's physical guidance, Boltz's physical_guidance_update. The featuriser
+    // reads it and exports the guidance tables only when it is given (standalone.h featuriserFlags,
+    // af3_export.h), so the fold only has to accept it and pass it along.
+    else if (!strcmp(argv[i], "--physical-guidance")) {}
+#endif
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
   if ((confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) ||

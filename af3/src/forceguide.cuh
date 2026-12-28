@@ -171,6 +171,89 @@ constexpr int STEREO_INTERVAL = 1;
 
 struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false; };
 
+// ---------------------------------------------------------------- steric overlap
+// boltz/model/potentials/potentials.py VDWOverlapPotential. Protenix's steric term is a different
+// function (VinaStericPotential, two Gaussians and a quadratic), so this is Boltz-2's alone.
+constexpr double VDW_BUFFER = 0.225;
+constexpr double VDW_WEIGHT = 0.125;
+constexpr int VDW_INTERVAL = 5;
+
+// (conns() is defined below: the steric term reads it to leave covalently joined chains alone)
+inline const Conns& conns();
+
+struct Vdw {
+  std::vector<float> radius;          // a dense slot's radius, 0 where it holds no atom
+  std::vector<int> chain;             // ...and its chain, -1 where none
+  std::vector<char> chainBig;         // a chain holding more than one atom (Boltz drops single ions)
+  std::vector<char> joined;           // chain pairs a covalent bond joins, flattened
+  std::vector<int> live;              // the slots that hold an atom
+  int chains = 0;
+  double cell = 5.0;                  // the grid's cell, at least the largest bound
+  bool any = false;
+};
+
+inline bool vdwActive() { return M.has("batch.vdwRadius") && M.len("batch.vdwRadius") > 0; }
+
+inline const Vdw& vdw() {
+  static const Vdw NONE;
+  if (!vdwActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Vdw held;
+  const long id = M.segs[M.at("batch.vdwRadius").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Vdw{};
+
+  const float* r = M.f("batch.vdwRadius");
+  const size_t slots = M.len("batch.vdwRadius");
+  const int dense = (int)M.meta("batch.dense"), tokens = (int)M.meta("batch.tokens");
+  if (dense <= 0 || tokens <= 0 || slots != (size_t)tokens * (size_t)dense) return NONE;
+  const int* asym = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+  if (!asym) return NONE;
+
+  held.radius.assign(r, r + slots);
+  held.chain.assign(slots, -1);
+  double biggest = 0;
+  for (size_t sl = 0; sl < slots; ++sl) {
+    if (!(held.radius[sl] > 0)) continue;
+    held.chain[sl] = asym[sl / (size_t)dense];
+    held.chains = std::max(held.chains, held.chain[sl] + 1);
+    held.live.push_back((int)sl);
+    biggest = std::max(biggest, (double)held.radius[sl]);
+  }
+  if (held.live.empty() || held.chains <= 1) return NONE;   // (one chain: no cross-chain pair)
+
+  held.chainBig.assign((size_t)held.chains, 0);
+  {
+    std::vector<int> count((size_t)held.chains, 0);
+    for (int sl : held.live) count[(size_t)held.chain[sl]] += 1;
+    for (int c = 0; c < held.chains; ++c) held.chainBig[(size_t)c] = count[(size_t)c] > 1;
+  }
+
+  // chains a covalent bond joins are left alone, as Boltz leaves them
+  held.joined.assign((size_t)held.chains * (size_t)held.chains, 0);
+  const Conns& c = conns();
+  for (size_t k = 0; k < c.a.size(); ++k) {
+    const int ca = (size_t)c.a[k] < slots ? held.chain[(size_t)c.a[k]] : -1;
+    const int cb = (size_t)c.b[k] < slots ? held.chain[(size_t)c.b[k]] : -1;
+    if (ca < 0 || cb < 0) continue;
+    held.joined[(size_t)ca * held.chains + cb] = 1;
+    held.joined[(size_t)cb * held.chains + ca] = 1;
+  }
+
+  held.cell = std::max(2.0 * biggest * (1.0 - VDW_BUFFER), 1.0);
+  held.any = true;
+  seen = id;
+  int occupied = 0;
+  for (int c = 0; c < held.chains; ++c) if (held.chainBig[(size_t)c]) ++occupied;
+  printf("steric overlap: %zu atom(s) across %d chains checked for clashes (buffer %.3f, weight %.3f, every %d iterations)\n",
+         held.live.size(), occupied, VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
+  return held;
+}
+
+// PiecewiseStepFunction(thresholds=[0.4], values=[0.125, 0.0]): below the threshold, then above
+inline double vdwWeight(double t) { return t < 0.4 ? VDW_WEIGHT : 0.0; }
+
 inline bool stereoActive() { return M.has("batch.stereoIndex") && M.len("batch.stereoIndex") >= 4; }
 
 inline const Stereos& stereos() {
@@ -309,11 +392,14 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const Conns& c = conns();
   const Chirals& ch = chirals();
   const Stereos& st = stereos();
+  const Vdw& vd = vdw();
   if (step >= steps) return d;                    // (Boltz: step_idx < num_sampling_steps - 1)
   const double t = steeringT(step, steps), w = guidanceWeight(t), lambda = unionLambda(t);
   // the contacts fall silent over the last quarter of the schedule; the bonds and centres do not
   const bool doContacts = p.any && w > 0;
-  if (!doContacts && !c.any && !ch.any && !st.any) return d;
+  const double wVdw = vdwWeight(t);
+  const bool doVdw = vd.any && wVdw > 0;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
@@ -338,7 +424,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool connIt = c.any && (it % CONN_INTERVAL) == 0;
       const bool chiralIt = ch.any && (it % CHIRAL_INTERVAL) == 0;
       const bool stereoIt = st.any && (it % STEREO_INTERVAL) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt) continue;   // (nothing of ours this iteration)
+      const bool vdwIt = doVdw && (it % VDW_INTERVAL) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt) continue;   // (nothing of ours)
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -390,6 +477,72 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             for (int cc = 0; cc < 3; ++cc)
               grad[(size_t)q[v] * 3 + cc] += STEREO_WEIGHT * dE * flip * g[v * 3 + cc];
         }
+      // steric overlap: every cross-chain pair that is too close, found on a uniform grid
+      if (vdwIt) {
+        const size_t nl = vd.live.size();
+        double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+        for (size_t u = 0; u < nl; ++u) {
+          const size_t sl = (size_t)vd.live[u] * 3;
+          for (int cc = 0; cc < 3; ++cc) {
+            const double v = (double)x[sl + cc] + upd[sl + cc];
+            lo[cc] = std::min(lo[cc], v); hi[cc] = std::max(hi[cc], v);
+          }
+        }
+        const double cs = vd.cell;
+        int dim[3];
+        for (int cc = 0; cc < 3; ++cc) dim[cc] = std::max(1, (int)((hi[cc] - lo[cc]) / cs) + 1);
+        const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
+        std::vector<int> head(cells, -1), next(nl, -1);
+        auto cellOf = [&](size_t u) {
+          const size_t sl = (size_t)vd.live[u] * 3;
+          int ix[3];
+          for (int cc = 0; cc < 3; ++cc) {
+            const double v = (double)x[sl + cc] + upd[sl + cc];
+            ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+          }
+          return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
+        };
+        for (size_t u = 0; u < nl; ++u) { const size_t cidx = cellOf(u); next[u] = head[cidx]; head[cidx] = (int)u; }
+        for (size_t u = 0; u < nl; ++u) {
+          const int sa = vd.live[u];
+          const int ca = vd.chain[(size_t)sa];
+          if (!vd.chainBig[(size_t)ca]) continue;
+          int ix[3];
+          {
+            const size_t sl = (size_t)sa * 3;
+            for (int cc = 0; cc < 3; ++cc) {
+              const double v = (double)x[sl + cc] + upd[sl + cc];
+              ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+            }
+          }
+          for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+            const int jx = ix[0] + dx, jy = ix[1] + dy, jz = ix[2] + dz;
+            if (jx < 0 || jy < 0 || jz < 0 || jx >= dim[0] || jy >= dim[1] || jz >= dim[2]) continue;
+            for (int v2 = head[((size_t)jx * dim[1] + jy) * dim[2] + jz]; v2 >= 0; v2 = next[(size_t)v2]) {
+              if ((size_t)v2 <= u) continue;                       // (each pair once)
+              const int sb = vd.live[(size_t)v2];
+              const int cb = vd.chain[(size_t)sb];
+              if (ca == cb) continue;                              // (same chain: not Boltz's business here)
+              if (!vd.chainBig[(size_t)cb]) continue;
+              if (vd.joined[(size_t)ca * vd.chains + cb]) continue;   // (chains a bond joins)
+              const double bound = ((double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb]) * (1.0 - VDW_BUFFER);
+              const size_t ia = (size_t)sa * 3, ib = (size_t)sb * 3;
+              double r3[3], len = 0;
+              for (int cc = 0; cc < 3; ++cc) {
+                r3[cc] = ((double)x[ia + cc] + upd[ia + cc]) - ((double)x[ib + cc] + upd[ib + cc]);
+                len += r3[cc] * r3[cc];
+              }
+              len = std::sqrt(len);
+              if (!(len < bound) || !(len > 0)) continue;          // (far enough apart: no energy)
+              for (int cc = 0; cc < 3; ++cc) {
+                const double g1 = wVdw * -1.0 * r3[cc] / len;      // dE/dd = -1 below the bound
+                grad[ia + cc] += g1;
+                grad[ib + cc] -= g1;
+              }
+            }
+          }
+        }
+      }
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
         continue;
