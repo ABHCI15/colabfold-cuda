@@ -392,6 +392,28 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
       {1264, 502}, {1280, 23}, {1312, 414}, {1344, 32}, {1360, 443}, {1376, 443}, {1392, 443}, {1408, 201},
   };
   const auto find = [&](const auto& t) { for (const auto& e : t) if (e[0] == m) return (int)e[1]; return 0; };
+#ifndef LF_B200_LT8_C256_1209
+#define LF_B200_LT8_C256_1209 1
+#endif
+  if (LF_B200_LT8_C256_1209 && cc == 100 && batch >= 256) {
+    // cuBLASLt 12.9.x (measured 120901, CUDA 12.9.86) B200 C=256 FP8 overrides: ws=0, splitk=1,
+    // 5-round bidirectional median-of-5 sweep, >=2.0% faster than default/B16/B8 pick.
+    // B16_C256: 34/76 wins (16.439 -> 15.698 ms, -4.51%); B8_C256: 31/76 (14.732 -> 14.004 ms, -4.94%).
+    static const bool v1209 = cublasLtGetVersion() >= 120900 && cublasLtGetVersion() < 130000;
+    if (v1209) {
+      static const short B16_C256_1209[][2] = {
+          {224, 414}, {240, 416}, {272, 235}, {320, 29}, {400, 513}, {432, 513}, {496, 513}, {528, 477}, {608, 29}, {688, 24}, {704, 23}, {720, 24},
+          {752, 24}, {784, 29}, {800, 29}, {832, 23}, {896, 24}, {960, 23}, {976, 513}, {1008, 513}, {1040, 412}, {1056, 32}, {1104, 24}, {1136, 185},
+          {1168, 511}, {1200, 24}, {1232, 24}, {1264, 24}, {1296, 460}, {1312, 32}, {1328, 460}, {1360, 419}, {1376, 23}, {1408, 24},
+      };
+      static const short B8_C256_1209[][2] = {
+          {224, 414}, {432, 513}, {496, 513}, {576, 535}, {608, 29}, {688, 24}, {720, 24}, {784, 433}, {800, 194}, {832, 23}, {896, 24}, {928, 23},
+          {944, 194}, {960, 23}, {976, 513}, {1008, 513}, {1040, 215}, {1056, 428}, {1072, 477}, {1088, 31}, {1104, 139}, {1136, 24}, {1152, 31}, {1168, 24},
+          {1200, 24}, {1264, 24}, {1296, 460}, {1312, 32}, {1360, 419}, {1392, 416}, {1408, 24},
+      };
+      if (const int t = e8 ? find(B8_C256_1209) : find(B16_C256_1209)) return t;
+    }
+  }
   return cc == 90 ? (e8 ? find(H8) : find(H16)) : (e8 ? find(B8) : find(B16));
 }
 // The workspace of cuBLASLt's FP8 plans, held from the first eager product on whether that one wants it or not: a captured pass can
