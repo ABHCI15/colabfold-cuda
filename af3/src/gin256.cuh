@@ -12,6 +12,9 @@
 // The pair bias is a seventeenth block of the same products (its heads the block's first columns): exact f32 dot
 // products in the LayerNorm's registers were tried and cost as much as the rest of the kernel.
 #pragma once
+#ifndef LF_QK_BALANCE
+#define LF_QK_BALANCE 0
+#endif
 
 namespace tri90 {
 constexpr int Q_SLOT = 32768, Q_NSLOT = 4, Q_STAGE = NCWG * 2 * 16384, Q_HEADS = 16;
@@ -1154,8 +1157,8 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   QParams p;
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, {(uint64_t)CZ, (uint64_t)NQ + 128, 1}, {(uint64_t)CZ, (uint64_t)(NQ + 128) * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv = 1.f / (16.f * w8.second);
-  p.invQ = p.inv * (qScaleLog2e * 0.25f);
-  p.invK = p.inv * 4.f;
+  p.invQ = p.inv * (qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f));
+  p.invK = p.inv * (LF_QK_BALANCE ? 0.5f : 4.f);
   p.invV = p.inv * vs;
   const size_t wRows = whi < rows ? whi : rows;
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
