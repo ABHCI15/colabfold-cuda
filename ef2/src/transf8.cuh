@@ -26,7 +26,7 @@ constexpr bool BUILT = true;
 constexpr bool BUILT = false;
 #endif
 #ifndef LF_SM12_MX8_UNIT_MMA
-#define LF_SM12_MX8_UNIT_MMA 1
+#define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void mma8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))

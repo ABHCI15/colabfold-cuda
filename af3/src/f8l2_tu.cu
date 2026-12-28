@@ -34,7 +34,7 @@ __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #ifndef LF_SM12_MX8_UNIT_MMA
-#define LF_SM12_MX8_UNIT_MMA 1
+#define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))

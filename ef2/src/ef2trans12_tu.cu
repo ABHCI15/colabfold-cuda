@@ -105,7 +105,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, uint32_t a) {
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 #ifndef LF_SM12_MX8_UNIT_MMA
-#define LF_SM12_MX8_UNIT_MMA 1
+#define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void qmma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))

@@ -58,7 +58,7 @@ template <class T2> __device__ __forceinline__ void t2St(T2* p, float x, float y
   }
 }
 #ifndef LF_SM12_MX8_UNIT_MMA
-#define LF_SM12_MX8_UNIT_MMA 1
+#define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))

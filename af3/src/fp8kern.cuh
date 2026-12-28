@@ -48,7 +48,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
 #define LF_P8_DEVICE 1
 #ifndef LF_SM12_MX8_UNIT_MMA
-#define LF_SM12_MX8_UNIT_MMA 1
+#define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void mma8fLegacy(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
