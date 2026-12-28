@@ -32,8 +32,9 @@
 #include <cmath>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <cerrno>
 #include <chrono>
-#include <cmath>
+#include <cstring>
 #include <set>
 
 // 🔴 OUTSIDE THE ANONYMOUS NAMESPACE. Declared inside it this is `<unnamed>::rfd4p`, which
@@ -545,36 +546,31 @@ int run(const Opts& o) {
 // decode of the finished state into atoms.
 // The sampler the featuriser resolved from the job (flow.js `samplingMeta`), or the released one
 // for a directory written before it carried one.
-static rfd4p::SamplerCfg samplerFromMeta() {
-  rfd4p::SamplerCfg sampler = rfd4p::defaultSampler();
-  if (!M.has("meta/sampBbMode")) return sampler;
+static bool samplerFromMeta(rfd4p::SamplerCfg& sampler) {
+  sampler = rfd4p::defaultSampler();
+  if (!M.has("meta/sampBbMode")) return true;
   static const char* MODES[] = {"vf_tsr", "vf", "sc"};
   static const char* SCHEDS[] = {"uniform", "power", "log"};
   static const char* GTS[] = {"1/t", "1-t/t", "tan", "ode"};
-  auto pick = [&](const std::string& key, const char* const* table, int count) -> const char* {
-    const int idx = (int)M.meta(key, 0);
-    if (idx < 0 || idx >= count)
-      throw std::runtime_error(key + "=" + std::to_string(idx) + " out of range [0, " + std::to_string(count - 1) + "]");
-    return table[idx];
-  };
   for (int dm = 0; dm < 2; ++dm) {
     const std::string tag = dm ? "meta/sampLl" : "meta/sampBb";
     auto get = [&](const char* k) { return M.meta(tag + k, 0); };
+    auto pick = [&](const char* k, const char* const* tbl, int count, std::string& out) -> bool {
+      const double v = get(k);
+      if (!std::isfinite(v) || v < 0.0 || v >= (double)count || v != std::floor(v)) {
+        fprintf(stderr, "invalid %s%s %g (expected 0..%d)\n", tag.c_str(), k, v, count - 1);
+        return false;
+      }
+      out = tbl[(int)v];
+      return true;
+    };
     rfd4p::ModalityCfg& m = sampler.m[dm];
-    const int modeIdx = (int)get("Mode");
-    const int schedIdx = (int)get("Sched");
-    const int gtIdx = (int)get("Gt");
-    if (modeIdx < 0 || modeIdx >= 3 || schedIdx < 0 || schedIdx >= 3 || gtIdx < 0 || gtIdx >= 4) {
-      fprintf(stderr, "rfd4p: invalid sampler metadata enum (mode=%d sched=%d gt=%d)\n",
-              modeIdx, schedIdx, gtIdx);
-      lfExit(1);
-    }
-    m.step.mode = MODES[modeIdx];
-    m.schedule.mode = SCHEDS[schedIdx];
+    if (!pick("Mode", MODES, 3, m.step.mode)) return false;
+    if (!pick("Sched", SCHEDS, 3, m.schedule.mode)) return false;
     m.schedule.p = get("P");
     m.schedule.tailSteps = (int)get("Tail");
     m.schedule.tailMult = (int)get("TailMult");
-    m.gt.mode = GTS[gtIdx];
+    if (!pick("Gt", GTS, 4, m.gt.mode)) return false;
     m.gt.p = get("GtP");
     m.gt.clamp = get("HasClamp") != 0;
     m.gt.clampVal = get("Clamp");
@@ -585,7 +581,7 @@ static rfd4p::SamplerCfg samplerFromMeta() {
     m.step.tsrSigma = get("TsrSigma");
     m.step.center = get("Center") != 0;
   }
-  return sampler;
+  return true;
 }
 
 // Design 2 of `dir/design.pdb` is `dir/design_2.pdb`. A dot in a directory's name is not an extension.
@@ -604,7 +600,8 @@ bool writeText(const std::string& path, const std::string& text) {
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int n = d.n;
-  const rfd4p::SamplerCfg sampler = samplerFromMeta();
+  rfd4p::SamplerCfg sampler;
+  if (!samplerFromMeta(sampler)) return 1;
   const int steps = (int)M.meta("meta/steps");
   if (steps <= 0 || M.len("g/depths") < (size_t)steps || M.len("g/stochastic") < (size_t)steps * 2) {
     fprintf(stderr, "rfd4p: g/depths (%zu) or g/stochastic (%zu) too short for steps=%d\n",
@@ -921,7 +918,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // alignment and the naming itself; rfd4p/check-writer.mjs runs it on this dump and
     // requires the SAME TEXT as the file written below.
     if (!o.dumpSample.empty() && design == 0) {
-      mkdir(o.dumpSample.c_str(), 0755);
+      if (mkdir(o.dumpSample.c_str(), 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "Error: --dump-sample: cannot create %s: %s\n", o.dumpSample.c_str(), strerror(errno));
+        return 1;
+      }
       auto raw = [&](const char* name, const void* p, size_t bytes) -> bool {
         const std::string full = o.dumpSample + "/" + name;
         FILE* f = fopen(full.c_str(), "wb");
@@ -1173,8 +1173,16 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   }
   auto relabelGroups = [&](int step) {
     if (nCrd <= 0) return;
+    if (crdOff < 0 || crdOff + 37 > d.seqF) {
+      fprintf(stderr, "Error: meta/crdOff=%d out of range for seqF width %d\n", crdOff, d.seqF);
+      lfExit(1);
+    }
     if ((size_t)(step + 1) * (size_t)nCrd > crdPerm.size()) {
       fprintf(stderr, "rfd4p: g/crdPerm too small for step %d\n", step);
+      lfExit(1);
+    }
+    if (M.len("g/coordGroup") < (size_t)n * 37) {
+      fprintf(stderr, "Error: g/coordGroup length %zu is smaller than %zu\n", M.len("g/coordGroup"), (size_t)n * 37);
       lfExit(1);
     }
     const int *group = M.i("g/coordGroup"), *ids = M.i("g/crdUniq"), *perm = crdPerm.data() + (size_t)step * nCrd;

@@ -32,6 +32,7 @@ struct Denoiser {
   bool ownZ = false;
   const float* coordsCond = nullptr;
 };
+inline void freeDenoiser(Denoiser& d);
 
 __global__ void broadcastAddK(float* __restrict__ y, const float* __restrict__ v, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -213,6 +214,16 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   d.sc0   = d.buf + offSc0;
   d.a0    = d.buf + offA0;
   d.tbias = keepTbias ? (d.buf + offTbias) : nullptr;
+  struct StaticCtxGuard {
+    Denoiser& d;
+    bool commit = false;
+    ~StaticCtxGuard() {
+      if (!commit) {
+        d.ownZ = false;  // caller still owns zTrunk until staticContext returns
+        freeDenoiser(d);
+      }
+    }
+  } ctxGuard{d};
   size_t pChunk = std::min<size_t>(Pn, (size_t)1 << 20);
   // the atoms (run before the pairwise conditioner when d.z reuses zTrunk in place)
   float* c = scratch<float>("be2.sc.c", (size_t)N * Ca);
@@ -312,12 +323,15 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
     }
   }
 #endif
+  ctxGuard.commit = true;
   return d;
 }
 inline void freeDenoiser(Denoiser& d) {
-  CK(cudaStreamSynchronize(STREAM));
-  if (d.buf) { CK(cudaFree(d.buf)); if (d.ownZ && d.z) CK(cudaFree(d.z)); }
-  else for (float* p : {d.z, d.q0, d.p, d.wbias, d.tbias, d.sc0, d.a0}) if (p) CK(cudaFree(p));
+  const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.sc0 || d.a0;
+  if (!hasAlloc) { d = Denoiser{}; return; }
+  (void)cudaStreamSynchronize(STREAM);
+  if (d.buf) { (void)cudaFree(d.buf); if (d.ownZ && d.z) (void)cudaFree(d.z); }
+  else for (float* p : {d.z, d.q0, d.p, d.wbias, d.tbias, d.sc0, d.a0}) if (p) (void)cudaFree(p);
   d = Denoiser{};
 }
 

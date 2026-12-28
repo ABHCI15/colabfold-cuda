@@ -245,7 +245,7 @@ __global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, floa
   float mx = -INFINITY;
   for (int s = lane; s < a.K; s += 32) {
     int k = keyOf(a, i, s);
-    float l = NEG_INF;
+    float l = -INFINITY;
     if (k >= 0 && a.live[k]) {
       const float* kk = qkv + (size_t)k * 3 * D + D + h * a.HD;
       float dp = 0; for (int e = 0; e < a.HD; ++e) dp += (q[e] + qb[e]) * kk[e];
@@ -255,14 +255,14 @@ __global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, floa
   }
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
   float sum = 0;
-  for (int s = lane; s < a.K; s += 32) { float e = expf(p[s] - mx); p[s] = e; sum += e; }
+  for (int s = lane; s < a.K; s += 32) { float e = p[s] == -INFINITY ? 0.f : expf(p[s] - mx); p[s] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-  const float inv = 1.f / sum;
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
   for (int s = lane; s < a.K; s += 32) p[s] *= inv;
   __syncwarp();
   for (int e = lane; e < a.HD; e += 32) {
     float acc = 0;
-    for (int s = 0; s < a.K; ++s) { int k = keyOf(a, i, s); if (k >= 0) acc += p[s] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + e]; }
+    for (int s = 0; s < a.K; ++s) { int k = keyOf(a, i, s); if (k >= 0 && a.live[k]) acc += p[s] * qkv[(size_t)k * 3 * D + 2 * D + h * a.HD + e]; }
     out[(size_t)i * D + h * a.HD + e] = acc;
   }
 }
@@ -280,7 +280,7 @@ __global__ void attnBackQK(AttnShape a, const float* qkv, const float* P, const 
   for (int s = lane; s < a.K; s += 32) {
     int k = keyOf(a, i, s);
     float dp = 0;
-    if (k >= 0) { const float* v = qkv + (size_t)k * 3 * D + 2 * D + h * a.HD; for (int e = 0; e < a.HD; ++e) dp += g[e] * v[e]; }
+    if (k >= 0 && a.live[k]) { const float* v = qkv + (size_t)k * 3 * D + 2 * D + h * a.HD; for (int e = 0; e < a.HD; ++e) dp += g[e] * v[e]; }
     d[s] = dp; dot += p[s] * dp;
   }
   for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(~0u, dot, o);
@@ -302,6 +302,7 @@ __global__ void attnBackKVK(AttnShape a, const float* qkv, const float* qBias, c
   const int lane = threadIdx.x & 31;
   if (t >= (size_t)a.R * a.H) return;
   const int k = (int)(t / a.H), h = (int)(t % a.H), D = a.H * a.HD;
+  if (!a.live[k]) return;
   for (int e = lane; e < a.HD; e += 32) {
     float gk = 0, gv = 0;
     const float qb = qBias[h * a.HD + e];
@@ -314,11 +315,12 @@ __global__ void attnBackKVK(AttnShape a, const float* qkv, const float* qBias, c
       for (int i = 0; i < a.R; ++i) one(i, k);
     } else {
       // the windows whose 128 keys include k: s = k - (win*32 - 48) in [0, 128)
-      const int lo = max(0, (k + CTX - WK + WQ) / WQ), hi = min((k + CTX) / WQ, a.R / WQ - 1);
+      const int lo = max(0, (k + CTX - WK + WQ) / WQ), hi = min((k + CTX) / WQ, (a.R + WQ - 1) / WQ - 1);
       for (int win = lo; win <= hi; ++win) {
         const int s = k - (win * WQ - CTX);
         if (s < 0 || s >= WK) continue;
-        for (int il = 0; il < WQ; ++il) one(win * WQ + il, s);
+        const int iEnd = min(a.R, win * WQ + WQ);
+        for (int i = win * WQ; i < iEnd; ++i) one(i, s);
       }
     }
     gqkv[(size_t)k * 3 * D + D + h * a.HD + e] += gk;
@@ -568,12 +570,29 @@ inline Node* conditioned(Tape& t, Node* x, Node* cond, const std::string& p, con
 // 🔴 THE VJP READS A FLOAT32 STATIC CONTEXT, EVEN UNDER --fast. The pair biases, q0 and the conditioner's static half
 // built on the f16 tensor cores move the forward by ~1e-3 - inside its bound - and the network's part of d/dx by 2%
 // at sigma 16, where it nearly cancels c_skip w: measured against jax.grad, 2.0e-2 fast against 1.6e-4 float32.
+struct PedanticGuard {
+  cublasMath_t mode;
+  bool half;
+  PedanticGuard() : half(GEMM_HALF) {
+    CB(cublasGetMathMode(H, &mode));
+    CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
+    GEMM_HALF = false;
+  }
+  PedanticGuard(const PedanticGuard&) = delete;
+  PedanticGuard& operator=(const PedanticGuard&) = delete;
+  PedanticGuard(PedanticGuard&&) = delete;
+  PedanticGuard& operator=(PedanticGuard&&) = delete;
+  ~PedanticGuard() {
+    (void)cudaStreamSynchronize(STREAM);
+    GEMM_HALF = half;
+    (void)cublasSetMathMode(H, mode);
+  }
+};
+
 inline Denoiser exactContext(const float* sTrunk, const float* zTrunk, const float* sInputs, int Si) {
-  cublasMath_t mode; CB(cublasGetMathMode(H, &mode)); CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
-  const bool half = GEMM_HALF; GEMM_HALF = false;
+  PedanticGuard mathGuard;
   Denoiser d = staticContext(sTrunk, zTrunk, sInputs, Si, nullptr);
   CK(cudaStreamSynchronize(STREAM));
-  GEMM_HALF = half; CB(cublasSetMathMode(H, mode));
   return d;
 }
 
@@ -585,8 +604,7 @@ using SeedOf = std::function<std::vector<float>(const std::vector<float>&)>;
 inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
                             const SeedOf& seedOf = nullptr) {
   ARENA.reset();
-  cublasMath_t mode; CB(cublasGetMathMode(H, &mode)); CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
-  const bool half = GEMM_HALF; GEMM_HALF = false;
+  PedanticGuard mathGuard;
   const int T = d.T, N = d.N, Ca = 128, Dt = 768, Dc = Dt + Ca;
   const double sd = SIGMA_DATA;
   Tape t;
@@ -691,8 +709,6 @@ inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, 
   }
   CK(cudaStreamSynchronize(STREAM));
   res.bytes = ARENA.high;
-  GEMM_HALF = half;
-  CB(cublasSetMathMode(H, mode));
   return res;
 }
 

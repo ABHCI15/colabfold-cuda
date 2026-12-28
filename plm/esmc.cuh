@@ -255,6 +255,14 @@ inline void expandColumnsInt8(const signed char* q, const float* scale, __half* 
   }
   expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(q, scale, w, out, g);
 }
+__global__ void expandColumnsInt8F32K(const signed char* __restrict__ q, const float* __restrict__ scale, float* __restrict__ w,
+                                      int out, int g) {
+  int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+  if (col < out) {
+    size_t idx = (size_t)row * out + col;
+    w[idx] = __ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx);
+  }
+}
 // a block matrix the device holds as resident [in, out] int8 codes (from a loaded bundle)
 inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
@@ -884,7 +892,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   const unsigned gx = (unsigned)((out + 255) / 256);
   if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
     ResidentInt8 r = M.residentInt8(k);
-    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
@@ -1017,8 +1025,8 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
   if (TOWER_FP8 == 1) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   if (const std::string k = towerKey(w); M.isResident(k)) {
     ResidentInt8 r = M.residentInt8(k);
-    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
-      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); exit(1);
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
@@ -1039,10 +1047,21 @@ inline void towerGemm(const float* X, const std::string& w, float* Y, size_t row
     linear(xb, Y, rows, in, out, towerKey(w), false, beta, alpha);
     return;
   }
-  if (towerResident(w)) {
-    __half* xh = scratch<__half>("gemmh.x", rows * in);
-    toHalfK<<<blocks(rows * in), 256, 0, STREAM>>>(X, xh, rows * in);
-    towerGemmPre(xh, w, Y, rows, in, out, beta, alpha);
+  if (const std::string k = towerKey(w); M.isResident(k)) {
+    if (FAST) {
+      __half* xh = scratch<__half>("gemmh.x", rows * in);
+      toHalfK<<<blocks(rows * in), 256, 0, STREAM>>>(X, xh, rows * in);
+      towerGemmPre(xh, w, Y, rows, in, out, beta, alpha);
+      return;
+    }
+    ResidentInt8 r = M.residentInt8(k);
+    if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
+    }
+    float* w32 = scratch<float>("tower.w32", r.elements);
+    const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+    expandColumnsInt8F32K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, w32, out, g);
+    gemm(X, w32, Y, rows, in, out, beta, 0, 0, alpha);
     return;
   }
   // (alpha: the residual scale, on every path - it was the resident one's alone, and 300M's 0.9129 then exited here)
@@ -1126,7 +1145,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
-  bool useHalf = FAST || towerResident(B + "qkv/weights");
+  bool useHalf = FAST;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
   const bool flashHere = useHalf && ESMC_ONE_CHAIN && C == e.heads * 64;
   const bool fuseQkvEpi = fp8 && flashHere && cosSin && (C == 960 || C == 1152 || C == 2560);
@@ -1309,7 +1328,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   float* x = scratch<float>("esmc.x", R * C);
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
   if (!shimXn && lastState == 0) { onState(0, x); return; }
-  bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
+  bool useHalf = FAST;
   towerFp8Decide(e.layers, C, e.ffn, lastState);
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));

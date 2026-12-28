@@ -582,6 +582,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // One n x n plane a channel, contracted as a batch of GEMMs, then back. Outgoing and incoming
   // differ only in which operand is transposed.
   TX* xT = scratch<TX>("rfd4p.tri.xt", ps * cH);
+  if (ps > prow)
+    CK(cudaMemset2DAsync(xT + prow, ps * sizeof(TX), 0, (ps - prow) * sizeof(TX), cH, STREAM));
   const float one = 1.f, zero = 0.f;
   const int nc = gnp ? (int)gnp : n;        // (the contraction's size: the padded grid's)
   constexpr cudaDataType_t TPT = std::is_same_v<TP, half> ? CUDA_R_16F : CUDA_R_32F;

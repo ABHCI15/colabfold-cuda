@@ -42,7 +42,16 @@ def host_source(root):
 #include <cstdio>
 #include <string>
 #include <vector>
-struct {{ double width; double meta(const std::string& k) const {{ return k == "meta/headDim" ? width : 1; }} }} M;
+struct {{
+  double width;
+  double meta(const std::string& k) const {{
+    if (k == "meta/headDim") return width;
+    if (k == "meta/vocab") return 2048;
+    if (k == "meta/tok/posCount") return 2000;
+    if (k.rfind("meta/tok/", 0) == 0) return 0;
+    return 1;
+  }}
+}} M;
 [[noreturn]] void lfExit(int code) {{ throw code; }}
 {config}
 {blocks}

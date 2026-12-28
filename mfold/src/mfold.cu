@@ -467,6 +467,11 @@ int main(int argc, char** argv) {
   }
   M.load(weights);
   mfold::Config c = mfold::readConfig();
+  if (c.tokPosCount < RING || (long long)c.tokPos0 + RING > c.vocab) {
+    fprintf(stderr, "Error: contacts-v1 needs %d position tokens at tokPos0=%d inside vocab=%d (got posCount=%d)\n",
+            RING, c.tokPos0, c.vocab, c.tokPosCount);
+    return 1;
+  }
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
