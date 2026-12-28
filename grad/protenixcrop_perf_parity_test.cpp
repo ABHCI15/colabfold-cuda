@@ -310,6 +310,40 @@ static std::vector<pxcrop::Token> buildSyntheticEntry(uint64_t seed, int nChains
 }
 
 int main(int argc, char** argv) {
+  {
+    // Exercise tokens() as well as crop(). First-seen chain IDs must survive
+    // growing the lookup table and revisiting earlier IDs out of order.
+    constexpr int n = 134, dense = 2;
+    std::vector<int> asym(n), centre(n), uid(n * dense, -1);
+    std::vector<char> exists(n * dense, 1);
+    std::vector<double> xyz(n * dense * 3, 0.), gm(n * dense, 1.);
+    for (int i = 0; i < n; ++i) {
+      asym[i] = INT_MAX - i;
+      centre[i] = (i % 5) ? i * dense : -1;
+      uid[i * dense + 1] = i;
+      exists[i * dense] = (i % 5) != 0;
+      gm[i * dense] = (i % 3) != 0;
+      xyz[i * dense * 3 + 1] = i * 0.125;
+    }
+    asym[0] = asym[132] = INT_MIN;
+    asym[131] = asym[133] = asym[130];
+    const auto a = ref_pxcrop::tokens(n, dense, asym.data(), centre, exists, uid.data(), xyz, gm);
+    const auto b = pxcrop::tokens(n, dense, asym.data(), centre, exists, uid.data(), xyz, gm);
+    if (a.size() != b.size()) return 1;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].chain != b[i].chain || a[i].c != b[i].c || a[i].resolved != b[i].resolved ||
+          a[i].uid != b[i].uid || a[i].atoms != b[i].atoms) {
+        std::fprintf(stderr, "FAIL token construction at %zu\n", i);
+        return 1;
+      }
+    }
+    const std::vector<pxcrop::Token> one = {{0, {0.f, 0.f, 0.f}, true, 101, 1}};
+    for (int m : {0, 1, 2}) {
+      assertCropParity("empty", {}, 1, {0}, 401, m);
+      assertCropParity("singleton", one, 1, {0}, 402, m);
+    }
+    assertCropParity("no_interface_multi_ref", one, 1, {0, 1}, 403, 2);
+  }
   std::printf("Running adversarial & IEEE-754 15.0f boundary tests for protenixcrop.h...\n");
 
   // 1. Exact IEEE-754 float32 15.0f interface threshold & voxel cell boundary (15.0625 A) test.
@@ -364,6 +398,11 @@ int main(int argc, char** argv) {
         {0, {0.000f, 0.f, 0.f}, true, 2, 2},
     };
     for (int cs : {1, 2, 3}) assertCropParity("exact_float_key_tie", tieTok, cs, {0}, 321, 1);
+    // Force the origin as anchor on every STL, with one slot left for the tied pair.
+    tieTok[2].chain = 1;
+    assertCropParity("forced_tie_at_limit", tieTok, 2, {1}, 322, 1);
+    tieTok[0].resolved = tieTok[1].resolved = false;
+    assertCropParity("unresolved_tie_at_limit", tieTok, 2, {1}, 323, 1);
   }
 
   std::printf("Running 600 randomized multi-chain + ligand + metal differential tests across all 3 methods...\n");
