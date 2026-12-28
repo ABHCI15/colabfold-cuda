@@ -3343,6 +3343,9 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_CHAIN_F8_SM89
 #define LF_GRID_CHAIN_F8_SM89 0
 #endif
+#if LF_GRID_QG_PACK
+inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
+#endif
 inline bool gridChainF8(int n) {
   static const int from = [] {
     if (!LF_GRID_CHAIN_F8 || !fp8Tensor()) return INT_MAX;
@@ -3471,11 +3474,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                           (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
                           gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
       const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
-      const bool kv8CanHalf = f8 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens() && ccOf() == 89 && !mg::splitting(pair);
+      const bool kv8CanHalf = f8 && ccOf() == 89 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens() && !mg::splitting(pair);
       const size_t qStrideAlloc = wantQgPack ? (size_t)(3 * Wd / 2) : (size_t)(4 * Wd);
-#else
-      const size_t f8Row = f8 ? (size_t)3 * Wd : 0;          // (k8, v8 and the transposed v: bytes an element)
 #endif
+      const size_t f8Row = f8 ? (size_t)3 * Wd : 0;          // (k8, v8 and the transposed v: bytes an element)
       // 🔴 THE BIAS IS MADE BY THE FIRST CHUNK'S PROJECTION, NOT A PASS OF ITS OWN: that kernel reads every pair once - its
       // LN, the bias from it, and q, k, v and gate for the chunk's rows alone (gridInK's window) - so a fold whose rows
       // fit one chunk runs exactly the old whole form (every row in one pass, the bias in the same kernel), and a larger
@@ -3505,13 +3507,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
       // token pass
-#if LF_GRID_QG_PACK
-      const size_t nkPad = ((size_t)n + 63) / 64 * 64;
-      size_t perRow = (size_t)n * ((qStrideAlloc + (size_t)Wd) * 2 + (f8 ? (size_t)2 * Wd : 0))
-                    + (f8 ? nkPad * (size_t)Wd : 0);
-      size_t spFixed = f8 ? (size_t)128 * qStrideAlloc * sizeof(half) : 0;
-#else
       size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row), spFixed = 0;
+#if LF_GRID_QG_PACK
+      // Outside Ada FP8 keep the existing chunk boundaries, including on
+      // cards where the K dimension is not already a multiple of 64.
+      if (wantQgPack || kv8CanHalf) {
+        const size_t nkPad = ((size_t)n + 63) / 64 * 64;
+        perRow = (size_t)n * ((qStrideAlloc + (size_t)Wd) * 2 + (size_t)2 * Wd) + nkPad * Wd;
+        spFixed = 128 * qStrideAlloc * sizeof(half);
+      }
 #endif
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       const bool spWide128 = LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) &&

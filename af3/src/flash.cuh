@@ -4177,11 +4177,13 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
     smemAttr((flash8hSm12K<W12, MT12, RR12, 2, false, true>), B12);     // (go12's ungated form, beside it: the same footprint)
     smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
 #if LF_GRID_QG_PACK
-    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, false, true>), B12);
-    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true, true>), B12);
+    if (ccOf() == 89) {
+      smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, false, true>), B12);
+      smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true, true>), B12);
+    }
 #endif
 #elif LF_GRID_QG_PACK
-    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
+    if (ccOf() == 89) smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
 #endif
     attr12 = true;
   }
