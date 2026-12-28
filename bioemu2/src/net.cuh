@@ -1499,16 +1499,15 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
     s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((RN + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
         sqhAtom, w12, h12Tok, atomScale, atomTok, atomPad, g, (int)RN, N, T, (int)RT, I);
-    linearPre<half>(g, w3, dq, RN, I, Co, 0.f, 0, 64.f);
-    return;
+  } else {
+    half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
+    gemmTN(w12 + 768, sqhAtom, CUDA_R_16F, h12Atom, CUDA_R_16F, RN, 128, 2 * I, one, zero, 2 * I, C, 128);
+    size_t nBase = (size_t)N * (size_t)(I >> 3);
+    swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
+                                                              reinterpret_cast<const uint4*>(h12Tok),
+                                                              atomScale, atomTok, atomPad,
+                                                              reinterpret_cast<uint4*>(g), (int)(RN / N), N, T, (int)RT, I >> 3);
   }
-  half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
-  gemmTN(w12 + 768, sqhAtom, CUDA_R_16F, h12Atom, CUDA_R_16F, RN, 128, 2 * I, one, zero, 2 * I, C, 128);
-  size_t nBase = (size_t)N * (size_t)(I >> 3);
-  swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
-                                                            reinterpret_cast<const uint4*>(h12Tok),
-                                                            atomScale, atomTok, atomPad,
-                                                            reinterpret_cast<uint4*>(g), (int)(RN / N), N, T, (int)RT, I >> 3);
   linearPre<half>(g, w3, dq, RN, I, Co, 0.f, 0, 64.f);
 }
 inline void transition(const float* x, float* out, size_t rows, int C, const std::string& p, int layer = -1,
