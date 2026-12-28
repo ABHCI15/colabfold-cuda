@@ -26,7 +26,7 @@
 #define LF_GRID_IN_P12_ADA_EXT 1
 #endif
 #ifndef LF_GRID_IN_P12_ADA_EXT_SMS
-#define LF_GRID_IN_P12_ADA_EXT_SMS 140   // gate bias in either form, and H16 above 448
+#define LF_GRID_IN_P12_ADA_EXT_SMS 128   // gate bias in either form, and H16 above 448 (140 restores prior gate)
 #endif
 #ifndef LF_GRID_IN_P12_ADA_QB_SMS
 #define LF_GRID_IN_P12_ADA_QB_SMS 128    // gate bias in runGatedQ8 (all n) and runGatedQ8H (n <= 448)
@@ -608,8 +608,8 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
 #endif
 #if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89 && LF_GRID_IN_P12_GATED_H16_SM89
 // Gated Q8+K8+VT8+G16 2-CTA/SM FP16-accum form for Ada (sm_89): bit-exact to gridInK<..., true, true, false> with q8s != 0.
-// Capped at n <= 448 on <= 128-SM RTX 4090 (72 MB L2); on >= 140-SM L40/L40S (48 MB L2), 2-CTA/SM beats 1-CTA/SM gridInK
-// by -15.7% (-395 ms @ L=1000) at all lengths.
+// Capped at n <= 448 below 128 SMs; on >= 128-SM Ada (RTX 4090 / L40 / L40S), 2-CTA/SM and fused toutGinP16K<true> beat
+// 1-CTA/SM gridInK at all lengths (post-#985 LF_GRID_QG_PACK=1).
 inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                         const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf,
                         const float* qb = nullptr
