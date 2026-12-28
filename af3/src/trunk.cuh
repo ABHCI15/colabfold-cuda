@@ -67,6 +67,9 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #ifndef LF_CHAI1_PARFAST
 #define LF_CHAI1_PARFAST 0
 #endif
+#ifndef LF_CHAI1_CONF_FAST
+#define LF_CHAI1_CONF_FAST 0
+#endif
 enum class PairUpdate { TriOut, TriIn, GridRow, GridCol, Transition };
 template <class T>
 void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
@@ -4741,7 +4744,7 @@ inline bool ada384On(int C) {
   (void)C; return false;
 #endif
 }
-#if LF_CHAI1_PARFAST
+#if LF_CHAI1_PARFAST || LF_CHAI1_CONF_FAST
 template <class T>
 int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask, const float* seqMask,
                                int n, int C, int Cs, int blocks, const std::string& blockPrefix,
