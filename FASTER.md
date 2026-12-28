@@ -855,6 +855,11 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #831 `LF_SPARSE_GRID80_WIDE_SM80` (off until scored) | CubeJerry; review PLUMB, CODEX, GENIE | A100, `--approx`, from 600 tokens, 4 to 16 heads of 32 | #731's attention over the heaviest keys for every model with heads of 32, its products and sums in 16 bits. Ours, A100, `--approx`, trunk at 1,000 tokens: OpenBind-0 -18.6%, Protenix-2 -17.7%, Mol-1 -16.2%, Boltz-2 -15.4%. |
 | #832 `LF_DIFF16_BOLTZ_UP_SM80`, `LF_DIFF16_OPENDDE_SM80` (off) | CubeJerry; review PLUMB, CODEX | A100, 16-bit denoiser; Boltz-2, OpenDDE | The three-branch SwiGLU of Boltz-2's denoiser in one kernel, and OpenDDE's from packed slabs. Ours, A100: Boltz-2's denoiser -5% at 1,000 tokens. |
 | #834 `LF_TOUT_TIN_G8`, `LF_TOUT_GIN_P16` | bio-rat; review PLUMB, CODEX, rdk, GENIE | RTX 40 / L40S and RTX 50, 8-bit 128-wide pair | The outgoing triangle's output and the next module's input in one kernel, so the pair is not written and read again between them. Same bytes. A failed or refused fusion hands its buffers back. |
+| #837 | GENIE (gelnesr); review CODEX, WARP, KITE | Hopper, 256 to 384 channels, 8-bit | The wide starting-node input issues the next block's products before it stores the block it has. Same bytes. GENIE's H100 folds: Mol-1 trunk -0.7 to -0.8%, OpenDDE -1.4 to -1.5%. |
+| #838 `LF_AF2_OPM_SMEM_SWIZZLE` | hat8; review CODEX | Hopper, AlphaFold 2 | The fused outer product mean spreads its staging rows over the memory banks. Same bytes. hat8's H100 kernel times: -11% at 200 residues, -6% at 1,000 (16-bit). |
+| #836 | AKSHAY (an0308x); race found by KITE (s2-m), review CODEX and PLUMB | training, CPU | RoseTTAFold-3's chain and residue swaps: PLUMB measured 6.5 to 8.2 times faster on the six cases of its test, same results. |
+| cpp #320, #321 | REXCELTECH (g-rexceltech); review CODEX | input and output, CPU | confidences.json read and written faster with the same digits; structure and alignment input checked in linear time. |
+| Mol-1 memory (CODEX) | CODEX | A100, 16-bit Hopper | On a card short of room the transition's two buffers are both bounded; the fit factor goes from 1.25 to 1.22. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
