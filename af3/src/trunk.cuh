@@ -5335,7 +5335,7 @@ inline float* contactProbabilitiesDevice(Trunk& t, size_t pairs) {
 inline std::vector<float> contactProbabilities(Trunk& t) {
   if (!M.has("batch.contactClasses")) return {};
   const size_t pairs = (size_t)t.n * t.n;
-  return download(contactProbabilitiesDevice(t, pairs), pairs);
+  return download_no_STREAM_sync(contactProbabilitiesDevice(t, pairs), pairs);
 }
 // Async contact probabilities: enqueue the device result, pinned D2H and event without
 // blocking the host thread so prepareDiffusion can start immediately and host JSON rendering runs behind diffusion.

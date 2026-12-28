@@ -51,7 +51,7 @@ inline void structuralTap(const char* name, const float* d, int rows, int cols, 
   std::string k = std::string("oracle.structural.stages.") + name;
   if (!M.has(k)) return;
   int N = (int)M.meta(k + ".shape0");
-  std::vector<float> mine = download(d, (size_t)rows * (square ? rows : cols)), theirs;
+  std::vector<float> mine = download_no_STREAM_sync(d, (size_t)rows * (square ? rows : cols)), theirs;
   for (int i = 0; i < rows; ++i)
     for (int j = 0; j < (square ? rows : cols); ++j) theirs.push_back(M.f(k)[(size_t)i * (square ? N : cols) + j]);
   printf("  %-24s relRMS %.3e  (%d of the oracle's %d tokens)\n", name, relRms(mine.data(), theirs.data(), mine.size()), rows, N);

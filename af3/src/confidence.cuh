@@ -1687,9 +1687,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), tmSeqMask, n);
 #endif
-  if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
+  if (tmOthers) { ConfidenceOut own; confidenceTm(own, download_no_STREAM_sync(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
   if (tmRna) {     // the best RNA anchor's mean over the RNA tokens (0 where no RNA token has a frame, as Nucleo's)
-    const std::vector<float> term = download(tmRna, pairs);
+    const std::vector<float> term = download_no_STREAM_sync(tmRna, pairs);
     const std::vector<char> frame = tokenFrameMask(n);
     out.ptmRna = 0;
     bool any = false;

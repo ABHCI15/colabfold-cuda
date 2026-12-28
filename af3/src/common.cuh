@@ -4141,9 +4141,9 @@ inline std::vector<std::string> matrixText2(const float* m, int L) {
   return matrixjson::renderParts(m, L, L >= 128 ? (int)std::min<unsigned>(8, std::max<unsigned>(1, std::thread::hardware_concurrency())) : 1);
 }
 inline void appendMatrix2(std::string& j, const float* m, int L) { for (const auto& piece : matrixText2(m, L)) j += piece; }
-inline std::vector<float> download(const float* d, size_t n) {
+inline std::vector<float> download_no_STREAM_sync(const float* d, size_t n) {
   std::vector<float> h(n);
-  CK(cudaStreamSynchronize(STREAM));
+  //CK(cudaStreamSynchronize(STREAM));
   CK(cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost));
   return h;
 }
@@ -4153,7 +4153,7 @@ inline void check(const char* label, const float* d, size_t n, const std::string
   if (M.len(oracle) != n) {
     printf("  %-24s LENGTH %zu against the oracle's %zu\n", label, n, M.len(oracle)); return;
   }
-  auto h = download(d, n);
+  auto h = download_no_STREAM_sync(d, n);
   printf("  %-24s relRMS %.3e\n", label, relRms(h.data(), M.f(oracle), n));
 }
 inline LF_TLS bool STAGES = false;

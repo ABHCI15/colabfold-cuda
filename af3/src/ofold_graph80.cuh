@@ -1338,7 +1338,7 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
   }
 
   eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, den, (float)lastCoef, all3);
-  return download(dX, all3);
+  return download_no_STREAM_sync(dX, all3);
 #endif
 }
 

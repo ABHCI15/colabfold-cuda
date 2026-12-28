@@ -7,7 +7,7 @@ inline void savePlmRows(const std::string& out, const float* rows, int width, co
     ? out.substr(0, out.size()-4) : out;
   std::vector<float> data, offsets{0};
   for (int n : lengths) {
-    auto chain = download(rows + (wrapped ? width : 0), (size_t)n * width);
+    auto chain = download_no_STREAM_sync(rows + (wrapped ? width : 0), (size_t)n * width);
     data.insert(data.end(), chain.begin(), chain.end());
     rows += (size_t)(n + (wrapped ? 2 : 0)) * width;
     offsets.push_back(offsets.back() + n);

@@ -24,6 +24,6 @@ inline std::vector<char> tokenFrameMask(int n) {
 inline const float* hostSeqMask(const float* seqMask, int n, std::vector<float>& buf) {
   if (M.has("batch.seqMask") && M.len("batch.seqMask") == (size_t)n && seqMask == Fdev("batch.seqMask"))
     return M.f("batch.seqMask");
-  buf = download(seqMask, n);
+  buf = download_no_STREAM_sync(seqMask, n);
   return buf.data();
 }

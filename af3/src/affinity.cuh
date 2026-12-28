@@ -182,7 +182,7 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
     linear<float, float>(b, o + w, 1, S, 1, pre + "2");
     affinityBiasK<<<1, 32, 0, STREAM>>>(o + w, W(pre + "2Bias"), 1, false);
   }
-  std::vector<float> res = download(o, 2), lw = download(W(P + ".logitsBinary"), 1), lb = download(W(P + ".logitsBinaryBias"), 1);
+  std::vector<float> res = download_no_STREAM_sync(o, 2), lw = download_no_STREAM_sync(W(P + ".logitsBinary"), 1), lb = download_no_STREAM_sync(W(P + ".logitsBinaryBias"), 1);
   AffinityOut out;
   out.value = res[0];
   out.logit = res[1] * lw[0] + lb[0];

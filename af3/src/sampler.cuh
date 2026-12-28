@@ -847,7 +847,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
     const float* d2 = denoiseFn(dIn, (float)level, dLevels + 2 * (s - 1) + 1);
     chaiCorrectK<<<blocks(all3), 256, 0, STREAM>>>(dX, d2, dG, (float)level, (float)dt, all3);
   }
-  return download(dX, all3);
+  return download_no_STREAM_sync(dX, all3);
 }
 // The diffusion's discretisation, after Blitz (Blitz: accelerating the diffusion modules of AlphaFold3 and Boltz-2,
 // under review at ICLR 2027) - none of it trained, all of it the teacher's own denoiser:
@@ -1299,7 +1299,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         span(2, qkFirst, false);
         span(qkFirst, qkAfter, true);
         span(qkAfter, steps + 1, false);
-        return download(dX, all3);
+        return download_no_STREAM_sync(dX, all3);
       }
 #endif
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
@@ -1309,7 +1309,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-      std::vector<float> positions = download(dX, all3);
+      std::vector<float> positions = download_no_STREAM_sync(dX, all3);
       // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
       if (headExec) CK(cudaGraphExecDestroy(headExec));
       return positions;
@@ -1324,7 +1324,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
-    return download(dX, all3);
+    return download_no_STREAM_sync(dX, all3);
   }
 #endif
 #if LF_PHYS_GUIDE
@@ -1372,7 +1372,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
-  return download(dX, all3);
+  return download_no_STREAM_sync(dX, all3);
 }
 
 
