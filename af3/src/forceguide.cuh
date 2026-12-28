@@ -174,6 +174,23 @@ struct Stereos { std::vector<int> q; std::vector<float> trans; bool any = false;
 // ---------------------------------------------------------------- steric overlap
 // boltz/model/potentials/potentials.py VDWOverlapPotential. Protenix's steric term is a different
 // function (VinaStericPotential, two Gaussians and a quadratic), so this is Boltz-2's alone.
+// Protenix-2's own steric term, VinaStericPotential (protenix/tfg/potentials.py), on the SAME
+// pairs and the same threshold as Boltz's: cross-chain, chains a bond joins excluded whole, single-
+// atom chains dropped, a pair evaluated only where d < (r_a + r_b) * (1 - buffer). Only the energy
+// differs, and it is AutoDock Vina's, on the surface distance s = d - (r_a + r_b):
+//
+//   g1  = -0.0356 * exp(-(s / 0.5)^2)
+//   g2  = -0.00516 * exp(-((s - 3) / 2)^2)
+//   rep =  0.840 * s^2   where s < 0
+//
+// --define=LF_STERIC_VINA=1 takes it for a protenix2 build; the default is Boltz-2's flat bottom.
+//
+// 🔴 ITS ENERGY IS DISCONTINUOUS AT THE THRESHOLD, and faithfully so: g1 and g2 are non-zero for
+// s > 0, but a pair beyond the threshold is not evaluated at all, so the energy steps there. That
+// is Protenix's own behaviour, not a transcription slip.
+#ifndef LF_STERIC_VINA
+#define LF_STERIC_VINA 0
+#endif
 constexpr double VDW_BUFFER = 0.225;
 constexpr double VDW_WEIGHT = 0.125;
 constexpr int VDW_INTERVAL = 5;
@@ -246,8 +263,9 @@ inline const Vdw& vdw() {
   seen = id;
   int occupied = 0;
   for (int c = 0; c < held.chains; ++c) if (held.chainBig[(size_t)c]) ++occupied;
-  printf("steric overlap: %zu atom(s) across %d chains checked for clashes (buffer %.3f, weight %.3f, every %d iterations)\n",
-         held.live.size(), occupied, VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
+  printf("steric overlap: %zu atom(s) across %d chains checked for clashes, %s (buffer %.3f, weight %.3f, every %d iterations)\n",
+         held.live.size(), occupied, LF_STERIC_VINA ? "protenix2's Vina terms" : "boltz2's flat bottom",
+         VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
   return held;
 }
 
@@ -533,9 +551,21 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
                 len += r3[cc] * r3[cc];
               }
               len = std::sqrt(len);
-              if (!(len < bound) || !(len > 0)) continue;          // (far enough apart: no energy)
+              if (!(len < bound) || !(len > 0)) continue;          // (beyond the threshold: not evaluated)
+#if LF_STERIC_VINA
+              // Vina's three terms on the surface distance, and their derivatives
+              const double sumR = (double)vd.radius[(size_t)sa] + (double)vd.radius[(size_t)sb];
+              const double sd = len - sumR;
+              const double e1 = -0.0356 * std::exp(-(sd / 0.5) * (sd / 0.5));
+              const double e2 = -0.00516 * std::exp(-((sd - 3.0) / 2.0) * ((sd - 3.0) / 2.0));
+              const double dEdd = -2.0 * e1 * (sd / 0.5) * (1.0 / 0.5)
+                                + -0.5 * e2 * (sd - 3.0)
+                                + (sd < 0 ? 0.840 * 2.0 * sd : 0.0);
+#else
+              const double dEdd = -1.0;                            // (Boltz: dE/dd = -1 below the bound)
+#endif
               for (int cc = 0; cc < 3; ++cc) {
-                const double g1 = wVdw * -1.0 * r3[cc] / len;      // dE/dd = -1 below the bound
+                const double g1 = wVdw * dEdd * r3[cc] / len;
                 grad[ia + cc] += g1;
                 grad[ib + cc] -= g1;
               }
