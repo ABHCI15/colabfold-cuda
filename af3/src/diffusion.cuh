@@ -2875,9 +2875,13 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     }
   }
   auto sum4 = [](float4 x) { return (x.x + x.y) + (x.z + x.w); };
+#if LF_DIFF_I8_HAD256
+  const float s = diffi8::sumSamples4x2(sum4(v[0]), sum4(v[1]));
+#else
   float s = sum4(v[0]) + sum4(v[1]);
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+#endif
   __shared__ float redMean[3], redVar[3], redVar2[3];
   __shared__ float redMx[B][3];
   if (!lane) redMean[warp] = s;
@@ -2887,9 +2891,13 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     const float d0 = x.x - mean, d1 = x.y - mean, d2 = x.z - mean, d3 = x.w - mean;
     return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
   };
+#if LF_DIFF_I8_HAD256
+  const float ss = diffi8::sumSamples4x2(sqD4(v[0]), sqD4(v[1]));
+#else
   float ss = sqD4(v[0]) + sqD4(v[1]);
 #pragma unroll
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+#endif
   if (!lane) redVar[warp] = ss;
   __syncthreads();
   const float varSum = redVar[0] + redVar[1] + redVar[2];
@@ -2902,9 +2910,13 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
       const float d0 = (x.x - mean) * S, d1 = (x.y - mean) * S, d2 = (x.z - mean) * S, d3 = (x.w - mean) * S;
       return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
     };
+#if LF_DIFF_I8_HAD256
+    const float ss2 = diffi8::sumSamples4x2(sqS4(v[0]), sqS4(v[1]));
+#else
     float ss2 = sqS4(v[0]) + sqS4(v[1]);
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+#endif
     if (!lane) redVar2[warp] = ss2;           // (its own slots: another warp may still be reading redVar to choose this branch)
     __syncthreads();
     inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;

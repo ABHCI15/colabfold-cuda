@@ -201,7 +201,7 @@ __device__ __noinline__ void quantRowHadF32Cold(const uint4* __restrict__ xr, in
 }
 
 // Layout B (samples4x2): lane in 0..31 holds h=0 -> [lane*4 + 0..3], h=1 -> [128 + lane*4 + 0..3].
-// Commutativity of H_2^{\otimes 8} yields the exact same (1/16) * H_256 matrix as Layout A and Layout C.
+// Keep physical masks in order 1,2,...,128 as in lane8. The h bit is 128.
 DI8_DEV void wht256_samples4x2(float (&o)[2][4], int lane) {
   auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
 #pragma unroll
@@ -209,8 +209,6 @@ DI8_DEV void wht256_samples4x2(float (&o)[2][4], int lane) {
     bf(o[h][0], o[h][1]); bf(o[h][2], o[h][3]);
     bf(o[h][0], o[h][2]); bf(o[h][1], o[h][3]);
   }
-#pragma unroll
-  for (int j = 0; j < 4; ++j) bf(o[0][j], o[1][j]);
 #pragma unroll
   for (int mask = 1; mask <= 16; mask <<= 1) {
     const bool hi = (lane & mask) != 0;
@@ -224,9 +222,23 @@ DI8_DEV void wht256_samples4x2(float (&o)[2][4], int lane) {
     }
   }
 #pragma unroll
+  for (int j = 0; j < 4; ++j) bf(o[0][j], o[1][j]);
+#pragma unroll
   for (int h = 0; h < 2; ++h)
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[h][j] *= 0.0625f;
+}
+
+// Match the lane8 normalization tree. Each argument covers four channels.
+// Add adjacent groups, then the two 128-channel halves, then masks 64..8.
+DI8_DEV float sumSamples4x2(float lo, float hi) {
+  lo += __shfl_xor_sync(0xffffffffu, lo, 1);
+  hi += __shfl_xor_sync(0xffffffffu, hi, 1);
+  float s = lo + hi;
+#pragma unroll
+  for (int mask = 16; mask >= 2; mask >>= 1)
+    s += __shfl_xor_sync(0xffffffffu, s, mask);
+  return s;
 }
 
 // Layout C (cta256): 256 threads/CTA, tid in 0..255 holds 1 element of the 256-block; sW[256] in SMEM.
@@ -304,7 +316,9 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  if (__any_sync(0xffffffffu, !isfinite(cf.x + cf.y)) || (mx > 0.f && mx < 1e-2f)) {
+  // A nonzero half subnormal can vanish in the first 0.5x butterfly.
+  // Retry a rounded zero as well. Genuine zero rows retain scale and bytes 0.
+  if (__any_sync(0xffffffffu, !isfinite(cf.x + cf.y)) || mx < 1e-2f) {
     quantRowHadF32Cold(xr, out8, outSc, row, K, lane);
     return;
   }
