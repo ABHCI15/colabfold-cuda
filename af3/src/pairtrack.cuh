@@ -5014,9 +5014,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const bool useH = wantOvf && LF_GRID_IN_P12_GATED_H16_SM89 && (extended || n <= 448);
       if (f8 && q8Ok && heads <= 8 && Wd == 128 && (stride % 8) == 0 && qbOk && (!wantOvf || useH)) {
         const size_t nk = ((size_t)n + 63) / 64 * 64;
-        const size_t tgBytes = (pairs + 128) * 4 * Wd * sizeof(half) + pairs * Wd + (size_t)n * Wd * nk +
-                               (size_t)heads * n * (size_t)stride * sizeof(half);
-        if (lever("tg.fuseG8", tgBytes, {"tg.qkvg", "tg.kv8", "tg.vt8", "tg.bias"})) {
+        // A fused input forces R = n in gridAttention. Its full output is live
+        // alongside the four inputs, even when grid.rows would have chunked it.
+        if (leverForScratch("tg.fuseG8", { {"tg.qkvg", (pairs + 128) * 4 * Wd * sizeof(half)},
+                                           {"tg.kv8", pairs * Wd}, {"tg.vt8", (size_t)n * Wd * nk},
+                                           {"tg.bias", (size_t)heads * n * stride * sizeof(half)},
+                                           {"grid.gathered", pairs * Wd * sizeof(half)} })) {
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);
           const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);
           half* tgBias = scratch<half>("tg.bias", (size_t)heads * n * stride);
