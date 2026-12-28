@@ -3186,7 +3186,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             const float2 fb2 = __half22float2(*reinterpret_cast<const __half2*>(&b16));
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return bytes16::roundPlaneBF16x2(u);
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
             pA[m] = maskBf2(packB(fa2.x, fa2.y));
             pB[m] = maskBf2(packB(fb2.x, fb2.y));
@@ -3217,7 +3217,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             };
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
-              return bytes16::roundPlaneBF16x2(u);
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
             pA[m] = (mkA != 0.f) ? maskBf2(gate2(acc[4 * nb], acc[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA)) : 0u;
             pB[m] = (mkB != 0.f) ? maskBf2(gate2(acc[4 * nb + 2], acc[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB)) : 0u;
