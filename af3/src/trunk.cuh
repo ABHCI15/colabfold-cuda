@@ -68,7 +68,7 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #define LF_CHAI1_PARFAST 0
 #endif
 #ifndef LF_CHAI1_CONF_FAST           // the confidence head's pairformer
-#define LF_CHAI1_CONF_FAST 0
+#define LF_CHAI1_CONF_FAST 1
 #endif
 #ifndef LF_CHAI1_PARFAST_MSA         // the pair updates of the MSA stack
 #define LF_CHAI1_PARFAST_MSA LF_CHAI1_PARFAST
