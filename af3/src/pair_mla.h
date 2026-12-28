@@ -33,6 +33,7 @@ constexpr int MIN_L16     = 800;  // 16-bit (--no-fp8 --approx) fixed length gat
 constexpr int MIN_L8      = 1000; // 8-bit  (--approx) fixed length gate
 constexpr int C_PAIR      = 128;
 constexpr int N_SAMP      = 4096;
+constexpr int SAMP_CTAS   = 64;   // fixed CTA count for deterministic sumU partials
 constexpr int DQK         = 16;
 constexpr int DV          = 32;
 constexpr int NQ_MLA      = 384;  // [Q(64) | K(64) | V(128) | G(128)]
@@ -44,7 +45,7 @@ constexpr size_t SMEM_FLASH8_DQK16 = 2u * (128 * 64 * 2 + 8u * (64 * 16 + 64 * 3
 
 struct Workspace {
   float* dU       = nullptr;  // [N_SAMP, 128]
-  float* dSum     = nullptr;  // [128]
+  float* dSum     = nullptr;  // [SAMP_CTAS, 128] deterministic per-CTA partials
   float* dGraw    = nullptr;  // [128, 128]
   float* dGdir    = nullptr;  // [2, 128, 128]
   float* dW       = nullptr;  // [2, 128, 256] (row & col Q|K in float)
@@ -62,7 +63,8 @@ int readyMask(int cc);
 
 // Solve fresh per-block/pass D_QK=16 subspace (with Palu Eq. 5 R_16 rotation) for BOTH row & col directions
 // from current bf16 pair [n*n, 128] and pack ws.dWmlaRow & ws.dWmlaCol ([128, 384] half) on `stream`.
-void solveBlock(const Workspace& ws, cublasHandle_t handle, cudaStream_t stream,
+// Returns true iff all cuBLAS and CUDA calls succeeded; on false, caller must NOT arm MLA.
+bool solveBlock(const Workspace& ws, cublasHandle_t handle, cudaStream_t stream,
                 const __nv_bfloat16* pair, int n,
                 const float* gamRow, const float* betRow, const half* wqRow512,
                 const float* gamCol, const float* betCol, const half* wqCol512);

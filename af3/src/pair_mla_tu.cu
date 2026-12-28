@@ -133,13 +133,16 @@ __device__ __forceinline__ float wht16(float v, int lane16) {
   return v * 0.25f;
 }
 
-__global__ void pairStdSampleK(const __nv_bfloat16* __restrict__ pair, size_t totalRows, int nSamp,
-                               float* __restrict__ Uout, float* __restrict__ sumU) {
+__global__ void pairStdSampleK(const __nv_bfloat16* __restrict__ pair, int n, int nSamp,
+                               float* __restrict__ Uout, float* __restrict__ sumPartials) {
   const int c = (int)threadIdx.x;
   float accSum = 0.f;
   __shared__ float red[4], sMean, sInvStd;
   for (int r = (int)blockIdx.x; r < nSamp; r += (int)gridDim.x) {
-    const size_t srcRow = ((size_t)r * totalRows) / (size_t)nSamp;
+    // 2D Kronecker-stratified sampling (avoids power-of-2 column aliasing such as n=1024).
+    const int si = (int)(((uint64_t)(unsigned)r * (uint64_t)(unsigned)n) >> 12);
+    const int sj = (int)((((uint64_t)((2531u * (unsigned)r) & 4095u)) * (uint64_t)(unsigned)n) >> 12);
+    const size_t srcRow = (size_t)si * (size_t)n + (size_t)sj;
     const float v = __bfloat162float(pair[srcRow * 128 + c]);
     float s = v;
     for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
@@ -158,10 +161,10 @@ __global__ void pairStdSampleK(const __nv_bfloat16* __restrict__ pair, size_t to
     Uout[(size_t)r * 128 + c] = u;
     accSum += u;
   }
-  atomicAdd(&sumU[c], accSum);
+  sumPartials[(size_t)blockIdx.x * 128 + c] = accSum;
 }
 
-__global__ void buildAffineGramK(const float* __restrict__ Graw, const float* __restrict__ sumU, float invM,
+__global__ void buildAffineGramK(const float* __restrict__ Graw, const float* __restrict__ sumPartials, float invM,
                                  const float* __restrict__ gam0, const float* __restrict__ bet0,
                                  const float* __restrict__ gam1, const float* __restrict__ bet1,
                                  float* __restrict__ GdirOut) {
@@ -170,7 +173,10 @@ __global__ void buildAffineGramK(const float* __restrict__ Graw, const float* __
   const float* bet = (dir == 0) ? bet0 : bet1;
   __shared__ float sG[128], sB[128], sGM[128], sDiag[128];
   if (t < 128) {
-    const float g = gam[t], b = bet[t], m = sumU[t] * invM;
+    float s = 0.f;
+#pragma unroll 8
+    for (int b = 0; b < SAMP_CTAS; ++b) s += sumPartials[(size_t)b * 128 + t];
+    const float g = gam[t], b = bet[t], m = s * invM;
     sG[t] = g; sB[t] = b; sGM[t] = g * m;
     sDiag[t] = g * g * Graw[t * 128 + t] + 2.f * g * m * b + b * b;
   }
@@ -1646,36 +1652,41 @@ int readyMask(int cc) {
   return mask;
 }
 
-void solveBlock(const Workspace& ws, cublasHandle_t handle, cudaStream_t stream,
+bool solveBlock(const Workspace& ws, cublasHandle_t handle, cudaStream_t stream,
                 const __nv_bfloat16* pair, int n,
                 const float* gamRow, const float* betRow, const half* wqRow512,
                 const float* gamCol, const float* betCol, const half* wqCol512) {
+  if (n <= 0) return false;
   const float aM = 1.f / (float)N_SAMP, one = 1.f, zero = 0.f;
-  cudaMemsetAsync(ws.dSum, 0, C_PAIR * sizeof(float), stream);
-  pairStdSampleK<<<64, 128, 0, stream>>>(pair, (size_t)n * n, N_SAMP, ws.dU, ws.dSum);
-  cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T, 128, 128, N_SAMP, &aM, ws.dU, 128, ws.dU, 128, &zero, ws.dGraw, 128);
+  pairStdSampleK<<<SAMP_CTAS, 128, 0, stream>>>(pair, n, N_SAMP, ws.dU, ws.dSum);
+  if (cudaGetLastError() != cudaSuccess) return false;
+  if (cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T, 128, 128, N_SAMP, &aM, ws.dU, 128, ws.dU, 128, &zero, ws.dGraw, 128)
+      != CUBLAS_STATUS_SUCCESS) return false;
   buildAffineGramK<<<2, 256, 0, stream>>>(ws.dGraw, ws.dSum, aM, gamRow, betRow, gamCol, betCol, ws.dGdir);
   extractWqkK<<<(2u * 128u * 256u) / 256u, 256, 0, stream>>>(wqRow512, wqCol512, ws.dW);
+  if (cudaGetLastError() != cudaSuccess) return false;
   // GW[dir] = Gdir[dir] @ W[dir] (row-major [128,128] @ [128,256] = [128,256])
-  cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 256, 128, 128, &one,
-                            ws.dW, 256, 128 * 256, ws.dGdir, 128, 128 * 128, &zero,
-                            ws.dGW, 256, 128 * 256, 2);
+  if (cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 256, 128, 128, &one,
+                                ws.dW, 256, 128 * 256, ws.dGdir, 128, 128 * 128, &zero,
+                                ws.dGW, 256, 128 * 256, 2) != CUBLAS_STATUS_SUCCESS) return false;
   // Gqk[dir, s=0..7] = W_s^T @ GW_s ([32,128] @ [128,32] = [32,32], ld=256, stride=32 per head)
   for (int dir = 0; dir < 2; ++dir) {
-    cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_T, 32, 32, 128, &one,
-                              ws.dGW + (size_t)dir * 128 * 256, 256, 32,
-                              ws.dW  + (size_t)dir * 128 * 256, 256, 32, &zero,
-                              ws.dGqk + (size_t)dir * 8 * 1024, 32, 1024, 8);
+    if (cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_T, 32, 32, 128, &one,
+                                  ws.dGW + (size_t)dir * 128 * 256, 256, 32,
+                                  ws.dW  + (size_t)dir * 128 * 256, 256, 32, &zero,
+                                  ws.dGqk + (size_t)dir * 8 * 1024, 32, 1024, 8) != CUBLAS_STATUS_SUCCESS) return false;
   }
   tiny32SubspaceK<2, true><<<8, 128, 0, stream>>>(ws.dGqk, ws.dTqk, DQK);
+  if (cudaGetLastError() != cudaSuccess) return false;
   // W'[dir, s=0..7] = W_s @ T_s ([128,32] @ [32,16] = [128,16], written into [128,128] ld=128 stride=16)
   for (int dir = 0; dir < 2; ++dir) {
-    cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 16, 128, 32, &one,
-                              ws.dTqk  + (size_t)dir * 8 * 512, 16, 512,
-                              ws.dW    + (size_t)dir * 128 * 256, 256, 32, &zero,
-                              ws.dWout + (size_t)dir * 128 * 128, 128, 16, 8);
+    if (cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 16, 128, 32, &one,
+                                  ws.dTqk  + (size_t)dir * 8 * 512, 16, 512,
+                                  ws.dW    + (size_t)dir * 128 * 256, 256, 32, &zero,
+                                  ws.dWout + (size_t)dir * 128 * 128, 128, 16, 8) != CUBLAS_STATUS_SUCCESS) return false;
   }
   packMlaWeightsK<<<(2u * 128u * 384u) / 256u, 256, 0, stream>>>(ws.dWout, wqRow512, wqCol512, ws.dWmlaRow, ws.dWmlaCol);
+  return cudaGetLastError() == cudaSuccess;
 }
 
 void launchToutGin80Mla(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,

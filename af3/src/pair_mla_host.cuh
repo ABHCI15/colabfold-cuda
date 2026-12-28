@@ -18,6 +18,13 @@ struct HostState {
   unsigned* ovf = nullptr;
 };
 
+inline int runtimeMode() {
+  static const int m = [] {
+    const char* e = getenv("AF3_PAIR_MLA");
+    return e ? atoi(e) : 1;
+  }();
+  return m;
+}
 inline LF_TLS HostState STATE;
 
 inline void ensureAllocated() {
@@ -38,7 +45,7 @@ inline void ensureAllocated() {
   }
   if (!s.allocated) {
     CK(keptMalloc(&s.ws.dU,       (size_t)N_SAMP * C_PAIR * sizeof(float)));
-    CK(keptMalloc(&s.ws.dSum,     (size_t)C_PAIR * sizeof(float)));
+    CK(keptMalloc(&s.ws.dSum,     (size_t)SAMP_CTAS * C_PAIR * sizeof(float)));
     CK(keptMalloc(&s.ws.dGraw,    (size_t)C_PAIR * C_PAIR * sizeof(float)));
     CK(keptMalloc(&s.ws.dGdir,    (size_t)2 * C_PAIR * C_PAIR * sizeof(float)));
     CK(keptMalloc(&s.ws.dW,       (size_t)2 * C_PAIR * 256 * sizeof(float)));
@@ -90,6 +97,7 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
+  if (runtimeMode() == 0) return;
   if (s.pass < PASS_MIN || s.blockIdx < BLOCK_START || s.blockIdx >= BLOCK_END) return;
   if (!PAIR16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded || hasResidualInto) return;
   if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
@@ -102,12 +110,12 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
 
   const bool f8 = fp8Attn();
   const int cc = ccOf();
+  if (cc != 89) return;
   if (f8) {
-    if (n < MIN_L8 || cc != 89 || gemm16Sms() < LF_FLASH8_ADA_BFW_SMS) return;
+    if (n < MIN_L8 || gemm16Sms() < LF_FLASH8_ADA_BFW_SMS) return;
     if (!fitsSmem(SMEM_FLASH8_DQK16) || !fitsSmem(SMEM_GRIDIN_MLA)) return;
   } else {
-    if (n < MIN_L16 || !flash2RA16()) return;
-    if (cc != 89 && cc != 120 && cc != 121) return;
+    if (n < MIN_L16 || !flash2RA16() || !haccAllowed()) return;
     if (!fitsSmem(SMEM_GRIDIN_MLA) || !fitsSmem(SMEM_FG2R_DQK16)) return;
   }
 
@@ -125,8 +133,15 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   const float *g2 = W(p2 + ".actNormScale"), *b2 = W(p2 + ".actNormOffset");
   if (!w1 || !w2 || !g1 || !b1 || !g2 || !b2) return;
 
-  solveBlock(s.ws, H, STREAM, reinterpret_cast<const __nv_bfloat16*>(pair), n, g1, b1, w1, g2, b2, w2);
-  CK(cudaGetLastError());
+  if (!solveBlock(s.ws, H, STREAM, reinterpret_cast<const __nv_bfloat16*>(pair), n, g1, b1, w1, g2, b2, w2)) return;
+  if (cudaGetLastError() != cudaSuccess) return;
+  static LF_TLS int loggedN = -1;
+  static LF_TLS bool logged8 = false;
+  if (loggedN != n || logged8 != f8) {
+    fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d; opt-out AF3_PAIR_MLA=0)\n",
+            f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
+    loggedN = n; logged8 = f8;
+  }
   s.armed = true;
   s.is8bit = f8;
   s.armedN = n;
