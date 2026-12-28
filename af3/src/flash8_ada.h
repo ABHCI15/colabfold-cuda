@@ -22,6 +22,12 @@
 #ifndef LF_FLASH8_ADA_BFW_H16_ODD_128
 #define LF_FLASH8_ADA_BFW_H16_ODD_128 1153
 #endif
+#ifndef LF_FLASH8_ADA_BFW_LT128
+#define LF_FLASH8_ADA_BFW_LT128 0      // opt-in for 58..127-SM Ada (timed on L4 58-SM 16F/32F=1.035x & RTX 4070 Ti S 66-SM fmla32=0; consumer fmla32=1 TBD)
+#endif
+#ifndef LF_FLASH8_ADA_BFW_MIN_LT128
+#define LF_FLASH8_ADA_BFW_MIN_LT128 1000 // skips L=800 odd q64=13 regression (+0.86% L4 / +0.62% 66-SM def)
+#endif
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
 #include <cstdint>
