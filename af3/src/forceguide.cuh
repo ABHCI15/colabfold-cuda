@@ -214,28 +214,33 @@ inline const Vdw& vdw() {
   if (held.live.empty() || held.chains <= 1) { seen = id; return held; }   // (one chain: no cross-chain pair)
 
   held.chainBig.assign((size_t)held.chains, 0);
+  int occupied = 0;
   {
     std::vector<int> count((size_t)held.chains, 0);
     for (int sl : held.live) count[(size_t)held.chain[sl]] += 1;
-    for (int c = 0; c < held.chains; ++c) held.chainBig[(size_t)c] = count[(size_t)c] > 1;
+    for (int c = 0; c < held.chains; ++c)
+      if (count[(size_t)c] > 1) { held.chainBig[(size_t)c] = 1; ++occupied; }
   }
+  // The exported IDs can start at 1, so a single eligible chain may occupy two slots.
+  if (occupied < 2) { seen = id; return held; }
 
   // chains a covalent bond joins are left alone, as Boltz leaves them
   held.joined.assign((size_t)held.chains * (size_t)held.chains, 0);
+  size_t eligible = (size_t)occupied * (occupied - 1) / 2;
   const Conns& c = conns();
   for (size_t k = 0; k < c.a.size(); ++k) {
     const int ca = (size_t)c.a[k] < slots ? held.chain[(size_t)c.a[k]] : -1;
     const int cb = (size_t)c.b[k] < slots ? held.chain[(size_t)c.b[k]] : -1;
-    if (ca < 0 || cb < 0) continue;
+    if (ca < 0 || cb < 0 || ca == cb || !held.chainBig[(size_t)ca] || !held.chainBig[(size_t)cb]) continue;
+    if (!held.joined[(size_t)ca * held.chains + cb]) --eligible;
     held.joined[(size_t)ca * held.chains + cb] = 1;
     held.joined[(size_t)cb * held.chains + ca] = 1;
   }
+  if (!eligible) { seen = id; return held; }
 
   held.cell = std::max(2.0 * biggest * (1.0 - VDW_BUFFER), 1.0);
   held.any = true;
   seen = id;
-  int occupied = 0;
-  for (int c = 0; c < held.chains; ++c) if (held.chainBig[(size_t)c]) ++occupied;
   printf("steric overlap: %zu atom(s) across %d chains checked for clashes (buffer %.3f, weight %.3f, every %d iterations)\n",
          held.live.size(), occupied, VDW_BUFFER, VDW_WEIGHT, VDW_INTERVAL);
   return held;
