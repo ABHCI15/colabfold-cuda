@@ -193,6 +193,9 @@ struct FuseGinG8 {
   unsigned* pvOvf = nullptr;
   float q8s = 0.f;
   int n = 0, heads = 0, stride = 0;
+#if LF_GRID_QG_PACK
+  bool qgPack = false;
+#endif
 };
 inline LF_TLS FuseGinG8 FUSE_GIN_G8;
 inline bool toutGinP16SizeOk(int n) {
@@ -220,14 +223,31 @@ inline bool toutGinP16Takes(const void* prod, const void* pair, int n) {
   // reserve the four inputs and the full gathered output (R = n in gridAttention).
   constexpr int Wd = 128;
   const size_t pairs = (size_t)n * n, nk = ((size_t)n + 63) / 64 * 64;
-  const size_t q = (pairs + 128) * 4 * Wd, k = pairs * Wd, v = (size_t)n * Wd * nk;
+#if LF_GRID_QG_PACK
+  const size_t qStride = 3 * Wd / 2;
+  if (toutGinP16QStride() != qStride) return false;
+  const char* vtName = "attn.vt8";
+#else
+  const size_t qStride = 4 * Wd;
+  const char* vtName = "tg.vt8";
+#endif
+  const size_t q = (pairs + 128) * qStride, k = pairs * Wd, v = (size_t)n * Wd * nk;
   const size_t b = (size_t)f.heads * n * f.stride;
-  if (!leverForScratch("tg.fuseG8", { {"tg.qkvg", q * sizeof(half)}, {"tg.kv8", k}, {"tg.vt8", v},
+#if LF_GRID_QG_PACK
+  const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "tg.fuseG8.conf" : "tg.fuseG8";
+  if (!leverForScratch(key, { {"tg.qkvg", q * sizeof(half)}, {"tg.kv8", k}, {vtName, v},
+                               {"tg.bias", b * sizeof(half)}, {"grid.gathered", pairs * Wd * sizeof(half)} })) return false;
+#else
+  if (!leverForScratch("tg.fuseG8", { {"tg.qkvg", q * sizeof(half)}, {"tg.kv8", k}, {vtName, v},
                                        {"tg.bias", b * sizeof(half)}, {"grid.gathered", pairs * Wd * sizeof(half)} })) return false;
+#endif
+#if LF_GRID_QG_PACK
+  f.qgPack = true;
+#endif
   f.bias = scratch<half>("tg.bias", b);
   f.out = scratch<half>("tg.qkvg", q);
   f.kv8 = scratch<uint8_t>("tg.kv8", k);
-  f.vt8 = scratch<uint8_t>("tg.vt8", v);
+  f.vt8 = scratch<uint8_t>(vtName, v);
   return !(((uintptr_t)f.out | (uintptr_t)f.kv8 | (uintptr_t)f.vt8 | (uintptr_t)f.bias) & 15);
 }
 inline void toutGinP16(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np) {

@@ -82,6 +82,9 @@ template <int C>
 inline bool run(const float* pair, const std::string& pre, const std::string& wq, const float* qb, half* out, int n, size_t q0,
                 size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, bool wide,
                 uint8_t* vt8, size_t wlo, size_t whi) {
+#if LF_GRID_QG_PACK
+  if (GRID_Q8.qgPack) return false;
+#endif
   const size_t wHi = whi < rows ? whi : rows;
   const int cc = ccOf();
   if (C != 128 || !kv8 || wide || (vt8 && (n < 240 || q0 % n || rows % n || wlo % n)) ||

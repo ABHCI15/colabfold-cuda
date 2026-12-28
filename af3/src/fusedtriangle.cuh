@@ -1325,7 +1325,11 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     size_t wlo = 0, size_t whi = SIZE_MAX,       // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
     unsigned* __restrict__ pvOvf = nullptr,      // HACC: set where a sum of a live row passed FP16's range (fl90::pvOverflowed)
-    float q8s = 0.f) {                           // q8s (with kv8): q written e4m3 too - GRID_Q8 below
+    float q8s = 0.f                              // q8s (with kv8): q written e4m3 too - GRID_Q8 below
+#if LF_GRID_QG_PACK
+    , bool qgPack = false
+#endif
+    ) {
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   // (the f16 P V accumulators are an sm_89 / sm_120 form: gridInAt asks for those instantiations whatever the
   // architecture, so a Volta build compiles them too, but it never launches one - the overflow word they report
@@ -1578,6 +1582,13 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     // over a 1,044-token fold's 424 calls, 59.1 -> 44.8 at 261, the fold byte-identical
     half* Ys = YsBase + warp * 16 * LDW;
     constexpr int WQ = NQ / 4;
+#if LF_GRID_QG_PACK
+    const bool packQg = LF_GRID_Q8_DEVICE && kv8 && q8s != 0.f && qgPack;
+    const int outStride = packQg ? (3 * WQ / 2) : NQ;
+    const int gateBase = packQg ? (WQ / 2 - 3 * WQ) : 0;
+#else
+    constexpr int outStride = NQ, gateBase = 0;
+#endif
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       if (mt > 0) __syncwarp();
@@ -1677,7 +1688,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
           size_t row = tileRow0 + r;
           if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen)) {
             uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
-            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * NQ) + j * NC + c) =
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * outStride) + j * NC + c) =
               make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
           }
         }
@@ -1688,7 +1699,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
           int r = i * (32 / (NC / 8)) + r_base;
           size_t row = tileRow0 + r;
           if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen))
-            *reinterpret_cast<uint4*>(out + (row - wlo) * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + r * LDW + c_out);
+            *reinterpret_cast<uint4*>(out + (row - wlo) * outStride + j * NC + gateBase + c_out) = *reinterpret_cast<const uint4*>(Ys + r * LDW + c_out);
         }
       }
     }
@@ -2591,7 +2602,13 @@ inline unsigned* gridInOvf() {
 // The caller arms qs; gridInAt or, under --approx, gridIn8hSm12K takes it and says so (`done`), and the caller tells flash8Run. Any
 // other projection leaves `done` down and the queries f16.
 // takesLines: the caller hands q, k and v to flash8LinesRun when `lines` says they are in its order (gridInPK, LF_GRID_LINES)
-struct GridQ8 { float qs = 0.f; bool done = false, takesLines = false, lines = false; };
+struct GridQ8 {
+  float qs = 0.f;
+  bool done = false, takesLines = false, lines = false;
+#if LF_GRID_QG_PACK
+  bool qgPack = false;
+#endif
+};
 inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 #ifndef LF_GRID_VT16
@@ -2636,7 +2653,11 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr(kern, (int)smem); attr = true; }
     kern<<<blocksIn, 32 * WARPS, smem, STREAM>>>(pair, lnScale, lnOffset, WqT, out, n, q0, rows, tr, WbT, bias, heads, stride, swap, qb,
-                                                kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f);
+                                                kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f
+#if LF_GRID_QG_PACK
+                                                , kv8 && GRID_Q8.qs != 0.f && GRID_Q8.qgPack
+#endif
+                                                );
     if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
   };
   using F = std::false_type; using T = std::true_type;
@@ -2657,10 +2678,18 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
     }
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
     if constexpr (V16 && !decltype(H)::value && std::is_same_v<decltype(pt), __nv_bfloat16>)
-      if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, qb)) { GRID_Q8.done = true; return; }
+      if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, qb
+#if LF_GRID_QG_PACK
+          , GRID_Q8.qgPack
+#endif
+          )) { GRID_Q8.done = true; return; }
 #if LF_GRID_IN_P12_GATED_H16_SM89
     if constexpr (V16 && decltype(H)::value && std::is_same_v<decltype(pt), __nv_bfloat16>)
-      if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8H(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, ovf, qb)) { GRID_Q8.done = true; return; }
+      if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8H(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, ovf, qb
+#if LF_GRID_QG_PACK
+          , GRID_Q8.qgPack
+#endif
+          )) { GRID_Q8.done = true; return; }
 #endif
 #endif
     if constexpr (V16) if (vt16) { go1(pt, H, T{}, F{}); return; }

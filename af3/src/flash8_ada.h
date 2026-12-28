@@ -28,6 +28,9 @@
 #ifndef LF_FLASH8_ADA_BFW_MIN_LT128
 #define LF_FLASH8_ADA_BFW_MIN_LT128 1000 // skips L=800 odd q64=13 regression (+0.86% L4 / +0.62% 66-SM def)
 #endif
+#ifndef LF_GRID_QG_PACK
+#define LF_GRID_QG_PACK 0
+#endif
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
 #include <cstdint>
@@ -45,10 +48,18 @@ bool readyH16();
 
 void launchFp32(bool spec, bool nogate,
                 const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
-                half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream);
+                half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream
+#if LF_GRID_QG_PACK
+                , bool qgPack = false
+#endif
+                );
 
 void launchH16(bool nogate,
                const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
-               half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream);
+               half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_GRID_QG_PACK
+               , bool qgPack = false
+#endif
+               );
 }  // namespace flash8_ada
 #endif

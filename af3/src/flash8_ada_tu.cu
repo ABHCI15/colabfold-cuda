@@ -75,7 +75,11 @@ template <bool SPEC, bool NOGATE>
 __global__ void __launch_bounds__(384, 1)
 flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
                const half* __restrict__ bias, int biasStride, half* __restrict__ out,
-               int n, int NK, int heads, size_t rows, int sw) {
+               int n, int NK, int heads, size_t rows, int sw
+#if LF_GRID_QG_PACK
+               , bool qgPack = false
+#endif
+               ) {
 #if F8_ADA_DEV
   constexpr int WARPS = 2, MT = 4, RR = RR_FP32, D = 32, NT = 384, NTR = 64;
   constexpr uint32_t KT = BK * D, VT = D * BK;
@@ -128,7 +132,12 @@ flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
   {
     auto q4 = [&](int i, int e) -> uint32_t {
       if (i >= n) return 0u;
+#if LF_GRID_QG_PACK
+      const size_t qStride = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
+      return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * qStride) + h * D + e);
+#else
       return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * (size_t)(4 * W)) + h * D + e);
+#endif
     };
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -249,7 +258,14 @@ flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
   const int he = (int)(be / perHeadE), q0e = (int)qte * BQ;
   const size_t rle = (size_t)(be % perHeadE) * RR + rgE;
   const bool liveE = rle < rows;
-  const half* const base = qkvg + (rle * n) * (size_t)(4 * WE) + he * D;
+#if LF_GRID_QG_PACK
+  const size_t qStrideE = qgPack ? (size_t)(3 * WE / 2) : (size_t)(4 * WE);
+  const size_t gOffE = qgPack ? (size_t)(WE / 2) : (size_t)(3 * WE);
+#else
+  const size_t qStrideE = (size_t)(4 * WE);
+  const size_t gOffE = (size_t)(3 * WE);
+#endif
+  const half* const base = qkvg + (rle * n) * qStrideE + he * D;
   uint8_t* const Es = smem + (size_t)(tidE >> 5) * EW;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
@@ -272,7 +288,7 @@ flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
         *reinterpret_cast<uint4*>(out + (rle * n + i) * (size_t)WE + he * D + e) =
             make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
       } else {
-        const uint4 gt = *reinterpret_cast<const uint4*>(base + (size_t)i * (4 * WE) + 3 * WE + e);
+        const uint4 gt = *reinterpret_cast<const uint4*>(base + (size_t)i * qStrideE + gOffE + e);
         auto gated = [](float x, float y, uint32_t f) -> uint32_t {
           const float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
           const half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
@@ -287,6 +303,9 @@ flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
 #else
   (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
   (void)n; (void)NK; (void)heads; (void)rows; (void)sw;
+#if LF_GRID_QG_PACK
+  (void)qgPack;
+#endif
 #endif
 }
 
@@ -299,7 +318,11 @@ template <bool NOGATE>
 __global__ void __launch_bounds__(512, 1)
 flash8hBfwK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
             const half* __restrict__ bias, int biasStride, half* __restrict__ out,
-            int n, int NK, int heads, size_t rows, int sw, unsigned* __restrict__ pvOvf) {
+            int n, int NK, int heads, size_t rows, int sw, unsigned* __restrict__ pvOvf
+#if LF_GRID_QG_PACK
+            , bool qgPack = false
+#endif
+            ) {
 #if F8_ADA_DEV
   constexpr int WARPS = 2, MT = 4, RR = RR_H16, D = 32, NT = 8;
   constexpr uint32_t SB = (uint32_t)(BQ * BK * 2 + 2 * RR * BK * 32);
@@ -351,7 +374,12 @@ flash8hBfwK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const
     const size_t row = hRow((unsigned)rr);
     auto q4 = [&](int qi, int e) -> uint32_t {
       if (qi >= n) return 0u;
+#if LF_GRID_QG_PACK
+      const size_t qStride = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
+      return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (row * n + qi) * qStride) + h * 32 + e);
+#else
       return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (row * n + qi) * (size_t)(4 * W)) + h * 32 + e);
+#endif
     };
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -509,7 +537,13 @@ flash8hBfwK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const
         bad |= ((v.x & 0x7C00u) == 0x7C00u) | ((v.x & 0x7C000000u) == 0x7C000000u) | ((v.y & 0x7C00u) == 0x7C00u) | ((v.y & 0x7C000000u) == 0x7C000000u) |
                ((v.z & 0x7C00u) == 0x7C00u) | ((v.z & 0x7C000000u) == 0x7C000000u) | ((v.w & 0x7C00u) == 0x7C00u) | ((v.w & 0x7C000000u) == 0x7C000000u);
         if constexpr (!NOGATE) {
+#if LF_GRID_QG_PACK
+          const size_t qStrideE = qgPack ? (size_t)(3 * WE / 2) : (size_t)(4 * WE);
+          const size_t gOffE = qgPack ? (size_t)(WE / 2) : (size_t)(3 * WE);
+          const uint4 gt = *reinterpret_cast<const uint4*>(qkvg + ((row * n + q) * qStrideE) + gOffE + he * 32 + c * 8);
+#else
           const uint4 gt = *reinterpret_cast<const uint4*>(qkvg + ((row * n + q) * (size_t)(4 * WE)) + 3 * WE + he * 32 + c * 8);
+#endif
           v.x = gate(v.x, gt.x); v.y = gate(v.y, gt.y); v.z = gate(v.z, gt.z); v.w = gate(v.w, gt.w);
         }
         *reinterpret_cast<uint4*>(out + ((row * n + q) * (size_t)WE) + he * 32 + c * 8) = v;
@@ -521,6 +555,9 @@ flash8hBfwK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const
 #else
   (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
   (void)n; (void)NK; (void)heads; (void)rows; (void)sw; (void)pvOvf;
+#if LF_GRID_QG_PACK
+  (void)qgPack;
+#endif
 #endif
 }
 
@@ -561,8 +598,21 @@ bool readyH16() {
 
 void launchFp32(bool spec, bool nogate,
                 const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
-                half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream) {
+                half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream
+#if LF_GRID_QG_PACK
+                , bool qgPack
+#endif
+                ) {
   dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((rows + RR_FP32 - 1) / RR_FP32) * (size_t)heads));
+#if LF_GRID_QG_PACK
+  if (!nogate) {
+    if (spec) flash8BfwFp32K<true,  false><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
+    else      flash8BfwFp32K<false, false><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
+  } else {
+    if (spec) flash8BfwFp32K<true,  true><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
+    else      flash8BfwFp32K<false, true><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
+  }
+#else
   if (!nogate) {
     if (spec) flash8BfwFp32K<true,  false><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
     else      flash8BfwFp32K<false, false><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
@@ -570,14 +620,24 @@ void launchFp32(bool spec, bool nogate,
     if (spec) flash8BfwFp32K<true,  true><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
     else      flash8BfwFp32K<false, true><<<grid, 384, SMEM_FP32, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
   }
+#endif
 }
 
 void launchH16(bool nogate,
                const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
-               half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream) {
+               half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_GRID_QG_PACK
+               , bool qgPack
+#endif
+               ) {
   dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((rows + RR_H16 - 1) / RR_H16) * (size_t)heads));
+#if LF_GRID_QG_PACK
+  if (nogate) flash8hBfwK<true> <<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, qgPack);
+  else        flash8hBfwK<false><<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, qgPack);
+#else
   if (nogate) flash8hBfwK<true> <<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf);
   else        flash8hBfwK<false><<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf);
+#endif
 }
 
 }  // namespace flash8_ada

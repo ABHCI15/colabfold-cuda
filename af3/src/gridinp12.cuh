@@ -222,12 +222,21 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #if LF_GRID_IN_P12_ADA_EXT
     , const float* __restrict__ qb = nullptr
 #endif
+#if LF_GRID_QG_PACK
+    , bool qgPack = false
+#endif
     ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_GRID_IN_P12_GATED_SM89 && __CUDA_ARCH__ == 890))
   if constexpr ((WITH_GATE || H) && __CUDA_ARCH__ != 890) return;
   if constexpr ((!WITH_GATE || !Q8) && __CUDA_ARCH__ == 890) return;
   if constexpr (H && !LF_GRID_IN_P12_GATED_H16_SM89) return;
   constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = (WITH_GATE ? 4 : 3) * WQ / NC;
+#if LF_GRID_QG_PACK
+  const int qStride = (WITH_GATE && Q8 && qgPack) ? (3 * WQ / 2) : NQ;
+  const int gBase = (WITH_GATE && Q8 && qgPack) ? (WQ / 2 - 3 * WQ) : 0;
+#else
+  constexpr int qStride = NQ, gBase = 0;
+#endif
   const bool hasBias = bias != nullptr;
   const int items = CHUNKS + (hasBias ? 1 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
@@ -379,7 +388,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #pragma unroll
           for (int i = 0; i < 2; ++i) {
             const int r = i * 8 + g;
-            if (r < wlen) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out + (pos + r) * NQ) + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
+            if (r < wlen) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out + (pos + r) * qStride) + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
           }
         } else if ((!Q8 && j * NC < WQ) || (WITH_GATE && j * NC >= 3 * WQ)) {
           const int r_base = lane >> 3, c_out = (lane & 7) * 8;
@@ -398,7 +407,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
             const int r = i * 4 + r_base;
-            if (r < wlen) *reinterpret_cast<uint4*>(out + (pos + r) * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
+            if (r < wlen) *reinterpret_cast<uint4*>(out + (pos + r) * qStride + j * NC + gBase + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
           }
         } else if (j * NC < 2 * WQ) {
 #pragma unroll
@@ -512,6 +521,9 @@ constexpr size_t fatSmem(int warps) { return STAGE + (size_t)warps * 16 * C * 2;
 // the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 or f16 queries, f32 sums
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                 const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs) {
+#if LF_GRID_QG_PACK
+  if (GRID_Q8.qgPack) return false;
+#endif
 #if LF_GRID_IN_P12_Q16
   if (qs == 0.f) {
     if (ccMajor() != 12 || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
@@ -562,7 +574,11 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 // Gated Q8+K8+VT8+G16 2-CTA/SM form for Ada (sm_89): bit-exact to gridInK<..., false, true, false> with q8s != 0
 inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                        const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs,
-                       const float* qb = nullptr) {
+                       const float* qb = nullptr
+#if LF_GRID_QG_PACK
+                       , bool qgPack = false
+#endif
+                       ) {
   if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_QB_SMS || ((uintptr_t)qb & 7))) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
@@ -580,6 +596,11 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
     out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs
 #if LF_GRID_IN_P12_ADA_EXT
     , nullptr, qb
+#elif LF_GRID_QG_PACK
+    , nullptr
+#endif
+#if LF_GRID_QG_PACK
+    , qgPack
 #endif
     );
   return true;
@@ -591,7 +612,11 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
 // by -15.7% (-395 ms @ L=1000) at all lengths.
 inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                         const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf,
-                        const float* qb = nullptr) {
+                        const float* qb = nullptr
+#if LF_GRID_QG_PACK
+                        , bool qgPack = false
+#endif
+                        ) {
   const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
   const bool qbOk = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_QB_SMS;
   if (ccOf() != 89 || (!extended && n > 448) || qs == 0.f || !pvOvf || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
@@ -611,6 +636,9 @@ inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* ln
     out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs, pvOvf
 #if LF_GRID_IN_P12_ADA_EXT
     , qb
+#endif
+#if LF_GRID_QG_PACK
+    , qgPack
 #endif
     );
   return true;

@@ -46,7 +46,15 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
 #ifndef LF_TOUT_GIN_P16
 #define LF_TOUT_GIN_P16 1
 #endif
+#ifndef LF_GRID_QG_PACK
+#define LF_GRID_QG_PACK 0
+#endif
+constexpr int TOUT_GIN_QSTRIDE = LF_GRID_QG_PACK ? (3 * 128 / 2) : (4 * 128);
+constexpr int TOUT_GIN_GOFF = LF_GRID_QG_PACK ? (128 / 2) : (3 * 128);
 constexpr size_t toutGinP16Smem() { return toutTinG8Smem(); }
+#if LF_GRID_QG_PACK
+size_t toutGinP16QStride();
+#endif
 bool toutGinP16Compiled(bool h16);
 void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo,
                       const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,

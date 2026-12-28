@@ -3466,7 +3466,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // FP8 attention where the card has it (flash8Run): k and v written e4m3 by the projection, the f16 kernel's
       // k and v never written
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
+#if LF_GRID_QG_PACK
+      const bool wantQ8 = (lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
+                          (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
+                          gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
+      const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
+      const bool kv8CanHalf = f8 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens() && ccOf() == 89 && !mg::splitting(pair);
+      const size_t qStrideAlloc = wantQgPack ? (size_t)(3 * Wd / 2) : (size_t)(4 * Wd);
+#else
       const size_t f8Row = f8 ? (size_t)3 * Wd : 0;          // (k8, v8 and the transposed v: bytes an element)
+#endif
       // 🔴 THE BIAS IS MADE BY THE FIRST CHUNK'S PROJECTION, NOT A PASS OF ITS OWN: that kernel reads every pair once - its
       // LN, the bias from it, and q, k, v and gate for the chunk's rows alone (gridInK's window) - so a fold whose rows
       // fit one chunk runs exactly the old whole form (every row in one pass, the bias in the same kernel), and a larger
@@ -3496,7 +3505,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
       // token pass
+#if LF_GRID_QG_PACK
+      const size_t nkPad = ((size_t)n + 63) / 64 * 64;
+      size_t perRow = (size_t)n * ((qStrideAlloc + (size_t)Wd) * 2 + (f8 ? (size_t)2 * Wd : 0))
+                    + (f8 ? nkPad * (size_t)Wd : 0);
+      size_t spFixed = f8 ? (size_t)128 * qStrideAlloc * sizeof(half) : 0;
+#else
       size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row), spFixed = 0;
+#endif
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       const bool spWide128 = LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) &&
                              !mg::splitting(pair) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -3529,7 +3545,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (gridChainF8(n) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
         const size_t nk = ((size_t)n + 63) / 64 * 64;
+#if LF_GRID_QG_PACK
+        const size_t bytes = (size_t)n * n * ((qStrideAlloc + (size_t)Wd) * 2 + (size_t)(kv8CanHalf ? Wd : 2 * Wd)) +
+                             (size_t)n * Wd * nk + 128 * qStrideAlloc * sizeof(half);
+#else
         const size_t bytes = (size_t)n * n * (5 * Wd * 2 + 2 * Wd) + (size_t)n * Wd * nk + 128 * 4 * Wd * sizeof(half);
+#endif
         const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.conf" : "grid.chain";
         if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
           R = n;
@@ -3588,6 +3609,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool useMla8 = f8 && pair_mla::active8(n) && !gateBias && !fusedGin && !lean && glo == 0 && ghi == n &&
                            C == 128 && Wd == 128 && heads == 4 && D == 32 && (stride & 7) == 0;
 #endif
+#if LF_GRID_QG_PACK
+      const size_t chunkR = std::min(R, (size_t)n);
+      const size_t chunkPairs = chunkR * (size_t)n;
+      const size_t kv8AllocBytes = kv8CanHalf
+          ? std::max(chunkPairs * (size_t)Wd,
+                     std::min(chunkPairs, (size_t)(MIN_BLOCKS - 1) * 128) * (size_t)(2 * Wd))
+          : chunkPairs * (size_t)(2 * Wd);
+#endif
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
         half* qkvgOut = (fusedRowGin && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN.out
@@ -3595,9 +3624,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                       : (fusedRowGin80 && r0 == 0 && prs == pairs) ? pairfuse80::FUSE_GIN.out
                       : (fusedColGin80 && r0 == 0 && prs == pairs) ? pairfuse80::FUSE_GOUT_GIN.out
                       : (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.out
+#if LF_GRID_QG_PACK
+                      : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
+#else
                       : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
+#endif
         uint8_t* kv8 = (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.kv8
+#if LF_GRID_QG_PACK
+                     : f8 ? scratch<uint8_t>("grid.kv8", kv8AllocBytes) : nullptr;
+#else
                      : f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
+#endif
         // (the projection on e4m3 MMAs - fp8host.cuh's gridIn8, gridInK's form - is built and NOT called: measured on a Colab
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
         // dev/af3.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
@@ -3629,7 +3666,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         // (sm_120's FP8 chunk, where #299's kernel, on 150 SMs and more, reads f16 queries: the queries e4m3 out of gridInK, or gridIn8hSm12K under --approx, GRID_Q8)
         GRID_Q8 = GridQ8{};
+#if LF_GRID_QG_PACK
+        if (wantQ8) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); GRID_Q8.qgPack = wantQgPack; }
+#else
         if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
+#endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
@@ -3705,6 +3746,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         } else if (fusedRowGinG8 && whole && qkvgOut == f8a::FUSE_GIN_G8.out && kv8 == f8a::FUSE_GIN_G8.kv8 &&
                    vt8 == f8a::FUSE_GIN_G8.vt8 && bias == f8a::FUSE_GIN_G8.bias) {
           GRID_Q8.done = true;
+#if LF_GRID_QG_PACK
+          GRID_Q8.qgPack = f8a::FUSE_GIN_G8.qgPack;
+#endif
           vtDone = true;
           f8a::FUSE_GIN_G8 = {};
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -3794,6 +3838,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #endif
         const bool q8 = GRID_Q8.done, lines = GRID_Q8.lines;
+#if LF_GRID_QG_PACK
+        const bool qgPack = q8 && GRID_Q8.qgPack;
+        // Post-launch guard ensuring buffer layout matched the kernel that wrote qkvgOut.
+        if (wantQgPack && f8 && !qgPack
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+            && !mla8Done
+#endif
+           ) {
+          fprintf(stderr, "grid attention: packed Q8+Gate16 requested but producer did not honor LF_GRID_QG_PACK\n");
+          lfExit(1);
+        }
+#endif
         GRID_Q8 = GridQ8{};
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         if (mla8Done) {
@@ -3813,7 +3869,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (lines) flash8LinesRun(qkvgOut, kv8, vt8, bias, stride, gathered, n, heads, rows);
         else
 #endif
-        if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
+        if (f8) {
+#if LF_GRID_QG_PACK
+          if (!(fusedRowGinG8 && r0 == 0 && prs == pairs) &&
+              (size_t)prs * (vtDone ? (size_t)Wd : (size_t)(2 * Wd)) > kv8AllocBytes) {
+            fprintf(stderr, "grid attention: grid.kv8 (%zu B) smaller than required (%zu B, vtDone=%d)\n",
+                    kv8AllocBytes, (size_t)prs * (vtDone ? (size_t)Wd : (size_t)(2 * Wd)), (int)vtDone);
+            lfExit(1);
+          }
+#endif
+          flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
+#if LF_GRID_QG_PACK
+              , qgPack
+#endif
+              );
+        }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         else if (spWide128 && !q8 && !fl90::GATE_OUT.in
 #if LF_GATE_OUT_SM12
@@ -5191,7 +5261,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (!pairfuse80::FUSE_GIN.done) pairfuse80::FUSE_GIN = {};
   if (!f8a::FUSE_GIN_G8.done) {
     // Only this fusion's failed attempt. Other paths also own tg.qkvg and tg.bias.
+#if LF_GRID_QG_PACK
+    if (f8a::FUSE_GIN_G8.want && (f8a::FUSE_GIN_G8.out || f8a::FUSE_GIN_G8.bias || f8a::FUSE_GIN_G8.kv8))
+      releaseScratchStream({ "tg." });
+#else
     if (f8a::FUSE_GIN_G8.want) releaseScratchStream({ "tg." });
+#endif
     f8a::FUSE_GIN_G8 = {};
   }
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
