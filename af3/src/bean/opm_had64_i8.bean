@@ -1,0 +1,51 @@
+// opm_had64_i8.bean - Formal CuBeans Algorithmic Specification for Ampere Had64 Dense INT8
+// Outer Product Mean (OPM) Contraction: P[(i, c), (j, e)] = down * sum_{s=0}^{S-1} L[s, i, c] * R[s, j, e]
+//
+// Mathematical identity (100% dense, zero dropped MSA sequences, untouched weights on disk):
+//   Sp = ceil(S / 64) * 64, zero-padded along s in [S, Sp).
+//   Q_Sp = diag(H_64, ..., H_64), where H_64 = (1/8) * H_2^{\otimes 6} (exact 0.125f = 2^-3 scale).
+//   Q_Sp * Q_Sp^T = I_Sp identically, so for every (r, c) in [0, M) x [0, M) (M = n * O):
+//     sum_{s=0}^{S-1} L[s, r] * R[s, c] = sum_{k=0}^{Sp-1} (L^T Q_Sp)[r, k] * (R^T Q_Sp)[c, k]
+//   Had64 spreads sparse/spiky MSA row magnitudes (e.g., unmasked query row s=0 vs gapped rows)
+//   across 64-lane blocks before symmetric per-column INT8 quantization (max_abs / 127; quiet NaN
+//   on non-finite inputs, 0.0 on zero/tiny columns).
+//
+// Production CUDA kernels in af3/src/opmhad64_i8.cuh implement this specification with:
+//   - opmHad64Quant1PassK<USE_HAD64>: 1-pass coalesced 16-col transpose + Had64 + INT8 quant (Sp <= 1024)
+//   - opmHad64Pass1K<USE_HAD64> + opmHad64Pass2K: 2-pass coalesced 16 KB SMEM Had64 + INT8 quant (Sp > 1024)
+//   - cublasGemmEx(CUDA_R_8I -> CUDA_R_32I) in BiSub=32 (N=1024) tiles with 128-aligned Mp
+//   - opmRescaleI32ToHalfK: vectorized int4 -> half4 rescale writing directly into P for msa80::opmOut80K
+
+bean opm_had64_i8_contract(
+    L: f16[S, M],
+    R: f16[S, M],
+    Qsp: f32[S, S],
+    down: f32
+) -> (
+    P: f16[M, M]
+) {
+  par r in 0..M {
+    let mxL = tile_fold k in 0..S using Max {
+      abs(tile_fold s in 0..S using Sum { f32(L[s, r]) * Qsp[s, k] })
+    }
+    let sL = mxL / 127.0
+    let invL = 127.0 / (mxL + 1e-30)
+
+    par c in 0..M {
+      let mxR = tile_fold k in 0..S using Max {
+        abs(tile_fold s in 0..S using Sum { f32(R[s, c]) * Qsp[s, k] })
+      }
+      let sR = mxR / 127.0
+      let invR = 127.0 / (mxR + 1e-30)
+
+      let acc = tile_fold k in 0..S using Sum {
+        let yL = tile_fold s in 0..S using Sum { f32(L[s, r]) * Qsp[s, k] }
+        let yR = tile_fold s in 0..S using Sum { f32(R[s, c]) * Qsp[s, k] }
+        let qL = clamp(yL * invL, -127.0, 127.0)
+        let qR = clamp(yR * invR, -127.0, 127.0)
+        qL * qR
+      }
+      P[r, c] := f16(acc * (sL * down * sR))
+    }
+  }
+}

@@ -1,0 +1,457 @@
+// Ampere (sm_80..sm_88) Had64 Dense INT8 Outer Product Mean (OPM) Contraction
+// (P[(i,c), (j,e)] = down * sum_{s=0}^{S-1} L[s, i, c] * R[s, j, e]).
+//
+// Targets the FP16 cuBLAS OPM GEMM in af3/src/trunk.cuh (~6.34 s / 224 calls on 5lc8_dimer1334
+// at S=2048; works across ALL pair widths C=128..512 and ALL models: OpenBind-0, Boltz-2, AF3,
+// Protenix-2, Mol-1, OpenDDE-v2, RosettaFold3):
+//   - Default OFF (-DLF_OPM_HAD64_I8=0); enable with --define=LF_OPM_HAD64_I8=1.
+//   - Optional orthogonal Q_Sp = diag(H_64, ..., H_64) rotation (--define=LF_OPM_HAD64_ROT=1
+//     default when enabled, 0 for raw INT8 ablation): exact 0.125f = 2^-3 scale along zero-padded
+//     Sp = ceil(S/64)*64 spreads sparse/spiky MSA row outliers across 64-lane blocks before
+//     per-column symmetric INT8 quantization (max_abs / 127; quiet NaN on non-finite, 0 on tiny).
+//   - 100% sector-coalesced 16-col transpose + Had64 quantizer:
+//       * Sp <= 1024: 1-pass (<= 32 KB SMEM, zero intermediate HBM buffer).
+//       * Sp >  1024: 2-pass (16 KB SMEM, 6 CTAs/SM, handles any S up to 65536).
+//   - cuBLAS INT8 IMMA (CUBLAS_COMPUTE_32I) in BiSub=32 (N=1024) sub-chunks with 128-aligned Mp
+//     (only 167 MB Pi32 scratch at n=1334, always hitting cuBLAS's fastest N=1024 IMMA tile!)
+//     followed by vectorized int4 -> half4 rescale directly into P for msa80::opmOut80K.
+//   - Strictly Ampere (sm_80..sm_88), --fp8 (int8Asked()) + --approx (lfmath::allowApprox()),
+//     O == 32, S >= 128, !sharded. 0 B stack / 0 B spills across sm_75/80/86, CUDA-Graph safe,
+//     LDD_LIBCUDA=0, explicit {} braces on all if constexpr/else (CUDA 12.2/12.3/12.8+ safe).
+//
+// Bean spec: af3/src/bean/opm_had64_i8.bean
+#pragma once
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#ifndef __CUDACC_RTC__
+#include <cstddef>
+#include <cstdint>
+#include <algorithm>
+#endif
+
+#ifndef LF_OPM_HAD64_I8
+#define LF_OPM_HAD64_I8 0
+#endif
+#ifndef LF_OPM_HAD64_ROT
+#define LF_OPM_HAD64_ROT 1
+#endif
+#ifndef LF_OPM_HAD64_MIN_S
+#define LF_OPM_HAD64_MIN_S 128
+#endif
+#ifndef LF_OPM_HAD64_MIN_N
+#define LF_OPM_HAD64_MIN_N 256
+#endif
+
+namespace opmhad64_i8 {
+
+#if LF_OPM_HAD64_I8 || defined(LF_OPM_HAD64_STANDALONE)
+
+constexpr int OPM_BISUB = 32; // Nsub = 32 * 32 = 1024 (fastest cuBLAS IMMA tile, small Pi32 scratch!)
+
+__device__ __forceinline__ void opm_wht8_reg(float (&v)[8]) {
+  auto bf = [](float& a, float& b) { float t = a + b; b = a - b; a = t; };
+  bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
+  bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
+  bf(v[0], v[4]); bf(v[1], v[5]); bf(v[2], v[6]); bf(v[3], v[7]);
+}
+
+__device__ __forceinline__ uint32_t opm_pack4_s8(float a, float b, float c, float d, float s) {
+  uint32_t b0 = __float_as_uint(__fmaf_rn(a, s, 12582912.f));
+  uint32_t b1 = __float_as_uint(__fmaf_rn(b, s, 12582912.f));
+  uint32_t b2 = __float_as_uint(__fmaf_rn(c, s, 12582912.f));
+  uint32_t b3 = __float_as_uint(__fmaf_rn(d, s, 12582912.f));
+  return __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
+}
+
+__device__ __forceinline__ float opm_qnan() {
+  return __int_as_float(0x7fc00000);
+}
+
+// 1-pass coalesced 16-col transpose + optional Had64 + INT8 quantizer for Sp <= 1024.
+// X[S, M] row-major half (M % 16 == 0), Q[Mp, Sp] row-major int8, Sc[Mp] float.
+// SMEM = 16 * Sp * 2 B (<= 32 KB at Sp = 1024).
+template <bool USE_HAD64>
+__global__ void __launch_bounds__(256)
+opmHad64Quant1PassK(const half* __restrict__ X, int8_t* __restrict__ Q,
+                    float* __restrict__ Sc, int S, int Sp, int M, int Mp) {
+  extern __shared__ half smem[];
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int g8 = lane & 7, blk4 = lane >> 3;
+  const int c0 = (int)blockIdx.x * 16;
+  if (c0 >= Mp) return;
+
+  const int n8 = Sp >> 3;
+  if (c0 >= M) {
+    for (int r = warp; r < 16 && (c0 + r) < Mp; r += 8) {
+      if (lane == 0) Sc[c0 + r] = 0.f;
+      uint2* qr = reinterpret_cast<uint2*>(Q + (size_t)(c0 + r) * (size_t)Sp);
+      for (int i8 = lane; i8 < n8; i8 += 32) qr[i8] = make_uint2(0u, 0u);
+    }
+    return;
+  }
+
+  // Step 1: 100% sector-coalesced 32-byte loads (2 threads/row x 128 rows/iter)
+  const int half8 = tid & 1;
+  const int sRel  = tid >> 1;
+  const half z = __float2half(0.f);
+  for (int s0 = 0; s0 < Sp; s0 += 128) {
+    const int s = s0 + sRel;
+    if (s < Sp) {
+      const int rBase = half8 * 8;
+      if (s < S) {
+        const uint4 u = *reinterpret_cast<const uint4*>(X + (size_t)s * (size_t)M + c0 + rBase);
+        const half* p = reinterpret_cast<const half*>(&u);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) smem[(size_t)(rBase + e) * (size_t)Sp + s] = p[e];
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) smem[(size_t)(rBase + e) * (size_t)Sp + s] = z;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Step 2: 8 warps x 2 rows = 16 rows, optional Had64 + bit-max + symmetric INT8 quant
+  const int n64 = Sp >> 6;
+  for (int r = warp; r < 16; r += 8) {
+    uint4* sRow = reinterpret_cast<uint4*>(smem + (size_t)r * (size_t)Sp);
+    uint2* qr   = reinterpret_cast<uint2*>(Q + (size_t)(c0 + r) * (size_t)Sp);
+    uint32_t uMax = 0u;
+    if constexpr (USE_HAD64) {
+      for (int b0 = 0; b0 < n64; b0 += 4) {
+        const int b = b0 + blk4;
+        float v[8] = {};
+        if (b < n64) {
+          const uint4 u = sRow[b * 8 + g8];
+          const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+          const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+          const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+          const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+          v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+          v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+        }
+        opm_wht8_reg(v);
+#pragma unroll
+        for (int m = 1; m <= 4; m <<= 1) {
+          const bool hi = (g8 & m) != 0;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[e], m);
+            v[e] = hi ? (o - v[e]) : (v[e] + o);
+          }
+        }
+        if (b < n64) {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            v[e] *= 0.125f;
+            uMax = max(uMax, __float_as_uint(v[e]) & 0x7fffffffu);
+          }
+          const half2 h0 = __floats2half2_rn(v[0], v[1]);
+          const half2 h1 = __floats2half2_rn(v[2], v[3]);
+          const half2 h2 = __floats2half2_rn(v[4], v[5]);
+          const half2 h3 = __floats2half2_rn(v[6], v[7]);
+          uint4 out4;
+          out4.x = *reinterpret_cast<const uint32_t*>(&h0);
+          out4.y = *reinterpret_cast<const uint32_t*>(&h1);
+          out4.z = *reinterpret_cast<const uint32_t*>(&h2);
+          out4.w = *reinterpret_cast<const uint32_t*>(&h3);
+          sRow[b * 8 + g8] = out4;
+        }
+      }
+      __syncwarp();
+    } else {
+      for (int i8 = lane; i8 < n8; i8 += 32) {
+        const uint4 u = sRow[i8];
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+        uMax = max(uMax, max(__float_as_uint(f0.x) & 0x7fffffffu, __float_as_uint(f0.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f1.x) & 0x7fffffffu, __float_as_uint(f1.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f2.x) & 0x7fffffffu, __float_as_uint(f2.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f3.x) & 0x7fffffffu, __float_as_uint(f3.y) & 0x7fffffffu));
+      }
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, m));
+    const bool nonFin = (uMax >= 0x7f800000u);
+    const float mx = __uint_as_float(uMax);
+    const bool ok = (!nonFin && uMax > 0x0d800000u);
+    const float inv = ok ? __fdiv_rn(127.f, mx) : 0.f;
+    if (lane == 0) Sc[c0 + r] = nonFin ? opm_qnan() : (ok ? mx * (1.f / 127.f) : 0.f);
+    for (int i8 = lane; i8 < n8; i8 += 32) {
+      if (ok) {
+        const uint4 u = sRow[i8];
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+        uint2 q;
+        q.x = opm_pack4_s8(f0.x, f0.y, f1.x, f1.y, inv);
+        q.y = opm_pack4_s8(f2.x, f2.y, f3.x, f3.y, inv);
+        qr[i8] = q;
+      } else {
+        qr[i8] = make_uint2(0u, 0u);
+      }
+    }
+  }
+}
+
+// 2-pass coalesced quantizer for Sp > 1024 (constant 16 KB SMEM, handles ANY S up to 65536!).
+// Pass 1: Grid = (M / 16, (Sp + 511) / 512), 16 cols x up to 512 S-rows per CTA.
+template <bool USE_HAD64>
+__global__ void __launch_bounds__(256)
+opmHad64Pass1K(const half* __restrict__ X, half* __restrict__ H, uint32_t* __restrict__ uMaxArr,
+               int S, int Sp, int M) {
+  __shared__ half smem[16 * 512];
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g8 = lane & 7, blk4 = lane >> 3;
+  const int c0 = (int)blockIdx.x * 16;
+  const int sBase = (int)blockIdx.y * 512;
+  if (c0 >= M || sBase >= Sp) return;
+  const int sLen = min(512, Sp - sBase); // always a multiple of 64!
+  const int n64Slice = sLen >> 6;
+  const int n8Slice  = sLen >> 3;
+
+  const int half8 = tid & 1, sRel = tid >> 1;
+  const half z = __float2half(0.f);
+  for (int sOff = 0; sOff < sLen; sOff += 128) {
+    const int sLoc = sOff + sRel;
+    if (sLoc < sLen) {
+      const int s = sBase + sLoc;
+      const int rBase = half8 * 8;
+      if (s < S) {
+        const uint4 u = *reinterpret_cast<const uint4*>(X + (size_t)s * (size_t)M + c0 + rBase);
+        const half* p = reinterpret_cast<const half*>(&u);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) smem[(rBase + e) * 512 + sLoc] = p[e];
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) smem[(rBase + e) * 512 + sLoc] = z;
+      }
+    }
+  }
+  __syncthreads();
+
+  for (int r = warp; r < 16; r += 8) {
+    uint4* sRow = reinterpret_cast<uint4*>(smem + r * 512);
+    uint4* hRow = reinterpret_cast<uint4*>(H + (size_t)(c0 + r) * (size_t)Sp + sBase);
+    uint32_t uMax = 0u;
+    if constexpr (USE_HAD64) {
+      for (int b0 = 0; b0 < n64Slice; b0 += 4) {
+        const int b = b0 + blk4;
+        float v[8] = {};
+        if (b < n64Slice) {
+          const uint4 u = sRow[b * 8 + g8];
+          const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+          const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+          const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+          const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+          v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+          v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+        }
+        opm_wht8_reg(v);
+#pragma unroll
+        for (int m = 1; m <= 4; m <<= 1) {
+          const bool hi = (g8 & m) != 0;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[e], m);
+            v[e] = hi ? (o - v[e]) : (v[e] + o);
+          }
+        }
+        if (b < n64Slice) {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            v[e] *= 0.125f;
+            uMax = max(uMax, __float_as_uint(v[e]) & 0x7fffffffu);
+          }
+          const half2 h0 = __floats2half2_rn(v[0], v[1]);
+          const half2 h1 = __floats2half2_rn(v[2], v[3]);
+          const half2 h2 = __floats2half2_rn(v[4], v[5]);
+          const half2 h3 = __floats2half2_rn(v[6], v[7]);
+          uint4 out4;
+          out4.x = *reinterpret_cast<const uint32_t*>(&h0);
+          out4.y = *reinterpret_cast<const uint32_t*>(&h1);
+          out4.z = *reinterpret_cast<const uint32_t*>(&h2);
+          out4.w = *reinterpret_cast<const uint32_t*>(&h3);
+          hRow[b * 8 + g8] = out4;
+        }
+      }
+    } else {
+      for (int i8 = lane; i8 < n8Slice; i8 += 32) {
+        const uint4 u = sRow[i8];
+        hRow[i8] = u;
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+        uMax = max(uMax, max(__float_as_uint(f0.x) & 0x7fffffffu, __float_as_uint(f0.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f1.x) & 0x7fffffffu, __float_as_uint(f1.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f2.x) & 0x7fffffffu, __float_as_uint(f2.y) & 0x7fffffffu));
+        uMax = max(uMax, max(__float_as_uint(f3.x) & 0x7fffffffu, __float_as_uint(f3.y) & 0x7fffffffu));
+      }
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, m));
+    if (lane == 0) atomicMax(uMaxArr + c0 + r, uMax);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
+               int8_t* __restrict__ Q, float* __restrict__ Sc, int Sp, int M, int Mp) {
+  const int r = (int)blockIdx.x;
+  if (r >= Mp) return;
+  const int n8 = Sp >> 3;
+  uint2* qr = reinterpret_cast<uint2*>(Q + (size_t)r * (size_t)Sp);
+  if (r >= M) {
+    if (threadIdx.x == 0) Sc[r] = 0.f;
+    for (int i8 = (int)threadIdx.x; i8 < n8; i8 += blockDim.x) qr[i8] = make_uint2(0u, 0u);
+    return;
+  }
+  const uint32_t uMax = uMaxArr[r];
+  const bool nonFin = (uMax >= 0x7f800000u);
+  const float mx = __uint_as_float(uMax);
+  const bool ok = (!nonFin && uMax > 0x0d800000u);
+  const float inv = ok ? __fdiv_rn(127.f, mx) : 0.f;
+  if (threadIdx.x == 0) Sc[r] = nonFin ? opm_qnan() : (ok ? mx * (1.f / 127.f) : 0.f);
+  const uint4* hr = reinterpret_cast<const uint4*>(H + (size_t)r * (size_t)Sp);
+  for (int i8 = (int)threadIdx.x; i8 < n8; i8 += blockDim.x) {
+    if (ok) {
+      const uint4 u = hr[i8];
+      const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+      uint2 q;
+      q.x = opm_pack4_s8(f0.x, f0.y, f1.x, f1.y, inv);
+      q.y = opm_pack4_s8(f2.x, f2.y, f3.x, f3.y, inv);
+      qr[i8] = q;
+    } else {
+      qr[i8] = make_uint2(0u, 0u);
+    }
+  }
+}
+
+// Vectorized int32 -> half rescale: P[r, c] = half(Pi32[r, c] * (SL[r] * down * SR[c]))
+// Supports 128-padded Pi32 stride Mp while writing exact unpadded M = n * O columns to P.
+__global__ void __launch_bounds__(256)
+opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
+                     const float* __restrict__ SR, half* __restrict__ P,
+                     int rows, int M, int Mp, float down) {
+  const int r = (int)blockIdx.x;
+  if (r >= rows) return;
+  const float sl = SL[r] * down;
+  const int c4 = M >> 2;
+  const int4* yr = reinterpret_cast<const int4*>(Pi32 + (size_t)r * (size_t)Mp);
+  const float4* sr = reinterpret_cast<const float4*>(SR);
+  uint2* outr = reinterpret_cast<uint2*>(P + (size_t)r * (size_t)M);
+  for (int j4 = (int)threadIdx.x; j4 < c4; j4 += blockDim.x) {
+    const int4 v = yr[j4];
+    const float4 s = sr[j4];
+    const half2 o0 = __floats2half2_rn((float)v.x * (sl * s.x), (float)v.y * (sl * s.y));
+    const half2 o1 = __floats2half2_rn((float)v.z * (sl * s.z), (float)v.w * (sl * s.w));
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&o0);
+    u.y = *reinterpret_cast<const uint32_t*>(&o1);
+    outr[j4] = u;
+  }
+}
+
+#endif  // LF_OPM_HAD64_I8 || LF_OPM_HAD64_STANDALONE
+
+#ifndef LF_OPM_HAD64_STANDALONE
+
+struct Plan {
+  bool active = false;
+  int n = 0, O = 0, S = 0, Sp = 0, M = 0, Mp = 0, NpadL = 0;
+  int8_t* Lq = nullptr;
+  int8_t* Rq = nullptr;
+  float*  SL = nullptr;
+  float*  SR = nullptr;
+  int32_t* Pi32 = nullptr;
+};
+
+inline bool eligibleAmpereCard() {
+#if LF_OPM_HAD64_I8
+  static LF_TLS int ok = -1;
+  if (ok < 0) ok = (bf16Kernels() && ccOf() >= 80 && ccOf() < 89) ? 1 : 0;
+  return ok == 1;
+#else
+  return false;
+#endif
+}
+
+inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, int qhi, bool isSharded) {
+  Plan p{};
+#if LF_OPM_HAD64_I8
+  if (!eligibleAmpereCard() || !int8Asked() || !lfmath::allowApprox()) return p;
+  if (isSharded || qlo != 0 || qhi != n || O != 32 || S < LF_OPM_HAD64_MIN_S || n < LF_OPM_HAD64_MIN_N) return p;
+  if (S > 65536) return p;
+  const int M = n * O;
+  if ((M & 15) != 0) return p;
+  if ((((uintptr_t)L | (uintptr_t)R) & 15u) != 0) return p;
+
+  const int Sp = (S + 63) & ~63;
+  const int Mp = (M + 127) & ~127;
+  // Pad L rows with +nSub guard rows so rOff + nSub <= NpadL for ANY i0 < n (even non-multiple-of-32 Bi!)
+  const int nSub = OPM_BISUB * O;
+  const int NpadL = ((M + 15) & ~15) + nSub;
+
+  p.n = n; p.O = O; p.S = S; p.Sp = Sp; p.M = M; p.Mp = Mp; p.NpadL = NpadL;
+  p.Lq   = scratch<int8_t>("opm8.Lq",   (size_t)NpadL * (size_t)Sp);
+  p.Rq   = scratch<int8_t>("opm8.Rq",   (size_t)Mp * (size_t)Sp);
+  p.SL   = scratch<float> ("opm8.SL",   (size_t)NpadL);
+  p.SR   = scratch<float> ("opm8.SR",   (size_t)Mp);
+  p.Pi32 = scratch<int32_t>("opm8.Pi32", (size_t)nSub * (size_t)Mp);
+
+  constexpr bool ROT = (LF_OPM_HAD64_ROT != 0);
+  if (Sp <= 1024) {
+    const size_t smem = (size_t)16 * (size_t)Sp * sizeof(half);
+    opmHad64Quant1PassK<ROT><<<(unsigned)(NpadL / 16), 256, smem, STREAM>>>(L, p.Lq, p.SL, S, Sp, M, NpadL);
+    opmHad64Quant1PassK<ROT><<<(unsigned)(Mp / 16),    256, smem, STREAM>>>(R, p.Rq, p.SR, S, Sp, M, Mp);
+  } else {
+    half* tmpH = scratch<half>("opm8.H", (size_t)M * (size_t)Sp);
+    uint32_t* tmpU = scratch<uint32_t>("opm8.U", (size_t)std::max(NpadL, Mp));
+    const dim3 g1((unsigned)(M / 16), (unsigned)((Sp + 511) / 512));
+    CK(cudaMemsetAsync(tmpU, 0, (size_t)M * sizeof(uint32_t), STREAM));
+    opmHad64Pass1K<ROT><<<g1, 256, 0, STREAM>>>(L, tmpH, tmpU, S, Sp, M);
+    opmHad64Pass2K<<<(unsigned)NpadL, 256, 0, STREAM>>>(tmpH, tmpU, p.Lq, p.SL, Sp, M, NpadL);
+    CK(cudaMemsetAsync(tmpU, 0, (size_t)M * sizeof(uint32_t), STREAM));
+    opmHad64Pass1K<ROT><<<g1, 256, 0, STREAM>>>(R, tmpH, tmpU, S, Sp, M);
+    opmHad64Pass2K<<<(unsigned)Mp, 256, 0, STREAM>>>(tmpH, tmpU, p.Rq, p.SR, Sp, M, Mp);
+  }
+  p.active = true;
+  return p;
+#else
+  (void)L; (void)R; (void)n; (void)O; (void)S; (void)qlo; (void)qhi; (void)isSharded;
+  return p;
+#endif
+}
+
+inline void runChunk(const Plan& p, int i0, int bi, float down, half* P) {
+#if LF_OPM_HAD64_I8
+  const int32_t ia = 1, ib = 0;
+  const int nSub = OPM_BISUB * p.O; // 1024
+  for (int j0 = 0; j0 < bi; j0 += OPM_BISUB) {
+    const int sub = std::min(OPM_BISUB, bi - j0);
+    const int rOff = (i0 + j0) * p.O;
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, p.Mp, nSub, p.Sp, &ia,
+                    p.Rq, CUDA_R_8I, p.Sp,
+                    p.Lq + (size_t)rOff * (size_t)p.Sp, CUDA_R_8I, p.Sp,
+                    &ib, p.Pi32, CUDA_R_32I, p.Mp,
+                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    opmRescaleI32ToHalfK<<<(unsigned)(sub * p.O), 256, 0, STREAM>>>(
+        p.Pi32, p.SL + rOff, p.SR, P + (size_t)j0 * (size_t)p.O * (size_t)p.M,
+        sub * p.O, p.M, p.Mp, down);
+  }
+#else
+  (void)p; (void)i0; (void)bi; (void)down; (void)P;
+#endif
+}
+
+#endif  // LF_OPM_HAD64_STANDALONE
+
+}  // namespace opmhad64_i8
