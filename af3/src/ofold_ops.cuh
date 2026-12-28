@@ -10,6 +10,9 @@
 #include <type_traits>
 
 namespace ofo {
+#ifndef LF_OFOLD_TRIMULT80
+#define LF_OFOLD_TRIMULT80 0
+#endif
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
 inline LF_TLS std::vector<void*> FOLD_OWNED;
@@ -186,6 +189,31 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
   else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, &one, B, CUDA_R_32F, ldb, A, CUDA_R_32F, lda, &zero_, C,
                        CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
+#if LF_OFOLD_TRIMULT80
+// FP16-in / FP16-out GEMM with FP32 Tensor Core accumulation: Y[rows, out] = X[rows, in] * W[out, in]^T
+inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in, int out,
+                        int ldx = 0, int ldy = 0, int ldw = 0) {
+  if (!rows || !out) return;
+  const float one = 1.f, zero_ = 0.f;
+  ldx = ldx ? ldx : in; ldy = ldy ? ldy : out; ldw = ldw ? ldw : in;
+  const size_t step = (size_t)1 << 30;
+  for (size_t r0 = 0; r0 < rows; r0 += step) {
+    const int n = (int)std::min(step, rows - r0);
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &one, w.h, CUDA_R_16F, ldw, X + r0 * ldx, CUDA_R_16F, ldx,
+                    &zero_, Y + r0 * ldy, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+}
+// Strided batched FP16-in / FP32-out GEMM with FP32 Tensor Core accumulation (s16816 on sm_80+, HMMA on sm_75+):
+// Row-major C[b] (m x n, ldc) = op(A[b]) * op(B[b]), where op(X) = X^T if trans else X
+inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k, int batch, long long sA, long long sB,
+                    long long sC, bool transA, bool transB, int lda, int ldb, int ldc) {
+  if (!m || !n || !k || !batch) return;
+  const float one = 1.f, zero_ = 0.f;
+  CB(cublasGemmStridedBatchedEx(H, transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
+                                n, m, k, &one, B, CUDA_R_16F, ldb, sB, A, CUDA_R_16F, lda, sA, &zero_,
+                                C, CUDA_R_32F, ldc, sC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+#endif
 
 // ---------------------------------------------------------------- LayerNorm (torch: biased variance, eps 1e-5)
 // y = (x - mean) rsqrt(var + eps) (* w) (+ b); a warp a row
@@ -271,11 +299,40 @@ __global__ void permK(TD* dst, const TS* src, long long d1, long long d2, long l
   long long i2 = t % d2, r = t / d2, i1 = r % d1, i0 = r / d1;
   dst[t] = stf<TD>(ldf(src[i0 * s0 + i1 * s1 + i2 * s2]));
 }
+#if LF_OFOLD_TRIMULT80
+// Vectorized 16-byte row-copy perm for contiguous inner axis (s2 == 1, same element type, 1 warp per (i0, i1) row)
+__global__ void __launch_bounds__(128) permVec16K(uint4* __restrict__ dst, const uint4* __restrict__ src,
+                                                  long long d1, long long d2v, long long s0v, long long s1v,
+                                                  size_t rows) {
+  const size_t row = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const long long i0 = (long long)(row / (size_t)d1);
+  const long long i1 = (long long)(row - (size_t)i0 * (size_t)d1);
+  uint4* __restrict__ dr = dst + row * (size_t)d2v;
+  const uint4* __restrict__ sr = src + (size_t)(i0 * s0v + i1 * s1v);
+  for (long long v = lane; v < d2v; v += 32) dr[v] = sr[v];
+}
+#endif
 template <class TD, class TS>
 inline void perm(TD* dst, const TS* src, long long d0, long long d1, long long d2, long long s0, long long s1,
                  long long s2) {
   size_t n = (size_t)(d0 * d1 * d2);
-  if (n) permK<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, s0, s1, s2, n);
+  if (!n) return;
+#if LF_OFOLD_TRIMULT80
+  if constexpr (std::is_same_v<TD, TS> && (sizeof(TD) == 2 || sizeof(TD) == 4)) {
+    constexpr long long V = 16 / (long long)sizeof(TD);
+    if (s2 == 1 && d2 >= 16 * V && (d2 % V) == 0 && (s0 % V) == 0 && (s1 % V) == 0 &&
+        (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0) {
+      const size_t rows = (size_t)d0 * (size_t)d1;
+      permVec16K<<<blocks(rows * 32, 128), 128, 0, STREAM>>>(
+          reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src),
+          d1, d2 / V, s0 / V, s1 / V, rows);
+      return;
+    }
+  }
+#endif
+  permK<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, s0, s1, s2, n);
 }
 // rows gathered: y[r] = x[idx[r]] (idx < 0: zeros); width C
 __global__ void gatherRowsK(float* y, const float* x, const int* idx, size_t rows, int C, int ldx) {

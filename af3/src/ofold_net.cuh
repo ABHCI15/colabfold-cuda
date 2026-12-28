@@ -166,11 +166,272 @@ inline void mha(const L& a, const TX* qin, const TX* kvin, int B, int Lq, int Lk
 inline AttnP noBias() { AttnP p{}; p.bP = 1; p.mP = 1; return p; }
 
 // ---------------------------------------------------------------- the pair update (TrianglePairUpdateBlock)
+#if LF_OFOLD_TRIMULT80
+// Fused gate + mask + 0-pad + SMEM-tiled transpose: [T, T, Hm] (float) -> [Hm, Tp, Tp] (half)
+// Used for both outgoing (r=i, c=k) and incoming (r=k, c=i); incoming uses transA=true, transB=false in bgemm16.
+__global__ void __launch_bounds__(256) triGatePerm16K(half* __restrict__ dst, const float* __restrict__ a,
+                                                      const float* __restrict__ ag, const float* __restrict__ mask2,
+                                                      int T, int Tp, int Hm) {
+  __shared__ uint32_t smem[32][33];
+  __shared__ float mTile[32];
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int c0 = blockIdx.x * 32;
+  const int r = blockIdx.y;
+  const int h0 = blockIdx.z * 32;
+  const size_t P_pad = (size_t)Tp * (size_t)Tp;
+
+  if (ty == 0) {
+    const int c = c0 + tx;
+    mTile[tx] = (r < T && c < T) ? (mask2 ? mask2[(size_t)r * T + c] : 1.f) : 0.f;
+  }
+  __syncthreads();
+
+  const int hIn = h0 + tx;
+  const bool rValid = (r < T);
+  const bool hInValid = (hIn < Hm);
+#pragma unroll
+  for (int dc = ty; dc < 32; dc += 8) {
+    const int c = c0 + dc;
+    unsigned short outH = 0u;
+    if (rValid && c < T && hInValid) {
+      const size_t idx = ((size_t)r * T + c) * Hm + hIn;
+      float v = a[idx] * sigm(ag[idx]);
+      if (mask2) v *= mTile[dc];
+      outH = __half_as_ushort(__float2half_rn(v));
+    }
+    smem[dc][tx] = (uint32_t)outH;
+  }
+  __syncthreads();
+
+  const int cOut = c0 + tx;
+  if (cOut < Tp) {
+#pragma unroll
+    for (int dh = ty; dh < 32; dh += 8) {
+      const int h = h0 + dh;
+      if (h < Hm) dst[(size_t)h * P_pad + (size_t)r * Tp + cOut] = __ushort_as_half((unsigned short)smem[tx][dh]);
+    }
+  }
+}
+
+// Fused SMEM-tiled transpose [Hm, Tp, Tp] (float) -> [T, T, Hm] (half) + LayerNorm (eps=1e-5) + cast-to-half
+template <int HM>
+__global__ void __launch_bounds__(256) triTransposeLnToHalfK(const float* __restrict__ ag, half* __restrict__ out,
+                                                             int T, int Tp, const float* __restrict__ nw,
+                                                             const float* __restrict__ nb, float eps) {
+  __shared__ float smem[32][HM + 1];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int j0 = blockIdx.x * 32;
+  const int i = blockIdx.y;
+  const size_t P_pad = (size_t)Tp * (size_t)Tp;
+  const int j = j0 + lane;
+  if (j < T) {
+    const size_t base = (size_t)i * Tp + j;
+#pragma unroll 4
+    for (int h = warp; h < HM; h += 8) smem[lane][h] = ag[(size_t)h * P_pad + base];
+  }
+  __syncthreads();
+
+  constexpr int K = HM / 32;
+  float wk[K], bk[K];
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int c = lane + 32 * k;
+    wk[k] = nw ? nw[c] : 1.f;
+    bk[k] = nb ? nb[c] : 0.f;
+  }
+  const float invH = 1.f / (float)HM;
+  for (int r = 0; r < 4; ++r) {
+    const int jl = warp * 4 + r;
+    const int jj = j0 + jl;
+    if (jj >= T) continue;
+    float v[K];
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      v[k] = smem[jl][lane + 32 * k];
+      s += v[k];
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mu = s * invH;
+    float var = 0.f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const float d = v[k] - mu;
+      var += d * d;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(0xffffffffu, var, o);
+    const float inv = rsqrtf(var * invH + eps);
+    half* __restrict__ outRow = out + ((size_t)i * T + jj) * HM;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      float t = (v[k] - mu) * inv;
+      if (nw) t *= wk[k];
+      if (nb) t += bk[k];
+      outRow[lane + 32 * k] = __float2half_rn(t);
+    }
+  }
+}
+
+// Fallback tiled FP32 transpose [Hm, Tp, Tp] -> [T, T, Hm] for any Hm != 64, 128
+__global__ void __launch_bounds__(256) triTransposeF32GeneralK(const float* __restrict__ ag, float* __restrict__ dst,
+                                                               int T, int Tp, int Hm) {
+  __shared__ float smem[32][33];
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int j0 = blockIdx.x * 32;
+  const int i = blockIdx.y;
+  const int h0 = blockIdx.z * 32;
+  const size_t P_pad = (size_t)Tp * (size_t)Tp;
+  const int j = j0 + tx;
+  if (j < T) {
+#pragma unroll
+    for (int dh = ty; dh < 32; dh += 8) {
+      const int h = h0 + dh;
+      smem[dh][tx] = (h < Hm) ? ag[(size_t)h * P_pad + (size_t)i * Tp + j] : 0.f;
+    }
+  }
+  __syncthreads();
+  const int h = h0 + tx;
+  if (h < Hm) {
+#pragma unroll
+    for (int dj = ty; dj < 32; dj += 8) {
+      const int jj = j0 + dj;
+      if (jj < T) dst[((size_t)i * T + jj) * Hm + h] = smem[tx][dj];
+    }
+  }
+}
+
+// Vectorized z += o * sigmoid(g) with half o, g and bf16 or float z (4 elements/thread, zero integer division)
+template <class PT>
+__global__ void __launch_bounds__(256) triOutGateAddVec4K(PT* __restrict__ z, const half* __restrict__ o,
+                                                          const half* __restrict__ g, size_t n4) {
+  const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (q >= n4) return;
+  const uint2 ov = reinterpret_cast<const uint2*>(o)[q];
+  const uint2 gv = reinterpret_cast<const uint2*>(g)[q];
+  const float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&ov.x));
+  const float2 o23 = __half22float2(*reinterpret_cast<const half2*>(&ov.y));
+  const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
+  const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
+  const float v0 = o01.x * sigm(g01.x);
+  const float v1 = o01.y * sigm(g01.y);
+  const float v2 = o23.x * sigm(g23.x);
+  const float v3 = o23.y * sigm(g23.y);
+  if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+    uint2* __restrict__ zp = reinterpret_cast<uint2*>(z) + q;
+    const uint2 zv = *zp;
+    const float z0 = __uint_as_float(zv.x << 16) + v0;
+    const float z1 = __uint_as_float(zv.x & 0xffff0000u) + v1;
+    const float z2 = __uint_as_float(zv.y << 16) + v2;
+    const float z3 = __uint_as_float(zv.y & 0xffff0000u) + v3;
+    uint2 out;
+    out.x = cvtBf16x2(z1, z0);
+    out.y = cvtBf16x2(z3, z2);
+    *zp = out;
+  } else {
+    float4* __restrict__ zp = reinterpret_cast<float4*>(z) + q;
+    float4 zv = *zp;
+    zv.x += v0; zv.y += v1; zv.z += v2; zv.w += v3;
+    *zp = zv;
+  }
+}
+
+template <class PT>
+__global__ void triOutGateAddScalarK(PT* __restrict__ z, const half* __restrict__ o, const half* __restrict__ g, size_t n) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  z[t] = stf<PT>(ldf(z[t]) + __half2float(o[t]) * sigm(__half2float(g[t])));
+}
+
+inline void triGatePerm16(half* dst, const float* a, const float* ag, const float* mask2, int T, int Tp, int Hm) {
+  if (!T || !Hm) return;
+  dim3 grid((Tp + 31) / 32, Tp, (Hm + 31) / 32);
+  triGatePerm16K<<<grid, dim3(32, 8), 0, STREAM>>>(dst, a, ag, mask2, T, Tp, Hm);
+}
+
+inline void triTransposeLnToHalf(const float* ag, half* out, int T, int Tp, int Hm, const float* nw, const float* nb,
+                                 float eps = 1e-5f) {
+  if (!T || !Hm) return;
+  if (Hm == 128) {
+    triTransposeLnToHalfK<128><<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(ag, out, T, Tp, nw, nb, eps);
+  } else if (Hm == 64) {
+    triTransposeLnToHalfK<64><<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(ag, out, T, Tp, nw, nb, eps);
+  } else {
+    const size_t P = (size_t)T * (size_t)T;
+    float* tmpOut = tmpf(P * (size_t)Hm);
+    triTransposeF32GeneralK<<<dim3((T + 31) / 32, T, (Hm + 31) / 32), dim3(32, 8), 0, STREAM>>>(ag, tmpOut, T, Tp, Hm);
+    ln(tmpOut, out, P, Hm, nw, nb, 0, 0, eps);
+    fr(tmpOut);
+  }
+}
+
+template <class PT>
+inline void triOutGateAdd(PT* z, const half* o, const half* g, size_t n) {
+  if (!n) return;
+  constexpr uintptr_t zAlign = std::is_same_v<PT, __nv_bfloat16> ? 7u : 15u;
+  if ((n & 3u) == 0 && (((uintptr_t)o | (uintptr_t)g) & 7u) == 0 && (((uintptr_t)z) & zAlign) == 0) {
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>)
+      triOutGateAddVec4K<__nv_bfloat16><<<blocks(n >> 2), 256, 0, STREAM>>>(z, o, g, n >> 2);
+    else
+      triOutGateAddVec4K<float><<<blocks(n >> 2), 256, 0, STREAM>>>(z, o, g, n >> 2);
+  } else {
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>)
+      triOutGateAddScalarK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(z, o, g, n);
+    else
+      triOutGateAddScalarK<float><<<blocks(n), 256, 0, STREAM>>>(z, o, g, n);
+  }
+}
+#endif
+
 template <class PT>
 inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool outgoing) {
   using XT = typename XOf<PT>::T;
   const size_t P = (size_t)T * T;
   const int Hm = p.dim("left_projection/weight", 0);
+#if LF_OFOLD_TRIMULT80
+  if (!EXACT && p("left_projection/weight").h && p("left_gate_projection/weight").h &&
+      p("right_projection/weight").h && p("right_gate_projection/weight").h &&
+      p("output_projection/weight").h && p("gate_projection/weight").h) {
+    const int Tp = (T + 7) & ~7;
+    const size_t P_pad = (size_t)Tp * (size_t)Tp;
+    half* x = tmp<half>(P * (size_t)C);
+    ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
+    float* a = tmpf(P * (size_t)Hm);
+    float* ag = tmpf(P * (size_t)Hm);
+    half* lh = tmp<half>(P_pad * (size_t)Hm);
+    lin(x, p("left_projection/weight"), a, P, C, Hm);
+    lin(x, p("left_gate_projection/weight"), ag, P, C, Hm);
+    triGatePerm16(lh, a, ag, mask2, T, Tp, Hm);
+    half* rh = tmp<half>(P_pad * (size_t)Hm);
+    lin(x, p("right_projection/weight"), a, P, C, Hm);
+    lin(x, p("right_gate_projection/weight"), ag, P, C, Hm);
+    triGatePerm16(rh, a, ag, mask2, T, Tp, Hm);
+    fr(a); fr(ag);
+    float* u = tmpf(P_pad * (size_t)Hm);
+    bgemm16(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
+            !outgoing, outgoing, Tp, Tp, Tp);
+    fr(lh); fr(rh);
+    half* ah = tmp<half>(P * (size_t)Hm);
+    triTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
+    fr(u);
+    const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)128 << 20) / C));
+    half* o = tmp<half>(std::min(P, page) * (size_t)C);
+    half* g = tmp<half>(std::min(P, page) * (size_t)C);
+    for (size_t r0 = 0; r0 < P; r0 += page) {
+      const size_t n = std::min(page, P - r0);
+      gemmHalfOut(ah + r0 * Hm, p("output_projection/weight"), o, n, Hm, C);
+      gemmHalfOut(x + r0 * C, p("gate_projection/weight"), g, n, C, C);
+      triOutGateAdd(z + r0 * C, o, g, n * (size_t)C);
+    }
+    fr(ah); fr(x); fr(g); fr(o);
+    return;
+  }
+#endif
   XT* x = tmp<XT>(P * C); float* a = tmpf(P * Hm); float* ag = tmpf(P * Hm); float* b = tmpf(P * Hm);
   ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
   lin(x, p("left_projection/weight"), a, P, C, Hm); lin(x, p("left_gate_projection/weight"), ag, P, C, Hm);
@@ -208,6 +469,42 @@ __global__ void addTransposedK(PT* z, const float* u, int a0, int n, int T, int 
   PT* zp = z + ((size_t)b * T + a) * C + c;
   *zp = stf<PT>(ldf(*zp) + u[t]);
 }
+#if LF_OFOLD_TRIMULT80
+template <class PT>
+__global__ void __launch_bounds__(128) addTransposedVecK(PT* __restrict__ z, const float* __restrict__ u,
+                                                         int a0, int nb, int T, int C) {
+  const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const size_t total = (size_t)nb * (size_t)T;
+  if (q >= total) return;
+  const int lane = threadIdx.x & 31;
+  const int da = (int)(q / (size_t)T);
+  const int b = (int)(q - (size_t)da * (size_t)T);
+  const int a = a0 + da;
+  const int C4 = C >> 2;
+  const float4* __restrict__ ur = reinterpret_cast<const float4*>(u + q * (size_t)C);
+  PT* __restrict__ zr = z + ((size_t)b * T + a) * (size_t)C;
+  for (int c4 = lane; c4 < C4; c4 += 32) {
+    const float4 uv = ur[c4];
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+      uint2* __restrict__ zp = reinterpret_cast<uint2*>(zr) + c4;
+      const uint2 zv = *zp;
+      const float z0 = __uint_as_float(zv.x << 16) + uv.x;
+      const float z1 = __uint_as_float(zv.x & 0xffff0000u) + uv.y;
+      const float z2 = __uint_as_float(zv.y << 16) + uv.z;
+      const float z3 = __uint_as_float(zv.y & 0xffff0000u) + uv.w;
+      uint2 out;
+      out.x = cvtBf16x2(z1, z0);
+      out.y = cvtBf16x2(z3, z2);
+      *zp = out;
+    } else {
+      float4* __restrict__ zp = reinterpret_cast<float4*>(zr) + c4;
+      float4 zv = *zp;
+      zv.x += uv.x; zv.y += uv.y; zv.z += uv.z; zv.w += uv.w;
+      *zp = zv;
+    }
+  }
+}
+#endif
 // TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k];
 // its update onto zOut (transposed: zOut[j, i] - the ending node's, run on the transposed pair)
 template <class PT>
@@ -229,8 +526,18 @@ inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mas
     const XT* xb = x + (size_t)b0 * T * C;
     mha(p.sub("attention/projection"), xb, xb, nb, T, T, C, C, H, ap, upd);
     const size_t n = (size_t)nb * T * C;
-    if (transposed) addTransposedK<<<blocks(n), 256, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
-    else add(zOut + (size_t)b0 * T * C, upd, n);
+    if (transposed) {
+#if LF_OFOLD_TRIMULT80
+      constexpr uintptr_t zAlign = std::is_same_v<PT, __nv_bfloat16> ? 7u : 15u;
+      if ((C & 3) == 0 && C >= 32 && (((uintptr_t)upd) & 15u) == 0 && (((uintptr_t)zOut) & zAlign) == 0) {
+        if constexpr (std::is_same_v<PT, __nv_bfloat16>)
+          addTransposedVecK<__nv_bfloat16><<<blocks((size_t)nb * T * 32, 128), 128, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+        else
+          addTransposedVecK<float><<<blocks((size_t)nb * T * 32, 128), 128, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+      } else
+#endif
+        addTransposedK<<<blocks(n), 256, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+    } else add(zOut + (size_t)b0 * T * C, upd, n);
   }
   fr(x); fr(bias); fr(upd);
 }
