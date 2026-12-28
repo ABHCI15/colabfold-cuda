@@ -1040,6 +1040,14 @@ template <class TA = half> constexpr size_t triIn256Smem(int C, int warps, int x
 // MT: a warp's row tiles of 16 (its LN'd rows held as MT tiles of A fragments): each weight fragment read from
 // shared memory then feeds MT MMAs where it fed one - the kernel was shared-memory bound (Nsight Compute at 988
 // tokens: the LSU's shared wavefronts 68% of peak, the tensor pipe 57%). Each output's k order is unchanged.
+// The callers also launch through function pointers, which do not keep
+// default arguments. Keep directives outside WITH_PAIR_T's argument list.
+#if LF_TRIM16_SM89
+#define LF_TRIIN_NO_OVF , nullptr
+#else
+#define LF_TRIIN_NO_OVF
+#endif
+
 #if LF_TRIM16_SM89
 constexpr int triInDefaultMinB(int C, int WARPS, int XROUNDS, int MT) {
   return ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4

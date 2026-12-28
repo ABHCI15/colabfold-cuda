@@ -25,7 +25,7 @@ template <int C> static int mainTri(int n, int reps) {
   const half* wt = triInTiles(dp, dg, dl, C, 16);
   constexpr auto kern = triIn256K<C, 4, F8, 1, false, B>;
   const size_t sm = triIn256Smem<F8>(C, 4); smemAttrNamed(kern, sm, "triIn256K");
-  auto old = [&](bool T) { RectMap rm; rm.T = T; kern<<<(unsigned)((cs + 63) / 64), 128, sm, STREAM>>>((const float*)pair, mk, sc, of, wt, (F8*)a[0], (F8*)b[0], t2[0], n, np, cs, nullptr, rm); CK(cudaGetLastError()); };
+  auto old = [&](bool T) { RectMap rm; rm.T = T; kern<<<(unsigned)((cs + 63) / 64), 128, sm, STREAM>>>((const float*)pair, mk, sc, of, wt, (F8*)a[0], (F8*)b[0], t2[0], n, np, cs, nullptr, rm, /*m8tile=*/false LF_TRIIN_NO_OVF); CK(cudaGetLastError()); };
   auto neu = [&](bool T) {
     if (!glu80::triWide((const float*)pair, mk, sc, of, dp, dg, dl, a[1], b[1], t2[1], n, np, cs, C, T)) { fprintf(stderr, "not taken\n"); exit(1); }
   };
