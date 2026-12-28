@@ -23,6 +23,7 @@ struct HostState {
   int ready = -1;            // bit 0: 16-bit, bit 1: 8-bit sm_89
   int pass = -1;
   int blockIdx = -1;
+  bool inConf = false;
   bool armed = false;        // true for current block iff solved fresh on STREAM
   bool is8bit = false;       // true -> 8-bit sm_89 path, false -> 16-bit path
   int armedN = 0;
@@ -69,16 +70,32 @@ inline void beginBlock(int pass, int blockIdx) {
   HostState& s = STATE;
   s.pass = pass;
   s.blockIdx = blockIdx;
+  s.inConf = false;
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
   if (pass == 0 && blockIdx == BLOCK_START) s.declined = false;
 }
 
+inline void beginConfBlock(int blockIdx) {
+#if LF_PAIR_MLA_CONF
+  HostState& s = STATE;
+  s.pass = -1;
+  s.blockIdx = blockIdx;
+  s.inConf = true;
+  s.armed = false;
+  s.is8bit = false;
+  s.armedN = 0;
+#else
+  (void)blockIdx;
+#endif
+}
+
 inline void endBlock() {
   HostState& s = STATE;
   s.pass = -1;
   s.blockIdx = -1;
+  s.inConf = false;
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
@@ -92,10 +109,23 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   s.armed = false;
   s.is8bit = false;
   s.armedN = 0;
-  if (s.pass < 0 || s.blockIdx < BLOCK_START || s.blockIdx >= BLOCK_END) return;
+  int zone = 0;
+  if (s.inConf) {
+#if LF_PAIR_MLA_CONF
+    if (s.blockIdx < CONF_BLOCK_START) return;
+    zone = 2;
+#else
+    return;
+#endif
+  } else {
+    const bool isLate = (LF_PAIR_MLA_LATE != 0 && s.pass >= LATE_PASS_MIN);
+    const int b0 = isLate ? LATE_BLOCK_START : BLOCK_START;
+    if (s.pass < 0 || s.blockIdx < b0 || s.blockIdx >= BLOCK_END) return;
+    zone = (isLate && s.blockIdx < BLOCK_START) ? 1 : 0;
+  }
   if (!PAIR16 || LF_PAIR_FP16 || C != C_PAIR || hasMask || hasRawBias || isSharded || hasResidualInto) return;
   if (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
-  if (s.pass < PASS_MIN && s.storage) return;
+  if (!s.inConf && s.pass < PASS_MIN && s.storage) return;
   if (ccOf() != 89) return;
   const bool f8 = fp8Attn();
   if (f8) {
@@ -115,7 +145,7 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   if (heads != 4 || D != 32 || (int)M.meta(p2 + ".heads") != 4 || (int)M.meta(p2 + ".dimension") != 32) return;
   if (hasW(p1 + ".gatingQueryBias") || hasW(p2 + ".gatingQueryBias")) return;
 
-  if (!ensureAllocated(f8) || s.pass < PASS_MIN) return;
+  if (!ensureAllocated(f8) || (!s.inConf && s.pass < PASS_MIN)) return;
 
   const std::string q1 = qkvgWeight(p1, C, 128, true);
   const std::string q2 = qkvgWeight(p2, C, 128, true);
@@ -129,10 +159,20 @@ inline void maybeSolve(const float* pair, int n, int C, const std::string& pre,
   if (cudaGetLastError() != cudaSuccess) return;
   static LF_TLS int loggedN = -1;
   static LF_TLS bool logged8 = false;
-  if (loggedN != n || logged8 != f8) {
-    fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d)\n",
-            f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
-    loggedN = n; logged8 = f8;
+  static LF_TLS int loggedZones = 0;
+  if (loggedN != n || logged8 != f8) { loggedN = n; logged8 = f8; loggedZones = 0; }
+  if (!(loggedZones & (1 << zone))) {
+    loggedZones |= (1 << zone);
+    if (zone == 0) {
+      fprintf(stderr, "[PAIR_MLA] active: %s n=%d (min_n=%d, blocks %d..%d, pass>=%d, D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, f8 ? MIN_L8 : MIN_L16, BLOCK_START, BLOCK_END - 1, PASS_MIN, DQK, DV);
+    } else if (zone == 1) {
+      fprintf(stderr, "[PAIR_MLA] active [LATE]: %s n=%d pass=%d blocks %d..%d (late_pass>=%d, D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, s.pass, LATE_BLOCK_START, BLOCK_END - 1, LATE_PASS_MIN, DQK, DV);
+    } else {
+      fprintf(stderr, "[PAIR_MLA] active [CONF]: %s n=%d conf blocks %d..3 (D_QK=%d, D_V=%d)\n",
+              f8 ? "8-bit" : "16-bit", n, CONF_BLOCK_START, DQK, DV);
+    }
   }
   s.armed = true;
   s.is8bit = f8;

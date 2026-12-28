@@ -1248,6 +1248,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   gridwa::Conf16Scope gridwaConf16Scope;
 #endif
   for (int k = 0; k < nb; ++k) {
+#if LF_PAIR_MLA && LF_PAIR_MLA_CONF && defined(LF_AF3_MAIN_TU)
+    pair_mla::beginConfBlock(k);
+#endif
 #if LF_GT3_TIN8
     const std::string nextB = (k + 1 < nb) ? (P + ".blocks." + std::to_string(k + 1)) : std::string();
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
@@ -1255,6 +1258,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #else
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+#endif
+#if LF_PAIR_MLA && LF_PAIR_MLA_CONF && defined(LF_AF3_MAIN_TU)
+    pair_mla::endBlock();
 #endif
   }
 #if LF_GT3_TIN8

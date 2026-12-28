@@ -15,6 +15,12 @@
 #ifndef LF_PAIR_MLA
 #define LF_PAIR_MLA 0
 #endif
+#ifndef LF_PAIR_MLA_LATE
+#define LF_PAIR_MLA_LATE 0
+#endif
+#ifndef LF_PAIR_MLA_CONF
+#define LF_PAIR_MLA_CONF 0
+#endif
 
 #if LF_PAIR_MLA
 #include <cstddef>
@@ -26,9 +32,12 @@
 
 namespace pair_mla {
 
-constexpr int BLOCK_START = 24;
-constexpr int BLOCK_END   = 48;   // [24, 48) -> b24..47
-constexpr int PASS_MIN    = 1;    // pass >= 1 (pass 0 untouched)
+constexpr int BLOCK_START      = 24;
+constexpr int BLOCK_END        = 48;   // [24, 48) -> b24..47
+constexpr int PASS_MIN         = 1;    // pass >= 1 (pass 0 untouched)
+constexpr int LATE_PASS_MIN    = 4;    // Zone A: converged passes >= 4 (when LF_PAIR_MLA_LATE=1)
+constexpr int LATE_BLOCK_START = 8;    // Zone A: expanded blocks b8..47 (when LF_PAIR_MLA_LATE=1)
+constexpr int CONF_BLOCK_START = 0;    // Zone B: confidence blocks b0..3 (when LF_PAIR_MLA_CONF=1)
 constexpr int MIN_L16     = 800;  // 16-bit (--no-fp8 --approx) fixed length gate
 constexpr int MIN_L8      = 1000; // 8-bit  (--approx) fixed length gate
 constexpr int C_PAIR      = 128;

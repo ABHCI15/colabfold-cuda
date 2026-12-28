@@ -1240,6 +1240,12 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+#if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
+      if (pass == pair_mla::LATE_PASS_MIN && trunkGraph) {
+        CK(cudaGraphExecDestroy(trunkGraph));
+        trunkGraph = nullptr;
+      }
+#endif
 #if LF_FL_SP_PASSES != 0
       const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
                             recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
