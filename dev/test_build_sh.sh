@@ -220,6 +220,23 @@ build3; [ "$(cat "$SB3/cpp/featurise/standalone.o.stamp")" = "$before" ] || { ec
 echo "// two" > "$SB3/cpp/structure.h"
 build3; [ "$(cat "$SB3/cpp/featurise/standalone.o.stamp")" != "$before" ] || { echo "FAIL: editing cpp/structure.h left the featuriser's object stale" >&2; exit 1; }
 
+# Standalone tests are not linked into either featuriser or the CUDA ports.
+mkdir -p "$SB3/rfd4p/src"
+touch "$SB3/rfd4p/src/rfd4p.cu"
+build3 rfd4p
+rf="$SB3/cpp/rfd4p/featurise"
+stamps=("$SB3/cpp/featurise/standalone.o.stamp" "$rf/rfd4p-featurise.stamp")
+before="$(cat "${stamps[@]}")"
+echo '// test only' > "$SB3/cpp/featurise/input_test.cpp"
+echo '// test only' > "$rf/assign_test.cpp"
+build3 rfd4p
+[ ! -s "$SB3/bin/nvcc.log" ] && [ "$(cat "${stamps[@]}")" = "$before" ] ||
+  { echo "FAIL: unrelated tests invalidated a build" >&2; exit 1; }
+before="$(cat "$rf/rfd4p-featurise.stamp")"
+echo '// changed' >> "$rf/superpose-probe.cpp"
+build3 rfd4p
+[ "$(cat "$rf/rfd4p-featurise.stamp")" != "$before" ] || { echo "FAIL: missed probe edit" >&2; exit 1; }
+
 # 7. A port named twice is built once (the compiler held for a second, so a second build would start before the first is done).
 touch "$SB3/bin/slow"
 echo "// changed" > "$SB3/af3/src/af3.cu"
