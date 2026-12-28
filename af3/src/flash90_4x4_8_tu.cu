@@ -1,6 +1,12 @@
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
 
+#if defined(LF_FL8_ONLY)
+// TEST-ONLY build: --define=LF_FL8_ONLY=1 keeps the gated wide family (Mol-1, OpenDDE, ...), 2 the ungated one (OpenBind-0), 3 both;
+// every other streamRows8_4x4K and every streamRows16_4x4K body is __trap(). The unit compiles in minutes. Never time or ship it.
+#include <cstdio>
+static const int lfFl8OnlyWarn_ = (std::fprintf(stderr, "WARNING: built with --define=LF_FL8_ONLY=%d: test build, most attention kernels trap; do not time it\n", (int)(LF_FL8_ONLY)), 0);
+#endif
 namespace fl90 {
 // The last fragment's codes of a row are kept in their registers until its product is done by folding their top bit into the
 // overflow mask. A code's sign is 0 in a real row; in a padding row (n % 4 != 0), whose packed keys nobody writes, it is whatever
@@ -247,6 +253,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false, int PAIR8 = 0, bool GATED = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
+#if defined(LF_FL8_ONLY)
+  constexpr bool FAM_ = APPROX && V8T == 2 && ONE_FENCE && QWG && !SPARSE;
+  constexpr bool KEEP_ = FAM_ && (((LF_FL8_ONLY & 1) && GATED && ROW_HEADS && !BIAS_T && !GATHER_E8) || ((LF_FL8_ONLY & 2) && !GATED));
+  if constexpr (!KEEP_) { __trap(); } else {
+#endif
   constexpr bool IS_P8 = (PAIR8 > 0);
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
   static_assert(!GATED || (V8T != 1 && !GATHER_E8), "gated outputs come with f16 V or the packed e4m3 V");
@@ -1477,6 +1488,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre6_3, &vcPre6);
     }
   }
+#if defined(LF_FL8_ONLY)
+  }
+#endif
 #endif
 }
 
