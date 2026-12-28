@@ -2029,7 +2029,7 @@ void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = true;
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
   if (!on || tr || ((ob || go.qb) && !gridbias90::enabled()) || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8Asked90();
   static const bool q8on = true;
@@ -2047,7 +2047,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
   static const int ggHaccEnv = haccAllowed() ? 1 : 0;
   const bool ggHaccBase = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
-  const bool canPackCol = (ggFold && ggHaccBase) || biased;
+  const bool canPackCol = (ggFold && (ggHaccBase || fl90::vsmoothV8tOn())) || biased;
   const int pv8 = fl90::pv8Level();
   const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
   const bool wantColKv816Pack = canPackCol && !wantColV8t && k8 && q8 && fl90::kv816PackWillConsume(n, 4, 32);
@@ -2066,6 +2066,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool wantQkvE8 = wantGoE8 && (ggQkvE8Env > 0 ? (ggQkvE8Env >= 2 || (!useEdge ? (n >= 384) : (LF_GG3_QKV8_EDGE && n >= 192))) : false);
   const float vShift16 = (wantColKv16Pack && ggFold) ? pairVShift(n, 4, 32) : 0.f;
   const float vShift8  = (wantColV8t && pv8 >= 6 && ggFold) ? pairVShift8(n, 4, 32) : 0.f;
+  const bool deferV8 = wantColV8t && (pv8 >= 6) && ggFold && fl90::vsmoothV8tOn();
+  const float* vCorr8 = nullptr;
   bool goE8 = false, qkvE8 = false;
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
     if (go.gatherE8) {
@@ -2095,7 +2097,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           p.e8io = 1.f / (2.f * wo8.second);
           goE8 = true;
           if (wantQkvE8) {
-            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift8);
+            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift8, deferV8);
+            if (deferV8) vCorr8 = qkv8.vCorr;
             auto wb8  = packQkvE8Pr(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
             if (qkv8.w && wb8.w) {
               p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkv8.w,
@@ -2113,7 +2116,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                            { (uint64_t)C, 128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       }
       if (!qkvE8) {
-        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, k8 ? pairKShift() : pairKShift16(n), k8 ? vShift8 : vShift16);
+        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, k8 ? pairKShift() : pairKShift16(n), k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr);
         const half* wbF = foldZeroSumRows(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
         p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                              { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2310,6 +2313,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.v8tOnly = (pv8 >= 5);
       fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T; fl90::V8T_PACK = pack;
       fl90::V_SHIFT = pack ? vShift8 : 0.f;
+      fl90::V_CORR = pack ? vCorr8 : nullptr;
     }
   } else if (wantColKv816Pack) {
     const int T = (n + 63) / 64;

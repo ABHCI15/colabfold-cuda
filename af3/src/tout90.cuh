@@ -2360,9 +2360,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const bool wantRowKv16Pack = lm == 3 && !FUSE_GIN.k8 && !useEdge && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
   const float vShift16 = (wantRowKv16Pack && lm == 3) ? gout90::pairVShift(L, FUSE_GIN.heads, 32) : 0.f;
   const float vShift8  = (wantRowV8tPack  && lm == 3) ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
+  const bool deferV8 = wantRowV8tPack && lm == 3 && fl90::vsmoothV8tOn();
+  const float* vCorr8 = nullptr;
   if (lm == 3) {
     if (goE8 && (tgQkvE8Env > 0 ? (tgQkvE8Env >= 2 || L >= 384) : false)) {
-      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift8);
+      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift8, deferV8);
+      if (deferV8) vCorr8 = qkv8.vCorr;
       auto wb8  = gout90::packQkvE8Pr(FUSE_GIN.Wb, 16, 0, 4, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       if (qkv8.w && wb8.w) {
         p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkv8.w,
@@ -2374,7 +2377,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       }
     }
     if (!qkvE8) {
-      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, FUSE_GIN.k8 ? gout90::pairKShift() : gout90::pairKShift16(L), FUSE_GIN.k8 ? vShift8 : vShift16);
+      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, FUSE_GIN.k8 ? gout90::pairKShift() : gout90::pairKShift16(L), FUSE_GIN.k8 ? vShift8 : vShift16, deferV8, deferV8 ? &vCorr8 : nullptr);
       p.wbKm = gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                            { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2411,7 +2414,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
   p.vs = FUSE_GIN.vScale;
   {
-    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
+    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
     const int pv8 = fl90::pv8Level();
     if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
@@ -2442,6 +2445,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         p.v8tOnly = (pv8 >= 5);
         fl90::V8T_BUF = buf; fl90::V8T_L = L; fl90::V8T_T = T; fl90::V8T_PACK = pack;
         fl90::V_SHIFT = pack ? vShift8 : 0.f;
+        fl90::V_CORR = pack ? vCorr8 : nullptr;
       }
     } else if (lm == 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;

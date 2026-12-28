@@ -366,6 +366,18 @@ struct PVAcc4x4 {
     return e;
   }
 #endif
+  FL90_DEVI uint32_t packOutAdd(int et, int side, float iv, float2 vc) const {
+    const float2 fv = __half22float2(asH2(o[2 * et + side]));
+    return asU32(__floats2half2_rn(fmaf(fv.x, iv, vc.x), fmaf(fv.y, iv, vc.y)));
+  }
+#if LF_FL90
+  FL90_DEVI uint16_t packOutAddE8(int et, int side, float iv, float2 vc) const {
+    const float2 fv = __half22float2(asH2(o[2 * et + side]));
+    uint16_t e;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e) : "f"(fmaf(fv.x, iv, vc.x)), "f"(fmaf(fv.y, iv, vc.y)));
+    return e;
+  }
+#endif
 };
 
 #if LF_FL90
@@ -1228,10 +1240,23 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
     } else if constexpr (GATHER_E8) {
       uint32_t e0, e1, e2, e3;
       if constexpr (VSUB) {
-        e0 = acc.packOutSubE8(0, side, inv, p.vShift);
-        e1 = acc.packOutSubE8(1, side, inv, p.vShift);
-        e2 = acc.packOutSubE8(2, side, inv, p.vShift);
-        e3 = acc.packOutSubE8(3, side, inv, p.vShift);
+        if (p.vCorr) {
+          const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
+          const float* vc = p.vCorr + h * 32 + 2 * tig;
+          auto loadVc = [&](int off) -> float2 {
+            const float2 v = *reinterpret_cast<const float2*>(vc + off);
+            return make_float2(v.x * cm, v.y * cm);
+          };
+          e0 = acc.packOutAddE8(0, side, inv, loadVc(0));
+          e1 = acc.packOutAddE8(1, side, inv, loadVc(8));
+          e2 = acc.packOutAddE8(2, side, inv, loadVc(16));
+          e3 = acc.packOutAddE8(3, side, inv, loadVc(24));
+        } else {
+          e0 = acc.packOutSubE8(0, side, inv, p.vShift);
+          e1 = acc.packOutSubE8(1, side, inv, p.vShift);
+          e2 = acc.packOutSubE8(2, side, inv, p.vShift);
+          e3 = acc.packOutSubE8(3, side, inv, p.vShift);
+        }
       } else {
         e0 = acc.packOutE8(0, side, inv);
         e1 = acc.packOutE8(1, side, inv);
@@ -1286,8 +1311,17 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       uint32_t r[4];
 #pragma unroll
       for (int et = 0; et < 4; ++et) {
-        if constexpr (VSUB) r[et] = acc.packOutSub(et, side, inv, p.vShift);
-        else                r[et] = acc.packOut(et, side, inv);
+        if constexpr (VSUB) {
+          if (p.vCorr) {
+            const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
+            const float2 v = *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig);
+            r[et] = acc.packOutAdd(et, side, inv, make_float2(v.x * cm, v.y * cm));
+          } else {
+            r[et] = acc.packOutSub(et, side, inv, p.vShift);
+          }
+        } else {
+          r[et] = acc.packOut(et, side, inv);
+        }
       }
       const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
       const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
