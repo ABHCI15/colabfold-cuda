@@ -23,7 +23,7 @@
 #endif
 // Opt-in pure 16-bit C=128 pairfuse80 V2 (M=128, 256t, 2 CTAs/SM, 0 B spills, bit-exact to M=64).
 #ifndef LF_PAIRFUSE80_F16_V2
-#define LF_PAIRFUSE80_F16_V2 0
+#define LF_PAIRFUSE80_F16_V2 1
 #endif
 #ifndef LF_PAIRFUSE80_F16_V2_TOUTTIN
 #define LF_PAIRFUSE80_F16_V2_TOUTTIN LF_PAIRFUSE80_F16_V2
