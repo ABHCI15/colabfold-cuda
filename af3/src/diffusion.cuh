@@ -7,6 +7,7 @@
 #include "sharded.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "tokw8.cuh"           // (Hopper: the token attention with every operand in bytes, --fp8 --approx)
 #include "diffi8.cuh"
 #include "opta48_sm12.h"
 #if defined(LF_AF3_MAIN_TU)
@@ -4092,6 +4093,8 @@ struct TransformerCache {
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
   std::vector<uint8_t*> biasE8;        // single-copy e4m3 (perm16) pair bias under --fp8 --approx
   bool biasIsE8 = false;
+  std::vector<uint8_t*> biasW8;        // a byte code of biasHalf beside it, for tokw8.cuh (encodeBiasW8)
+  int strideW8 = 0;
   std::vector<int8_t*> biasI8;         // per-block static int8 perm16 pair bias (+ half scales) in dt.bh8.<b> scratch
   bool biasHasI8 = false;
   int strideI8 = 0;
@@ -4109,11 +4112,172 @@ inline LF_TLS TransformerCache TCACHE;
 #define LF_DIFF_BIAS_E8 1
 #endif
 inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
+// The token attention at 577 to 1,408 tokens with every operand in bytes (tokw8.cuh: WARP's, 9c4de55c): --fp8 --approx on a Hopper card of
+// 128 SMs or more, five samples. MODEL_ON is set in af3.cu by the model's own name.
+#ifndef LF_TOKW8
+#define LF_TOKW8 1
+#endif
+// ...its Q and K weights rotated head by head by a fixed orthogonal matrix, so every code of a row carries a 48th of every channel: the
+// products q . k are the same, their rounding errors average (WARP #863h). 0: as the model has them
+#ifndef LF_TOKW8_HAD
+#define LF_TOKW8_HAD 1
+#endif
+namespace tokw8 { inline bool MODEL_ON = false; }
+struct QkHadSigns { uint64_t neg[48]; };
+// neg[d] bit j: H48[j][d] = -1. H48 = kron(H12, H4): H12 = I + S, S the skew Paley matrix of order 12 (first row +1, first
+// column -1, then the quadratic character of i - j mod 11), H4 = Sylvester. Checked once at first use (qkHadSignsOk).
+inline constexpr QkHadSigns QK_HAD_SIGNS = {{
+  0xfffffffffff0ull, 0x55555555555aull, 0x33333333333cull, 0x999999999996ull, 0xf0fff000f000ull, 0x5a555aaa5aaaull,
+  0x3c333ccc3cccull, 0x969996669666ull, 0x0fff000f00f0ull, 0xa555aaa5aa5aull, 0xc333ccc3cc3cull, 0x699966696696ull,
+  0xfff000f00f00ull, 0x555aaa5aa5aaull, 0x333ccc3cc3ccull, 0x999666966966ull, 0xff000f00f0f0ull, 0x55aaa5aa5a5aull,
+  0x33ccc3cc3c3cull, 0x996669669696ull, 0xf000f00f0ff0ull, 0x5aaa5aa5a55aull, 0x3ccc3cc3c33cull, 0x966696696996ull,
+  0x000f00f0fff0ull, 0xaaa5aa5a555aull, 0xccc3cc3c333cull, 0x666966969996ull, 0x00f00f0fff00ull, 0xaa5aa5a555aaull,
+  0xcc3cc3c333ccull, 0x669669699966ull, 0x0f00f0fff000ull, 0xa5aa5a555aaaull, 0xc3cc3c333cccull, 0x696696999666ull,
+  0xf00f0fff0000ull, 0x5aa5a555aaaaull, 0x3cc3c333ccccull, 0x966969996666ull, 0x00f0fff000f0ull, 0xaa5a555aaa5aull,
+  0xcc3c333ccc3cull, 0x669699966696ull, 0x0f0fff000f00ull, 0xa5a555aaa5aaull, 0xc3c333ccc3ccull, 0x696999666966ull,
+}};
+inline bool qkHadSignsOk() {                      // (H^T H = 48 I: any two columns differ in exactly 24 signs)
+  for (int a = 0; a < 48; ++a) for (int b = 0; b < a; ++b)
+    if (__builtin_popcountll(QK_HAD_SIGNS.neg[a] ^ QK_HAD_SIGNS.neg[b]) != 24) return false;
+  for (int a = 0; a < 48; ++a) if (QK_HAD_SIGNS.neg[a] >> 48) return false;
+  return true;
+}
+// [q | k | v | gate] (C, 4 x 16 x 48): each head's q and k columns times H48 / sqrt(48), the rest copied
+__global__ void qkHadQkvgK(const half* __restrict__ src, half* __restrict__ dst, int C, int wd, QkHadSigns sg) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)C * 4 * wd) return;
+  const int col = (int)(t % (size_t)(4 * wd));
+  if (col >= 2 * wd) { dst[t] = src[t]; return; }
+  const int d = col % 48;
+  const half* at = src + (t - d);
+  const uint64_t neg = sg.neg[d];
+  float v = 0.f;
+  for (int j = 0; j < 48; ++j) { const float x = __half2float(at[j]); v += ((neg >> j) & 1) ? -x : x; }
+  dst[t] = __float2half(v * 0.14433756729740643f);
+}
+__global__ void qkHadBiasK(const float* __restrict__ src, float* __restrict__ dst, int n, float mul, QkHadSigns sg) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  const int d = t % 48;
+  const uint64_t neg = sg.neg[d];
+  float v = 0.f;
+  for (int j = 0; j < 48; ++j) { const float x = src[t - d + j]; v += ((neg >> j) & 1) ? -x : x; }
+  dst[t] = v * 0.14433756729740643f * mul;
+}
+struct Bias8Pack24 { const half* in[24]; uint8_t* out[24]; };
+__device__ __forceinline__ uint8_t biasCodeByte(float a) {
+  if (!(a < 62.f)) return 0xFFu;
+  if (a < 0.0009765625f) return 0x00u;
+  const uint32_t b = __float_as_uint(a);
+  uint32_t r = (b + 0x3FFFFu + ((b >> 19) & 1u)) & ~0x7FFFFu;
+  if (r > 0x42780000u) r = 0x42780000u;
+  return (uint8_t)((r - 0x3A800000u) >> 19);
+}
+// One warp per [h, i] row, 4 warps/CTA, registers-only two-pass (single HBM read, coalesced 16B uint4 writes).
+// Covers stride8 <= 1536 (3 chunks of 16 elements per lane).
+__global__ void __launch_bounds__(128, 4)
+encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
+  const int b = (int)blockIdx.y;
+  const int row = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+  if (row >= 16 * n) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const half* src = bp.in[b] + (size_t)row * stride;
+  uint8_t* dst = bp.out[b] + (size_t)row * stride8;
+  uint4 lo[3], hi[3];
+  float mx = -INFINITY;
+  bool bad = false;
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int j0 = (k * 32 + lane) * 16;
+    if (j0 < stride8) {
+      lo[k] = (j0 + 8 <= stride) ? *reinterpret_cast<const uint4*>(src + j0) : make_uint4(0u, 0u, 0u, 0u);
+      hi[k] = (j0 + 16 <= stride) ? *reinterpret_cast<const uint4*>(src + j0 + 8) : make_uint4(0u, 0u, 0u, 0u);
+      const half* h0 = reinterpret_cast<const half*>(&lo[k]);
+      const half* h1 = reinterpret_cast<const half*>(&hi[k]);
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (j0 + m < n) {
+          const float v = __half2float(h0[m]);
+          if (!(v <= 65504.f)) bad = true;
+          else if (v > mx) mx = v;
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (j0 + 8 + m < n) {
+          const float v = __half2float(h1[m]);
+          if (!(v <= 65504.f)) bad = true;
+          else if (v > mx) mx = v;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float o = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+    if (o > mx) mx = o;
+  }
+  if (__any_sync(0xFFFFFFFFu, bad) || !(mx > -INFINITY)) {
+    if (ovf && lane == 0) atomicExch(ovf, 1u);
+  }
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int j0 = (k * 32 + lane) * 16;
+    if (j0 < stride8) {
+      const half* h0 = reinterpret_cast<const half*>(&lo[k]);
+      const half* h1 = reinterpret_cast<const half*>(&hi[k]);
+      uint8_t u[16];
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        u[m] = (j0 + m < n) ? biasCodeByte(mx - __half2float(h0[m])) : 0xFFu;
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        u[8 + m] = (j0 + 8 + m < n) ? biasCodeByte(mx - __half2float(h1[m])) : 0xFFu;
+      const uint32_t w0 = (uint32_t)u[0] | ((uint32_t)u[1] << 8) | ((uint32_t)u[8]  << 16) | ((uint32_t)u[9]  << 24);
+      const uint32_t w1 = (uint32_t)u[2] | ((uint32_t)u[3] << 8) | ((uint32_t)u[10] << 16) | ((uint32_t)u[11] << 24);
+      const uint32_t w2 = (uint32_t)u[4] | ((uint32_t)u[5] << 8) | ((uint32_t)u[12] << 16) | ((uint32_t)u[13] << 24);
+      const uint32_t w3 = (uint32_t)u[6] | ((uint32_t)u[7] << 8) | ((uint32_t)u[14] << 16) | ((uint32_t)u[15] << 24);
+      *reinterpret_cast<uint4*>(dst + j0) = make_uint4(w0, w1, w2, w3);
+    }
+  }
+}
+inline bool tokw8Shape(int n, int heads, int nblocks) {
+#ifdef LF_EF2_BUILD
+  (void)n; (void)heads; (void)nblocks; return false;
+#else
+  return LF_TOKW8 && tokw8::MODEL_ON && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() && DIFF_BIAS_E8_ROWS5 && !ADA_RAW &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !M.flag("trunk.dialect.structuralTokens") && mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
+         heads == 16 && nblocks == 24 && (int)M.meta("diffusion.transformer.channels") == 768 &&
+         (int)M.meta("diffusion.transformer.dimension") == 48 && tk90::use(n, 5) && tokw8::takesTokens(n, tri90::smCount());
+#endif
+}
+// the byte code of every block's f16 bias, made once a fold. (tok90 reads the f16 plane itself where this is not made)
+inline void encodeBiasW8(TransformerCache& tc, int n) {
+  tc.biasW8.clear(); tc.strideW8 = 0;
+#ifndef LF_EF2_BUILD
+  if (!tokw8Shape(n, tc.heads, tc.nblocks) || tc.biasIsE8 || tc.oneBlock || tc.pn16 || tc.biasHalf.size() != 24 || !tc.biasHalf[0] || (tc.stride & 7)) return;
+  const int stride8 = (tc.stride + 63) / 64 * 64;
+  size_t held = 0;
+  for (auto& [k, v] : SCRATCH) if (!k.compare(0, 6, "dt.w8.")) held += v.second;
+  const size_t need = (size_t)24 * 16 * n * stride8;
+  if (!lever("diff.biasW8", (need > held ? need - held : 0) + (size_t)n * 1024 * 1024)) { if (held) releaseScratch({ "dt.w8." }); return; }
+  Bias8Pack24 bp{};
+  tc.biasW8.assign(24, nullptr);
+  for (int b = 0; b < 24; ++b) {
+    tc.biasW8[b] = scratch<uint8_t>("dt.w8." + std::to_string(b), (size_t)16 * n * stride8);
+    bp.in[b] = tc.biasHalf[b]; bp.out[b] = tc.biasW8[b];
+  }
+  tc.strideW8 = stride8;
+  fl90::PV_HACC_USED = true;
+  encodeBiasW8K<<<dim3((unsigned)(4 * n), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfDev());
+#endif
+}
+
 inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)perSuper; (void)nblocks; (void)Cz; return false;
 #else
-  return LF_DIFF_BIAS_E8 && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() &&
+  return LF_DIFF_BIAS_E8 && !tokw8Shape(n, heads, nblocks) && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() &&
          DIFF_BIAS_E8_ROWS5 && !ADA_RAW && tri90::smCount() >= 114 &&
          !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
          mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
@@ -4201,7 +4365,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
   const bool useBiasE8 = diffBiasE8On(n, heads, perSuper, tc.nblocks, Cz);
-  tc.biasIsE8 = false; tc.biasE8.clear();
+  tc.biasIsE8 = false; tc.biasE8.clear(); tc.biasW8.clear(); tc.strideW8 = 0;
   tc.biasHasI8 = false; tc.biasI8.clear(); tc.strideI8 = 0;
   tc.stride = useBiasE8 ? diffusionBiasStrideE8(n) : diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
@@ -4416,6 +4580,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         tc.pn16 = nullptr;
       }  // every one kept: the f16 pair given back
       maybeBuildBiasI8();
+      tc.heads = heads; encodeBiasW8(tc, n);
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
       maybeInitOptA12();
 #endif
@@ -4453,6 +4618,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
     tc.n = n; tc.ready = true;
     maybeBuildBiasI8();
+    tc.heads = heads; encodeBiasW8(tc, n);
     return;
   }
   float* pn = scratch<float>("dt.pn", pairs * Cz);
@@ -4488,6 +4654,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   }
   tc.n = n; tc.ready = true;
   maybeBuildBiasI8();
+  tc.heads = heads; encodeBiasW8(tc, n);
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
   maybeInitOptA12();
 #endif
@@ -4522,6 +4689,22 @@ __global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ 
   half v = src[idx];
   if (col >= 2 * wd && col < 3 * wd) v = __float2half(__half2float(v) * (1.f / 512.f));
   dst[idx] = v;
+}
+inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd) {
+  const std::string key = pre + ".qkvg_h48~";
+  if (!WH.count(key)) {
+    static const bool ok = qkHadSignsOk();
+    if (!ok) { fprintf(stderr, "diffusion: the rotation of Q and K is not orthogonal\n"); lfExit(1); }
+    const half* src = Wh(qkvgWeight(pre, C, Wd, false));
+    const size_t total = (size_t)C * 4 * Wd;
+    const bool cap = capturingNow();
+    half* d = cap ? dallocT<half>(total) : poolAllocT<half>(total);
+    if (!cap) WH_POOL.insert(d);
+    qkHadQkvgK<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd, QK_HAD_SIGNS);
+    pdlMarkPack();
+    WLEN[key] = total; WH[key] = d;
+  }
+  return key;
 }
 inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
   std::string key = pre + ".qkvg_v512~";
@@ -5327,9 +5510,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     static const int tokPv8tB0 = 1;
     static const int vt8K = 2;
     static const int tokQk8Env = 1;
-    const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && !x16 && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
+    const bool tokW8 = std::is_same_v<T, half> && b < (int)tc.biasW8.size() && tc.biasW8[b] && qkvAllE8 && !x16 && useO8 && !useO8Lt && !kqNorm && !rope &&
+                       !qkvOnly && NS == 5 && (int)krows == n * NS && MASK_ALL_ONES && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+    const bool useTokPv8t = tokW8 || std::is_same_v<T, half> && tokPv8tEnv && !x16 && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
                             !tc.biasIsE8 && !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
-    const bool useTokQk8 = std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
+    const bool useTokQk8 = tokW8 || std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
     uint8_t* vtBlk = nullptr;
     uint8_t* qk8Buf = nullptr;
     const float vtBlkScale = useTokPv8t ? exp2f(8.f - (float)vt8K) : 0.f;
@@ -5337,7 +5522,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                                   {B + ".vProjection", Wd, false}})
-                                 : qkvgWeight(B, C, Wd, false);
+                                 : tokW8 && LF_TOKW8_HAD ? qkvgWeightHad(B, C, Wd) : qkvgWeight(B, C, Wd, false);
         const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
         struct QkvAllE8Entry { uint8_t *w8 = nullptr, *w8p = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; float* scVtQk8 = nullptr; float* qBiasSc = nullptr; };
         static LF_TLS std::map<const half*, QkvAllE8Entry> qkvAllW8;
@@ -5369,10 +5554,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!w8.scVtQk8) {
             CK(keptMalloc(&w8.scVtQk8, (size_t)NQ * sizeof(float)));
             scaleColScQkVtK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVtQk8, NQ, Wd, qkScale, exp2f((float)vt8K - 8.f));
+            pdlMarkPack();
           }
           if (!w8.qBiasSc && hasW(B + ".qBias")) {
             CK(keptMalloc(&w8.qBiasSc, (size_t)Wd * sizeof(float)));
-            scaleVecF32K<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale);
+            if (tokW8 && LF_TOKW8_HAD) qkHadBiasK<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale, QK_HAD_SIGNS);
+            else scaleVecF32K<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale);
+            pdlMarkPack();
           }
           const int nT64 = (n + 63) / 64;
           const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
@@ -5641,6 +5829,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else
 #endif
         flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
+      } else if (tokW8) {
+        o8 = scratch<uint8_t>("dt.o8", prows * Wd);
+        zeroOnce(o8, prows * Wd);
+        tokw8::Job j{};
+        j.qkvg = qkvg; j.qk8 = qk8Buf; j.vt8 = vtBlk; j.bias8 = tc.biasW8[b]; j.stride8 = tc.strideW8;
+        j.out = o8; j.n = n; j.e8 = 2.f; j.vtScale = vtBlkScale; j.biasPre = qkvEarly; j.pvOvf = fl90::pvOvfDev();
+        fl90::PV_HACC_USED = true;
+        tokw8::launch(j, tri90::smCount(), STREAM, pdlUse());
       } else if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
@@ -6845,6 +7041,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
         pairmega::runE8(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasE8.data(), n, TCACHE.stride);
       else
         pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
+      encodeBiasW8(TCACHE, n);
       PAIR_MEGA_SKIP = true;
       diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
       PAIR_MEGA_SKIP = false;
