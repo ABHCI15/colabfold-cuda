@@ -58,6 +58,67 @@ void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float
                                                                                                         reinterpret_cast<__nv_bfloat16*>(pair), n, np, tr);
 #endif
 }
+bool toutTinG8Compiled() {
+#if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
+  cudaFuncAttributes a{};
+  return cudaFuncGetAttributes(&a, toutTinG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion == 89)) &&
+         cudaFuncSetAttribute(toutTinG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutTinG8Smem()) == cudaSuccess;
+#else
+  return false;
+#endif
+}
+void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const float* cnOffset, const half* Wo,
+                     const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
+                     float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
+                     const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
+                     int n, int np, cudaStream_t stream) {
+#if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
+  const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
+  toutTinG8K<<<blocks, 32 * TOG_WARPS, toutTinG8Smem(), stream>>>(
+      prodT, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
+      mask, inLnScale, inLnOffset, WtIn8, alphaIn, aIn, bIn, n, np);
+#else
+  (void)prodT; (void)cnScale; (void)cnOffset; (void)Wo; (void)lnScale; (void)lnOffset; (void)Wg8; (void)alphaOut;
+  (void)pair; (void)mask; (void)inLnScale; (void)inLnOffset; (void)WtIn8; (void)alphaIn; (void)aIn; (void)bIn;
+  (void)n; (void)np; (void)stream;
+#endif
+}
+bool toutGinP16Compiled(bool h16) {
+#if LF_TRIOUT_G8 && LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89
+  cudaFuncAttributes a{};
+  if (h16) {
+    return cudaFuncGetAttributes(&a, toutGinP16K<true>) == cudaSuccess && a.ptxVersion == 89 &&
+           cudaFuncSetAttribute(toutGinP16K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;
+  }
+  return cudaFuncGetAttributes(&a, toutGinP16K<false>) == cudaSuccess && a.ptxVersion == 89 &&
+         cudaFuncSetAttribute(toutGinP16K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;
+#else
+  (void)h16;
+  return false;
+#endif
+}
+void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo,
+                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
+                      float* pair, const float* gLnScale, const float* gLnOffset, const half* Wq, const half* Wb,
+                      const float* qb, half* out, uint8_t* k8, uint8_t* vt8, half* bias, int heads, int stride,
+                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream) {
+#if LF_TRIOUT_G8 && LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89
+  const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
+  if (h16) {
+    toutGinP16K<true><<<blocks, 32 * TOG_WARPS, toutGinP16Smem(), stream>>>(
+        prod, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
+        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, pvOvf);
+  } else {
+    toutGinP16K<false><<<blocks, 32 * TOG_WARPS, toutGinP16Smem(), stream>>>(
+        prod, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
+        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, nullptr);
+  }
+#else
+  (void)h16; (void)prod; (void)cnScale; (void)cnOffset; (void)Wo; (void)lnScale; (void)lnOffset; (void)Wg8; (void)alphaOut;
+  (void)pair; (void)gLnScale; (void)gLnOffset; (void)Wq; (void)Wb; (void)qb; (void)out; (void)k8; (void)vt8; (void)bias;
+  (void)heads; (void)stride; (void)q8s; (void)n; (void)np; (void)pvOvf; (void)stream;
+#endif
+}
 bool triProd8Compiled() {
 #if LF_TRI8_PROD12 && LF_TRI8_PROD12_SM89 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
   cudaFuncAttributes a{};
