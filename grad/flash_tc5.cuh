@@ -1226,10 +1226,11 @@ inline bool bwdTcRun(const Sdpa& a, const BiasTile& bt, const __nv_bfloat16* q, 
     int8_t st = dev < (int)attrCache.size() ? attrCache[dev] : int8_t(0);
     if (st == 0) {
       cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-      if (STREAM && (cudaStreamIsCapturing(STREAM, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)) {
-        cudaGetLastError();
-        return false;
-      }
+      // With --default-stream per-thread, even a zero handle can be capturing.
+      // Only a valid active capture can record the fallback. Leave this cache cold.
+      GK(cudaStreamIsCapturing(STREAM, &cs));
+      if (cs == cudaStreamCaptureStatusActive) return false;
+      if (cs == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
       int optin = 0;
       const bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
                       (uint32_t)optin >= tcb::Lay::BYTES && tc5::tmaEncoder() != nullptr &&
