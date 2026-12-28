@@ -399,12 +399,12 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
     sumSel += __shfl_xor_sync(0xffffffffu, sumSel, m);
   }
   const float thr   = meanMul * (sumSel / (float)nk);
-  const bool anyNan = (thr != thr);
+  const bool readAll = !isfinite(thr);     // (a score past FP16 as well: the row then reads every block, the dense answer)
 
-  uint32_t m0 = __ballot_sync(0xffffffffu, (lane < nk)      && (anyNan || sSel[0] >= thr));
-  uint32_t m1 = __ballot_sync(0xffffffffu, (lane + 32 < nk) && (anyNan || sSel[1] >= thr));
-  uint32_t m2 = __ballot_sync(0xffffffffu, (lane + 64 < nk) && (anyNan || sSel[2] >= thr));
-  uint32_t m3 = __ballot_sync(0xffffffffu, (lane + 96 < nk) && (anyNan || sSel[3] >= thr));
+  uint32_t m0 = __ballot_sync(0xffffffffu, (lane < nk)      && (readAll || sSel[0] >= thr));
+  uint32_t m1 = __ballot_sync(0xffffffffu, (lane + 32 < nk) && (readAll || sSel[1] >= thr));
+  uint32_t m2 = __ballot_sync(0xffffffffu, (lane + 64 < nk) && (readAll || sSel[2] >= thr));
+  uint32_t m3 = __ballot_sync(0xffffffffu, (lane + 96 < nk) && (readAll || sSel[3] >= thr));
 
   int cnt = __popc(m0) + __popc(m1) + __popc(m2) + __popc(m3);
   const int targetMin = min(minFine, nk);
