@@ -1113,7 +1113,7 @@ inline int confTomaPlan(int n) {
   ConfTomaPlan& p = CONF_TOMA_PLAN;
   p.n = n; p.nm = n; p.gs.clear(); p.gl.clear(); p.t2m.assign(n, 0);
   const int g = confTomaGroup();
-  if (g <= 1 || !lfmath::allowApprox2() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
+  if (g <= 1 || !lfmath::allowToma() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
   const int C = (int)M.meta("confidence.pairChannels");
   if (C != 128 || shortPair((size_t)n * n, C)) return n;

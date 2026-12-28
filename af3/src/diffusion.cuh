@@ -799,7 +799,7 @@ inline bool tomaIdentity() {
   return v;
 }
 inline bool tomaEnabled() {
-  if (!lfmath::allowApprox2() || !DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (!lfmath::allowToma() || !DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   static const int env = getenv("AF3_TOMA") ? atoi(getenv("AF3_TOMA")) : -1;
   if (env == 0) return false;
   if (tomaIdentity()) return true;
@@ -6141,11 +6141,10 @@ struct AtomTomaPlan {
 };
 
 inline bool atomTomaEnabled() {
+  if (!lfmath::allowToma() || !DIFF_HALF || !ATOM_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   const int m = atom_toma::modeEnv();
   if (m == 0) return false;
-  if (!DIFF_HALF || !ATOM_HALF) return false;
   if (atom_toma::identity()) return true;
-  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   return true;
 }
 
@@ -7234,7 +7233,7 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   if (tomaSteps <= 0 || !enabled) return false;
   const std::string Tn = "diffusion.transformer";
   const int n = f.n;
-  static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 256 : 0);
+  static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 193 : 0);   // (8a2: faster from 182 tokens on, slower at 170 and below)
   if (!tomaIdentity() && n < minN) return false;
   const int C = (int)M.meta(Tn + ".channels");
   const int perToken = (int)M.meta("diffusion.perTokenChannels");
