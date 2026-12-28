@@ -2038,6 +2038,31 @@ struct QkvHybridP {
   int ntok, nT64, nVtBlocks, nVtPerSmp, nGRows, krows, vtCont;
 };
 
+#ifndef LF_QKV_HAD256
+#define LF_QKV_HAD256 0
+#endif
+#if LF_QKV_HAD256
+// Orthonormal 256-point Walsh-Hadamard transform (H_256 / 16) across one warp,
+// lane in 0..31 holding 8 consecutive channels [lane*8 + 0..7].
+__device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
+  auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
+  bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
+  bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
+  bf(v[0], v[4]); bf(v[1], v[5]); bf(v[2], v[6]); bf(v[3], v[7]);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float o = __shfl_xor_sync(~0u, v[j], mask);
+      v[j] = hi ? (o - v[j]) : (v[j] + o);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) v[j] *= 0.0625f;
+}
+#endif
+
 __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K) {
   const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -2045,6 +2070,55 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
     if (row == M && lane == 0) xSc[row] = 0.f;
     return;
   }
+#if LF_QKV_HAD256
+  if ((K & 255) == 0) {
+    const uint4* vp = reinterpret_cast<const uint4*>(x + (size_t)row * K);
+    uint32_t mxU = 0u;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      const uint4 raw = vp[(k0 >> 3) + lane];
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      float fv[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(hh[j]);
+        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+      }
+      qkvWht256Lane8(fv, lane);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t u = __float_as_uint(fv[j]) & 0x7fffffffu;
+        if (u > mxU) mxU = u;
+      }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      const uint32_t p = __shfl_xor_sync(~0u, mxU, o);
+      if (p > mxU) mxU = p;
+    }
+    const float rmax = __uint_as_float(mxU);
+    const float sc = (mxU >= 0x7f800000u) ? __uint_as_float(0x7fc00000u) : ((rmax > 1e-6f) ? (416.f / rmax) : 1.f);
+    if (lane == 0) xSc[row] = 1.f / sc;
+    uint2* op8 = reinterpret_cast<uint2*>(x8 + (size_t)row * K);
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      const uint4 raw = vp[(k0 >> 3) + lane];
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      float fv[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(hh[j]);
+        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+      }
+      qkvWht256Lane8(fv, lane);
+      uint16_t e0, e1, e2, e3;
+      DG90_CVT_E4M3X2(e0, fv[1] * sc, fv[0] * sc);
+      DG90_CVT_E4M3X2(e1, fv[3] * sc, fv[2] * sc);
+      DG90_CVT_E4M3X2(e2, fv[5] * sc, fv[4] * sc);
+      DG90_CVT_E4M3X2(e3, fv[7] * sc, fv[6] * sc);
+      op8[(k0 >> 3) + lane] = make_uint2((uint32_t)e0 | ((uint32_t)e1 << 16), (uint32_t)e2 | ((uint32_t)e3 << 16));
+    }
+    return;
+  }
+#endif
   const int pairs = K >> 1;
   const uint32_t* xp = reinterpret_cast<const uint32_t*>(x + (size_t)row * K);
   float rmax = 0.f;
@@ -2069,6 +2143,55 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
   const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (n >= N) return;
+#if LF_QKV_HAD256
+  if ((K & 255) == 0) {
+    const uint4* vp = reinterpret_cast<const uint4*>(wKM + (size_t)n * K);
+    uint32_t mxU = 0u;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      const uint4 raw = vp[(k0 >> 3) + lane];
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      float fv[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(hh[j]);
+        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+      }
+      qkvWht256Lane8(fv, lane);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t u = __float_as_uint(fv[j]) & 0x7fffffffu;
+        if (u > mxU) mxU = u;
+      }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      const uint32_t p = __shfl_xor_sync(~0u, mxU, o);
+      if (p > mxU) mxU = p;
+    }
+    const float wmax = __uint_as_float(mxU);
+    const float sc = (mxU >= 0x7f800000u) ? __uint_as_float(0x7fc00000u) : ((wmax > 1e-6f) ? (416.f / wmax) : 1.f);
+    if (lane == 0) wSc[n] = 1.f / sc;
+    uint2* op8 = reinterpret_cast<uint2*>(w8 + (size_t)n * K);
+    for (int k0 = 0; k0 < K; k0 += 256) {
+      const uint4 raw = vp[(k0 >> 3) + lane];
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      float fv[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(hh[j]);
+        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+      }
+      qkvWht256Lane8(fv, lane);
+      uint16_t e0, e1, e2, e3;
+      DG90_CVT_E4M3X2(e0, fv[1] * sc, fv[0] * sc);
+      DG90_CVT_E4M3X2(e1, fv[3] * sc, fv[2] * sc);
+      DG90_CVT_E4M3X2(e2, fv[5] * sc, fv[4] * sc);
+      DG90_CVT_E4M3X2(e3, fv[7] * sc, fv[6] * sc);
+      op8[(k0 >> 3) + lane] = make_uint2((uint32_t)e0 | ((uint32_t)e1 << 16), (uint32_t)e2 | ((uint32_t)e3 << 16));
+    }
+    return;
+  }
+#endif
   const int pairs = K >> 1;
   const uint32_t* wp = reinterpret_cast<const uint32_t*>(wKM + (size_t)n * K);
   float wmax = 0.f;

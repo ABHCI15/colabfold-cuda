@@ -10,6 +10,9 @@
 #ifndef LF_ADALN_F16_MAX
 #define LF_ADALN_F16_MAX 448
 #endif
+#ifndef LF_QKV_HAD256
+#define LF_QKV_HAD256 0
+#endif
 namespace adaf16 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #define LF_ADAF16_ON 1
@@ -115,6 +118,25 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
           make_uint2(e4m3x4(u2(__hmul2(h2(a[h][0]), e2)), u2(__hmul2(h2(a[h][1]), e2))), e4m3x4(u2(__hmul2(h2(a[h][2]), e2)), u2(__hmul2(h2(a[h][3]), e2))));
   }
   if constexpr (MODE == 2) {
+#if LF_QKV_HAD256
+    mx = 0u;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+      float fv[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(h2(a[h][j]));
+        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+      }
+      qkvWht256Lane8(fv, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        a[h][j] = u2(__floats2half2_rn(fv[2 * j], fv[2 * j + 1]));
+        const uint32_t m = a[h][j] & 0x7fff7fffu;
+        asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
+      }
+    }
+#endif
     uint32_t m1 = max(mx >> 16, mx & 0xffffu);
     m1 = __reduce_max_sync(~0u, m1);
     const float rowMax = __half2float(*reinterpret_cast<const half*>(&m1));
@@ -217,6 +239,22 @@ gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half*
     const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
     mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
   }
+#if LF_QKV_HAD256
+  mx = 0u;
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    const float2 f0 = __half22float2(h2(v[h].x)), f1 = __half22float2(h2(v[h].y));
+    const float2 f2 = __half22float2(h2(v[h].z)), f3 = __half22float2(h2(v[h].w));
+    float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+    qkvWht256Lane8(fv, lane);
+    v[h].x = u2(__floats2half2_rn(fv[0], fv[1]));
+    v[h].y = u2(__floats2half2_rn(fv[2], fv[3]));
+    v[h].z = u2(__floats2half2_rn(fv[4], fv[5]));
+    v[h].w = u2(__floats2half2_rn(fv[6], fv[7]));
+    const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
+    mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+  }
+#endif
   const uint32_t peak = __reduce_max_sync(~0u, max(mx >> 16, mx & 0xffffu));
   const uint16_t p16 = (uint16_t)peak;
   const float amax = __half2float(*reinterpret_cast<const half*>(&p16));
