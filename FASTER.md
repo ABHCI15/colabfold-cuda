@@ -991,6 +991,15 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1005 row chunks of 16 to 31 on Ada's wide pairs | lucl13; review CODEX | OpenDDE, Protenix-2, Mol-1 on Ada when memory is short | Such a chunk takes the 8-bit kernel as the others do, so a repeat gives the same answer. L40S at 1,000 tokens: same bytes and same time with memory to spare (three models). |
 | `--out=/dev/null` | Kieran Didi's #1000; CODEX | AF2, ESMFold2 | No side files are written beside it. |
 | cpp #356 | yoakiyama (HOMIE); test CODEX | Guidance only (off) | Modified residues and SMILES ligands get their pair bounds. Across a ring they are looser than the ring allows, and a SMILES bond is centred on one conformer: fine for a clash floor, not as a tight restraint. |
+| Slab transitions on 12 GB cards | Darle19 (TALLY), by reading | Boltz-2's denoiser on Ampere | The floor is 11 GiB instead of 12, because a 12 GB card reports a little less than 12 GiB. @SLAB@ |
+| No products before the first step | CODEX | ESMFold2, every card | They read a buffer nothing had written, and their results were thrown away. H100: same bytes. |
+| Smaller diffusion conditioning | CODEX | ESMFold2-Fast, every card | Tables nothing reads are not allocated: 90 MiB less at 512 tokens (by count). H100: same bytes, same time. |
+| #1012 `LF_TRIM16_SM89`, off | rdk; fixes CODEX | RoseTTAFold3 `--no-fp8 --approx` on Ada | 16-bit trims in the trunk. L40S trunk, 11 passes: no change at 400 tokens, −3.2% at 1,000; plain `--no-fp8` keeps its bytes. Off until a FoldBench score on Ada. |
+| cpp #357 | CubeJerry (CUBE); limits CODEX | RFdiffusion's oracle | The confidence files are read as a stream. More than 3,072 residues, a short file or a ragged table is refused before memory is taken. |
+| cpp #358 | g-rexceltech; KITE, CODEX | Featuriser, x86 | One AVX2 detector instead of one a header, with the same meaning in every unit. Same bytes. |
+| cpp #359 | andorfc (MAIZE) | Featuriser | A `--template` aimed at a DNA or RNA chain is refused with a message. |
+| cpp #356, second part | yoakiyama (HOMIE) | Protenix guidance only (off) | The second stereo quartet on a double bond with four substituents. |
+| FoldBench runner | KITE, WARP, CODEX | `bench/foldbench` | `run.json` lists every target asked for, so one that failed counts as failed. A retry marks the old score as out of date. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
