@@ -3550,6 +3550,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT = fl90::GateOut{};
         fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
+#if LF_FL_SP_PASSES != 0
+        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                  !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = true;
         if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
@@ -4254,6 +4258,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool q8On = g256 ? g256Q8On : gw90Q8On;
         g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
+#if LF_FL_SP_PASSES != 0
+        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                  !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         // (V at 2^-5 for the 4 x 4 kernel's 16-bit sums: only where runGated8 below, or the bf16 output's flash90, is what reads it)
         const bool gated8 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok) && C % 16 == 0 && Wd % 16 == 0 &&
