@@ -83,12 +83,19 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
   (void)n; (void)np; (void)stream;
 #endif
 }
+#if LF_GRID_QG_PACK
+size_t toutGinP16QStride() { return (size_t)TOUT_GIN_QSTRIDE; }
+#endif
 bool toutGinP16Compiled(bool h16) {
 #if LF_TRIOUT_G8 && LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89
   cudaFuncAttributes a{};
   if (h16) {
+#if LF_GRID_QG_PACK && (!LF_PTRANS8H_SM12 || (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208))
+    return false;
+#else
     return cudaFuncGetAttributes(&a, toutGinP16K<true>) == cudaSuccess && a.ptxVersion == 89 &&
            cudaFuncSetAttribute(toutGinP16K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;
+#endif
   }
   return cudaFuncGetAttributes(&a, toutGinP16K<false>) == cudaSuccess && a.ptxVersion == 89 &&
          cudaFuncSetAttribute(toutGinP16K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;

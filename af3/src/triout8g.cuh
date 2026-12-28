@@ -473,6 +473,7 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutGinP16K(
 #if defined(__CUDA_ARCH__) && LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890 && LF_P8_DEVICE
   if constexpr (H && !LF_P8H_DEVICE) return;
   constexpr int C = 128, NTH = TOG_WARPS * 32, KS = C / 16, KG = C / 32, NQ = 512, WQ = 128, NC = 64, CHUNKS = 8;
+  constexpr int QSTRIDE = f8a::TOUT_GIN_QSTRIDE, GOFF = f8a::TOUT_GIN_GOFF;
   constexpr size_t GSTAGE = (size_t)C * NC * 2;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = reinterpret_cast<half*>(smem);
@@ -773,7 +774,7 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutGinP16K(
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int r = i * 8 + g;
-        if (r < len) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out + (pos + r) * NQ) + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
+        if (r < len) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out + (pos + r) * QSTRIDE) + cc + tig * 16) = *reinterpret_cast<const uint4*>(Ys + yAt8(r, tig * 16));
       }
     } else if (j * NC >= 3 * WQ) {
       const int r_base = lane >> 3, c_out = (lane & 7) * 8;
@@ -792,7 +793,7 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutGinP16K(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int r = i * 4 + r_base;
-        if (r < len) *reinterpret_cast<uint4*>(out + (pos + r) * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
+        if (r < len) *reinterpret_cast<uint4*>(out + (pos + r) * QSTRIDE + GOFF + cc + c_out) = *reinterpret_cast<const uint4*>(Ys + yAt16(r, c_out));
       }
     } else if (j * NC < 2 * WQ) {
 #pragma unroll

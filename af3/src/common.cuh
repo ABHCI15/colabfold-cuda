@@ -2529,6 +2529,9 @@ inline bool bf16Kernels() {
 #ifndef LF_GRID_Q8_SM89
 #define LF_GRID_Q8_SM89 1
 #endif
+#ifndef LF_GRID_QG_PACK
+#define LF_GRID_QG_PACK 0
+#endif
 #if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
 #define LF_GRID_Q8_DEVICE 1
 #else

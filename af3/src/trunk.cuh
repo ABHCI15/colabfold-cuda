@@ -5475,9 +5475,17 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
 #if LF_GT3_TIN8
+#if LF_GRID_QG_PACK
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
+#else
   if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384.", "gt." });
+#endif
+#else
+#if LF_GRID_QG_PACK
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
 #else
   if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
+#endif
 #endif
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
