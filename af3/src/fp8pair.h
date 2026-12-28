@@ -31,7 +31,7 @@ bool triOutG8Compiled();      // (the kernel for this card is in the binary; its
 // pair += (LN_c(prod) Wout) sigmoid(LN(pair) Wg): Wo Wout's 32-column tiles, Wg8 the gating linear's part of triIn8K's e4m3 tiles, tr: triIn8K read the pair transposed
 void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo, const float* lnScale, const float* lnOffset,
                     const __nv_fp8_e4m3* Wg8, float alpha, float* pair, int n, int np, bool tr, int sms, cudaStream_t stream);
-// sm_120/sm_89: fuse outgoing triOutG8K with incoming triIn8K (toutTinG8K, 0 extra VRAM, bit-exact). Off: -DLF_TOUT_TIN_G8=0 or AF3_TOUT_TIN_G8=0
+// sm_120/sm_89: fuse outgoing triOutG8K with incoming triIn8K (toutTinG8K, 0 extra VRAM, bit-exact). Off: -DLF_TOUT_TIN_G8=0
 #ifndef LF_TOUT_TIN_G8
 #define LF_TOUT_TIN_G8 1
 #endif
@@ -42,7 +42,7 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
                      float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
                      const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
                      int n, int np, cudaStream_t stream);
-// sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0 or AF3_TOUT_GIN_P16=0
+// sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0
 #ifndef LF_TOUT_GIN_P16
 #define LF_TOUT_GIN_P16 1
 #endif

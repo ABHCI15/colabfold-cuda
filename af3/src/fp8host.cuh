@@ -138,13 +138,6 @@ struct FuseTinG8 {
   int n = 0, np = 0;
 };
 inline LF_TLS FuseTinG8 FUSE_TIN_G8;
-inline int toutTinG8Mode() {
-  static const int mode = [] {
-    const char* e = getenv("AF3_TOUT_TIN_G8");
-    return e ? atoi(e) : 1;
-  }();
-  return mode;
-}
 inline size_t deviceL2Bytes() {
   static LF_TLS size_t l2 = 0;
   if (!l2) {
@@ -157,9 +150,6 @@ inline size_t deviceL2Bytes() {
   return l2;
 }
 inline bool toutTinG8SizeOk(int n) {
-  const int m = toutTinG8Mode();
-  if (m == 0) return false;
-  if (m >= 2) return true;
   // Fuse once 2x pair exceeds L2 (avoids L2-resident small-L overhead where unfused triIn8K already hits L2)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
@@ -202,17 +192,7 @@ struct FuseGinG8 {
   int n = 0, heads = 0, stride = 0;
 };
 inline LF_TLS FuseGinG8 FUSE_GIN_G8;
-inline int toutGinP16Mode() {
-  static const int mode = [] {
-    const char* e = getenv("AF3_TOUT_GIN_P16");
-    return e ? atoi(e) : 1;
-  }();
-  return mode;
-}
 inline bool toutGinP16SizeOk(int n) {
-  const int m = toutGinP16Mode();
-  if (m == 0) return false;
-  if (m >= 2) return true;
   // Fuse once 2x pair exceeds L2 (below L2 capacity, 2-CTA/SM unfused gridInP16K hits L2 and beats 1-CTA/SM fused)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
