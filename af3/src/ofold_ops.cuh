@@ -20,7 +20,7 @@ namespace ofo {
 #define LF_OFOLD_TRIMULT80 1
 #endif
 #ifndef LF_OFOLD_LIN80
-#define LF_OFOLD_LIN80 0
+#define LF_OFOLD_LIN80 1
 #endif
 #ifndef LF_OFOLD_LIN80_I8
 #define LF_OFOLD_LIN80_I8 0

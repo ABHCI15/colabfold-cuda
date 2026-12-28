@@ -21,7 +21,7 @@
 #include "ofold_net.cuh"
 
 #ifndef LF_OFOLD_PAIRFUSE80_V3
-#define LF_OFOLD_PAIRFUSE80_V3 0
+#define LF_OFOLD_PAIRFUSE80_V3 1
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80_V2
 #define LF_OFOLD_PAIRFUSE80_V2 0

@@ -1,4 +1,4 @@
-// OFold Full CUDA Graph V2 & Zero-Sync Runtime Pipeline (-DLF_OFOLD_GRAPH_V2=0, default OFF).
+// OFold Full CUDA Graph V2 & Zero-Sync Runtime Pipeline (on by default; --define=LF_OFOLD_GRAPH_V2=0 leaves it out).
 //
 // Targets host launch overhead, inter-recycle/inter-sample synchronization bubbles,
 // uncaptured trunk/confidence pairformer regions, and single-threaded host confidence reductions:
@@ -24,7 +24,7 @@
 //        sample's GPU confidence pass.
 //
 // Rules enforced:
-//   - Default OFF (-DLF_OFOLD_GRAPH_V2=0), 0 getenv(), 0 lfExit(1) (job-safe lfFailJob / fallback).
+//   - 0 getenv(), 0 lfExit(1) (job-safe lfFailJob / fallback).
 //   - Zero floating-point atomicAdd: every GPU reduction uses a deterministic fixed tree.
 //   - Strict NaN/Inf propagation through GPU reductions and host pTM/ipTM aggregation.
 //   - Automatically bypassed when !GRAPHS || STAGES || ::prof::on (e.g. --profile / --stages).
@@ -33,7 +33,7 @@
 #pragma once
 
 #ifndef LF_OFOLD_GRAPH_V2
-#define LF_OFOLD_GRAPH_V2 0
+#define LF_OFOLD_GRAPH_V2 1
 #endif
 
 #if LF_OFOLD_GRAPH_V2
