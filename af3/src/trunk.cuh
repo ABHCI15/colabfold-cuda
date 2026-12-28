@@ -67,6 +67,15 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #ifndef LF_CHAI1_PARFAST
 #define LF_CHAI1_PARFAST 0
 #endif
+#ifndef LF_CHAI1_PARFAST_CONF        // the confidence head's pairformer
+#define LF_CHAI1_PARFAST_CONF LF_CHAI1_PARFAST
+#endif
+#ifndef LF_CHAI1_PARFAST_MSA         // the pair updates of the MSA stack
+#define LF_CHAI1_PARFAST_MSA LF_CHAI1_PARFAST
+#endif
+#ifndef LF_CHAI1_PARFAST_FORK        // the single track's logits on their own stream
+#define LF_CHAI1_PARFAST_FORK LF_CHAI1_PARFAST
+#endif
 enum class PairUpdate { TriOut, TriIn, GridRow, GridCol, Transition };
 template <class T>
 void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
@@ -3539,10 +3548,10 @@ void msaBlock(Trunk& t, int k, bool last) {
     LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
     bool didFastMsa = false;
-#if LF_CHAI1_PARFAST
+#if LF_CHAI1_PARFAST_MSA
     if constexpr (std::is_same_v<T, half>) {
       const size_t pairs = (size_t)t.n * t.n;
-      if (!sharded(t) && PAIR16 && t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+      if (M.flag("trunk.dialect.parallelPairformer") && !(t.divide && fp8TriHopper()) && !sharded(t) && PAIR16 && t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) &&
           t.n >= FUSED_WIDE_MIN_TOKENS && (fp8TriHopper() || hopperTriangle16(t.n)) &&
           tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C)) && tri90::smCount() >= 114) {
         float* dst = scratch<float>("par.base", pairs * t.C / 2);
@@ -4675,7 +4684,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         plBytes <= cardBytes() / 16)
       return true;
 #endif
-#if LF_CHAI1_PARFAST
+#if LF_CHAI1_PARFAST_FORK
     if (stForkLong && std::is_same_v<T, half> && M.flag("trunk.dialect.parallelPairformer") &&
         !extraBias && !TIGHT_STACK && ccMajor() >= 8 && n <= 4096 &&
         M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
@@ -4741,7 +4750,7 @@ inline bool ada384On(int C) {
   (void)C; return false;
 #endif
 }
-#if LF_CHAI1_PARFAST
+#if LF_CHAI1_PARFAST_CONF
 template <class T>
 int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask, const float* seqMask,
                                int n, int C, int Cs, int blocks, const std::string& blockPrefix,
@@ -4749,7 +4758,7 @@ int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask
   int k = 0;
   if constexpr (std::is_same_v<T, half>) {
     const size_t pairs = (size_t)n * n;
-    if (blocks >= 2 && M.flag("trunk.dialect.parallelPairformer") && !isSharded && PAIR16 &&
+    if (blocks >= 2 && M.flag("trunk.dialect.parallelPairformer") && !(divide && fp8TriHopper()) && !isSharded && PAIR16 &&
         C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, C) && n >= FUSED_WIDE_MIN_TOKENS &&
         (fp8TriHopper() || hopperTriangle16(n)) && tri90::use(n) && fitsSmem(wideTriFitsSmem(C))) {
       float* src = pair;
