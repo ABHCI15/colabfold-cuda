@@ -262,7 +262,9 @@ lnQuantPlaneMx8K(const float* __restrict__ pairRaw, uint8_t* __restrict__ x8, ui
     const float y0 = fmaf(v0[kb] * inv, s2.x, o2.x);
     const float y1 = fmaf(v1[kb] * inv, s2.y, o2.y);
     // KITE LAW: elementwise !isfinite strictly BEFORE fmaxf reduction (live mask `real`)
-    const bool bad = real && !(isfinite(y0) && isfinite(y1));
+    // A finite centered row can overflow the sum of squares. rsqrtf(+Inf)
+    // then returns zero and the affine outputs can all look finite.
+    const bool bad = real && !(isfinite(var) && isfinite(y0) && isfinite(y1));
     if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
     float m = fmaxf(fabsf(y0), fabsf(y1));
     m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
@@ -645,7 +647,9 @@ mx8TriIn1P256K(const float* __restrict__ pairRaw, const float* __restrict__ mask
       const float y0 = fmaf(v0[kb] * inv, sc0[kb], of0[kb]);
       const float y1 = fmaf(v1[kb] * inv, sc1[kb], of1[kb]);
       // KITE law: elementwise !isfinite strictly BEFORE fmaxf reduction (live mask `real`)
-      const bool bad = real && !(isfinite(y0) && isfinite(y1));
+      // A finite centered row can overflow the sum of squares. rsqrtf(+Inf)
+      // then returns zero and the affine outputs can all look finite.
+      const bool bad = real && !(isfinite(var) && isfinite(y0) && isfinite(y1));
       if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
       float m = fmaxf(fabsf(y0), fabsf(y1));
       m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
