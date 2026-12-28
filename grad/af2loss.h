@@ -15,6 +15,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -248,7 +249,7 @@ struct ClashSpatialGrid {
       }
       for (size_t c = 0; c < nCells; ++c) cellOffset[c + 1] += cellOffset[c];
       cellAtoms.resize(n);
-      std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (ptrdiff_t)nCells);
+      std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (std::ptrdiff_t)nCells);
       for (size_t i = 0; i < n; ++i) cellAtoms[cursor[atomCid[i]]++] = atoms[i];
       return;
     }
@@ -288,7 +289,7 @@ struct ClashSpatialGrid {
     cellOffset.assign(nCells + 1, 0);
     for (size_t c = 0; c < nCells; ++c) cellOffset[c + 1] = cellOffset[c] + counts[c];
     cellAtoms.resize(n);
-    std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (ptrdiff_t)nCells);
+    std::vector<uint32_t> cursor(cellOffset.begin(), cellOffset.begin() + (std::ptrdiff_t)nCells);
     for (size_t i = 0; i < n; ++i) cellAtoms[cursor[atomCid[i]]++] = atoms[i];
   }
 

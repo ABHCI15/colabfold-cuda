@@ -54,9 +54,12 @@ __device__ __forceinline__ void mbarWait(uint64_t* m, uint32_t parity) {
 }
 __global__ void probeK(int* out) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  *out = 1;
+  __shared__ uint32_t s[4];
+  s[threadIdx.x & 3] = threadIdx.x;
+  __syncthreads();
+  if (out) *out = (int)s[(threadIdx.x + 1) & 3];
 #else
-  *out = 0;
+  (void)out;
 #endif
 }
 }  // namespace tc5
@@ -144,19 +147,15 @@ bool check() {
 }
 
 int main() {
-  int dev = 0, major = 0, on = 0;
+  int dev = 0, major = 0;
   CK(cudaGetDevice(&dev));
   CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  if (major == 10) {
-    int* d = nullptr;
-    CK(cudaMalloc(&d, sizeof(int)));
-    CK(cudaMemset(d, 0, sizeof(int)));
-    tc5::probeK<<<1, 1>>>(d);
-    CK(cudaGetLastError());
-    CK(cudaMemcpy(&on, d, sizeof(int), cudaMemcpyDeviceToHost));
-    CK(cudaFree(d));
-  }
+  cudaFuncAttributes fa{};
+  const bool on = major == 10 &&
+                  cudaFuncGetAttributes(&fa, tc5::probeK) == cudaSuccess &&
+                  fa.binaryVersion >= 100 && fa.sharedSizeBytes > 0;
   if (!on) {
+    cudaGetLastError();
     printf("SKIP: tcgen05 requires sm_100a (device cc major=%d)\n", major);
     return 0;
   }
