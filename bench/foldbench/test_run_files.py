@@ -110,6 +110,40 @@ class RunFiles(unittest.TestCase):
         submit("T1\n", 1)
         self.assertEqual(marker.read_text(), "")
 
+    def test_resume_keeps_the_identity_of_completed_folds(self):
+        folder = self.root / "folds"
+        pred = folder / "pred/T1"
+        pred.mkdir(parents=True)
+        (pred / "T1.cif").write_text("seed 42")
+        marker = folder / "eval/lookup.txt"
+        marker.parent.mkdir()
+        marker.write_text("ready")
+        meta = folder / "run.json"
+        before = {"model": "x", "seeds": "42", "extra": [], "targets": ["T1"],
+                  "gpu": "original GPU", "commit": "original commit"}
+        meta.write_text(json.dumps(before))
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
+        subset = self.root / "subset.txt"
+        args = [f"--data={self.root}", f"--run={folder}", f"--subset={subset}"]
+        for target, flags, field in [
+                ("T1", ["--model=x", "--seeds=42"], None),
+                ("T1", ["--model=x", "--seeds=66"], "seeds"),
+                ("T2", ["--model=y", "--seeds=42"], "model"),
+                ("T2", ["--model=x", "--seeds=42", "--", "--fp8"], "extra")]:
+            with self.subTest(target=target, flags=flags):
+                subset.write_text(target + "\n")
+                with mock.patch.object(run, "_sh", return_value="new host"), \
+                     mock.patch.object(run.subprocess, "run") as fold, \
+                     mock.patch("sys.stdout", new=io.StringIO()), self.assertRaises(SystemExit) as stop:
+                    run.main(args + flags)
+                if field:
+                    self.assertIn(f"different {field}", str(stop.exception))
+                else:
+                    self.assertEqual(stop.exception.code, 0)
+                fold.assert_not_called()
+                self.assertEqual(json.loads(meta.read_text()), before)
+                self.assertEqual(marker.read_text(), "ready")
+
     def test_cleanup_treats_the_target_as_literal_but_expands_sample_patterns(self):
         selected = self.root / "T[1]_sample0.cif"
         other = self.root / "T1_sample0.cif"

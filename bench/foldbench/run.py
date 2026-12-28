@@ -111,18 +111,25 @@ def main(argv=None):
         out = os.path.join(args.run, "pred", t, f"{t}.cif")
         return has_output(out) and (t not in status or str(status[t]["exit"]) == "0")
 
+    # score.py uses run.json to identify single-sample outputs that have no ranking table.
+    changed = [k for k in ("model", "seeds", "extra") if k in old and old[k] != run_meta[k]]
+    if changed and any(folded_ok(t) for t in run_meta["targets"]):
+        sys.exit(f"{args.run} already contains folds with different {', '.join(changed)}. Use another --run folder.")
+
     # A previous score may cover a smaller list or an earlier attempt.
     # Mark it pending before exposing any new requests or changing a fold.
     ev = os.path.join(args.run, "eval")
     # The pool and kit reject an empty marker. Keep run.py standalone.
-    if os.path.isdir(ev) and (old.get("targets") != run_meta["targets"] or any(not folded_ok(t) for t in targets)):
+    update = old.get("targets") != run_meta["targets"] or any(not folded_ok(t) for t in targets)
+    if update and os.path.isdir(ev):
         lookup = os.path.join(ev, "lookup.txt")
         with open(lookup + ".part", "w"):
             pass
         os.replace(lookup + ".part", lookup)
-    with open(run_json + ".part", "w", encoding="utf-8") as f:
-        json.dump(run_meta, f, indent=1)
-    os.replace(run_json + ".part", run_json)
+    if update:      # A no-op must keep the commit and GPU that produced these folds.
+        with open(run_json + ".part", "w", encoding="utf-8") as f:
+            json.dump(run_meta, f, indent=1)
+        os.replace(run_json + ".part", run_json)
 
     def record(pdb_id, code, seconds):
         status[pdb_id] = {"pdb_id": pdb_id, "exit": code, "seconds": seconds, "tokens": tokens[pdb_id]}
