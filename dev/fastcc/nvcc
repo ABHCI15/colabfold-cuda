@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """nvcc with an object cache, put before the real one on PATH (setup.sh). Only `-c x.cu -o y.o` is cached; every other call
-goes straight through. Key: compiler versions, every argument (the tree's own path taken out, a -D the source never names left out), and the raw text of every file
+goes straight through. Key: compiler versions, arguments (normalizing the tree path and skipping unused -DLF_ switches), and the raw text of every file
 the source can reach by #include, whatever #if it stands under. An #include through a macro turns the cache off for that file."""
 import hashlib, os, re, shutil, subprocess, sys
 real = os.environ['FASTCC_REAL']; cache = os.environ['FASTCC_DIR']; argv = sys.argv[1:]
 def through(): os.execv(real, [real] + argv)
 if '-c' not in argv or '-o' not in argv or argv.count('-o') != 1: through()
+# The include walk cannot see files found through the compiler environment.
+# Even an empty search-path element can name the working directory.
+if any(k in os.environ for k in ('CPATH', 'CPLUS_INCLUDE_PATH', 'C_INCLUDE_PATH')): through()
 o = argv.index('-o'); out = argv[o + 1]; args = argv[:o] + argv[o + 2:]
 srcs = [a for a in args if a.endswith('.cu')]
 if len(srcs) != 1: through()
@@ -16,11 +19,24 @@ if root == '/': through()
 dirs = [os.path.realpath(a[2:]) for a in args if a.startswith('-I') and len(a) > 2]
 if '-I' in args or any(a.startswith(('-include', '-isystem', '-optf', '--options-file')) for a in args): through()
 seen = {}; todo = [src]
+filter_lf = any(a.startswith('-DLF_') for a in args)
+lf_names = set()
+if filter_lf:
+    for a in args:
+        if '##' in a or '%:%:' in a:
+            filter_lf = False
+            break
+        lf_names.update(re.findall(rb'\bLF_\w+\b', a.partition('=')[2].encode()))
 while todo:
     f = todo.pop()
     if f in seen: continue
     text = open(f, 'rb').read(); seen[f] = hashlib.sha256(text).hexdigest()
     joined = re.sub(rb'\\\r?\n', b'', text)
+    if filter_lf:
+        if b'##' in joined or b'%:%:' in joined:   # a macro can assemble a name absent from the text
+            filter_lf = False
+        else:
+            lf_names.update(re.findall(rb'\bLF_\w+\b', joined))
     for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
         q = re.match(rb'(["<])([^">]+)[">]', m[1])
         if not q: through()
@@ -29,10 +45,13 @@ while todo:
             p = os.path.realpath(os.path.join(d, name))
             if os.path.isfile(p): todo.append(p)
 rel = lambda p: os.path.relpath(p, root) if p.startswith(root + '/') else p
-# (-DNAME[=VALUE] counts only where a reachable file has the word NAME: elsewhere it cannot change the object. Host flags stay)
-texts = [open(f, 'rb').read() for f in seen] if any(a.startswith('-D') for a in args) else []
-def counts(a): m = re.match(r'-D([A-Za-z_]\w*)(=|$)', a); return not m or any(re.search(rb'\b' + m[1].encode() + rb'\b', t) for t in texts)
-h = hashlib.sha256()
+# Only the tree's own LF_ switches can be elided. System headers can use
+# other names (e.g. NDEBUG). Keep -U, split arguments and unfamiliar forms.
+def counts(a):
+    m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
+    return not m or m[1].encode() in lf_names
+# Old entries for builds with and without a discarded -D may share one key.
+h = hashlib.sha256(b'fastcc-v2\0')
 for c in ([real, '--version'], ['g++', '--version']): h.update(subprocess.run(c, capture_output=True).stdout)
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
