@@ -4252,9 +4252,11 @@ inline bool tokw8Shape(int n, int heads, int nblocks) {
   return LF_TOKW8 && tokw8::MODEL_ON && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() && DIFF_BIAS_E8_ROWS5 && !ADA_RAW &&
          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !M.flag("trunk.dialect.structuralTokens") && mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
          heads == 16 && nblocks == 24 && (int)M.meta("diffusion.transformer.channels") == 768 &&
-         (int)M.meta("diffusion.transformer.dimension") == 48 && tk90::use(n, 5) && tokw8::takesTokens(n, tri90::smCount());
+         (int)M.meta("diffusion.transformer.dimension") == 48 && tk90::use(n, 5) && tokw8::takesTokens(n, tri90::smCount()) &&
+         cardBytes() >= (size_t)32e9;      // (by the card or --memory, never by what is free: a served job folds as a lone one does)
 #endif
 }
+inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd);
 // the byte code of every block's f16 bias, made once a fold. (tok90 reads the f16 plane itself where this is not made)
 inline void encodeBiasW8(TransformerCache& tc, int n) {
   tc.biasW8.clear(); tc.strideW8 = 0;
@@ -4264,7 +4266,7 @@ inline void encodeBiasW8(TransformerCache& tc, int n) {
   size_t held = 0;
   for (auto& [k, v] : SCRATCH) if (!k.compare(0, 6, "dt.w8.")) held += v.second;
   const size_t need = (size_t)24 * 16 * n * stride8;
-  if (!lever("diff.biasW8", (need > held ? need - held : 0) + (size_t)n * 1024 * 1024)) { if (held) releaseScratch({ "dt.w8." }); return; }
+  (void)lever("diff.biasW8", (need > held ? need - held : 0) + (size_t)n * 1024 * 1024);      // (makes the room; 0.8 GB at 1,408 tokens)
   Bias8Pack24 bp{};
   tc.biasW8.assign(24, nullptr);
   for (int b = 0; b < 24; ++b) {
@@ -4272,6 +4274,11 @@ inline void encodeBiasW8(TransformerCache& tc, int n) {
     bp.in[b] = tc.biasHalf[b]; bp.out[b] = tc.biasW8[b];
   }
   tc.strideW8 = stride8;
+  // (the rotated weights too, before a step can be captured: a graph would make their source after they were read)
+  const int ps = (int)M.meta("diffusion.transformer.blocksPerSuperBlock");
+  if (LF_TOKW8_HAD && !capturingNow())
+    for (int b = 0; b < 24; ++b)
+      qkvgWeightHad("diffusion.transformer.superBlocks." + std::to_string(b / ps) + ".blocks." + std::to_string(b % ps), 768, 768);
   fl90::PV_HACC_USED = true;
   encodeBiasW8K<<<dim3((unsigned)(4 * n), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfDev());
 #endif

@@ -846,6 +846,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | Multi-GPU room checks | CODEX, from AKSHAY's and KITE's reports | several GPUs | Runs that cannot be split (Chai-1, OpenDDE, a served job, Mol-1's pair mixer) are refused before anything is allocated; the confidence head and a deep alignment ask for the room they use. |
 | #820 | rdk | RTX 40, L40S | #791's 8-bit form asks for CUDA 12.8, which its instruction needs. |
 | Atom tables | CODEX | every card but Hopper, `--approx` | Eight arrays an atom block that no kernel read are not built any more. |
+| `LF_TOKW8`, `LF_TOKW8_QKV`, `LF_TOKW8_HAD` | WARP (9c4de55c: #1044, #863h, #815, #790, #1062); BIO-RAT, KITE (parts of its projection); review CODEX | Hopper of 128 SMs or more, `--fp8 --approx`, 577 to 1,408 tokens, five samples: OpenBind-0, Protenix-2, Mol-1 (OpenDDE's tokens are structural: not reached) | The denoiser's token attention with every operand in bytes, written by one projection. Denoiser -7 to -9% at 600 to 1,000 tokens, -9 to -12% from 1,200. The choice goes by the card's size (32 GB or `--memory`), never by free memory. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
