@@ -14,6 +14,9 @@ namespace fl90 {
 #ifndef LF_FLASH90_GATED_LUT
 #define LF_FLASH90_GATED_LUT 1
 #endif
+#ifndef LF_FL16_PAIR8_LUT
+#define LF_FL16_PAIR8_LUT 0
+#endif
 
 template <bool IS_P8, bool APPROX, bool GATED>
 struct Fl16SmemCfg {
@@ -28,9 +31,16 @@ struct Fl16SmemCfg {
   static constexpr int O_Q = O_ONES + 2048;
   static constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
   static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
-  static constexpr int O_GLUT = (TOTAL_B + 15) & ~15;
+  // The transposed SW64 B operand of m64n40k16 holds 32 V columns, then
+  // 8 columns of 1/outSc at O_ONES. The latter use 16 rows of 64 bytes.
+  // Every K step advances V but reduces the leading offset by the same
+  // amount. Its denominator always starts at O_ONES, including paired KV.
+  static constexpr bool IN_ONES = IS_P8 && (LF_FL16_PAIR8_LUT != 0);
+  static constexpr int O_GLUT = IN_ONES ? O_ONES + 1024 : ((TOTAL_B + 15) & ~15);
   static constexpr bool HAS_GATE_LUT = (LF_FLASH90_GATED_LUT != 0) && GATED && APPROX && (LF_Q16_BYTES != 0) && (O_GLUT + 1024 <= 232448);
-  static constexpr size_t SMEM_B = (size_t)(HAS_GATE_LUT ? (O_GLUT + 1024) : TOTAL_B);
+  static constexpr bool SHARE_ONES = IN_ONES && HAS_GATE_LUT;
+  static_assert(!SHARE_ONES || (D == 32 && BK == 64 && O_GLUT + 1024 == O_Q), "4x4 pair gate storage");
+  static constexpr size_t SMEM_B = (size_t)((HAS_GATE_LUT && !IN_ONES) ? (O_GLUT + 1024) : TOTAL_B);
 };
 
 // X85/X120: 16-bit R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=2, QSLOTS=1, 198,704 B SMEM).
@@ -72,7 +82,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   const uint32_t onesH2 = asU32(__float2half2_rn(1.f / p.outSc));
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
+  if (tid < (Sm::SHARE_ONES ? 256 : 512)) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
   if constexpr (HAS_GATE_LUT) {
     if (p.qBytes && tid < 256) {
       uint32_t h2;
