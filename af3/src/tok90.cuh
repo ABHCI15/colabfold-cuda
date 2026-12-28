@@ -266,6 +266,35 @@ FL90_DEVI void tokCheckApproxOvf(__half2 peaks, float l0, float l1, int i0, int 
     if ((bad0 || bad1) && pvOvf) atomicExch(pvOvf, 1u);
   }
 }
+template <int KEYS, bool APPROX, class SArr>
+FL90_DEVI void tokRowMax(const SArr& S, __half2& x0, __half2& x1) {
+  if constexpr (KEYS == 64) {
+    const __half2 a0 = tokMax2<APPROX>(asH2(S[0]),  asH2(S[2])),  b0 = tokMax2<APPROX>(asH2(S[4]),  asH2(S[6]));
+    const __half2 c0 = tokMax2<APPROX>(asH2(S[8]),  asH2(S[10])), d0 = tokMax2<APPROX>(asH2(S[12]), asH2(S[14]));
+    x0 = tokMax2<APPROX>(tokMax2<APPROX>(a0, b0), tokMax2<APPROX>(c0, d0));
+    const __half2 a1 = tokMax2<APPROX>(asH2(S[1]),  asH2(S[3])),  b1 = tokMax2<APPROX>(asH2(S[5]),  asH2(S[7]));
+    const __half2 c1 = tokMax2<APPROX>(asH2(S[9]),  asH2(S[11])), d1 = tokMax2<APPROX>(asH2(S[13]), asH2(S[15]));
+    x1 = tokMax2<APPROX>(tokMax2<APPROX>(a1, b1), tokMax2<APPROX>(c1, d1));
+  } else if constexpr (KEYS == 48) {
+    const __half2 a0 = tokMax2<APPROX>(asH2(S[0]), asH2(S[2])), b0 = tokMax2<APPROX>(asH2(S[4]), asH2(S[6]));
+    const __half2 c0 = tokMax2<APPROX>(asH2(S[8]), asH2(S[10]));
+    x0 = tokMax2<APPROX>(tokMax2<APPROX>(a0, b0), c0);
+    const __half2 a1 = tokMax2<APPROX>(asH2(S[1]), asH2(S[3])), b1 = tokMax2<APPROX>(asH2(S[5]), asH2(S[7]));
+    const __half2 c1 = tokMax2<APPROX>(asH2(S[9]), asH2(S[11]));
+    x1 = tokMax2<APPROX>(tokMax2<APPROX>(a1, b1), c1);
+  } else if constexpr (KEYS == 32) {
+    x0 = tokMax2<APPROX>(tokMax2<APPROX>(asH2(S[0]), asH2(S[2])), tokMax2<APPROX>(asH2(S[4]), asH2(S[6])));
+    x1 = tokMax2<APPROX>(tokMax2<APPROX>(asH2(S[1]), asH2(S[3])), tokMax2<APPROX>(asH2(S[5]), asH2(S[7])));
+  } else {
+    x0 = asH2(S[0]);
+    x1 = asH2(S[1]);
+#pragma unroll
+    for (int nb = 1; nb < KEYS / 8; ++nb) {
+      x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb]));
+      x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1]));
+    }
+  }
+}
 FL90_DEVI void mmaO_H(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
@@ -701,9 +730,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     auto softmaxAndScale = [&](auto& S, int t) {
       constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
       fenceR(S);
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      __half2 x0, x1;
+      tokRowMax<keys, false>(S, x0, x1);
       bool fullStep = true;
       if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
       if (fullStep) {
@@ -1031,9 +1059,8 @@ __global__ void __launch_bounds__(160, MB) tok90Single1K(const __grid_constant__
   auto softmaxAndScale = [&](auto& S, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, false>(S, x0, x1);
     __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
     if (t == 0 || __any_sync(~0u, __hgt2_mask(both, asH2(threshold)))) {
       both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
@@ -1410,9 +1437,8 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   auto softmaxAndScale = [&](auto& S, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
     const uint32_t over = APPROX ? __hgtu2_mask(both, asH2(threshold)) : __hgt2_mask(both, asH2(threshold));
     if (t == 0 || __any_sync(~0u, over)) {
@@ -1750,9 +1776,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   auto softmaxAndScale = [&](auto& S, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
     const uint32_t over = APPROX ? __hgtu2_mask(both, asH2(threshold)) : __hgt2_mask(both, asH2(threshold));
     if (t == 0 || __any_sync(~0u, over)) {
@@ -2241,9 +2266,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ P
   };
   auto softmaxAndScale = [&](uint32_t (&S)[16], int t) __attribute__((always_inline)) {
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<64, APPROX>(S, x0, x1);
     __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
     if (t == 0 || __any_sync(~0u, APPROX ? __hgtu2_mask(both, asH2(threshold)) : __hgt2_mask(both, asH2(threshold)))) {
       both = tokMax2<APPROX>(both, __shfl_xor_sync(~0u, both, 1));
@@ -2604,9 +2628,8 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr int FIRST_M = decltype(firstTag)::value;
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
@@ -2967,9 +2990,8 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr int FIRST_M = decltype(firstTag)::value;
     fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
@@ -3683,9 +3705,8 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
     auto pvFromS = [&](auto& S, uint32_t sD, auto keysTag, auto firstTag) {
       constexpr int keys = decltype(keysTag)::value;
       constexpr int FIRST_M = decltype(firstTag)::value;
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); } else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); } }
+      __half2 x0, x1;
+      tokRowMax<keys, APPROX>(S, x0, x1);
       if constexpr (PEAKS) {
         tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
       } else {
@@ -4075,9 +4096,8 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
     auto pvFromS = [&](auto& S, uint32_t sD, auto keysTag, auto firstTag) {
       constexpr int keys = decltype(keysTag)::value;
       constexpr int FIRST_M = decltype(firstTag)::value;
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); } else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); } }
+      __half2 x0, x1;
+      tokRowMax<keys, APPROX>(S, x0, x1);
       tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
       const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
       const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -4525,9 +4545,8 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     auto pvFromS = [&](auto& S, uint32_t sD, auto keysTag, auto firstTag) __attribute__((always_inline)) {
       constexpr int keys = decltype(keysTag)::value;
       constexpr int FIRST_M = decltype(firstTag)::value;
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); } else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); } }
+      __half2 x0, x1;
+      tokRowMax<keys, APPROX>(S, x0, x1);
       tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
       const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
       const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -4960,9 +4979,8 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       mmaS_SS(S, dq0, dk0); mmaS_SS(S, dq1, dk1); mmaS_SS(S, dq2, dk2);
     }
     wgCommit(); wgWait0(); fenceR(S);
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); } else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); } }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -5307,9 +5325,8 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
   auto pvFromS = [&](auto& S, uint32_t sD, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); } else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); } }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -5663,9 +5680,8 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
   };
   auto doSoftPV = [&](uint32_t v128Lo, int vSlot, uint32_t vPh, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, thresh, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -6040,9 +6056,8 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
   };
   auto doSoftPV = [&](uint32_t v128Lo, int vSlot, uint32_t vPh, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, thresh, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -6392,9 +6407,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
                       int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
     constexpr bool WAIT_V = decltype(waitVTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -6771,9 +6785,8 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
         else if (nb * 8 + 1 >= remLast) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
       }
     }
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, APPROX>(S, x0, x1);
     tokUpdatePeaks<PV_HACC, FIRST_M, APPROX, MAT_L>(x0, x1, peaks, threshold, bFold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t bf0 = asU32(__low2half2(asH2(bFold))), bf1 = asU32(__high2half2(asH2(bFold)));
@@ -7193,9 +7206,8 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
         else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq1, dk1);     mmaS_SS(S, dq2, dk2); }
       }
       wgCommit(); wgWait0(); fenceR(S);
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+      __half2 x0, x1;
+      tokRowMax<keys, true>(S, x0, x1);
       if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
@@ -7507,9 +7519,8 @@ __global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK
   };
   auto runPV8 = [&](uint32_t vSD, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, true>(S, x0, x1);
     if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
@@ -7857,9 +7868,8 @@ __global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const 
   };
   auto runPV8 = [&](uint32_t vSD, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, true>(S, x0, x1);
     if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
@@ -8221,9 +8231,8 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
                        auto keysTag, auto firstTag, auto waitVTag, int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
     constexpr bool WAIT_V = decltype(waitVTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, true>(S, x0, x1);
     if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
@@ -8636,9 +8645,8 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
                        auto keysTag, auto firstTag, auto waitVTag, int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
     constexpr bool WAIT_V = decltype(waitVTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, true>(S, x0, x1);
     if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
@@ -8924,9 +8932,8 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
 
   auto doSoftPV8 = [&](uint32_t st, auto& S, uint32_t (&p8)[8], auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
-    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    __half2 x0, x1;
+    tokRowMax<keys, true>(S, x0, x1);
     if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));

@@ -88,9 +88,8 @@ template <int KEYS, int FIRST_M>
 FL90_DEVI void softmaxPV(uint32_t* S, Acc& acc,
                                 __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                                 uint32_t v64Lo, int i0, int i1, int n) {
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < KEYS / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+  __half2 x0, x1;
+  tokRowMax<KEYS, true>(S, x0, x1);
   if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
