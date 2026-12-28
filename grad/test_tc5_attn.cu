@@ -6,6 +6,7 @@
 //   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_attn.cu -o test-tc5-attn -lcublas -lcublasLt -lcurand && ./test-tc5-attn
 #include "ops.cuh"
 #include <curand.h>
+#include <algorithm>
 using namespace grad;
 static uint16_t toBf(float x) { uint32_t u; memcpy(&u, &x, 4); return (uint16_t)(u >> 16); }   // (truncated: any bf16 input)
 static float fromBf(uint16_t x) { uint32_t u = (uint32_t)x << 16; float f; memcpy(&f, &u, 4); return f; }
@@ -59,6 +60,7 @@ int main() {
       for (size_t r = 0; r < x.size() / stride; ++r)
         for (size_t j = 0; j < w; ++j) {
           const size_t i = r * stride + off + j;
+          if (!std::isfinite(bfv(x[i])) || !std::isfinite(bfv(y[i]))) return (double)INFINITY;
           e = std::max(e, (double)std::fabs(bfv(x[i]) - bfv(y[i]))); mx = std::max(mx, (double)std::fabs(bfv(x[i])));
         }
       return e / std::max(mx, 1e-30);
@@ -70,7 +72,8 @@ int main() {
     const size_t half = A.lse.size() / 2;
     for (size_t i = 0; i < half; ++i) {
       const float x = A.lse[i] + A.lse[half + i], y = B.lse[i] + B.lse[half + i];
-      if (std::isinf(x) || std::isinf(y)) { if (x != y) el = INFINITY; continue; }
+      // These random inputs are finite, including keyMask=0 (a finite penalty).
+      if (!std::isfinite(x) || !std::isfinite(y)) { el = INFINITY; break; }
       el = std::max(el, (double)std::fabs(x - y));
     }
     // (bf16 outputs: the two forms round P to bf16 alike, and sum in a different order - a few bf16 ulps of the max)
@@ -84,7 +87,7 @@ int main() {
   // Unshifted lazy softmax amplifies P up to 2^8 = 256 and overflows FP32 O to +Inf; with
   // shifted reference mx = peak + LAZY, P <= 1 always and outputs stay finite like gridFwdBf.
   {
-    const int n = 128, H = 4, D = 32, HD = H * D, P = 4 * HD;
+    const int n = 256, H = 4, D = 32, HD = H * D, P = 4 * HD;
     const size_t nn = (size_t)n * n;
     std::vector<uint16_t> hq(nn * P, toBf(0.f));
     for (size_t r = 0; r < nn; ++r)
@@ -97,11 +100,23 @@ int main() {
     std::vector<float> hnb((size_t)H * nn, 0.f);
     for (int h = 0; h < H; ++h)
       for (int q = 0; q < n; ++q)
-        for (int k = 64; k < n; ++k) hnb[((size_t)h * n + q) * n + k] = 4.8f;  // ~+6.9 in base 2 (< LAZY=8)
+        for (int k = 0; k < n; ++k) {
+          float x = k < 64 ? 0.f : 4.8f;           // ~+6.9 in base 2 (< LAZY=8)
+          if (q == 1) x = -INFINITY;                // no finite key
+          if (q == 2) x = k < 64 ? -INFINITY : 0.f; // first finite key on the second tile
+          if (q == 3) x = k < 64 ? 0.f : 8.f;       // force a second rescale
+          hnb[((size_t)h * n + q) * n + k] = x;
+        }
     float* nb; GK(cudaMalloc(&nb, hnb.size() * 4)); GK(cudaMemcpy(nb, hnb.data(), hnb.size() * 4, cudaMemcpyHostToDevice));
     Sdpa a; a.B = n; a.H = H; a.Q = n; a.K = n; a.D = D; a.scale = 1 / sqrtf((float)D);
     a.bias[0] = Bias{nb, 0, (long long)nn, n, nullptr};
-    auto runO = [&](bool tc) {
+    // All-zero key masks still add a finite penalty. Use the last batch as a control.
+    std::vector<float> hm(nn, 1.f);
+    std::fill(hm.end() - n, hm.end(), 0.f);
+    float* m; GK(cudaMalloc(&m, nn * 4)); GK(cudaMemcpy(m, hm.data(), nn * 4, cudaMemcpyHostToDevice));
+    a.keyMask = m;
+    const size_t N = nn * H;
+    auto runO = [&](bool tc, std::vector<float>& hl) {
       uint16_t *qkvg, *o, *og; float* lse;
       GK(cudaMalloc(&qkvg, nn * P * 2)); GK(cudaMalloc(&o, nn * HD * 2)); GK(cudaMalloc(&og, nn * HD * 2));
       GK(cudaMalloc(&lse, 2 * nn * H * 4));
@@ -112,14 +127,19 @@ int main() {
       GK(cudaDeviceSynchronize());
       std::vector<uint16_t> ho(nn * HD);
       GK(cudaMemcpy(ho.data(), o, nn * HD * 2, cudaMemcpyDeviceToHost));
+      GK(cudaMemcpy(hl.data(), lse, 2 * N * 4, cudaMemcpyDeviceToHost));
       GK(cudaFree(qkvg)); GK(cudaFree(o)); GK(cudaFree(og)); GK(cudaFree(lse));
       return ho;
     };
-    const auto A = runO(false), B = runO(true);
+    std::vector<float> la(2 * N), lb(2 * N);
+    const auto A = runO(false, la), B = runO(true, lb);
     int badA = 0, badB = 0;
+    bool rows = true;
     double err = 0, mx = 0;
     for (size_t i = 0; i < A.size(); ++i) {
       const float fa = fromBf(A[i]), fb = fromBf(B[i]);
+      if ((i / HD) % n == 1) rows &= fa == 0.f && fb == 0.f;
+      else rows &= std::fabs(fb / 1e36f - 1.f) < 2e-2f;
       if (!std::isfinite(fa)) ++badA;
       if (!std::isfinite(fb)) ++badB;
       if (std::isfinite(fa) && std::isfinite(fb)) {
@@ -128,10 +148,26 @@ int main() {
       }
     }
     const double rel = err / std::max(mx, 1e-30);
-    const bool ok = (badA == 0 && badB == 0 && rel < 2e-2);
-    printf("n %4d bigV 1e36 (+7 log2 jump): badA %d badB %d rel %.2e  %s\n", n, badA, badB, rel, ok ? "PASS" : "FAIL");
+    // A declined TMA launch silently falls back to gridFwdBf. The first component alone
+    // distinguishes it from a shifted kernel, even when both produce the right sum.
+    const float shifted = 2.f * a.scale + 8.f * std::log(2.f);
+    const bool path = std::fabs(lb[0] - shifted) < 1e-4f &&
+                      std::fabs(lb[2] - shifted) < 1e-4f &&
+                      std::fabs(lb[3] - (shifted + 8.f)) < 1e-4f;
+    for (size_t i = 0; i < N; ++i) {
+      if (i % n == 1) {
+        rows &= la[i] == -INFINITY && lb[i] == -INFINITY && la[N + i] == 0.f && lb[N + i] == 0.f;
+      } else {
+        rows &= std::fabs((la[i] + la[N + i]) - (lb[i] + lb[N + i])) < 1e-3f;
+      }
+    }
+    const size_t masked = (size_t)(n - 1) * H * n;
+    rows &= lb[masked] < -1e8f && std::fabs(lb[N + masked] - std::log((float)n)) < 1e-4f;
+    const bool ok = badA == 0 && badB == 0 && rel < 2e-2 && path && rows;
+    printf("n %4d bigV 1e36 (+7 log2 jump): badA %d badB %d rel %.2e shifted %d rows %d  %s\n",
+           n, badA, badB, rel, (int)path, (int)rows, ok ? "PASS" : "FAIL");
     fails += !ok;
-    GK(cudaFree(nb));
+    GK(cudaFree(m)); GK(cudaFree(nb));
   }
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;
