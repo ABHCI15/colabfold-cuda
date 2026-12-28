@@ -28,6 +28,9 @@
 #ifndef LF_GRID_IN_P12_ADA_EXT_SMS
 #define LF_GRID_IN_P12_ADA_EXT_SMS 140   // gate bias in either form, and H16 above 448
 #endif
+#ifndef LF_GRID_IN_P12_ADA_QB_SMS
+#define LF_GRID_IN_P12_ADA_QB_SMS 128    // gate bias in runGatedQ8 (all n) and runGatedQ8H (n <= 448)
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
@@ -561,7 +564,7 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
                        const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs,
                        const float* qb = nullptr) {
   if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
-  if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_EXT_SMS || ((uintptr_t)qb & 7))) return false;
+  if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_QB_SMS || ((uintptr_t)qb & 7))) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
   static LF_TLS int ptxG = -1;
@@ -590,8 +593,9 @@ inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* ln
                         const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf,
                         const float* qb = nullptr) {
   const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
+  const bool qbOk = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_QB_SMS;
   if (ccOf() != 89 || (!extended && n > 448) || qs == 0.f || !pvOvf || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
-  if (qb && (!extended || ((uintptr_t)qb & 7))) return false;
+  if (qb && (!qbOk || ((uintptr_t)qb & 7))) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb | (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15) return false;
   static LF_TLS int ptxGH = -1;
