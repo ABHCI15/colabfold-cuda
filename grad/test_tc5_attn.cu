@@ -80,6 +80,59 @@ int main() {
     fails += !ok;
     GK(cudaFree(f)); GK(cudaFree(nb)); GK(cudaFree(m));
   }
+  // Overflow regression: large V (1e36) with a +7 logit jump on tile 1 (within LAZY=8 slack).
+  // Unshifted lazy softmax amplifies P up to 2^8 = 256 and overflows FP32 O to +Inf; with
+  // shifted reference mx = peak + LAZY, P <= 1 always and outputs stay finite like gridFwdBf.
+  {
+    const int n = 128, H = 4, D = 32, HD = H * D, P = 4 * HD;
+    const size_t nn = (size_t)n * n;
+    std::vector<uint16_t> hq(nn * P, toBf(0.f));
+    for (size_t r = 0; r < nn; ++r)
+      for (int c = 0; c < HD; ++c) {
+        hq[r * P + c]          = toBf(0.25f);
+        hq[r * P + HD + c]     = toBf(0.25f);
+        hq[r * P + 2 * HD + c] = toBf(1e36f);
+        hq[r * P + 3 * HD + c] = toBf(0.5f);
+      }
+    std::vector<float> hnb((size_t)H * nn, 0.f);
+    for (int h = 0; h < H; ++h)
+      for (int q = 0; q < n; ++q)
+        for (int k = 64; k < n; ++k) hnb[((size_t)h * n + q) * n + k] = 4.8f;  // ~+6.9 in base 2 (< LAZY=8)
+    float* nb; GK(cudaMalloc(&nb, hnb.size() * 4)); GK(cudaMemcpy(nb, hnb.data(), hnb.size() * 4, cudaMemcpyHostToDevice));
+    Sdpa a; a.B = n; a.H = H; a.Q = n; a.K = n; a.D = D; a.scale = 1 / sqrtf((float)D);
+    a.bias[0] = Bias{nb, 0, (long long)nn, n, nullptr};
+    auto runO = [&](bool tc) {
+      uint16_t *qkvg, *o, *og; float* lse;
+      GK(cudaMalloc(&qkvg, nn * P * 2)); GK(cudaMalloc(&o, nn * HD * 2)); GK(cudaMalloc(&og, nn * HD * 2));
+      GK(cudaMalloc(&lse, 2 * nn * H * 4));
+      GK(cudaMemcpy(qkvg, hq.data(), nn * P * 2, cudaMemcpyHostToDevice));
+      auto bp = [&](uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); };
+      if (!flash::gridForwardBf(a, bp(qkvg), P, bp(qkvg + HD), P, bp(qkvg + 2 * HD), P, bp(o), HD, lse,
+                                bp(qkvg + 3 * HD), P, bp(og), HD, tc)) { printf("gridForwardBf declined bigV\n"); exit(1); }
+      GK(cudaDeviceSynchronize());
+      std::vector<uint16_t> ho(nn * HD);
+      GK(cudaMemcpy(ho.data(), o, nn * HD * 2, cudaMemcpyDeviceToHost));
+      GK(cudaFree(qkvg)); GK(cudaFree(o)); GK(cudaFree(og)); GK(cudaFree(lse));
+      return ho;
+    };
+    const auto A = runO(false), B = runO(true);
+    int badA = 0, badB = 0;
+    double err = 0, mx = 0;
+    for (size_t i = 0; i < A.size(); ++i) {
+      const float fa = fromBf(A[i]), fb = fromBf(B[i]);
+      if (!std::isfinite(fa)) ++badA;
+      if (!std::isfinite(fb)) ++badB;
+      if (std::isfinite(fa) && std::isfinite(fb)) {
+        err = std::max(err, (double)std::fabs(fa - fb));
+        mx = std::max(mx, (double)std::fabs(fa));
+      }
+    }
+    const double rel = err / std::max(mx, 1e-30);
+    const bool ok = (badA == 0 && badB == 0 && rel < 2e-2);
+    printf("n %4d bigV 1e36 (+7 log2 jump): badA %d badB %d rel %.2e  %s\n", n, badA, badB, rel, ok ? "PASS" : "FAIL");
+    fails += !ok;
+    GK(cudaFree(nb));
+  }
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;
 }
