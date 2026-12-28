@@ -1717,6 +1717,9 @@ __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, cons
 #ifndef LF_AF2_OPM_EMIT_MONO
 #define LF_AF2_OPM_EMIT_MONO 1
 #endif
+#ifndef LF_AF2_OPM_SMEM_SWIZZLE
+#define LF_AF2_OPM_SMEM_SWIZZLE 1
+#endif
 #if LF_OPM_LNGEMM90
 namespace opm90 {
 constexpr int C = 256, N = 64, NSL = 4, RW = 2, NST = 2, NTHR = RW * 128;
@@ -1740,6 +1743,19 @@ struct Params {
   float emitScale;
   long long rows; int tiles;
 };
+
+// Permute 16-byte chunks within each 64-element staging row. The inverse is
+// identical, and uint4 transfers stay contiguous/aligned. This removes the
+// 8-way f16 / 4-way e4m3 producer bank conflicts without changing any values.
+template <class T>
+__device__ __forceinline__ int smemCol(int row, int col) {
+#if LF_AF2_OPM_SMEM_SWIZZLE
+  if constexpr (sizeof(T) == 1) return col ^ (((row >> 1) & 3) << 4);
+  else return col ^ ((row & 7) << 3);
+#else
+  return col;
+#endif
+}
 
 __global__ void packOpmW90K(const half* __restrict__ wl, const half* __restrict__ wr, half* __restrict__ out) {
   const int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1886,16 +1902,16 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
             const __nv_fp8x2_e4m3 eA1(make_float2(fmaf(nA2, rg1.x, rb1.x), fmaf(nA3, rg1.y, rb1.y)));
             const __nv_fp8x2_e4m3 eB0(make_float2(fmaf(nB0, rg0.x, rb0.x), fmaf(nB1, rg0.y, rb0.y)));
             const __nv_fp8x2_e4m3 eB1(make_float2(fmaf(nB2, rg1.x, rb1.x), fmaf(nB3, rg1.y, rb1.y)));
-            *reinterpret_cast<uint16_t*>(emS + g * 64 + kc)           = *reinterpret_cast<const uint16_t*>(&eA0);
-            *reinterpret_cast<uint16_t*>(emS + g * 64 + kc + 8)       = *reinterpret_cast<const uint16_t*>(&eA1);
-            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + kc)     = *reinterpret_cast<const uint16_t*>(&eB0);
-            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + kc + 8) = *reinterpret_cast<const uint16_t*>(&eB1);
+            *reinterpret_cast<uint16_t*>(emS + g * 64 + smemCol<TO_EMIT>(g, kc))               = *reinterpret_cast<const uint16_t*>(&eA0);
+            *reinterpret_cast<uint16_t*>(emS + g * 64 + smemCol<TO_EMIT>(g, kc + 8))           = *reinterpret_cast<const uint16_t*>(&eA1);
+            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + smemCol<TO_EMIT>(g + 8, kc))     = *reinterpret_cast<const uint16_t*>(&eB0);
+            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + smemCol<TO_EMIT>(g + 8, kc + 8)) = *reinterpret_cast<const uint16_t*>(&eB1);
           } else {
             half* emS = Ys + wiw * 1024;
-            *reinterpret_cast<uint32_t*>(emS + g * 64 + kc)           = packH(fmaf(nA0, rg0.x, rb0.x), fmaf(nA1, rg0.y, rb0.y));
-            *reinterpret_cast<uint32_t*>(emS + g * 64 + kc + 8)       = packH(fmaf(nA2, rg1.x, rb1.x), fmaf(nA3, rg1.y, rb1.y));
-            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + kc)     = packH(fmaf(nB0, rg0.x, rb0.x), fmaf(nB1, rg0.y, rb0.y));
-            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + kc + 8) = packH(fmaf(nB2, rg1.x, rb1.x), fmaf(nB3, rg1.y, rb1.y));
+            *reinterpret_cast<uint32_t*>(emS + g * 64 + smemCol<TO_EMIT>(g, kc))               = packH(fmaf(nA0, rg0.x, rb0.x), fmaf(nA1, rg0.y, rb0.y));
+            *reinterpret_cast<uint32_t*>(emS + g * 64 + smemCol<TO_EMIT>(g, kc + 8))           = packH(fmaf(nA2, rg1.x, rb1.x), fmaf(nA3, rg1.y, rb1.y));
+            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + smemCol<TO_EMIT>(g + 8, kc))     = packH(fmaf(nB0, rg0.x, rb0.x), fmaf(nB1, rg0.y, rb0.y));
+            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + smemCol<TO_EMIT>(g + 8, kc + 8)) = packH(fmaf(nB2, rg1.x, rb1.x), fmaf(nB3, rg1.y, rb1.y));
           }
         }
       }
@@ -1924,7 +1940,7 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
             const int rr = rl_e + step * 8;
             const long long row = (long long)t * 64 + wiw * 16 + rr;
             if (row < p.rows)
-              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + c_e);
+              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + smemCol<TO_EMIT>(rr, c_e));
           }
         } else {
           const half* emS = Ys + wiw * 1024;
@@ -1934,7 +1950,7 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
             const int rr = rl_e + step * 4;
             const long long row = (long long)t * 64 + wiw * 16 + rr;
             if (row < p.rows)
-              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + c_e);
+              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + smemCol<TO_EMIT>(rr, c_e));
           }
         }
         __syncwarp();
@@ -1965,8 +1981,8 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
         hA = __floats2half2_rn(fA.x * mA, fA.y * mA);
         hB = __floats2half2_rn(fB.x * mB, fB.y * mB);
       }
-      *reinterpret_cast<half2*>(Ys + rl * 64 + c0) = hA;
-      *reinterpret_cast<half2*>(Ys + (rl + 8) * 64 + c0) = hB;
+      *reinterpret_cast<half2*>(Ys + rl * 64 + smemCol<half>(rl, c0)) = hA;
+      *reinterpret_cast<half2*>(Ys + (rl + 8) * 64 + smemCol<half>(rl + 8, c0)) = hB;
     }
     barSync(1 + wg);
     const int r_ep = wiw * 16 + (lane >> 2), c_ep = (lane & 3) * 8;
@@ -1975,8 +1991,8 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
       const int rr = r_ep + step * 8;
       const long long row = (long long)t * 64 + rr;
       if (row < p.rows) {
-        *reinterpret_cast<uint4*>(p.out0 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + c_ep);
-        *reinterpret_cast<uint4*>(p.out1 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + 32 + c_ep);
+        *reinterpret_cast<uint4*>(p.out0 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + smemCol<half>(rr, c_ep));
+        *reinterpret_cast<uint4*>(p.out1 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + smemCol<half>(rr, 32 + c_ep));
       }
     }
   }
