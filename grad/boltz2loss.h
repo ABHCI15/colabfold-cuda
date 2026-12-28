@@ -114,21 +114,6 @@ inline double crossEntropyFast(const R* lg, int K, int bin, double scale, double
   return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
 
-template <class F>
-inline void parallelRowsHw(size_t n, const F& fn) {
-  const size_t hw = (size_t)std::max(1u, std::thread::hardware_concurrency());
-  const int T = (int)std::min<size_t>((size_t)of3::LOSS_THREADS, std::min(hw, std::max<size_t>(n, 1)));
-  if (T <= 1) {
-    fn(0, n);
-    return;
-  }
-  std::vector<std::thread> th;
-  th.reserve((size_t)(T - 1));
-  for (int t = 1; t < T; ++t) th.emplace_back([&, t] { fn(n * (size_t)t / (size_t)T, n * (size_t)(t + 1) / (size_t)T); });
-  fn(0, n / (size_t)T);
-  for (auto& h : th) h.join();
-}
-
 struct EdgeBinTable {
   int K = 0;
   double lo = 0.0;
@@ -516,15 +501,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
           }
         }
       };
-      if (T <= 1) {
-        runChunk(0);
-      } else {
-        std::vector<std::thread> th;
-        th.reserve((size_t)(T - 1));
-        for (int t = 1; t < T; ++t) th.emplace_back([&, t] { runChunk(t); });
-        runChunk(0);
-        for (auto& h : th) h.join();
-      }
+      of3::runLossParts(T, runChunk);
 
       double num = 0, cnt = 0;
       for (int t = 0; t < T; ++t) {
@@ -634,7 +611,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
     }
 
     if (!gridSafe || rset.size() < 48) {
-      detail::parallelRowsHw((size_t)n, [&](size_t t0, size_t t1) {
+      of3::parallelLossRows((size_t)n, [&](size_t t0, size_t t1) {
         for (int t = (int)t0; t < (int)t1; ++t) {
           const int l = B.rep[t];
           if (l < 0 || !(gm[l] > 0)) continue;
@@ -708,7 +685,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
         }
       }
 
-      detail::parallelRowsHw((size_t)n, [&](size_t t0, size_t t1) {
+      of3::parallelLossRows((size_t)n, [&](size_t t0, size_t t1) {
         for (int t = (int)t0; t < (int)t1; ++t) {
           const int l = B.rep[t];
           if (l < 0 || !(gm[l] > 0)) continue;

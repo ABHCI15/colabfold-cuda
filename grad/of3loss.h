@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <string>
@@ -34,16 +35,45 @@ constexpr double EPS = 1e-8;
 // a count OpenFold3 sums in float32 (`torch.sum(mask, dtype=torch.float32) + eps`): there the eps is below the
 // count's precision and vanishes - the bond loss over one bonded pair shows it at 1e-8
 inline double den32(double count) { return (double)((float)count + 1e-8f); }
-// rows [0, n) in LOSS_THREADS fixed contiguous parts, each on its own thread, each part's sum returned in order (so a
-// loss is the same sum whatever the machine): f(begin, end) adds its rows' terms and returns their sum
 constexpr int LOSS_THREADS = 16;
+
+// Keep the original part boundaries even if the host cannot start all helpers.
+// A part may add directly to gradients, so never re-run a started part.
+template <class F>
+inline void runLossParts(int count, const F& fn) {
+  if (count <= 1) { fn(0); return; }
+  std::vector<std::exception_ptr> errors((size_t)count);
+  std::vector<std::thread> th;
+  th.reserve((size_t)(count - 1));
+  auto run = [&](int t) noexcept {
+    try { fn(t); }
+    catch (...) { errors[(size_t)t] = std::current_exception(); }
+  };
+  int next = 1;
+  for (; next < count; ++next) {
+    // The catch covers thread construction only. Work errors propagate below.
+    try { th.emplace_back(run, next); }
+    catch (...) { break; }
+  }
+  run(0);
+  for (; next < count; ++next) run(next);
+  for (auto& h : th) h.join();
+  for (const auto& e : errors) if (e) std::rethrow_exception(e);
+}
+
+// For disjoint writes with no per-part reduction, cap the team at hardware concurrency.
+template <class F>
+inline void parallelLossRows(size_t n, const F& fn) {
+  const size_t hw = (size_t)std::max(1u, std::thread::hardware_concurrency());
+  const int T = (int)std::min<size_t>(LOSS_THREADS, std::min(hw, std::max<size_t>(n, 1)));
+  runLossParts(T, [&](int t) { fn(n * (size_t)t / T, n * (size_t)(t + 1) / T); });
+}
+
+// Fixed contiguous parts and reduction order keep the sum independent of the machine.
 inline double rowsInParallel(size_t n, const std::function<double(size_t, size_t)>& f) {
   const int T = (int)std::min<size_t>(LOSS_THREADS, std::max<size_t>(n, 1));
   std::vector<double> part(T, 0);
-  std::vector<std::thread> th;
-  for (int t = 1; t < T; ++t) th.emplace_back([&, t] { part[t] = f(n * t / T, n * (t + 1) / T); });
-  part[0] = f(0, n / T);
-  for (auto& h : th) h.join();
+  runLossParts(T, [&](int t) { part[t] = f(n * t / T, n * (t + 1) / T); });
   double sum = 0; for (double v : part) sum += v;
   return sum;
 }

@@ -170,21 +170,6 @@ inline double crossEntropyFast(const R* lg, int K, int bin, double scale, double
   return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
 
-template <class F>
-inline void parallelRowsHw(size_t n, const F& fn) {
-  const size_t hw = (size_t)std::max(1u, std::thread::hardware_concurrency());
-  const int T = (int)std::min<size_t>((size_t)of3::LOSS_THREADS, std::min(hw, std::max<size_t>(n, 1)));
-  if (T <= 1) {
-    fn(0, n);
-    return;
-  }
-  std::vector<std::thread> th;
-  th.reserve((size_t)(T - 1));
-  for (int t = 1; t < T; ++t) th.emplace_back([&, t] { fn(n * (size_t)t / (size_t)T, n * (size_t)(t + 1) / (size_t)T); });
-  fn(0, n / (size_t)T);
-  for (auto& h : th) h.join();
-}
-
 }  // namespace detail
 
 template <class R> inline double distogramLoss(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
@@ -232,7 +217,7 @@ template <class R> inline double distogramLoss(const of3::Layout& L, const std::
 
   // Evaluate disjoint crossEntropy + gradient writes in parallel, then accumulate ceBuf in exact (i, j) order for 0-ULP parity.
   std::vector<double> ceBuf(M * M);
-  detail::parallelRowsHw(M, [&](size_t u0, size_t u1) {
+  of3::parallelLossRows(M, [&](size_t u0, size_t u1) {
     for (size_t u = u0; u < u1; ++u) {
       const int i = okIdx[u];
       const double xi = repX[u * 3 + 0], yi = repX[u * 3 + 1], zi = repX[u * 3 + 2];
@@ -903,7 +888,7 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
   }
 
   std::vector<double> ceBuf(M * M);
-  detail::parallelRowsHw(M, [&](size_t u0, size_t u1) {
+  of3::parallelLossRows(M, [&](size_t u0, size_t u1) {
     for (size_t u = u0; u < u1; ++u) {
       const int i = okIdx[u];
       const double txi = repXt[u * 3], tyi = repXt[u * 3 + 1], tzi = repXt[u * 3 + 2];
@@ -1016,7 +1001,7 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   }
 
   std::vector<double> ceBuf(Mi * Mj);
-  detail::parallelRowsHw(Mi, [&](size_t u0, size_t u1) {
+  of3::parallelLossRows(Mi, [&](size_t u0, size_t u1) {
     for (size_t u = u0; u < u1; ++u) evalRow(u, ceBuf.data() + u * Mj, nullptr);
   });
   double sum = 0;
