@@ -196,15 +196,11 @@ inline double distPtr3(const double* a, const double* b) {
 
 // Reusable spin-first worker team capped to hardware_concurrency() to avoid OS scheduler preemption stalls.
 struct ResidueWorkerTeam {
-  static constexpr int MAX_BATCH = 8;
-  // A worker not needed by one batch may still be waking when the next starts.
-  // Acquire its membership and generation together before reading any stack-owned work.
-  // The low four bits count helpers, with zero reserved for shutdown.
-  static_assert(MAX_BATCH <= 16, "helper count must fit the dispatch word");
-  uint64_t generation = 0;  // Only the owner advances this.
   int T = 1;
-  std::atomic<uint64_t> dispatch{0};
+  std::atomic<uint64_t> gen{0};
+  std::atomic<int> activeWorkers{0};
   std::atomic<int> doneCnt{0};
+  std::atomic<bool> stop{false};
   const std::function<void(int, int)>* fnPtr = nullptr;
   std::vector<std::thread> workers;
 
@@ -218,23 +214,23 @@ struct ResidueWorkerTeam {
 
   explicit ResidueWorkerTeam(int maxThreads) {
     const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
-    T = std::max(1, std::min({maxThreads, hw, MAX_BATCH}));
+    T = std::max(1, std::min(maxThreads, hw));
     if (T <= 1) return;
     workers.reserve((size_t)(T - 1));
     for (int t = 1; t < T; ++t) {
       workers.emplace_back([this, t] {
         uint64_t seen = 0;
         while (true) {
-          uint64_t cur = dispatch.load(std::memory_order_acquire);
+          uint64_t cur = gen.load(std::memory_order_acquire);
           int spins = 0;
           while (cur == seen) {
             if (++spins < 4096) cpuPause();
             else std::this_thread::yield();
-            cur = dispatch.load(std::memory_order_acquire);
+            cur = gen.load(std::memory_order_acquire);
           }
+          if (stop.load(std::memory_order_relaxed)) return;
           seen = cur;
-          const int act = (int)(cur & 15u);
-          if (!act) return;
+          const int act = activeWorkers.load(std::memory_order_relaxed);
           if (t <= act) {
             (*fnPtr)(t, act + 1);
             doneCnt.fetch_add(1, std::memory_order_release);
@@ -246,7 +242,8 @@ struct ResidueWorkerTeam {
 
   ~ResidueWorkerTeam() {
     if (T <= 1) return;
-    dispatch.store(++generation << 4, std::memory_order_release);
+    stop.store(true, std::memory_order_relaxed);
+    gen.fetch_add(1, std::memory_order_release);
     for (auto& w : workers) w.join();
   }
 
@@ -259,8 +256,9 @@ struct ResidueWorkerTeam {
     }
     std::function<void(int, int)> wrap = [&](int tid, int tot) { f(tid, tot); };
     fnPtr = &wrap;
+    activeWorkers.store(useT - 1, std::memory_order_relaxed);
     doneCnt.store(0, std::memory_order_relaxed);
-    dispatch.store((++generation << 4) | (uint64_t)(useT - 1), std::memory_order_release);
+    gen.fetch_add(1, std::memory_order_release);
     f(0, useT);
     int spins = 0;
     while (doneCnt.load(std::memory_order_acquire) < useT - 1) {
@@ -793,7 +791,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
   const int teamThreads = (totalWorkEst >= 65536 && gs.size() >= 2) ? of3::LOSS_THREADS : 1;
   detail::ResidueWorkerTeam team(teamThreads);
 
-  constexpr size_t MAX_BATCH = detail::ResidueWorkerTeam::MAX_BATCH;
+  constexpr size_t MAX_BATCH = 8;
   struct BatchGroup {
     size_t gi = 0, K = 0, M = 0, firstMov = 0, restCount = 0;
     bool active = false;
