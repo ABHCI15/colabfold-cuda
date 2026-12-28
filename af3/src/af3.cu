@@ -1125,6 +1125,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_DIFF_BG80
   TCACHE.diffBg80Used = false;
 #endif
+#if LF_DIFF_BG80_V4
+  TCACHE.diffBg80V4Used = false;
+#endif
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
@@ -1543,6 +1546,9 @@ static int foldMain(int argc, char** argv) {
     // NS is set after preparation. diff.batchAll can only increase the first batch.
     TCACHE.diffBg80MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
 #endif
+#if LF_DIFF_BG80_V4
+    TCACHE.diffBg80V4MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+#endif
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -1643,6 +1649,9 @@ static int foldMain(int argc, char** argv) {
       }
 #if LF_DIFF_BG80
       TCACHE.diffBg80MinRows = cn;
+#endif
+#if LF_DIFF_BG80_V4
+      TCACHE.diffBg80V4MinRows = cn;
 #endif
       prepare();
     }
