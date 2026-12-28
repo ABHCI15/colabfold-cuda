@@ -164,7 +164,7 @@ inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
   if (!card || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || (mask && !MASK_ALL_ONES)) return false;
   if (mg::splitting(pair)) return false;
   // (a quarter of the card at most - of its size, or of the --memory budget, not of what happens to be free: the answer is the same in
-  // every fold. 12 GB: 1,152 rows; 16 GB: 1,324; 24 GB: 1,604)
+  // every fold. 12 GiB: 1,152 rows; 16: 1,344; 24: 1,664)
   size_t f, t; deviceMemInfo(&f, &t);
   return 4 * roomOf(n).bytes <= t;
 }

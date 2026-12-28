@@ -542,14 +542,14 @@ inline void setSlabModel(const std::string& name) {
   if (LF_DIFF16_BOLTZ_UP_SM80 && name == "boltz2") slabModel = SlabModel::Boltz2;
 }
 
-// Static Ampere (sm_80..sm_87) readiness with static card VRAM floor (>= 12 GiB: protects 8 GB cards
+// Static Ampere (sm_80..sm_87) readiness with static card VRAM floor (>= 11 GiB, what a 12 GB card reports: protects 8 and 10 GB cards
 // like Protenix-2@600 without any per-fold SCRATCH_DIRECT / roomFor() free-memory dependence).
 inline bool sm80SlabOk() {
   if (slabModel == SlabModel::None || !DIFF_HALF) return false;
   static const bool ok = [] {
     const int cc = ccOf();
     return bf16Kernels() && cc >= 80 && cc < 89 &&
-           cardBytes() >= (12ull << 30) &&
+           cardBytes() >= (11ull << 30) &&
            smHolds(2, (size_t)3 * (128 + BN) * BK * 2);
   }();
   return ok;
