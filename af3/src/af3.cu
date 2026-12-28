@@ -2387,6 +2387,8 @@ static int foldMain(int argc, char** argv) {
         TRANS_HEADS = {};
         TRI_PROD8.end();
         // The streams have finished. Drop callbacks before freeing their buffers.
+        f8a::FUSE_TIN_G8 = {};
+        f8a::FUSE_GIN_G8 = {};
         pairfuse80::FUSE_TIN = {};
         pairfuse80::FUSE_GIN = {};
         pairfuse80::FUSE_GOUT_GIN = {};
