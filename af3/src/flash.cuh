@@ -3774,9 +3774,10 @@ inline bool fp8Attn() {
 // at 800, -7.1% at 1,200; Protenix-2 -1.5%, -3.3% and -8.2%. FoldBench, 138 interfaces a model: OpenDDE +0.7 points, Protenix-2 +1.4.
 // No other width: Mol-1 (320 and 448) lost 0.014 of its mean DockQ (p = 0.001).
 // Not flash8 itself: on an L40S OpenDDE's trunk was 550 ms of 4,784 slower at 400 tokens and 210 of 36,529 at 1,000.
+// OFF since flashTc32F16R3K (R) serves the 16-bit form: B200, --approx, trunk with it 3 to 4% faster at 600 tokens, 2% at 1,000, level from 1,200 (Protenix-2 and OpenDDE).
 // (--define=LF_WIDE_E8=0: flashGrid2R in 16 bits, as the default mode; a Hopper card has its own - ginw90)
 #ifndef LF_WIDE_E8
-#define LF_WIDE_E8 1
+#define LF_WIDE_E8 0
 #endif
 constexpr int WIDE_E8_MIN = 600;
 inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && (C == 384 || C == 256) && lfmath::allowApprox() && fp8Attn() && tc5a::ready(); }

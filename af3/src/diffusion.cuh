@@ -5073,7 +5073,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // (not on Ampere: its fused norms - gatedAddAdaLnSamples80K, and ..80I8K with the INT8 input written by the norm itself - keep the state in
   //  f32, so --approx fell to the general kernel and a separate quantization: the INT8 denoiser at 400 tokens +3 to 4% on an A100. KITE, CODEX)
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On() &&
-                        (LF_ACTBF_SM8X || !LF_ACT16_NOT_SM80 || ccOf() > 88);
+                        (LF_ACTBF_SM8X || !LF_ACT16_NOT_SM80 || ccOf() > 88 || (ccOf() == 80 && n >= 800));  // (A100: -3% at 400, but +2.5% at 1,000 tokens)
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   // (the residual as f16 / 64: every block's two norms take gatedAddAdaLnF16K, the first block seeds it, decoderNorm reads it last)
   const bool wantActF16 = useAct16 && LF_ADALN_F16 && hopperKernels() && lfmath::allowApprox() && !shardedQ && NS == 5 && rows == (size_t)5 * n && krows == rows &&
