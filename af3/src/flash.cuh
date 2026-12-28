@@ -3844,6 +3844,11 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (ccOf() == 89 ? LF_FLASH8_SPEC_SM89 : 1024)); }
 #include "f8l2.h"
 #include "flash8_ada.h"
+#if LF_F8_SMALL_SM89
+inline bool flash8Small89Shape(int n, int heads, size_t rows, int stride) {
+  return heads == 4 && n > 0 && n < 1024 && rows <= (size_t)n && stride >= n && stride <= 1024;
+}
+#endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
 inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, const float* qBias,
@@ -3852,6 +3857,10 @@ inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8
   const bool smsOk = sms >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_LT128 && sms >= 58 && sms < 128);
   if (ccOf() != 89 || !smsOk || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
+#if LF_FLASH8_ADA_BFW_LT128 && LF_F8_SMALL_SM89
+  // On 60-SM Ada, keep flash8Small89 below 1024. The L4 (58 SMs) and 66-SM cards gain from BFW here.
+  if (sms == 60 && !useSpec && !nogate && flash8Small89Shape(n, heads, rows, stride)) return false;
+#endif
   const int q64 = (n + 63) >> 6;
   const int minN = sms >= 128 ? 768 : LF_FLASH8_ADA_BFW_MIN_LT128;
   const int oddMin = sms >= 140 ? 800 : sms >= 128 ? LF_FLASH8_ADA_BFW_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
@@ -3981,8 +3990,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_F8_SMALL_SM89
     // Four 128-channel planes of n * rows half values, NK <= 1024, bias at most four padded squares.
     if constexpr (WARPS == 4) {
-      if (q8 && heads == 4 && n > 0 && n < 1024 && rows <= (size_t)n && stride >= n && stride <= 1024 &&
-          ccOf() == 89 && gemm16Sms() <= 70) {
+      if (q8 && flash8Small89Shape(n, heads, rows, stride) && ccOf() == 89 && gemm16Sms() <= 70) {
         static LF_TLS bool attrSmall = false;
         if (!attrSmall) { smemAttr(flash8Small89, bytes); attrSmall = true; }
         flash8Small89<<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, rows);
