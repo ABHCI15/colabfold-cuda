@@ -64,6 +64,7 @@ BREAKS THE OTHER WAY TOO**: a braceless `if constexpr (WQ == 1)` over a `for` in
 12.2 as though the NEXT loop were inside it as well, so the T4 path rehearsed here (`--emulate-cc=75`, since removed) never
 loaded its input tile and the confidence head's pTM came out NaN - while CUDA 13 on the T4 was exact. A printf in the
 loop made it go away, which is the tell of a miscompile rather than a race. The shape behind the lost loop is narrower than the
-rule above, and CUDA 12.8 and 13.0 both do it: a DISCARDED `if constexpr` or `else` body that is an unbraced loop with a
-`{...}` block deletes the `#pragma unroll` loop AFTER it, without a word. `python3 dev/check_if_constexpr.py` finds such
-bodies on any machine, and `--nvcc=nvcc` asks a compiler.
+rule above, and CUDA 12.8 to 13.5 all do it: a DISCARDED `if constexpr` or `else` body that is an unbraced loop with a
+`{...}` block deletes the loop AFTER it if an unroll pragma opens that loop, without a word. CUDA 12.2 and 12.3 are worse:
+after such an `if constexpr` body they delete ANY next statement, pragma or not (12.4 to 12.6 delete nothing).
+`python3 dev/check_if_constexpr.py` finds such bodies on any machine, and `--nvcc=nvcc` asks a compiler.
