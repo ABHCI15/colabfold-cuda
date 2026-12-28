@@ -2423,11 +2423,25 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  // OFold has its own 16-bit and f32 paths. Keep the shared precision checks (including
+  // jobPrecisionFlag on a resident server) consistent before any device caches a choice.
+  bool ofold = false;
+  for (int i = 1; i < argc; ++i)
+    if (!strcmp(argv[i], "--model=ofold") || !strcmp(argv[i], "--family=ofold")) ofold = true;
+  if (ofold) {
+    auto& s = processSettingsHeld();
+    if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+    s.noFp8 = true;
+    s.fp8Asked = false;
+    s.approx = 0;
+  }
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
+    // No rank splitting or rank-zero output in ofo::foldOne. Do not start duplicate writers.
+    if (world > 1 && ofold) { fprintf(stderr, "OFold supports one GPU per job. Use --gpus=1\n"); return 1; }
     if (world > 1)
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||
