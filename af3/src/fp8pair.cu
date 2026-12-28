@@ -26,17 +26,48 @@ cudaError_t launchGridIn8(bool pairBf16, int warps, const float* pair, const flo
   else { if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
   return status;
 }
+#if LF_TRIIN8_BLOCKED
+template <class PT, class T2> static size_t& triIn8AttrReady() {
+  static thread_local size_t ready = 0;
+  return ready;
+}
+bool triIn8Ready(bool pairBf16, bool t2e4m3, bool allowInit) {
+  const size_t smem = triIn8Smem();
+  auto check = [&](auto ptag, auto ttag) -> bool {
+    using PT = typename decltype(ptag)::type; using T2 = typename decltype(ttag)::type;
+    size_t& ready = triIn8AttrReady<PT, T2>();
+    if (ready >= smem) return true;
+    if (!allowInit) return false;
+    if (lf_fp8::smemOnce(triIn8K<PT, T2, false>, ready, smem) == cudaSuccess) return true;
+    cudaGetLastError();
+    return false;
+  };
+  struct BF { using type = P16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
+  if (pairBf16) return t2e4m3 ? check(BF{}, T8{}) : check(BF{}, TH{});
+  return t2e4m3 ? check(FL{}, T8{}) : check(FL{}, TH{});
+}
+#endif
 cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,
                   cudaStream_t stream) {
   cudaError_t status = cudaSuccess;
   const size_t smem = triIn8Smem();
   f8k::Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
+#if LF_TRIIN8_BLOCKED
+  const size_t rows = rm.J ? rm.size : cs;
+  if (!rows) return cudaSuccess;
+#endif
   auto go = [&](auto ptag, auto ttag) {
     using PT = typename decltype(ptag)::type; using T2 = typename decltype(ttag)::type;
+#if LF_TRIIN8_BLOCKED
+    size_t& ready = triIn8AttrReady<PT, T2>();
+    if ((status = lf_fp8::smemOnce(triIn8K<PT, T2, false>, ready, smem)) != cudaSuccess) return;
+    triIn8K<PT, T2, false><<<(unsigned)((rows + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r);
+#else
     static thread_local size_t ready = 0;
     if ((status = lf_fp8::smemOnce(triIn8K<PT, T2, false>, ready, smem)) != cudaSuccess) return;
     triIn8K<PT, T2, false><<<(unsigned)((cs + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r);
+#endif
   };
   struct BF { using type = P16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
   if (pairBf16) { if (t2e4m3) go(BF{}, T8{}); else go(BF{}, TH{}); }
