@@ -212,9 +212,10 @@ inline LF_TLS float V_SHIFT = 0.f;
 inline LF_TLS const float* V_CORR = nullptr;
 // V's constant part, the normalisation offset times V's weight, left out of the e4m3 V and added back to the output in FP32 (#901)
 #ifndef LF_VSMOOTH_V8T
-#define LF_VSMOOTH_V8T 0      // 1: where --approx already packs V in 8 bits; 2: --fp8 alone packs it too. Off until scored.
+#define LF_VSMOOTH_V8T 2      // 1: where --approx already packs V in 8 bits; 2: --fp8 alone packs it too
 #endif
-static inline bool vsmoothV8tOn() { return LF_VSMOOTH_V8T >= 2 || (LF_VSMOOTH_V8T == 1 && pv8ApproxOn()); }
+inline LF_TLS bool VSMOOTH_MODEL_ON = false;      // (the models whose FoldBench score it was tested on: af3.cu)
+static inline bool vsmoothV8tOn() { return VSMOOTH_MODEL_ON && (LF_VSMOOTH_V8T >= 2 || (LF_VSMOOTH_V8T == 1 && pv8ApproxOn())); }
 inline LF_TLS bool Q_PACKED = false;
 inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
