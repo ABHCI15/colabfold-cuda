@@ -209,7 +209,30 @@ __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride
   __syncthreads();
   if (tid == 0) {
     float fm = nanMaxf(nanMaxf(sm[0], sm[1]), nanMaxf(sm[2], sm[3]));
-    bMaxNat[((size_t)h * (size_t)nq + (size_t)qb) * (size_t)nk + (size_t)kb] = fm * BG_LN2;
+    bMaxNat[((size_t)h * (size_t)nq + (size_t)qb) * (size_t)nk + (size_t)kb] = fm;
+  }
+}
+
+// Center per-(h, qb) tile maxima onto a finite common reference BEFORE multiplying by ln(2) and adding Q*K^T!
+// Fixes KITE #8155624673: uniform bias shifts (e.g. 0 -> 4) cancel identically to 0.0f without FP32 ULP erasure of near-ties.
+__global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk) {
+  const int qb   = (int)blockIdx.x;
+  const int h    = (int)blockIdx.y;
+  const int lane = (int)threadIdx.x;
+  float* row = bMaxNat + ((size_t)h * (size_t)nq + (size_t)qb) * (size_t)nk;
+  float ref = -INFINITY;
+  bool hasBad = false;
+  for (int kb = lane; kb < nk; kb += 32) {
+    const float v = row[kb];
+    if (v != v || v > 0.f && !isfinite(v)) hasBad = true;
+    else if (isfinite(v)) ref = fmaxf(ref, v);
+  }
+  hasBad = (__any_sync(0xffffffffu, hasBad) != 0);
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) ref = fmaxf(ref, __shfl_xor_sync(0xffffffffu, ref, m));
+  const float sub = (!hasBad && isfinite(ref)) ? ref : 0.f;
+  for (int kb = lane; kb < nk; kb += 32) {
+    row[kb] = (row[kb] - sub) * BG_LN2;
   }
 }
 
@@ -949,6 +972,7 @@ inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* p
       biasHalf, biasStride, bRowMax, bRowW16, nkPad, n, HEADS, nk);
   prepBiasTileMax16K<<<dim3((unsigned)nk, (unsigned)(HEADS * nq)), 128, 0, stream>>>(
       biasHalf, biasStride, bMaxNat, n, HEADS, nq, nk);
+  centerBiasTileMax16K<<<dim3((unsigned)nq, (unsigned)HEADS), 32, 0, stream>>>(bMaxNat, nq, nk);
   prepBiasColW16K<<<dim3(nkPairs, (unsigned)HEADS), 32, 0, stream>>>(
       biasHalf, biasStride, bColW, n, HEADS, nk);
 }
