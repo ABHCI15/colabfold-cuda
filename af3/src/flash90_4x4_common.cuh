@@ -1136,9 +1136,22 @@ FL90_DEVI void lanes4x4w(int tig, uint32_t (&r)[4]) {
 }
 FL90_DEVI float gateF(float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); }
 FL90_DEVI float gate16(float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); }
+#ifndef LF_E8_UNPACK_MOV
+#define LF_E8_UNPACK_MOV 1
+#endif
 FL90_DEVI float2 e4x2f(uint32_t u16) {
   uint32_t h2;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+  return __half22float2(asH2(h2));
+}
+FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
+  uint32_t h2;
+#if LF_E8_UNPACK_MOV
+  if (hi) asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, b;\n}\n" : "=r"(h2) : "r"(w));
+  else    asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %1;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n}\n" : "=r"(h2) : "r"(w));
+#else
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(hi ? (w >> 16) : (w & 0xffffu))));
+#endif
   return __half22float2(asH2(h2));
 }
 
@@ -1165,7 +1178,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
           for (int et = 0; et < 4; ++et) {
             const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
             const uint32_t gh = (et & 2) ? gw.y : gw.x;
-            const float2 gv = e4x2f((et & 1) ? (gh >> 16) : (gh & 0xffffu));
+            const float2 gv = e4x2fWord(gh, (et & 1) != 0);
             const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gate16(gv.x), fv.y * inv * gate16(gv.y));
             r[et] = *reinterpret_cast<const uint32_t*>(&b);
           }
@@ -1225,7 +1238,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       for (int et = 0; et < 4; ++et) {
         const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
         const uint32_t gh = (et & 2) ? gw.y : gw.x;
-        const float2 gv = e4x2f((et & 1) ? (gh >> 16) : (gh & 0xffffu));
+        const float2 gv = e4x2fWord(gh, (et & 1) != 0);
 #if LF_VSMOOTH_WIDE
         float ox = fv.x * num, oy = fv.y * num;
         if constexpr (VSUB) {
