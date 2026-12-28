@@ -260,6 +260,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
                 "seerRg4MaskK static SMEM must stay within the 48 KiB default cap");
 
   const int totalTC = tiles * 128;
+  bool badInput = false;
 
   for (int idx = tid; idx < totalTC; idx += 256) {
     const int t = idx >> 7, c = idx & 127;
@@ -270,8 +271,13 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
       const int row = r0 + dr;
       if (row < rEnd) {
         const size_t off = ((size_t)row * (size_t)tiles + (size_t)t) * 128u + (size_t)c;
-        qSum += __half2float(seerQ[off]);
+        const half q = seerQ[off];
+        qSum += __half2float(q);
         const uint16_t kb = seerK[off];
+        // A NaN in E4M3 sorts to one end of its box. Check both ends before
+        // fminf/fmaxf can lose it against a finite value from another row.
+        badInput |= (__half_as_ushort(q) & 0x7c00u) == 0x7c00u ||
+                    (kb & 0x007fu) == 0x007fu || (kb & 0x7f00u) == 0x7f00u;
         kMn = fminf(kMn, e4m3ToF((uint8_t)(kb & 0xffu)));
         kMx = fmaxf(kMx, e4m3ToF((uint8_t)(kb >> 8)));
       }
@@ -280,7 +286,8 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
     sKMin[h][d][t]  = kMn;
     sKMax[h][d][t]  = kMx;
   }
-  __syncthreads();
+  // One block owns these four rows. Vote at the existing barrier without adding shared storage.
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
 
   const int h = warp >> 1, wSub = warp & 1;
   uint32_t* itemMask = spBuf + 16;
@@ -314,7 +321,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
       rk += (vj > uSeer) || (vj == uSeer && j < lane);
     }
     const uint32_t mTopK = __ballot_sync(~0u, (lane < tiles) && (rk < topK));
-    uint32_t m = (mTopK | mask886[h * MAX_TILES + qt]) & fullM;
+    uint32_t m = denseGroup ? fullM : ((mTopK | mask886[h * MAX_TILES + qt]) & fullM);
     if constexpr (LF_FL_SP_SEER_FB_TAU > 0) {
       // Per-rg4 uncertain-row dense fallback (zero consumer changes):
       // Compare best kept tile's midpoint mSeer against best unkept tile's upper bound uSeer.
@@ -328,7 +335,10 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
           if (rt + 1 < tiles) mEff |= (1u << (rt + 1));
         }
       }
-      if ((n & 63) != 0) mEff |= (1u << (tiles - 1));
+      // Only LAST=16,32,48 force the final tile. Lengths ending in 49..63
+      // use LAST=64, where the consumer can skip it like any other tile.
+      const int last = ((n - 1) & 63) + 1;
+      if (last <= 48) mEff |= (1u << (tiles - 1));
       mEff &= fullM;
       if (mEff != fullM) {
         const bool live = (lane < tiles);
