@@ -6452,18 +6452,55 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   int cks = 0; uint32_t ckph = 0u;
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
 
-  auto loadBiasSlot = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag, bool relB) __attribute__((always_inline)) {
-    constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
+#ifndef LF_TOK_5S_B8_PRE
+#define LF_TOK_5S_B8_PRE 1
+#endif
+  constexpr bool PRE_B8 = (LF_TOK_5S_B8_PRE != 0) && BIAS_E8;
+  uint32_t bRaw[4];
+  auto loadRaw5s2 = [&](int bs, uint32_t bph) __attribute__((always_inline)) {
     barWait(bFull + bs, bph);
 #if LF_TOK_BIAS_HOIST
-    const uint32_t bSlotOff = (uint32_t)bs * BIAS_SLOT;
-    if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
-    else if constexpr (HOIST_F16) loadBiasKeysF16T<keys>(smBase + bSlotOff, bF0, S);
-    else loadBiasKeys<keys, false>(smBase + bSlotOff, brow, bkb, S);
+    ldsm4x(bRaw, bA0 + (uint32_t)bs * BIAS_SLOT);
 #else
-    const uint32_t bS = smBase + (uint32_t)bs * BIAS_SLOT;
-    loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+    ldsm4x(bRaw, smBase + (uint32_t)bs * BIAS_SLOT + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)));
 #endif
+  };
+  auto loadBiasSlot = [&](int bs, uint32_t bph, int t, auto& S, auto keysTag, auto lastTag, bool relB, auto usePreTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
+    constexpr bool USE_PRE = decltype(usePreTag)::value && PRE_B8;
+    if constexpr (USE_PRE) {
+      e4m3x4ToF16x2Pair(bRaw[0], S[0], S[2]);
+      e4m3x4ToF16x2Pair(bRaw[1], S[1], S[3]);
+      if constexpr (keys >= 32) {
+        e4m3x4ToF16x2Pair(bRaw[2], S[4], S[6]);
+        e4m3x4ToF16x2Pair(bRaw[3], S[5], S[7]);
+      }
+      if constexpr (keys >= 48) {
+        uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, bA1 + (uint32_t)bs * BIAS_SLOT);
+#else
+        ldsm4x(r4, smBase + (uint32_t)bs * BIAS_SLOT + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4)));
+#endif
+        e4m3x4ToF16x2Pair(r4[0], S[8],  S[10]);
+        e4m3x4ToF16x2Pair(r4[1], S[9],  S[11]);
+        if constexpr (keys >= 64) {
+          e4m3x4ToF16x2Pair(r4[2], S[12], S[14]);
+          e4m3x4ToF16x2Pair(r4[3], S[13], S[15]);
+        }
+      }
+    } else {
+      barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+      const uint32_t bSlotOff = (uint32_t)bs * BIAS_SLOT;
+      if constexpr (BIAS_E8) loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
+      else if constexpr (HOIST_F16) loadBiasKeysF16T<keys>(smBase + bSlotOff, bF0, S);
+      else loadBiasKeys<keys, false>(smBase + bSlotOff, brow, bkb, S);
+#else
+      const uint32_t bS = smBase + (uint32_t)bs * BIAS_SLOT;
+      loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
+    }
     if (relB) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
@@ -6544,17 +6581,17 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     const uint32_t kdB_0 = kdA_0 + (sameQ ? (uint32_t)(L::PLANE128 >> 4) : 0u);
     uint32_t S0[keys / 4], S1[keys / 4];
     if (sameQ) {
-      loadBiasSlot(bBase + tqA, bph, t, S0, keysTag, lastTag, true);
+      loadBiasSlot(bBase + tqA, bph, t, S0, keysTag, lastTag, true, std::true_type{});
 #pragma unroll
       for (int i = 0; i < keys / 4; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S1[i]) : "r"(S0[i]));
       barWait(kvFull + kSlot, kPh);
       runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
       runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
     } else {
-      loadBiasSlot(bBase + 0, bph, t, S0, keysTag, lastTag, true);
+      loadBiasSlot(bBase + 0, bph, t, S0, keysTag, lastTag, true, std::true_type{});
       barWait(kvFull + kSlot, kPh);
       runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
-      loadBiasSlot(bBase + 1, bph, t, S1, keysTag, lastTag, true);
+      loadBiasSlot(bBase + 1, bph, t, S1, keysTag, lastTag, true, std::false_type{});
       runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
     }
     wgWait1(); fenceR(S0);
@@ -6562,10 +6599,16 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     wgWait1(); fenceR(S1);
     if (lane == 0) barArrive(kvEmpty + kSlot);
     doSoftPV(kdB_0 + vSD, S1, acc1, peaks1, thresh1, bFold1, l0b, l1b, keysTag, firstTag, std::false_type{}, 0, 0u);
+    if constexpr (PRE_B8 && decltype(lastTag)::value == 0) {
+      const int bBaseNext = ((t + 1) & 1) * 2;
+      const uint32_t bphNext = (uint32_t)(((t + 1) >> 1) & 1);
+      loadRaw5s2(bBaseNext + tqA, bphNext);
+    }
     wgWait0(); fenceR(S0); fenceR(S1); acc0.fence(); acc1.fence();
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
 
+  if constexpr (PRE_B8) loadRaw5s2(tqA, 0u);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
@@ -6828,18 +6871,69 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   int cbs = 0; uint32_t cbph = 0;
   int cks = 0; uint32_t ckph = 0;
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
+  constexpr bool PRE_B8 = (LF_TOK_5S_B8_PRE != 0) && BIAS_E8;
+#if LF_TOK_BIAS_HOIST
+  uint32_t bA0 = 0u, bA1 = 0u;
+  if constexpr (BIAS_E8) {
+    bA0 = smBase + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    bA1 = smBase + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0), "+r"(bA1));
+  }
+#endif
+  uint32_t bRaw[4];
+  auto loadRaw5s3 = [&](int bs, uint32_t bph) __attribute__((always_inline)) {
+    barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+    ldsm4x(bRaw, bA0 + (uint32_t)bs * BIAS_TX);
+#else
+    ldsm4x(bRaw, smBase + (uint32_t)bs * BIAS_TX + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4)));
+#endif
+  };
 
   auto doQ = [&](int tq, int t, uint32_t kSD, uint32_t vSD, int ksWait, uint32_t kphWait, int ksRel, int vsWait, uint32_t vphWait,
                  TokPvAcc<PV_HACC, MAT_L>& acc, __half2& peaks, __half2& threshold, uint32_t& bFold,
                  float& l0, float& l1, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value, LAST_M = decltype(lastTag)::value;
     const int bs = cbs;
-    const uint32_t bph = cbph;
+    [[maybe_unused]] const uint32_t bph = cbph;
     if (++cbs == NB) { cbs = 0; cbph ^= 1u; }
-    barWait(bFull + bs, bph);
     uint32_t S[keys / 4];
-    const uint32_t bS = smBase + (uint32_t)bs * BIAS_TX;
-    loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+    if constexpr (PRE_B8) {
+      e4m3x4ToF16x2Pair(bRaw[0], S[0], S[2]);
+      e4m3x4ToF16x2Pair(bRaw[1], S[1], S[3]);
+      if constexpr (keys >= 32) {
+        e4m3x4ToF16x2Pair(bRaw[2], S[4], S[6]);
+        e4m3x4ToF16x2Pair(bRaw[3], S[5], S[7]);
+      }
+      if constexpr (keys >= 48) {
+        uint32_t r4[4];
+#if LF_TOK_BIAS_HOIST
+        ldsm4x(r4, bA1 + (uint32_t)bs * BIAS_TX);
+#else
+        ldsm4x(r4, smBase + (uint32_t)bs * BIAS_TX + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4)));
+#endif
+        e4m3x4ToF16x2Pair(r4[0], S[8],  S[10]);
+        e4m3x4ToF16x2Pair(r4[1], S[9],  S[11]);
+        if constexpr (keys >= 64) {
+          e4m3x4ToF16x2Pair(r4[2], S[12], S[14]);
+          e4m3x4ToF16x2Pair(r4[3], S[13], S[15]);
+        }
+      }
+    } else {
+      barWait(bFull + bs, bph);
+#if LF_TOK_BIAS_HOIST
+      if constexpr (BIAS_E8) {
+        const uint32_t bSlotOff = (uint32_t)bs * BIAS_TX;
+        loadBiasKeysB8T<keys>(bA0 + bSlotOff, bA1 + bSlotOff, S);
+      } else {
+        const uint32_t bS = smBase + (uint32_t)bs * BIAS_TX;
+        loadBiasKeys<keys, false>(bS, brow, bkb, S);
+      }
+#else
+      const uint32_t bS = smBase + (uint32_t)bs * BIAS_TX;
+      loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
+#endif
+    }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
@@ -6930,6 +7024,9 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
         l0 += p0; l1 += p1;
       }
     }
+    if constexpr (PRE_B8) {
+      if (LAST_M == 0 || ksRel < 0) loadRaw5s3(cbs, cbph);
+    }
     wgWait0(); fenceR(S); acc.fence();
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
@@ -6952,6 +7049,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
 
+  if constexpr (PRE_B8) loadRaw5s3(0, 0u);
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
