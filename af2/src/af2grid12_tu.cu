@@ -164,8 +164,14 @@ __device__ __forceinline__ void ln8Safe16(RowPtrFn rowPtr, const float* sSc, con
       }
       const float vS = tree(qs) * (1.f / 128.f);
       if (needCold) {
-        mean = mS * 0x1p+72f;
-        inv = (vS == 0.f) ? rsqrtf(1e-5f) : (rsqrtf(vS) * S);
+        // Stay in scaled coordinates through the subtraction. Undoing S here
+        // can overflow v-mean or flush a subnormal reciprocal to zero.
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v[i].x *= S; v[i].y *= S; v[i].z *= S; v[i].w *= S;
+        }
+        mean = mS;
+        inv = (vS == 0.f) ? 0.f : rsqrtf(vS);
       }
     }
 #pragma unroll
