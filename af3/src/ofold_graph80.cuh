@@ -975,7 +975,7 @@ inline void msaTrunkV2T(const Ctx& c, const MsaPass& mp, PT* z, const float* emb
   lin(emb, p("token_projection/weight"), query, T, Ce, Cm);
   msaEmbedK<<<blocks(R * (size_t)Cm), 256, 0, STREAM>>>(m, p("msa_projection/weight"), mp.tok, mp.del, query, S, T, Cm, Wd);
   const L g = p.sub("row_gate");
-  const int Hg = g.dim("msa_projection/weight", 0);
+  const int Hg = rowGateWidth(g);
   float* qz = tmpf((size_t)T * Cm);
   float* qn = tmpf((size_t)T * Cm);
   float* q = tmpf((size_t)T * Hg);

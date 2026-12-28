@@ -15,6 +15,11 @@ __global__ void msaEmbedK(float* m, const float* W, const int* tok, const int* d
   float f0 = fminf(fmaxf(d, 0.f), 1.f), f1 = atanf(d / 3.f) * (2.f / 3.14159265358979f);
   m[t] = W[(size_t)c * Wd + tok[q]] + (W[(size_t)c * Wd + Wd - 2] * f0 + W[(size_t)c * Wd + Wd - 1] * f1) + query[(size_t)tt * C + c];
 }
+inline int rowGateWidth(const L& g) {
+  const int Hg = g.dim("msa_projection/weight", 0);
+  if (Hg > 64) lfFailJob("OpenFold: the MSA row gate has more than 64 channels");      // (rowGateK pools 64)
+  return Hg;
+}
 // MsaRowGate's per-row scores: pooled hidden (H wide) over the scoring columns and the four alignment statistics
 __global__ void rowGateK(const float* hid, const int* tok, const int* del, const int* qtok, const float* scoreCol,
                          const float* tokMask, int S, int T, int H, const float* Ws, const float* bs, float* score) {
@@ -307,8 +312,7 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   msaEmbedK<<<blocks(R * Cm), 256, 0, STREAM>>>(m, p("msa_projection/weight"), mp.tok, mp.del, query, S, T, Cm, Wd);
   // the row gate (scoring columns: polymer tokens, token mask)
   const L g = p.sub("row_gate");
-  const int Hg = g.dim("msa_projection/weight", 0);
-  if (Hg > 64) lfFailJob("OpenFold: the MSA row gate has more than 64 channels");      // (rowGateK pools 64)
+  const int Hg = rowGateWidth(g);
   float* qz = tmpf((size_t)T * Cm); float* qn = tmpf((size_t)T * Cm); float* q = tmpf((size_t)T * Hg);
   maskRows(qz, query, c.polyMask, T, Cm);          // (a column no row scores: every row's polymer mask is the same)
   ln(qz, qn, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
