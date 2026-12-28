@@ -893,6 +893,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `LF_QKV_ALLE8`, 1 (unchanged) | PLUMB, after aozalevsky's layer study | Hopper, `--fp8 --approx`, denoiser | 0 keeps the query and key projection in f16, as Boltz-2 has it, with values and gate in e4m3. Being scored on OpenBind-0. |
 | Batch 13 inputs, #327 | andorfc; follow-up CODEX | all cards | An empty piece in `--sequence` is no longer a chain. `--job` with a `--sequence` of colons alone is still refused. |
 | cpp #328 `LF_BOLTZ2_FORCE`, off | yoakiyama | Boltz-2, all cards | A pocket with `force: true` steers the sampler as Boltz 2.2.1 does: the binder chain against each contact token, one group a token, in token order. Groups, sizes and thresholds equal Boltz's own featuriser's on four inputs (author). |
+| #905, cpp #329 `LF_PHYS_GUIDE`, off | yoakiyama; KITE's review | Boltz-2, Protenix-2, all cards | A declared bond between two chains is held under 2.0 A while sampling, as both models' own guidance does (weight 0.15, every iteration). Works with or without `LF_BOLTZ2_FORCE`. A bond already inside the bound is left alone (author: disulfide 1.706 and 1.707 A). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
