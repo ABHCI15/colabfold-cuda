@@ -2023,12 +2023,12 @@ static int foldMain(int argc, char** argv) {
         if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
         CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere && !affinityPass,
-                            [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
-                                      // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
-                              if (last || !shortHere) return;
+                            (last || !shortHere) ? std::function<void()>{} : std::function<void()>([&] {
+                              // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
+                              // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            }, /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
+                            }), /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
         CONF_DEFER = nullptr;
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
