@@ -195,12 +195,14 @@ inline double distPtr3(const double* a, const double* b) {
 }
 
 // Reusable spin-first worker team capped to hardware_concurrency() to avoid OS scheduler preemption stalls.
+// Every multi-thread dispatch acts as a full generation barrier across all T - 1 helpers so variable useT
+// across consecutive batches can never straddle generations or race on fnPtr / caller stack state.
 struct ResidueWorkerTeam {
   int T = 1;
-  std::atomic<uint64_t> gen{0};
-  std::atomic<int> activeWorkers{0};
+  uint64_t curGen = 0;
+  // Packed (gen << 16) | useT; useT == 0 with gen > 0 signals shutdown.
+  std::atomic<uint64_t> state{0};
   std::atomic<int> doneCnt{0};
-  std::atomic<bool> stop{false};
   const std::function<void(int, int)>* fnPtr = nullptr;
   std::vector<std::thread> workers;
 
@@ -212,29 +214,29 @@ struct ResidueWorkerTeam {
 #endif
   }
 
-  explicit ResidueWorkerTeam(int maxThreads) {
+  explicit ResidueWorkerTeam(int maxThreads, bool capToHw = true) {
     const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
-    T = std::max(1, std::min(maxThreads, hw));
+    T = std::max(1, capToHw ? std::min(maxThreads, hw) : maxThreads);
     if (T <= 1) return;
     workers.reserve((size_t)(T - 1));
     for (int t = 1; t < T; ++t) {
       workers.emplace_back([this, t] {
-        uint64_t seen = 0;
+        uint64_t seenGen = 0;
         while (true) {
-          uint64_t cur = gen.load(std::memory_order_acquire);
+          uint64_t s = state.load(std::memory_order_acquire);
           int spins = 0;
-          while (cur == seen) {
+          while ((s >> 16) == seenGen) {
             if (++spins < 4096) cpuPause();
             else std::this_thread::yield();
-            cur = gen.load(std::memory_order_acquire);
+            s = state.load(std::memory_order_acquire);
           }
-          if (stop.load(std::memory_order_relaxed)) return;
-          seen = cur;
-          const int act = activeWorkers.load(std::memory_order_relaxed);
-          if (t <= act) {
-            (*fnPtr)(t, act + 1);
-            doneCnt.fetch_add(1, std::memory_order_release);
+          seenGen = (s >> 16);
+          const int useT = (int)(s & 0xffffu);
+          if (useT == 0) return;
+          if (t < useT) {
+            (*fnPtr)(t, useT);
           }
+          doneCnt.fetch_add(1, std::memory_order_acq_rel);
         }
       });
     }
@@ -242,8 +244,8 @@ struct ResidueWorkerTeam {
 
   ~ResidueWorkerTeam() {
     if (T <= 1) return;
-    stop.store(true, std::memory_order_relaxed);
-    gen.fetch_add(1, std::memory_order_release);
+    ++curGen;
+    state.store(curGen << 16, std::memory_order_release);
     for (auto& w : workers) w.join();
   }
 
@@ -256,12 +258,12 @@ struct ResidueWorkerTeam {
     }
     std::function<void(int, int)> wrap = [&](int tid, int tot) { f(tid, tot); };
     fnPtr = &wrap;
-    activeWorkers.store(useT - 1, std::memory_order_relaxed);
     doneCnt.store(0, std::memory_order_relaxed);
-    gen.fetch_add(1, std::memory_order_release);
+    ++curGen;
+    state.store((curGen << 16) | (uint64_t)(useT & 0xffff), std::memory_order_release);
     f(0, useT);
     int spins = 0;
-    while (doneCnt.load(std::memory_order_acquire) < useT - 1) {
+    while (doneCnt.load(std::memory_order_acquire) < T - 1) {
       if (++spins < 4096) cpuPause();
       else std::this_thread::yield();
     }
