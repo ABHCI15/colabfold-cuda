@@ -140,6 +140,8 @@ constexpr int K_KEEP = LF_SPARSE_GRID80_K;
 constexpr int NK_KEEP = K_KEEP / BK;
 constexpr size_t SMEM_BYTES = 8192;
 #endif
+// WIDE always uses 32 queries and shares one list across eight rows.
+constexpr int WIDE_QB = 32, WIDE_RB = 8;
 constexpr int WIDE_K_KEEP = LF_SPARSE_GRID80_WIDE_K;
 constexpr int WIDE_NK_KEEP = WIDE_K_KEEP / BK;
 constexpr int WIDE_K_LONG = LF_SPARSE_GRID80_WIDE_K_LONG;
@@ -265,9 +267,9 @@ inline MetaLayout layout(int n, size_t rows) {
 inline size_t metaBytes(int n, size_t rows) { return layout(n, rows).totalBytes; }
 
 inline MetaLayout layoutWideFor(int n, size_t rows, int heads, int nkKeep) {
-  const size_t G = (rows + RB - 1) / RB;
+  const size_t G = (rows + WIDE_RB - 1) / WIDE_RB;
   const size_t H = (size_t)heads;
-  const size_t nqBlk = (size_t)(n + QB - 1) / QB;
+  const size_t nqBlk = (size_t)(n + WIDE_QB - 1) / WIDE_QB;
   const size_t nkBlk = (size_t)(n + BK - 1) / BK;
   MetaLayout m{};
   size_t cur = 0;
@@ -303,8 +305,8 @@ inline size_t bytesPerRow(int n) { return (groupBytes(n) + RB - 1) / RB; }
 inline size_t fixedBytes(int n) { return metaBytes(n, 0) + groupBytes(n); }
 
 // Wide zero-PairBias_sel form: only metaBytesWide is allocated (no PairBias_sel buffer).
-inline size_t groupBytesWide(int n, int heads) { return metaBytesWide(n, RB, heads) - metaBytesWide(n, 0, heads); }
-inline size_t bytesPerRowWide(int n, int heads) { return (groupBytesWide(n, heads) + RB - 1) / RB; }
+inline size_t groupBytesWide(int n, int heads) { return metaBytesWide(n, WIDE_RB, heads) - metaBytesWide(n, 0, heads); }
+inline size_t bytesPerRowWide(int n, int heads) { return (groupBytesWide(n, heads) + WIDE_RB - 1) / WIDE_RB; }
 inline size_t fixedBytesWide(int n, int heads) { return metaBytesWide(n, 0, heads) + groupBytesWide(n, heads); }
 
 // True iff the compiled binary contains sm_80+ device code for the Bean kernel. Call outside capture.
@@ -314,7 +316,7 @@ bool wideReady();
 
 // Launch evolved selector + zero-copy Direct-QKVg Bean v0.5.3 sparse attention kernel.
 void launch(const half* qkvg, const half* bias, int stride, half* out,
-            int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, cudaStream_t stream);
+            int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream);
 
 // Launch zero-PairBias_sel fused selector + pure-16-bit Tensor Core sparse attention kernel.
 // Supports H in [4..16], D=32, both half and __nv_bfloat16 output, row or direct-transposed col output.

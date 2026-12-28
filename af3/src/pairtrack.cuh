@@ -3503,7 +3503,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                              sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, pre.c_str());
       if (spWide128) {
         perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
-      } else if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+      } else if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) &&
+                 !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
+                 sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
         perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
       }
 #endif
@@ -3574,10 +3576,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
       }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-      // (the sparse form chooses its keys for eight rows together: a chunk ends between two such groups, or the room at hand
-      // would change the choice - KITE's finding)
-      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > (size_t)sparsegrid80::RB &&
-          (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % sparsegrid80::RB;
+      // End a chunk on a group boundary. Splitting a group changes its selected keys (KITE).
+      const size_t spGroupRows = spWide128 ? sparsegrid80::WIDE_RB : sparsegrid80::RB;
+      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > spGroupRows &&
+          !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
+          (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % spGroupRows;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -3816,8 +3819,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
-                 && (R >= (size_t)n || R % sparsegrid80::RB == 0) &&
-                 r0 % sparsegrid80::RB == 0 && (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi) &&
+                 && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
+                 r0 % sparsegrid80::WIDE_RB == 0 && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
                  sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
           if (sparsegrid80::launchWide<half>(qkvgOut, bias, stride, gathered, n, heads, rows, scale, false,
@@ -3831,11 +3834,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
+                 && !(LF_SPARSE_GRID80_QB16 && (spWide128 || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD))
+                 && (!LF_SPARSE_GRID80_QB16 || (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi))
                  && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytes(n, rows));
           const size_t spBiasElems = sparsegrid80::biasSelElements(n, rows);
           half* spBias = spBiasElems ? scratch<half>("grid.sp.pbsel", spBiasElems) : nullptr;
-          sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias, STREAM);
+          if (LF_SPARSE_GRID80_QB16) fl90::PV_HACC_USED = true;
+          sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias,
+                               LF_SPARSE_GRID80_QB16 ? fl90::pvOvfDev() : nullptr, STREAM);
           CK(cudaGetLastError());
         }
 #endif
@@ -4258,7 +4265,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       R = std::min<size_t>(R, std::max<size_t>(1, leverRows("grid.rows", perRowFb, maxR, baseSpare)));
     }
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
-    if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::RB) R -= R % sparsegrid80::RB;
+    if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::WIDE_RB) R -= R % sparsegrid80::WIDE_RB;
 #endif
   }
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
@@ -4664,8 +4671,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
         bool directDone = false;
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
-        if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::RB == 0) &&
-            (r0 % sparsegrid80::RB == 0) && (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi) &&
+        if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
+            (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
             sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
           if (sparsegrid80::launchWide<P16>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut,
@@ -5096,7 +5103,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
             sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, gPre.c_str())) {
           perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
-        } else if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) && sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
+        } else if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) &&
+                   !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
+                   sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
           perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
         }
 #endif

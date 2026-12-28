@@ -2226,21 +2226,21 @@ __device__ __forceinline__ uint32_t smem_ptr(const void* p) {
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
   uint32_t a = smem_ptr(dst);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(src));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(src) : "memory");
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() {
-  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 __device__ __forceinline__ void ldmx4(unsigned d[4], const void* p) {
   uint32_t a = smem_ptr(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void ldmx4t(unsigned d[4], const void* p) {
   uint32_t a = smem_ptr(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void mma16816(float c[4], const unsigned a[4], const unsigned b[2]) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -2303,10 +2303,13 @@ pool_qb16_k(
       const int kcnt = kt1 - kt0;
       float s1 = 0.f, s2 = 0.f;
       int cnt = 0;
+      bool badV = false;
       for (int b = b0; b < b1; ++b) {
         const half* row = qkvg + ((size_t)b * N + kt0) * 512 + (4 + h) * 32 + d;
         for (int t = 0; t < kcnt; ++t) {
           const float x = __half2float(row[(size_t)t * 512]);
+          // Unselected blocks never reach the value product. Surface nonfinite values here too.
+          badV |= !isfinite(__half2float(row[(size_t)t * 512 + 128]));
           s1 += x;
           s2 = fmaf(x, x, s2);
           ++cnt;
@@ -2316,6 +2319,7 @@ pool_qb16_k(
       const float mu  = s1 * inv;
       k32[((size_t)gh * nkBlk + kb) * 32 + d] = __float2half(mu);
       float var = (mu != mu || s2 != s2) ? (mu + s2) : fmaxf(s2 * inv - mu * mu, 0.f);
+      if (badV) var = NAN;
       #pragma unroll
       for (int m = 16; m > 0; m >>= 1) var += __shfl_xor_sync(0xffffffffu, var, m);
       if (d == 0) kRad[(size_t)gh * nkBlk + kb] = sqrtf(var);
@@ -2326,7 +2330,7 @@ pool_qb16_k(
 #endif
 }
 
-// Kernel 2 (QB16): Fast Bias LSE Aggregator (16x8 tiles, b_lse only; NaN tiles prioritized via +1e30f!).
+// Kernel 2 (QB16): Bias log-mean-exp for a 16x8 tile. Pass NaN and positive infinity through to the selector.
 __global__ void __launch_bounds__(128)
 agg_bias_lse_qb16_k(
     const half* __restrict__ bias,
@@ -2367,7 +2371,8 @@ agg_bias_lse_qb16_k(
       }
     }
     const float cnt = (float)max(qcnt * kcnt, 1);
-    b_lse[outBase + kb] = has_nan ? 1e30f : (isfinite(mx) ? (mx + logf(fmaxf(esum, 1e-30f)) - logf(cnt)) : -1e30f);
+    if (has_nan || mx == INFINITY) b_lse[outBase + kb] = NAN;
+    else b_lse[outBase + kb] = mx == -INFINITY ? -1e30f : mx + logf(fmaxf(esum, 1e-30f)) - logf(cnt);
   }
 #else
   (void)bias; (void)b_lse; (void)N; (void)stride; (void)nqBlk; (void)nkBlk;
@@ -2384,7 +2389,7 @@ select_topk_qb16_k(
     const float* __restrict__ kRad,
     const float* __restrict__ b_lse,
     int32_t* __restrict__ blkIdx,
-    int nqBlk, int nkBlk, float scale) {
+    int nqBlk, int nkBlk, float scale, unsigned* pvOvf) {
 #if SPARSEGRID80_DEV
   const int qb0  = (int)blockIdx.x * 4;
   const int gh   = (int)blockIdx.y;
@@ -2410,6 +2415,7 @@ select_topk_qb16_k(
   const float* krBase = kRad + (size_t)gh * nkBlk;
   const int nqValid = min(4, nqBlk - qb0);
 
+  bool bad = false;
   for (int kb = tid; kb < nkBlk; kb += 128) {
     const uint4* kp = reinterpret_cast<const uint4*>(kBase + (size_t)kb * 32);
     half2 a0 = __float2half2_rn(0.f), a1 = __float2half2_rn(0.f);
@@ -2437,10 +2443,12 @@ select_topk_qb16_k(
       if (q < nqValid) {
         const size_t bo = ((size_t)h * nqBlk + (qb0 + q)) * nkBlk + kb;
         const float sc = (dots[q] + C_RAD * sm_qr[q] * kr) * scale + b_lse[bo];
-        sm_sc[q][kb] = (sc != sc) ? 1e30f : sc;
+        bad |= !isfinite(sc);
+        sm_sc[q][kb] = isfinite(sc) ? sc : 1e30f;
       }
     }
   }
+  if (__any_sync(0xffffffffu, bad) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
   __syncthreads();
 
   if (wid >= nqValid) return;
@@ -2478,7 +2486,7 @@ select_topk_qb16_k(
     blkIdx[((size_t)gh * nqBlk + qb) * NK_SEL + lane] = sel_i;
   }
 #else
-  (void)q32; (void)qRad; (void)k32; (void)kRad; (void)b_lse; (void)blkIdx; (void)nqBlk; (void)nkBlk; (void)scale;
+  (void)q32; (void)qRad; (void)k32; (void)kRad; (void)b_lse; (void)blkIdx; (void)nqBlk; (void)nkBlk; (void)scale; (void)pvOvf;
 #endif
 }
 
@@ -2491,9 +2499,9 @@ direct_bias_exp2_qb16_k(
     const half* __restrict__ pairBias,
     const int32_t* __restrict__ blkIdx,
     half* __restrict__ out,
-    int B, int N, int stride, int NQ, float scaleLog2) {
+    int B, int N, int stride, int NQ, float scaleLog2, unsigned* pvOvf) {
 #if SPARSEGRID80_DEV
-  extern __shared__ half sm[];
+  extern __shared__ __align__(16) half sm[];
   const int qb   = (int)blockIdx.x;
   const int by   = (int)blockIdx.y;
   const int b    = by >> 2;
@@ -2636,6 +2644,7 @@ direct_bias_exp2_qb16_k(
     __syncwarp();
   }
 
+  bool bad = false;
   #pragma unroll
   for (int j = 0; j < 2; ++j) {
     const int pos = q0 + 8 * j;
@@ -2648,13 +2657,17 @@ direct_bias_exp2_qb16_k(
       float2 gv = __half22float2(*reinterpret_cast<const half2*>(gate + 8 * d));
       const float sx = 1.f / (1.f + __expf(-gv.x));
       const float sy = 1.f / (1.f + __expf(-gv.y));
-      *reinterpret_cast<half2*>(dst + 8 * d) = __floats2half2_rn(
+      const half2 y = __floats2half2_rn(
           acc[d][2 * j] * invd * sx, acc[d][2 * j + 1] * invd * sy);
+      const uint32_t bits = *reinterpret_cast<const uint32_t*>(&y);
+      bad |= (bits & 0x7c00u) == 0x7c00u || (bits & 0x7c000000u) == 0x7c000000u;
+      *reinterpret_cast<half2*>(dst + 8 * d) = y;
     }
   }
+  if (__any_sync(0xffffffffu, bad) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #else
   (void)qkvg; (void)pairBias; (void)blkIdx; (void)out;
-  (void)B; (void)N; (void)stride; (void)NQ; (void)scaleLog2;
+  (void)B; (void)N; (void)stride; (void)NQ; (void)scaleLog2; (void)pvOvf;
 #endif
 }
 
@@ -2789,8 +2802,8 @@ wide_pool_qk_k(
   const int g = gh / heads;
   const int h = gh % heads;
 
-  const int b0 = g * RB;
-  const int b1 = min(B, b0 + RB);
+  const int b0 = g * WIDE_RB;
+  const int b1 = min(B, b0 + WIDE_RB);
   const int kb = qb * 4 + warp;
   const int k0 = kb * BK;
   const int k1 = min(N, k0 + BK);
@@ -2942,8 +2955,8 @@ wide_agg_bias_k(
   const int qb = blockIdx.x;
   const int h = blockIdx.y;
   const int tid = threadIdx.x;
-  const int q0 = qb * QB;
-  const int q1 = min(N, q0 + QB);
+  const int q0 = qb * WIDE_QB;
+  const int q1 = min(N, q0 + WIDE_QB);
   const half* bHead = bias_log2 + (size_t)h * N * stride;
 
   __shared__ float s_lse_t[MAX_NK_BLK];
@@ -3242,7 +3255,7 @@ sparseFlash80K(
     unsigned* __restrict__ pvOvf) {
 #if SPARSEGRID80_WIDE_DEV
   static_assert((NK_KEEP_T % 8) == 0 && NK_KEEP_T >= 8 && NK_KEEP_T <= 32, "NK_KEEP_T must be 8, 16, 24, or 32");
-  constexpr int D = 32, RR = 2, BQ = 32, BK_SLAB = 64, SLABS = NK_KEEP_T / 8;
+  constexpr int D = 32, RR = 2, BQ = WIDE_QB, BK_SLAB = 64, SLABS = NK_KEEP_T / 8;
   constexpr size_t KV_BYTES = (size_t)RR * 2 * BK_SLAB * D * 2;  // 16,384 B
   constexpr size_t B_BYTES  = (size_t)BQ * BK_SLAB * 2;          //  4,096 B
   constexpr size_t STAGE    = KV_BYTES + B_BYTES;                // 20,480 B
@@ -3268,7 +3281,7 @@ sparseFlash80K(
   const int q0 = qb * BQ;
   if (q0 >= n) return;
 
-  const int g = (int)(bRow >> 3);  // RB=8 group shared by bRow and bRow+1 (since bRow is even)
+  const int g = (int)(bRow / WIDE_RB);  // both rows of the pair use the same list
   const int nqBlk = (int)gridDim.x;
   if (tid < NK_KEEP_T) {
     sBlk[tid] = BlkIdx[(((size_t)g * heads + h) * nqBlk + qb) * NK_KEEP_T + tid];
@@ -3539,7 +3552,7 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
                            void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
   if (!bias || !metaBuf || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
-  const int nqBlk = (n + QB - 1) / QB;
+  const int nqBlk = (n + WIDE_QB - 1) / WIDE_QB;
   const int nkBlk = (n + BK - 1) / BK;
   if (stride < nkBlk * BK || nkBlk > MAX_NK_BLK || NK_KEEP_T >= nkBlk) return false;
 
@@ -3551,7 +3564,7 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
   if ((rowStride & 7) != 0 || (posStride & 7) != 0 || (outRowStride & 7) != 0 || (outPosStride & 7) != 0) return false;
 
   const int B = (int)rows;
-  const int G = (B + RB - 1) / RB;
+  const int G = (B + WIDE_RB - 1) / WIDE_RB;
   const MetaLayout m = layoutWideFor(n, rows, heads, NK_KEEP_T);
   char* base = static_cast<char*>(metaBuf);
   float* Q_blk = reinterpret_cast<float*>(base + m.offQblk);
@@ -3571,11 +3584,11 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, scale);
 
   size_t per = (size_t)(65535 / heads) * 2;
-  per &= ~(size_t)(RB - 1);
-  if (per == 0) per = RB;
+  per &= ~(size_t)(WIDE_RB - 1);
+  if (per == 0) per = WIDE_RB;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = (rows - at < per) ? (rows - at) : per;
-    const size_t gOff = (at / RB) * (size_t)heads * nqBlk * NK_KEEP_T;
+    const size_t gOff = (at / WIDE_RB) * (size_t)heads * nqBlk * NK_KEEP_T;
     const dim3 grid((unsigned)nqBlk, (unsigned)(heads * ((r + 1) / 2)));
     if constexpr (std::is_same_v<OT, half>) {
       sparseFlash80K<half, NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP><<<grid, 128, WIDE_SMEM_BYTES, stream>>>(
@@ -3704,7 +3717,7 @@ bool ready() {
   cudaFuncAttributes a{};
 #if LF_SPARSE_GRID80_QB16
   if (cudaFuncGetAttributes(&a, qb16::direct_bias_exp2_qb16_k) != cudaSuccess ||
-      (a.ptxVersion < 80 && a.binaryVersion < 80)) {
+      a.ptxVersion < 80) {
     (void)cudaGetLastError();
     return false;
   }
@@ -3736,7 +3749,8 @@ bool ready() {
 }
 
 void launch(const half* qkvg, const half* bias, int stride, half* out,
-            int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, cudaStream_t stream) {
+            int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream) {
+  (void)pvOvf;
   const int B = (int)rows;
   const int G = (B + RB - 1) / RB;
   const int nqBlk = (n + QB - 1) / QB;
@@ -3758,10 +3772,10 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
   qb16::agg_bias_lse_qb16_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, 0, stream>>>(
       bias, b_lse, n, stride, nqBlk, nkBlk);
   qb16::select_topk_qb16_k<NK_KEEP><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * HEADS)), 128, 0, stream>>>(
-      Q32, Qrad, K32, Krad, b_lse, BlkIdx, nqBlk, nkBlk, scale);
+      Q32, Qrad, K32, Krad, b_lse, BlkIdx, nqBlk, nkBlk, scale, pvOvf);
   const dim3 attGrid((unsigned)nqBlk, (unsigned)(HEADS * B), 1u);
   qb16::direct_bias_exp2_qb16_k<<<attGrid, 32, SMEM_BYTES, stream>>>(
-      qkvg, bias, BlkIdx, out, B, n, stride, nqBlk, scale * 1.4426950408889634f);
+      qkvg, bias, BlkIdx, out, B, n, stride, nqBlk, scale * 1.4426950408889634f, pvOvf);
 #elif LF_SPARSE_GRID80_ANISO
   float* b_mean = reinterpret_cast<float*>(base + m.offBmean);
   (void)biasSelBuf;
