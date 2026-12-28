@@ -88,14 +88,6 @@ inline uint64_t arenaEpochNow() {
 #endif
 }
 
-inline bool arenaLiveEmpty() {
-#if LF_OFOLD_GRAPH
-  return tempArena().live.empty();
-#else
-  return true;
-#endif
-}
-
 inline const void* weightIdentityPtr() {
   const Wp w = P_("pairformer_stack/blocks/pair_attention/hidden_norm/weight");
   return w.h ? (const void*)w.h : (const void*)w.f;
@@ -152,7 +144,9 @@ inline cudaGraphExec_t tryCaptureGraphV2(Fn&& fn) {
   (void)fn;
   return nullptr;
 #else
-  if (capturingNow() || !arenaLiveEmpty()) return nullptr;
+  if (capturingNow()) return nullptr;
+  // t.emb and later d.atomCond remain live across replays. Each captured
+  // body borrows those arrays and releases only its own scratch on STREAM.
   const size_t liveMark = tempArena().live.size();
   cudaGraph_t g = nullptr;
   cudaError_t err = cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal);
@@ -174,7 +168,7 @@ inline cudaGraphExec_t tryCaptureGraphV2(Fn&& fn) {
     throw;
   }
   err = cudaStreamEndCapture(STREAM, &g);
-  if (captureAborted || err != cudaSuccess || !g) {
+  if (captureAborted || err != cudaSuccess || !g || tempArena().live.size() != liveMark) {
     cudaGetLastError();
     if (g) (void)cudaGraphDestroy(g);
     tempArena().rollbackLive(liveMark);
