@@ -2496,7 +2496,7 @@ __global__ void __launch_bounds__(192) vtExpandK(const uint8_t* vt, half* v, int
   }
 }
 // (fable, #1114 block x step window, 12-28) Inside the step window (AF3_QKVG8_WIN, sampler.cuh) only the token blocks lo <= b < hi
-// leave mode 6: AF3_QKVG8_WIN_BLK=lo:hi, default 6:12; 0:24 = every block (the plain window). Natural 1,400-residue chains, 8a2
+// leave mode 6: AF3_QKVG8_WIN_BLK=lo:hi, default 7:9 (6:12 in C340; 16 natural chains +.0083 against +.0084); 0:24 = every block (the plain window). Natural 1,400-residue chains, 8a2
 // R10 S5 T200, 4 chains x 8 seeds x 5 samples, CA lDDT to crystals against mode 6: blocks 6..11 +.0107, every block +.0112,
 // mode 3 in all 200 steps +.0110, block 8 alone +.0067, blocks 6..17 +.0107.
 // qkWinBlkEdge(b): blocks b and b + 1 run different Q / K modes in this step. A mode-6 block's fused Down adds its residual and
@@ -2504,8 +2504,8 @@ __global__ void __launch_bounds__(192) vtExpandK(const uint8_t* vt, half* v, int
 // structures were garbage without any flag: results.tsv 12-26 11:17 and 12-28).
 inline std::pair<int, int> qkWinBlk() {
   static const std::pair<int, int> v = []() -> std::pair<int, int> {
-    int a = 6, z = 12;
-    if (const char* e = getenv("AF3_QKVG8_WIN_BLK")) { if (sscanf(e, "%d:%d", &a, &z) != 2) { a = 6; z = 12; } }
+    int a = 7, z = 9;
+    if (const char* e = getenv("AF3_QKVG8_WIN_BLK")) { if (sscanf(e, "%d:%d", &a, &z) != 2) { a = 7; z = 9; } }
     return {a, z};
   }();
   return v;
