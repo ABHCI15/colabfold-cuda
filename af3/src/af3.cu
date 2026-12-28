@@ -724,7 +724,13 @@ static int foldMain(int argc, char** argv) {
 #endif
     // (OpenBind-0's whole --no-fp8 --approx mode misses its accuracy limit with them, by 0.2 of a DockQ point in 100, and holds it without)
 #if LF_TRIM16_RF3
+#if LF_TRIM16_SM89
+    trim16::rf3 = m == "rosettafold3" && !proc().f32 && lfmath::allowApprox() &&
+                  ((hopperKernels() && !fp8Asked90()) || (ccOf() == 89 && proc().noFp8 && !fp8Tensor()));
+    if (trim16::rf3 && ccOf() == 89) (void)fl90::pvOvfDev();
+#else
     trim16::rf3 = m == "rosettafold3" && !fp8Asked90() && !proc().f32 && lfmath::allowApprox() && hopperKernels();
+#endif
 #endif
     bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)

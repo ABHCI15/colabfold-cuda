@@ -1040,6 +1040,19 @@ template <class TA = half> constexpr size_t triIn256Smem(int C, int warps, int x
 // MT: a warp's row tiles of 16 (its LN'd rows held as MT tiles of A fragments): each weight fragment read from
 // shared memory then feeds MT MMAs where it fed one - the kernel was shared-memory bound (Nsight Compute at 988
 // tokens: the LSU's shared wavefronts 68% of peak, the tensor pipe 57%). Each output's k order is unchanged.
+#if LF_TRIM16_SM89
+constexpr int triInDefaultMinB(int C, int WARPS, int XROUNDS, int MT) {
+  return ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
+       : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1;
+}
+template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
+          int MINB = triInDefaultMinB(C, WARPS, XROUNDS, MT),
+#if LF_TRICONTRACT_H16_SM12
+          class T2 = half, bool OSC = false, bool TRIM16 = false>
+#else
+          class T2 = half, bool TRIM16 = false>
+#endif
+#else
 template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
           int MINB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
                    : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1,
@@ -1047,6 +1060,7 @@ template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false,
           class T2 = half, bool OSC = false>
 #else
           class T2 = half>
+#endif
 #endif
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 128 && WARPS == 4 && MT == 2) ? 2 : 1, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
@@ -1056,7 +1070,11 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 64 && WARPS == 4 &
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
-    const float* __restrict__ bias = nullptr, RectMap rm = {}, bool m8tile = false) {   // m8tile: Wt is [col][k]
+    const float* __restrict__ bias = nullptr, RectMap rm = {}, bool m8tile = false
+#if LF_TRIM16_SM89
+    , unsigned* __restrict__ pvOvf = nullptr
+#endif
+    ) {   // m8tile: Wt is [col][k]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -1133,7 +1151,11 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #endif
   uint32_t xa[MT][KS][4];
   if constexpr (XROUNDS == 1) {
+#if LF_TRIM16_SM89
+    lnRowsToShared<C, R, WARPS, PT, false, LN_ROWS_IN_FLIGHT, true, TRIM16 && LF_TRIM16_SM89_LN>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#else
     lnRowsToShared<C, R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#endif
     __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -1147,7 +1169,11 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     issue(stepOf(0), 0);                // stage 0 sits at smem[0 .. STAGE); Xs sits at smem + STAGE (25.0 KB total at C=128)
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
+#if LF_TRIM16_SM89
+      lnRowsToShared<C, XR, WARPS, PT, false, LN_ROWS_IN_FLIGHT, true, TRIM16 && LF_TRIM16_SM89_LN>(pair, [&](int r) { return pairOf(row0 + ((r >> 4) * MT + mt) * 16 + (r & 15)); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#else
       lnRowsToShared<C, XR, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + ((r >> 4) * MT + mt) * 16 + (r & 15)); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#endif
       __syncthreads();
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) ldsm4(xa[mt][ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
@@ -1159,7 +1185,11 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     issue(stepOf(0), 0);                // (the stages have memory of their own here)
 #pragma unroll 1
     for (int rd = 0; rd < XROUNDS; ++rd) {
+#if LF_TRIM16_SM89
+      lnRowsToShared<C, XR, WARPS, PT, false, 1, true, TRIM16 && LF_TRIM16_SM89_LN>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#else
       lnRowsToShared<C, XR, WARPS, PT, false, 1>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+#endif
       __syncthreads();
       if (warp * 16 / XR == rd) {
 #pragma unroll
@@ -1341,6 +1371,44 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
             Tb[ch * LDT + lr0] = TA(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt] * sb);
             Ta[ch * LDT + lr1] = TA(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt] * sa);
             Tb[ch * LDT + lr1] = TA(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt] * sb);
+            continue;
+          }
+#endif
+#if LF_TRIM16_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if LF_TRICONTRACT_H16_SM12
+          constexpr bool TR_PLANE = TRIM16 && std::is_same_v<TA, __nv_bfloat16> && !BIAS && !OSC;
+#else
+          constexpr bool TR_PLANE = TRIM16 && std::is_same_v<TA, __nv_bfloat16> && !BIAS;
+#endif
+          if constexpr (TR_PLANE) {
+            auto trimPair = [&](float px, float py, float qx, float qy, float mk, int lr) {
+              const half2 p2 = __floats2half2_rn(px, py);
+              uint32_t p2u; memcpy(&p2u, &p2, 4);
+              const bool pBad = ((p2u & 0x7c00u) == 0x7c00u) || (((p2u >> 16) & 0x7c00u) == 0x7c00u);
+              if (mk == 0.f) {
+                if (pBad && pvOvf) atomicExch(pvOvf, 1u);
+                Ta[ch * LDT + lr] = __nv_bfloat16(0.f);
+                Tb[ch * LDT + lr] = __nv_bfloat16(0.f);
+                return;
+              }
+              const half2 t2h = __floats2half2_rn(sigmH(qx) * mk * trim16::PSC<true>, sigmH(qy) * mk * trim16::PSC<true>);
+              uint32_t t2u; memcpy(&t2u, &t2h, 4);
+              const uint32_t g2 = trim16::gated(p2u, t2u);
+              if (pvOvf && (pBad ||
+                            ((t2u & 0x7c00u) == 0x7c00u) || (((t2u >> 16) & 0x7c00u) == 0x7c00u) ||
+                            ((g2 & 0x7c00u) == 0x7c00u) || (((g2 >> 16) & 0x7c00u) == 0x7c00u)))
+                atomicExch(pvOvf, 1u);
+              half2 gh; memcpy(&gh, &g2, 4);
+              const float2 f = __half22float2(gh);
+              const __nv_bfloat162 b2 = __floats2bfloat162_rn(f.x, f.y);
+              uint32_t bu; memcpy(&bu, &b2, 4);
+              bu = trim16::plane(bu);
+              __nv_bfloat162 r2; memcpy(&r2, &bu, 4);
+              Ta[ch * LDT + lr] = r2.x;
+              Tb[ch * LDT + lr] = r2.y;
+            };
+            trimPair(p[mt][nt][0], p[mt][nt][1], q[mt][nt][0], q[mt][nt][1], m0[mt], lr0);
+            trimPair(p[mt][nt][2], p[mt][nt][3], q[mt][nt][2], q[mt][nt][3], m1[mt], lr1);
             continue;
           }
 #endif
