@@ -6537,6 +6537,11 @@ inline void runZy8Qkv(const uint8_t*, const uint8_t*, const float*, const float*
 inline void runQkv16(const half*, const half*, half*, int) {}
 inline bool out16Takes(int, int, int, const half*, float) { return false; }
 inline void runOut16(const half*, const half*, half*, int, int) {}
+// (qkvw8.cuh's, called by name from diffusion.cuh behind LF_TOKW8_QKV: these programs do not link it, so the switch is not for them)
+inline void tu_launchQkvBytes(const uint8_t*, const uint8_t*, const float*, const float*, const float*, uint8_t*, uint8_t*, uint8_t*, int, int,
+                              int, cudaStream_t, bool) {
+  fprintf(stderr, "denoiser: LF_TOKW8_QKV is for cf-af3 alone\n"); lfExit(1);
+}
 #endif
 #else
 // Separate translation unit declarations (af3/src/denoisegemm90_tu.cu).
