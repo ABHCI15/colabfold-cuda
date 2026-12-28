@@ -829,18 +829,18 @@ __device__ __forceinline__ uint32_t v2Ex2Fast0344(uint32_t d) {
 }
 
 #if LF_OFOLD_FLASH80_W6
-// Exact <= 1-ULP FP16 exp2(d) (unscaled) on HFMA2 + INT32 pipes (10 SASS instrs, 0 MUFU).
-// Valid for all finite d <= +8.0 (covers speculative rise hRise=4.0 with 4-unit headroom),
-// exact subnormals down to d=-21.5, -Inf -> +0.0h, Rule-1 NaN -> NaN via __hmax2_nan.
+// Within one half step of rounded exp2(d) for finite half d <= +6.
+// The online kernels allow a rise of 4. Local attention subtracts the row max.
+// -Inf maps to zero. __hmax2_nan propagates NaNs.
 __device__ __forceinline__ uint32_t w6Ex2Deg3(uint32_t d) {
-  const __half2 u = __hmax2_nan(v2AsH2(d), v2AsH2(0xCD80CD80u)); // -22.0h -> t = 1024.0h -> exp2n = +0.0h
-  const __half2 magic = v2AsH2(0x64166416u);                     // 1046.0h = 1024 + 22
+  const __half2 u = __hmax2_nan(v2AsH2(d), v2AsH2(0xCE00CE00u)); // clamp at -24
+  const __half2 magic = v2AsH2(0x64186418u);                     // 1024 + 24
   const __half2 t = __hadd2(u, magic);
   const __half2 f = __hsub2(u, __hsub2(t, magic));
-  __half2 p = __hfma2(v2AsH2(0x0F0B0F0Bu), f, v2AsH2(0x17C117C1u));
-  p = __hfma2(p, f, v2AsH2(0x1D8C1D8Cu));
-  p = __hfma2(p, f, v2AsH2(0x20002000u));                        // 2^-7 * 2^f
-  const uint32_t exp2n = (v2AsU32(t) & 0x001F001Fu) << 10;       // 2^(n + 7)
+  __half2 p = __hfma2(v2AsH2(0x070B070Bu), f, v2AsH2(0x0FC10FC1u));
+  p = __hfma2(p, f, v2AsH2(0x158C158Cu));
+  p = __hfma2(p, f, v2AsH2(0x18001800u));                        // 2^-9 * 2^f
+  const uint32_t exp2n = (v2AsU32(t) & 0x001F001Fu) << 10;       // 2^(n + 9), zero for n = -24
   return v2AsU32(__hmul2(p, v2AsH2(exp2n)));                     // 2^(n + f)
 }
 
@@ -1103,7 +1103,7 @@ ofoldFlash80V2K(ofoldFlash80::AttnP16 p) {
   const int g = lane >> 2;
   const int tig = lane & 3;
 
-#if LF_OFOLD_FLASH80_V4
+#if LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_W6  // match launch16Masked::makeGrid on the D=64 fallback too
   int b, q0;
   v4DecodeBHQ<BQ>((int)blockIdx.x, p.B, p.Lq, b, q0);
   const int h = (int)blockIdx.y;
@@ -1587,7 +1587,7 @@ ofoldFlash80HaccK(ofoldFlash80::AttnP16 p) {
   const int g = lane >> 2;
   const int tig = lane & 3;
 
-#if LF_OFOLD_FLASH80_V4
+#if LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_W6  // match launch16Masked::makeGrid on the D=64 fallback too
   int b, q0;
   v4DecodeBHQ<BQ>((int)blockIdx.x, p.B, p.Lq, b, q0);
   const int h = (int)blockIdx.y;
