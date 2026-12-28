@@ -222,7 +222,7 @@ __global__ void packTriIn128I8K(const half* __restrict__ Wp, const half* __restr
   const bool valid = (uMax > 0x0d800000u && !nonFinite);
   const float mx = __uint_as_float(uMax);
   const float sc = valid ? __fdiv_rn(127.f, mx) : 0.f;
-  const int8_t qv = valid ? (int8_t)max(-127, min(127, __float2int_rn(wv * sc))) : (int8_t)0;
+  const int8_t qv = valid ? (int8_t)(uint8_t)__float_as_uint(__fmaf_rn(wv, sc, 12582912.f)) : (int8_t)0;
   const int kc = k >> 6, kl = k & 63;
   const size_t dst = (size_t)t * 8192u + ((size_t)kc * 64u + (size_t)cl) * 64u + (size_t)kl;
   reinterpret_cast<int8_t*>(out)[dst] = qv;
