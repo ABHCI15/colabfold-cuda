@@ -101,8 +101,10 @@ static int rangeChecks() {
           for (float x : gradB) ebwd = std::isfinite(x) ? std::max(ebwd, std::fabs(double(x))) : INFINITY;
         }
       }
-      const double bwdBar = c.bwdMode == 2 ? 3e-3 : 1e-3;
-      const bool pass = eo <= 1. / 128 && el < 1e-3 && ebwd < bwdBar;
+      const double eoBar = (c.bwdMode == 2 && tc) ? 0. : 1. / 128;
+      const double elBar = tc ? 5e-3 : 1e-3;   // (tc sums BF16-rounded weights into lse: <= 2^-8 vs unrounded closed form)
+      const double bwdBar = (c.bwdMode == 2 && tc) ? 1e-6 : (c.bwdMode == 2 ? 3e-3 : 1e-3);
+      const bool pass = eo <= eoBar && el < elBar && ebwd < bwdBar;
       std::printf("  %-12s tc=%d out=%10.5g rel=%.3e lse_err=%.3e bwd_err=%.3e  %s\n",
                   c.name, tc, first, eo, el, ebwd, pass ? "PASS" : "FAIL");
       fails += !pass;
@@ -178,7 +180,7 @@ int main() {
       el = std::max(el, (double)std::fabs(x - y));
     }
     // (bf16 outputs: the two forms round P to bf16 alike, and sum in a different order - a few bf16 ulps of the max)
-    const bool ok = eo < 2e-2 && eog < 2e-2 && eg == 0 && el < 1e-3;
+    const bool ok = eo < 2e-2 && eog < 2e-2 && eg == 0 && el < 5e-3;   // (lse sums the bf16-rounded weights: <= 2^-8)
     printf("n %4d sd %.0f%s%s: o %.2e, o g %.2e, gate %.1e (relative to the max), lse %.2e  %s\n", n, c.sd,
            c.holes ? " masked keys" : "", c.deadRow ? " + a row masked whole" : "", eo, eog, eg, el, ok ? "PASS" : "FAIL");
     fails += !ok;
@@ -259,7 +261,7 @@ int main() {
       if (i % n == 1) {
         rows &= la[i] == -INFINITY && lb[i] == -INFINITY && la[N + i] == 0.f && lb[N + i] == 0.f;
       } else {
-        rows &= std::fabs((la[i] + la[N + i]) - (lb[i] + lb[N + i])) < 1e-3f;
+        rows &= std::fabs((la[i] + la[N + i]) - (lb[i] + lb[N + i])) < 5e-3f;
       }
     }
     const size_t masked = (size_t)(n - 1) * H * n;
@@ -269,6 +271,119 @@ int main() {
            n, badA, badB, rel, (int)path, (int)rows, ok ? "PASS" : "FAIL");
     fails += !ok;
     GK(cudaFree(m)); GK(cudaFree(nb));
+  }
+
+  // Sweep all 256 bias steps from 1/64 to 4 in both key orders (B = 3, V = 1, dO = 1):
+  // rounded-weight denominator makes constant V exact (out == 1) and shared bias gradient zero in every order.
+  {
+    int missFwd = 0, missBwd = 0;
+    double maxDb = 0;
+    constexpr int B = 3, D = 32, n = 256, rows = B * n, count = rows * D;
+    for (int ord = 0; ord < 2; ++ord) {
+      for (int st = 1; st <= 256; ++st) {
+        Scratch scratch;
+        const float bstep = st / 64.f;
+        const int split = ord == 0 ? 64 : 192;
+        const float b0 = ord == 0 ? 0.f : bstep, b1 = ord == 0 ? bstep : 0.f;
+        std::vector<float> hbias((size_t)n * n);
+        for (int r = 0; r < n; ++r)
+          for (int k = 0; k < n; ++k) hbias[(size_t)r * n + k] = k < split ? b0 : b1;
+        std::vector<uint16_t> ones(count, toBf(1.f));
+        float* db = ARENA.get(hbias.size());
+        bf *q = bfZeros(count), *k = bfZeros(count), *v = bfGet(count), *out = bfGet(count), *dout = bfGet(count);
+        float* lse = ARENA.get(2 * rows);
+        GK(cudaMemcpy(db, hbias.data(), hbias.size() * 4, cudaMemcpyHostToDevice));
+        GK(cudaMemcpy(v, ones.data(), count * 2, cudaMemcpyHostToDevice));
+        GK(cudaMemcpy(dout, ones.data(), count * 2, cudaMemcpyHostToDevice));
+        Sdpa a; a.B = B; a.Q = a.K = n; a.H = 1; a.D = D; a.scale = 1.f / sqrtf((float)D);
+        a.bias[0] = Bias{db, 0, 0, n, nullptr};
+        if (!flash::gridForwardBf(a, q, D, k, D, v, D, out, D, lse, nullptr, D, nullptr, D, true)) { ++missFwd; continue; }
+        std::vector<uint16_t> got(count);
+        GK(cudaMemcpy(got.data(), out, count * 2, cudaMemcpyDeviceToHost));
+        for (auto u : got) if (fromBf(u) != 1.f) { ++missFwd; break; }
+        // Compute di = dot(dO, out) from forward's actual BF16 output (as sdpaBackward's dotBfK does).
+        std::vector<float> dot(rows, 0.f);
+        for (int r = 0; r < rows; ++r) {
+          float acc = 0.f;
+          for (int d = 0; d < D; ++d) acc += fromBf(ones[(size_t)r * D + d]) * fromBf(got[(size_t)r * D + d]);
+          dot[r] = acc;
+        }
+        float *di = ARENA.get(rows), *dq = ARENA.get(count), *dk = ARENA.get(count), *dv = ARENA.get(count), *dnb = ARENA.zeros((size_t)n * n);
+        GK(cudaMemcpy(di, dot.data(), rows * 4, cudaMemcpyHostToDevice));
+        GK(cudaMemsetAsync(dq, 0, count * 4, STREAM));
+        Sdpa b = a; b.bias[0].grad = dnb;
+        flash::backwardBf<D>(b, q, D, k, D, v, D, dout, D, lse, di, dq, D, dk, D, dv, D, false, false);
+        std::vector<float> hdb((size_t)n * n), hdq(count), hdk(count);
+        GK(cudaMemcpy(hdb.data(), dnb, hdb.size() * 4, cudaMemcpyDeviceToHost));
+        GK(cudaMemcpy(hdq.data(), dq, count * 4, cudaMemcpyDeviceToHost));
+        GK(cudaMemcpy(hdk.data(), dk, count * 4, cudaMemcpyDeviceToHost));
+        for (float g : hdb) { maxDb = std::max(maxDb, (double)std::fabs(g)); if (!(std::fabs(g) < 1e-6f)) { ++missBwd; break; } }
+        for (float g : hdq) if (!(std::fabs(g) < 1e-6f)) { ++missBwd; break; }
+        for (float g : hdk) if (!(std::fabs(g) < 1e-6f)) { ++missBwd; break; }
+      }
+    }
+    const bool ok = missFwd == 0 && missBwd == 0;
+    printf("256-step constant-V sweep (both orders, 512 runs): missFwd %d missBwd %d max|dbias| %.2e  %s\n",
+           missFwd, missBwd, maxDb, ok ? "PASS" : "FAIL");
+    fails += !ok;
+  }
+
+  // Gradient check against gridFwdBf + backwardBf on random non-constant (Q, K, V, bias) (dq, dk, dv, dbias).
+  {
+    constexpr int B = 4, H = 4, n = 128, D = 32, HD = H * D;
+    const size_t rows = (size_t)B * n, count = rows * HD, bsz = (size_t)H * n * n;
+    auto rnd = [&](size_t sz, float sd) {
+      float* d; GK(cudaMalloc(&d, sz * 4));
+      curandGenerateNormal(gen, d, sz, 0.f, sd);
+      std::vector<float> h(sz); GK(cudaMemcpy(h.data(), d, sz * 4, cudaMemcpyDeviceToHost));
+      GK(cudaFree(d));
+      return h;
+    };
+    const auto qf = rnd(count, 0.5f), kf = rnd(count, 0.5f), vf = rnd(count, 0.5f), bf0 = rnd(bsz, 0.5f), dof = rnd(count, 0.5f);
+    std::vector<uint16_t> hq(count), hk(count), hv(count), hdo(count);
+    for (size_t i = 0; i < count; ++i) { hq[i] = toBf(qf[i]); hk[i] = toBf(kf[i]); hv[i] = toBf(vf[i]); hdo[i] = toBf(dof[i]); }
+    auto runArm = [&](bool tc, std::vector<float>& gq, std::vector<float>& gk, std::vector<float>& gv, std::vector<float>& gb) {
+      Scratch scratch;
+      bf *q = bfGet(count), *k = bfGet(count), *v = bfGet(count), *out = bfGet(count), *dout = bfGet(count);
+      float *db = ARENA.get(bsz), *dlse = ARENA.get(2 * rows * H), *di = ARENA.get(rows * H);
+      float *dq = ARENA.zeros(count), *dk = ARENA.get(count), *dv = ARENA.get(count), *dnb = ARENA.zeros(bsz);
+      GK(cudaMemcpy(q, hq.data(), count * 2, cudaMemcpyHostToDevice));
+      GK(cudaMemcpy(k, hk.data(), count * 2, cudaMemcpyHostToDevice));
+      GK(cudaMemcpy(v, hv.data(), count * 2, cudaMemcpyHostToDevice));
+      GK(cudaMemcpy(dout, hdo.data(), count * 2, cudaMemcpyHostToDevice));
+      GK(cudaMemcpy(db, bf0.data(), bsz * 4, cudaMemcpyHostToDevice));
+      Sdpa a; a.B = B; a.H = H; a.Q = a.K = n; a.D = D; a.scale = 1.f / sqrtf((float)D);
+      a.bias[0] = Bias{db, 0, (long long)n * n, n, dnb};
+      if (!flash::gridForwardBf(a, q, HD, k, HD, v, HD, out, HD, dlse, nullptr, HD, nullptr, HD, tc)) exit(1);
+      std::vector<uint16_t> ho(count); GK(cudaMemcpy(ho.data(), out, count * 2, cudaMemcpyDeviceToHost));
+      std::vector<float> hdi(rows * H, 0.f);
+      for (size_t r = 0; r < rows; ++r)
+        for (int h = 0; h < H; ++h) {
+          float acc = 0.f;
+          for (int d = 0; d < D; ++d) { const size_t i = r * HD + h * D + d; acc += fromBf(hdo[i]) * fromBf(ho[i]); }
+          hdi[(r / n * H + h) * n + (r % n)] = acc;
+        }
+      GK(cudaMemcpy(di, hdi.data(), hdi.size() * 4, cudaMemcpyHostToDevice));
+      flash::backwardBf<D>(a, q, HD, k, HD, v, HD, dout, HD, dlse, di, dq, HD, dk, HD, dv, HD, false, false);
+      gq.resize(count); gk.resize(count); gv.resize(count); gb.resize(bsz);
+      GK(cudaMemcpy(gq.data(), dq, count * 4, cudaMemcpyDeviceToHost));
+      GK(cudaMemcpy(gk.data(), dk, count * 4, cudaMemcpyDeviceToHost));
+      GK(cudaMemcpy(gv.data(), dv, count * 4, cudaMemcpyDeviceToHost));
+      GK(cudaMemcpy(gb.data(), dnb, bsz * 4, cudaMemcpyDeviceToHost));
+    };
+    std::vector<float> aq, ak, av, ab, bq, bk, bv, bb;
+    runArm(false, aq, ak, av, ab);
+    runArm(true, bq, bk, bv, bb);
+    auto rrms = [](const std::vector<float>& x, const std::vector<float>& y) {
+      double e = 0, d = 0;
+      for (size_t i = 0; i < x.size(); ++i) { e += (double)(x[i] - y[i]) * (x[i] - y[i]); d += (double)x[i] * x[i]; }
+      return std::sqrt(e / std::max(d, 1e-30));
+    };
+    const double eq = rrms(aq, bq), ek = rrms(ak, bk), ev = rrms(av, bv), eb = rrms(ab, bb);
+    const bool ok = eq < 5e-3 && ek < 5e-3 && ev < 5e-3 && eb < 5e-3;
+    printf("non-constant gradcheck (tc5 vs ref): dq %.2e dk %.2e dv %.2e dbias %.2e  %s\n",
+           eq, ek, ev, eb, ok ? "PASS" : "FAIL");
+    fails += !ok;
   }
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;

@@ -275,7 +275,8 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       for (int j = 0; j < 8; ++j) bw[j] = brow ? __ldg(reinterpret_cast<const uint4*>(brow + k0) + j) : make_uint4(0, 0, 0, 0);
     };
     biasLoad(0);
-    float mx = -INFINITY, sum = 0.f;   // (mx: shifted reference peak + LAZY so x - mx <= 0 and P <= 1 always)
+    // Sum the BF16-rounded weights fed to tcgen05.mma so any constant V is exact in every key order.
+    float mx = -INFINITY, sum = 0.f;
     for (int j = 0; j < nk; ++j) {
       const int s = j % TS, i = g * 2 + (j & 1);
       tc5::barWait(kvFull + s, (j / TS) & 1);   // (the key terms)
@@ -305,10 +306,14 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
         mx = nmx;
       }
       const float nm = mx == -INFINITY ? 0.f : mx;
-      float rs = 0.f;
+      uint4 pw[TK / 8];
 #pragma unroll
-      for (int u = 0; u < TK; ++u) { x[u] = ex2(x[u] - nm); rs += x[u]; }
-      sum = sum * alpha + rs;
+      for (int c = 0; c < TK / 8; ++c) {
+        pw[c].x = bf2(ex2(x[c * 8 + 0] - nm), ex2(x[c * 8 + 1] - nm));
+        pw[c].y = bf2(ex2(x[c * 8 + 2] - nm), ex2(x[c * 8 + 3] - nm));
+        pw[c].z = bf2(ex2(x[c * 8 + 4] - nm), ex2(x[c * 8 + 5] - nm));
+        pw[c].w = bf2(ex2(x[c * 8 + 6] - nm), ex2(x[c * 8 + 7] - nm));
+      }
       if (j > 0 && __any_sync(~0u, alpha != 1.f)) {   // O current first: every O += P V of this tile so far
         const int pi = g * 2 + ((j - 1) & 1);
         tc5::barWait(pFree + pi, ((j - 1) >> 1) & 1);
@@ -322,16 +327,20 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       if (j >= 2) { tc5::barWait(pFree + i, ((j - 2) >> 1) & 1); tc5::fenceAfter(); }   // (this buffer's last P read)
       uint16_t* P = Ps + i * TQ * TK;
 #pragma unroll
-      for (int c = 0; c < TK / 8; ++c) {
-        uint4 w;
-        w.x = bf2(x[c * 8 + 0], x[c * 8 + 1]); w.y = bf2(x[c * 8 + 2], x[c * 8 + 3]);
-        w.z = bf2(x[c * 8 + 4], x[c * 8 + 5]); w.w = bf2(x[c * 8 + 6], x[c * 8 + 7]);
-        *reinterpret_cast<uint4*>(P + ((r >> 3) * (TK / 8) + c) * 64 + (r & 7) * 8) = w;
-      }
+      for (int c = 0; c < TK / 8; ++c)
+        *reinterpret_cast<uint4*>(P + ((r >> 3) * (TK / 8) + c) * 64 + (r & 7) * 8) = pw[c];
       tc5::fenceProxy();
       tc5::fenceBefore();
       __syncwarp();
       if (lane == 0) tc5::barArrive(pFull + i);
+      float rs0 = 0.f, rs1 = 0.f;
+#pragma unroll
+      for (int c = 0; c < TK / 2; ++c) {
+        const uint32_t w = (&pw[c >> 2].x)[c & 3];
+        rs0 += __uint_as_float(w << 16);
+        rs1 += __uint_as_float(w & 0xffff0000u);
+      }
+      sum = fmaf(sum, alpha, rs0 + rs1);
     }
     const int li = g * 2 + ((nk - 1) & 1);
     tc5::barWait(pFree + li, ((nk - 1) >> 1) & 1);
@@ -707,19 +716,12 @@ gridFwdTcTma(Sdpa a,
         }
         const float nm = mx == -INFINITY ? 0.f : mx;
         const float2 negNm = make_float2(-nm, -nm);
-        float2 rs0 = make_float2(0.f, 0.f), rs1 = make_float2(0.f, 0.f);
         uint32_t pw[32];
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
           const float2 d = tc5::add2(make_float2(x[2 * c], x[2 * c + 1]), negNm);
-          const float e0 = ex2(d.x), e1 = ex2(d.y);
-          if (c & 1) rs1 = tc5::add2(rs1, make_float2(e0, e1));
-          else       rs0 = tc5::add2(rs0, make_float2(e0, e1));
-          pw[c] = bf2(e0, e1);
+          pw[c] = bf2(ex2(d.x), ex2(d.y));
         }
-        const float2 rst = tc5::add2(rs0, rs1);
-        sum = fmaf(sum, alpha, rst.x + rst.y);
-
         if (j > 0 && __any_sync(~0u, alpha != 1.f)) {
           tc5::barWaitS(pFree + rr * 2 + ((t - 1) & 1), ((t - 1) >> 1) & 1);
           tc5::fenceAfter();
@@ -741,6 +743,14 @@ gridFwdTcTma(Sdpa a,
         tc5::fenceBefore();
         __syncwarp();
         if (lane == 0) tc5::barArrive(pFull + ip);
+
+        float rs0 = 0.f, rs1 = 0.f;
+#pragma unroll
+        for (int c = 0; c < 32; ++c) {
+          rs0 += __uint_as_float(pw[c] << 16);
+          rs1 += __uint_as_float(pw[c] & 0xffff0000u);
+        }
+        sum = fmaf(sum, alpha, rs0 + rs1);
       }
 
       const int tl = k * nk + nk - 1;
