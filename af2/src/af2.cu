@@ -1144,6 +1144,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
+  // A later pass can fail while earlier callbacks still borrow hAsym and the other host arrays.
+  struct PassGuard {
+    bool active;
+    ~PassGuard() noexcept { if (active) try { TAP().drain(); } catch (...) {} }
+  } passGuard{tapPasses};
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
@@ -1191,6 +1196,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
+  passGuard.active = false;
   if (profile && !warm) trace.stop(30);
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
