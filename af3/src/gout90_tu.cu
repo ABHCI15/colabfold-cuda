@@ -199,6 +199,7 @@ void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool go
   auto launch = [&](const auto& base) {
     using Base = std::decay_t<decltype(base)>;
     gridbias90::Params<Base> p{};
+    static_assert(gridbias90::Params<Base>::oneLayout());
     static_cast<Base&>(p) = base;
     p.gateBias = p.qb ? p.qb + 384 : nullptr; p.outBias = p.ob;
     launchGoutTransImpl(use3, ab3, w1h, goE8, kind, p, sms, stream, usePdl, gatherE8);
@@ -445,6 +446,7 @@ void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold
                           cudaStream_t stream, bool usePdl, bool gatherE8, const float* gateBias, const float* outBias) {
   gridbias90::Params<ParamsGG> p{};
   gridbias90::Params<ParamsGGE> pe{};
+  static_assert(gridbias90::Params<ParamsGG>::oneLayout() && gridbias90::Params<ParamsGGE>::oneLayout());
   if (useEdge) static_cast<ParamsGGE&>(pe) = *pge; else static_cast<ParamsGG&>(p) = *pg;
   p.gateBias = pe.gateBias = gateBias; p.outBias = pe.outBias = outBias;
   launchGoutGinImpl(useEdge, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, gg3wg, qkvE8, &p, &pe, grid, stream, usePdl, gatherE8);
