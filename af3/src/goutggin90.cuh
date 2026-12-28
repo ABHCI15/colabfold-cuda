@@ -8,11 +8,6 @@
 //   - EDGE mode (1 <= n % 64 <= 16, e.g. 261 tail=5, 522 tail=10): packs 4 consecutive rows of the short tail into one 64-row tile
 //     ({64, 16, 4} loads/pair store, 4x {128, 1, 16}/{64, 1, 16} transposed qkvgOut stores), cutting 261-tok tiles 1305 -> 1110 (-15%).
 #pragma once
-// The column attention's packed FP16 keys and values without --approx too (today only where its sums are FP16). The numbers it
-// multiplies are the same; the sums run in another order. OB0 at 1,000 tokens: trunk -1.6% (H100). Off until gated.
-#ifndef LF_GG_KV16_PACK
-#define LF_GG_KV16_PACK 0
-#endif
 
 struct FuseGin {
   bool want = false, done = false, swapBias = false, k8 = false, q8 = false, q16Pre = false;
@@ -2052,7 +2047,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
   static const int ggHaccEnv = haccAllowed() ? 1 : 0;
   const bool ggHaccBase = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
-  const bool canPackCol = (ggFold && (ggHaccBase || (k8 ? fl90::vsmoothV8tOn() : LF_GG_KV16_PACK != 0))) || biased;
+  const bool canPackCol = (ggFold && (ggHaccBase || (k8 && fl90::vsmoothV8tOn()))) || biased;
   const int pv8 = fl90::pv8Level();
   const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
   const bool wantColKv816Pack = canPackCol && !wantColV8t && k8 && q8 && fl90::kv816PackWillConsume(n, 4, 32);
