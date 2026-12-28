@@ -35,6 +35,9 @@
 #ifndef LF_OPM_HAD64_ROT
 #define LF_OPM_HAD64_ROT 1
 #endif
+#ifndef LF_OPM_HAD64_SR4
+#define LF_OPM_HAD64_SR4 0
+#endif
 #ifndef LF_OPM_HAD64_MIN_S
 #define LF_OPM_HAD64_MIN_S 128
 #endif
@@ -373,6 +376,37 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
     atomicExch(ovf, 1u);
 }
 
+#if LF_OPM_HAD64_SR4
+// Each sub-chunk has a multiple of 32 rows. Share the four right scales
+// across four rows, splitting the columns to keep small prefixes parallel.
+__global__ void __launch_bounds__(256)
+opmRescale4RowsK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
+                 const float* __restrict__ SR, half* __restrict__ P,
+                 int M, int Mp, float down, unsigned* ovf) {
+  const int r = 4 * (int)blockIdx.x;
+  const float4 l = reinterpret_cast<const float4*>(SL)[blockIdx.x];
+  const float sl[4] = {l.x * down, l.y * down, l.z * down, l.w * down};
+  const int c4 = M >> 2;
+  const int4* yr = reinterpret_cast<const int4*>(Pi32 + (size_t)r * Mp);
+  uint2* outr = reinterpret_cast<uint2*>(P + (size_t)r * M);
+  unsigned bad = 0;
+  for (int j4 = blockIdx.y * blockDim.x + threadIdx.x; j4 < c4; j4 += gridDim.y * blockDim.x) {
+    const float4 s = reinterpret_cast<const float4*>(SR)[j4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int4 v = yr[(size_t)i * (Mp >> 2) + j4];
+      const half2 o0 = __floats2half2_rn((float)v.x * (sl[i] * s.x), (float)v.y * (sl[i] * s.y));
+      const half2 o1 = __floats2half2_rn((float)v.z * (sl[i] * s.z), (float)v.w * (sl[i] * s.w));
+      const uint2 u = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+      outr[(size_t)i * c4 + j4] = u;
+      bad |= ((u.x & 0x7c007c00u) + 0x04000400u) | ((u.y & 0x7c007c00u) + 0x04000400u);
+    }
+  }
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0) && !(threadIdx.x & 31))
+    atomicExch(ovf, 1u);
+}
+#endif
+
 #endif  // LF_OPM_HAD64_I8 || LF_OPM_HAD64_STANDALONE
 
 #ifndef LF_OPM_HAD64_STANDALONE
@@ -474,9 +508,18 @@ inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
   const int32_t ia = 1, ib = 0;
   const int nSub = OPM_BISUB * p.O; // 1024
   auto rescale = [&](int j0, int sub, int skip) {
+#if LF_OPM_HAD64_SR4
+    const int groups = sub * p.O / 4;
+    // Match the original full tile's 1024 blocks when there are enough columns.
+    const int stripes = std::min((p.M + 1023) / 1024, (1024 + groups - 1) / groups);
+    opmRescale4RowsK<<<dim3(groups, stripes), 256, 0, STREAM>>>(
+        p.Pi32 + (size_t)skip * p.O * p.Mp, p.SL + (i0 + j0) * p.O, p.SR,
+        P + (size_t)j0 * p.O * p.M, p.M, p.Mp, down, p.ovf);
+#else
     opmRescaleI32ToHalfK<<<(unsigned)(sub * p.O), 256, 0, STREAM>>>(
         p.Pi32 + (size_t)skip * p.O * p.Mp, p.SL + (i0 + j0) * p.O, p.SR,
         P + (size_t)j0 * p.O * p.M, sub * p.O, p.M, p.Mp, down, p.ovf);
+#endif
   };
   // The previous GEMM computed all 32 rows, even where its output chunk
   // ended early. Output projection reads P and leaves Pi32 intact. Consume
