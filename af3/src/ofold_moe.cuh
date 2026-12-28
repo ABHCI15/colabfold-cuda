@@ -253,10 +253,8 @@ __global__ void combineK(float* out, const float* Y, const int* posSlot, const f
 //  2. Pre-converted FP16 activation buffer (toHalfMaskK) shared by shared_expert + groupedUp80K, plus swigluToHalfK
 //     for shared_expert output (eliminates 3x per-call toHalfRowsK launches & allocations).
 //  3. Adaptive BM in {16, 32, 64, 128} mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 + cp.async.cg + ldmatrix.x4
-//     with bank-conflict-free sw32 SMEM, FP16 Hb (0-ULP vs stock groupedHK<false> half cast), BN=128 Down-projection
-//     with fused warp-coalesced FP32 atomicAdd epilogue (eliminating Yb HBM traffic & combineK; note FP32 atomicAdd
-//     introduces non-deterministic reduction order across the 7 routed experts, while default LF_OFOLD_MOE80=0 keeps
-//     stock deterministic combineK), and zero-Hb fused Up+Gate+SiLU+Down (groupedFusedSmall80K) for C=64, Hd in {16, 32}.
+//     with sw32 SMEM and FP16 Hb. Each routed expert writes to a private slot.
+//     combineK sums those slots in increasing expert order, as in the original implementation.
 namespace moe80 {
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -442,12 +440,12 @@ route80K(const float* __restrict__ logits, const int* __restrict__ groups, const
   if (tid < NE && sCounts[tid]) atomicAdd(&counts[tid], sCounts[tid]);
 }
 
-// Per-expert prefix sum, tileExpert table, tail padding slotPos=-1 / slotWeight=0 (eliminates full-buffer memset),
+// Per-expert prefix sum, tileExpert table, tail padding slotPos=-1 (eliminates full-buffer memset),
 // and resets counts[e]=0 for the next page.
 __global__ void __launch_bounds__(64)
 scan80K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cursor,
         int* __restrict__ tileExpert, int* __restrict__ nTiles,
-        int* __restrict__ slotPos, float* __restrict__ slotWeight, int bm) {
+        int* __restrict__ slotPos, int bm) {
   __shared__ int off[NE + 1];
   __shared__ int cnt[NE];
   const int e = threadIdx.x;
@@ -470,15 +468,14 @@ scan80K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cu
   for (int t = o0 / bm; t < o1 / bm; ++t) tileExpert[t] = e;
   for (int s = o0 + cnt[e]; s < o1; ++s) {
     slotPos[s] = -1;
-    slotWeight[s] = 0.f;
   }
 }
 
-// Block-aggregated slot assignment: 128 threads/CTA for high 108-SM wave fill, reduces global atomicAdd
-// contention on cursor[64] by up to 128x and stores slotWeight[s] directly alongside slotPos[s].
+// Integer counters assign private slots. Only thread t uses sel[t] here, so replace the
+// expert id in place with the resulting slot for combineK. A masked row keeps its -1.
 __global__ void __launch_bounds__(128)
-assign80K(const int* __restrict__ sel, const float* __restrict__ wsel, const int* __restrict__ offset,
-          int* __restrict__ cursor, int* __restrict__ slotPos, float* __restrict__ slotWeight, uint32_t tot) {
+assign80K(int* __restrict__ sel, const int* __restrict__ offset,
+          int* __restrict__ cursor, int* __restrict__ slotPos, uint32_t tot) {
   __shared__ int sCnt[NE];
   __shared__ int sBase[NE];
   const int tid = threadIdx.x;
@@ -488,11 +485,9 @@ assign80K(const int* __restrict__ sel, const float* __restrict__ wsel, const int
   const uint32_t t = (uint32_t)blockIdx.x * 128u + (uint32_t)tid;
   int e = -1;
   int loc = 0;
-  float w = 0.f;
   if (t < tot) {
     e = sel[t];
     if (e >= 0) {
-      w = wsel[t];
       loc = atomicAdd(&sCnt[e], 1);
     }
   }
@@ -504,7 +499,7 @@ assign80K(const int* __restrict__ sel, const float* __restrict__ wsel, const int
   if (e >= 0) {
     const int s = sBase[e] + loc;
     slotPos[s] = (int)(t / (uint32_t)TOPK);
-    slotWeight[s] = w;
+    sel[t] = s;
   }
 }
 
@@ -685,12 +680,11 @@ groupedUp80K(const half* __restrict__ A, const int* __restrict__ slotPos,
 #endif
 }
 
-// Adaptive sm_80 Down-projection + fused weighted scatter-accumulate into out[p, n]:
-//   out[slotPos[s], n] += slotWeight[s] * (Hb[s] @ W3_e^T)[n]
+// Adaptive sm_80 down projection. The tile owns the rows [tile * BM, (tile + 1) * BM).
 // Valid (BM, BN) combos: (128,128)[256t, dyn 48KB], (64,128), (32,128), (64,64), (32,64), (16,64). ST=3, BK=32.
 template <int BM, int BN, int ST>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
-groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                const half* __restrict__ W3, long long wStride, int N, int K,
                const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -707,7 +701,6 @@ groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos, con
   constexpr uint32_t SB_B = (uint32_t)(BN * BK * 2);
   constexpr uint32_t STAGE_B = SA_B + SB_B;
   constexpr uint32_t RING_B = (uint32_t)ST * STAGE_B;
-  constexpr int EPI_ROWS = WM_WARPS * 16;
 
   const int tile = (int)blockIdx.x;
   if (tile >= *nTiles) return;
@@ -718,15 +711,12 @@ groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos, con
   extern __shared__ __align__(16) uint8_t dynSmem[];
   __shared__ __align__(16) half staticSmem[(BM == 128) ? 16 : (ST * (BM + BN) * BK)];
   half* stagePtr = (BM == 128) ? reinterpret_cast<half*>(dynSmem) : staticSmem;
-  float* epiPtr = reinterpret_cast<float*>(stagePtr);
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
     const size_t s = (size_t)tile * BM + tid;
     rows[tid] = slotPos[s];
-    wts[tid] = slotWeight[s];
   }
   __syncthreads();
 
@@ -828,42 +818,28 @@ groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos, con
   const int g = lane >> 2, tig = lane & 3;
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
-    const int rA = wm * 16 + g;
+    const int rA = (wm * MI + mi) * 16 + g;
     const int rB = rA + 8;
 #pragma unroll
     for (int nj = 0; nj < 2 * NJ; ++nj) {
-      const int col = wn * (NJ * 16) + nj * 8 + tig * 2;
-      epiPtr[rA * BN + col]     = acc[mi][nj][0];
-      epiPtr[rA * BN + col + 1] = acc[mi][nj][1];
-      epiPtr[rB * BN + col]     = acc[mi][nj][2];
-      epiPtr[rB * BN + col + 1] = acc[mi][nj][3];
+      const int col = n0 + wn * (NJ * 16) + nj * 8 + tig * 2;
+      if (col >= N) continue;
+      float* base = out + (size_t)tile * BM * N + col;
+      *reinterpret_cast<float2*>(base + rA * N) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
+      *reinterpret_cast<float2*>(base + rB * N) = make_float2(acc[mi][nj][2], acc[mi][nj][3]);
     }
-    __syncthreads();
-    for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
-      const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
-      const int p = rows[gr];
-      if (p < 0) continue;
-      const float w = wts[gr];
-      float* dstRow = out + (size_t)p * (size_t)N + n0;
-#pragma unroll
-      for (int c = lane; c < BN; c += 32) {
-        if (n0 + c < N) atomicAdd(dstRow + c, w * epiPtr[rl * BN + c]);
-      }
-    }
-    if (mi + 1 < MI) __syncthreads();
   }
 #else
-  (void)Hb; (void)slotPos; (void)slotWeight; (void)W3; (void)wStride; (void)N; (void)K;
+  (void)Hb; (void)slotPos; (void)W3; (void)wStride; (void)N; (void)K;
   (void)tileExpert; (void)nTiles; (void)out;
   __trap();
 #endif
 }
 
-// Zero-Hb Fused Up+Gate+SiLU+Down+ScatterAdd for C=64, HD in {16, 32} (Template 64->16->64 & MSA Seq 64->32->64).
-// Keeps intermediate Hb entirely in SMEM (0 HBM round-trips for Hb and Yb!).
+// C=64, HD in {16,32}. Keep the intermediate Hb in shared memory and write just the final slot.
 template <int BM, int HD>
 __global__ void __launch_bounds__((BM / 16) * 32, 2)
-groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos, const float* __restrict__ slotWeight,
+groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos,
                      const half* __restrict__ W1, const half* __restrict__ W2, const half* __restrict__ W3,
                      const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -892,16 +868,13 @@ groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos
       half Hs[BM * 32];
       half W3s[64 * 32];
     } p2;
-    float epi[BM * 64];
   } sm;
   __shared__ int rows[BM];
-  __shared__ float wts[BM];
 
   const int tid = threadIdx.x;
   if (tid < BM) {
     const size_t s = (size_t)tile * BM + tid;
     rows[tid] = slotPos[s];
-    wts[tid] = slotWeight[s];
   }
   __syncthreads();
 
@@ -1030,29 +1003,17 @@ groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos
       mmaH(acc[2 * nj + 1], af, bf[2], bf[3]);
     }
   }
-  __syncthreads();
 
-  // Phase 3: stage 16x64 per warp into sm.epi and warp-coalesced scatter-add into out[p, 0..63].
+  // Phase 3: one writer per (slot, channel). Padded slots are never read by combineK.
 #pragma unroll
   for (int nj = 0; nj < 8; ++nj) {
     const int col = nj * 8 + tig * 2;
-    sm.epi[rA * 64 + col]     = acc[nj][0];
-    sm.epi[rA * 64 + col + 1] = acc[nj][1];
-    sm.epi[rB * 64 + col]     = acc[nj][2];
-    sm.epi[rB * 64 + col + 1] = acc[nj][3];
-  }
-  __syncwarp();
-  for (int i = 0; i < 16; ++i) {
-    const int r = warp * 16 + i;
-    const int p = rows[r];
-    if (p < 0) continue;
-    const float w = wts[r];
-    float* dst = out + (size_t)p * 64u;
-    atomicAdd(dst + lane,      w * sm.epi[r * 64 + lane]);
-    atomicAdd(dst + lane + 32, w * sm.epi[r * 64 + lane + 32]);
+    float* base = out + (size_t)tile * BM * 64 + col;
+    *reinterpret_cast<float2*>(base + rA * 64) = make_float2(acc[nj][0], acc[nj][1]);
+    *reinterpret_cast<float2*>(base + rB * 64) = make_float2(acc[nj][2], acc[nj][3]);
   }
 #else
-  (void)A; (void)slotPos; (void)slotWeight; (void)W1; (void)W2; (void)W3;
+  (void)A; (void)slotPos; (void)W1; (void)W2; (void)W3;
   (void)tileExpert; (void)nTiles; (void)out;
   __trap();
 #endif
@@ -1125,12 +1086,18 @@ inline int chooseBM80(size_t np, int C, int Hd) {
   return 64;
 }
 
-inline void moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
+inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   const bool fusedSmall = (C == 64 && (Hd == 16 || Hd == 32));
-  const size_t maxByHb = ((size_t)128 << 20) / std::max<size_t>(1, (size_t)TOPK * (size_t)Hd);
+  // Bound all three requests together. Reserve 128 rows per expert for tile padding
+  // and 8 KiB for scan metadata and 64-element alignment. No 4096-row floor on short calls.
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)NE * 128 * (4 + 4 * (size_t)C + 2 * (size_t)Hd);
+  const size_t work = std::max<size_t>(NE, std::max<size_t>(2 * (size_t)Hd, TOPK * (size_t)C));
+  const size_t perRow = 4 * (2 * TOPK + 1) + 4 * (TOPK + work) + 2 * ((size_t)C + TOPK * (size_t)Hd);
+  if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = fusedSmall ? (size_t)65536 : (size_t)49152;
-  const size_t page = std::max<size_t>(4096, std::min<size_t>(P, std::min(maxByHb, maxByL2)));
+  const size_t page = std::min(P, std::min(maxByL2, (cap - fixed) / perRow));
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm) / maxBm) * maxBm;
@@ -1151,13 +1118,15 @@ inline void moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
 
   const size_t nLog = align64(page * NE);
   const size_t nSgv = align64(page * Hd);
-  const size_t nFlt = nLog + nSel + nSlots + 2 * nSgv;
+  // The router, shared expert and routed outputs are disjoint in time on STREAM.
+  // Only wsel has to survive until the combine.
+  const size_t nFlt = nSel + std::max(nLog, std::max(2 * nSgv, maxSlots * (size_t)C));
   float* fBuf = tmpf(nFlt);
-  float* logits = fBuf;
-  float* wsel = logits + nLog;
-  float* slotWeight = wsel + nSel;
-  float* sg = slotWeight + nSlots;
+  float* wsel = fBuf;
+  float* logits = fBuf + nSel;
+  float* sg = logits;
   float* sv = sg + nSgv;
+  float* Yb = logits;
 
   // Hb (half) also serves as sgh (shared_expert SwiGLU half input) before groupedUp80K starts.
   const size_t nXph = align64(page * C);
@@ -1180,9 +1149,8 @@ inline void moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
     gemmF32(xp, ff("router/weight"), logits, np, C, NE);
     route80K<<<blocks(np, 16), 128, 0, STREAM>>>(logits, groups + p0, vp, ff("routing_bias"),
                                                  ff("global_routing_bias"), sel, wsel, counts, np);
-    scan80K<<<1, NE, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, slotWeight, bm);
-    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotWeight,
-                                                          (uint32_t)(np * TOPK));
+    scan80K<<<1, NE, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bm);
+    assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     // 2. Single FP32->FP16 activation conversion (masked on invalid rows) + shared expert directly into op.
     toHalfMaskK<<<blocks(np * (size_t)(C >> 2), 256), 256, 0, STREAM>>>(xp, xph, vp, np, C);
@@ -1191,25 +1159,25 @@ inline void moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
     swigluToHalfK<<<blocks((np * (size_t)Hd) >> 2, 256), 256, 0, STREAM>>>(sg, sv, Hb, (np * (size_t)Hd) >> 2);
     gemm(Hb, se("output_projection/weight"), op, np, Hd, C);
 
-    // 3. Adaptive sm_80 Tensor Core routed experts + fused weighted scatter-accumulate into op.
+    // 3. The routed experts write their unweighted FP32 results to Yb.
     if (fusedSmall) {
       if (Hd == 16) {
         if (bm == 16)
-          groupedFusedSmall80K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 16><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 16><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       } else {
         if (bm == 16)
-          groupedFusedSmall80K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
         else
-          groupedFusedSmall80K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, slotWeight, w1.h, w2.h, w3.h, tileExpert, nTiles, op);
+          groupedFusedSmall80K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       }
     } else {
       if (bm == 16) {
         groupedUp80K<16, 32, 3><<<dim3(tiles, (Hd + 31) / 32), 64, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, Hb);
         groupedDown80K<16, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-            Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+            Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
       } else if (bm == 32) {
         if (Hd % 64 == 0) {
           groupedUp80K<32, 64, 3><<<dim3(tiles, (Hd + 63) / 64), 128, 0, STREAM>>>(
@@ -1220,30 +1188,32 @@ inline void moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
         }
         if (C % 128 == 0) {
           groupedDown80K<32, 128, 3><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80K<32, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       } else if (bm == 128) {
         groupedUp80K<128, 64, 3><<<dim3(tiles, (Hd + 63) / 64), 256, 49152, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, Hb);
         groupedDown80K<128, 128, 3><<<dim3(tiles, (C + 127) / 128), 256, 49152, STREAM>>>(
-            Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+            Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
       } else {
         groupedUp80K<64, 64, 3><<<dim3(tiles, (Hd + 63) / 64), 128, 0, STREAM>>>(
             xph, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C, tileExpert, nTiles, Hb);
         if (C % 128 == 0) {
           groupedDown80K<64, 128, 3><<<dim3(tiles, (C + 127) / 128), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         } else {
           groupedDown80K<64, 64, 3><<<dim3(tiles, (C + 63) / 64), 128, 0, STREAM>>>(
-              Hb, slotPos, slotWeight, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, op);
+              Hb, slotPos, w3.h, (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
         }
       }
     }
+    combineK<<<blocks(np * C), 256, 0, STREAM>>>(op, Yb, sel, wsel, vp, np, C);
   }
   fr(iBuf); fr(fBuf); fr(hBuf);
+  return true;
 }
 
 }  // namespace moe80
@@ -1261,8 +1231,7 @@ inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, 
   if (half16 && w2.h && w3.h && moe80::canDispatch80(C, Hd)) {
     const L se = ff.sub("shared_expert");
     if (se("gate_projection/weight").h && se("value_projection/weight").h && se("output_projection/weight").h) {
-      moe80::moeSwiglu80(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
-      return;
+      if (moe80::moeSwiglu80(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return;
     }
   }
 #endif

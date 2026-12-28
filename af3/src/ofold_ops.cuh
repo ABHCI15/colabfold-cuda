@@ -22,7 +22,12 @@ namespace ofo {
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
 inline LF_TLS std::vector<void*> FOLD_OWNED;
+#if LF_OFOLD_GRAPH
+template <class T> inline T* directAlloc(size_t n, bool upload = false);
+template <class T> T* odallocT(size_t n) { T* p = directAlloc<T>(n); FOLD_OWNED.push_back((void*)p); return p; }
+#else
 template <class T> T* odallocT(size_t n) { T* p = dallocT<T>(n); FOLD_OWNED.push_back((void*)p); return p; }
+#endif
 inline float* odalloc(size_t n) { return odallocT<float>(n); }
 inline void freeOwned(void* p) {   // one of them early, once nothing after reads it
   if (!p) return;
@@ -175,6 +180,31 @@ struct TempArena {
 inline TempArena& tempArena() {
   static LF_TLS TempArena a;
   return a;
+}
+// Context arrays and the per-pass uploads live outside the arena. On a
+// failed request the cached slabs are still part of the device footprint.
+// Retire only wholly idle slabs and retry after the graph release hooks.
+template <class T> inline T* directAlloc(size_t n, bool upload) {
+  if (capturingNow()) throw ArenaCaptureMiss{};
+  if (n > SIZE_MAX / sizeof(T)) lfFailJob("ofold: direct allocation size overflow");
+  const size_t bytes = std::max<size_t>(n, 1) * sizeof(T);
+  T* p = nullptr;
+  // Preserve the upload path's raw allocation. Its short-lived rows never
+  // appear in a graph. Incrementing MEM_GEN here would prevent trunk reuse.
+  auto allocate = [&] { return upload ? lfMalloc(&p, bytes) : devMalloc(&p, bytes); };
+  cudaError_t err = allocate();
+  if (err == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    tempArena().releaseIdle();
+    err = allocate();
+  }
+  if (err == cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    scratchReportOOM("ofold direct allocation", bytes);
+    lfFailJob("ofold: out of device memory");
+  }
+  CK(err);
+  return p;
 }
 inline void TempArena::ensureForgetHook() {
   if (forgetHooked) return;

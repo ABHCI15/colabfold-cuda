@@ -86,7 +86,7 @@ inline void destroyTrunkGraph() { trunkGraphCache().destroy(); }
 // one recycle: pair recycle, template, MSA stack, single recycle, Pairformer
 template <class PT>
 inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
-                       int cycle) {
+                       int cycle, [[maybe_unused]] bool anotherPass) {
   using XT = typename XOf<PT>::T;
   const size_t P = (size_t)c.T * c.T;
   PT* z = t.Z<PT>();
@@ -126,9 +126,13 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
     if (!gc.warmed) {
       runSingleAndPairformer();
       gc.warmed = true;
-      gc.key.arenaEpoch = tempArena().epoch;
+      // Arena growth uses devMalloc, which advances MEM_GEN. The next
+      // pass can capture against the state left by the eager pass.
+      if (gc.key == cur) gc.key.memGen = MEM_GEN;
     } else {
-      if (!gc.exec && !gc.refused) {
+      // An existing graph can still replay on the last pass. Avoid
+      // constructing a new one just before destroyTrunkGraph().
+      if (anotherPass && !gc.exec && !gc.refused) {
         if (!tryCaptureGraph(gc.exec, runSingleAndPairformer)) gc.refused = true;
       }
       if (gc.exec) CK(cudaGraphLaunch(gc.exec, STREAM));
@@ -146,9 +150,9 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
   }
 }
 inline void trunkPass(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
-                      int cycle) {
-  if (t.z16) trunkPassT<bf16>(c, t, mp, mask2T, taps, cycle);
-  else trunkPassT<float>(c, t, mp, mask2T, taps, cycle);
+                      int cycle, bool anotherPass) {
+  if (t.z16) trunkPassT<bf16>(c, t, mp, mask2T, taps, cycle, anotherPass);
+  else trunkPassT<float>(c, t, mp, mask2T, taps, cycle, anotherPass);
 }
 
 // ---------------------------------------------------------------- the denoiser's context (noise-independent)
@@ -209,6 +213,9 @@ __global__ void concatColsK(TD* dst, const TA* a, int ca, const float* b, int cb
   size_t r = t / w; int k = (int)(t % w);
   dst[t] = stf<TD>(k < ca ? ldf(a[r * ca + k]) : b[r * cb + k - ca]);
 }
+#ifndef LF_OFOLD_BIAS_PAGE_MIB
+#define LF_OFOLD_BIAS_PAGE_MIB 0
+#endif
 // the token encoder's per-block pair biases from the conditioned pair (noise-independent)
 template <class PT>
 inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
@@ -219,6 +226,29 @@ inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
   const bool narrow = !std::is_same_v<PT, float>;
   if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * P * d.Htok);
   if (!narrow && !d.tokBias) d.tokBias = odalloc((size_t)d.nTok * P * d.Htok);
+#if LF_OFOLD_BIAS_PAGE_MIB > 0
+  // Limit the two temporary requests. The final biases keep their full
+  // [block, pair, head] layout and are reused by every denoising step.
+  const size_t perRow = sizeof(XT) * d.Cz + (narrow ? sizeof(float) * d.Htok : 0);
+  const size_t limit = perRow ? ((size_t)LF_OFOLD_BIAS_PAGE_MIB << 20) / perRow : P;
+  if (P > limit) {
+    const size_t page = limit >= 256 ? limit / 256 * 256 : std::max<size_t>(limit, 1);
+    XT* zn = tmp<XT>(page * d.Cz);
+    float* bf = narrow ? tmpf(page * d.Htok) : nullptr;
+    for (int b = 0; b < d.nTok; ++b) {
+      const float* w = te("pair_norms/weight") + (size_t)b * d.Cz;
+      const Wp proj = te("bias_projections/weight") + (size_t)b * d.Htok * d.Cz;
+      for (size_t r = 0; r < P; r += page) {
+        const size_t n = std::min(page, P - r), off = ((size_t)b * P + r) * d.Htok;
+        ln((const PT*)d.pair + r * d.Cz, zn, n, d.Cz, w);
+        gemm(zn, proj, narrow ? bf : d.tokBias + off, n, d.Cz, d.Htok);
+        if (narrow) cvt(d.tokBiasH + off, bf, n * d.Htok);
+      }
+    }
+    fr(zn); fr(bf);
+    return;
+  }
+#endif
   XT* zn = tmp<XT>(P * d.Cz);
   float* bf = narrow ? tmpf(P * d.Htok) : nullptr;
   for (int b = 0; b < d.nTok; ++b) {
@@ -753,13 +783,7 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   const float cnoise = (logf(sigma) - logf(SIGMA_DATA)) * 0.25f;
 #if LF_OFOLD_GRAPH
   auto& gc = denoiseGraphCache();
-  if (!gc.dParams) {
-    if (devMalloc(&gc.dParams, sizeof(SigmaParams)) != cudaSuccess) {
-      cudaGetLastError();
-      scratchReportOOM("ofold sigma params", sizeof(SigmaParams));
-      lfFailJob("ofold: out of device memory");
-    }
-  }
+  if (!gc.dParams) gc.dParams = directAlloc<SigmaParams>(1);
   const int hi = sigma >= 16.f ? 1 : 0;
   setSigmaParamsK<<<1, 1, 0, STREAM>>>(gc.dParams, cin, cskip, cout, cnoise);
   if (!GRAPHS || STAGES) {
@@ -773,7 +797,9 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
     denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
     gc.warmed[hi] = true;
     if (hi == 1) gc.warmed[0] = true;   // high-noise allocations & cuBLAS shapes are a strict superset of low-noise
-    gc.key.arenaEpoch = tempArena().epoch;
+    // Preserve invalidation if the other noise regime has a graph, or
+    // if returning idle slabs reset the key during the eager pass.
+    if (!gc.exec[1 - hi] && gc.key == cur) gc.key.memGen = MEM_GEN;
     return;
   }
   if (!gc.exec[hi] && !gc.refused[hi]) {

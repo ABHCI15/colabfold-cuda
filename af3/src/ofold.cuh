@@ -85,7 +85,11 @@ constexpr int INTER_PAIR[4][4] = {{4, 5, 6, 7}, {5, 8, 9, 10}, {6, 9, 11, 12}, {
 
 template <class V> inline auto put(const V& h) {
   using T = typename V::value_type;
+#if LF_OFOLD_GRAPH
+  T* d = directAlloc<T>(h.size(), true);
+#else
   T* d = nullptr; CK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(T)));
+#endif
   if (!h.empty()) CK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
   return d;
 }
@@ -199,8 +203,12 @@ inline MsaPass msaPass(const Ctx& c, const Host& h, const std::vector<int>& rows
     tok[s * T + t] = h.msaTok[(size_t)rows[s] * T + t]; del[s * T + t] = h.msaDel[(size_t)rows[s] * T + t];
     g[s * T + t] = mod[t]; v[s * T + t] = h.tokMask[t] ? 1.f : 0.f;
   }
-  mp.tok = put(tok); mp.del = put(del); mp.groups = put(g); mp.valid = put(v);
-  owned.push_back(mp.tok); owned.push_back(mp.del); owned.push_back(mp.groups); owned.push_back(mp.valid);
+  // A later upload can fail while the earlier ones still need releasing.
+  owned.reserve(owned.size() + 4);
+  mp.tok = put(tok); owned.push_back(mp.tok);
+  mp.del = put(del); owned.push_back(mp.del);
+  mp.groups = put(g); owned.push_back(mp.groups);
+  mp.valid = put(v); owned.push_back(mp.valid);
   return mp;
 }
 // OFold's _sample_msa_indices: a depth uniform in 1..rows (at most 16384), a random permutation's prefix
@@ -516,7 +524,7 @@ inline int foldOne(const Opts& o) {
   for (size_t p = 0; p < rows.size(); ++p) {
     auto& passOwned = storage.pass;
     MsaPass mp = msaPass(c, h, rows[p], passOwned);
-    trunkPass(c, t, mp, c.pairMask, oracle ? &taps : nullptr, (int)p);
+    trunkPass(c, t, mp, c.pairMask, oracle ? &taps : nullptr, (int)p, p + 1 < rows.size());
     CK(cudaStreamSynchronize(STREAM));
     for (void* q : passOwned) CK(cudaFree(q));
     passOwned.clear();
@@ -548,6 +556,8 @@ inline int foldOne(const Opts& o) {
     seam("final single", down(t.s, (size_t)c.T * t.Cs), "tap/final_single");
     seam("final pair", downPair(t.z, t.z16, (size_t)c.T * c.T * t.Cz), "tap/final_pair");
   }
+  // The last recycle has read zInit. The heads and denoiser read t.z.
+  freeOwned(t.zInit); t.zInit = nullptr;
   std::vector<float> dist = distogram(c, t);
   if (oracle) seam("distogram", dist, "conf/distogram_logits");
   auto t1 = std::chrono::steady_clock::now();
@@ -621,6 +631,9 @@ inline int foldOne(const Opts& o) {
     printf("oracle: %s (%d seam%s off at relRMS %.0e)\n", ORACLE_BAD ? "FAILED" : "ok", ORACLE_BAD, ORACLE_BAD == 1 ? "" : "s", ORACLE_BAR);
     return ORACLE_BAD ? 1 : 0;
   }
+  // The pair projections have produced all token and atom biases. Only
+  // the oracle path above reads d.pair again.
+  freeOwned(d.pair); d.pair = nullptr;
   // the samples
   std::vector<float> mask(c.AP, 0.f);
   for (int a = 0; a < c.A; ++a) mask[a] = h.atomMask[a] ? 1.f : 0.f;
@@ -638,10 +651,9 @@ inline int foldOne(const Opts& o) {
 #endif
   const double sampleS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
   printf("diffusion: %d samples x %d steps in %.2f s\n", o.samples, o.steps, sampleS);
-  // the denoiser's context and the trunk's input pair are done with: the confidence head (a pairformer of its own) gets
-  // their bytes
-  for (void* q : {(void*)d.pair, (void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias, t.zInit}) freeOwned(q);
-  d.pair = nullptr; d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr; t.zInit = nullptr;
+  // Release the denoiser biases before the confidence head.
+  for (void* q : {(void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias}) freeOwned(q);
+  d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr;
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
   const std::string stem = stemOf(o.out);
   const std::string tmpl = o.dir + "/pdb.template";

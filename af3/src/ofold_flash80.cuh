@@ -156,7 +156,10 @@ ofoldFlash80K(ofo::AttnP p) {
       ldsm4(qa[3], qBase + (uint32_t)((BQ * 32 + offA32(qr, 2 + c8hi)) * 2));
     }
   }
+  // K/V staging reuses the Q tile. Order the last cross-lane ldmatrix
+  // reads before any lane starts writing the same shared addresses.
   if constexpr (WARPS > 1) __syncthreads();
+  else __syncwarp();
 
   // Precompute clamped row pointers outside the K loop so full-tile bias/mask loads are branchless.
   const int i0 = q0 + warp * 16 + g;
