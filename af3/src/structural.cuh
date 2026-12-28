@@ -671,6 +671,9 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
       }
     };
     Pair16Scope scope(p16);
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+    tc5attn2::Conf16Scope tc5Conf16Scope;
+#endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
     mx8to12::Conf16Scope mx8to12Conf16Scope;
 #endif
