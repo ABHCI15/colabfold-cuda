@@ -1158,6 +1158,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
+#if LF_AF2_FLASH80
+  (void)flash80::on();
+#endif
+#if LF_AF2_MSA_SM8X
+  (void)msa8x::on();
+#endif
+#if LF_AF2_ATTN89
+  af2W8h::prepareModel();
+#endif
   // A later pass can fail while earlier callbacks still borrow hAsym and the other host arrays.
   struct PassGuard {
     bool active;
@@ -1551,6 +1560,15 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
+#endif
+#if LF_AF2_FLASH80
+  (void)flash80::on();
+#endif
+#if LF_AF2_MSA_SM8X
+  (void)msa8x::on();
+#endif
+#if LF_AF2_ATTN89
+  af2W8h::prepareModel();
 #endif
   if (!warmShape.empty()) {
     int wl = 0, wn = 1, we = 1, wt = 0;

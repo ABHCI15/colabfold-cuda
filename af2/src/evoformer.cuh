@@ -33,6 +33,9 @@
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 #include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
 #include "af2_pair_ada.h"  // (Ada sm_89: C=128 Pairformer FP8 engine, LF_AF2_PAIR_ADA)
+#include "af2_flash80.h"   // (Ampere sm_80: 3-CTA/SM XOR-swizzled D=32 BK=64 Flash Attention, LF_AF2_FLASH80 / LF_AF2_SM8X)
+#include "af2_msa_sm8x.h"  // (Ampere/Ada sm_80/sm_89: BF16 outLnColTK zero-cost transpose + opt-in FP8 MSA, LF_AF2_MSA_SM8X)
+#include "af2_attn89.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -591,6 +594,13 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
   if (af2flash16::runMsa<NB>(qkvg, bias, stride, o, n, heads, rows, scale, rowStride, posStride, outRowStride, outPosStride))
     return;
 #endif
+#if LF_AF2_FLASH80
+  if (flash80::on() && !rowStride && !outRowStride && n >= 64 && rows >= 8 && (NB || (stride % 8) == 0) &&
+      (NB || ((!LF_FLASH80_V2 || n >= 768) && flash2RWideKeysFor(n)))) {
+    if (flash80::tu_flash80(NB, std::is_same_v<B16, __nv_bfloat16>, qkvg, bias, stride, o, n, heads, rows, scale, fl90::pvOvfDev(), STREAM))
+      return;
+  }
+#endif
   if (!NB && flash2RWideKeysFor(n))
     flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
   else
@@ -762,6 +772,38 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
       if constexpr (BF) if (f8m::on()) {
         using f8m::F8;
+#if LF_AF2_ATTN89
+        // Ada sm_89 (--approx opt-in, LF_AF2_ATTN89=1): end-to-end FP8 Main MSA RowAttn
+        // (exact FP32 mma8f fused LN+QKVG -> 724-TF af2Flash8hK -> outLn8K emitting [L,N])
+        if (attn89::on() && msa8x::on8() && !AF2_TIGHT && emitLn && !keep && t.msaOnes &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && C == 256 && Wp == 256 && rowsN >= 8 && L >= 64 &&
+            (stride % 8) == 0 && fl90::pvOvfDev() != nullptr) {
+          const int NK = (L + 63) / 64 * 64;
+          const int NKc = (rowsN + 63) / 64 * 64;
+          const float *lnS = P(R + "/query_norm/scale", blk), *lnO = P(R + "/query_norm/offset", blk);
+          const f8m::W& wq = f8m::weight(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+          const f8m::W& wo = f8m::weight(R + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+          const size_t plane = rows * (size_t)Wp;
+          const size_t vBytes = std::max((size_t)rowsN * Wp * NK, (size_t)L * Wp * NKc);
+          uint8_t* pack = scratch<uint8_t>("fatt.qkvg", 3u * plane + vBytes);
+          uint8_t* Q8  = pack;
+          uint8_t* K8  = pack + plane;
+          uint8_t* G8  = pack + 2u * plane;
+          uint8_t* Vt8 = pack + 3u * plane;
+          uint8_t* O8  = scratch<uint8_t>("fatt.o16", plane);
+          const float invX = wq.inv / f8m::XN_SCALE;
+          const float aQ = invX * (1.f / sqrtf((float)w.D)) * LOG2E;
+          msa8x::tu_msaQkvg8(true, m16, nullptr, lnS, lnO, f8m::XN_SCALE, wq.wt, w.qkvgBias,
+                             aQ, invX, invX, invX, Q8, K8, Vt8, G8, rowsN, L, NK, STREAM);
+          fl90::PV_HACC_USED = true;
+          attn89::tu_flash8hMsa(false, Q8, K8, Vt8, G8, bias, stride, O8, L, NK, w.H, rowsN, fl90::pvOvfDev(), STREAM);
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+          msa8x::tu_outLn8(1, O8, wo.wt, wo.inv / attn89::O8_SCALE, P(R + "/attention/output_b", blk), m16,
+                           P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, f8m::XN_SCALE, rowsN, L, rows, STREAM);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, true };
+          return;
+        }
+#endif
         // Hopper --approx: 1979 TFLOP/s E4M3 fused LN+QKVG -> fl90::runGated8<32> -> outLn90E8 (+ [N,L]->[L,N] transpose)
         if (msa90::on() && msa90::haccOk() && t.msaOnes && fl90::use(L, rowsN) && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
             rowsN >= msa90::MIN_ROWS && emitLn && !keep && rows > 2048) {
@@ -859,6 +901,15 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
             didTrans = true;
           }
+#if LF_AF2_MSA_SM8X
+          if (!didTrans && !keep && msa8x::on() && t.msaOnes && rowsN >= 8 && C == oln::C && Wp == oln::C &&
+              (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }))) {
+            msa8x::tu_outLnColT16F8(1, o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                    P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk),
+                                    xn2, f8m::XN_SCALE, rowsN, L, rows, STREAM);
+            didTrans = true;
+          }
+#endif
           if (!didTrans)
             outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
                               P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
@@ -918,6 +969,15 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
                                             P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
             didTrans = true;
           }
+#if LF_AF2_MSA_SM8X
+          if (!didTrans && !keep && msa8x::on() && t.msaOnes && rowsN >= 8 && C == oln::C && Wp == oln::C &&
+              (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+            msa8x::tu_outLnColT16(1, true, o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                  P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk),
+                                  xn2, rowsN, L, rows, STREAM);
+            didTrans = true;
+          }
+#endif
         }
         if (!didTrans)
           outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
@@ -1105,6 +1165,47 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         }
       }
 #endif
+#if LF_AF2_ATTN89
+      if (em == xn8 && xnTrans && attn89::on() && msa8x::on8() && !AF2_TIGHT && t.msaOnes && emit &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && C == 256 && Wp == 256 && rowsN >= 8 && L >= 64 &&
+          fl90::pvOvfDev() != nullptr) {
+        const int NK = (rowsN + 63) / 64 * 64;
+        const f8m::W& wq = f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+        const f8m::W& wo = f8m::weight(A + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+        const size_t plane = rows * (size_t)Wp;
+        uint8_t* pack = scratch<uint8_t>("fatt.qkvg", 3u * plane + (size_t)L * Wp * NK);
+        uint8_t* Q8  = pack;
+        uint8_t* K8  = pack + plane;
+        uint8_t* G8  = pack + 2u * plane;
+        uint8_t* Vt8 = pack + 3u * plane;
+        uint8_t* O8  = scratch<uint8_t>("fatt.o16", plane);
+        const float invX = wq.inv / f8m::XN_SCALE;
+        const float aQ = invX * (1.f / sqrtf((float)w.D)) * LOG2E;
+        msa8x::tu_msaQkvg8(false, nullptr, xn8, nullptr, nullptr, f8m::XN_SCALE, wq.wt, w.qkvgBias,
+                           aQ, invX, invX, invX, Q8, K8, Vt8, G8, L, rowsN, NK, STREAM);
+        fl90::PV_HACC_USED = true;
+        attn89::tu_flash8hMsa(true, Q8, K8, Vt8, G8, nullptr, 0, O8, rowsN, NK, w.H, L, fl90::pvOvfDev(), STREAM);
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        msa8x::tu_outLn8(2, O8, wo.wt, wo.inv / attn89::O8_SCALE, P(A + "/attention/output_b", blk), m16,
+                         P(ln + "/scale", blk), P(ln + "/offset", blk), xt, f8m::XN_SCALE, rowsN, L, live, STREAM);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+        return;
+      }
+#endif
+#if LF_AF2_MSA_SM8X
+      if (em == xn8 && xnTrans && msa8x::on() && t.msaOnes && emit && C == oln::C && Wp == oln::C) {
+        half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+        msaQkvg8(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
+        B16* o = scratch<B16>("fatt.o16", rows * Wp);
+        msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D));
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        msa8x::tu_outLnColT16F8(2, o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk),
+                                xt, f8m::XN_SCALE, rowsN, L, live, STREAM);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+        return;
+      }
+#endif
       if (em != xn8 || xnTrans)
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
@@ -1180,6 +1281,21 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
       }
+#if LF_AF2_MSA_SM8X
+      if (em == xn && xnTrans && msa8x::on() && t.msaOnes && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) &&
+          (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+        half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+        msaQkvg16(xn, w.qkvg, qkvg, rows, C, 4 * Wp, w.qkvgBias);
+        B16* o = scratch<B16>("fatt.o16", rows * Wp);
+        msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D));
+        B16* xt = scratch<B16>(TR_LN, rows * C);
+        msa8x::tu_outLnColT16(2, false, o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                              P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk),
+                              xt, rowsN, L, live, STREAM);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+        return;
+      }
+#endif
     }
     if (em != xn || xnTrans)
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
@@ -3184,6 +3300,177 @@ inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
 #endif
 #include "af2grid12host.cuh"
 #include "af2flash8_12host.cuh" // (Blackwell: 2-CTA/SM RR=4 FP32-accum FP8 pair attention, LF_AF2_FLASH8_12)
+#if LF_AF2_ATTN89
+// Mathematically bounded E4M3 weight cache for 724 TFLOP/s mma8h (FP16-accum) projections on sm_89 (--approx opt-in).
+// Load-time prepared via prepareModel() (outside capture, zero capturingNow() / roomFor() branching during replay).
+// Adapted from af3/src/gin8h12host.cuh (THE BEER-WARE LICENSE, Revision 42).
+namespace af2W8h {
+struct W {
+  __nv_fp8_e4m3* wt = nullptr;
+  float inv[4] = {1.f, 1.f, 1.f, 1.f};
+  const half* src = nullptr;
+  const float* g = nullptr;
+  const float* b = nullptr;
+  bool ok = false;
+};
+struct State {
+  std::map<std::string, W> cache;
+  bool hooked = false;
+  bool prepared = false;
+};
+inline State& state() {
+  static LF_TLS State s;
+  return s;
+}
+inline void clearCache() {
+  State& s = state();
+  for (auto& kv : s.cache) {
+    if (kv.second.wt) CK(lfFree(kv.second.wt));
+  }
+  s.cache.clear();
+  s.prepared = false;
+}
+inline const W* lookup(const std::string& key, const half* Wsrc, const float* g = nullptr, const float* b = nullptr) {
+  const auto& m = state().cache;
+  auto it = m.find(key);
+  if (it != m.end() && it->second.src == Wsrc && it->second.g == g && it->second.b == b)
+    return it->second.ok ? &it->second : nullptr;
+  return nullptr;
+}
+inline bool packQkvg(const std::string& key, const half* Wsrc, const float* g, const float* b,
+                     int K, int N, float xnScale) {
+  State& st = state();
+  auto it = st.cache.find(key);
+  if (it != st.cache.end() && it->second.src == Wsrc && it->second.g == g && it->second.b == b)
+    return true;
+  if (!Wsrc || !g || !b) return false;
+  if (it != st.cache.end()) { if (it->second.wt) CK(lfFree(it->second.wt)); st.cache.erase(it); }
+
+  std::vector<half> hw((size_t)K * N);
+  std::vector<float> hg(K), hb(K);
+  CK(cudaMemcpyAsync(hw.data(), Wsrc, hw.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hg.data(), g, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hb.data(), b, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+
+  W entry; entry.src = Wsrc; entry.g = g; entry.b = b;
+  double gm = 0., b2 = 0., cm = 0.;
+  for (int c = 0; c < K; ++c) {
+    gm = std::max(gm, (double)fabsf(hg[c]));
+    b2 += (double)hb[c] * hb[c];
+    cm = std::max(cm, sqrt((double)(K - 1)) * fabsf(hg[c]) + fabsf(hb[c]));
+  }
+  bool ok = (cm * (1. + ldexp(1., -11)) * (double)xnScale < 448.);
+  const double xA = (sqrt((double)K) * gm + sqrt(b2)) * (double)xnScale * (1. + ldexp(1., -11)) * (1. + ldexp(1., -4))
+                    + sqrt((double)K) * ldexp(1., -10);
+  const int qSize = N / 4;
+  float scales[4] = {1.f, 1.f, 1.f, 1.f};
+  for (int q = 0; ok && q < 4; ++q) {
+    double wm = 0., nm = 0.;
+    for (int col = q * qSize; col < (q + 1) * qSize; ++col) {
+      double s2 = 0.;
+      for (int k = 0; k < K; ++k) {
+        const double v = __half2float(hw[(size_t)k * N + col]);
+        wm = std::max(wm, fabs(v));
+        s2 += v * v;
+      }
+      nm = std::max(nm, sqrt(s2));
+    }
+    int e = 0;
+    if (wm > 0.) {
+      while (wm * ldexp(1., e + 1) <= 448.) ++e;
+      while (wm * ldexp(1., e) > 448.) --e;
+    }
+    if (e > 14) e = 14;
+    if (q < 3) {
+      auto bound = [&](int ex) { return xA * (nm * ldexp(1., ex) * (1. + ldexp(1., -4)) + sqrt((double)K) * ldexp(1., -10)); };
+      while (e >= -14 && bound(e) > 16384.) --e;
+      if (e < -14 || !(bound(e) <= 16384.)) { ok = false; break; }
+    }
+    scales[q] = ldexpf(1.f, e);
+    entry.inv[q] = ldexpf(1.f, -e);
+  }
+  entry.ok = ok;
+  if (ok) {
+    if (keptMalloc(&entry.wt, (size_t)N * K) != cudaSuccess) { cudaGetLastError(); return false; }
+    attn89::tu_quantW8h(Wsrc, entry.wt, K, N, 4, scales, STREAM);
+  }
+  st.cache[key] = entry;
+  return true;
+}
+inline bool packOut(const std::string& key, const half* Wsrc, int K, int N, float maxColNorm = 128.f) {
+  State& st = state();
+  auto it = st.cache.find(key);
+  if (it != st.cache.end() && it->second.src == Wsrc) return true;
+  if (!Wsrc) return false;
+  if (it != st.cache.end()) { if (it->second.wt) CK(lfFree(it->second.wt)); st.cache.erase(it); }
+
+  std::vector<half> hw((size_t)K * N);
+  CK(cudaMemcpyAsync(hw.data(), Wsrc, hw.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+
+  W entry; entry.src = Wsrc;
+  double wm = 0., nm = 0.;
+  for (int col = 0; col < N; ++col) {
+    double s2 = 0.;
+    for (int k = 0; k < K; ++k) {
+      const double v = __half2float(hw[(size_t)k * N + col]);
+      wm = std::max(wm, fabs(v));
+      s2 += v * v;
+    }
+    nm = std::max(nm, sqrt(s2));
+  }
+  int e = 0;
+  if (wm > 0.) {
+    while (wm * ldexp(1., e + 1) <= 448.) ++e;
+    while (wm * ldexp(1., e) > 448.) --e;
+  }
+  if (e > 14) e = 14;
+  auto bound = [&](int ex) { return (double)maxColNorm * (nm * ldexp(1., ex) * (1. + ldexp(1., -4)) + sqrt((double)K) * ldexp(1., -10)); };
+  while (e >= -14 && bound(e) > 16384.) --e;
+  entry.ok = (e >= -14 && bound(e) <= 16384.);
+  float scale = ldexpf(1.f, e);
+  entry.inv[0] = ldexpf(1.f, -e);
+  if (entry.ok) {
+    if (keptMalloc(&entry.wt, (size_t)N * K) != cudaSuccess) { cudaGetLastError(); return false; }
+    attn89::tu_quantW8h(Wsrc, entry.wt, K, N, 1, &scale, STREAM);
+  }
+  st.cache[key] = entry;
+  return true;
+}
+inline void prepareModel() {
+  State& st = state();
+  if (!st.hooked) { FORGET_HOOKS.push_back([] { clearCache(); }); st.hooked = true; }
+  if (st.prepared || capturingNow()) return;
+  if (!FAST || !fp8Tensor() || LF_FP8_EMULATE || !f8m::on() || !attn89::on()) return;
+  (void)msa8x::on8();
+  (void)fl90::pvOvfDev();
+  auto prepStack = [&](const char* S, const char* countKey) -> bool {
+    const int nblk = (int)dimW(countKey, 0);
+    for (int b = 0; b < nblk; ++b) {
+      for (const char* side : { "triangle_attention_starting_node", "triangle_attention_ending_node" }) {
+        const std::string A = std::string(S) + side;
+        AttnW w = attnWeights(A + "/attention", b, 128);
+        if (w.H * w.Dp != 128 || w.H > 8) continue;
+        const std::string key = A + "#" + std::to_string(b);
+        if (!packQkvg(key + "/qkvg8h", w.qkvg, P(A + "/query_norm/scale", b), P(A + "/query_norm/offset", b),
+                      128, 512, attn89::XN_SCALE_H) ||
+            !packOut(key + "/out8h", w.out, 128, 128, 128.f)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (!prepStack("evoformer/extra_msa_stack/", "evoformer/extra_msa_stack/msa_transition/transition1/weights") ||
+      !prepStack("evoformer/evoformer_iteration/", "evoformer/evoformer_iteration/msa_transition/transition1/weights")) {
+    clearCache();
+    return;
+  }
+  st.prepared = true;
+}
+}  // namespace af2W8h
+#endif
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -3223,7 +3510,11 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection
   // (from 256 residues: on a Colab RTX PRO 6000 the e4m3 form took a 68-residue fold 53 -> 60 ms - gridInK writing k8/v8 at
   // 2.5x its time, flash8 no faster than the f16 kernel's five key tiles - and is level at 261, 729 -> 662 at 522)
+#if LF_AF2_ATTN89
+  const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= (attn89::on() ? 192 : 256);
+#else
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
+#endif
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
   const bool pf80Block12 = fusedRowGin80 || fusedColGin80 ||
@@ -3254,6 +3545,36 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       if (af2_pair_ada::runGridAttn(A + "#" + std::to_string(blk), pair, lnS, lnO, w, ob, Wb, bias,
                                     L, H, stride, tr, scale))
         return;
+    }
+#endif
+#if LF_AF2_ATTN89
+    // Ada sm_89 (--approx opt-in, LF_AF2_ATTN89=1): end-to-end 724 TFLOP/s TriAttn
+    // (af2GridIn8hK -> af2Flash8hK -> gridOut8hK, load-time prepared weights, zero extra VRAM)
+    if (f8 && attn89::on() && !fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80 && !FLASH_QHI &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && C == 128 && Wp == 128 && H <= 8 &&
+        !mask && (stride % 8) == 0 && fl90::pvOvfDev() != nullptr) {
+      const af2W8h::W* w8in  = af2W8h::lookup(A + "#" + std::to_string(blk) + "/qkvg8h", w.qkvg, lnS, lnO);
+      const af2W8h::W* w8out = af2W8h::lookup(A + "#" + std::to_string(blk) + "/out8h", w.out);
+      if (w8in && w8out) {
+        const int NK = (L + 63) / 64 * 64;
+        const f8m::W& wb8 = f8m::weight(A + "#" + std::to_string(blk) + "/wb", Wb, 128, 16);
+        const size_t plane = pairs * (size_t)Wp;
+        uint8_t* pack = scratch<uint8_t>("fatt.qkvg", 3u * plane);
+        uint8_t* Q8  = pack;
+        uint8_t* K8  = pack + plane;
+        uint8_t* G8  = pack + 2u * plane;
+        uint8_t* Vt8 = scratch<uint8_t>("attn.vt8", (size_t)L * Wp * NK);
+        uint8_t* O8  = scratch<uint8_t>("fatt.o", plane);
+        const float xs = attn89::XN_SCALE_H;
+        fl90::PV_HACC_USED = true;
+        attn89::tu_gridIn8hTri(PAIR16, pair, lnS, lnO, w8in->wt, w.qkvgBias,
+                               w8in->inv[0] / xs * scale * LOG2E, w8in->inv[1] / xs, w8in->inv[2] / xs, w8in->inv[3] / xs,
+                               wb8.wt, wb8.inv / xs, Q8, K8, Vt8, G8, bias, L, NK, H, stride, tr, tr, fl90::pvOvfDev(), STREAM);
+        attn89::tu_flash8hMsa(false, Q8, K8, Vt8, G8, bias, stride, O8, L, NK, H, L, fl90::pvOvfDev(), STREAM);
+        attn89::tu_gridOut8h(PAIR16, O8, w8out->wt, w8out->inv[0] / attn89::O8_SCALE, ob, dst, L, 0, pairs, tr, fl90::pvOvfDev(), STREAM);
+        fl90::GATE_OUT = fl90::GateOut{};
+        return;
+      }
     }
 #endif
     half* qkvg = fusedRowGin ? tout90::FUSE_GIN.out
@@ -3346,6 +3667,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #endif
 #if LF_AF2_FLASH16_12
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, (size_t)L, scale)) {}
+#endif
+#if LF_AF2_FLASH80
+    else if (!mask && !FLASH_QHI && w.Dp == 32 && flash80::on() && (!LF_FLASH80_V2 || L >= 768) && flash2RWideKeysFor(L) && L >= 64 && (stride % 8) == 0 &&
+             flash80::tu_flash80(false, false, qkvg, bias, stride, o, L, H, L, scale, fl90::pvOvfDev(), STREAM)) {}
 #endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
     if (gout90::FUSE_GIN.want) {
@@ -3637,6 +3962,15 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
       transitionW1Tiles<true>(PH(S + "pair_transition/transition1/weights", b), 128, Ip, 16);
     }
   }
+#if LF_AF2_FLASH80
+  (void)flash80::on();
+#endif
+#if LF_AF2_MSA_SM8X
+  (void)msa8x::on();
+#endif
+#if LF_AF2_ATTN89
+  af2W8h::prepareModel();
+#endif
 }
 // Template blocks in the monomer attend before multiplying. The main and
 // extra stacks (and multimer templates) do the reverse. Transitions have rate 0.
