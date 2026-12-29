@@ -145,11 +145,14 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
   if (!EXACT && wL.h && wR.h && wO.h) {
     if (const half* wLR = lin80::getConcat2Half(wL.h, K, wR.h, K, Cm)) {
 #if LF_OFOLD_MSA_ROWCHUNK
-      const size_t opmRowBytes = (size_t)T * (size_t)std::max(Cm, 2 * K) * sizeof(half);
+      const size_t opmRowBytes = (size_t)T * (size_t)(Cm + 2 * K) * sizeof(half);
       const size_t opmBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
       const int opmCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), opmBudget / std::max<size_t>(1, opmRowBytes)));
+      const bool opmSaves = opmCs < S &&
+                            R * (size_t)(2 * K) + (size_t)opmCs * (size_t)T * (size_t)(Cm + 2 * K) <
+                            R * (size_t)std::max(Cm + 2 * K, 4 * K);
       half *lH = nullptr, *rH = nullptr;
-      if (opmCs < S) {
+      if (opmSaves) {
         lH = tmp<half>(R * (size_t)K);
         rH = tmp<half>(R * (size_t)K);
         const size_t rSubMax = (size_t)opmCs * (size_t)T;
@@ -266,7 +269,7 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
     toHalfRowsK<float><<<blocks(P * (size_t)H), 256, 0, STREAM>>>(w, wH, P, H, H);
     fr(w);
 #if LF_OFOLD_MSA_ROWCHUNK
-    const size_t pwaRowBytes = (size_t)T * (size_t)std::max(Cm, inner) * sizeof(float);
+    const size_t pwaRowBytes = (size_t)T * ((size_t)Cm * sizeof(half) + (size_t)inner * (2 * sizeof(float) + sizeof(half)));
     const size_t pwaBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
     const int pwaCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), pwaBudget / std::max<size_t>(1, pwaRowBytes)));
     bool wFreed = false;
@@ -438,6 +441,55 @@ __global__ void outerMaskK(float* mm, const float* root, const float* tokMask, i
 }
 // the per-pass MSA: rows (S of the pool), drawn on the host
 struct MsaPass { int S; int *tok, *del; int* groups; float* valid; };
+#if LF_OFOLD_MSA_ROWCHUNK
+inline void msaRowGate(const Ctx& c, const L& g, float* query, const float* m, const int* tok, const int* del,
+                       int S, int T, int Cm, int Hg, float* score, float* root, bool freeQuery) {
+  const size_t row = (size_t)T * (size_t)Hg;
+  const size_t gRowBytes = (size_t)T * (size_t)(Cm + Hg) * sizeof(float);
+  const size_t gBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
+  const int gCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), gBudget / std::max<size_t>(1, gRowBytes)));
+  if (gCs < S) {
+    maskRows(query, query, c.polyMask, T, Cm);
+    ln(query, query, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
+    float* q = tmpf(row);
+    lin(query, g("query_projection/weight"), q, T, Cm, Hg);
+    if (freeQuery) fr(query);
+    const size_t rSubMax = (size_t)gCs * (size_t)T;
+    float* mz = tmpf(rSubMax * (size_t)Cm);
+    float* hid = tmpf(rSubMax * (size_t)Hg);
+    for (int s0 = 0; s0 < S; s0 += gCs) {
+      const int ns = std::min(gCs, S - s0);
+      const size_t Rn = (size_t)ns * (size_t)T;
+      maskRows(mz, m + (size_t)s0 * (size_t)T * (size_t)Cm, c.polyMask, Rn, Cm, T);
+      ln(mz, mz, Rn, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
+      lin(mz, g("msa_projection/weight"), hid, Rn, Cm, Hg, g("msa_projection/bias"));
+      if (ns > 0 && row) {
+        const unsigned gy = (unsigned)std::min(ns, 65535);
+#if LF_OFOLD_FUSE_ELEM
+        if ((row & 3u) == 0 && isAligned16(q) && isAligned16(hid)) {
+          msaQuerySiluK<<<dim3(blocks(row / 4), gy), 256, 0, STREAM>>>(
+              reinterpret_cast<float4*>(hid), reinterpret_cast<const float4*>(q), row / 4, (unsigned)ns);
+        } else
+#endif
+        {
+          msaQuerySiluK<<<dim3(blocks(row), gy), 256, 0, STREAM>>>(hid, q, row, (unsigned)ns);
+        }
+      }
+      rowGateK<<<ns, 256, 0, STREAM>>>(hid, tok + (size_t)s0 * T, del + (size_t)s0 * T,
+                                       c.queryTok, c.polyMask, c.tokMask, ns, T, Hg,
+                                       g("score_projection/weight"), g("score_projection/bias"), score + s0);
+    }
+    fr(mz); fr(hid); fr(q);
+  } else {
+    float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
+    if (freeQuery) fr(query);
+    rowGateK<<<S, 256, 0, STREAM>>>(hid, tok, del, c.queryTok, c.polyMask, c.tokMask, S, T, Hg,
+                                    g("score_projection/weight"), g("score_projection/bias"), score);
+    fr(hid);
+  }
+  rowWeightsK<<<1, 256, 0, STREAM>>>(score, root, S, c.anyPolymer ? 1 : 0);
+}
+#endif
 template <class PT>
 inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, int Ce, int Cz, const float* mask2T) {
   const L p{"msa_trunk/"};
@@ -453,52 +505,7 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   const int Hg = rowGateWidth(g);
 #if LF_OFOLD_MSA_ROWCHUNK
   float* score = tmpf(S); float* root = tmpf(S);
-  {
-    const size_t row = (size_t)T * (size_t)Hg;
-    const size_t gRowBytes = (size_t)T * (size_t)std::max(Cm, Hg) * sizeof(float);
-    const size_t gBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
-    const int gCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), gBudget / std::max<size_t>(1, gRowBytes)));
-    if (gCs < S) {
-      maskRows(query, query, c.polyMask, T, Cm);
-      ln(query, query, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
-      float* q = tmpf(row);
-      lin(query, g("query_projection/weight"), q, T, Cm, Hg);
-      fr(query);
-      const size_t rSubMax = (size_t)gCs * (size_t)T;
-      float* mz = tmpf(rSubMax * (size_t)Cm);
-      float* hid = tmpf(rSubMax * (size_t)Hg);
-      for (int s0 = 0; s0 < S; s0 += gCs) {
-        const int ns = std::min(gCs, S - s0);
-        const size_t Rn = (size_t)ns * (size_t)T;
-        maskRows(mz, m + (size_t)s0 * (size_t)T * (size_t)Cm, c.polyMask, Rn, Cm, T);
-        ln(mz, mz, Rn, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
-        lin(mz, g("msa_projection/weight"), hid, Rn, Cm, Hg, g("msa_projection/bias"));
-        if (ns > 0 && row) {
-          const unsigned gy = (unsigned)std::min(ns, 65535);
-#if LF_OFOLD_FUSE_ELEM
-          if ((row & 3u) == 0 && isAligned16(q) && isAligned16(hid)) {
-            msaQuerySiluK<<<dim3(blocks(row / 4), gy), 256, 0, STREAM>>>(
-                reinterpret_cast<float4*>(hid), reinterpret_cast<const float4*>(q), row / 4, (unsigned)ns);
-          } else
-#endif
-          {
-            msaQuerySiluK<<<dim3(blocks(row), gy), 256, 0, STREAM>>>(hid, q, row, (unsigned)ns);
-          }
-        }
-        rowGateK<<<ns, 256, 0, STREAM>>>(hid, mp.tok + (size_t)s0 * T, mp.del + (size_t)s0 * T,
-                                         c.queryTok, c.polyMask, c.tokMask, ns, T, Hg,
-                                         g("score_projection/weight"), g("score_projection/bias"), score + s0);
-      }
-      fr(mz); fr(hid); fr(q);
-    } else {
-      float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
-      fr(query);
-      rowGateK<<<S, 256, 0, STREAM>>>(hid, mp.tok, mp.del, c.queryTok, c.polyMask, c.tokMask, S, T, Hg,
-                                      g("score_projection/weight"), g("score_projection/bias"), score);
-      fr(hid);
-    }
-  }
-  rowWeightsK<<<1, 256, 0, STREAM>>>(score, root, S, c.anyPolymer ? 1 : 0);
+  msaRowGate(c, g, query, m, mp.tok, mp.del, S, T, Cm, Hg, score, root, true);
 #else
   float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
   fr(query);
