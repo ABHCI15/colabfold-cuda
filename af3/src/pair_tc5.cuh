@@ -11,6 +11,7 @@
 #pragma once
 #include "flash_tc5.cuh"
 #include "trim16_mode.h"
+#include "tc5pair2cta.h"
 
 
 namespace ptc {
@@ -644,11 +645,41 @@ constexpr int I = 512, HC = 64, NCH = I / HC, BM = 256;
 struct Lay { static constexpr uint32_t A = 0, W = 65536, WSTAGE = 49152, H = W + 2 * WSTAGE, OUT = H + 32768, LN = OUT + 32768, BAR = LN + 1024, BYTES = BAR + 256; };
 // W1 as GEMM1's B a chunk at a time: chunk p [128 rows: a's columns 64p.., then b's I + 64p..][K 128]; W2 as GEMM2's B:
 // chunk p [128 output columns][the chunk's 64 hidden] - both K-major, made once a weight
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 1)
+// A weight first encountered during capture still needs the one-CTA layout.
+// Like kMajor, read the pre-existing weight on an uncaptured stream and
+// finish the copy before publishing it. No host transfers or graph nodes.
+__global__ void coldChunksK(const half* w, half* d, bool up) {
+#if LF_TC5A
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  const int width = up ? C : HC;
+  const int p = e / (C * width), r = e / width % C, k = e % width;
+  d[e] = up ? w[k * (2 * I) + (r / HC) * I + p * HC + r % HC]
+            : w[(p * HC + k) * C + r];
+#endif
+}
+inline half* coldChunks(const half* w, bool up) {
+  CaptureRelaxed scope;
+  cudaStream_t side;
+  CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  const int elements = NCH * C * (up ? C : HC);
+  half* d;
+  CK(keptMalloc(&d, elements * sizeof(half)));
+  coldChunksK<<<elements / 256, 256, 0, side>>>(w, d, up);
+  CK(cudaGetLastError());
+  CK(cudaStreamSynchronize(side));
+  CK(cudaStreamDestroy(side));
+  return d;
+}
+#endif
 inline const half* w1Chunks(const half* W1) {
   static LF_TLS std::map<const half*, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(W1); if (it != made.end()) return it->second;
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 1)
+  if (capturingNow()) return made[W1] = coldChunks(W1, true);
+#endif
   std::vector<half> h((size_t)C * 2 * I), t((size_t)NCH * 128 * C);
   CK(cudaMemcpy(h.data(), W1, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int r = 0; r < 128; ++r) for (int k = 0; k < C; ++k)
@@ -661,6 +692,9 @@ inline const half* w2Chunks(const half* W2) {
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(W2); if (it != made.end()) return it->second;
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 1)
+  if (capturingNow()) return made[W2] = coldChunks(W2, false);
+#endif
   std::vector<half> h((size_t)I * C), t((size_t)NCH * C * HC);
   CK(cudaMemcpy(h.data(), W2, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int o = 0; o < C; ++o) for (int k = 0; k < HC; ++k)
@@ -900,6 +934,22 @@ inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const
                        const half* W2) {
   if (!ready() || !pair16 || Cin != C || I != trs::I || rows == 0) return false;
   const half *w1 = trs::w1Chunks(W1), *w2 = trs::w2Chunks(W2);
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 1)
+  {
+    using namespace tc5pair2cta;
+    if (rows <= 0x7fffff00u && aligned(x) && aligned(W1) && aligned(W2) && floats(lnScale) && floats(lnOffset)) {
+      const Plan* plan = prepare(Transition, x, W1, W2, nullptr, 0, 0, 0, (int)rows, false, 0,
+                                 (rows + 127) / 128, [&](Maps& m) {
+        return encode(m.a, x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {128,rows,1}, {256,rows*256}) &&
+               weight(m.w, w1, 128, 8) && weight(m.aux, w2, 64, 8);
+      });
+      if (plan) {
+        CK(launch(Transition, *plan, x, lnScale, lnOffset, nullptr, 0, 0, 0, (int)rows, STREAM));
+        return true;
+      }
+    }
+  }
+#endif
   const CUtensorMap mx = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap m1 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w1, { (uint64_t)C, 128, trs::NCH }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap m2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w2, { (uint64_t)trs::HC, (uint64_t)C, trs::NCH }, { (uint64_t)trs::HC * 2, (uint64_t)C * trs::HC * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1042,6 +1092,36 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
 }
 // gridOutRaw's form at C 128 for a bf16 pair, calls covering whole grid rows: true where it ran
 inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 4)
+  if (n <= 0) return false;
+  {
+    using namespace tc5pair2cta;
+    if (pair16 && n <= 46340 && rows && q0 < (size_t)n*n && rows <= (size_t)n*n - q0 &&
+        aligned(pair) && aligned(gathered) && aligned(Wout) && (!ob || floats(ob)) && ready()) {
+      const uint64_t N = n;
+      const int first = (int)(q0 / n), head = (int)(q0 % n);
+      const bool partial = head || rows % n;
+      const int drop = f16WeightDropBits(0);
+      // Partial calls normally reach gridOutK, which reads the raw weight.
+      if (partial && (drop || LF_ACC16)) return false;
+      const int count = (int)((head + rows + n - 1) / n);
+      const uint64_t end = (head + rows - 1) % n + 1;
+      const Plan* plan = prepare(Grid, gathered, Wout, nullptr, pair, n, first, head, (int)rows, tr,
+                                 drop, (size_t)count * ((n+127)/128), [&](Maps& m) {
+        const std::array<uint64_t, 2> strides{tr ? N*256 : 256, tr ? 256 : N*256};
+        if (!encode(m.a, gathered, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, {128,rows,1}, {256,rows*256}) ||
+            !encode(m.pair, pair, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {128,N,N}, strides)) return false;
+        if (end == N) m.last = m.pair;
+        else if (!encode(m.last, pair, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {128,end,N}, strides)) return false;
+        return weight(m.w, kMajor(Wout, C, C));
+      });
+      if (plan) {
+        CK(launch(Grid, *plan, nullptr, nullptr, nullptr, ob, n, first, head, count, STREAM, partial));
+        return true;
+      }
+    }
+  }
+#endif
   if (!ready() || !pair16 || q0 % n || rows % n || rows == 0) return false;
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t N = (uint64_t)n, A = rows / n;
@@ -1232,6 +1312,26 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
 inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wout, const half* t2,
                         float* pair, int L, int Lp, const float* ob) {
   if (!ready() || !pair16) return false;
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 2)
+  {
+    using namespace tc5pair2cta;
+    if (L > 0 && L <= 46340 && Lp >= L && Lp <= 65536 && !(Lp & 7) && aligned(prod) && aligned(pair) &&
+        aligned(t2) && aligned(Wout) && floats(cnScale) && floats(cnOffset) && (!ob || floats(ob))) {
+      const uint64_t N = L, P = Lp;
+      const Plan* plan = prepare(Triangle, prod, Wout, t2, pair, L, Lp, 0, 0, false, f16WeightDropBits(0),
+                                 N * ((L+127)/128), [&](Maps& m) {
+        return encode(m.a, prod, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {N,N,128}, {P*2,P*P*2}, true) &&
+               encode(m.aux, t2, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, {128,N,N}, {256,P*256}) &&
+               encode(m.pair, pair, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {128,N,N}, {256,N*256}) &&
+               weight(m.w, kMajor(Wout, C, C));
+      });
+      if (plan) {
+        CK(launch(Triangle, *plan, nullptr, cnScale, cnOffset, ob, L, 0, 0, L, STREAM));
+        return true;
+      }
+    }
+  }
+#endif
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t NL = (uint64_t)L, NP = (uint64_t)Lp;
   const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NL, NL, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
