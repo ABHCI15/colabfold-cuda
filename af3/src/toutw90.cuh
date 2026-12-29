@@ -3300,9 +3300,9 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p) {
       *reinterpret_cast<uint16_t*>(sA + oA0 + 1024) = (uint16_t)(e1[ks] & 0xffffu);
       *reinterpret_cast<uint16_t*>(sA + oA1 + 1024) = (uint16_t)(e1[ks] >> 16);
     }
+    if (half2 == 1) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }   // (each thread's own writes, before the barrier)
     __syncthreads();
   }
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
 
   const uint32_t sW_u = smem_u32(sW);
   const float alpha = 1.f / (scA * scaleOf(p.mxBits));
