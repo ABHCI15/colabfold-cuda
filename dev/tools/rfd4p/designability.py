@@ -12,7 +12,7 @@ whatever else the card takes in FP8). Bundles, each a flag: --weights= (~/.cache
 blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
 """
-import argparse, glob, os, re, subprocess, sys, time
+import argparse, glob, os, re, shutil, subprocess, sys, time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -32,6 +32,10 @@ def cas(path):
 
 
 def rmsd(a, b):
+    if len(a) == 0 or a.shape != b.shape:
+        raise ValueError(f"cannot compute RMSD on mismatched or empty arrays ({a.shape} vs {b.shape})")
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("non-finite coordinates")
     a = a - a.mean(0); b = b - b.mean(0)
     u, s, vt = np.linalg.svd(a.T @ b)
     d = np.sign(np.linalg.det(u @ vt))
@@ -41,6 +45,8 @@ def rmsd(a, b):
 
 def refold_designs(server_cmd, root, jobs, designs, cwd=REPO):
     """Run all refold jobs on one resident cf-ef2 server, checking each .done exit code and always shutting down."""
+    root = os.path.abspath(root)
+    jobs = os.path.abspath(jobs)
     log_path = os.path.join(root, "server.log")
     with open(log_path, "w") as log:
         proc = subprocess.Popen(server_cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
@@ -103,10 +109,12 @@ def main():
     parser.add_argument("--ef2-trunk", default=os.path.join(CACHE, "af3am-esmfold2_fast"), help="the refolder's trunk blob")
     parser.add_argument("--ef2-tower", default=os.path.join(CACHE, "af3am-esmc"), help="the refolder's ESM-C blob")
     args = parser.parse_args()
-    out_dir = args.out
+    out_dir = os.path.abspath(os.path.expanduser(args.out))
     spec = [tuple(int(v) for v in x.split(":")) for x in args.spec.split(",")]
     seed = [f"--seed={args.seed}"] if args.seed is not None else []
-    trunk, tower, int8 = args.ef2_trunk, args.ef2_tower, args.weights
+    trunk = os.path.abspath(os.path.expanduser(args.ef2_trunk))
+    tower = os.path.abspath(os.path.expanduser(args.ef2_tower))
+    int8 = os.path.abspath(os.path.expanduser(args.weights))
 
     os.makedirs(out_dir, exist_ok=True)
     designs = []      # (arm, L, path)
@@ -126,7 +134,7 @@ def main():
             designs += [(arm, L, f) for f in files]
 
     # refold every design's sequence on one resident cf-ef2
-    root = os.path.join(out_dir, "ef2"); subprocess.run(["rm", "-rf", root]); jobs = os.path.join(root, "jobs"); os.makedirs(jobs)
+    root = os.path.join(out_dir, "ef2"); shutil.rmtree(root, ignore_errors=True); jobs = os.path.join(root, "jobs"); os.makedirs(jobs)
     for i, (_, _, f) in enumerate(designs):
         seq = cas(f)[0]
         p = subprocess.run([os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), f"{root}/d{i}", f"--weights={trunk}",
