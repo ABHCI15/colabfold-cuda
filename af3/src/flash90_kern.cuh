@@ -89,6 +89,11 @@ inline LF_TLS GateOut GATE_OUT;
 //   LF_FL_SP_ROW_TILE_PCT : per-row bias-only tile rescue threshold in percent (default 20 => rescue any tile
 //                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
 //                           max before exp2f; falls back dense on non-finite values or empty live rows).
+//   LF_FL_SP_SEER_V3      : 0 (default) = shipped Gen-2 (#956, qMean x kBox, LF_FL_SP_SEER_FB_TAU=12);
+//                           1 = opt-in Gen-3 Seer v3 (exact E4M3 qBox x kBox, bLse ranking, W2 promotion, D/(D+R) fallback).
+//   LF_FL_SP_SEER_W2_X100 : v3 L2 box-spread weight in hundredths (default 40 => 0.40; V3!=0 only).
+//   LF_FL_SP_SEER_PROM_X100 : v3 per-tile promotion ratio in hundredths (default 22 => 0.22; V3!=0 only).
+//   LF_FL_SP_SEER_DR_X100 : v3 cumulative omitted-mass D/(D+R) dense-fallback percent (default 15 => 15%; V3!=0 only).
 #ifndef LF_FL_SP_QK
 #define LF_FL_SP_QK 0  // #1091 sampled Q*K + bias, 8-bit packed 4x4 at --approx=2 only
 #endif
@@ -105,11 +110,34 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 0
 #endif
+#ifndef LF_FL_SP_SEER_V3
+#define LF_FL_SP_SEER_V3 0
+#endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
 #endif
+#if LF_FL_SP_SEER != 0
+#if LF_FL_SP_SEER_V3 != 0
+#ifdef LF_FL_SP_SEER_FB_TAU
+#error "LF_FL_SP_SEER_FB_TAU is unused when LF_FL_SP_SEER_V3 != 0; use LF_FL_SP_SEER_{W2,PROM,DR}_X100"
+#endif
+#ifndef LF_FL_SP_SEER_W2_X100
+#define LF_FL_SP_SEER_W2_X100 40
+#endif
+#ifndef LF_FL_SP_SEER_PROM_X100
+#define LF_FL_SP_SEER_PROM_X100 22
+#endif
+#ifndef LF_FL_SP_SEER_DR_X100
+#define LF_FL_SP_SEER_DR_X100 15
+#endif
+#else
+#if defined(LF_FL_SP_SEER_W2_X100) || defined(LF_FL_SP_SEER_PROM_X100) || defined(LF_FL_SP_SEER_DR_X100)
+#error "LF_FL_SP_SEER_{W2,PROM,DR}_X100 are unused when LF_FL_SP_SEER_V3 == 0; set LF_FL_SP_SEER_V3=1 or use LF_FL_SP_SEER_FB_TAU"
+#endif
 #ifndef LF_FL_SP_SEER_FB_TAU
 #define LF_FL_SP_SEER_FB_TAU 12
+#endif
+#endif
 #endif
 #ifndef LF_FL_SP_PASSES
 #if LF_FL_SP_SEER != 0 || LF_FL_SP_QK

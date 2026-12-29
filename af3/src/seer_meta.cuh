@@ -1,12 +1,13 @@
-// Gen-2 Per-rg4 SeerAttention (Q11_srK8+886) Producer Metadata & Selector Contract
-// Compile-time opt-in ONLY (LF_FL_SP_SEER=0 default => 100% compiled out, SHA-256 bit-exact stock):
-//   - spBufDev()   : 1,048,640 B (16 u32 header + 512 * 16 * 32 per-rg4 itemMask[(g * heads + h) * 32 + qt])
-//   - buf[0] == 2u : per-rg4 itemMask mode (consumer unions g | (g+1) on PAIR8 tail before popcount)
-//   - Producer     : vectorized zero-conflict SMEM reductions emit per-row FP16 qMean (256B) + exact E4M3 K box
-//                    (256B {kMin,kMax} via 4-way uint32 LDS.32 + __vminu4/__vmaxu4) directly from Ys SMEM
-//                    in parallel with TMA store (0 atomics, 0 cudaMemset, 0 extra SMEM, 0 extra barriers).
-//   - v2 Selector  : biasTileK<BIAS_T> + biasMaskK + seerRg4MaskK (defined in flash90_4x4_8_tu.cu),
-//                    with per-rg4 uncertain-row dense fallback (LF_FL_SP_SEER_FB_TAU=12 log2 units).
+// Gen-2/Gen-3 Per-rg4 SeerAttention Producer Metadata & Selector Contract
+// Compile-time switches:
+//   - LF_FL_SP_SEER         : 1 = enabled on OpenBind-0 --fp8 --approx (1,153..2,048 tok); 0 = 100% compiled out.
+//   - LF_FL_SP_SEER_V3      : 0 (default) = shipped Gen-2 (#956, qMean x kBox, gapMid12, 0 diffs vs stock);
+//                             1 = opt-in Gen-3 Seer v3 (exact E4M3 qBox x kBox, uncentered kMid + FP32 sKCenter L2 spread W2,
+//                                 tile bLse ranking, W2-boosted per-tile promotion, cumulative D/(D+R) fallback;
+//                                 0 B extra VRAM vs v2, 0 atomics, 0 cudaMemset, 33,280 B user SMEM, 0 extra barriers).
+//   - LF_FL_SP_SEER_W2_X100 : v3 L2 box-spread weight in hundredths (default 40 => 0.40; V3!=0 only).
+//   - LF_FL_SP_SEER_PROM_X100 : v3 per-tile promotion ratio in hundredths (default 22 => 0.22; V3!=0 only).
+//   - LF_FL_SP_SEER_DR_X100 : v3 cumulative omitted-mass D/(D+R) dense-fallback percent (default 15 => 15%; V3!=0 only).
 #pragma once
 
 #ifndef LF_FL_SP_SEER
@@ -14,6 +15,9 @@
 #endif
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 0
+#endif
+#ifndef LF_FL_SP_SEER_V3
+#define LF_FL_SP_SEER_V3 0
 #endif
 
 #if LF_FL_SP_SEER != 0
@@ -27,14 +31,32 @@
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
 #endif
+#if LF_FL_SP_SEER_V3 != 0
+#ifdef LF_FL_SP_SEER_FB_TAU
+#error "LF_FL_SP_SEER_FB_TAU is unused when LF_FL_SP_SEER_V3 != 0; use LF_FL_SP_SEER_{W2,PROM,DR}_X100"
+#endif
+#ifndef LF_FL_SP_SEER_W2_X100
+#define LF_FL_SP_SEER_W2_X100 40
+#endif
+#ifndef LF_FL_SP_SEER_PROM_X100
+#define LF_FL_SP_SEER_PROM_X100 22
+#endif
+#ifndef LF_FL_SP_SEER_DR_X100
+#define LF_FL_SP_SEER_DR_X100 15
+#endif
+#else
+#if defined(LF_FL_SP_SEER_W2_X100) || defined(LF_FL_SP_SEER_PROM_X100) || defined(LF_FL_SP_SEER_DR_X100)
+#error "LF_FL_SP_SEER_{W2,PROM,DR}_X100 are unused when LF_FL_SP_SEER_V3 == 0; set LF_FL_SP_SEER_V3=1 or use LF_FL_SP_SEER_FB_TAU"
+#endif
 #ifndef LF_FL_SP_SEER_FB_TAU
 #define LF_FL_SP_SEER_FB_TAU 12
+#endif
 #endif
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
 #ifndef LF_TLS
-#define LF_TLS thread_local
+#define LF_TLS
 #endif
 
 namespace seer {
@@ -61,12 +83,70 @@ static constexpr float Q_SCALE_FACTOR = LF_QK_BALANCE ? 2.0f : 0.25f;
 static constexpr float K_SCALE_FACTOR = LF_QK_BALANCE ? 0.5f : 4.0f;
 static constexpr float QK_LOGIT_CORR  = 1.0f / (Q_SCALE_FACTOR * K_SCALE_FACTOR);
 
+#if LF_FL_SP_SEER_V3 != 0
+using SeerQ = uint16_t;
+#else
+using SeerQ = half;
+#endif
+
 __device__ __forceinline__ float e4m3ToF(uint8_t b) {
   __nv_fp8_e4m3 x;
   *reinterpret_cast<uint8_t*>(&x) = b;
   return (float)x;
 }
 
+#if LF_FL_SP_SEER_V3 != 0
+// Fused producer helper 1 (v3): FP8 Ys (pkQ=true: SW32 [4h][64][32B]; pkQ=false: SW128 [64][128B]) -> 256B exact {qMin, qMax} E4M3.
+// 4-way row split + uint32 LDS.32 (16 steps vs 64, 0 SMEM bank conflicts, SIMD sign-magnitude bijection + __vminu4/__vmaxu4).
+__device__ __forceinline__ void emitQ8(const uint8_t* Ys, uint16_t* seerQ, int row, int j0, int n, int T, int c, bool pkQ = true) {
+  const int h = c >> 5, lane = c & 31;
+  const int d4 = (lane & 7) << 2, rGrp = lane >> 3;
+  const int tLen = min(64, n - j0);
+  uint32_t mn = 0xffffffffu, mx = 0x00000000u;
+  if (pkQ) {
+    const uint8_t* base = Ys + (h << 11);
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 4) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 5) + (d4 ^ (((r >> 2) & 1) << 4)));
+      const uint32_t s = w & 0x80808080u;
+      const uint32_t m = s - (s >> 7);
+      const uint32_t ord = w ^ (m | 0x80808080u);
+      mn = __vminu4(mn, ord);
+      mx = __vmaxu4(mx, ord);
+    }
+  } else {
+    const int c4 = (h << 5) + d4;
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+      const int r = ((i >> 1) << 3) + (rGrp << 1) + (i & 1);
+      if (r < tLen) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(Ys + (r << 7) + (c4 ^ ((r & 7) << 4)));
+        const uint32_t s = w & 0x80808080u;
+        const uint32_t m = s - (s >> 7);
+        const uint32_t ord = w ^ (m | 0x80808080u);
+        mn = __vminu4(mn, ord);
+        mx = __vmaxu4(mx, ord);
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 8; o <= 16; o <<= 1) {
+    mn = __vminu4(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+    mx = __vmaxu4(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  }
+  auto invOrd4 = [](uint32_t ord) __attribute__((always_inline)) -> uint32_t {
+    const uint32_t neg = (~ord) & 0x80808080u;
+    const uint32_t m = neg - (neg >> 7);
+    return ord ^ (m | 0x80808080u);
+  };
+  const uint32_t bMn4 = invOrd4(mn), bMx4 = invOrd4(mx);
+  const uint32_t sh = (uint32_t)(rGrp << 3);
+  const uint8_t bMn = (uint8_t)((bMn4 >> sh) & 0xffu);
+  const uint8_t bMx = (uint8_t)((bMx4 >> sh) & 0xffu);
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+      (uint16_t)bMn | ((uint16_t)bMx << 8);
+}
+#else
 __device__ __forceinline__ void unpackE4m3x4ToF(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   uint32_t h01, h23;
@@ -83,7 +163,7 @@ __device__ __forceinline__ void unpackE4m3x4ToF(uint32_t w, float& f0, float& f1
 #endif
 }
 
-// Fused producer helper 1: FP8 Ys (pkQ=true: SW32 [4h][64][32B]; pkQ=false: SW128 [64][128B]) -> 256B coalesced FP16 qMean.
+// Fused producer helper 1 (v2): FP8 Ys (pkQ=true: SW32 [4h][64][32B]; pkQ=false: SW128 [64][128B]) -> 256B coalesced FP16 qMean.
 // 4-way row split + uint32 LDS.32 (16 steps vs 64, 0 SMEM bank conflicts, hardware cvt.rn.f16x2.e4m3x2, FP32 accumulation).
 __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pkQ = true) {
   const int h = c >> 5, lane = c & 31;
@@ -120,6 +200,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
   seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
       __float2half_rn(sv / fmaxf((float)tLen, 1.f));
 }
+#endif
 
 #ifndef LF_FL16_SEER_MIN_N
 #define LF_FL16_SEER_MIN_N 961      // (OpenBind-0, H100: the trunk +1.5% at 900 tokens, -5% at 961, -4% at 1,000, -9% at 1,400)
@@ -202,7 +283,7 @@ __device__ __forceinline__ void emitK8(const uint8_t* Ys, uint16_t* seerK, int r
 
 #if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU)
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
-                      half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
+                      SeerQ* qMeta, uint16_t* kBox, float* rowLse, float* bTile, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream);
 #if LF_FL16_SP_SEER != 0
 inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
@@ -219,15 +300,43 @@ inline void ckCuda(cudaError_t e) {
 }
 
 struct MetaBuf {
+#if LF_FL_SP_SEER_V3 != 0
+  uint16_t* qBox    = nullptr; // [MAX_N][MAX_TILES][128] u16 E4M3 {qMin, qMax} (16 MiB)
+#else
   half*     qMean   = nullptr; // [MAX_N][MAX_TILES][128] FP16 (16 MiB)
+#endif
   uint16_t* kBox    = nullptr; // [MAX_N][MAX_TILES][128] u16 E4M3 {kMin, kMax} (16 MiB)
   float*    rowLse  = nullptr; // [SELECTOR_HEADS][MAX_N][MAX_TILES] FP32 (1 MiB)
+#if LF_FL_SP_SEER_V3 != 0
+  float*    bLse    = nullptr; // [SELECTOR_HEADS][MAX_TILES][MAX_TILES] FP32 (16 KiB)
+#else
   float*    bMax    = nullptr; // [SELECTOR_HEADS][MAX_TILES][MAX_TILES] FP32 (16 KiB)
+#endif
   uint8_t*  tileBad = nullptr; // [SELECTOR_HEADS][MAX_TILES][MAX_TILES] (4 KiB)
   uint32_t* mask886 = nullptr; // [SELECTOR_HEADS][MAX_TILES] (512 B)
 };
 
 inline MetaBuf& metaDev() {
+#if LF_FL_SP_SEER_V3 != 0
+  static LF_TLS MetaBuf m[16]{};
+  int dev = 0;
+  ckCuda(cudaGetDevice(&dev));
+  if (dev < 0 || dev >= 16) {
+    fprintf(stderr, "seer_meta: device %d out of range [0, 16)\n", dev);
+    exit(1);
+  }
+  MetaBuf& mb = m[dev];
+  if (!mb.qBox) {
+    const size_t elems = (size_t)MAX_N * MAX_TILES * 128u;
+    ckCuda(cudaMalloc(&mb.qBox,    elems * sizeof(uint16_t)));
+    ckCuda(cudaMalloc(&mb.kBox,    elems * sizeof(uint16_t)));
+    ckCuda(cudaMalloc(&mb.rowLse,  (size_t)SELECTOR_HEADS * MAX_N * MAX_TILES * sizeof(float)));
+    ckCuda(cudaMalloc(&mb.bLse,    (size_t)SELECTOR_HEADS * MAX_TILES * MAX_TILES * sizeof(float)));
+    ckCuda(cudaMalloc(&mb.tileBad, (size_t)SELECTOR_HEADS * MAX_TILES * MAX_TILES * sizeof(uint8_t)));
+    ckCuda(cudaMalloc(&mb.mask886, (size_t)SELECTOR_HEADS * MAX_TILES * sizeof(uint32_t)));
+  }
+  return mb;
+#else
   static LF_TLS MetaBuf m{};
   if (!m.qMean) {
     const size_t elems = (size_t)MAX_N * MAX_TILES * 128u;
@@ -239,13 +348,19 @@ inline MetaBuf& metaDev() {
     ckCuda(cudaMalloc(&m.mask886, (size_t)SELECTOR_HEADS * MAX_TILES * sizeof(uint32_t)));
   }
   return m;
+#endif
 }
 
 inline void launchSelector(const half* bias, bool biasT, int n, int stride, int heads,
                            uint32_t* spBuf, cudaStream_t stream) {
   auto& m = metaDev();
+#if LF_FL_SP_SEER_V3 != 0
+  launchSelectorTU(bias, biasT, n, stride, heads,
+                   m.qBox, m.kBox, m.rowLse, m.bLse, m.tileBad, m.mask886, spBuf, stream);
+#else
   launchSelectorTU(bias, biasT, n, stride, heads,
                    m.qMean, m.kBox, m.rowLse, m.bMax, m.tileBad, m.mask886, spBuf, stream);
+#endif
 }
 #if LF_FL16_SP_SEER != 0
 struct MetaBuf16 {

@@ -154,7 +154,7 @@ struct ParamsGG {
   uint32_t v8sc = 0x3c003c00u;
 #if LF_FL_SP_SEER != 0
   // Use the gap ahead of the aligned tensor map. Preserve the dense bias parameter offsets.
-  half* seerQ = nullptr;
+  seer::SeerQ* seerQ = nullptr;
   uint16_t* seerK = nullptr;
   int seerT = 0;
 #endif
@@ -2491,7 +2491,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       n >= LF_FL_SP_MIN_N && n <= seer::MAX_N && p.tt && p.kvPack != nullptr &&
       k8 && q8 && p.v8t) {
     auto& sm = seer::metaDev();
+#if LF_FL_SP_SEER_V3 != 0
+    p.seerQ = sm.qBox;
+#else
     p.seerQ = sm.qMean;
+#endif
     p.seerK = sm.kBox;
     p.seerT = (n + 63) / 64;
     fl90::SEER_READY = true;

@@ -764,7 +764,7 @@ struct ParamsTG {
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
   float* scalePtr = nullptr;
 #if LF_FL_SP_SEER != 0
-  half* seerQ = nullptr;
+  seer::SeerQ* seerQ = nullptr;
   uint16_t* seerK = nullptr;
   int seerT = 0;
 #endif
@@ -1709,6 +1709,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #endif
     // 6) Pipelined Q, K, V, bias WGMMAs (sY = dead sProd 16 KB!), prefetching next tile's sP during K/V
     constexpr bool EPI_H = !QKV_E8 && (K136 || HACC);
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+    constexpr bool DEFER_SEER = QKV_E8 && K8 && Q8 && PACKED;
+#endif
     auto epi = [&](int blk, auto& acc, bool needWaitRead) {
       if constexpr (EPI_H) { fenceU(acc); } else { fenceF(acc); }
       uint8_t* Ys = (K8 && Q8 && blk == 1) ? (sY + 8192) : sY;
@@ -1803,7 +1806,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
 #if LF_FL_SP_SEER != 0
-            if constexpr (SEER) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+#if LF_FL_SP_SEER_V3 != 0
+            if constexpr (SEER && !DEFER_SEER) { seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127); }
+#else
+            if constexpr (SEER) { seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127); }
+#endif
 #endif
             return;
           }
@@ -1871,9 +1878,15 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
 #if LF_FL_SP_SEER != 0
+#if LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && !DEFER_SEER) {
+          if (blk == 0) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+        }
+#else
         if constexpr (SEER) {
           if (blk == 0) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
         }
+#endif
 #endif
         return;
       }
@@ -2170,6 +2183,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           float accB[68];
           wgFence();
           chainRS136e8_tt(accB, go8, wklo, wkhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+          if constexpr (SEER && DEFER_SEER) { seer::emitQ8(sY, p.seerQ, i, j0, p.L, p.seerT, tid & 127, p.qPk); }
+#endif
           wgWait0();
           fenceF(accB);
           {
@@ -2185,6 +2201,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         wgFence();
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) { seer::emitK8(sY + 8192, p.seerK, i, j0, p.L, p.seerT, tid & 127); }
+#endif
         wgWait0();
 #pragma unroll
         for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -2202,6 +2221,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         wgFence();
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) { seer::emitQ8(sY, p.seerQ, i, j0, p.L, p.seerT, tid & 127, p.qPk); }
+#endif
         wgWait1();
         fenceF(accB);
         {
@@ -2214,6 +2236,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           }
         }
         epi(1, accB, false);
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) { seer::emitK8(sY + 8192, p.seerK, i, j0, p.L, p.seerT, tid & 127); }
+#endif
         wgWait0();
 #pragma unroll
         for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -2577,7 +2602,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
       p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
     auto& sm = seer::metaDev();
+#if LF_FL_SP_SEER_V3 != 0
+    p.seerQ = sm.qBox;
+#else
     p.seerQ = sm.qMean;
+#endif
     p.seerK = sm.kBox;
     p.seerT = (L + 63) / 64;
     fl90::SEER_READY = true;
