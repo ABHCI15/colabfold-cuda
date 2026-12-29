@@ -1791,9 +1791,9 @@ inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
   return out;
 }
 // Several GPUs on a sharded pair (sharded.cuh): the head on this rank's rows - its pair a copy of the trunk's slab, its
-// blocks sh::pairUpdates and the sharded single track, its PAE and PDE heads over held rows (the PDE's transposed
-// rows the same rows of z^T, one all-to-all transpose), every rank's rows of PAE, PDE and the TM terms read onto rank 0
-// over the peers' buffers. Collective; the result is rank 0's (the others' carry nothing). The AF3 lineage's head
+// blocks sh::pairUpdates and the sharded single track. Rank 0 gathers each rank's PAE and TM terms.
+// A caller requesting PDE also needs a final all-to-all transpose and the extra output rows.
+// This is collective. Rank 0 owns the results. The AF3 lineage's head
 // without re-embedding or a global norm (not boltz2 or rf3 yet), in f16 (--fast)
 // whether this model's confidence head has a sharded form: the AF3 lineage's plain head in f16 (af3.cu gathers the pair
 // onto rank 0 for the others' - boltz2's re-embedding, rf3's, chai-1's - and runs their one-GPU head there)
@@ -1804,7 +1804,7 @@ inline bool confidenceShardable() {
 }
 inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int rowsHere, const float* trunkSingle,
                                        const float* targetFeat, const float* pseudoBeta, const float* seqMask,
-                                       const float* pairMask, int n, bool consume = false) {
+                                       const float* pairMask, int n, bool consume = false, bool needPde = true) {
   // consume: nothing reads the trunk's slab after this call - the head works in it rather than in a copy
   const std::string P = "confidence";
   int C = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".singleChannels"), F = (int)M.meta(P + ".targetFeatWidth");
@@ -1883,10 +1883,9 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
       releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
     trimPool();
     mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.zTc", "sh.bias" }, mg::FREE);
-    czTp = &mg::shared("sh.czT", slab);
+    if (needPde) czTp = &mg::shared("sh.czT", slab);
   }
-  const mg::Shared& czT = *czTp;
-  sh::transpose(cz, czT, n, C);              // (the PDE's transposed rows)
+  if (needPde) sh::transpose(cz, *czTp, n, C);
   PAIR16 = was16;
 #if LF_GRID_QG_PACK
   if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
@@ -1918,11 +1917,12 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   };
   const bool preSym = M.flag("trunk.dialect.preSymmetrisedPde");
   const size_t held = (size_t)sh::maxStored(n) * n;
-  mg::Shared& pdeS = mg::shared("sh.c.pde", std::max<size_t>(held, 1) * 4);
+  mg::Shared* pdeS = needPde ? &mg::shared("sh.c.pde", std::max<size_t>(held, 1) * 4) : nullptr;
   mg::Shared& paeS = mg::shared("sh.c.pae", std::max<size_t>(held, 1) * 4);
   mg::Shared& tmS = mg::shared("sh.c.tm", std::max<size_t>(held, 1) * 4);
   mg::Shared& tmcS = mg::shared("sh.c.tmc", std::max<size_t>(held, 1) * 4);   // (the interface term: tmChainK)
-  float *pde = (float*)pdeS.local, *pae = (float*)paeS.local, *tm = (float*)tmS.local, *tmc = (float*)tmcS.local;
+  float* pde = pdeS ? (float*)pdeS->local : nullptr;
+  float *pae = (float*)paeS.local, *tm = (float*)tmS.local, *tmc = (float*)tmcS.local;
   ChainTm ct;
   {
     std::vector<float> seqBuf;
@@ -1931,12 +1931,13 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   const size_t rowsPer = std::max<size_t>(1, std::min(std::max<size_t>(hp, 1), CHUNK / C));
   float* ln = scratch<float>("conf.ln", rowsPer * C);
-  const bool normPde = hasW(P + ".logitsLnScale");
+  const bool normPde = needPde && hasW(P + ".logitsLnScale");
   float* ln2 = normPde ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
   float* logits = scratch<float>("conf.logits", rowsPer * NB);
   // boltz2's pair heads: an intra-chain and an inter-chain projection, each pair taking its own
   const int* asymDev = Idev("batch.asymId");
-  float* interLogits = hasW(P + ".interHalfDistanceLogits") || hasW(P + ".paeInterLogits") ? scratch<float>("conf.interLogits", rowsPer * NB) : nullptr;
+  float* interLogits = (needPde && hasW(P + ".interHalfDistanceLogits")) || hasW(P + ".paeInterLogits")
+                           ? scratch<float>("conf.interLogits", rowsPer * NB) : nullptr;
   auto chunkLogits = [&](const float* xn, size_t r0, size_t cnt, const std::string& w, const std::string& inter) {
     linear<float, float>(xn, logits, cnt, C, NB, P + "." + w);
     if (!hasW(P + "." + inter)) return;
@@ -1945,19 +1946,21 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   };
   for (size_t r0 = 0; r0 < hp; r0 += rowsPer) {
     size_t cnt = std::min(rowsPer, hp - r0);
-    // Both shards are contiguous. Keep the old operand order for each PDE, including the no-norm case.
-    const float* trn = (const float*)czT.local;
-    if (preSym || !normPde) {
-      float* sum = normPde ? ln2 : ln;
-      ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(preSym ? trn : pair, sum, r0, cnt, C, preSym ? pair : trn);
-      if (normPde) layerNorm2<float, float>(sum, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
-    } else {
-      layerNormPairRows(pair, true, r0, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
-      layerNormPairRows(trn, true, r0, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
-      launchAddK(ln, ln2, cnt * C);
+    if (needPde) {
+      // Both shards are contiguous. Keep the old operand order for each PDE, including the no-norm case.
+      const float* trn = (const float*)czTp->local;
+      if (preSym || !normPde) {
+        float* sum = normPde ? ln2 : ln;
+        ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(preSym ? trn : pair, sum, r0, cnt, C, preSym ? pair : trn);
+        if (normPde) layerNorm2<float, float>(sum, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+      } else {
+        layerNormPairRows(pair, true, r0, ln, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+        layerNormPairRows(trn, true, r0, ln2, cnt, C, P + ".logitsLnScale", P + ".logitsLnOffset");
+        launchAddK(ln, ln2, cnt * C);
+      }
+      chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
+      expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f);
     }
-    chunkLogits(ln, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
-    expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f);
     chunkLogits(confidencePaeRows(pair, true, r0, ln, cnt, C, P), r0, cnt, "paeLogits", "paeInterLogits");
     expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f, tm + r0, dPerBin);
     tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmc + r0, cnt, hf + r0, n, NB, ct.chainOf, ct.nc, ct.tables);
@@ -1966,12 +1969,12 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   mg::fence(); mg::hostFence();
   if (mg::RANK == 0) {
     std::vector<float> term(pairs), chain(pairs);
-    out.pae.resize(pairs); out.pde.resize(pairs);
+    out.pae.resize(pairs); if (needPde) out.pde.resize(pairs);
     for (int r = 0; r < mg::WORLD; ++r) {
       int rlo, rhi; sh::rowsOf(n, r, rlo, rhi); const size_t cntR = (size_t)sh::storedRows(n, r) * n;
       if (!cntR) continue;
       CK(cudaMemcpy(out.pae.data() + (size_t)rlo * n, paeS.peer[r], cntR * 4, cudaMemcpyDefault));
-      CK(cudaMemcpy(out.pde.data() + (size_t)rlo * n, pdeS.peer[r], cntR * 4, cudaMemcpyDefault));
+      if (pdeS) CK(cudaMemcpy(out.pde.data() + (size_t)rlo * n, pdeS->peer[r], cntR * 4, cudaMemcpyDefault));
       CK(cudaMemcpy(term.data() + (size_t)rlo * n, tmS.peer[r], cntR * 4, cudaMemcpyDefault));
       CK(cudaMemcpy(chain.data() + (size_t)rlo * n, tmcS.peer[r], cntR * 4, cudaMemcpyDefault));
     }

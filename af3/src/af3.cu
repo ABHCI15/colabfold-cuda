@@ -1786,7 +1786,8 @@ static int foldMain(int argc, char** argv) {
       const int W = mg::WORLD;
       std::vector<int> pbI(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
       std::vector<float> pbM(M.f("batch.tokenAtomsToPseudoBeta.mask"), M.f("batch.tokenAtomsToPseudoBeta.mask") + nD);
-      const size_t slot = 64 + 4 * (nd + 3 * nn);
+      // As on one card, the output writer consumes pLDDT, PAE and the chain term. It never reads PDE.
+      const size_t slot = 64 + 4 * (nd + 2 * nn);
       mg::HostSlots hs = mg::hostSlots("conf", cn * slot);
       for (size_t k = 0; k < cn; ++k) {
         if ((int)(k % W) != mg::RANK) continue;
@@ -1797,16 +1798,17 @@ static int foldMain(int argc, char** argv) {
         float* dBeta = scratch<float>("conf.beta", beta.size());
         CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
         HF3_CONF_POSITIONS = xk; HF3_CONF_SEED = runs[c0 + k].first * 1000003ull + (uint64_t)runs[c0 + k].second;
-        ConfidenceOut ck = confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, false);
+        ConfidenceOut ck = confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
+                                          false, {}, /*needPde=*/false);
         HF3_CONF_POSITIONS = nullptr;
-        if (ck.plddt.size() != nd || ck.pae.size() != nn || ck.pde.size() != nn || ck.tmTerm.size() != nn) {
+        if (ck.plddt.size() != nd || ck.pae.size() != nn || ck.tmTerm.size() != nn) {
           fprintf(stderr, "dealt confidence: sample %zu's outputs are not %zu / %zu long\n", k, nd, nn); lfExit(1);
         }
         char* b = hs.base + k * slot;
         double hdr[4] = { ck.meanPlddt, ck.ptm, ck.iptm, ck.ptmRna }; memcpy(b, hdr, sizeof hdr);
         float* f = (float*)(b + 64);
         memcpy(f, ck.plddt.data(), nd * 4); memcpy(f + nd, ck.pae.data(), nn * 4);
-        memcpy(f + nd + nn, ck.pde.data(), nn * 4); memcpy(f + nd + 2 * nn, ck.tmTerm.data(), nn * 4);
+        memcpy(f + nd + nn, ck.tmTerm.data(), nn * 4);
       }
       mg::barrier();                        // (every rank's samples in the slots)
       if (mg::RANK == 0)
@@ -1815,7 +1817,7 @@ static int foldMain(int argc, char** argv) {
           ConfidenceOut ck; double hdr[4]; memcpy(hdr, b, sizeof hdr);
           ck.meanPlddt = hdr[0]; ck.ptm = hdr[1]; ck.iptm = hdr[2]; ck.ptmRna = hdr[3];
           ck.plddt.assign(f, f + nd); ck.pae.assign(f + nd, f + nd + nn);
-          ck.pde.assign(f + nd + nn, f + nd + 2 * nn); ck.tmTerm.assign(f + nd + 2 * nn, f + nd + 3 * nn);
+          ck.tmTerm.assign(f + nd + nn, f + nd + 2 * nn);
           shardedConf.push_back(std::move(ck));
         }
       mg::barrier();                        // (rank 0 has read them)
@@ -1893,7 +1895,7 @@ static int foldMain(int argc, char** argv) {
         float* dBeta = scratch<float>("conf.beta", beta.size());
         CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
         shardedConf.push_back(confidenceSharded(*t.zS, t.shardLo, t.shardRows, t.single, t.targetFeat, dBeta, t.seqMask,
-                                                t.pairMask, t.n, k + 1 == cn));
+                                                t.pairMask, t.n, k + 1 == cn, /*needPde=*/false));
       }
       confMs += ms(sc0, clock()); s0 += clock() - sc0;   // (the confidence head's time its own, not the sampler's)
       mg::release({ "" }, mg::FINAL);   // (the others leave: nothing closed, rank 0's own freed)
