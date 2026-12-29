@@ -103,6 +103,29 @@ int main(int argc, char** argv) {
       if (mixer) g::bioemu2::pairHalfForward(ph, z, one, zo, T);
       else g::bioemu2::msaLayerForward(ml, m, z, one, mo, zo, S, T);
     });
+    // in-place aliasing and individual frozen-weight parity on input gradients
+    auto refDz = g::host(dz, P * C), refDm = mixer ? std::vector<g::real>{} : g::host(dm, R * Cm);
+    g::Param* fc1w = mixer ? &ph.tr.fc1.w : &ml.msaTr.fc1.w;
+    g::real* savedG = fc1w->g;
+    fc1w->g = nullptr;
+    g::ARENA.reset();
+    if (mixer) {
+      GK(cudaMemcpy(dz, ctz, P * C * sizeof(g::real), cudaMemcpyDeviceToDevice));
+      auto sv2 = g::bioemu2::pairHalfForward(ph, z, one, zo, T);
+      g::bioemu2::pairHalfBackward(ph, sv2, one, dz, dz);
+    } else {
+      GK(cudaMemcpy(dm, ctm, R * Cm * sizeof(g::real), cudaMemcpyDeviceToDevice));
+      GK(cudaMemcpy(dz, ctz, P * C * sizeof(g::real), cudaMemcpyDeviceToDevice));
+      auto sv2 = g::bioemu2::msaLayerForward(ml, m, z, one, mo, zo, S, T);
+      g::bioemu2::msaLayerBackward(ml, sv2, one, dm, dz, dm, dz, S, T);
+    }
+    fc1w->g = savedG;
+    auto gotDz = g::host(dz, P * C);
+    for (size_t i = 0; i < P * C; ++i) if (memcmp(&refDz[i], &gotDz[i], sizeof(g::real)) != 0) { ++failed; break; }
+    if (!mixer) {
+      auto gotDm = g::host(dm, R * Cm);
+      for (size_t i = 0; i < R * Cm; ++i) if (memcmp(&refDm[i], &gotDm[i], sizeof(g::real)) != 0) { ++failed; break; }
+    }
   }
 #else
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
@@ -152,6 +175,23 @@ int main(int argc, char** argv) {
     printf("BioEmu2 MSA layer %d (%s), S %d T %d: against bioemu2's float32 path: msa %.3e, pair %.3e\n", layer,
            bundle.c_str(), S, T, em, ez);
     if (!(em < 1e-4 && ez < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
+    g::real *ctm = devReal(gauss(R * Cm, 11, 1)), *ctz = devReal(gauss(P * C, 12, 1)), *dm, *dz;
+    GK(cudaMalloc(&dm, R * Cm * 4)); GK(cudaMalloc(&dz, P * C * 4));
+    g::ARENA.reset();
+    auto sv32 = g::bioemu2::msaLayerForward(l, m, z, one, mo, zo, S, T);
+    g::bioemu2::msaLayerBackward(l, sv32, one, ctm, ctz, dm, dz, S, T);
+    auto dm32 = g::host(dm, R * Cm), dz32 = g::host(dz, P * C);
+    g::setBf16(true);
+    g::ARENA.reset();
+    auto sv16 = g::bioemu2::msaLayerForward(l, m, z, one, mo, zo, S, T);
+    GK(cudaMemcpy(dm, ctm, R * Cm * 4, cudaMemcpyDeviceToDevice));
+    GK(cudaMemcpy(dz, ctz, P * C * 4, cudaMemcpyDeviceToDevice));
+    g::bioemu2::msaLayerBackward(l, sv16, one, dm, dz, dm, dz, S, T);
+    g::setBf16(false);
+    double em16 = g::relRms(g::host(mo, R * Cm), g::host(rm, R * Cm)), ez16 = g::relRms(g::host(zo, P * C), g::host(rz, P * C));
+    double edm = g::relRms(g::host(dm, R * Cm), dm32), edz = g::relRms(g::host(dz, P * C), dz32);
+    printf("BioEmu2 MSA layer %d BF16: fwd msa %.3e, pair %.3e; bwd dmsa %.3e, dpair %.3e\n", layer, em16, ez16, edm, edz);
+    if (!(em16 < 2e-2 && ez16 < 2e-2 && edm < 2e-2 && edz < 2e-2)) { printf("  <-- ABOVE 2e-2\n"); ++failed; }
   }
   {
     g::bioemu2::PairHalf ph;
@@ -167,6 +207,21 @@ int main(int argc, char** argv) {
     double ez = g::relRms(g::host(zo, P * C), g::host(rz, P * C));
     printf("BioEmu2 PairMixer layer %d: against bioemu2's float32 path: pair %.3e\n", layer, ez);
     if (!(ez < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
+    g::real *ctz = devReal(gauss(P * C, 13, 1)), *dz;
+    GK(cudaMalloc(&dz, P * C * 4));
+    g::ARENA.reset();
+    auto sv32 = g::bioemu2::pairHalfForward(ph, z, one, zo, T);
+    g::bioemu2::pairHalfBackward(ph, sv32, one, ctz, dz);
+    auto dz32 = g::host(dz, P * C);
+    g::setBf16(true);
+    g::ARENA.reset();
+    auto sv16 = g::bioemu2::pairHalfForward(ph, z, one, zo, T);
+    GK(cudaMemcpy(dz, ctz, P * C * 4, cudaMemcpyDeviceToDevice));
+    g::bioemu2::pairHalfBackward(ph, sv16, one, dz, dz);
+    g::setBf16(false);
+    double ez16 = g::relRms(g::host(zo, P * C), g::host(rz, P * C)), edz = g::relRms(g::host(dz, P * C), dz32);
+    printf("BioEmu2 PairMixer layer %d BF16: fwd pair %.3e; bwd dpair %.3e\n", layer, ez16, edz);
+    if (!(ez16 < 2e-2 && edz < 2e-2)) { printf("  <-- ABOVE 2e-2\n"); ++failed; }
   }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

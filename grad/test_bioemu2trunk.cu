@@ -178,7 +178,21 @@ int main(int argc, char** argv) {
   cmp("the single after the passes", hv(s, (size_t)T * Cs), hostD(pS, (size_t)T * Cs), 1e-4);
   cmp("the pair after the passes", hv(z, P * C), hostD(pZ, P * C), 1e-4);
   cmp("the distogram", hv(lg, P * m.B), hostD(pL, P * m.B), 1e-4);
+  {
+    g::setBf16(true);
+    g::ARENA.reset();
+    Run run16; forward(run16, false);
+    GK(cudaStreamSynchronize(STREAM));
+    g::setBf16(false);
+    cmp("BF16 single after the passes", hv(s, (size_t)T * Cs), hostD(pS, (size_t)T * Cs), 2e-2);
+    cmp("BF16 pair after the passes", hv(z, P * C), hostD(pZ, P * C), 2e-2);
+    cmp("BF16 distogram", hv(lg, P * m.B), hostD(pL, P * m.B), 3e-2);
+  }
   if (deterministic) {   // DETERMINISTIC: two backwards bitwise equal, and one through frozen weights bitwise theirs
+    std::vector<int> clsC = cls;
+    std::vector<double> thrC = thr;
+    for (size_t ij = 0; ij < P; ij += 37) { clsC[ij] = 1 + (int)(ij % 4); thrC[ij] = 6 + (double)(ij % 11); }
+    tb.cls = devI(clsC); tb.thr = devReal(thrC);
     g::setDeterministic(true);
     g::real *ctL = devReal(gauss(P * m.B, 7, 1)), *ctS = devReal(gauss((size_t)T * Cs, 8, 1));
     const size_t ls = (size_t)T * Cs, lz = P * C, li = (size_t)T * Si;
@@ -200,6 +214,7 @@ int main(int argc, char** argv) {
         g::be2::passBackward(m, tb, rr.r, p, rr.sIn->v, ds, dz, dsInit, dzInit, dsIn);
       }
       g::be2::initBackward(m, tb, rr.sIn->v, dsInit, dzInit, dsIn);
+      rr.t.backward(rr.sIn, dsIn);
       GK(cudaStreamSynchronize(STREAM));
       return std::vector<std::vector<g::real>>{g::host(dsInit, ls), g::host(dzInit, lz), g::host(dsIn, li)};
     };
@@ -214,12 +229,32 @@ int main(int argc, char** argv) {
     const size_t pd = pdiff(q1, q2) + pdiff(t1, t2);
     printf("  DETERMINISTIC: run to run %zu of %zu parameter-gradient values differ\n", pd, q1.size() + t1.size());
     if (pd) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    // partial freeze: freeze individual parameters one subset at a time
+    std::vector<std::pair<g::Param*, g::real*>> part;
+    for (g::Param* p : {&m.methPair, &m.ccEncB, &m.fw, &m.rE, &m.mixers[0].tr.fc1.w}) { part.push_back({p, p->g}); p->g = nullptr; }
+    auto aPart = once();
+    for (auto [p, g0] : part) p->g = g0;
+    const size_t dPart = differ(a1, aPart);
+    if (dPart) { printf("  DETERMINISTIC: partial freeze %zu input-gradient values differ\n", dPart); ++failed; }
+    g::setBf16(true);
+    auto b1 = once(); auto qb1 = pgrads(W.all.all); auto tb1 = pgrads(tps.all);
+    auto b2 = once(); auto qb2 = pgrads(W.all.all); auto tb2 = pgrads(tps.all);
+    const size_t pdb = pdiff(qb1, qb2) + pdiff(tb1, tb2);
+    printf("  DETERMINISTIC BF16: run to run %zu of %zu parameter-gradient values differ\n", pdb, qb1.size() + tb1.size());
+    if (pdb) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    g::setBf16(false);
     for (auto* p : tps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
     for (auto* p : W.all.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
     auto a3 = once();
     const size_t d12 = differ(a1, a2), d13 = differ(a1, a3);
     printf("  DETERMINISTIC: run to run %zu input-gradient values differ; frozen against full %zu\n", d12, d13);
     if (d12 || d13) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    g::setBf16(true);
+    auto b3 = once();
+    g::setBf16(false);
+    const size_t db12 = differ(b1, b2), db13 = differ(b1, b3);
+    printf("  DETERMINISTIC BF16: run to run %zu input-gradient values differ; frozen against full %zu\n", db12, db13);
+    if (db12 || db13) { printf("  <-- NOT BITWISE\n"); ++failed; }
     g::setDeterministic(false);
   }
 #else
