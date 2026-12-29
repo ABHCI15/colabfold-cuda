@@ -13,6 +13,32 @@
 #include <cstdint>
 #include "fg2rl2.h"
 #include "fg2r86.h"
+#include "f8l128.h"
+#if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
+inline bool flash8L128Sm12Ready() {
+  if (ccOf() != 120 || !fitsSmem(f8l128::SMEM)) return false;
+  static LF_TLS int state = -1;
+  if (state < 0) {
+    if (capturingNow()) return false;
+    state = f8l128::ready() ? 1 : 0;
+  }
+  return state == 1;
+}
+inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
+                              const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
+                              int heads, size_t rows, int sw, bool qgPack) {
+  if (ccOf() != 120 || rows == 0 || n <= 0 || heads <= 0 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
+  if ((stride & 7) != 0) return false;
+  if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+  // Require enough blocks for >=2.5 full 2-CTA waves so small n (e.g. L=200 on 188 SMs) never hits a wave tail.
+  const size_t blks = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) * ((rows + f8l128::RR - 1) / f8l128::RR) * (size_t)heads;
+  if (blks < (size_t)5 * (size_t)gemm16Sms()) return false;
+  if (!flash8L128Sm12Ready()) return false;
+  if (lines) f8l128::launchLines(spec, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
+  else       f8l128::launchGrid(spec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, qgPack, STREAM);
+  return true;
+}
+#endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4108,6 +4134,33 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
+#if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
+  {
+    const bool useSpec = flash8Spec(spec, n);
+#if LF_GATE_OUT_SM12
+    const bool nogate = go12::GATE_OUT12.in;
+#else
+    const bool nogate = false;
+#endif
+#if LF_GRID_QG_PACK
+    const bool pack = qgPack;
+#else
+    const bool pack = false;
+#endif
+#if LF_VSMOOTH_SM89
+    const bool noVCorr = (vCorr == nullptr);
+#else
+    const bool noVCorr = true;
+#endif
+    if (q8 && !qBias && noVCorr &&
+        flash8L128Sm12Try(false, useSpec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, pack)) {
+#if LF_GATE_OUT_SM12
+      if (nogate) go12::GATE_OUT12.att = true;
+#endif
+      return;
+    }
+  }
+#endif
 #if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
   {
     const bool useSpec = flash8Spec(spec, n);
@@ -4243,6 +4296,12 @@ inline bool flash8LinesReady(int n, int heads) {
 }
 inline void flash8LinesRun(const half* q, const uint8_t* k, const uint8_t* v, const half* bias, int stride, half* out, int n, int heads, size_t rows) {
   const int nq = (n + 63) / 64, NK = nq * 64, last = n - (nq - 1) * 64, sw = n >= 3500 ? 4 : 0;   // (sw: flash8Run's block order)
+#if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
+  if (flash8L128Sm12Try(true, flash8Spec(-1, n), true, q, k, v, bias, stride, out, n, NK, heads, rows, sw, false)) {
+    go12::GATE_OUT12.att = true;
+    return;
+  }
+#endif
   auto go = [&](auto S) {
     constexpr bool SPEC = decltype(S)::value;
     if (nq >= 2 && last <= 32 && !sw)
