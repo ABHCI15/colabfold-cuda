@@ -839,6 +839,7 @@ static int foldMain(int argc, char** argv) {
     if (!LF_ACC16 && !proc().f32) fg2rl2Warm();
 #endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
+    if (triF16Ab()) (void)fl90::pvOvfDev();      // (the f16 triangle arm's product guard: first allocation before graph capture)
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0 && !LF_FL_SP_QK
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
 #endif
@@ -1318,12 +1319,14 @@ static int foldMain(int argc, char** argv) {
   std::vector<float> x, bestContact; std::string bestPath;      // (bestPath: the best sample's own file, with several)
   std::vector<std::string> ranking;
   FrameStreamer frames;
-  // 🔴 A SEED GROUP WHOSE ATTENTION OVERFLOWED IS RUN AGAIN (Hopper). flash90's P V in half accumulators (fl90::PV_HACC) can
+  // 🔴 A SEED GROUP WHOSE HALF-PRECISION ACCUMULATORS OVERFLOWED IS RUN AGAIN. flash90's P V in half accumulators (fl90::PV_HACC) can
   // overflow on a row no bound of ours excludes, and what it then writes may be finite and wrong, so nothing downstream can
   // tell: the kernels raise a device flag instead, read here after the trunk and after a batch's host work (fl90::pvOverflowed). Raised, nothing of
   // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
+  // On Volta the triangle's f16 arm reports its product through the same slot (triProdOvfK, after the contraction, before the
+  // out kernel reads it), and with PV_HACC_OFF set the rerun takes the bf16 arm - which has bf16's range.
   fl90::resetJobPvHacc();
 #if LF_DIFF_BG80
   TCACHE.diffBg80Used = false;
@@ -1658,10 +1661,10 @@ static int foldMain(int argc, char** argv) {
     }
     auto retryGroup = [&]() {
       if (!fl90::pvOverflowed()) return false;
-      if (mg::WORLD > 1) { fprintf(stderr, "attention accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
-      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
-      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
-              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
+      if (mg::WORLD > 1) { fprintf(stderr, "half-precision accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
+      if (pvRedo) { fprintf(stderr, "half-precision accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
+              "wide-range accumulators (f32 / bf16)\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
       return true;
     };

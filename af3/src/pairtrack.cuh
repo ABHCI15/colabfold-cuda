@@ -2059,33 +2059,55 @@ inline bool tryProduct(const std::string& pre, bool outgoing, int np, size_t cs,
 // Everything below them is already templated - triIn128<TA> writes its planes as TA, triOut128<TP> reads
 // its product as TP - and only this block's declarations were fixed at bf16.  AB = half is for a card
 // without bf16 tensor cores, where cuBLAS's bf16 answer for the contraction is an fp32 emulation.
-// With half inputs keep the FP32 sum in tri.prod. This avoids overflow on the output conversion
-// and lets the centre norm keep the original epsilon. The room check already budgets ten bytes
-// per channel for this path (two half planes, the float product and the half gate).
+// The product follows the operands: bf16 beside f16 operands is not a pair cuBLAS offers at all.
+// (Mainline 4275eac0 keeps the contraction's FP32 sum here instead; this branch keeps the f16 product,
+// which is the form measured faster, and sizes its divisor from the longest fold.)
+// It is scaled by 2^-S first (S = LF_TRI_AB_SCALE_LOG2, default 3), because f16 tops out at 65,504 while
+// this product runs well past that on the longer folds; nothing scales it back, since its only reader is
+// the centre norm.  A LayerNorm is invariant under a uniform power-of-two scaling only if the epsilon
+// under its rsqrt shrinks with the variance - by 4^S - so the out kernel is told S (its SCL template
+// parameter) and the floor is 1e-5f / 4^SCL; left at 1e-5f it is not a rounding-level difference but a
+// different function of the same input.  The divisor is sized by the longest fold measured, not by the
+// shortest.
 template <class AB>
 inline void triangleFused128(float* pair, const float* mask, int n, int np, size_t cs, int C, const std::string& pre,
                              const std::string& pg, bool outgoing, float alpha, half* t2) {
   constexpr bool bf16ab = std::is_same_v<AB, __nv_bfloat16>;
-  using PB = std::conditional_t<bf16ab, __nv_bfloat16, float>;
+  using PB = std::conditional_t<bf16ab, __nv_bfloat16, half>;
   AB* ab = reinterpret_cast<AB*>(scratch<__nv_bfloat16>("tri.abf", cs * C));      // the same bytes, the plane's type
   AB* bb = reinterpret_cast<AB*>(scratch<__nv_bfloat16>("tri.bbf", cs * C));
-  PB* pb = scratch<PB>(bf16ab ? "tri.pbf" : "tri.prod", cs * C);
+  PB* pb = scratch<PB>("tri.pbf", cs * C);  // same two-byte plane and scratch accounting on either arm
   bool inDone = false;
   if constexpr (bf16ab)      // (the warp-set form is an sm_80 build, bf16 alone)
     inDone = triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
                        reinterpret_cast<__nv_bfloat16*>(ab), reinterpret_cast<__nv_bfloat16*>(bb), t2, n, np, cs, nullptr);
   if (!inDone) triIn128<AB>(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
+  // One knob for the divisor: the operand scale and the epsilon under the centre norm's rsqrt have to
+  // come from the same number, or the norm stops being the same function of the data.  SCL is 0 on the
+  // bf16 arm; a longer input may want a larger one (--define=LF_TRI_AB_SCALE_LOG2=4), and 0 gives a
+  // deliberately unscaled arm for the overflow test.
+  constexpr int SCL = bf16ab ? 0 : LF_TRI_AB_SCALE_LOG2;
+  constexpr float abScale = 1.f / (float)(1u << SCL);
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
   bool routed = false;
   if constexpr (bf16ab) routed = trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, C, alpha, ab, bb, pb);
   if (!routed)
 #endif
-    triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
+    triContractBf16(outgoing, np, cs, C, alpha * abScale, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
+  if constexpr (!bf16ab) {
+    // The f16 product's overflow guard: the contraction has written the product, the out kernel has
+    // not read it yet.  Same slot and flags the attention's half accumulators report through
+    // (fl90::pvOverflowed in af3.cu): a non-finite product ticks the flag, the seed group is re-run
+    // with PV_HACC_OFF. The caller excludes jobs that cannot retry and ensures the slot
+    // exists before capture.
+    fl90::PV_HACC_USED = true;
+    triProdOvfCheck(pb, cs * C, (int)sizeof(PB), fl90::pvOvfDev());
+  }
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
-  triOut128<PB>(pb, pre, t2, into(pair), n, np, cs);
+  triOut128<PB, SCL>(pb, pre, t2, into(pair), n, np, cs);
 }
 
 template <class T>
@@ -2726,7 +2748,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     if (!biased && HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
 #if LF_TRI_F16_AB
-      if (triF16Ab() && triFusedFits<float>())
+      // Held jobs (multiple GPUs, frames or embeddings only) cannot replay a seed group.
+      if (triF16Ab() && triFusedFits<half>() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          (fl90::pvOvfSlot() || !capturingNow()))
         triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
       else
 #endif
