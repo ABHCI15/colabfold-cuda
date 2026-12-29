@@ -86,7 +86,7 @@ bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const 
 // side: the shorter of two chains that run side by side (diffusion.cuh, LF_DT_SPLIT) keeps today's tiles. The costs here are of a chain alone: new
 // tiles on the shorter one as well gained nothing more at 600 to 1,000 tokens, and on it alone lost 1 to 2% of the diffusion at 800 and 880
 enum class Qkv16 { no, yes, roomy };      // roomy: cuBLASLt's tile until LF_DT_TILES12, so wt is a copy the fold would not hold otherwise
-Qkv16 takesQkv16(int M, int N, int K, bool side);
+Qkv16 takesQkv16(int M, int N, int K, bool side, cudaStream_t stream);
 bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream);
 #endif
 }  // namespace mx8df12

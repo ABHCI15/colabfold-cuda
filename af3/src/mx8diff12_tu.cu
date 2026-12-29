@@ -637,25 +637,24 @@ static_assert(SM_2CTA <= 50176 && SM_BK128 <= 101376, "sm_120 smem budget");
 #ifndef LF_MX8_UP12
 #define LF_MX8_UP12 1        // 0: launchUpSwiglu's 128 x 128 tiles alone
 #endif
-static bool sms70() {
-  static const bool on = [] { int d = 0, n = 0; return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 70; }();
-  return on;
-}
-#if LF_DT_QKV12 && LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
-static bool sms188() {
-  static thread_local int cachedDev = -1;
-  static thread_local bool cachedOn = false;
-  int d = 0;
-  if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (d != cachedDev) {
-    int n = 0;
-    cachedOn = (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 188);
-    if (!cachedOn) (void)cudaGetLastError();
-    cachedDev = d;
+// Both selectors must see the same device. The 70-SM route can skip the
+// extra memory reserve required by the 188-SM tiles.
+static int deviceSms() {
+  static thread_local int cachedDev = -1, cachedSms = 0;
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  if (cachedDev != dev) {
+    int sms;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    cachedSms = sms;
+    cachedDev = dev;
   }
-  return cachedOn;
+  return cachedSms;
 }
-#endif
+static bool sms70() { return deviceSms() == 70; }
 // a product's cost on 70 SMs: `one` a wave of a block an SM; with two blocks an SM `two` a full wave of 140 and `half` a last one of 70 or fewer
 static int waveCost(int tiles, int one) { return (tiles + 69) / 70 * one; }
 static int pairCost(int tiles, int two, int half) { const int w = (tiles + 69) / 70; return w / 2 * two + w % 2 * half; }
@@ -668,13 +667,21 @@ static int pairCost(int tiles, int two, int half) { const int w = (tiles + 69) /
 #define FEW_U mx8UpSwigluK<64, 64, 2, 3, 2, 4>
 #define FEW_Q64 mx8DiffGemmK<64, 192, 128, 2, 4, 3, 1, 4, true>
 #define FEW_Q96 mx8DiffGemmK<96, 192, 128, 2, 4, 2, 1, 4, true>
-static bool fewReady = false;      // (their shared memory is set: ready() alone, never inside a graph capture)
+// The small launches require dynamic shared memory on this device.
+static thread_local int fewDev = -1;
+static bool fewReady() {
+  int dev;
+  return fewDev >= 0 && cudaGetDevice(&dev) == cudaSuccess && dev == fewDev;
+}
 static bool setFew() {
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   auto set = [](auto f, size_t bytes) { return cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) == cudaSuccess; };
-  fewReady = set(FEW_A, gemmSmem<64, 64, 128, 3>()) && set(FEW_B, gemmSmem<96, 64, 128, 4>()) && set(FEW_C, gemmSmem<64, 64, 64, 3>()) &&
-             set(FEW_U, gemmSmem<64, 128, 64, 3>()) && set(FEW_Q64, gemmSmem<64, 192, 128, 3>()) && set(FEW_Q96, gemmSmem<96, 192, 128, 2>());
-  if (!fewReady) (void)cudaGetLastError();
-  return fewReady;
+  const bool ok = set(FEW_A, gemmSmem<64, 64, 128, 3>()) && set(FEW_B, gemmSmem<96, 64, 128, 4>()) && set(FEW_C, gemmSmem<64, 64, 64, 3>()) &&
+                  set(FEW_U, gemmSmem<64, 128, 64, 3>()) && set(FEW_Q64, gemmSmem<64, 192, 128, 3>()) && set(FEW_Q96, gemmSmem<96, 192, 128, 2>());
+  if (!ok) { (void)cudaGetLastError(); return false; }
+  fewDev = dev;
+  return true;
 }
 #endif
 
@@ -752,7 +759,7 @@ void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, 
 // The products of 768 columns, down and the attention's output: 7 to 40% and 1 to 34% less
 bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream) {
-  if (!fewReady || N != 768 || M > 704 || !sms70()) return false;
+  if (!fewReady() || N != 768 || M > 704 || !sms70()) return false;
   const int bm = M > 320 && M <= 480 ? 96 : 64, bk = M > 480 ? 64 : 128;
   const unsigned tiles = (unsigned)((M + bm - 1) / bm * (N / 64));
   CUtensorMap tmA, tmB;
@@ -811,8 +818,8 @@ static int qkv16Cols(int M, int N, int K, bool side, int& bm) {
   bm = 128;
 #if LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
   // 188-SM RTX PRO 6000: 192 x 192 fills 1 / 2 / 3 waves (<= 176 / 368 / 560 CTAs) where cuBLAS spills a tail wave.
-  if (!side && N == 3072 && K == 768 && sms188() &&
-      ((M >= 1950 && M <= 2112) || (M >= 4000 && M <= 4416) || (M >= 6200 && M <= 6720))) {
+  if (!side && N == 3072 && K == 768 &&
+      ((M >= 1950 && M <= 2112) || (M >= 4000 && M <= 4416) || (M >= 6200 && M <= 6720)) && deviceSms() == 188) {
     bm = 192;
     return 192;
   }
@@ -837,7 +844,7 @@ static int fewQkvRows(int M, int N, int K) {
 }
 #endif
 static bool out16(int M, int N, int K) { return LF_DT_OUT12 && N == 768 && K == 768 && M > 704 && M <= 1056 && sms70(); }
-Qkv16 takesQkv16(int M, int N, int K, bool side) {
+Qkv16 takesQkv16(int M, int N, int K, bool side, cudaStream_t stream) {
   int bm;
 #if LF_DT_TILES12
   const bool few = fewQkvRows(M, N, K);
@@ -851,6 +858,10 @@ Qkv16 takesQkv16(int M, int N, int K, bool side) {
   int d = 0;
   if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return Qkv16::no; }
   if (d != okDev) {
+    // Attribute setup may load kernels. Only use a warmed device during capture.
+    cudaStreamCaptureStatus status;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone)
+      return Qkv16::no;
     ok = ready() &&
 #if LF_DT_OUT12
         cudaFuncSetAttribute(mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 128, 3>()) == cudaSuccess &&
@@ -869,7 +880,7 @@ Qkv16 takesQkv16(int M, int N, int K, bool side) {
 bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream) {
   CUtensorMap tmA, tmB;
 #if LF_DT_TILES12
-  if (const int bm = fewQkvRows(M, N, K); bm && fewReady) {
+  if (const int bm = fewQkvRows(M, N, K); bm && fewReady()) {
     if (!encode2D(&tmA, x, 2 * K, M, 128u, (uint32_t)bm) || !encode2D(&tmB, wt, 2 * K, N, 128u, 192u)) return false;
     const unsigned tiles = (unsigned)((M + bm - 1) / bm * (N / 192));
     if (bm == 64) FEW_Q64<<<tiles, 256, gemmSmem<64, 192, 128, 3>(), stream>>>(tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
@@ -911,7 +922,7 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
   CUtensorMap tmA, tmB;
 #if LF_DT_TILES12
   // (64 rows a tile where they are a wave: 2 to 21% less; and at 641 to 704 rows two for three, 7 to 12%)
-  if (I == 1536 && K == 768 && fewReady && sms70() && (M <= 192 || (M > 256 && M <= 320) || (M > 640 && M <= 704))) {
+  if (I == 1536 && K == 768 && fewReady() && sms70() && (M <= 192 || (M > 256 && M <= 320) || (M > 640 && M <= 704))) {
     if (!encode2D(&tmA, x8, K, M, 64u, 64u) || !encode2D(&tmB, w8, K, 2 * I, 64u, 128u)) return false;
     FEW_U<<<(unsigned)((M + 63) / 64 * (I / 64)), 128, gemmSmem<64, 128, 64, 3>(), stream>>>(tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
     return true;
