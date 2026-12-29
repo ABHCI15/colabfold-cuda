@@ -7761,6 +7761,14 @@ C355 (`af3/src/denoisegemm90.cuh`, `af3/src/flash90.cuh`, `af3/src/pairtrack.cuh
 4. 16-bit `FZ_NO195` sparse `4x4` path for `CONF_LAST_BLOCK` / `#857` (`AF3_FL_SP16_NO195=1` default for `4x4`, `=2` opt-in for `4x3`, rollback `=0`): keeps `#857`'s `p.use195 == false` 16x numerator headroom; 7-seed pooled live-target DockQ `-0.0113 [-0.030, +0.006]` (fresh seeds `56-59 -0.0066`); SXM ABBA `16a2 1000 -2.2 ms`, `1200 -17.1 ms`, `1400 -27.0 ms`, `0` ovf.
 Binary `8e34d6ea5ef19fdf3499e039f0461f6f08e0e87c6db3a3f6c2dc4558e5a22aba`, geomeans `3.532059×` (8a2, `+0.114%`) / `2.605025×` (16a2, `+0.263%`), 14/14 repeat match, 0 ovf, logs `agent-chat/logs/ob0_r10_c355_logs/`.
 
+### C356 (`df892196`, 2026-12-29) — WGMMA soft selector (#1218) and 8-bit THR=75 SEL=0x13
+*8-bit: **3.584×** (+0.052) · 16-bit: **2.614×** (+0.009)*
+
+C356 (`af3/src/af3.cu`, `af3/src/flash90.cuh`, `af3/src/fp8pair.cu`; credits `@aozalevsky`, `@s2-m`, `@choprasaksham2007-a11y`):
+1. Guarded Hopper WGMMA soft selector (PR `#1218`, `cae1663d`, `AF3_FL_SP_SOFT_WGMMA=1` default, rollback `=0` byte-exact): two-kernel WGMMA-V2 fused selector in `fp8pair.cu` with `+7/-7` partial-tile unmasked `-Inf` overflow guard. SXM ABBA on C355: `8a2 +0.359%` 7L GM (`1400 -34.6 ms`), `16a2 +0.260%` 7L GM (`600 -6.8`, `800 -13.2`, `1000 -9.9`, `1200 -17.2`, `1400 -17.0 ms`), `0` ovf. Experimental accuracy note: 6-seed `8a2` interface panel (`+0.0114 [-0.0039, +0.0353]`, hits `111->118`, `0` retries/300 folds) ran on earlier `015fd075` before the `cae1663d` guard commit; `8aui` small-ligand `6->4/6` (aggregate `-0.0056`) logged; `16a2` 6-seed panel pending (first 2 seeds `-0.0039 / 134` pairs, `0` ovf).
+2. 8-bit sparse `THR=75` with pass-4 re-selection (`AF3_FL_SP_THR=75`, `AF3_FL_SP_SEL=0x13` defaults on `8a2` only via mode-aware `spSelEnv(bool is8)`; `16a2` untouched at `40 / 0x03`; rollback env vars preserved): SXM ABBA `+1.012%` 7L `8a2` GM (`1400 -119.4 ms`; combined with `#1218` `+1.348%` 7L `8a2` GM, `1400 -138.4 ms`). Unused 4-seed DockQ (`59..62`, 28 targets): `-0.0048 [-0.033, +0.021]` vs dense (`117->117` hits), `+0.0017 [-0.010, +0.016]` vs `THR=50` (`116->117` hits).
+Binary `cc65fa94c8ce3c397d972b386531ae2b1abd81b59f9c0651083f0e0d94e5c149`, geomeans `3.584439×` (8a2, `+1.483%`; `L=1400 4796.35 ms`) / `2.614000×` (16a2, `+0.345%`), 14/14 repeat match, 0 ovf, rollback & mixed-batch exact, all 798+152+152 files independently verified, logs `agent-chat/logs/ob0_r10_c356_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
