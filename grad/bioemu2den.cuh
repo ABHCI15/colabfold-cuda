@@ -831,7 +831,9 @@ __global__ void tokQkvJoinBK(const real* dqh, const real* dkh, const real* dvh, 
 // windowed atom attention (WQ 32, WK 128, HD 32): one CTA per (window, head), shared-memory tiled, zero atomics
 __global__ void winAttnGateFK(const real* qkvg, const real* qb, const real* bias, const int* live,
                               real* P, real* o, real* og, int N, int H) {
-  __shared__ real Qs[32][33], KVs[128][33];
+  // After all Q reads, reuse the same storage as eight warp rows with 129 entries.
+  static_assert(8 * 129 <= 32 * 33);
+  __shared__ real Qs[32 * 33], KVs[128][33];
   __shared__ int liveK[128];
   const int w = blockIdx.x / H, h = blockIdx.x % H, wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int D = H * 32, ld = 4 * D;
@@ -842,7 +844,7 @@ __global__ void winAttnGateFK(const real* qkvg, const real* qb, const real* bias
   }
   for (int r = wp; r < WQ; r += 8) {
     int qa = w * WQ + r;
-    Qs[r][lane] = qkvg[(size_t)qa * ld + h * 32 + lane] + qb[h * 32 + lane];
+    Qs[r * 33 + lane] = qkvg[(size_t)qa * ld + h * 32 + lane] + qb[h * 32 + lane];
   }
   for (int j = wp; j < WK; j += 8) {
     int ka = w * WQ - CTX + j;
@@ -862,7 +864,7 @@ __global__ void winAttnGateFK(const real* qkvg, const real* qb, const real* bias
       else {
         real dot = 0;
 #pragma unroll
-        for (int d = 0; d < 32; ++d) dot += Qs[i][d] * KVs[j][d];
+        for (int d = 0; d < 32; ++d) dot += Qs[i * 33 + d] * KVs[j][d];
         l = dot * sc + bias[baseP + i * WK + j];
       }
       s[u] = l; mx = fmax(mx, l);
@@ -881,14 +883,14 @@ __global__ void winAttnGateFK(const real* qkvg, const real* qb, const real* bias
     KVs[j][lane] = (ka >= 0 && ka < N) ? qkvg[(size_t)ka * ld + 2 * D + h * 32 + lane] : (real)0;
   }
   __syncthreads();
-  real (*Ps)[129] = reinterpret_cast<real (*)[129]>(&Qs[0][0]);
+  real* Ps = Qs + wp * 129;
   for (int m = 0; m < 4; ++m) {
     int i = wp + m * 8, qa = w * WQ + i;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) Ps[wp][lane + u * 32] = pr[m][u];
+    for (int u = 0; u < 4; ++u) Ps[lane + u * 32] = pr[m][u];
     __syncwarp();
     real ov = 0;
-    for (int j = 0; j < WK; ++j) ov += Ps[wp][j] * KVs[j][lane];
+    for (int j = 0; j < WK; ++j) ov += Ps[j] * KVs[j][lane];
     __syncwarp();
     size_t oa = (size_t)qa * D + h * 32 + lane;
     o[oa] = ov;
@@ -897,7 +899,7 @@ __global__ void winAttnGateFK(const real* qkvg, const real* qb, const real* bias
 }
 __global__ void winAttnGateBwdQK(const real* qkvg, const real* P, const real* o, const real* dog, const int* live,
                                  real* dl, real* dqkvg, real* partQb, real* gbias, int N, int H) {
-  __shared__ real dOs[32][33], KVs[128][33];
+  __shared__ real dOs[32 * 33], KVs[128][33];
   __shared__ int liveK[128];
   const int w = blockIdx.x / H, h = blockIdx.x % H, wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int D = H * 32, ld = 4 * D;
@@ -910,7 +912,7 @@ __global__ void winAttnGateBwdQK(const real* qkvg, const real* P, const real* o,
     int qa = w * WQ + r;
     size_t oa = (size_t)qa * D + h * 32 + lane, ga = (size_t)qa * ld + 3 * D + h * 32 + lane;
     real dy = dog[oa], ov = o[oa], sig = (real)1 / ((real)1 + exp(-qkvg[ga]));
-    dOs[r][lane] = dy * sig;
+    dOs[r * 33 + lane] = dy * sig;
     dqkvg[ga] = dy * ov * sig * ((real)1 - sig);
   }
   for (int j = wp; j < WK; j += 8) {
@@ -928,7 +930,7 @@ __global__ void winAttnGateBwdQK(const real* qkvg, const real* P, const real* o,
       int j = lane + u * 32;
       real s = 0;
 #pragma unroll
-      for (int d = 0; d < 32; ++d) s += dOs[i][d] * KVs[j][d];
+      for (int d = 0; d < 32; ++d) s += dOs[i * 33 + d] * KVs[j][d];
       dp[u] = s; pv[u] = P[baseP + i * WK + j];
       dot += pv[u] * s;
     }
@@ -949,15 +951,15 @@ __global__ void winAttnGateBwdQK(const real* qkvg, const real* P, const real* o,
     KVs[j][lane] = (ka >= 0 && ka < N) ? qkvg[(size_t)ka * ld + D + h * 32 + lane] : (real)0;
   }
   __syncthreads();
-  real (*Ds)[129] = reinterpret_cast<real (*)[129]>(&dOs[0][0]);
+  real* Ds = dOs + wp * 129;
   real qbs = 0;
   for (int m = 0; m < 4; ++m) {
     int i = wp + m * 8, qa = w * WQ + i;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) Ds[wp][lane + u * 32] = ds[m][u];
+    for (int u = 0; u < 4; ++u) Ds[lane + u * 32] = ds[m][u];
     __syncwarp();
     real dqv = 0;
-    for (int j = 0; j < WK; ++j) dqv += Ds[wp][j] * KVs[j][lane];
+    for (int j = 0; j < WK; ++j) dqv += Ds[j] * KVs[j][lane];
     __syncwarp();
     dqv *= sc;
     dqkvg[(size_t)qa * ld + h * 32 + lane] = dqv;
@@ -965,11 +967,11 @@ __global__ void winAttnGateBwdQK(const real* qkvg, const real* P, const real* o,
   }
   if (partQb) {
     __syncthreads();
-    dOs[wp][lane] = qbs;
+    dOs[wp * 33 + lane] = qbs;
     __syncthreads();
     if (wp == 0) {
       real s = 0;
-      for (int k = 0; k < 8; ++k) s += dOs[k][lane];
+      for (int k = 0; k < 8; ++k) s += dOs[k * 33 + lane];
       partQb[(size_t)w * D + h * 32 + lane] = s;
     }
   }
