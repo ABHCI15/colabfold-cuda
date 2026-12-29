@@ -7639,3 +7639,34 @@ Accuracy (FoldBench OpenBind-0, 88 targets / 85 scored / 792 pairs, seeds
   - **Head-contiguous `out8` (`[h][row][i][32]` + `st.global.cs`) on `streamRows8_4x4K` (`L=1400 8a2`):** Dead flat (`184.54 / 185.39 ms` vs `184.46 ms` C342 `R0` kernel time) — Hopper L2 already coalesces 32 B sector writes without 128 B RFO write-allocate; the ~6–7% no-store ceiling is irreducible HBM3 write bandwidth (`251 MB/call`).
   - **Unprofiled vs CUPTI `--profile` short-length trap (`L=200/400`):** CUPTI `--profile` adds `+125–143 ms` of launch overhead at `L=200/400` (making `L=200` look `53–76%` busy); unprofiled `C342` warm `L=200` is `290.0 ms` (`8a2`) / `345.1 ms` (`16a2`) and `L=400` is `618.4 ms` (`8a2`) / `815.8 ms` (`16a2`). Always validate short-length scheduling hypotheses on unprofiled timings.
   - **Fast local `p0.o`-only rebuild recipe (`~5.5 min` vs full split `~10–15 min`):** For host + new non-template `__global__` kernel prototypes that don't touch side-part templates in `p1..p11`, compile only `p0.o` locally with `-DSP_LIST='"/tmp/bin-c342/.sp/part0.inc"'`, apply `objcopy --localize-symbols=/tmp/bin-c342/.sp/p0.loc`, and link against `/tmp/bin-c342/.sp/p{1..11}.o`, `fp8pair.o`, and `standalone.o`. For single-kernel edits in side-part dispatchers, `warp-quick.py --relink /tmp/bin-c342 --dispatcher <d> --new-only --gold --focus "<spec>"` stays `7–10 s`.
+
+## Latest Scored Commits (Post-CSV — Continuing Here)
+
+### `200b16cf` (2026-12-29) — turn off merged confidence head (#1222) by default under --toma
+
+Pure af3/src/common.cuh default change on f29802cc (parent score commit C342 f223b2ed;
+patch patches/fable-1222-default-off-on-c342-f223b2ed.patch sha256 4d672b204531ad4b):
+- --toma: merged confidence head (#1222) OFF by default (confTomaGroup() default
+  2 -> 0 under --approx=2 --toma; AF3_CONF_TOMA=2 / 3 still selects it for tests).
+  The grouped confidence blocks gave every key equal weight, so jobs mixing merged
+  protein groups with 1:1 nucleotides / ligand atoms got wrong pLDDT (up to 17 points
+  low on protein chains of protein-nucleic complexes such as 8wt6), and 8-bit small
+  protein jobs (< 577 tokens) changed picks (Claude's kit split: -0.0109 -> +0.0015
+  with full head). Main track (--approx=2) and levels 0/1 are completely untouched.
+
+Accuracy (FoldBench OpenBind-0, 88 targets / 85 scored / 792 pairs, seeds 50..55,
+corrected reader, vs stock 28175e1d):
+- Main (--approx=2, 100% byte-identical to C342): 8a2 -0.0021 [-0.0153, +0.0111]
+  (share +0.76 pp [-1.73, +4.13]) and 16a2 +0.0008 [-0.0080, +0.0094] (share
+  -0.13 pp [-1.87, +1.57]) — both clear both bounds.
+- Opt-in --toma:
+  - 8a2 --toma STILL MISSES the accuracy limit (EC = this exact setting: mean
+    DockQ -0.0129 [-0.0377, +0.0058] vs stock, share +0.13 pp [-2.26, +2.54];
+    raised high-noise merge cut Arm G 1024 A running next).
+  - 16a2 --toma with full head is not yet rescored (merged-head T0 cleared mean
+    -0.0012 [-0.0160, +0.0123]; identical structures, only picks can change).
+
+SHA-256 ebca1f2289556bad259c979b462410dd356b0ad5b448fbbbbf890c63c0320e65; note:
+10-side-part split layout vs C342 11-side-part):
+- Main (--approx=2, zero merging; 100% byte-identical to C342 across all 6 modes
+  and L=200/600/1400; C342 main scores stand):
