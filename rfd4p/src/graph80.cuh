@@ -31,9 +31,11 @@ inline bool ensureCublasWorkspace() {
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       if (ws) {
+        cudaStreamSynchronize(STREAM);
         if (H && boundH == H) cublasSetWorkspace(H, nullptr, 0);
         lfFree(ws);
         ws = nullptr;
+        ++MEM_GEN;
       }
       boundH = nullptr;
     });
@@ -54,6 +56,7 @@ inline bool ensureCublasWorkspace() {
     lfFree(ws);
     ws = nullptr;
     boundH = nullptr;
+    ++MEM_GEN;
     return false;
   }
   boundH = H;
@@ -71,6 +74,8 @@ struct TrunkGraphCache {
   };
 
   // Fixed device staging buffers so every captured graph reads constant device addresses.
+  // Allocated strictly via non-fatal devMalloc and freed immediately on partial failure,
+  // graph refusal, reset(), or destruction so tight VRAM never terminates --serve.
   float* cond0Buf = nullptr;
   float* cond1Buf = nullptr;
   float* pairCondBuf = nullptr;
@@ -85,12 +90,15 @@ struct TrunkGraphCache {
   bool primedInsertion = false;
   bool graphRefused = false;
   bool wsReady = false;
+  bool stagingReady = false;
 
   TrunkGraphCache() = default;
   TrunkGraphCache(const TrunkGraphCache&) = delete;
   TrunkGraphCache& operator=(const TrunkGraphCache&) = delete;
 
-  void destroyAll() {
+  bool ready() const { return wsReady && stagingReady && !graphRefused; }
+
+  void destroyExecs() {
     if (!execs.empty()) {
       cudaStreamSynchronize(STREAM);
       for (auto& kv : execs) {
@@ -100,37 +108,102 @@ struct TrunkGraphCache {
       SLOT_CAPTURED.clear();
     }
     capturedMemGen = 0;
+  }
+
+  void destroyAll() {
+    destroyExecs();
     primedMaxDepth = 0;
     primedInsertion = false;
   }
 
-  ~TrunkGraphCache() { destroyAll(); }
+  void freeStaging() {
+    bool any = (cond0Buf != nullptr) || (cond1Buf != nullptr) || (pairCondBuf != nullptr);
+    for (float* p : bucketBufs) any = any || (p != nullptr);
+    if (any) {
+      cudaStreamSynchronize(STREAM);
+      if (cond0Buf) { lfFree(cond0Buf); cond0Buf = nullptr; }
+      if (cond1Buf) { lfFree(cond1Buf); cond1Buf = nullptr; }
+      if (pairCondBuf) { lfFree(pairCondBuf); pairCondBuf = nullptr; }
+      for (float*& p : bucketBufs) {
+        if (p) { lfFree(p); p = nullptr; }
+      }
+      ++MEM_GEN;
+    }
+    bucketBufs.clear();
+    bucketPtrs.clear();
+    condFloats = 0;
+    pairCondFloats = 0;
+    stagingReady = false;
+  }
 
-  void init(int n, int condDim, int pairCondF, int recycleCondDim, bool hasPair,
-            const std::vector<uint8_t>& hasBucket) {
+  void reset() {
+    destroyAll();
+    freeStaging();
+    wsReady = false;
+    graphRefused = false;
+  }
+
+  void refuseGraph() {
+    graphRefused = true;
+    destroyAll();
+    freeStaging();
+  }
+
+  ~TrunkGraphCache() { reset(); }
+
+  static bool allocOptionalFloatBuf(float** out, size_t count) {
+    *out = nullptr;
+    if (count == 0) return true;
+    float* p = nullptr;
+    if (devMalloc(&p, count * sizeof(float)) != cudaSuccess || !p) {
+      cudaGetLastError();
+      return false;
+    }
+    *out = p;
+    return true;
+  }
+
+  bool init(int n, int condDim, int pairCondF, int recycleCondDim, bool hasPair,
+            const std::vector<uint8_t>& hasBucket, bool allowGraph = true) {
+    reset();
+    if (!allowGraph) return false;
     wsReady = ensureCublasWorkspace();
-    condFloats = (size_t)n * (size_t)condDim;
-    pairCondFloats = (hasPair && pairCondF > 0) ? (size_t)pairCondF : 0;
-    if (condFloats > 0) {
-      cond0Buf = scratch<float>("rfd4p.g80.c0", condFloats);
-      cond1Buf = scratch<float>("rfd4p.g80.c1", condFloats);
-    }
-    if (pairCondFloats > 0) {
-      pairCondBuf = scratch<float>("rfd4p.g80.pc", pairCondFloats);
-    }
+    if (!wsReady) return false;
+
+    const size_t wantCond = (n > 0 && condDim > 0) ? (size_t)n * (size_t)condDim : 0;
+    const size_t wantPairCond = (hasPair && pairCondF > 0) ? (size_t)pairCondF : 0;
     const int nBuckets = std::max(0, recycleCondDim);
     bucketBufs.assign((size_t)nBuckets, nullptr);
     bucketPtrs.assign((size_t)nBuckets, nullptr);
+
+    auto failInit = [&]() -> bool {
+      cudaGetLastError();
+      freeStaging();
+      return false;
+    };
+
+    if (wantCond > 0) {
+      if (!allocOptionalFloatBuf(&cond0Buf, wantCond)) return failInit();
+      if (!allocOptionalFloatBuf(&cond1Buf, wantCond)) return failInit();
+    }
+    if (wantPairCond > 0) {
+      if (!allocOptionalFloatBuf(&pairCondBuf, wantPairCond)) return failInit();
+    }
     for (int b = 0; b < nBuckets; ++b) {
-      if ((size_t)b < hasBucket.size() && hasBucket[(size_t)b] && condFloats > 0) {
-        bucketBufs[(size_t)b] = scratch<float>("rfd4p.g80.cb." + std::to_string(b), condFloats);
+      if ((size_t)b < hasBucket.size() && hasBucket[(size_t)b] && wantCond > 0) {
+        if (!allocOptionalFloatBuf(&bucketBufs[(size_t)b], wantCond)) return failInit();
         bucketPtrs[(size_t)b] = bucketBufs[(size_t)b];
       }
     }
+    condFloats = wantCond;
+    pairCondFloats = wantPairCond;
+    stagingReady = true;
+    return true;
   }
 
   void stageInputs(const float* cond0Src, const float* cond1Src, const float* pairCondSrc,
                    const std::vector<const float*>* stepBuckets) const {
+    if (!stagingReady) return;
     if (condFloats > 0 && cond0Src && cond0Buf) {
       CK(cudaMemcpyAsync(cond0Buf, cond0Src, condFloats * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
     }
@@ -152,51 +225,65 @@ struct TrunkGraphCache {
   }
 
   template <class Fn>
-  void run(int depth, bool wantInsertion, int remainingUses, bool allowGraph, Fn&& fn) {
+  void run(int depth, bool wantInsertion, int remainingUses, bool allowGraph,
+           const float* cond0Src, const float* cond1Src, const float* pairCondSrc,
+           const std::vector<const float*>* stepBuckets, Fn&& fn) {
     if (capturedMemGen != 0 && MEM_GEN != capturedMemGen) {
-      CK(cudaStreamSynchronize(STREAM));
       destroyAll();
     }
+    if (!allowGraph || !ready()) {
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
+      return;
+    }
     const Key key{depth, wantInsertion};
-    if (allowGraph && wsReady && !graphRefused) {
+    {
       auto it = execs.find(key);
       if (it != execs.end()) {
+        stageInputs(cond0Src, cond1Src, pairCondSrc, stepBuckets);
         CK(cudaGraphLaunch(it->second, STREAM));
         return;
       }
     }
 
     const bool primed = (depth <= primedMaxDepth) && (!wantInsertion || primedInsertion);
-    if (!allowGraph || !wsReady || graphRefused || !primed || remainingUses < 2) {
+    if (!primed || remainingUses < 2) {
       SCRATCH_ASKED.clear();
-      fn();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       if (depth > primedMaxDepth) primedMaxDepth = depth;
       if (wantInsertion) primedInsertion = true;
       return;
     }
 
-    // Attempt capture under CAPTURE_MU; any failure falls back cleanly to eager.
-    std::lock_guard<std::recursive_mutex> lk(CAPTURE_MU);
+    // Attempt capture under CAPTURE_MU; any failure releases staging and falls back cleanly to eager.
+    std::unique_lock<std::recursive_mutex> lk(CAPTURE_MU);
     if (!sizeScratchForCapture()) {
-      graphRefused = true;
-      fn();
+      refuseGraph();
+      lk.unlock();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       return;
     }
+    if (capturedMemGen != 0 && MEM_GEN != capturedMemGen) {
+      destroyExecs();
+    }
+    stageInputs(cond0Src, cond1Src, pairCondSrc, stepBuckets);
     const cudaError_t beginErr = cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal);
     if (beginErr != cudaSuccess) {
       cudaGetLastError();
-      graphRefused = true;
-      fn();
+      refuseGraph();
+      lk.unlock();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       return;
     }
+    const float* capPairCond = pairCondSrc ? pairCondBuf : nullptr;
+    const std::vector<const float*>* capBuckets = stepBuckets ? &bucketPtrs : nullptr;
     try {
-      fn();
+      fn(cond0Buf, cond1Buf, capPairCond, capBuckets);
     } catch (...) {
       cudaGraph_t g = nullptr;
       cudaStreamEndCapture(STREAM, &g);
       if (g) cudaGraphDestroy(g);
       cudaGetLastError();
-      graphRefused = true;
+      refuseGraph();
       throw;
     }
     cudaGraph_t graph = nullptr;
@@ -204,8 +291,9 @@ struct TrunkGraphCache {
     if (endErr != cudaSuccess || !graph) {
       if (graph) cudaGraphDestroy(graph);
       cudaGetLastError();
-      graphRefused = true;
-      fn();
+      refuseGraph();
+      lk.unlock();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       return;
     }
     cudaGraphExec_t exec = nullptr;
@@ -214,15 +302,13 @@ struct TrunkGraphCache {
     if (instErr != cudaSuccess || !exec) {
       if (exec) cudaGraphExecDestroy(exec);
       cudaGetLastError();
-      graphRefused = true;
-      fn();
+      refuseGraph();
+      lk.unlock();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       return;
     }
     if (capturedMemGen != 0 && MEM_GEN != capturedMemGen) {
-      for (auto& kv : execs) {
-        if (kv.second) cudaGraphExecDestroy(kv.second);
-      }
-      execs.clear();
+      destroyExecs();
     }
     capturedMemGen = MEM_GEN;
     execs[key] = exec;
