@@ -10,6 +10,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,9 @@
 #include <vector>
 #if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) && !defined(__CUDACC__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
@@ -181,13 +185,36 @@ struct BinTableF {
 static constexpr double EXP_INV_LN2_128 = 1.84664965233787314e+02;
 static constexpr double EXP_LN2_128_HI  = 5.41521234812457255e-03;
 static constexpr double EXP_LN2_128_LO  = 1.81175532331742153e-19;
-#if defined(__GLIBC__) && !defined(__APPLE__)
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27)) && !defined(__APPLE__)
 // glibc >= 2.27 exp(double) has <= 0.502 ULP max error; 0.008 * 2^-52 * thi covers up to 0.506 ULP.
 static constexpr double EXP_ZIV_DELTA = 0.008 * 2.22044604925031308e-16;
-#else
-// Apple libSystem / Windows UCRT / generic libm: 0.020 * 2^-52 * thi covers up to 0.518 ULP.
+#define RF3_ZIV_EXP_OK 1
+#elif defined(__APPLE__)
+// Apple libSystem exp(double): 0.020 * 2^-52 * thi covers up to 0.518 ULP.
 static constexpr double EXP_ZIV_DELTA = 0.020 * 2.22044604925031308e-16;
+#define RF3_ZIV_EXP_OK 1
+#else
+// UCRT / musl / glibc < 2.27: fall back to scalar std::exp for 0-ULP parity.
+#define RF3_ZIV_EXP_OK 0
 #endif
+
+static inline int ctz64(uint64_t m) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, m);
+  return (int)idx;
+#elif defined(_MSC_VER)
+  unsigned long idx = 0;
+  if ((uint32_t)m != 0u) {
+    _BitScanForward(&idx, (uint32_t)m);
+    return (int)idx;
+  }
+  _BitScanForward(&idx, (uint32_t)(m >> 32));
+  return (int)idx + 32;
+#else
+  return __builtin_ctzll(m);
+#endif
+}
 alignas(64) static constexpr double EXP_T_HI[128] = {
   1.00000000000000000e+00, 1.00542990111280273e+00, 1.01088928605170048e+00, 1.01637831491095310e+00,
   1.02189714865411663e+00, 1.02744594911876375e+00, 1.03302487902122841e+00, 1.03863410196137873e+00,
@@ -287,302 +314,327 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, dou
   alignas(64) double ex[128];
   double mx = (double)lg[0];
 
-#if defined(__AVX512F__) && !defined(__CUDACC__)
-  {
-    int k = 0;
-    if constexpr (std::is_same_v<R, float>) {
-      if (K >= 16) {
-        __m512 vm = _mm512_set1_ps(lg[0]);
-        for (; k + 15 < K; k += 16) {
-          __m512 v = _mm512_loadu_ps(lg + k);
-          vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
-        }
-        alignas(64) float tmp[16];
-        _mm512_store_ps(tmp, vm);
-        float mf = tmp[0];
-        for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
-        mx = (double)mf;
-      }
-    } else if constexpr (std::is_same_v<R, double>) {
-      if (K >= 8) {
-        __m512d vm = _mm512_set1_pd(lg[0]);
-        for (; k + 7 < K; k += 8) {
-          __m512d v = _mm512_loadu_pd(lg + k);
-          vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
-        }
-        alignas(64) double tmp[8];
-        _mm512_store_pd(tmp, vm);
-        mx = tmp[0];
-        for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
-      }
-    }
-    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-  }
-  {
-    const __m512d vmx = _mm512_set1_pd(mx);
-    const __m512d vzero = _mm512_setzero_pd();
-    const __m512d inv_ln2 = _mm512_set1_pd(EXP_INV_LN2_128);
-    const __m512d c1 = _mm512_set1_pd(EXP_LN2_128_HI);
-    const __m512d c2 = _mm512_set1_pd(EXP_LN2_128_LO);
-    const __m512d lo_lim = _mm512_set1_pd(-708.0);
-    const __m512d hi_lim = _mm512_set1_pd(709.0);
-    const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
-    const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
-    const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
-    const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
-    const __m512d k2 = _mm512_set1_pd(0.5);
-    const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
-    const __m256i mask127 = _mm256_set1_epi32(127);
-
-    uint64_t badLo = 0, badHi = 0;
-    int k = 0;
-    for (; k + 7 < K; k += 8) {
-      __m512d xv;
+#if RF3_ZIV_EXP_OK && defined(__AVX512F__) && !defined(__CUDACC__)
+  if (std::fegetround() != FE_TONEAREST) {
+    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+    for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+  } else {
+    {
+      int k = 0;
       if constexpr (std::is_same_v<R, float>) {
-        xv = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
-      } else {
-        xv = _mm512_loadu_pd(lg + k);
+        if (K >= 16) {
+          __m512 vm = _mm512_set1_ps(lg[0]);
+          for (; k + 15 < K; k += 16) {
+            __m512 v = _mm512_loadu_ps(lg + k);
+            vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
+          }
+          alignas(64) float tmp[16];
+          _mm512_store_ps(tmp, vm);
+          float mf = tmp[0];
+          for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
+          mx = (double)mf;
+        }
+      } else if constexpr (std::is_same_v<R, double>) {
+        if (K >= 8) {
+          __m512d vm = _mm512_set1_pd(lg[0]);
+          for (; k + 7 < K; k += 8) {
+            __m512d v = _mm512_loadu_pd(lg + k);
+            vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
+          }
+          alignas(64) double tmp[8];
+          _mm512_store_pd(tmp, vm);
+          mx = tmp[0];
+          for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
+        }
       }
-      __m512d x = _mm512_sub_pd(xv, vmx);
-      __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
-      __m512d xs = _mm512_mask_blend_pd(rng, vzero, x);
-      __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-      __m256i ki = _mm512_cvtpd_epi32(kf);
-      __m256i ji = _mm256_and_si256(ki, mask127);
-      __m256i mi = _mm256_srai_epi32(ki, 7);
-
-      __m512d r = _mm512_fnmadd_pd(kf, c2, _mm512_fnmadd_pd(kf, c1, xs));
-      __m512d r2 = _mm512_mul_pd(r, r);
-      __m512d q0 = _mm512_fmadd_pd(r, k3, k2);
-      __m512d q1 = _mm512_fmadd_pd(r2, k6, _mm512_fmadd_pd(r, k5, k4));
-      __m512d poly = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r2, q1, q0), r);
-
-      __m512d thi = _mm512_i32gather_pd(ji, EXP_T_HI, 8);
-      __m512d tlo = _mm512_i32gather_pd(ji, EXP_T_LO, 8);
-      __m512d tail = _mm512_fmadd_pd(thi, poly, tlo);
-      __m512d delta = _mm512_mul_pd(thi, cdelta);
-      __m512d up = _mm512_add_pd(thi, _mm512_add_pd(tail, delta));
-      __m512d dn = _mm512_add_pd(thi, _mm512_sub_pd(tail, delta));
-
-      __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
-      __m512i exp_add = _mm512_slli_epi64(_mm512_cvtepi32_epi64(mi), 52);
-      __m512d res = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), exp_add));
-      _mm512_store_pd(ex + k, res);
-
-      const uint8_t bm = (uint8_t)(~ok);
-      if (k < 64) badLo |= ((uint64_t)bm << k);
-      else badHi |= ((uint64_t)bm << (k - 64));
+      for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     }
-    if constexpr (K_FIXED == 0 || (K_FIXED % 8) != 0) {
-      for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-    }
-    while (badLo) { const int idx = __builtin_ctzll(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-    if constexpr (K_FIXED == 0 || K_FIXED > 64) {
-      while (badHi) { const int idx = __builtin_ctzll(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    {
+      const __m512d vmx = _mm512_set1_pd(mx);
+      const __m512d inv_ln2 = _mm512_set1_pd(EXP_INV_LN2_128);
+      const __m512d c1 = _mm512_set1_pd(EXP_LN2_128_HI);
+      const __m512d c2 = _mm512_set1_pd(EXP_LN2_128_LO);
+      const __m512d lo_lim = _mm512_set1_pd(-708.0);
+      const __m512d hi_lim = _mm512_set1_pd(709.0);
+      const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
+      const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
+      const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
+      const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
+      const __m512d k2 = _mm512_set1_pd(0.5);
+      const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
+      const __m512d vtiny = _mm512_set1_pd(0x1p-64);
+      const __m512i vabs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+      const __m512i mask127 = _mm512_set1_epi32(127);
+
+      uint64_t badLo = 0, badHi = 0;
+      int k = 0;
+      for (; k + 7 < K; k += 8) {
+        __m512d xv;
+        if constexpr (std::is_same_v<R, float>) {
+          xv = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
+        } else {
+          xv = _mm512_loadu_pd(lg + k);
+        }
+        __m512d x = _mm512_sub_pd(xv, vmx);
+        __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
+        __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
+        __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
+        __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
+        __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512i ki = _mm512_castsi256_si512(_mm512_cvtpd_epi32(kf));
+        __m256i ji = _mm512_castsi512_si256(_mm512_and_si512(ki, mask127));
+        __m256i mi = _mm512_castsi512_si256(_mm512_srai_epi32(ki, 7));
+
+        __m512d r = _mm512_fnmadd_pd(kf, c2, _mm512_fnmadd_pd(kf, c1, xs));
+        __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
+        r = _mm512_maskz_mov_pd(_mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ), r);
+        __m512d r2 = _mm512_mul_pd(r, r);
+        __m512d q0 = _mm512_fmadd_pd(r, k3, k2);
+        __m512d q1 = _mm512_fmadd_pd(r2, k6, _mm512_fmadd_pd(r, k5, k4));
+        __m512d poly = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r2, q1, q0), r);
+
+        __m512d thi = _mm512_i32gather_pd(ji, EXP_T_HI, 8);
+        __m512d tlo = _mm512_i32gather_pd(ji, EXP_T_LO, 8);
+        __m512d tail = _mm512_fmadd_pd(thi, poly, tlo);
+        __m512d delta = _mm512_mul_pd(thi, cdelta);
+        __m512d up = _mm512_add_pd(thi, _mm512_add_pd(tail, delta));
+        __m512d dn = _mm512_add_pd(thi, _mm512_sub_pd(tail, delta));
+
+        __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
+        __m512i exp_add = _mm512_slli_epi64(_mm512_cvtepi32_epi64(mi), 52);
+        __m512d res = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), exp_add));
+        _mm512_store_pd(ex + k, res);
+
+        const uint8_t bm = (uint8_t)(~ok);
+        if (k < 64) badLo |= ((uint64_t)bm << k);
+        else badHi |= ((uint64_t)bm << (k - 64));
+      }
+      if constexpr (K_FIXED == 0 || (K_FIXED % 8) != 0) {
+        for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+      }
+      while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      if constexpr (K_FIXED == 0 || K_FIXED > 64) {
+        while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      }
     }
   }
-#elif defined(__AVX2__) && defined(__FMA__) && !defined(__CUDACC__)
-  {
-    int k = 0;
-    if constexpr (std::is_same_v<R, float>) {
-      if (K >= 8) {
-        __m256 vm = _mm256_set1_ps(lg[0]);
-        for (; k + 7 < K; k += 8) {
-          __m256 v = _mm256_loadu_ps(lg + k);
-          vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
-        }
-        alignas(32) float tmp[8];
-        _mm256_store_ps(tmp, vm);
-        float mf = tmp[0];
-        for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
-        mx = (double)mf;
-      }
-    } else if constexpr (std::is_same_v<R, double>) {
-      if (K >= 4) {
-        __m256d vm = _mm256_set1_pd(lg[0]);
-        for (; k + 3 < K; k += 4) {
-          __m256d v = _mm256_loadu_pd(lg + k);
-          vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
-        }
-        alignas(32) double tmp[4];
-        _mm256_store_pd(tmp, vm);
-        mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
-      }
-    }
-    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-  }
-  {
-    const __m256d vmx = _mm256_set1_pd(mx);
-    const __m256d vzero = _mm256_setzero_pd();
-    const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
-    const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
-    const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
-    const __m256d lo_lim = _mm256_set1_pd(-708.0);
-    const __m256d hi_lim = _mm256_set1_pd(709.0);
-    const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
-    const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
-    const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
-    const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
-    const __m256d k2 = _mm256_set1_pd(0.5);
-    const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
-    const __m128i mask127 = _mm_set1_epi32(127);
-
-    uint64_t badLo = 0, badHi = 0;
-    int k = 0;
-    for (; k + 3 < K; k += 4) {
-      __m256d xv;
+#elif RF3_ZIV_EXP_OK && defined(__AVX2__) && defined(__FMA__) && !defined(__CUDACC__)
+  if (std::fegetround() != FE_TONEAREST) {
+    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+    for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+  } else {
+    {
+      int k = 0;
       if constexpr (std::is_same_v<R, float>) {
-        xv = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
-      } else {
-        xv = _mm256_loadu_pd(lg + k);
+        if (K >= 8) {
+          __m256 vm = _mm256_set1_ps(lg[0]);
+          for (; k + 7 < K; k += 8) {
+            __m256 v = _mm256_loadu_ps(lg + k);
+            vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
+          }
+          alignas(32) float tmp[8];
+          _mm256_store_ps(tmp, vm);
+          float mf = tmp[0];
+          for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
+          mx = (double)mf;
+        }
+      } else if constexpr (std::is_same_v<R, double>) {
+        if (K >= 4) {
+          __m256d vm = _mm256_set1_pd(lg[0]);
+          for (; k + 3 < K; k += 4) {
+            __m256d v = _mm256_loadu_pd(lg + k);
+            vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
+          }
+          alignas(32) double tmp[4];
+          _mm256_store_pd(tmp, vm);
+          mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+        }
       }
-      __m256d x = _mm256_sub_pd(xv, vmx);
-      __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
-      __m256d xs = _mm256_blendv_pd(vzero, x, rng);
-      __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-      __m128i ki = _mm256_cvtpd_epi32(kf);
-      __m128i ji = _mm_and_si128(ki, mask127);
-      __m128i mi = _mm_srai_epi32(ki, 7);
-
-      __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
-      __m256d r2 = _mm256_mul_pd(r, r);
-      __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
-      __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
-      __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
-
-      __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
-      __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
-      __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
-      __m256d delta = _mm256_mul_pd(thi, cdelta);
-      __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
-      __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
-
-      __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
-      __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
-      __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
-      _mm256_store_pd(ex + k, res);
-
-      const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);
-      if (k < 64) badLo |= (bm << k);
-      else badHi |= (bm << (k - 64));
+      for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     }
-    if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
-      for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-    }
-    while (badLo) { const int idx = __builtin_ctzll(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-    if constexpr (K_FIXED == 0 || K_FIXED > 64) {
-      while (badHi) { const int idx = __builtin_ctzll(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    {
+      const __m256d vmx = _mm256_set1_pd(mx);
+      const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
+      const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
+      const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
+      const __m256d lo_lim = _mm256_set1_pd(-708.0);
+      const __m256d hi_lim = _mm256_set1_pd(709.0);
+      const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+      const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+      const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+      const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+      const __m256d k2 = _mm256_set1_pd(0.5);
+      const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+      const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+      const __m256d vsign = _mm256_set1_pd(-0.0);
+      const __m128i mask127 = _mm_set1_epi32(127);
+
+      uint64_t badLo = 0, badHi = 0;
+      int k = 0;
+      for (; k + 3 < K; k += 4) {
+        __m256d xv;
+        if constexpr (std::is_same_v<R, float>) {
+          xv = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
+        } else {
+          xv = _mm256_loadu_pd(lg + k);
+        }
+        __m256d x = _mm256_sub_pd(xv, vmx);
+        __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+        __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+        __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
+        __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m128i ki = _mm256_cvtpd_epi32(kf);
+        __m128i ji = _mm_and_si128(ki, mask127);
+        __m128i mi = _mm_srai_epi32(ki, 7);
+
+        __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
+        r = _mm256_and_pd(r, _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ));
+        __m256d r2 = _mm256_mul_pd(r, r);
+        __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
+        __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
+        __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
+
+        __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
+        __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
+        __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
+        __m256d delta = _mm256_mul_pd(thi, cdelta);
+        __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
+        __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
+
+        __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+        __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+        __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+        _mm256_store_pd(ex + k, res);
+
+        const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);
+        if (k < 64) badLo |= (bm << k);
+        else badHi |= (bm << (k - 64));
+      }
+      if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
+        for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+      }
+      while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      if constexpr (K_FIXED == 0 || K_FIXED > 64) {
+        while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      }
     }
   }
-#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
-  {
-    int k = 0;
-    if constexpr (std::is_same_v<R, float>) {
-      if (K >= 8) {
-        float32x4_t m0 = vdupq_n_f32(lg[0]), m1 = m0;
-        for (; k + 7 < K; k += 8) {
-          float32x4_t a = vld1q_f32(lg + k), b = vld1q_f32(lg + k + 4);
-          m0 = vbslq_f32(vcgtq_f32(a, m0), a, m0);
-          m1 = vbslq_f32(vcgtq_f32(b, m1), b, m1);
-        }
-        m0 = vbslq_f32(vcgtq_f32(m1, m0), m1, m0);
-        float tmp[4]; vst1q_f32(tmp, m0);
-        mx = (double)std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
-      }
-    } else if constexpr (std::is_same_v<R, double>) {
-      if (K >= 4) {
-        float64x2_t m0 = vdupq_n_f64(lg[0]), m1 = m0;
-        for (; k + 3 < K; k += 4) {
-          float64x2_t a = vld1q_f64(lg + k), b = vld1q_f64(lg + k + 2);
-          m0 = vbslq_f64(vcgtq_f64(a, m0), a, m0);
-          m1 = vbslq_f64(vcgtq_f64(b, m1), b, m1);
-        }
-        m0 = vbslq_f64(vcgtq_f64(m1, m0), m1, m0);
-        mx = std::max(vgetq_lane_f64(m0, 0), vgetq_lane_f64(m0, 1));
-      }
-    }
-    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-  }
-  {
-    const float64x2_t vmx = vdupq_n_f64(mx);
-    const float64x2_t vzero = vdupq_n_f64(0.0);
-    const float64x2_t inv_ln2 = vdupq_n_f64(EXP_INV_LN2_128);
-    const float64x2_t c1 = vdupq_n_f64(EXP_LN2_128_HI);
-    const float64x2_t c2 = vdupq_n_f64(EXP_LN2_128_LO);
-    const float64x2_t lo_lim = vdupq_n_f64(-708.0);
-    const float64x2_t hi_lim = vdupq_n_f64(709.0);
-    const float64x2_t k6 = vdupq_n_f64(1.0 / 720.0);
-    const float64x2_t k5 = vdupq_n_f64(1.0 / 120.0);
-    const float64x2_t k4 = vdupq_n_f64(1.0 / 24.0);
-    const float64x2_t k3 = vdupq_n_f64(1.0 / 6.0);
-    const float64x2_t k2 = vdupq_n_f64(0.5);
-    const float64x2_t cdelta = vdupq_n_f64(EXP_ZIV_DELTA);
-    const int64x2_t mask127 = vdupq_n_s64(127);
-    const uint64x2_t bit01 = {1ull, 2ull};
-    const uint64x2_t bit23 = {4ull, 8ull};
-
-    uint64_t badLo = 0, badHi = 0;
-    int k = 0;
-    for (; k + 3 < K; k += 4) {
-      float64x2_t x0, x1;
+#elif RF3_ZIV_EXP_OK && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+  if (std::fegetround() != FE_TONEAREST) {
+    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+    for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+  } else {
+    {
+      int k = 0;
       if constexpr (std::is_same_v<R, float>) {
-        float32x4_t f4 = vld1q_f32(lg + k);
-        x0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(f4)), vmx);
-        x1 = vsubq_f64(vcvt_high_f64_f32(f4), vmx);
-      } else {
-        x0 = vsubq_f64(vld1q_f64(lg + k), vmx);
-        x1 = vsubq_f64(vld1q_f64(lg + k + 2), vmx);
+        if (K >= 8) {
+          float32x4_t m0 = vdupq_n_f32(lg[0]), m1 = m0;
+          for (; k + 7 < K; k += 8) {
+            float32x4_t a = vld1q_f32(lg + k), b = vld1q_f32(lg + k + 4);
+            m0 = vbslq_f32(vcgtq_f32(a, m0), a, m0);
+            m1 = vbslq_f32(vcgtq_f32(b, m1), b, m1);
+          }
+          m0 = vbslq_f32(vcgtq_f32(m1, m0), m1, m0);
+          float tmp[4]; vst1q_f32(tmp, m0);
+          mx = (double)std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+        }
+      } else if constexpr (std::is_same_v<R, double>) {
+        if (K >= 4) {
+          float64x2_t m0 = vdupq_n_f64(lg[0]), m1 = m0;
+          for (; k + 3 < K; k += 4) {
+            float64x2_t a = vld1q_f64(lg + k), b = vld1q_f64(lg + k + 2);
+            m0 = vbslq_f64(vcgtq_f64(a, m0), a, m0);
+            m1 = vbslq_f64(vcgtq_f64(b, m1), b, m1);
+          }
+          m0 = vbslq_f64(vcgtq_f64(m1, m0), m1, m0);
+          mx = std::max(vgetq_lane_f64(m0, 0), vgetq_lane_f64(m0, 1));
+        }
       }
-
-      uint64x2_t rng0 = vandq_u64(vcgtq_f64(x0, lo_lim), vcleq_f64(x0, hi_lim));
-      uint64x2_t rng1 = vandq_u64(vcgtq_f64(x1, lo_lim), vcleq_f64(x1, hi_lim));
-      float64x2_t xs0 = vbslq_f64(rng0, x0, vzero);
-      float64x2_t xs1 = vbslq_f64(rng1, x1, vzero);
-
-      float64x2_t kf0 = vrndnq_f64(vmulq_f64(xs0, inv_ln2));
-      float64x2_t kf1 = vrndnq_f64(vmulq_f64(xs1, inv_ln2));
-      int64x2_t ki0 = vcvtq_s64_f64(kf0), ki1 = vcvtq_s64_f64(kf1);
-      int64x2_t ji0 = vandq_s64(ki0, mask127), ji1 = vandq_s64(ki1, mask127);
-
-      float64x2_t r0 = vfmsq_f64(vfmsq_f64(xs0, kf0, c1), kf0, c2);
-      float64x2_t r1 = vfmsq_f64(vfmsq_f64(xs1, kf1, c1), kf1, c2);
-      float64x2_t r2_0 = vmulq_f64(r0, r0), r2_1 = vmulq_f64(r1, r1);
-      float64x2_t q0_0 = vfmaq_f64(k2, r0, k3), q0_1 = vfmaq_f64(k2, r1, k3);
-      float64x2_t q1_0 = vfmaq_f64(vfmaq_f64(k4, r0, k5), r2_0, k6);
-      float64x2_t q1_1 = vfmaq_f64(vfmaq_f64(k4, r1, k5), r2_1, k6);
-      float64x2_t poly0 = vfmaq_f64(r0, r2_0, vfmaq_f64(q0_0, r2_0, q1_0));
-      float64x2_t poly1 = vfmaq_f64(r1, r2_1, vfmaq_f64(q0_1, r2_1, q1_1));
-
-      const int j00 = (int)vgetq_lane_s64(ji0, 0), j01 = (int)vgetq_lane_s64(ji0, 1);
-      const int j10 = (int)vgetq_lane_s64(ji1, 0), j11 = (int)vgetq_lane_s64(ji1, 1);
-      float64x2_t thi0 = {EXP_T_HI[j00], EXP_T_HI[j01]}, tlo0 = {EXP_T_LO[j00], EXP_T_LO[j01]};
-      float64x2_t thi1 = {EXP_T_HI[j10], EXP_T_HI[j11]}, tlo1 = {EXP_T_LO[j10], EXP_T_LO[j11]};
-
-      float64x2_t tail0 = vfmaq_f64(tlo0, thi0, poly0);
-      float64x2_t tail1 = vfmaq_f64(tlo1, thi1, poly1);
-      float64x2_t d0 = vmulq_f64(thi0, cdelta), d1 = vmulq_f64(thi1, cdelta);
-      float64x2_t up0 = vaddq_f64(thi0, vaddq_f64(tail0, d0)), dn0 = vaddq_f64(thi0, vsubq_f64(tail0, d0));
-      float64x2_t up1 = vaddq_f64(thi1, vaddq_f64(tail1, d1)), dn1 = vaddq_f64(thi1, vsubq_f64(tail1, d1));
-
-      uint64x2_t ok0 = vandq_u64(rng0, vceqq_f64(up0, dn0));
-      uint64x2_t ok1 = vandq_u64(rng1, vceqq_f64(up1, dn1));
-
-      float64x2_t res0 = vreinterpretq_f64_s64(vaddq_s64(vreinterpretq_s64_f64(up0), vshlq_n_s64(vshrq_n_s64(ki0, 7), 52)));
-      float64x2_t res1 = vreinterpretq_f64_s64(vaddq_s64(vreinterpretq_s64_f64(up1), vshlq_n_s64(vshrq_n_s64(ki1, 7), 52)));
-      vst1q_f64(ex + k, res0);
-      vst1q_f64(ex + k + 2, res1);
-
-      uint64x2_t bm = vorrq_u64(vbicq_u64(bit01, ok0), vbicq_u64(bit23, ok1));
-      const uint64_t nib = vaddvq_u64(bm);
-      if (k < 64) badLo |= (nib << k);
-      else badHi |= (nib << (k - 64));
+      for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     }
-    if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
-      for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
-    }
-    while (badLo) { const int idx = __builtin_ctzll(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
-    if constexpr (K_FIXED == 0 || K_FIXED > 64) {
-      while (badHi) { const int idx = __builtin_ctzll(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+    {
+      const float64x2_t vmx = vdupq_n_f64(mx);
+      const float64x2_t inv_ln2 = vdupq_n_f64(EXP_INV_LN2_128);
+      const float64x2_t c1 = vdupq_n_f64(EXP_LN2_128_HI);
+      const float64x2_t c2 = vdupq_n_f64(EXP_LN2_128_LO);
+      const float64x2_t lo_lim = vdupq_n_f64(-708.0);
+      const float64x2_t hi_lim = vdupq_n_f64(709.0);
+      const float64x2_t k6 = vdupq_n_f64(1.0 / 720.0);
+      const float64x2_t k5 = vdupq_n_f64(1.0 / 120.0);
+      const float64x2_t k4 = vdupq_n_f64(1.0 / 24.0);
+      const float64x2_t k3 = vdupq_n_f64(1.0 / 6.0);
+      const float64x2_t k2 = vdupq_n_f64(0.5);
+      const float64x2_t cdelta = vdupq_n_f64(EXP_ZIV_DELTA);
+      const float64x2_t vtiny = vdupq_n_f64(0x1p-64);
+      const int64x2_t mask127 = vdupq_n_s64(127);
+      const uint64x2_t bit01 = {1ull, 2ull};
+      const uint64x2_t bit23 = {4ull, 8ull};
+
+      uint64_t badLo = 0, badHi = 0;
+      int k = 0;
+      for (; k + 3 < K; k += 4) {
+        float64x2_t x0, x1;
+        if constexpr (std::is_same_v<R, float>) {
+          float32x4_t f4 = vld1q_f32(lg + k);
+          x0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(f4)), vmx);
+          x1 = vsubq_f64(vcvt_high_f64_f32(f4), vmx);
+        } else {
+          x0 = vsubq_f64(vld1q_f64(lg + k), vmx);
+          x1 = vsubq_f64(vld1q_f64(lg + k + 2), vmx);
+        }
+
+        uint64x2_t rng0 = vandq_u64(vcgtq_f64(x0, lo_lim), vcleq_f64(x0, hi_lim));
+        uint64x2_t rng1 = vandq_u64(vcgtq_f64(x1, lo_lim), vcleq_f64(x1, hi_lim));
+        float64x2_t xs0 = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(x0), vandq_u64(rng0, vcageq_f64(x0, vtiny))));
+        float64x2_t xs1 = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(x1), vandq_u64(rng1, vcageq_f64(x1, vtiny))));
+
+        float64x2_t kf0 = vrndnq_f64(vmulq_f64(xs0, inv_ln2));
+        float64x2_t kf1 = vrndnq_f64(vmulq_f64(xs1, inv_ln2));
+        int64x2_t ki0 = vcvtq_s64_f64(kf0), ki1 = vcvtq_s64_f64(kf1);
+        int64x2_t ji0 = vandq_s64(ki0, mask127), ji1 = vandq_s64(ki1, mask127);
+
+        float64x2_t r0 = vfmsq_f64(vfmsq_f64(xs0, kf0, c1), kf0, c2);
+        float64x2_t r1 = vfmsq_f64(vfmsq_f64(xs1, kf1, c1), kf1, c2);
+        r0 = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(r0), vcageq_f64(r0, vtiny)));
+        r1 = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(r1), vcageq_f64(r1, vtiny)));
+        float64x2_t r2_0 = vmulq_f64(r0, r0), r2_1 = vmulq_f64(r1, r1);
+        float64x2_t q0_0 = vfmaq_f64(k2, r0, k3), q0_1 = vfmaq_f64(k2, r1, k3);
+        float64x2_t q1_0 = vfmaq_f64(vfmaq_f64(k4, r0, k5), r2_0, k6);
+        float64x2_t q1_1 = vfmaq_f64(vfmaq_f64(k4, r1, k5), r2_1, k6);
+        float64x2_t poly0 = vfmaq_f64(r0, r2_0, vfmaq_f64(q0_0, r2_0, q1_0));
+        float64x2_t poly1 = vfmaq_f64(r1, r2_1, vfmaq_f64(q0_1, r2_1, q1_1));
+
+        const int j00 = (int)vgetq_lane_s64(ji0, 0), j01 = (int)vgetq_lane_s64(ji0, 1);
+        const int j10 = (int)vgetq_lane_s64(ji1, 0), j11 = (int)vgetq_lane_s64(ji1, 1);
+        float64x2_t thi0 = {EXP_T_HI[j00], EXP_T_HI[j01]}, tlo0 = {EXP_T_LO[j00], EXP_T_LO[j01]};
+        float64x2_t thi1 = {EXP_T_HI[j10], EXP_T_HI[j11]}, tlo1 = {EXP_T_LO[j10], EXP_T_LO[j11]};
+
+        float64x2_t tail0 = vfmaq_f64(tlo0, thi0, poly0);
+        float64x2_t tail1 = vfmaq_f64(tlo1, thi1, poly1);
+        float64x2_t d0 = vmulq_f64(thi0, cdelta), d1 = vmulq_f64(thi1, cdelta);
+        float64x2_t up0 = vaddq_f64(thi0, vaddq_f64(tail0, d0)), dn0 = vaddq_f64(thi0, vsubq_f64(tail0, d0));
+        float64x2_t up1 = vaddq_f64(thi1, vaddq_f64(tail1, d1)), dn1 = vaddq_f64(thi1, vsubq_f64(tail1, d1));
+
+        uint64x2_t ok0 = vandq_u64(rng0, vceqq_f64(up0, dn0));
+        uint64x2_t ok1 = vandq_u64(rng1, vceqq_f64(up1, dn1));
+
+        float64x2_t res0 = vreinterpretq_f64_s64(vaddq_s64(vreinterpretq_s64_f64(up0), vshlq_n_s64(vshrq_n_s64(ki0, 7), 52)));
+        float64x2_t res1 = vreinterpretq_f64_s64(vaddq_s64(vreinterpretq_s64_f64(up1), vshlq_n_s64(vshrq_n_s64(ki1, 7), 52)));
+        vst1q_f64(ex + k, res0);
+        vst1q_f64(ex + k + 2, res1);
+
+        uint64x2_t bm = vorrq_u64(vbicq_u64(bit01, ok0), vbicq_u64(bit23, ok1));
+        const uint64_t nib = vaddvq_u64(bm);
+        if (k < 64) badLo |= (nib << k);
+        else badHi |= (nib << (k - 64));
+      }
+      if constexpr (K_FIXED == 0 || (K_FIXED % 4) != 0) {
+        for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+      }
+      while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      if constexpr (K_FIXED == 0 || K_FIXED > 64) {
+        while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+      }
     }
   }
 #else
@@ -1352,7 +1404,8 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
             float g2[W_CHUNK];
             int m[W_CHUNK];
             int any = 0;
-            // In IEEE-754 float32, sqrtf(g2) < 15.0f iff g2 < 225.0f (prev(225.0f) -> sqrtf < 15.0f).
+            // Coarse filter d2 < 225.0f is exact superset of sqrtf(d2) < 15.0f under all IEEE-754 rounding modes
+            // (225.0f is an exact square); refine with dg < 15.0f after sqrtf(d2) to handle FE_UPWARD at prev(225.0f).
             for (int u = 0; u < W_CHUNK; ++u) {
               const float ex = tx - pTx[pB + u], ey = ty - pTy[pB + u], ez = tz - pTz[pB + u];
               const float d2 = ex * ex + ey * ey + ez * ez;
@@ -1365,11 +1418,13 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
             int hArr[W_CHUNK];
             for (int u = 0; u < W_CHUNK; ++u) {
               const float dg = std::sqrt(g2[u]);
+              const int ok = m[u] & (dg < 15.0f);
+              m[u] = ok;
               const float fx = px - pPx[pB + u], fy = py - pPy[pB + u], fz = pz - pPz[pB + u];
               const float p2 = fx * fx + fy * fy + fz * fz;
               const float del = std::fabs(dg - std::sqrt(p2));
               const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
-              hArr[u] = m[u] ? h : 0;
+              hArr[u] = ok ? h : 0;
             }
             for (int u = 0; u < W_CHUNK; ++u) {
               q4A += hArr[u];
@@ -1384,12 +1439,14 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
             const float g2 = ex * ex + ey * ey + ez * ez;
             if (g2 < 225.0f) {
               const float dg = std::sqrt(g2);
-              const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
-              const float p2 = fx * fx + fy * fy + fz * fz;
-              const float del = std::fabs(dg - std::sqrt(p2));
-              const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
-              q4A += h; ++cntA;
-              q4W[pB] += h; ++cntW[pB];
+              if (dg < 15.0f) {
+                const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
+                const float p2 = fx * fx + fy * fy + fz * fz;
+                const float del = std::fabs(dg - std::sqrt(p2));
+                const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
+                q4A += h; ++cntA;
+                q4W[pB] += h; ++cntW[pB];
+              }
             }
           }
           q4W[pA] += q4A;
