@@ -170,9 +170,11 @@ int main(int argc, char** argv) {
     // Shape A: 32*N register LayerNorms, 2 pairformer blocks, PAE LayerNorm on, byteBucket
     // Shape B: non-multiple-of-32 C = 24 general fallback, 1 block, PAE LayerNorm off
     struct Case { int T, A, Si, C, Cs, nb, pf, slots, bins, pb, edges; bool paeLn; const char* tag; };
-    const Case cases[2] = {
+    // Shape C: an odd single width (the last pair of channels fills half a warp)
+    const Case cases[3] = {
       {8, 25, 32, 32, 64, 2, 2, 5, 11, 13, 7, true,  "C=32_nb2_paeLn"},
-      {7, 19, 21, 24, 36, 1, 2, 4,  9,  8, 5, false, "C=24_nb1_noPaeLn"}
+      {7, 19, 21, 24, 36, 1, 2, 4,  9,  8, 5, false, "C=24_nb1_noPaeLn"},
+      {6, 17, 20, 32, 65, 1, 2, 4,  9,  8, 5, true,  "Cs=65"}
     };
     for (const auto& cs : cases) {
       printf("ef2conf -DGRAD_F64 gradcheck [%s]:\n", cs.tag);
@@ -388,6 +390,39 @@ int main(int argc, char** argv) {
       }
       printf("  ef2conf selectively frozen projections (%s): worst retained %.2e (%s)\n",
              bf16 ? "BF16" : "FP32", worst, fails ? "FAIL" : "PASS");
+    }
+    // 3. single widths off the 384 path: BF16 against FP32 (65: an odd tail; 288: a compact LayerNorm save, the generic backward)
+    for (int cs : {65, 288}) {
+      ConfFixture w;
+      w.build(32, 256, 128, 128, cs, 1, 2, 12, 50, 64, 38, true, 7);
+      std::vector<std::vector<float>> ref;
+      double worst = 0; std::string name;
+      const size_t wP = (size_t)w.T * w.T;
+      for (bool bf16 : {false, true}) {
+        g::setBf16(bf16);
+        g::setDeterministic(true);
+        w.ps.zeroGrad();
+        GK(cudaMemsetAsync(w.dsIn, 0, (size_t)w.T * w.h.Si * sizeof(float), g::STREAM));
+        GK(cudaMemsetAsync(w.dzTrunk, 0, wP * w.h.C * sizeof(float), g::STREAM));
+        g::ARENA.reset();
+        g::ef2::ConfLogits o{};
+        auto sv = g::ef2::confForward(w.h, w.in, w.sIn, w.zTrunk, w.mask, o);
+        std::vector<std::vector<float>> cur;
+        cur.push_back(g::host(o.plddt, (size_t)w.A * w.h.bins));
+        cur.push_back(g::host(o.pae, wP * w.h.pb));
+        g::ef2::confBackward(w.h, w.in, sv, w.sIn, w.mask, g::ef2::ConfLogits{w.ctPlddt, w.ctPae}, w.dsIn, w.dzTrunk);
+        cur.push_back(g::host(w.dsIn, (size_t)w.T * w.h.Si));
+        cur.push_back(g::host(w.dzTrunk, wP * w.h.C));
+        for (auto* p : w.ps.all) cur.push_back(g::host(p->g, p->n));
+        if (!bf16) { ref = std::move(cur); continue; }
+        for (size_t i = 0; i < cur.size(); ++i) {
+          const double e = g::relRms(cur[i], ref[i]);
+          if (!(e <= worst)) { worst = e; name = i < 4 ? "output" : w.ps.all[i - 4]->name; }
+        }
+      }
+      const bool ok = worst < 3e-2;
+      if (!ok) ++fails;
+      printf("  ef2conf Cs=%d BF16 against FP32: worst %.2e (%s) %s\n", cs, worst, name.c_str(), ok ? "PASS" : "FAIL");
     }
     g::setDeterministic(false);
     g::setBf16(false);
