@@ -78,8 +78,15 @@ __device__ __forceinline__ void transpose4(uint32_t (&w)[4], int lane) {
   uint32_t s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
   if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
 }
+#ifndef LF_SWZ64_BANK_FIX
+#define LF_SWZ64_BANK_FIX 0
+#endif
 __device__ __forceinline__ int stageSw32(int k, int c) {
+#if LF_SWZ64_BANK_FIX
+  return k * 32 + ((((c >> 3) ^ ((k >> 1) & 3)) << 3) | (c & 7));
+#else
   return k * 32 + ((((c >> 3) ^ (k & 3)) << 3) | (c & 7));
+#endif
 }
 #endif
 

@@ -82,6 +82,14 @@ __device__ __forceinline__ int sw128(int r, int c) { return r * 128 + (c ^ ((r &
 __device__ __forceinline__ int swx8(int r, int c)  { return r * 128 + ((((c >> 4) ^ (r & 7)) << 4) | (c & 15)); }
 __device__ __forceinline__ int w2h(int k, int c)   { return k * 128 + (c ^ ((k & 7) << 3)); }
 __device__ __forceinline__ bool badH2(uint32_t u)  { return ((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u); }
+#ifndef LF_SWZ64_BANK_FIX
+#define LF_SWZ64_BANK_FIX 0
+#endif
+#if LF_SWZ64_BANK_FIX
+#define GOUT_T8H_WOUT_SW32(k, c) ((k) * 32 + ((c) ^ ((((k) >> 1) & 3) << 3)))
+#else
+#define GOUT_T8H_WOUT_SW32(k, c) ((k) * 32 + ((c) ^ (((k) & 3) << 3)))
+#endif
 #endif
 
 #if GOUT_T8H_SM12_DEV
@@ -158,7 +166,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const int kk = k0 + it * 64;
-      cpAsync16(w + kk * 32 + (c0 ^ ((kk & 3) << 3)), Wout + (size_t)kk * C + nC * 32 + c0, true);
+      cpAsync16(w + GOUT_T8H_WOUT_SW32(kk, c0), Wout + (size_t)kk * C + nC * 32 + c0, true);
     }
     cpCommit();
   };
@@ -215,13 +223,13 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
     const half* w = WsOut(nC & 1);
     float acc[4][4] = {};
     uint32_t fb[2][4];
-    ldsm4t(fb[0], w + kl * 32 + (cl ^ ((kl & 3) << 3)));
+    ldsm4t(fb[0], w + GOUT_T8H_WOUT_SW32(kl, cl));
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
       const int cur = s & 1, m = 2 * (s & 1);
       if (s + 1 < 16) {
         const int nk = ((s + 1) >> 1) * 16 + kl, nc = ((s + 1) & 1) * 16 + cl;
-        ldsm4t(fb[cur ^ 1], w + nk * 32 + (nc ^ ((nk & 3) << 3)));
+        ldsm4t(fb[cur ^ 1], w + GOUT_T8H_WOUT_SW32(nk, nc));
       }
       mma16816(acc[m],     xa[s >> 1], fb[cur][0], fb[cur][1]);
       mma16816(acc[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
@@ -440,7 +448,7 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const int kk = k0 + it * 64;
-      cpAsync16(w + kk * 32 + (c0 ^ ((kk & 3) << 3)), Wout + (size_t)kk * C + nC * 32 + c0, true);
+      cpAsync16(w + GOUT_T8H_WOUT_SW32(kk, c0), Wout + (size_t)kk * C + nC * 32 + c0, true);
     }
     cpCommit();
   };
@@ -668,13 +676,13 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
     const half* w = WsStage(nC & 1);
     float acc[4][4] = {};
     uint32_t fb[2][4];
-    ldsm4t(fb[0], w + kl * 32 + (cl ^ ((kl & 3) << 3)));
+    ldsm4t(fb[0], w + GOUT_T8H_WOUT_SW32(kl, cl));
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
       const int cur = s & 1, m = 2 * (s & 1);
       if (s + 1 < 16) {
         const int nk = ((s + 1) >> 1) * 16 + kl, nc = ((s + 1) & 1) * 16 + cl;
-        ldsm4t(fb[cur ^ 1], w + nk * 32 + (nc ^ ((nk & 3) << 3)));
+        ldsm4t(fb[cur ^ 1], w + GOUT_T8H_WOUT_SW32(nk, nc));
       }
       mma16816(acc[m],     ga[s >> 1], fb[cur][0], fb[cur][1]);
       mma16816(acc[m + 1], ga[s >> 1], fb[cur][2], fb[cur][3]);
