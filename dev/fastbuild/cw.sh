@@ -11,8 +11,8 @@
 #   - `nvcc --dryrun` of the call (made without --threads, with which the dry run of CUDA 12.4 and 12.8 stops after
 #     two lines), every line of it:
 #       exactly the seven stage commands of one architecture, in nvcc's order: gcc -E (host), cudafe++, gcc -E
-#       (device), cicc, ptxas, fatbinary, gcc -c; beside them only nvcc's NAME=value lines and its rm of the
-#       temp .fatbin
+#       (device), cicc, ptxas, fatbinary, gcc -c; beside them only nvcc's NAME=value lines, its rm of the
+#       temp .fatbin and its warning that the target architecture is deprecated (below, at the dry run)
 #       every command a line that a shell reads back as its words (cw_safe, cw_frontend.sh)
 #       no debug or line information for the device code (cw_lineinfo), and on the gcc lines no debug, dependency,
 #       profile or dump option (cw_hostopt: a second look, after cw_gate_args, at what reached the compiler)
@@ -50,7 +50,8 @@
 # BAD (a cached object that cannot be read or does not match its recorded sha256), VERIFY-OK, VERIFY-MISMATCH,
 # VERIFY-NEW, VERIFY-FAILED, and from cw_stages.sh DEV-HIT, DEV-MISS, DEV-NOKEY, DEV-NOSTORE, DEV-BAD,
 # PARHOST-FALLBACK, PARHOST-RESTART, STAGED and, with CFW_KERNELS=1, KERNELS-OFF and KERNELS-REFUSED (a unit whose
-# device code was compiled as a whole after all, with the reason).
+# device code was compiled as a whole after all, with the reason). NVCC-WARNING: nvcc's warning that the target is
+# deprecated, which does not hand the compile on; the unit has its other lines as always.
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "${CFW_KEYBASE:-}" ] || [ -z "${CFW_PATH:-}" ] || [ -z "${CFW_LOG:-}" ]; then       # (not under fastbuild.sh)
   [ -n "${CFW_REAL_NVCC:-}" ] || { echo "cw.sh: this is run by dev/fastbuild/fastbuild.sh" >&2; exit 127; }
@@ -119,7 +120,18 @@ mkdir -p "$M" "$tmpd/f" "$tmpd/h" "$tmpd/o" "$W" || pass "no temp directory" "$@
 TMPDIR="$M" nvcc "${dry[@]}" --dryrun > "$W/dry.out" 2> "$W/dry.raw" && [ ! -s "$W/dry.out" ] || pass "the dry run failed" "$@"
 sed -E 's/tmpxft_[0-9a-f]{8}_/tmpxft_00000001_/g' "$W/dry.raw" > "$W/dry.txt"
 c=(); : > "$W/env"
+# One line of nvcc's own does not hand the compile on: its warning that the target architecture is deprecated. CUDA
+# 12.8 has it for every compile below sm_75 ("nvcc warning : Support for offline compilation for architectures
+# prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress
+# warning)."), so that every unit of a build for a V100 went to the plain call. It is about a later toolkit, not
+# about this compile: the stage lines beside it are the ones nvcc runs with -Wno-deprecated-gpu-targets too, and
+# they are checked as always. It is known by the switch nvcc names in it, not by the sentence before - another
+# architecture or other words are still this warning, and a warning with another switch or none is not. The compile
+# does not print it, as the plain call would: it is noted in the log, and fastbuild.sh prints it once when the build
+# ends. (It stays in dry.txt, and so in the object key.)
+depr='^nvcc warning : .*\(Use -Wno-deprecated-gpu-targets to suppress warning\)\.$'
 while IFS= read -r l; do
+  if [[ $l =~ $depr ]]; then note "NVCC-WARNING $unit ($l)"; continue; fi
   [[ $l == '#$ '* ]] || pass "nvcc has something to say about this call (${l:0:60})" "$@"
   l=${l#'#$ '}
   if [[ $l =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then printf '%s\n' "$l" >> "$W/env"
