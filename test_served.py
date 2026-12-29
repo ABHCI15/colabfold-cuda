@@ -227,6 +227,46 @@ class ServedTests(unittest.TestCase):
         self.assertEqual(paths(["--family=boltz2"], ["--defaults"]), ["c.pdb"])
         self.assertEqual(paths([], ["--af3-defaults"]), ["c.pdb"] + [f"c_sample{k}.pdb" for k in range(5)])
 
+    def test_relative_tmp_resolves_to_absolute_for_repo_cwd_subprocesses(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                cold = Path(td) / "cold.pdb"
+                cold.write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n")
+
+                batch_cmds = []
+
+                def fake_batch_run(cmd, cwd=None, **kw):
+                    batch_cmds.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 1, "", "stop")
+
+                with mock.patch.object(served.subprocess, "run", side_effect=fake_batch_run):
+                    served.batched("af3", ["cf-af3"], [("c1", [], str(cold))], "rel-tmp")
+                batch_arg = next(a.split("=", 1)[1] for a in batch_cmds[0] if a.startswith("--batch="))
+                self.assertTrue(os.path.isabs(batch_arg), batch_arg)
+                self.assertEqual(Path(batch_arg).parent.parent, Path(td).resolve() / "rel-tmp")
+
+                feat_cmds, serve_cmds = [], []
+
+                def fake_feat_run(cmd, cwd=None, **kw):
+                    feat_cmds.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                def fake_popen(cmd, cwd=None, stdout=None, **kw):
+                    serve_cmds.append(cmd)
+                    return mock.Mock(poll=lambda: 1, wait=lambda *a: 1)
+
+                with mock.patch.object(served.subprocess, "run", side_effect=fake_feat_run), \
+                        mock.patch.object(served.subprocess, "Popen", side_effect=fake_popen):
+                    served.served("af3", ["cf-af3"], [("c1", ["feat", "{dir}"], [], str(cold))], "rel-tmp")
+                self.assertTrue(os.path.isabs(feat_cmds[0][1]), feat_cmds[0])
+                serve_arg = next(a.split("=", 1)[1] for a in serve_cmds[0] if a.startswith("--serve="))
+                self.assertTrue(os.path.isabs(serve_arg), serve_arg)
+                self.assertEqual(Path(serve_arg).parent.parent, Path(td).resolve() / "rel-tmp")
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

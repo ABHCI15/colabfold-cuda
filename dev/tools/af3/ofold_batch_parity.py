@@ -10,13 +10,10 @@ The job is an AlphaFold 3 job (the alphafold3 dialect): the same file the native
 reported as max |d|. Exit status 1 if any integer field differs or any float differs by more than --tol (1e-5).
 """
 import json
+import math
 import sys
 
 import numpy as np
-
-from alphafold3.common import folding_input
-from alphafold3.constants import decoded_ccd
-from alphafold3.model.pipeline import ofold_features as OF
 
 FIELDS = ['token_mask', 'residue_index', 'chain_index', 'entity_index', 'symmetry_index', 'token_index',
           'atom_features', 'atom_to_token', 'atom_mask', 'reference_positions', 'reference_space_id',
@@ -29,18 +26,25 @@ TEMPLATE = ['distogram', 'pseudo_beta_mask', 'residue_type_ids', 'unit_vector', 
 def read_bin(d):
   raw = np.fromfile(f'{d}/model.bin', dtype='<u4')
   out = {}
-  for line in open(f'{d}/model.idx'):
-    p = line.split()
-    if p[0] == 'm':
-      out[p[1]] = float(p[2])
-    elif p[0] in 'ti':
-      off, n = int(p[2]), int(p[3])
-      a = raw[off:off + n]
-      out[p[1]] = a.view(np.float32) if p[0] == 't' else a.view(np.int32)
+  with open(f'{d}/model.idx') as f:
+    for line in f:
+      p = line.split()
+      if not p:
+        continue
+      if p[0] == 'm':
+        out[p[1]] = float(p[2])
+      elif p[0] in 'ti':
+        off, n = int(p[2]), int(p[3])
+        if off < 0 or n < 0 or off + n > len(raw):
+          raise ValueError(f'{p[1]}: slice [{off}, {off + n}) exceeds model.bin length {len(raw)}')
+        a = raw[off:off + n]
+        out[p[1]] = a.view(np.float32) if p[0] == 't' else a.view(np.int32)
   return out
 
 
 def compare(native, reference, tol):
+  if not math.isfinite(tol) or tol < 0:
+    raise ValueError(f'--tol must be finite and non-negative, got {tol}')
   rows, bad = [], False
   for k in FIELDS + ['template/' + t for t in TEMPLATE]:
     name = 'ofold.' + k.replace('/', '.')
@@ -54,16 +58,20 @@ def compare(native, reference, tol):
     if ours.size != ref.size:
       rows.append((k, f'SIZE {ours.size} vs {ref.shape}')); bad = True; continue
     ours = ours.reshape(ref.shape).astype(np.float64)
-    d = np.abs(ours - ref.astype(np.float64))
-    m = float(d.max()) if d.size else 0.0
+    ref_f64 = ref.astype(np.float64)
+    nonfinite = (~np.isfinite(ours)) | (~np.isfinite(ref_f64))
+    with np.errstate(invalid='ignore'):
+      d = np.abs(ours - ref_f64)
     integer = native[name].dtype == np.int32
-    if m == 0:
-      rows.append((k, 'exact'))
-    elif integer or m > tol:
-      at = np.argwhere(d > (0 if integer else tol))
+    diff = nonfinite | (d > (0.0 if integer else tol))
+    m = float('nan') if nonfinite.any() else (float(d.max()) if d.size else 0.0)
+    if diff.any():
+      at = np.argwhere(diff)
       rows.append((k, f'{len(at)} differ (max {m:.3g}); first {at[:3].tolist()} ours {ours[tuple(at[0])]} ref '
                       f'{ref[tuple(at[0])]}'))
       bad = True
+    elif m == 0:
+      rows.append((k, 'exact'))
     else:
       rows.append((k, f'max|d| {m:.2e}'))
   return rows, bad
@@ -74,6 +82,12 @@ def main():
   opt = {a.split('=')[0][2:]: a.split('=', 1)[1] for a in args if a.startswith('--') and '=' in a}
   pos = [a for a in args if not a.startswith('--')]
   tol = float(opt.get('tol', '1e-5'))
+  if not math.isfinite(tol) or tol < 0:
+    print(f'--tol must be finite and non-negative, got {tol}')
+    sys.exit(1)
+  from alphafold3.common import folding_input
+  from alphafold3.constants import decoded_ccd
+  from alphafold3.model.pipeline import ofold_features as OF
   native = read_bin(pos[0])
   job = folding_input.Input.from_json(open(pos[1]).read())
   f, _ = OF.featurise(job, decoded_ccd.get_ccd(), augment=False)

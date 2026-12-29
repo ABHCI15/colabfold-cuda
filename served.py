@@ -331,7 +331,7 @@ def served(port, server, cases, tmp, startup_timeout=300):
     if not cases:
         return [f"{port}: no cases to run"]
     problems = []
-    root = os.path.join(tmp, f"served-{port}")
+    root = os.path.abspath(os.path.join(tmp, f"served-{port}"))
     shutil.rmtree(root, ignore_errors=True)
     jobs = os.path.join(root, "jobs")
     os.makedirs(jobs)
@@ -406,7 +406,7 @@ def batched(port, command, cases, tmp):
       cases    [(name, the line's flags (its input's and its own settings), the cold fold's PDB)]"""
     if not cases:
         return [f"{port}: no cases to run"]
-    root = os.path.join(tmp, f"batch-{port}-{len(cases)}-{cases[0][0]}")
+    root = os.path.abspath(os.path.join(tmp, f"batch-{port}-{len(cases)}-{cases[0][0]}"))
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root)
     problems, lines = [], []
