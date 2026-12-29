@@ -285,7 +285,7 @@ packKvBias128Mx8K(
 // V_out[n][4][32][n_pad] (fp8VtK permuted order for zero-PRMT TMA SWIZZLE_64B loads) + f16 bias_out.
 static __global__ void __launch_bounds__(256, 2) kvBias128Mx8K(
     const bf16* __restrict__ pair, const float* __restrict__ ln_s, const float* __restrict__ ln_o,
-    const uint8_t* __restrict__ kvbImg,
+    const uint8_t* __restrict__ kvbImg, const unsigned* __restrict__ packOvf,
     uint8_t* __restrict__ K_out, uint8_t* __restrict__ V_out, half* __restrict__ bias_out,
     int n, int n_pad, int stride, bool tr, bool swapBias, unsigned* __restrict__ ovf) {
 #if TA128_MX8_DEV
@@ -297,6 +297,7 @@ static __global__ void __launch_bounds__(256, 2) kvBias128Mx8K(
   uint32_t* sX  = reinterpret_cast<uint32_t*>(smem + R * 128);
 
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  if (blockIdx.x == 0 && tid == 0 && ovf && *packOvf) atomicExch(ovf, 1u);
   const unsigned per = ((unsigned)n + 15u) >> 4;
   const unsigned totalTiles = per * (unsigned)n;
   const unsigned tileId = blockIdx.x * 8u + (unsigned)warp;
@@ -501,7 +502,7 @@ static __global__ void __launch_bounds__(256, 2) kvBias128Mx8K(
     }
   }
 #else
-  (void)pair; (void)ln_s; (void)ln_o; (void)kvbImg;
+  (void)pair; (void)ln_s; (void)ln_o; (void)kvbImg; (void)packOvf;
   (void)K_out; (void)V_out; (void)bias_out; (void)n; (void)n_pad; (void)stride; (void)tr; (void)swapBias; (void)ovf;
 #endif
 }
@@ -763,7 +764,8 @@ static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
     uint32_t qa3 = *reinterpret_cast<const uint32_t*>(q_src + (my_row0 + g + 8) * 32 + 16 + t * 4);
 
     float o_acc[4][4];
-    float m_lo = -INFINITY, m_hi = -INFINITY;
+    // The lowest finite half keeps an all-masked first tile at zero mass.
+    float m_lo = -65504.f, m_hi = -65504.f;
     float l_lo = 0.0f, l_hi = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -889,6 +891,11 @@ static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
     const uint32_t g_hi1 = *reinterpret_cast<const uint32_t*>(sg_src + (my_row0 + g + 8) * 32 + 16 + t * 4);
     __syncwarp();
 
+    if (b_my < n) {
+      const int row = q0 + my_row0 + g;
+      badOut |= (row < n && (!(l_lo > 0.f) || !isfinite(l_lo))) ||
+                (row + 8 < n && (!(l_hi > 0.f) || !isfinite(l_hi)));
+    }
     const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / (l_lo * 255.0f)) : 0.0f;
     const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / (l_hi * 255.0f)) : 0.0f;
 
@@ -1268,7 +1275,8 @@ static __global__ void __launch_bounds__(512, 1) fusedTriAttn128Tma128K(
     const uint32_t qa3 = (h == 0) ? qa0_3 : (h == 1) ? qa1_3 : (h == 2) ? qa2_3 : qa3_3;
 
     float o_acc[4][4];
-    float m_lo = -INFINITY, m_hi = -INFINITY;
+    // The lowest finite half keeps an all-masked first tile at zero mass.
+    float m_lo = -65504.f, m_hi = -65504.f;
     float l_lo = 0.0f, l_hi = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1409,6 +1417,11 @@ static __global__ void __launch_bounds__(512, 1) fusedTriAttn128Tma128K(
     const uint32_t g_hi1 = *reinterpret_cast<const uint32_t*>(sg_buf + (my_row0 + g + 8) * 32 + 16 + t * 4);
     __syncwarp();
 
+    if (b_my < n) {
+      const int row = q0 + my_row0 + g;
+      badOut |= (row < n && (!(l_lo > 0.f) || !isfinite(l_lo))) ||
+                (row + 8 < n && (!(l_hi > 0.f) || !isfinite(l_hi)));
+    }
     const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / (l_lo * 255.0f)) : 0.0f;
     const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / (l_hi * 255.0f)) : 0.0f;
     const uint32_t gl[2] = { g_lo0, g_lo1 }, gh[2] = { g_hi0, g_hi1 };
@@ -1555,11 +1568,14 @@ using EncodeTiledFn = CUresult (*)(
 static EncodeTiledFn getEncodeTiled() {
   static EncodeTiledFn fn = []() -> EncodeTiledFn {
     void* p = nullptr;
-    cudaDriverEntryPointQueryResult res = cudaDriverEntryPointSymbolNotFound;
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &res) == cudaSuccess &&
-        res == cudaDriverEntryPointSuccess && p)
-      return reinterpret_cast<EncodeTiledFn>(p);
-    return nullptr;
+    cudaDriverEntryPointQueryResult res{};
+#if CUDART_VERSION >= 12050
+    const auto e = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &res);
+#else
+    const auto e = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &res);
+#endif
+    if (e != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    return res == cudaDriverEntryPointSuccess ? reinterpret_cast<EncodeTiledFn>(p) : nullptr;
   }();
   return fn;
 }
@@ -1580,12 +1596,7 @@ static bool makeMap3(CUtensorMap& out, CUtensorMapDataType dt, const void* ptr,
 }
 
 bool fusedAllowed(bool isApprox, bool isMxfp8Model) {
-#if LF_TRIATTN128_SM12_APPROX_ONLY
-  (void)isMxfp8Model;
-  return isApprox;
-#else
-  return isMxfp8Model || isApprox;
-#endif
+  return isMxfp8Model && (isApprox || !LF_TRIATTN128_SM12_APPROX_ONLY);
 }
 
 bool readyFused() {
@@ -1612,26 +1623,15 @@ void packKvBiasMx8(const half* wk, const half* wv, const half* wb, uint8_t* img,
   packKvBias128Mx8K<<<2, 256, 0, stream>>>(wk, wv, wb, img, ovf);
 }
 
-bool launchKvBiasMx8(
-    const void* pair, const float* ln_s, const float* ln_o,
-    const uint8_t* kvbImg, uint8_t* K_out, uint8_t* V_out, half* bias_out,
-    int n, int n_pad, int stride, bool tr, bool swapBias, unsigned* ovf, cudaStream_t stream) {
-  constexpr int SMEM = 17408;  // <= 48 KB -> 2 blk/SM
-  const unsigned per = ((unsigned)n + 15u) >> 4;
-  const unsigned nb = (per * (unsigned)n + 7u) >> 3;
-  kvBias128Mx8K<<<nb, 256, SMEM, stream>>>(
-      reinterpret_cast<const bf16*>(pair), ln_s, ln_o, kvbImg, K_out, V_out, bias_out,
-      n, n_pad, stride, tr, swapBias, ovf);
-  return true;
-}
-
 bool launchFusedAttn(
     const void* pair_in, void* pair_out,
     const float* ln_s, const float* ln_o,
     const uint8_t* qgImg, const float* gb,
     const uint8_t* woImg, const float* ob,
-    const uint8_t* K_buf, const uint8_t* V_buf, const half* B_buf,
-    int n, int n_pad, int stride, bool tr, bool outTr, unsigned* ovf, cudaStream_t stream) {
+    const uint8_t* kvbImg, const unsigned* packOvf,
+    uint8_t* K_buf, uint8_t* V_buf, half* B_buf,
+    int n, int n_pad, int stride, bool tr, bool outTr, bool swapBias,
+    unsigned* ovf, cudaStream_t stream) {
   TmaParams tp{};
   if (!makeMap3(tp.mk, CU_TENSOR_MAP_DATA_TYPE_UINT8, K_buf, 32, (uint64_t)n, (uint64_t)(n * 4),
                 32, (uint64_t)n_pad * 32, 32, 64, 1, CU_TENSOR_MAP_SWIZZLE_32B)) return false;
@@ -1639,6 +1639,13 @@ bool launchFusedAttn(
                 (uint64_t)n_pad, (uint64_t)n_pad * 32, 64, 32, 1, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
   if (!makeMap3(tp.mb, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, B_buf, (uint64_t)n, (uint64_t)n, 4,
                 (uint64_t)stride * 2, (uint64_t)n * stride * 2, 64, 64, 1, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+
+  // A failed descriptor must leave the ordinary route's overflow flag alone.
+  const unsigned per = ((unsigned)n + 15u) >> 4;
+  const unsigned nb = (per * (unsigned)n + 7u) >> 3;
+  kvBias128Mx8K<<<nb, 256, 17408, stream>>>(
+      reinterpret_cast<const bf16*>(pair_in), ln_s, ln_o, kvbImg, packOvf, K_buf, V_buf, B_buf,
+      n, n_pad, stride, tr, swapBias, ovf);
 
   if (n >= LF_TA128_BQ128_MIN && n < LF_TA128_BQ128_MAX) {
     constexpr int RR = 2, GRP = 24;

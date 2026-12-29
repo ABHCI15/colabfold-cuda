@@ -42,12 +42,14 @@ struct Packed {
   const half* wgKey = nullptr;
   const half* wbKey = nullptr;
   const half* woKey = nullptr;
+  // A cached image outlives the job's overflow word. Keep the three packers'
+  // shared status after the last K/V/bias slab for every replay to inspect.
+  unsigned* packOvf() const { return reinterpret_cast<unsigned*>(kvbImg + kvbPackedBytes()); }
 };
 
 inline const Packed* getPacked(
     const std::string& key,
-    const half* wq, const half* wk, const half* wv, const half* wg, const half* wb, const half* wo,
-    unsigned* ovf) {
+    const half* wq, const half* wk, const half* wv, const half* wg, const half* wb, const half* wo) {
   static LF_TLS std::map<std::string, Packed> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -78,10 +80,12 @@ inline const Packed* getPacked(
   pk.wqKey = wq; pk.wkKey = wk; pk.wvKey = wv; pk.wgKey = wg; pk.wbKey = wb; pk.woKey = wo;
   CK(keptMalloc(&pk.woImg,  woPackedBytes()));
   CK(keptMalloc(&pk.qgImg,  qgPackedBytes()));
-  CK(keptMalloc(&pk.kvbImg, kvbPackedBytes()));
-  packWoMx8(wo, pk.woImg, ovf, STREAM);
-  packQgMx8(wq, wg, pk.qgImg, ovf, STREAM);
-  packKvBiasMx8(wk, wv, wb, pk.kvbImg, ovf, STREAM);
+  static_assert(kvbPackedBytes() % alignof(unsigned) == 0, "packed status alignment");
+  CK(keptMalloc(&pk.kvbImg, kvbPackedBytes() + sizeof(unsigned)));
+  CK(cudaMemsetAsync(pk.packOvf(), 0, sizeof(unsigned), STREAM));
+  packWoMx8(wo, pk.woImg, pk.packOvf(), STREAM);
+  packQgMx8(wq, wg, pk.qgImg, pk.packOvf(), STREAM);
+  packKvBiasMx8(wk, wv, wb, pk.kvbImg, pk.packOvf(), STREAM);
   pdlMarkPack();
   return &(cache[key] = pk);
 }
@@ -112,23 +116,21 @@ inline bool runFused(
   const int stride = n_pad;
   const size_t bBytes  = (size_t)H * n * stride * sizeof(half);
   const size_t kvBytes = (size_t)n * H * n_pad * 32;
-  if (!roomFor(bBytes + 2 * kvBytes, {"ta128.b", "ta128.k8", "ta128.v8"})) return false;
+  if (!roomFor(bBytes + 2 * kvBytes, {"grid.ta128.b", "grid.ta128.k8", "grid.ta128.v8"})) return false;
 
   unsigned* ovf = nullptr;
   if (!ensureFusedReady(ovf)) return false;
-  const Packed* pk = getPacked(pre + ".ta128", wq, wk, wv, wg, wb, wo, ovf);
+  const Packed* pk = getPacked(pre + ".ta128", wq, wk, wv, wg, wb, wo);
   if (!pk || !pk->qgImg || !pk->woImg || !pk->kvbImg) return false;
 
-  half* B_buf    = scratch<half>("ta128.b", (size_t)H * n * stride);
-  uint8_t* K_buf = scratch<uint8_t>("ta128.k8", kvBytes);
-  uint8_t* V_buf = scratch<uint8_t>("ta128.v8", kvBytes);
+  half* B_buf    = scratch<half>("grid.ta128.b", (size_t)H * n * stride);
+  uint8_t* K_buf = scratch<uint8_t>("grid.ta128.k8", kvBytes);
+  uint8_t* V_buf = scratch<uint8_t>("grid.ta128.v8", kvBytes);
   if ((((uintptr_t)B_buf | (uintptr_t)K_buf | (uintptr_t)V_buf) & 15u) != 0) return false;
 
-  if (!launchKvBiasMx8(pair_in, ln_s, ln_o, pk->kvbImg, K_buf, V_buf, B_buf,
-                       n, n_pad, stride, tr, tr && swapBias, ovf, STREAM))
-    return false;
   const bool ok = launchFusedAttn(pair_in, pair_out, ln_s, ln_o, pk->qgImg, gb, pk->woImg, ob,
-                                  K_buf, V_buf, B_buf, n, n_pad, stride, tr, outTr, ovf, STREAM);
+                                  pk->kvbImg, pk->packOvf(), K_buf, V_buf, B_buf,
+                                  n, n_pad, stride, tr, outTr, tr && swapBias, ovf, STREAM);
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
 }

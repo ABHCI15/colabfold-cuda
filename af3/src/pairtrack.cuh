@@ -3843,6 +3843,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
         !tout90::FUSE_GIN.done && !gout90::FUSE_GIN.done &&
         !pairfuse80::FUSE_GIN.done && !pairfuse80::FUSE_GOUT_GIN.done && !f8a::FUSE_GIN_G8.done &&
+        hasW(pre + ".actNormScale") && lenW(pre + ".actNormScale") == (size_t)C &&
+        hasW(pre + ".actNormOffset") && lenW(pre + ".actNormOffset") == (size_t)C &&
+        (!hasW(pre + ".gatingQueryBias") || lenW(pre + ".gatingQueryBias") == (size_t)Wd) &&
+        (!hasW(pre + ".outputProjectionBias") || lenW(pre + ".outputProjectionBias") == (size_t)C) &&
         lenW(pre + ".qProjection") == (size_t)C * (size_t)Wd &&
         lenW(pre + ".kProjection") == (size_t)C * (size_t)Wd &&
         lenW(pre + ".vProjection") == (size_t)C * (size_t)Wd &&
