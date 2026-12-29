@@ -1968,7 +1968,15 @@ void launch(const Job& j, int sms, cudaStream_t stream, bool usePdl) {
   constexpr int heads = 16, rows = 5, W = heads * D;
   const int n = j.n, QT = (n + 63) / 64, last = (n - 1) % 64 + 1;
   if (!takesTokens(n, sms) || (j.stride8 & 63) || j.stride8 < n) { fprintf(stderr, "tokw8: %d tokens on %d SMs\n", n, sms); exit(1); }
+#ifndef LF_TOKW8_L2
+#define LF_TOKW8_L2 0
+#endif
+#if LF_TOKW8_L2
+  // Match WARP C334 for the byte maps. takesTokens already checks the SM count.
+  const auto l2 = (n <= 832 || (n > 896 && n <= 1024)) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
+#else
   const auto l2 = n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
+#endif
   Params p{};
   const uint64_t un = (uint64_t)n, pitch = 4 * W, s8 = (uint64_t)j.stride8, nT = (uint64_t)QT;
   p.mq32 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.qk8, { 2048, un, rows }, { 2048, un * 2048 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
