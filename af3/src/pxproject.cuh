@@ -339,6 +339,35 @@ inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, co
   return true;
 }
 
+// Boltz's PoseBustersPotential over the same pairs. It is a FlatBottomPotential, so the force does
+// not grow with the excursion as the quadratic above does: dE/dd is -1 below the interval and +1
+// above it, whatever the distance. Where the VDW clamp has crossed a pair's bounds both tests hold
+// at once, and Boltz writes the derivative in two statements, the positive one last
+// (FlatBottomPotential.compute_function), so +1 is what stands.
+inline bool pairGradientFlat(const std::vector<PairBound>& pairs, const float* x, const double* update,
+                             double* grad, double weight) {
+  for (const auto& p : pairs) {
+    const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
+    double r[3], n2 = 0;
+    for (int c = 0; c < 3; ++c) {
+      r[c] = (x[a+c] + update[a+c]) - (x[b+c] + update[b+c]);
+      n2 += r[c] * r[c];
+    }
+    const double len = std::max(std::sqrt(n2), 1e-8);
+    if (!std::isfinite(len)) return false;
+    double dE = 0.0;
+    if (len < p.lower) dE = -1.0;
+    if (len > p.upper) dE = 1.0;
+    if (dE == 0.0) continue;
+    const double f = weight * dE / len;
+    for (int c = 0; c < 3; ++c) {
+      grad[a+c] += f * r[c];
+      grad[b+c] -= f * r[c];
+    }
+  }
+  return true;
+}
+
 // Rows in different connected components share no atom, so their J J^T blocks are
 // independent. Group once per table and preserve input order within each block.
 struct PairGroup {

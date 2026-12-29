@@ -142,17 +142,34 @@ struct ModelGuidance {
   bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
   bool stereoAtan2;    // Protenix uses a signed atan2 and regularised derivatives
   bool chiralProject;  // project x0 before the gradient updates
+  // The component distance bounds. Both models restrain the same RDKit intervals, with their own
+  // relative buffers around them, and differ only in the penalty: Boltz's PoseBustersPotential is a
+  // FlatBottomPotential (constant force outside the interval), Protenix's PairwiseDistancePotential
+  // is quadratic. Protenix's three buffers are all zero in configs_base, so its bounds are the bare
+  // intervals; Boltz widens bonds and angles by an eighth and clashes by a tenth.
+  double pairWeight, pairBondBuffer, pairAngleBuffer, pairClashBuffer;
+  int pairInterval;
+  bool pairQuadratic;  // Protenix's quadratic penalty rather than Boltz's flat bottom
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
-    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false};
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false,
+    0.01, 0.125, 0.125, 0.10, 1, false};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
-    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true};
+    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true,
+    0.5,  0.0,   0.0,   0.0,  1, true};
 static_assert(!BOLTZ2_GUIDANCE.chiralProject && !BOLTZ2_GUIDANCE.vdwVina && BOLTZ2_GUIDANCE.vdwScheduled &&
               !BOLTZ2_GUIDANCE.lastStep && !BOLTZ2_GUIDANCE.stereoAtan2 && BOLTZ2_GUIDANCE.mu == 1.0);
 static_assert(PROTENIX2_GUIDANCE.chiralProject && PROTENIX2_GUIDANCE.vdwVina && !PROTENIX2_GUIDANCE.vdwScheduled &&
               PROTENIX2_GUIDANCE.lastStep && PROTENIX2_GUIDANCE.stereoAtan2 &&
               PROTENIX2_GUIDANCE.chiralWeight == 0.0 && PROTENIX2_GUIDANCE.mu == 0.1);
+// The tail of each row above, which a positional initialiser makes easy to put in the wrong column.
+static_assert(!BOLTZ2_GUIDANCE.pairQuadratic && BOLTZ2_GUIDANCE.pairWeight == 0.01 &&
+              BOLTZ2_GUIDANCE.pairBondBuffer == 0.125 && BOLTZ2_GUIDANCE.pairAngleBuffer == 0.125 &&
+              BOLTZ2_GUIDANCE.pairClashBuffer == 0.10 && BOLTZ2_GUIDANCE.pairInterval == 1);
+static_assert(PROTENIX2_GUIDANCE.pairQuadratic && PROTENIX2_GUIDANCE.pairWeight == 0.5 &&
+              PROTENIX2_GUIDANCE.pairBondBuffer == 0.0 && PROTENIX2_GUIDANCE.pairAngleBuffer == 0.0 &&
+              PROTENIX2_GUIDANCE.pairClashBuffer == 0.0 && PROTENIX2_GUIDANCE.pairInterval == 1);
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
@@ -581,8 +598,10 @@ inline const Conns& conns() {
 }
 
 #if LF_PHYS_GUIDE
+// Both models restrain these bounds, so the export carries them for either; the weight says which
+// asked. Only Protenix projects, so the layout below is built for it alone.
 inline bool pairwiseActive() {
-  return M.has("batch.pairwiseIndex") && guide().chiralProject;
+  return M.has("batch.pairwiseIndex") && guide().pairWeight > 0;
 }
 
 struct Pairwise {
@@ -599,6 +618,7 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
     lfFailJob("pairwise distances require atom radii and chain assignments");
   const Vdw& vd = vdw();
   const Chirals& ch = chirals();
+  const ModelGuidance& G = guide();
   auto held = std::make_unique<Pairwise>();
   const size_t count = M.len("batch.pairwiseIndex"), n = count / 2;
   if (!n || count % 2) lfFailJob("pairwise distances require a [2,M] index");
@@ -623,13 +643,17 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
     if (i == j || !std::isfinite(lo[k]) || !std::isfinite(hi[k]) ||
         (bond[k] != 0.f && bond[k] != 1.f) || (angle[k] != 0.f && angle[k] != 1.f))
       lfFailJob("invalid pairwise distance row " + std::to_string(k));
-    // The export carries the component intervals. Protenix clamps them in the potential
-    // with an fp32 radius limit. Its three relative buffers are all zero in configs_base.
+    // The export carries the component intervals. Both models clamp them in the potential with an
+    // fp32 radius limit - Boltz's bond_cutoffs, 0.35 plus the pair's mean radius, is the same
+    // number - and widen them by their own relative buffers, which are all zero for Protenix.
     const float limit = 0.35f + 0.5f * (vd.radius[i] + vd.radius[j]);
-    held->bounds.push_back(lf::pxproject::pairBound(i, j, lo[k], hi[k], bond[k] != 0.f, angle[k] != 0.f, limit));
+    held->bounds.push_back(lf::pxproject::pairBound(i, j, lo[k], hi[k], bond[k] != 0.f, angle[k] != 0.f, limit,
+                                                    G.pairBondBuffer, G.pairAngleBuffer, G.pairClashBuffer));
   }
-  if (!held->projection.init(ch.q, (int)M.meta("batch.dense"), M.i("batch.asymId"),
-                            M.len("batch.asymId"), held->bounds))
+  // Protenix alone projects x0 before refining it; Boltz has no projection step to lay out for.
+  if (G.chiralProject &&
+      !held->projection.init(ch.q, (int)M.meta("batch.dense"), M.i("batch.asymId"),
+                             M.len("batch.asymId"), held->bounds))
     lfFailJob("pairwise distances require a valid chain for each projected atom");
   return held;
 }
@@ -718,7 +742,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool chiralIt = ch.any && !G.chiralProject && (it % G.chiralInterval) == 0;
       const bool stereoIt = st.any && (it % G.stereoInterval) == 0;
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !doPairs) continue;
+      const bool pairIt = doPairs && (it % G.pairInterval) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt) continue;
       std::fill(grad.begin(), grad.end(), 0.0);
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
@@ -738,7 +763,11 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           }
         }
 #if LF_PHYS_GUIDE
-      if (pw && !lf::pxproject::pairGradient(pw->bounds, x, upd.data(), grad.data(), 0.5))
+      // the component distance bounds: Protenix's quadratic term, or Boltz's PoseBusters flat bottom
+      if (pw && pairIt &&
+          !(G.pairQuadratic
+                ? lf::pxproject::pairGradient(pw->bounds, x, upd.data(), grad.data(), G.pairWeight)
+                : lf::pxproject::pairGradientFlat(pw->bounds, x, upd.data(), grad.data(), G.pairWeight)))
         lfFailJob("non-finite pairwise distance during refinement");
 #endif
       // the stereocentres: a flat bottom on the signed dihedral, weight applied here
