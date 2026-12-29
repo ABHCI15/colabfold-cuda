@@ -1,0 +1,341 @@
+"""Pure-CPU unit tests for dev/fastcc/nvcc cache soundness and pass-through guards.
+
+Run from the repository root: python3 -m unittest dev/fastcc/test_nvcc.py
+"""
+import contextlib
+import io
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+NVCC_WRAPPER = REPO / "dev" / "fastcc" / "nvcc"
+
+
+class _PassThrough(BaseException):
+    def __init__(self, path, argv):
+        self.path = path
+        self.argv = argv
+
+
+class FastccNvccTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.tree = self.tmp / "repo"
+        self.cache = self.tmp / "cache"
+        (self.tree / "af3" / "src").mkdir(parents=True)
+        (self.tree / "build.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        self.src = self.tree / "af3" / "src" / "unit.cu"
+        self.src.write_text("#ifdef LF_USED\nint x = LF_USED;\n#endif\n", encoding="utf-8")
+        self.real_nvcc = "/fake/cuda/bin/nvcc"
+
+    def _run_wrapper(self, argv, extra_env=None, fake_compile=None, cwd=None, realpath_side_effect=None):
+        """Execute dev/fastcc/nvcc in-process with fake nvcc/g++ and captured execv/exit."""
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(
+                (
+                    "FASTCC_",
+                    "NVCC_",
+                    "CPATH",
+                    "CPLUS_INCLUDE_PATH",
+                    "C_INCLUDE_PATH",
+                    "INCLUDES",
+                    "SYSTEM_INCLUDES",
+                    "CUDAFE_FLAGS",
+                    "PTXAS_FLAGS",
+                    "NVVM_FLAGS",
+                    "OCG_FLAGS",
+                    "NV_NVVM_VERSION",
+                    "DEPENDENCIES_OUTPUT",
+                    "SUNPRO_DEPENDENCIES",
+                    "COMPILER_PATH",
+                    "GCC_EXEC_PREFIX",
+                )
+            )
+        }
+        env["FASTCC_REAL"] = self.real_nvcc
+        env["FASTCC_DIR"] = str(self.cache)
+        if extra_env:
+            env.update(extra_env)
+
+        calls = []
+
+        def fake_execv(path, exec_argv):
+            raise _PassThrough(path, exec_argv)
+
+        def fake_subproc_run(cmd, *args, **kwargs):
+            if cmd == [self.real_nvcc, "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, b"Cuda compilation tools, release 12.8\n", b"")
+            if cmd == ["g++", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, b"g++ (Ubuntu 13.3.0) 13.3.0\n", b"")
+            calls.append(list(cmd))
+            if fake_compile is not None:
+                return fake_compile(cmd)
+            out_idx = cmd.index("-o")
+            Path(cmd[out_idx + 1]).write_text("OBJ:" + "|".join(cmd[1:]), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        out_buf = io.StringIO()
+        patches = [
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sys, "argv", [str(NVCC_WRAPPER), *argv]),
+            mock.patch.object(os, "execv", side_effect=fake_execv),
+            mock.patch.object(subprocess, "run", side_effect=fake_subproc_run),
+        ]
+        if realpath_side_effect is not None:
+            patches.append(mock.patch.object(os.path, "realpath", side_effect=realpath_side_effect))
+
+        old_cwd = os.getcwd()
+        os.chdir(cwd or self.tree)
+        try:
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                with contextlib.redirect_stdout(out_buf):
+                    try:
+                        runpy.run_path(str(NVCC_WRAPPER), run_name="__main__")
+                        return ("exit", 0, out_buf.getvalue(), calls)
+                    except SystemExit as exc:
+                        return ("exit", exc.code, out_buf.getvalue(), calls)
+                    except _PassThrough as pt:
+                        return ("passthrough", pt.argv, out_buf.getvalue(), calls)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_normal_build_caches_and_elides_unused_lf_defines(self):
+        out1 = self.tmp / "u1.o"
+        out2 = self.tmp / "u2.o"
+        out3 = self.tmp / "u3.o"
+        base_args = [
+            "-O1",
+            "-std=c++17",
+            "-arch=sm_89",
+            "--default-stream",
+            "per-thread",
+            "-Xptxas",
+            "--split-compile=0",
+            "-c",
+            str(self.src),
+        ]
+        kind1, code1, log1, calls1 = self._run_wrapper([*base_args, "-DLF_UNUSED=1", "-DLF_USED=1", "-o", str(out1)])
+        self.assertEqual((kind1, code1), ("exit", 0))
+        self.assertEqual(len(calls1), 1)
+        self.assertIn("fastcc compiled", log1)
+
+        # Changing an unused -DLF_* switch must still hit the cache.
+        kind2, code2, log2, calls2 = self._run_wrapper([*base_args, "-DLF_UNUSED=2", "-DLF_USED=1", "-o", str(out2)])
+        self.assertEqual((kind2, code2), ("exit", 0))
+        self.assertEqual(calls2, [])
+        self.assertIn("fastcc reused", log2)
+        self.assertEqual(out2.read_bytes(), out1.read_bytes())
+
+        # Changing a used -DLF_* switch must miss and recompile.
+        kind3, code3, log3, calls3 = self._run_wrapper([*base_args, "-DLF_UNUSED=2", "-DLF_USED=2", "-o", str(out3)])
+        self.assertEqual((kind3, code3), ("exit", 0))
+        self.assertEqual(len(calls3), 1)
+        self.assertIn("fastcc compiled", log3)
+
+    def test_incremental_dependency_flags_pass_through(self):
+        # build.sh --incremental passes -MD -MT qb-unit -MF <dep> alongside -c ... -o ...;
+        # a cache hit would exit 0 without creating <dep>.
+        out1 = self.tmp / "inc.o"
+        dep1 = self.tmp / "inc.d"
+        argv = ["-O1", "-MD", "-MT", "qb-unit", "-MF", str(dep1), "-c", str(self.src), "-o", str(out1)]
+        kind, payload, stdout, calls = self._run_wrapper(argv)
+        self.assertEqual(kind, "passthrough")
+        self.assertEqual(payload, [self.real_nvcc, *argv])
+        self.assertEqual(stdout, "")
+        self.assertEqual(calls, [])
+
+    def test_dryrun_and_keep_pass_through(self):
+        # dev/check_param_layout.sh invokes nvcc --dryrun --keep --keep-dir D -c ... -o D/o.o.
+        out = self.tmp / "dry.o"
+        argv = [
+            "--dryrun",
+            "--keep",
+            "--keep-dir",
+            str(self.tmp),
+            "-c",
+            "-std=c++17",
+            "-Xcompiler",
+            "-Wabi=16",
+            str(self.src),
+            "-o",
+            str(out),
+        ]
+        kind, payload, stdout, _ = self._run_wrapper(argv)
+        self.assertEqual(kind, "passthrough")
+        self.assertEqual(payload, [self.real_nvcc, *argv])
+        self.assertEqual(stdout, "")
+
+    def test_untracked_flags_and_trailing_dash_o_pass_through(self):
+        out = self.tmp / "o.o"
+        cases = [
+            ["-c", str(self.src), "-o"],  # trailing -o must not raise IndexError
+            ["--include-path=" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
+            ["--include-path", str(self.tmp), "-c", str(self.src), "-o", str(out)],
+            ["--pre-include=" + str(self.src), "-c", str(self.src), "-o", str(out)],
+            ["-iquote", str(self.tmp), "-c", str(self.src), "-o", str(out)],
+            ["-idirafter", str(self.tmp), "-c", str(self.src), "-o", str(out)],
+            ["-ccbin", "g++-13", "-c", str(self.src), "-o", str(out)],
+            ["--compiler-bindir=/usr/bin/g++-13", "-c", str(self.src), "-o", str(out)],
+            ["-Xcompiler", "-I" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
+            ["-Xpreprocessor", "-DFOO=1", "-c", str(self.src), "-o", str(out)],
+            ["@" + str(self.tmp / "rsp.txt"), "-c", str(self.src), "-o", str(out)],
+            ["-E", "-c", str(self.src), "-o", str(out)],
+            ["--ptx", "-c", str(self.src), "-o", str(out)],
+            ["--save-temps", "-c", str(self.src), "-o", str(out)],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                kind, payload, _, _ = self._run_wrapper(argv)
+                self.assertEqual(kind, "passthrough")
+                self.assertEqual(payload, [self.real_nvcc, *argv])
+
+    def test_nvcc_prepend_and_env_overrides_cannot_cause_stale_hit(self):
+        # Regression: NVCC_PREPEND_FLAGS="-DFOO=LF_BAR" made fastcc elide -DLF_BAR=1 vs -DLF_BAR=2
+        # when LF_BAR did not appear in the source text, returning the wrong cached object.
+        src = self.tree / "af3" / "src" / "env_macro.cu"
+        src.write_text("int f() { return FOO; }\n", encoding="utf-8")
+        out1 = self.tmp / "e1.o"
+        out2 = self.tmp / "e2.o"
+        env = {"NVCC_PREPEND_FLAGS": "-DFOO=LF_BAR"}
+        k1, _, _, _ = self._run_wrapper(["-c", str(src), "-DLF_BAR=1", "-o", str(out1)], extra_env=env)
+        k2, _, _, _ = self._run_wrapper(["-c", str(src), "-DLF_BAR=2", "-o", str(out2)], extra_env=env)
+        self.assertEqual(k1, "passthrough")
+        self.assertEqual(k2, "passthrough")
+
+        for var in (
+            "NVCC_APPEND_FLAGS",
+            "NVCC_CCBIN",
+            "INCLUDES",
+            "SYSTEM_INCLUDES",
+            "CUDAFE_FLAGS",
+            "PTXAS_FLAGS",
+            "NVVM_FLAGS",
+            "OCG_FLAGS",
+            "NV_NVVM_VERSION",
+            "DEPENDENCIES_OUTPUT",
+            "SUNPRO_DEPENDENCIES",
+            "COMPILER_PATH",
+            "GCC_EXEC_PREFIX",
+        ):
+            with self.subTest(var=var):
+                k, _, _, _ = self._run_wrapper(["-c", str(self.src), "-o", str(out1)], extra_env={var: "val"})
+                self.assertEqual(k, "passthrough")
+
+    def test_symlinked_header_tracks_sibling_beside_symlink(self):
+        # GCC/nvcc resolves `#include "leaf.h"` inside `left/link.h -> ../right/start.h`
+        # beside `left/link.h` (`left/leaf.h`), NOT beside `right/start.h`.
+        left = self.tree / "af3" / "src" / "left"
+        right = self.tree / "af3" / "src" / "right"
+        left.mkdir()
+        right.mkdir()
+        start_h = right / "start.h"
+        start_h.write_text('#include "leaf.h"\n#include "../left/link.h"\n', encoding="utf-8")
+        left_leaf = left / "leaf.h"
+        left_leaf.write_text("#ifdef LF_SYM_ONLY\n#define VAL LF_SYM_ONLY\n#else\n#define VAL 1\n#endif\n", encoding="utf-8")
+        (right / "leaf.h").write_text("#define VAL 999\n", encoding="utf-8")
+        link_h = left / "link.h"
+        src = self.tree / "af3" / "src" / "sym.cu"
+        src.write_text('#include "left/link.h"\nint v() { return VAL; }\n', encoding="utf-8")
+
+        real_realpath = os.path.realpath
+        use_mock = False
+        try:
+            os.symlink(os.path.relpath(start_h, left), link_h)
+        except OSError:
+            # Windows without symlink privilege: simulate symlink target via realpath.
+            shutil.copyfile(start_h, link_h)
+            use_mock = True
+
+        link_norm = os.path.normcase(os.path.abspath(str(link_h)))
+        start_real = real_realpath(str(start_h))
+
+        def fake_realpath(p):
+            if os.path.normcase(os.path.abspath(p)) == link_norm:
+                return start_real
+            return real_realpath(p)
+
+        rp = fake_realpath if use_mock else None
+        out1 = self.tmp / "s1.o"
+        out2 = self.tmp / "s2.o"
+        out3 = self.tmp / "s3.o"
+        k1, c1, log1, calls1 = self._run_wrapper(
+            ["-c", str(src), "-DLF_SYM_ONLY=1", "-o", str(out1)], realpath_side_effect=rp
+        )
+        self.assertEqual((k1, c1), ("exit", 0))
+        self.assertEqual(len(calls1), 1)
+        self.assertIn("fastcc compiled", log1)
+
+        # Changing -DLF_SYM_ONLY (used only inside left/leaf.h) must miss and recompile.
+        k2, c2, log2, calls2 = self._run_wrapper(
+            ["-c", str(src), "-DLF_SYM_ONLY=2", "-o", str(out2)], realpath_side_effect=rp
+        )
+        self.assertEqual((k2, c2), ("exit", 0))
+        self.assertEqual(len(calls2), 1, "stale cache hit when -DLF_* used in symlink-sibling header changed")
+        self.assertIn("fastcc compiled", log2)
+
+        # Edit `left/leaf.h`: must miss the cache and recompile!
+        left_leaf.write_text("#define VAL 42\n", encoding="utf-8")
+        k3, c3, log3, calls3 = self._run_wrapper(
+            ["-c", str(src), "-DLF_SYM_ONLY=2", "-o", str(out3)], realpath_side_effect=rp
+        )
+        self.assertEqual((k3, c3), ("exit", 0))
+        self.assertEqual(len(calls3), 1, "stale cache hit after editing sibling header beside symlink")
+        self.assertIn("fastcc compiled", log3)
+
+    def test_missing_gxx_version_passes_through(self):
+        out = self.tmp / "nogxx.o"
+        orig_run = subprocess.run
+
+        def fail_gxx(cmd, *args, **kwargs):
+            if cmd == ["g++", "--version"]:
+                raise FileNotFoundError("g++")
+            return subprocess.CompletedProcess(cmd, 0, b"Cuda compilation tools, release 12.8\n", b"")
+
+        # Run via custom patch on subprocess.run for g++ --version failure.
+        env = {"FASTCC_REAL": self.real_nvcc, "FASTCC_DIR": str(self.cache)}
+        old_cwd = os.getcwd()
+        os.chdir(self.tree)
+        try:
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", [str(NVCC_WRAPPER), "-c", str(self.src), "-o", str(out)]), \
+                    mock.patch.object(os, "execv", side_effect=lambda p, a: (_ for _ in ()).throw(_PassThrough(p, a))), \
+                    mock.patch.object(subprocess, "run", side_effect=fail_gxx):
+                with self.assertRaises(_PassThrough):
+                    runpy.run_path(str(NVCC_WRAPPER), run_name="__main__")
+        finally:
+            os.chdir(old_cwd)
+        _ = orig_run
+
+    def test_copy_failure_cleans_up_partial_cache_temp_file(self):
+        out = self.tmp / "fail.o"
+        real_copyfile = shutil.copyfile
+
+        def failing_copyfile(src, dst):
+            Path(dst).write_bytes(b"partial")
+            raise OSError("simulated ENOSPC")
+
+        with mock.patch.object(shutil, "copyfile", side_effect=failing_copyfile):
+            kind, code, log, calls = self._run_wrapper(["-c", str(self.src), "-o", str(out)])
+        self.assertEqual((kind, code), ("exit", 0))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("compiled, not kept", log)
+        leftovers = list(self.cache.iterdir()) if self.cache.exists() else []
+        self.assertEqual(leftovers, [], f"orphaned temp file(s) left in cache: {leftovers}")
+        _ = real_copyfile
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
