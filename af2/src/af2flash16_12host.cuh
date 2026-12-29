@@ -1,17 +1,81 @@
-// af2flash16_12host.cuh - Host dispatcher for Blackwell cf-af2 D=32 FP16-accum attention.
+// af2flash16_12host.cuh - Host dispatcher for cf-af2 D=32 FP16-accum attention.
 // Included inside af2/src/evoformer.cuh when LF_AF2_FLASH16_12 is enabled.
 #pragma once
 #include "af2flash16_12.h"
 #if LF_AF2_FLASH16_12
+#if LF_AF2_FLASH16_8X
+#include <atomic>
+#include <map>
+#endif
 
 namespace af2flash16 {
 
-inline bool ensureReady() {
+inline bool ensureReady(bool nb, int n, int heads, bool pair) {
+#if LF_AF2_FLASH16_8X
+  // ccOf() caches one device for the process. A thread can change devices.
+  struct State { int cc = 0, st = -1; };
+  static LF_TLS std::map<int, State> devices;
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  auto& state = devices[dev];
+  int& st = state.st;
+#else
   static LF_TLS int st = -1;
+#endif
+  if (st == 0) return false;
   if (st < 0) {
-    if (capturingNow()) return false;
-    st = ready() ? 1 : 0;
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(STREAM, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+      return false;
   }
+#if LF_AF2_FLASH16_8X
+  if (!state.cc) {
+    int major, minor;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+    state.cc = major * 10 + minor;
+  }
+  const int cc = state.cc;
+  if (cc == 120 || cc == 121) {
+    if (ccOf() != 120 && ccOf() != 121) return false;
+  } else {
+    if (!AF2FL16_8X_ARCH(cc * 10) || !FAST || !proc().noFp8 || proc().f32 ||
+        fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || int8Asked() || fp8Tensor() || fp8Attn() ||
+        FLASH_QHI || fl90::GATE_OUT.in) return false;
+#if LF_GATE_OUT_SM12
+    if (go12::GATE_OUT12.in) return false;
+#endif
+    // The biased BK32/BK64 redirects use the process-wide ccOf(). After a
+    // device switch leave their FP16 tile sums to the original dispatcher.
+    if (ccOf() != cc && !nb) return false;
+    if (cc == 86 && !nb) {
+      if (LF_FLASH80_V2 && n < 768) return false;
+      if (LF_FLASH64_SM80 && n >= 384 && (heads > 4 || n <= 640)) return false;
+      if (LF_FLASH80_64K || LF_CERTFLASH80_GRID) return false;
+    }
+  }
+#else
+  const int cc = ccOf();
+  if (cc != 120 && cc != 121) { st = 0; return false; }
+#endif
+  if (flashRegStaged() && (pair || cc == 86 || cc == 89)) return false;
+  if (!nb) {
+#if LF_AF2_FLASH16_8X
+    // Only a biased call may choose the device for the process-wide width.
+    // A column can warm this device's kernels while that selector is still cold.
+    static std::atomic<bool> wideKeysPrimed{false};
+    if (!wideKeysPrimed.load(std::memory_order_acquire)) {
+      cudaStreamCaptureStatus capture;
+      if (cudaStreamIsCapturing(STREAM, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+        return false;
+      (void)flash2RWideKeys();
+      wideKeysPrimed.store(true, std::memory_order_release);
+    }
+#endif
+    if (flash2RWideKeysFor(n)) return false;
+  }
+  if (!fitsSmem(nb ? SMEM_NOBIAS : SMEM_BIAS)) return false;
+  if (st < 0) st = ready(cc) ? 1 : 0;
   return st == 1;
 }
 
@@ -22,11 +86,6 @@ inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
   if constexpr (!LF_ACC16) return false;
   if constexpr (!std::is_same_v<OT, __nv_bfloat16> && !std::is_same_v<OT, half>) return false;
   else {
-    const int cc = ccOf();
-    if (cc != 120 && cc != 121) return false;
-    if constexpr (!NB) {
-      if (flash2RWideKeysFor(n)) return false;
-    }
     if (n <= 0 || heads <= 0 || heads > 65535 || rows < 8) return false;
     if (!qkvg || !out) return false;
     if constexpr (!NB) {
@@ -42,7 +101,7 @@ inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
     }
     if (((rowStride | posStride | outRowStride | outPosStride) & 7) != 0) return false;
     if ((((uintptr_t)qkvg | (uintptr_t)out) & 15) != 0) return false;
-    if (!fitsSmem(NB ? SMEM_NOBIAS : SMEM_BIAS) || !ensureReady()) return false;
+    if (!ensureReady(NB, n, heads, false)) return false;
     const int sw = n >= 3500 ? 4 : FA2_SW_SMALL;
     if constexpr (NB) {
       if constexpr (std::is_same_v<OT, __nv_bfloat16>)
@@ -62,14 +121,11 @@ inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
 inline bool runPair(const half* qkvg, const half* bias, int stride, const float* mask,
                     half* out, int n, int heads, int dp, size_t rows, float scale) {
   if constexpr (!LF_ACC16) return false;
-  if (dp != D || mask || FLASH_QHI || fl90::GATE_OUT.in || flashRegStaged()) return false;
-  const int cc = ccOf();
-  if (cc != 120 && cc != 121) return false;
-  if (flash2RWideKeysFor(n)) return false;
+  if (dp != D || mask || FLASH_QHI || fl90::GATE_OUT.in) return false;
   if (n <= 0 || heads <= 0 || heads > 65535 || rows < 8) return false;
   if (!qkvg || !bias || !out || stride < n || (stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
-  if (!fitsSmem(SMEM_BIAS) || !ensureReady()) return false;
+  if (!ensureReady(false, n, heads, true)) return false;
   const size_t W = (size_t)heads * D;
   const size_t rs = (size_t)n * 4 * W, ps = 4 * W, ors = (size_t)n * W, ops = W;
   const int sw = n >= 3500 ? 4 : FA2_SW_SMALL;
