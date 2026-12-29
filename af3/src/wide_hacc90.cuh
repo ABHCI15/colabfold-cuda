@@ -1,0 +1,33 @@
+#pragma once
+#include <cstdint>
+
+namespace tr90 {
+#if defined(LF_AF3_MAIN_TU)
+// Read the retry state for this pass. A cold capture cannot allocate a flag.
+inline unsigned* wideHaccFlag() {
+  if (!lfmath::allowApprox() || !fl90::trunkHacc16()) return nullptr;
+  if (!fl90::pvOvfSlot() && capturingNow()) return nullptr;
+  unsigned* flag = fl90::pvOvfDev();
+  fl90::PV_HACC_USED = true;
+  return flag;
+}
+#endif
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+// The two rows of a WGMMA fragment are eight apart. A padded row must
+// never request a retry. Keep only two packed peaks, preserving NaNs.
+template <int N>
+__device__ __forceinline__ void reportWideHacc(const uint32_t (&acc)[N], bool live0, bool live1, unsigned* ovf) {
+  static_assert(N % 2 == 0, "paired rows");
+  uint32_t a = acc[0], b = acc[1];
+#pragma unroll
+  for (int i = 2; i < N; i += 2) {
+    asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(a) : "r"(acc[i]));
+    asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(b) : "r"(acc[i + 1]));
+  }
+  const bool bad0 = (a & 0x7c00u) == 0x7c00u || (a & 0x7c000000u) == 0x7c000000u;
+  const bool bad1 = (b & 0x7c00u) == 0x7c00u || (b & 0x7c000000u) == 0x7c000000u;
+  if (__any_sync(0xffffffffu, (live0 && bad0) || (live1 && bad1)) && (threadIdx.x & 31) == 0 && ovf)
+    atomicExch(ovf, 1u);
+}
+#endif
+}  // namespace tr90

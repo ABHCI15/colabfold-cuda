@@ -23,6 +23,7 @@
 #endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
+#include "wide_hacc90.cuh"
 #if !defined(LF_TOUTW90_TU)
 #include "gin90.cuh"
 #endif
@@ -64,6 +65,7 @@ struct Params {
   float scA;              // e4m3 activation scale (default 16.f)
   bool t2b;               // (t2bytes16.h: t2 is C bytes of e4m3 a pair)
   int slabs;              // the 64-plane slabs of the product to read (the LIVE forms): the planes past them are zero, with no weight
+  unsigned* pvOvf = nullptr;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1530,6 +1532,10 @@ toutW90F16R3B128K(const __grid_constant__ Params p) {
           tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
         }
       }
+      // Keep accumulator reads by the peak reduction after wgmma.wait_group 0.
+#pragma unroll
+      for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(acc[i]));
+      tr90::reportWideHacc(acc, r0 < p.L, r0 + 8 < p.L, p.pvOvf);
       epilogueFinishB128H<C>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
     } else {
       float acc[64];
@@ -2697,6 +2703,11 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
     toutW90F16V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
     return;
   }
+  if (variant != 0) {
+    fprintf(stderr, "toutw90::launchF16Impl: unsupported variant %d for C=%d (LF_TOUTW90_B128_512=%d)\n",
+            variant, C, LF_TOUTW90_B128_512);
+    exit(1);
+  }
   constexpr int sm = (C / 64) * 8192 + ((16384 + 2 * C * 4) > (2 * 16384 + 16384) ? (16384 + 2 * C * 4) : (2 * 16384 + 16384)) + 128;
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce((toutW90F16K<C>), a, (size_t)sm, "toutw90::toutW90F16K");
@@ -2754,7 +2765,8 @@ TW90_API void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaSt
   if (C == 320) launchF16Impl<320>(variant, hacc, p, stream);
   else if (C == 384) launchF16Impl<384>(variant, hacc, p, stream);
   else if (C == 448) launchF16Impl<448>(variant, hacc, p, stream);
-  else launchF16Impl<512>(variant, hacc, p, stream);
+  else if (C == 512) launchF16Impl<512>(variant, hacc, p, stream);
+  else { fprintf(stderr, "toutw90::launchF16TU: unsupported width %d\n", C); exit(1); }
 }
 
 TW90_API void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t stream) {
@@ -2841,13 +2853,20 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
 
   if (mode == 2) {
-    static const bool hacc = haccAllowed();
+    bool hacc = haccAllowed();
 #if LF_TOUTW90_B128_512
+#if defined(LF_AF3_MAIN_TU)
+    if (useB128_512) {
+      p.pvOvf = tr90::wideHaccFlag();
+      hacc = p.pvOvf != nullptr;
+    }
+#endif
     if (p.t2b && !(hacc && v2 >= 2 && ptrAligned && (C <= 448 || C == 512))) { fprintf(stderr, "toutw90: a gate stored as bytes reached a kernel that reads halves\n"); lfExit(1); }
     if (useB128_512) {
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, 128,
                        CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
       launchF16TU(C, 4, hacc, p, STREAM);
+      CK(cudaGetLastError());
       return true;
     }
 #else
