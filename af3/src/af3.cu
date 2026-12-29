@@ -3,6 +3,9 @@
 #ifndef LF_PV_PHASE_TRACE
 #define LF_PV_PHASE_TRACE 0
 #endif
+#ifndef LF_PV_STAGE_RETRY
+#define LF_PV_STAGE_RETRY 0
+#endif
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...
@@ -1396,6 +1399,16 @@ static int foldMain(int argc, char** argv) {
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
+#if LF_PV_STAGE_RETRY
+  int pvStageRedone = 0;
+  // Restrict wide accumulation to the failed work. The next sample,
+  // subsequent seed groups and the next served job retain their policy.
+  struct WideRetry {
+    bool saved = fl90::PV_HACC_OFF;
+    WideRetry() { fl90::PV_HACC_OFF = true; }
+    ~WideRetry() { fl90::PV_HACC_OFF = saved; }
+  };
+#endif
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     bool pvOverflow = false;
@@ -2175,13 +2188,16 @@ static int foldMain(int argc, char** argv) {
       frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr,
                    (size_t)t.n * dense);
     }
-    std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
-      return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+    auto runSampler = [&] {
+      return NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+        return (const float*)denoiseStep(df, noisy, tHat, dLevel);
+      }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+    };
+    std::vector<float> xs = runSampler();
     if (NS && xs.empty()) return 1;
 #if LF_PV_PHASE_TRACE
     // Sample the sticky flag before any confidence work, including the
-    // single-GPU path. Only retryGroup consumes it and the diagnostic bins.
+    // single-GPU path. Reading it here leaves the retry decision unchanged.
     auto tracePhase = [&](const char* phase, size_t first, size_t count) {
       const bool read = fl90::PV_HACC_USED && !fl90::PV_HACC_OFF;
       unsigned flag = 0;
@@ -2193,6 +2209,35 @@ static int foldMain(int argc, char** argv) {
               (unsigned long long)seedGroups[gi][0], t.n, phase, first, count, mg::RANK, (int)read, read ? (int)flag : -1);
     };
     if (NS && !noConfidence) tracePhase("sampler", c0, cn);
+#endif
+#if LF_PV_STAGE_RETRY
+    // The trunk check has already passed. Structural expansion, frame
+    // streaming and multi-GPU jobs keep their existing group-level handling.
+    const bool retryStages = NS && !pvRedo && !structural && !tapFrames && !repl && !dealt &&
+        mg::WORLD == 1 && keptLo < 0 && !sharded(t) && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
+    if (retryStages && fl90::pvOverflowed()) {
+      fprintf(stderr, "warning: seed %llu: sampler overflow, retrying batch beginning at sample %d with wide accumulators\n",
+              (unsigned long long)runs[c0].first, runs[c0].second);
+      ++pvStageRedone;
+      WideRetry wide;
+      // Overflow may come from preparation itself. Drop the narrow graph
+      // before its scratch, then rebuild the same batch from the trunk.
+      if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
+      releaseConcatCopies();
+      releaseScratch();
+      CHIRALITY = Chirality{};
+      NS = 1;
+      MEM_PHASE = "diffusion";
+      LEVER_FLOOR = 0;
+      if (!pairParked && !t.pair) unparkFromHost(t.pair, pairB);
+      if (pairParked && t.pair) parkToHost(t.pair, pairB);
+      dP = t.pair;
+      prepare();
+      releaseConcatCopies();
+      NS = (int)mySeeds.size();
+      xs = runSampler();
+      if (xs.empty()) return 1;
+    }
 #endif
     if (dealt) {
       const size_t per = mask.size() * 3;
@@ -2538,17 +2583,40 @@ static int foldMain(int argc, char** argv) {
                     !M.flag("confidence.hf3");          // (the heads without a deferred form)
         if (deferHere && !lastDeferSlot) confStart = s1;
         if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
-        CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
-        ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere && !affinityPass,
-                            (last || !shortHere) ? std::function<void()>{} : std::function<void()>([&] {
-                              // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
-                              // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
-                              size_t f, tt; deviceMemInfo(&f, &tt);
-                              if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            }), /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
-        CONF_DEFER = nullptr;
+        const bool consumePair = last && shortHere && !affinityPass;
+        auto scoreSample = [&] {
+          CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
+          ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumePair,
+                              (last || !shortHere) ? std::function<void()>{} : std::function<void()>([&] {
+                                // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
+                                // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
+                                size_t f, tt; deviceMemInfo(&f, &tt);
+                                if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
+                              }), /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
+          CONF_DEFER = nullptr;
+        };
+        scoreSample();
 #if LF_PV_PHASE_TRACE
         tracePhase("scored", c0 + k, 1);
+#endif
+#if LF_PV_STAGE_RETRY
+        // Never consume the flag if the head could have overwritten the
+        // trunk pair. The existing group retry handles that case below.
+        if (retryStages && !consumePair && fl90::pvOverflowed()) {
+          fprintf(stderr, "warning: seed %llu sample %d: confidence overflow, retrying this sample with wide accumulators\n",
+                  (unsigned long long)sd, sk);
+          ++pvStageRedone;
+          WideRetry wide;
+          // The flag read waited for all deferred copies. No worker owns
+          // this slot yet. Refill it before publishing any score or file.
+          CONF_HELD = false;
+          releaseConcatCopies();
+          releaseScratch();
+          if (!t.pair) unparkFromHost(t.pair, trunkPairB);
+          dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
+          CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+          scoreSample();
+        }
 #endif
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
@@ -2754,6 +2822,9 @@ static int foldMain(int argc, char** argv) {
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
+#if LF_PV_STAGE_RETRY
+           !pvRedone && pvStageRedone ? " (pv-redo: repeated only the affected stages)" :
+#endif
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
