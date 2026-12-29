@@ -24,7 +24,7 @@
 #endif
 
 #ifndef LF_ESM2_FLASH
-#define LF_ESM2_FLASH 0
+#define LF_ESM2_FLASH 0   // 1: two passes for RoPE and packing, 2: pack directly at the RoPE store
 #endif
 
 namespace esm2 {
@@ -315,6 +315,35 @@ __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bia
   pv[32] += __ldg(bv + 32);
 }
 #if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH == 2
+// Same pairs and float expressions as biasRopeK, with the half conversion
+// at the store. No subsequent consumer needs the float QKV on this path.
+__global__ void biasRopePackK(const float* __restrict__ qkv, const float* __restrict__ bias,
+                              const float2* __restrict__ cosSin, half* __restrict__ packed,
+                              int rows, int heads, int C) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * heads * 32) return;
+  const int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
+  const int col = h * 64 + d;
+  const float2 cs = __ldg(cosSin + row * 32 + d);
+  qkv += (size_t)row * 3 * C + col;
+  bias += col;
+  packed += (size_t)row * 4 * C + col;
+  auto pack = [](float x) {
+    return __float2half_rn(isfinite(x) ? fminf(65504.f, fmaxf(-65504.f, x)) : x);
+  };
+  #pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float a = qkv[j * C] + __ldg(bias + j * C);
+    const float b = qkv[j * C + 32] + __ldg(bias + j * C + 32);
+    packed[j * C] = pack(a * cs.x - b * cs.y);
+    packed[j * C + 32] = pack(a * cs.y + b * cs.x);
+  }
+  packed[2 * C] = pack(qkv[2 * C] + __ldg(bias + 2 * C));
+  packed[2 * C + 32] = pack(qkv[2 * C + 32] + __ldg(bias + 2 * C + 32));
+  packed[3 * C] = packed[3 * C + 32] = __float2half_rn(65504.f);
+}
+#else
 // After biasRopeK, one chain of unscaled [Q | K | V]. Saturate finite
 // overflow only, leaving NaNs and infinities visible to the caller.
 __global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ packed, int C) {
@@ -330,6 +359,7 @@ __global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ pack
   }
   *reinterpret_cast<half2*>(packed + 3 * C) = __float2half2_rn(65504.f);  // sigm = 1
 }
+#endif
 #endif
 // 1-warp-per-row register-cached softmax for rows <= 32 * K_MAX (4 warps/CTA, zero barriers/SMEM).
 template <int K_MAX>
@@ -763,11 +793,15 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     // Position numbers and the softmax restart at every BOS. Reuse one chain's score buffer.
     for (int i = 0; i < chains; ++i) {
       float* qkvChain = qkv + (size_t)i * N * 3 * C;
-      biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
 #if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
       if (useFlash) {
         half* packed = reinterpret_cast<half*>(h);
+#if LF_ESM2_FLASH == 2
+        biasRopePackK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, packed, N, t.heads, C);
+#else
+        biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
         packQkvgK<<<dim3(N, (C + 511) / 512), 256, 0, STREAM>>>(qkvChain, packed, C);
+#endif
         // flashGrid2R accumulates QK in half even with A16=false. This
         // form uses float for both products and scales Q inside the kernel.
         flashGridHalfRun<64, 4, 48>(packed, reinterpret_cast<const half*>(ctx), 0, nullptr,
@@ -775,6 +809,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
         continue;
       }
 #endif
+      biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
       float* ctxChain = ctx + (size_t)i * N * C;
       // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
       for (int h0 = 0; h0 < t.heads; h0 += group) {
