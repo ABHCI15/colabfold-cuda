@@ -258,6 +258,9 @@ __global__ void eulerK(float* x, const float* noisy, const float* denoised, floa
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] = noisy[i] + scale * (noisy[i] - denoised[i]);
 }
+#ifndef LF_DIFF_LOW16_LOOP
+#define LF_DIFF_LOW16_LOOP 0
+#endif
 struct StepScalar { float injected; float coef; };
 // Fused Euler update + next-step centroid (identical summation order to centroidStepK: bit-exact, OPUS 3da1d31).
 // With WITH_COND, the last block increments dStepIdx and updates the CUDA conditional while handle.
@@ -1255,11 +1258,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
+    auto denoiseAt = [&](int step) {
+      centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
+      selectStep(step);
+      return denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
+    };
     auto finishOnHost = [&](int first) {
       for (int step = first; step <= steps; ++step) {
-        centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
-        selectStep(step);
-        const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
+        const float* d = denoiseAt(step);
         eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
       }
       return download(dX, all3);
@@ -1399,11 +1405,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           || qkEnabled
 #endif
           ) {
-        // Three spans, each with at most one short head and one unrolled
-        // loop. Leave the step counter and centroid bridge in place across
-        // launches. Retain every executable until download drains STREAM.
+        // Up to three high spans and one optional low span, each with
+        // at most a short head and an unrolled loop. Retain every
+        // executable until download drains STREAM.
         struct Loops {
-          cudaGraphExec_t exec[6]{};
+          cudaGraphExec_t exec[LF_DIFF_LOW16_LOOP ? 8 : 6]{};
           int count = 0;
           ~Loops() { while (count) (void)cudaGraphExecDestroy(exec[--count]); }
         } loops;
@@ -1434,6 +1440,29 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         diffqk::active = false;
 #else
         span(2, loopAfter, false);
+#endif
+#if LF_DIFF_LOW16_LOOP
+        // Only a single contiguous 16-bit suffix can share one capture.
+        // The other graph spans stop just before loopAfter (one-based).
+        bool lowTail = mixed16 && steps - loopAfter >= 4;
+        for (int s = loopAfter + 1; lowTail && s <= steps; ++s) lowTail = step16(s);
+        if (lowTail) {
+          // Change precision outside capture. This step primes the low
+          // weights and buffers and uses the original noise and rotation.
+          const float* dLow = denoiseAt(loopAfter);
+          eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
+              dX, dNoisy, dLow, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[loopAfter - 1].coef,
+              cudaGraphConditionalHandle{});
+          // The eager update produced dC. Forget the previous loop's
+          // partial centroids ([3]), per-sample counts, and done counter.
+          // [0] is the zero-based index of the next step to execute.
+          std::vector<int> lowState(initState.size(), 0);
+          lowState[0] = loopAfter;
+          CK(cudaMemcpyAsync(dLoopState, lowState.data(), lowState.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+          if (steps - loopAfter < 4 * unroll) run(steps, 1);
+          else span(loopAfter + 1, steps + 1, false);
+          return download(dX, all3);
+        }
 #endif
         // Step 1 or the last loop already updated dX. The host tail takes
         // the next original rotation and noise draw, without another update.
