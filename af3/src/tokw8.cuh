@@ -18,6 +18,9 @@
 #ifndef LF_TOKW8_B4
 #define LF_TOKW8_B4 0
 #endif
+#ifndef LF_HOPPER_NO_SERIAL_WAITS
+#define LF_HOPPER_NO_SERIAL_WAITS 1
+#endif
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -1023,12 +1026,22 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   constexpr uint32_t KV_D = (uint32_t)L::KV_SLOT >> 4;
   const uint32_t smBaseV = __shfl_sync(~0u, su(smem), 0);
 #if LF_TOK_BIAS_HOIST
+#if LF_HOPPER_NO_SERIAL_WAITS
+  // smBaseV is 1024-aligned and brow*64 is 64-aligned; bkb in {0,1}, so ((2+bkb)^sw)<<4 == ((bkb^sw)<<4) ^ 32u.
+  // Recomputing bA1 as bA0 ^ 32u frees 1 pinned register across the 80-reg consumer loop (avoids C7512 on LAST_W=132).
+  uint32_t bA0 = 0u;
+  if constexpr (B8) {
+    bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+    asm volatile("" : "+r"(bA0));
+  }
+#else
   uint32_t bA0 = 0u, bA1 = 0u;
   if constexpr (B8) {
     bA0 = smBaseV + (uint32_t)(brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
     bA1 = smBaseV + (uint32_t)(brow * 64 + (((2 + bkb) ^ ((brow >> 1) & 3)) << 4));
     asm volatile("" : "+r"(bA0), "+r"(bA1));
   }
+#endif
 #endif
   const int ql = warp * 16 + g;
   half* qp0_32 = reinterpret_cast<half*>(smem + L::Q_OFF + (3 * wg + 0) * Q_B);
@@ -1114,7 +1127,11 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           for (int i = 0; i < 4; ++i) r4[i] = raw[i];
         } else {
 #if LF_TOK_BIAS_HOIST
+#if LF_HOPPER_NO_SERIAL_WAITS
+          ldsm4x(r4, (nb0 == 0 ? bA0 : (bA0 ^ 32u)) + (uint32_t)bs * 4096u);
+#else
           ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + (uint32_t)bs * 4096u);
+#endif
 #else
           ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
 #endif
@@ -1194,14 +1211,44 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
       }
       threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+#if LF_HOPPER_NO_SERIAL_WAITS
+      if constexpr (PAIR_ONLY) {
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
+      }
+#else
       asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
+#endif
       peaks = uNew;
     }
+#if LF_HOPPER_NO_SERIAL_WAITS
+    uint32_t bFoldCur = bFold;
+    if constexpr (!PAIR_ONLY) {
+      const __half2 kLow2 = __float2half2_rn(-2048.f);
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFoldCur) : "r"(asU32(__hmax2(peaks, kLow2))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
+    }
+    const uint32_t b0 = asU32(__low2half2(asH2(bFoldCur))), b1 = asU32(__high2half2(asH2(bFoldCur)));
+#else
     const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+#endif
     auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
       if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
       else                  return ex2_e4m3_pack4(lo, hi, b);
     };
+#if LF_HOPPER_NO_SERIAL_WAITS && !LF_TOKW8_V16
+    // Size p8 to the active K-halves (4 regs for keys<=32, 8 regs for keys>32) so fenceR(p8)
+    // does not pin 4 unused zero regs across wgFence/mmaO56 (avoids ptxas C7512 on LAST_W=132).
+    uint32_t p8[keys > 32 ? 8 : 4];
+    p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
+    if constexpr (keys >= 32) { p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1); }
+    else { p8[2] = 0u; p8[3] = 0u; }
+    if constexpr (keys == 64) {
+      p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+      p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
+    } else if constexpr (keys == 48) {
+      p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
+      p8[6] = 0u; p8[7] = 0u;
+    }
+#else
     uint32_t p8[8];
     p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
     if constexpr (keys >= 32) { p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1); }
@@ -1213,6 +1260,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
+#endif
 #if LF_TOKW8_V16
     // Each k16 uses the original p8 lanes in (low A, low B, high A, high B) order.
     // The high byte of a half is exactly the E5M2 encoding of that byte widened to half.

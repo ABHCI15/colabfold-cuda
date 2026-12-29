@@ -67,6 +67,9 @@ struct Params {
 #ifndef LF_TOUT8_TMA
 #define LF_TOUT8_TMA 1   // (toutW90Fp8K: double-buffered sP at C<=384, sT2 before wait_group, full mprod burst, L2::evict_last on mw)
 #endif
+#ifndef LF_HOPPER_NO_SERIAL_WAITS
+#define LF_HOPPER_NO_SERIAL_WAITS 1
+#endif
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   const float mx = __uint_as_float(__ldg(mxBits));
   return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
@@ -1967,6 +1970,40 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       else       stepFp8<0>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
       ++wTick;
     }
+#if LF_HOPPER_NO_SERIAL_WAITS
+    // For C==320 with LIVE (p.slabs < 5 -> N <= 4 -> N8 <= 2), ks can only be 1 and ks>=2 is impossible:
+    // eliminating the runtime loop and dead wait<2> branch avoids ptxas C7511 serialization at REG:96.
+    if constexpr (LIVE && C == 320) {
+      if (N8 > 1) {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        const uint32_t aK = sA_u + 8192u, wK = sW_u + (uint32_t)(cur * 16384);
+        const bool tailK = LF_TRI_KTAIL && (N & 1);
+        if (tailN) { if (tailK) stepFp8X<1, 2, true>(acc, aK, wK);  else stepFp8X<1, 4, true>(acc, aK, wK); }
+        else       { if (tailK) stepFp8X<1, 2, false>(acc, aK, wK); else stepFp8<1>(acc, aK, wK); }
+        ++wTick;
+      }
+    } else {
+      for (int ks = 1; ks < N8; ++ks) {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        const uint32_t aK = sA_u + (uint32_t)(ks * 8192), wK = sW_u + (uint32_t)(cur * 16384);
+        const bool tailK = LIVE ? LF_TRI_KTAIL && (N & 1) && ks == N8 - 1 : TAIL && ks == NSL8 - 1;
+        if (tailN) { if (tailK) stepFp8X<1, 2, true>(acc, aK, wK);  else stepFp8X<1, 4, true>(acc, aK, wK); }
+        else       { if (tailK) stepFp8X<1, 2, false>(acc, aK, wK); else stepFp8<1>(acc, aK, wK); }
+        const int oldT = wTick - 2, nxtT = oldT + W_RING;
+        if (ks >= 2 && (nxtT / N8) < NBLK) {
+          wgmma_wait<2>();
+          if (tid == 0) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, 16384);
+            ld2Last(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
+          }
+        }
+        ++wTick;
+      }
+    }
+#else
     for (int ks = 1; ks < N8; ++ks) {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
@@ -1985,6 +2022,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       }
       ++wTick;
     }
+#endif
     wgmma_wait<0>();
     if (tid == 0) {
 #pragma unroll
