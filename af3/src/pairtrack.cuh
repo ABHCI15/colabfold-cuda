@@ -1852,8 +1852,8 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
   const int mC = triangleWideContractM(n, np8);
-  if (outgoing) triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
-  else triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
+  if (outgoing) triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true, 0, n);
+  else triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true, 0, n);
   toutw90::zeroPlanes(pb, csC, K, C);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
@@ -1900,10 +1900,10 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   const int mC = triangleWideContractM(n, np8);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preOut + ".", ab8, nullptr, n, np8, false, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb1, true);
+  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb1, true, 0, n);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preIn + ".", ab8, nullptr, n, np8, true, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true);
+  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true, 0, n);
   if (!preTrans.empty() && tri90::triOutDualTrans(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
@@ -2436,12 +2436,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448) {
             if (products < K) {
-#if LF_MOL1_TMA_LIVE >= 3
-              triContractTN(np8, cs8, products, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, true);
-#else
-              fp8GemmTN(np8, np8, np8, alpha, outgoing ? b8 : a8, np8, (long long)cs8,
-                        outgoing ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+              if (triprod8w::tryLaunchBf16(np8, np8, cs8, np8, cs8, np8, n, products, products, alpha,
+                                           outgoing ? a8 : b8, outgoing ? b8 : a8, pb, STREAM)) {
+                CK(cudaGetLastError());
+              } else
 #endif
+              {
+#if LF_MOL1_TMA_LIVE >= 3
+                triContractTN(np8, cs8, products, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, true, 0, n);
+#else
+                fp8GemmTN(np8, np8, np8, alpha, outgoing ? b8 : a8, np8, (long long)cs8,
+                          outgoing ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
+#endif
+              }
               const float* g = W(pre + ".centerNormScale");
               const float* z = W(pre + ".centerNormOffset");
               const half* w = Wh(pre + ".outputProjection");
@@ -2463,11 +2471,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
             triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
-          else if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+          else if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, n);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, n);
 #else
-          if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+          if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, n);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, n);
 #endif
           if (fuseTinG8) {
             f8a::toutTinG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, a8, b8, n, np8);

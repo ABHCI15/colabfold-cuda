@@ -919,6 +919,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
     mx8tri12::warm();           // (prime sm_120a probe & opt-in SMEM attrs outside any capture)
 #endif
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+    triprod8w::warm12();        // (prime sm_120a probe & opt-in SMEM attrs outside any capture)
+#endif
     grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "mol1";   // (Protenix-2 missed its score with it, OpenDDE-v2 has none: LF_GRID80_I8_SM89_ALL)
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
