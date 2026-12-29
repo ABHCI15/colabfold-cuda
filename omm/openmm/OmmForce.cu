@@ -12,6 +12,7 @@
 #include <set>
 #include "../src/nonbonded.cuh"
 #include "../src/bonded.cuh"
+#include "../src/omm_safety.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/Platform.h"
 #include "openmm/KernelImpl.h"
@@ -199,11 +200,12 @@ struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int g
                    const void* constsOf = nullptr;   // (the integrator kernel whose constants omm::IC holds: a context has one set)
                    std::set<const void*> deviceForces;   // (OpenMM forces whose kernels here are omm's, all on the device - a CustomGBForce: OmmGB.cuh - which omm's integrator may take into its graphs)
                    };
-static std::mutex ommSharedMu;
-static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
-static OmmShared& ommSharedOf(const CudaContext& cu) {
-    std::lock_guard<std::mutex> l(ommSharedMu);
-    auto& p = ommShared[&cu]; if (!p) p = std::make_unique<OmmShared>(); return *p;
+static omm::SharedRegistry<OmmShared>& ommSharedReg() {
+    static omm::SharedRegistry<OmmShared> reg;
+    return reg;
+}
+static std::shared_ptr<OmmShared> ommSharedOf(const CudaContext& cu) {
+    return ommSharedReg().acquire(&cu);
 }
 
 // ---- the kernels: omm's on CUDA; elsewhere (Reference, CPU, OpenCL - OpenMM's minimizer moves to Reference when
@@ -283,7 +285,7 @@ private:
     const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3, const std::function<void(cudaStream_t)>* beforeOut = nullptr);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
-    OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
+    std::shared_ptr<OmmShared> shared; OmmLink link; int seenGeneration = -1;
     omm::HostSystem hsMass; double skinRoom = 1e9;   // (setList: the masses setSkins sorts hydrogens by; the skin a periodic box has room for)
     cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // (evaluate: OpenMM's stream, held until the pairs)
     cudaEvent_t waitOut = nullptr;   // (evaluate: what the forces' way out into OpenMM's buffer waits for - its clearing, on OpenMM's stream)
@@ -494,7 +496,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     }
     for (int k = 0; k < 3; k++) box[k] = hs.box[k];
     nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; nb->growOnOverflow = true;
-    shared = &ommSharedOf(cu); link.nb = nb.get(); link.seenReorder = &lastReorderCount; link.sinceSort = &sinceSort;
+    shared = ommSharedOf(cu); link.nb = nb.get(); link.seenReorder = &lastReorderCount; link.sinceSort = &sinceSort;
     if (internalBox) {
         const unsigned init[6] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u};
         if (!bbox) { CK(cudaMalloc(&bbox, 28)); CK(cudaHostAlloc(&ext, 12, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer(&extDev, ext, 0)); CK(cudaMalloc(&extLimit, 12)); }
@@ -591,7 +593,8 @@ void CalcOmmNonbondedKernel::copyParametersIn(ContextImpl& context, const OmmNon
     if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions() && force->method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
     if (!nb || exceptionsChanged) return;   // (not set up yet, or new pairs: the next evaluation builds the engine with them)
     if (multiDevice) cu.getWorkThread().flush();
-    cu.pushAsCurrent(); applyParameters(context, (cudaStream_t)cu.getCurrentStream()); cu.popAsCurrent();
+    ContextSelector selector(cu);
+    applyParameters(context, (cudaStream_t)cu.getCurrentStream());
 }
 
 // an evaluation's kernels, on st (or captured from it): positions in, the list kept (rebuilt, or relisted past the cap
@@ -921,7 +924,7 @@ void OmmNonbondedForce::updateContextsForce(Context& context) const {
     OmmNonbondedForceImpl* impl = (all.size() == 1 ? all : mine)[0]; impl->updateParametersInContext(ci, *this);
     // and into the System's force, where a NonbondedForce's own changes are: Context::reinitialize, a new context and
     // the System's XML start from it (the System's other contexts keep their own values, as OpenMM's do)
-    OmmNonbondedForce& f = const_cast<OmmNonbondedForce&>(impl->getOwner()); std::lock_guard<std::mutex> l(ommSharedMu);
+    OmmNonbondedForce& f = const_cast<OmmNonbondedForce&>(impl->getOwner()); std::lock_guard<std::mutex> l(ommSharedReg().mutex());
     f.q = q; f.sig = sig; f.eps = eps; f.ei = ei; f.ej = ej; f.eqq = eqq; f.esig = esig; f.eeps = eeps;
     if (f.globalNames == globalNames) { f.globalDefaults = globalDefaults; f.particleOffsets = particleOffsets; f.exceptionOffsets = exceptionOffsets; }
 }

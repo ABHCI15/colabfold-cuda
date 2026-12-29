@@ -15,6 +15,7 @@
 // (rxTerms), on a branch of the evaluation's graph beside the pairs.
 #pragma once
 #include "relax.h"
+#include "../src/omm_safety.h"
 #include <cuda_runtime.h>
 #include <cstring>
 
@@ -154,7 +155,9 @@ struct FSpring { int i, j; float d, k; float off[3]; };
 
 __device__ __forceinline__ float termPair(const FPair& P, Pos X, float* f) {
     float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(P.i, P.j, m);
-    const float r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], ir2 = 1.f / r2, ir = sqrtf(ir2), s2 = P.sig * P.sig * ir2, s6 = s2 * s2 * s2;
+    const float r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (r2 == 0.f) return 0.f;
+    const float ir2 = 1.f / r2, ir = sqrtf(ir2), s2 = P.sig * P.sig * ir2, s6 = s2 * s2 * s2;
     const float e = P.sign * (P.qq * ir + P.ep * (s6 * s6 - s6));
     const float g = P.sign * (P.qq * ir + 6.f * P.ep * (2.f * s6 * s6 - s6)) * ir2;
     for (int m = 0; m < 3; m++) { atomicAdd(&f[3 * P.i + m], g * d[m]); atomicAdd(&f[3 * P.j + m], -g * d[m]); }
@@ -162,13 +165,16 @@ __device__ __forceinline__ float termPair(const FPair& P, Pos X, float* f) {
 }
 __device__ __forceinline__ float termBond(const FBond& B, Pos X, float* f) {
     float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(B.i, B.j, m);
-    const float r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), dr = r - B.r0, g = B.k * dr / r;
+    const float r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), dr = r - B.r0;
+    if (r == 0.f) return 0.5f * B.k * dr * dr;
+    const float g = B.k * dr / r;
     for (int m = 0; m < 3; m++) { atomicAdd(&f[3 * B.i + m], -g * d[m]); atomicAdd(&f[3 * B.j + m], g * d[m]); }
     return 0.5f * B.k * dr * dr;
 }
 __device__ __forceinline__ float termAngle(const FAngle& A, Pos X, float* f) {
     float u[3], v[3]; for (int m = 0; m < 3; m++) { u[m] = X.dif(A.i, A.j, m); v[m] = X.dif(A.l, A.j, m); }
     const float ru = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), rv = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (ru == 0.f || rv == 0.f) return 0.f;
     float c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv); c = fmaxf(-1.f, fminf(1.f, c));
     const float dth = acosf(c) - A.th0, s = fmaxf(1e-12f, sqrtf(1.f - c * c)), g = -A.k * dth / s;
     for (int m = 0; m < 3; m++) {
@@ -183,12 +189,15 @@ __device__ __forceinline__ float termTorsion(const FTorsion& T, Pos X, float* f)
     const float nv[3] = {rkj[1] * rkl[2] - rkj[2] * rkl[1], rkj[2] * rkl[0] - rkj[0] * rkl[2], rkj[0] * rkl[1] - rkj[1] * rkl[0]};
     const float m2 = mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2], n2 = nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2];
     const float rkjn = sqrtf(rkj[0] * rkj[0] + rkj[1] * rkj[1] + rkj[2] * rkj[2]);
-    float c = (mv[0] * nv[0] + mv[1] * nv[1] + mv[2] * nv[2]) / sqrtf(m2 * n2); c = fmaxf(-1.f, fminf(1.f, c));
+    const float c = omm::safeTorsionCos(mv[0] * nv[0] + mv[1] * nv[1] + mv[2] * nv[2], m2, n2);
     const float phi = ((rij[0] * nv[0] + rij[1] * nv[1] + rij[2] * nv[2]) < 0 ? -1.f : 1.f) * acosf(c);
     const float dV = -T.k * T.per * sinf(T.per * phi - T.phase);
+    // Keep both roundings of the original projected length.
+    if (rkjn * rkjn == 0.f) return T.k * (1.f + cosf(T.per * phi - T.phase));
     const float p_ = (rij[0] * rkj[0] + rij[1] * rkj[1] + rij[2] * rkj[2]) / (rkjn * rkjn), q_ = (rkl[0] * rkj[0] + rkl[1] * rkj[1] + rkl[2] * rkj[2]) / (rkjn * rkjn);
     for (int q = 0; q < 3; q++) {
-        const float fi = -dV * rkjn / m2 * mv[q], fl = dV * rkjn / n2 * nv[q];
+        const float fi = m2 == 0.f ? 0.f : -dV * rkjn / m2 * mv[q];
+        const float fl = n2 == 0.f ? 0.f :  dV * rkjn / n2 * nv[q];
         atomicAdd(&f[3 * T.i + q], fi); atomicAdd(&f[3 * T.m + q], fl);
         atomicAdd(&f[3 * T.j + q], -fi + p_ * fi - q_ * fl); atomicAdd(&f[3 * T.l + q], -fl - p_ * fi + q_ * fl);
     }
@@ -202,6 +211,8 @@ __device__ __forceinline__ float termSpring(const FSpring& S, Pos X, float* f) {
     }
     float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(S.j, S.i, m);
     const float r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), dr = r - S.d;
+    // The displacement is multiplied in before division in the minimizer.
+    if (r == 0.f) return 0.5f * S.k * dr * dr;
     for (int m = 0; m < 3; m++) { atomicAdd(&f[3 * S.i + m], S.k * dr * d[m] / r); atomicAdd(&f[3 * S.j + m], -S.k * dr * d[m] / r); }
     return 0.5f * S.k * dr * dr;
 }
@@ -321,7 +332,7 @@ struct GpuSystem : GpuEval {
     }
     void setConstraintK(double k) { for (auto& c : hcons) c.k = (float)k; if (!hcons.empty()) copy(cons, hcons.data(), hcons.size() * sizeof(FSpring), cudaMemcpyHostToDevice); }
     const char* mask() const { return nullptr; }   // (every atom moves)
-    void launchPairs() override { rxTiles<<<(ntl + 3) / 4, 128, 0, st>>>(n, ntl, tiles, xf, pos(), box, amber, f, energy); }
+    void launchPairs() override { if (ntl) rxTiles<<<(ntl + 3) / 4, 128, 0, st>>>(n, ntl, tiles, xf, pos(), box, amber, f, energy); }
 };
 
 // Modeller's hydrogen force field (cleanup.h) on the device: 100 / (r / 0.1)^4 between every pair with a mobile atom
