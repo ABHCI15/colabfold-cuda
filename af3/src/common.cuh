@@ -1955,11 +1955,12 @@ inline LF_TLS double SHORT_PAIR_TIMES = 0;
 #define LF_SHORT_PAIR_FAST 8
 #endif
 inline LF_TLS size_t SHORT_PAIR_KEEP = 0;
-// (atoms past protein's ~8 a token: ~67 KB each that no lever gives back. The alignment's 64 channels a row: msaRows)
-inline double shortPairTimesFor(bool qualifies, size_t n, size_t atoms, size_t msaRows) {
+// (atoms past protein's ~8 a token: ~67 KB each that no lever gives back. The alignment's 64 channels a row: msaRows.
+// Templates: their stack holds 2 to 2.5 pairs)
+inline double shortPairTimesFor(bool qualifies, size_t n, size_t atoms, size_t msaRows, bool templates) {
   if (!qualifies || !LF_SHORT_PAIR_FAST || !n) return 18;
   const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
-  return LF_SHORT_PAIR_FAST + (extra + (double)msaRows * n * 64 * 4) / pairBytes;
+  return LF_SHORT_PAIR_FAST + (templates ? 2.5 : 0) + (extra + (double)msaRows * n * 64 * 4) / pairBytes;
 }
 inline bool af3OwnDialect() {
   for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",

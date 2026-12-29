@@ -1012,15 +1012,20 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
     const int pc = (int)M.meta("trunk.embedder.pairChannels");
     // (not with --save-embeddings, whose pair is widened after the trunk, nor a pair loaded from a file)
-    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && pc == 128 &&
+    // (nor an affinity job: its head holds nine f32 pairs of its own - CODEX)
+    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && affinityChain.empty() && pc == 128 &&
                            (m == "openbind0" || m == "boltz2" || m == "rosettafold3" || m == "alphafold3") && pairStays16(tokens, pc, fast, keep16);
     size_t atoms = 0;
     if (qualifies && M.has("batch.predDenseAtomMask")) {
       const float* am = M.f("batch.predDenseAtomMask");
       for (size_t i = 0, e = M.len("batch.predDenseAtomMask"); i < e; ++i) atoms += am[i] != 0.f;
     }
-    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)));
-    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = (size_t)1 << 30;
+    int templates = 0;
+    if (M.has("template.passes"))
+      for (int t = 0; t < (int)M.meta("template.passes"); ++t) templates += M.meta("template." + std::to_string(t) + ".repeat") != 0.;
+    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)), templates > 0);
+    // (beside the 1 GB, the inputs still to be uploaded: the room is measured before some of them are on the card)
+    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = ((size_t)1 << 30) + M.pendingInputBytes();
     SHORT_PAIR_OWN = 0;        // (pairStays16 may have asked by the old multiple, before the keep was set)
   }
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
