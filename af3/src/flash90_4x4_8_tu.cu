@@ -728,13 +728,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     for (int qs = 0; qs < QSLOTS; ++qs) { barInit(qFull + qs, 1); barInit(qEmpty + qs, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
+  // Append ones at the same E4M3 scale as V. Gated wide writers always use 1/16.
+  const uint32_t ones8 = (!GATED && p.heads == 4 && longV8tHalf(p.n)) ? 0x10101010u : 0x18181818u;
   if constexpr (V8T == 2) {
     if (tid < 512) {
 #pragma unroll
       for (int s = 0; s < NST; ++s) {
-        reinterpret_cast<uint32_t*>(smem + s * STG + KV0_OFF + 16384)[tid] = 0x18181818u;
+        reinterpret_cast<uint32_t*>(smem + s * STG + KV0_OFF + 16384)[tid] = ones8;
         if constexpr (IS_P8) {
-          reinterpret_cast<uint32_t*>(smem + s * STG + KV1_OFF + 16384)[tid] = 0x18181818u;
+          reinterpret_cast<uint32_t*>(smem + s * STG + KV1_OFF + 16384)[tid] = ones8;
         }
       }
     }
@@ -743,7 +745,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll
       for (int k = 0; k < 3; ++k) {
         const int w = tid * 3 + k, slot = w >> 7;
-        reinterpret_cast<uint32_t*>(smem + (slot >> 2) * STG + 4 * BIAS_B + K_BLK + (slot & 3) * V_ROW + 2048)[w & 127] = 0x18181818u;
+        reinterpret_cast<uint32_t*>(smem + (slot >> 2) * STG + 4 * BIAS_B + K_BLK + (slot & 3) * V_ROW + 2048)[w & 127] = ones8;
       }
     }
   } else {

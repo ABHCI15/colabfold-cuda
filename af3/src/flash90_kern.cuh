@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <type_traits>
+#include "flash90_vscale.cuh"
 #ifndef LF_TLS
 #define LF_TLS thread_local
 #endif

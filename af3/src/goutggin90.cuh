@@ -442,7 +442,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   if constexpr (HAS_SB) {
     if (tid < 64) {
       constexpr float km = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
-      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
+      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? fl90::v8tVScale(p.n) : p.vs;
       const float2 qs = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + tid);
       const float2 qb = __ldg(reinterpret_cast<const float2*>(p.e8Bi) + tid);
       sQkvSB[tid] = make_float4(qs.x * qm, qs.y * qm, qb.x * qm, qb.y * qm);
@@ -1671,7 +1671,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         for (int nb = 0; nb < 16; ++nb) {
           uint16_t eA, eB;
           if constexpr (QKV_E8) {
-            const float4 sb = loadQkvSB(2, nb, 0.0625f);
+            const float4 sb = loadQkvSB(2, nb, fl90::v8tVScale(p.n));
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(eA) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(eB) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
           } else {
@@ -2382,7 +2382,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)n },
                             { 64, (uint64_t)T * 8192 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
       }
-      const __half2 sc = __float2half2_rn(0.0625f / p.vs);
+      const __half2 sc = __float2half2_rn(fl90::v8tVScale(n) / p.vs);
       p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
       static const bool biasTOn = true;
       if (biasTOn && pack && !p.swap) { fl90::BIAS_T = true; }

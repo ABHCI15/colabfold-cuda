@@ -12,6 +12,7 @@
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
+#include "flash90_vscale.cuh"
 #include "seer_meta.cuh"
 #if !defined(LF_TOUT90_TU)
 #include "gin90.cuh"
@@ -1098,7 +1099,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     }
     if (tid < 64) {
       constexpr float km = (LF_QK_BALANCE && Q8) ? 0.5f : 4.f;
-      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? 0.0625f : p.vs;
+      const float qm = p.q8s, vm = (p.v8t && p.v8tOnly) ? fl90::v8tVScale(p.L) : p.vs;
       const float2 qs = __ldg(reinterpret_cast<const float2*>(p.e8Sc) + tid);
       const float2 qb = __ldg(reinterpret_cast<const float2*>(p.e8Bi) + tid);
       sQkvSB[tid] = make_float4(qs.x * qm, qs.y * qm, qb.x * qm, qb.y * qm);
@@ -2489,7 +2490,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
           p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)L },
                               { 64, (uint64_t)T * 8192 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
         }
-        const __half2 sc = __float2half2_rn(0.0625f / p.vs);
+        const __half2 sc = __float2half2_rn(fl90::v8tVScale(L) / p.vs);
         p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
         p.v8t = true;
         p.v8tOnly = (pv8 >= 5);

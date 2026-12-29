@@ -8,6 +8,7 @@
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
+#include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
 #include <cuda/annotated_ptr>
 #include "gridbias90.cuh"

@@ -1,0 +1,19 @@
+#pragma once
+// 128-channel, four-head Hopper attention. Test extra accumulator range separately
+// for half values (bit 0) and transposed E4M3 values (bit 1). The latter trades
+// one bit of absolute resolution near zero for twice the range in the sum.
+#ifndef LF_FL_LONG_HEADROOM
+#define LF_FL_LONG_HEADROOM 0
+#endif
+
+namespace fl90 {
+__host__ __device__ constexpr bool longPvRoom(int n) {
+  return n > 3072 && n <= 4096;
+}
+__host__ __device__ constexpr bool longV8tHalf(int n) {
+  return (LF_FL_LONG_HEADROOM & 2) && longPvRoom(n);
+}
+__host__ __device__ constexpr float v8tVScale(int n) {
+  return longV8tHalf(n) ? 0.03125f : 0.0625f;
+}
+} // namespace fl90

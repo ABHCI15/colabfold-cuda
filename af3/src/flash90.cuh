@@ -113,7 +113,7 @@ static inline bool approxExpAllowed() {
   return lfmath::allowLegacyApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 #endif
 }
-// Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=4 -> 1/16):
+// Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=5 -> 1/32):
 // shared by V-producers (pvHaccVScale) and flash90::runR() dispatch so producer and consumer cannot drift.
 struct PvHaccPlan {
   int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16
@@ -137,16 +137,17 @@ static inline bool pv8ApproxOn() {
 #ifndef LF_PV_VSCALE_K
 #define LF_PV_VSCALE_K 5
 #endif
-static inline int pvHaccVScaleK(int n = 0) {
+static inline int pvHaccVScaleK(int n = 0, int heads = 4) {
   static const int kEnv = LF_PV_VSCALE_K;
   int k = kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
   if (LF_FL_LONG_VSCALE && k > 0 && n > 2048 && n <= 4096 && pv8ApproxOn()) {
-    k = k < 6 ? 6 : k;
+    const int floorK = ((LF_FL_LONG_HEADROOM & 1) && heads == 4 && longPvRoom(n)) ? 7 : 6;
+    k = k < floorK ? floorK : k;
   }
   return k;
 }
 // Hopper, --fp8 --approx, 2049..4096. Try the full grid independently
-// of the KV format. V8T uses V/16, so its headroom needs its own check.
+// of the KV format. V8T normally uses V/16, so its headroom needs its own check.
 #ifndef LF_FL8_LONG_CHAIN
 #define LF_FL8_LONG_CHAIN 3   // 1 chain only, 2 also pack K8/V16, 3 prefer packed K8/V8T
 #endif
@@ -373,8 +374,8 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_GATED_4X4_LONG
 #define LF_GATED_4X4_LONG 1
 #endif
-  if (LF_GATED_4X4_LONG && n >= 2048 && n <= 4096 && pvHaccVScaleK(std::max(n, 2049)) == 6) return ldexpf(1.f, -6);
-  if (n > 2047 || pvHaccVScaleK(n) != 5) return 1.f;
+  if (LF_GATED_4X4_LONG && n >= 2048 && n <= 4096 && pvHaccVScaleK(std::max(n, 2049), heads) == 6) return ldexpf(1.f, -6);
+  if (n > 2047 || pvHaccVScaleK(n, heads) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
 // 64-wide heads under --fp8 --approx (Chai-1): whether flash90_d64v8_tu.cu's kernel folds them, so that gin256 packs its keys and
