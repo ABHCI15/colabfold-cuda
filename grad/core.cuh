@@ -1260,19 +1260,19 @@ struct Mm128Epi80Params {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void g80Cp16(void* d, const void* s, bool on) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(d);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s), "r"(on ? 16 : 0));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(a), "l"(s), "r"(on ? 16 : 0) : "memory");
 }
-__device__ __forceinline__ void g80CpCommit() { asm volatile("cp.async.commit_group;"); }
-__device__ __forceinline__ void g80CpWait0()  { asm volatile("cp.async.wait_group 0;"); }
+__device__ __forceinline__ void g80CpCommit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void g80CpWait0()  { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
 __device__ __forceinline__ void g80Ld4(uint32_t* r, const uint16_t* p) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void g80LdT2(uint32_t& b0, uint32_t& b1, const uint16_t* p) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-               : "=r"(b0), "=r"(b1) : "r"(a));
+               : "=r"(b0), "=r"(b1) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void g80Mma16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "

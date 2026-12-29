@@ -33,7 +33,7 @@ __device__ __forceinline__ void mma(uint32_t tmemC, uint64_t a, uint64_t b, uint
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
                "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t}\n"
-               :: "r"(tmemC), "l"(a), "l"(b), "r"(idesc), "r"((uint32_t)accumulate));
+               :: "r"(tmemC), "l"(a), "l"(b), "r"(idesc), "r"((uint32_t)accumulate) : "memory");
 #endif
 }
 __device__ __forceinline__ void commit(uint64_t* mbar) {
@@ -84,8 +84,8 @@ __global__ void tileK(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C) 
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // (the generic proxy's stores, seen by the async proxy)
   if (warp == 0) {
     constexpr uint32_t cols = N < 32 ? 32 : N;   // (a power of two, at least 32)
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(tc5::smemAddr(&tmemBase)), "r"(cols));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(tc5::smemAddr(&tmemBase)), "r"(cols) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) tc5::mbarInit(&mbar, 1);
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
@@ -108,7 +108,7 @@ __global__ void tileK(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C) 
     uint32_t r[8];
     const uint32_t addr = tm + ((uint32_t)(warp * 32) << 16) + c0;
     asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]) : "r"(addr));
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]) : "r"(addr) : "memory");
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
     for (int j = 0; j < 8; ++j) C[(warp * 32 + lane) * N + c0 + j] = __uint_as_float(r[j]);
   }
@@ -116,7 +116,7 @@ __global__ void tileK(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C) 
   __syncthreads();
   if (warp == 0) {
     constexpr uint32_t cols = N < 32 ? 32 : N;
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tm), "r"(cols));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tm), "r"(cols) : "memory");
   }
 #endif
 }

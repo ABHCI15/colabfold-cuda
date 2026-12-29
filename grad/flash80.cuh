@@ -63,7 +63,7 @@ inline thread_local Flash80Path FLASH80_LAST_BWD = F80_NONE;
 __device__ __forceinline__ int swz32(int r, int c8) { return r * 32 + ((c8 ^ ((r >> 1) & 3)) << 3); }
 __device__ __forceinline__ int swz64(int r, int c8) { return r * 64 + ((c8 ^ (r & 7)) << 3); }
 __device__ __forceinline__ int swz128(int r, int c8) { return r * 128 + ((c8 ^ (r & 7)) << 3); }
-__device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;"); }
+__device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
 
 template <int ROWS>
 __device__ __forceinline__ void loadH32Swz(uint16_t* dst, const HSrc& s, int b, int h, int n0) {
@@ -347,7 +347,7 @@ bwdBf80WarpRowK2_BC128(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc o
   auto ldRowOff = [&](int r, int idx) -> size_t {
     uint64_t v;
     const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(RgPtrs + r * 8 + idx));
-    asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(addr));
+    asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(addr) : "memory");
     return (size_t)v;
   };
 
@@ -579,7 +579,7 @@ bwdBf80WarpRowK2_BC128(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc o
         const int kr = s * 16 + (lane & 15);
         const unsigned bkAddr = static_cast<unsigned>(__cvta_generic_to_shared(Kr + swz32(kr, n_w)));
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                     : "=r"(bk[0]), "=r"(bk[1]) : "r"(bkAddr));
+                     : "=r"(bk[0]), "=r"(bk[1]) : "r"(bkAddr) : "memory");
         mma16(dqa, A, bk[0], bk[1]);
       }
       if (vr) {
@@ -867,7 +867,7 @@ bwdBf80SingleK_BC128(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc os_
       const int kr = s * 16 + (lane & 15);
       const unsigned bkAddr = static_cast<unsigned>(__cvta_generic_to_shared(Kb + swz32(kr, n_w)));
       asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                   : "=r"(bk[0]), "=r"(bk[1]) : "r"(bkAddr));
+                   : "=r"(bk[0]), "=r"(bk[1]) : "r"(bkAddr) : "memory");
       mma16(dqa, A, bk[0], bk[1]);
     }
 #pragma unroll
