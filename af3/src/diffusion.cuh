@@ -18,7 +18,7 @@
 #include "diff_qkv_mc_i8.h"
 #endif
 #ifndef LF_CHAI_DIFF_SM12
-#define LF_CHAI_DIFF_SM12 0
+#define LF_CHAI_DIFF_SM12 1
 #endif
 // Precompute Chai-1's two raw conditioning products independently of the
 // SM12 attention and fork changes. The sampler supplies the levels it calls.

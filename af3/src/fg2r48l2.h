@@ -22,7 +22,7 @@
 #define LF_DIFF_BIAS_E8_SM89 0
 #endif
 #ifndef LF_CHAI_DIFF_SM12
-#define LF_CHAI_DIFF_SM12 0
+#define LF_CHAI_DIFF_SM12 1
 #endif
 #if LF_FG2R48_L2_SM12
 #include <cstddef>

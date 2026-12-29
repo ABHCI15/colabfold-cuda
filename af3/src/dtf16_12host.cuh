@@ -4,7 +4,7 @@
 #pragma once
 #include "dtf16_12.h"
 #ifndef LF_CHAI_DIFF_SM12
-#define LF_CHAI_DIFF_SM12 0
+#define LF_CHAI_DIFF_SM12 1
 #endif
 #ifndef LF_DT_F16_SM12_MIN_SMS
 #define LF_DT_F16_SM12_MIN_SMS 150  // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
