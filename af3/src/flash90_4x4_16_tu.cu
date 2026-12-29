@@ -3,6 +3,11 @@
 #include "flash90_4x4_common.cuh"
 #include "trim16_mode.h"
 
+// 16-bit sparse attention: 1 reads an item's key-tile mask before the wait for its query slot, 2 also sends its first key tile
+#ifndef LF_FL16_SEER_EARLY
+#define LF_FL16_SEER_EARLY 0
+#endif
+
 namespace fl90 {
 
 #ifndef LF_E8_UNPACK_MOV
@@ -383,10 +388,18 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t qB = qb ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
         const uint32_t qDst = su(smem) + O_Q + (qb ? (uint32_t)(Q_TILE / 2) : 0u);
         for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
+          // (the mask read from memory before the wait for the free query slot, its count stored after it: WARP)
+          uint64_t spRem = 0ull;
+          if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
+            spRem = getItemMask(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
+          }
           if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
           if constexpr (SPARSE) {
-            uint64_t spRem = getItemMask(q0, row0, h, isTrip, isPair);
-            if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
+            if constexpr (LF_FL16_SEER_EARLY == 0) {
+              spRem = getItemMask(q0, row0, h, isTrip, isPair);
+              if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
+            }
             *reinterpret_cast<volatile uint32_t*>(spMeta) = (uint32_t)__popcll(spRem);
             __threadfence_block();
           }
@@ -448,12 +461,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         const int tStart = (!SPARSE && k > 0 && st.kvFirst) ? 1 : 0;
         for (int t = 0; t < tStart; ++t) issueKV(t);
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        // (as above; at 2 the item's first key tile also goes out before the wait, as in the dense form)
         uint64_t spRem = 0ull;
-        if constexpr (SPARSE) {
+        uint32_t spCount = 0;
+        if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
-          *reinterpret_cast<volatile uint32_t*>(spMeta) = (uint32_t)__popcll(spRem);
+          spCount = (uint32_t)__popcll(spRem);
+          if constexpr (LF_FL16_SEER_EARLY >= 2) {
+            if (k > 0 && st.kvFirst) { const int t = __ffsll((long long)spRem) - 1; spRem &= spRem - 1ull; issueKV(t); }
+          }
+        }
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        if constexpr (SPARSE) {
+          if constexpr (LF_FL16_SEER_EARLY == 0) {
+            spRem = getItemMask(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
+            spCount = (uint32_t)__popcll(spRem);
+          }
+          *reinterpret_cast<volatile uint32_t*>(spMeta) = spCount;
           __threadfence_block();
         }
         const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
