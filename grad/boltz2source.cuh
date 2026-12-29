@@ -289,7 +289,7 @@ __global__ void sourceScatterPackedK(const SourceRun* __restrict__ runs, const S
 #ifndef GRAD_F64
     // A redirected or thawed port can have different alignment from R.pg.
     if ((S.flags & SR_VEC4) && (S.flags & SR_UNIQ_A) && !ctx.paramG &&
-        (((uintptr_t)(pg + S.e0) & 15u) == 0)) {
+        (((uintptr_t)(pg + S.e0) | (uintptr_t)(ctx.mg + R.a0 + S.e0)) & 15u) == 0) {
       const float4* src = reinterpret_cast<const float4*>(pg + S.e0);
       float4* dst = reinterpret_cast<float4*>(ctx.mg + R.a0 + S.e0);
       const float kv = R.k;
@@ -469,6 +469,21 @@ struct Boltz2Source {
   SourceSlice *dGatherSlices = nullptr, *dScatterSlices = nullptr;
   SourcePackBlock *dGatherBlocks = nullptr, *dScatterBlocks = nullptr;
   unsigned nGatherBlocks = 0, nScatterBlocks = 0;
+
+  Boltz2Source() = default;
+  Boltz2Source(const Boltz2Source&) = delete;
+  Boltz2Source& operator=(const Boltz2Source&) = delete;
+  ~Boltz2Source() {
+    // Only the slabs and schedule are owned. Individual parameters can be redirected.
+    auto freeDev = [](void* p) { if (p) (void)cudaFree(p); };
+    freeDev(paramTable.data); freeDev(portTable.data);
+    freeDev(dParamOff); freeDev(dParamN);
+    freeDev(dChunkParam); freeDev(dChunkFxOff); freeDev(dSharedChunks);
+    freeDev(dTransTiles);
+    freeDev(dGatherSlices); freeDev(dScatterSlices);
+    freeDev(dGatherBlocks); freeDev(dScatterBlocks);
+    freeDev(runs); freeDev(w); freeDev(g);
+  }
 
   static void skipWs(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r') ++p; }
   static std::string nextTok(const char*& p) {

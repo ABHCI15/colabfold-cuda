@@ -480,11 +480,19 @@ __global__ void tmplPointAttnBwdK(const real* q, const real* k, const real* v, c
       a += dout[p * W + h * D + d] * v[at];
       dv[at] = wr[s] * dout[p * W + h * D + d];
     }
-    dl[s] = a; sw += wr[s] * a;
+    if (s < 8) dl[s] = a;
+    sw += wr[s] * a;
   }
   for (int d = 0; d < D; ++d) dq[p * W + h * D + d] = 0;
   for (int s = 0; s < T; ++s) {
-    real g = wr[s] * (dl[s] - sw);
+    // A short cache covers the usual case. Recompute only the overflow templates.
+    real a = 0;
+    if (s < 8) a = dl[s];
+    else for (int d = 0; d < D; ++d) {
+      const size_t at = ((size_t)s * pairs + p) * W + h * D + d;
+      a += dout[p * W + h * D + d] * v[at];
+    }
+    real g = wr[s] * (a - sw);
     for (int d = 0; d < D; ++d) {
       size_t at = ((size_t)s * pairs + p) * W + h * D + d;
       dq[p * W + h * D + d] += g * k[at];
@@ -708,23 +716,35 @@ __global__ void tmplPointAttnBwdWarpBfK(const bf* __restrict__ q, const bf* __re
     for (int o2 = 16; o2 > 0; o2 >>= 1) a += __shfl_xor_sync(~0u, a, o2);
     sw += ws * a;
   }
-  for (int d = lane; d < D; d += 32) dq[base + d] = __float2bfloat16(0.f);
-  for (int s = 0; s < T; ++s) {
-    const size_t sb = (s * pairs + p) * 2 * W + (size_t)h * D;
-    float a = 0.f;
-    for (int d = lane; d < D; d += 32) a += __bfloat162float(dout[base + d]) * __bfloat162float(kv[sb + W + d]);
-    for (int o2 = 16; o2 > 0; o2 >>= 1) a += __shfl_xor_sync(~0u, a, o2);
-    const float g = wr[s] * (a - sw);
-    for (int d = lane; d < D; d += 32) {
-      dq[base + d] = __float2bfloat16(__bfloat162float(dq[base + d]) + g * __bfloat162float(kv[sb + d]));
-      dkv[sb + d] = __float2bfloat16(g * __bfloat162float(q[base + d]));
+  // Accumulate dq in FP32 registers (128-wide chunks = 4 regs/lane; single pass for D <= 128) and narrow once to BF16.
+  for (int d0 = 0; d0 < D; d0 += 128) {
+    float dqf[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int s = 0; s < T; ++s) {
+      const size_t sb = (s * pairs + p) * 2 * W + (size_t)h * D;
+      float a = 0.f;
+      for (int d = lane; d < D; d += 32) a += __bfloat162float(dout[base + d]) * __bfloat162float(kv[sb + W + d]);
+      for (int o2 = 16; o2 > 0; o2 >>= 1) a += __shfl_xor_sync(~0u, a, o2);
+      const float g = wr[s] * (a - sw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int d = d0 + lane + i * 32;
+        if (d < D) {
+          dqf[i] += g * __bfloat162float(kv[sb + d]);
+          dkv[sb + d] = __float2bfloat16(g * __bfloat162float(q[base + d]));
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = d0 + lane + i * 32;
+      if (d < D) dq[base + d] = __float2bfloat16(dqf[i]);
     }
   }
 }
 inline bool templatesBfOk(const Templates& m, int T, int L) {
-  if (!BF16 || T <= 0 || L <= 0 || (L % 2 != 0) || m.Cz % 8 != 0) return false;
+  if (!BF16 || T <= 0 || L <= 0 || (L % 2 != 0) || m.C <= 0 || m.Cz <= 0 || m.Cz % 8 != 0) return false;
   if (!m.blocks.empty() && !pairBlockBfOk(m.blocks[0].Cz, m.blocks[0].H, L)) return false;
-  if (!m.multimer && (m.H * m.D) % 8 != 0) return false;
+  if (!m.multimer && (m.H <= 0 || m.D <= 0 || (m.H * m.D) % 8 != 0)) return false;
   return m.C % 32 == 0 && (m.C <= 256 || m.C == 320 || m.C == 384 || m.C == 448);
 }
 inline TemplatesSave templatesForwardBf(Templates& m, const std::vector<const real*>& F, const real* pair,

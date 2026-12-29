@@ -680,7 +680,13 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
         (uintptr_t)(gs + I2) % 8 == 0)
       gateResid4K<<<blocks(rows * m.C / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(rs.in),
           reinterpret_cast<const uint2*>(po), gs + I2, rs.keep, L, L, m.C, GS, rs.perRow, rs.rate);
-    else {
+    else if (rs.in == out) {
+      // The two-pass fallback must preserve the residual until the add.
+      Scratch scratch;
+      real* u = ARENA.get(rows * m.C);
+      gateOutLdBfK<<<blocks(rows * m.C), 256, 0, STREAM>>>(u, po, gs + I2, rows, m.C, GS);
+      residAdd(out, rs, u, L, L, m.C);
+    } else {
 #if LF_GRAD_GEMM80
       if (m.C % 8 == 0 && GS % 8 == 0 && !(((uintptr_t)out | (uintptr_t)po | (uintptr_t)(gs + I2)) & 15))
         gateOutLdBf8K<<<blocks(rows * (size_t)(m.C / 8)), 256, 0, STREAM>>>(

@@ -410,6 +410,8 @@ int main(int argc, char** argv) {
   checkTemplatesArm(false, 32, 5, 1, 8, "AF2 Monomer Templates general warp path (L 32, T 5, nb 1, attD 8)");
   checkTemplatesArm(true, 17, 2, 1, 16, "AF2 Multimer Templates odd-L fallback + BF16 Rows (L 17, T 2, nb 1)");
   checkTemplatesArm(false, 17, 2, 1, 16, "AF2 Monomer Templates odd-L in-place fallback (L 17, T 2, nb 1)");
+  checkTemplatesArm(false, 17, 10, 1, 16, "AF2 Monomer Templates odd-L in-place fallback, T > 8");
+  checkTemplatesArm(false, 16, 10, 1, 136, "AF2 Monomer Templates warp dQ tail, D > 128 and T > 8");
   printf("%s\n", fails ? "FAIL" : "PASS");
   return fails ? 1 : 0;
 }

@@ -11,6 +11,7 @@
 //     fused and countClamp)
 #pragma once
 #include <algorithm>
+#include <map>
 #include "af3.cuh"
 
 namespace grad {
@@ -1198,11 +1199,11 @@ inline void qopmBackward(QOpm& o, const QOpmSave& s, const real* dpair, real* dm
 // ---------------------------------------------------------------- pair-only Pairformer block (Cz=256 TriMul + transition)
 #ifndef GRAD_F64
 inline bool canTriProj256() {
-  static thread_local int owner = -1;
-  static thread_local bool ok = false;
+  static thread_local std::map<int, bool> cache;
   int dev;
   GK(cudaGetDevice(&dev));
-  if (owner == dev) return ok;
+  const auto it = cache.find(dev);
+  if (it != cache.end()) return it->second;
   cudaStreamCaptureStatus cap;
   GK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return false;
@@ -1210,11 +1211,11 @@ inline bool canTriProj256() {
   GK(cudaDeviceGetAttribute(&maxSm, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   const int need = (int)triProjSmem<256, 64>();
   cudaFuncAttributes attr{};
-  ok = maxSm >= need &&
+  const bool ok = maxSm >= need &&
        cudaFuncGetAttributes(&attr, triProjK<256, 64>) == cudaSuccess && attr.ptxVersion >= 80 &&
        cudaFuncSetAttribute(triProjK<256, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, need) == cudaSuccess;
   if (maxSm >= need && !ok) (void)cudaGetLastError();
-  owner = dev;
+  cache.emplace(dev, ok);
   return ok;
 }
 __global__ void gateResidAddBfK(float* out, const float* pair, const bf* po, const bf* og, size_t rows, int C, int GS) {
@@ -1338,15 +1339,16 @@ inline TriMulSave msapTriMulForwardBf(const TriMul& m, const float* pair, const 
 }
 #endif
 
-inline bool msapPairBlockFastFits(const af3::Pairformer& b) {
-  return !b.parallel && !b.hasGrid && !b.hasSingle && b.dropRate == 0.f;
+inline bool msapPairBlockFastFits(const af3::Pairformer& b, size_t nn) {
+  return !b.parallel && !b.hasGrid && !b.hasSingle && b.dropRate == 0.f &&
+         af3::gtChunkRows(b.pairTrans, nn) == nn;
 }
 inline af3::PairformerSave msapPairBlockForward(af3::Pairformer& b, const real* p1, const real* pairMask,
                                                 const real* maskT, real* pairOut, int L, bool save) {
-  if (!msapPairBlockFastFits(b))
+  const size_t nn = (size_t)L * L;
+  if (!msapPairBlockFastFits(b, nn))
     return af3::pairformerForward(b, {}, p1, nullptr, pairMask, maskT, nullptr, nullptr, pairOut, nullptr, L);
   const int Cz = b.triOut.C;
-  const size_t nn = (size_t)L * L;
   b.triOut.divideByLength = b.triIn.divideByLength = false;
   af3::PairformerSave s{}; s.n = L; s.pair0 = p1;
 #ifndef GRAD_F64
@@ -1376,12 +1378,12 @@ inline af3::PairformerSave msapPairBlockForward(af3::Pairformer& b, const real* 
 }
 inline void msapPairBlockBackward(af3::Pairformer& b, const af3::PairformerSave& s, const real* pairMask,
                                   const real* maskT, const real* dpairOut, real* dpair) {
-  if (!msapPairBlockFastFits(b)) {
+  const int n = s.n, Cz = b.triOut.C;
+  const size_t nn = (size_t)n * n;
+  if (!msapPairBlockFastFits(b, nn)) {
     af3::pairformerBackward(b, {}, s, pairMask, maskT, nullptr, dpairOut, nullptr, dpair, nullptr, nullptr);
     return;
   }
-  const int n = s.n, Cz = b.triOut.C;
-  const size_t nn = (size_t)n * n;
 #ifndef GRAD_F64
   // lnBackward into a BF16 running gradient only supports the register
   // widths in ops.cuh. Other widths can consume BF16 saves with FP32 dx.
@@ -1423,7 +1425,7 @@ inline LayerSave layerForward(Layer& l, const real* m, const real* pair, const r
     msapPwaForward(l.pwa, m, msaMask, pair, mOut, S, L, false, s.pwaBf);
     msapGtForward(l.trans, mOut, mOut, R, 1, false);
     real* p1 = pairOut;
-    if (!msapPairBlockFastFits(l.pairBlock)) p1 = af3::cloneR(pair, P * Cz);
+    if (!msapPairBlockFastFits(l.pairBlock, P)) p1 = af3::cloneR(pair, P * Cz);
     else if (pairOut != pair) GK(cudaMemcpyAsync(pairOut, pair, P * Cz * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     qopmForward(l.opm, mOut, p1, S, L, false);
     msapPairBlockForward(l.pairBlock, p1, pairMask, maskT, pairOut, L, false);
@@ -1431,7 +1433,7 @@ inline LayerSave layerForward(Layer& l, const real* m, const real* pair, const r
   }
 #ifndef GRAD_F64
   if (BF16 && msapPwaFastFits(l.pwa) && af3::gtChunkRows(l.trans, R) == R &&
-      af3::gtChunkRows(l.pairBlock.pairTrans, P) == P && msapPairBlockFastFits(l.pairBlock)) {
+      msapPairBlockFastFits(l.pairBlock, P)) {
     if (mOut != m) GK(cudaMemcpyAsync(mOut, m, R * Cm * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     s.pwa = msapPwaForward(l.pwa, mOut, msaMask, pair, mOut, S, L, true, s.pwaBf);
     s.tr = msapGtForward(l.trans, mOut, mOut, R, 1, true);
