@@ -891,7 +891,7 @@ struct Pwa {
   bool chaiMask = false;
   bool noKeyMask = false;          // ESMFold2's MSA encoder and MSA Pairformer: no mask on the weights at all
 };
-struct PwaSave { LnSave ln, lp; real *xn, *pn, *w, *vh, *oh, *g, *km; int S, n; };
+struct PwaSave { LnSave ln, lp; real *xn, *pn, *w, *vh, *oh, *g, *km; int S, n; bool bf = false; void* W = nullptr; };   // (bf: xn, pn, w, vh, oh=og, g and W [Cm, 2 HD] in bf16)
 __global__ void fillK(real* x, real v, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) x[t] = v;
@@ -939,9 +939,298 @@ __global__ void pwaHeadsK(const real* x, real* y, int S, int n, int H, int D, bo
   size_t q = (((size_t)h * n + j) * S + s) * D + d;
   if (back) y[t] = x[q]; else y[q] = x[t];
 }
+#ifndef GRAD_F64
+// BF16: softmax in float -> wb [H, n, n] in bf16, warps ordered (i, h) so flat[i, :, :] shares L1
+__global__ void pwaWeightsBfK(const float* __restrict__ flat, const float* __restrict__ km, bf* __restrict__ wb,
+                              int n, int H, bool useSh) {
+  extern __shared__ float pwaSh[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + warp;
+  if (row >= (size_t)n * H) return;
+  const int i = (int)(row / H), h = (int)(row % H);
+  const float* fr = flat + (size_t)i * n * H + h;
+  bf* wr = wb + ((size_t)h * n + i) * n;
+  float* sr = useSh ? pwaSh + warp * n : nullptr;
+  float mx = -INFINITY;
+  for (int j = lane; j < n; j += 32) {
+    const float v = fr[(size_t)j * H] + (km ? 1e9f * (km[j] - 1.f) : 0.f);
+    if (sr) sr[j] = v;
+    mx = fmaxf(mx, v);
+  }
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  float sum = 0.f;
+  for (int j = lane; j < n; j += 32) {
+    const float v = sr ? sr[j] : fr[(size_t)j * H] + (km ? 1e9f * (km[j] - 1.f) : 0.f);
+    const float e = expf(v - mx);
+    if (sr) sr[j] = e;
+    sum += e;
+  }
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  const float inv = 1.f / sum;
+  for (int j = lane; j < n; j += 32) {
+    const float e = sr ? sr[j] : expf(fr[(size_t)j * H] + (km ? 1e9f * (km[j] - 1.f) : 0.f) - mx);
+    wr[j] = __float2bfloat16(e * inv);
+  }
+}
+// dw [H, n, n] (float), wb [H, n, n] (bf16, re-normalised per row) -> dflat [(i j), h] in bf16
+__global__ void pwaWeightsBwdBfK(const float* __restrict__ dw, const bf* __restrict__ wb, bf* __restrict__ dflat,
+                                 int n, int H) {
+  const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= (size_t)n * H) return;
+  const int i = (int)(row / H), h = (int)(row % H);
+  const float* d = dw + ((size_t)h * n + i) * n;
+  const bf* p = wb + ((size_t)h * n + i) * n;
+  float s = 0.f, sp = 0.f;
+  for (int j = lane; j < n; j += 32) { const float pj = __bfloat162float(p[j]); s += d[j] * pj; sp += pj; }
+  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); sp += __shfl_xor_sync(~0u, sp, o); }
+  const float inv = sp > 0.f ? 1.f / sp : 0.f;
+  s *= inv;
+  bf* df = dflat + (size_t)i * n * H + h;
+  for (int j = lane; j < n; j += 32) df[(size_t)j * H] = __float2bfloat16(__bfloat162float(p[j]) * inv * (d[j] - s));
+}
+// vg [S n, 2 H D] -> vh [H, n, S D] (row-masked when msaMask is set) and g = sigmoid(gate) [S n, H D]
+__global__ void pwaPrepBf8K(const uint4* __restrict__ vg, const float* __restrict__ bv, const float* __restrict__ bg,
+                            const float* __restrict__ msaMask, uint4* __restrict__ vh, uint4* __restrict__ g,
+                            int S, int n, int H, int D8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD8 = (size_t)H * D8;
+  if (t >= (size_t)S * n * HD8) return;
+  const int d8 = (int)(t % D8); size_t r = t / D8;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c8 = (size_t)h * D8 + d8, q = (((size_t)h * n + j) * S + s) * D8 + d8;
+  if (!bv && !msaMask) vh[q] = vg[row * 2 * HD8 + c8];
+  else {
+    float v[8]; bf8(vg[row * 2 * HD8 + c8], v);
+    const float m = msaMask ? msaMask[row] : 1.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = (v[k] + (bv ? bv[c8 * 8 + k] : 0.f)) * m;
+    vh[q] = bf8(v);
+  }
+  float gv[8]; bf8(vg[row * 2 * HD8 + HD8 + c8], gv);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) gv[k] = 1.f / (1.f + expf(-(gv[k] + (bg ? bg[c8 * 8 + k] : 0.f))));
+  g[t] = bf8(gv);
+}
+__global__ void pwaPrepBfK(const bf* __restrict__ vg, const float* __restrict__ bv, const float* __restrict__ bg,
+                           const float* __restrict__ msaMask, bf* __restrict__ vh, bf* __restrict__ g,
+                           int S, int n, int H, int D) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD = (size_t)H * D;
+  if (t >= (size_t)S * n * HD) return;
+  const int d = (int)(t % D); size_t r = t / D;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c = (size_t)h * D + d;
+  const float v = (__bfloat162float(vg[row * 2 * HD + c]) + (bv ? bv[c] : 0.f)) * (msaMask ? msaMask[row] : 1.f);
+  const float gv = __bfloat162float(vg[row * 2 * HD + HD + c]) + (bg ? bg[c] : 0.f);
+  vh[(((size_t)h * n + j) * S + s) * D + d] = __float2bfloat16(v);
+  g[t] = __float2bfloat16(1.f / (1.f + expf(-gv)));
+}
+// oh [H, n, S D], g [S n, H D] -> og [S n, H D]
+__global__ void pwaOutGateBf8K(const uint4* __restrict__ oh, const uint4* __restrict__ g, uint4* __restrict__ og,
+                               int S, int n, int H, int D8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)S * n * H * D8) return;
+  const int d8 = (int)(t % D8); size_t r = t / D8;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  float o[8], gv[8];
+  bf8(oh[(((size_t)h * n + j) * S + s) * D8 + d8], o);
+  bf8(g[t], gv);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) o[k] *= gv[k];
+  og[t] = bf8(o);
+}
+__global__ void pwaOutGateBfK(const bf* __restrict__ oh, const bf* __restrict__ g, bf* __restrict__ og,
+                              int S, int n, int H, int D) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)S * n * H * D) return;
+  const int d = (int)(t % D); size_t r = t / D;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  og[t] = __float2bfloat16(__bfloat162float(oh[(((size_t)h * n + j) * S + s) * D + d]) * __bfloat162float(g[t]));
+}
+// dog, og, g [S n, H D] -> doh [H, n, S D] and dgate_pre = dog og (1 - g) into dvg[:, H D : 2 H D]
+__global__ void pwaGateBwdBf8K(const uint4* __restrict__ dog, const uint4* __restrict__ og, const uint4* __restrict__ g,
+                               uint4* __restrict__ doh, uint4* __restrict__ dvg, int S, int n, int H, int D8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD8 = (size_t)H * D8;
+  if (t >= (size_t)S * n * HD8) return;
+  const int d8 = (int)(t % D8); size_t r = t / D8;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c8 = (size_t)h * D8 + d8;
+  float dy[8], ov[8], sg[8], da[8], dg[8];
+  bf8(dog[t], dy); bf8(og[t], ov); bf8(g[t], sg);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    da[k] = dy[k] * sg[k];
+    dg[k] = dy[k] * ov[k] * (1.f - sg[k]);
+  }
+  doh[(((size_t)h * n + j) * S + s) * D8 + d8] = bf8(da);
+  dvg[row * 2 * HD8 + HD8 + c8] = bf8(dg);
+}
+__global__ void pwaGateBwdBfK(const bf* __restrict__ dog, const bf* __restrict__ og, const bf* __restrict__ g,
+                              bf* __restrict__ doh, bf* __restrict__ dvg, int S, int n, int H, int D) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD = (size_t)H * D;
+  if (t >= (size_t)S * n * HD) return;
+  const int d = (int)(t % D); size_t r = t / D;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c = (size_t)h * D + d;
+  const float dy = __bfloat162float(dog[t]), ov = __bfloat162float(og[t]), sg = __bfloat162float(g[t]);
+  doh[(((size_t)h * n + j) * S + s) * D + d] = __float2bfloat16(dy * sg);
+  dvg[row * 2 * HD + HD + c] = __float2bfloat16(dy * ov * (1.f - sg));
+}
+// dvh [H, n, S D] -> dv (row-masked when msaMask is set) into dvg[:, 0 : H D]
+__global__ void pwaValBwdBf8K(const uint4* __restrict__ dvh, const float* __restrict__ msaMask, uint4* __restrict__ dvg,
+                              int S, int n, int H, int D8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD8 = (size_t)H * D8;
+  if (t >= (size_t)S * n * HD8) return;
+  const int d8 = (int)(t % D8); size_t r = t / D8;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c8 = (size_t)h * D8 + d8;
+  const uint4 u = dvh[(((size_t)h * n + j) * S + s) * D8 + d8];
+  if (!msaMask) { dvg[row * 2 * HD8 + c8] = u; return; }
+  float v[8]; bf8(u, v);
+  const float m = msaMask[row];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) v[k] *= m;
+  dvg[row * 2 * HD8 + c8] = bf8(v);
+}
+__global__ void pwaValBwdBfK(const bf* __restrict__ dvh, const float* __restrict__ msaMask, bf* __restrict__ dvg,
+                             int S, int n, int H, int D) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, HD = (size_t)H * D;
+  if (t >= (size_t)S * n * HD) return;
+  const int d = (int)(t % D); size_t r = t / D;
+  const int h = (int)(r % H); r /= H;
+  const int j = (int)(r % n), s = (int)(r / n);
+  const size_t row = (size_t)s * n + j, c = (size_t)h * D + d;
+  const bf u = dvh[(((size_t)h * n + j) * S + s) * D + d];
+  dvg[row * 2 * HD + c] = msaMask ? __float2bfloat16(__bfloat162float(u) * msaMask[row]) : u;
+}
+// BF16: normalised MSA and pair in bf16, v and gate packed as one [Cm, 2 HD] bf16 GEMM, all three [n, S D, n]
+// contractions on bf16 tensor cores
+inline PwaSave pwaForwardBf(const Pwa& a, const real* msa, const real* msaMask, const real* seqMask, const real* pair,
+                            real* msaOut, int S, int n) {
+  const size_t rows = (size_t)S * n, nn = (size_t)n * n;
+  const int HD = a.H * a.D, SD = S * a.D;
+  PwaSave s{}; s.S = S; s.n = n; s.bf = true;
+  bf* xn = bfGet(rows * a.Cm);
+  s.ln = lnForward(a.ln, msa, xn, rows);
+  bf* pn = bfGet(nn * a.Cz);
+  s.lp = lnForward(a.pn, pair, pn, nn);
+  bf* wb = bfGet((size_t)a.H * nn);
+  {
+    Scratch scratch;
+    const real* km = nullptr;
+    if (!a.noKeyMask) {
+      if (a.chaiMask) km = seqMask;
+      else { real* cov = ARENA.get(n); coverageK<<<blocks(n), 256, 0, STREAM>>>(msaMask, cov, S, n); km = cov; }
+    }
+    real* flat = ARENA.get(nn * a.H);
+    linearFwdBf(a.logits, pn, flat, nn);
+    const bool sh = n <= 1024;
+    pwaWeightsBfK<<<blocks((size_t)n * a.H, 8), 256, sh ? (size_t)8 * n * sizeof(float) : 0, STREAM>>>(flat, km, wb, n, a.H, sh);
+  }
+  const Linear* roles[2] = {&a.v, &a.gate};
+  bf* W = bfGet((size_t)a.Cm * 2 * HD);
+  packLinK<<<blocks((size_t)a.Cm * 2 * HD), 256, 0, STREAM>>>(pack4(roles, 2), W, nullptr, a.Cm, false);
+  bf *vh = bfGet(rows * HD), *g = bfGet(rows * HD), *og = bfGet(rows * HD);
+  {
+    Scratch scratch;
+    bf* vg = bfGet(rows * 2 * HD);
+    mmBf(xn, W, vg, (int)rows, a.Cm, 2 * HD);
+    const float *bv = a.v.hasBias ? a.v.b.w : nullptr, *bg = a.gate.hasBias ? a.gate.b.w : nullptr,
+                *mm = a.chaiMask ? msaMask : nullptr;
+    if (a.D % 8 == 0)
+      pwaPrepBf8K<<<blocks(rows * HD / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(vg), bv, bg, mm,
+          reinterpret_cast<uint4*>(vh), reinterpret_cast<uint4*>(g), S, n, a.H, a.D / 8);
+    else pwaPrepBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(vg, bv, bg, mm, vh, g, S, n, a.H, a.D);
+    bf* oh = vg;
+    bmmBf(false, false, n, SD, n, wb, (long long)nn, vh, (long long)n * SD, oh, (long long)n * SD, a.H);
+    if (a.D % 8 == 0)
+      pwaOutGateBf8K<<<blocks(rows * HD / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(oh),
+          reinterpret_cast<const uint4*>(g), reinterpret_cast<uint4*>(og), S, n, a.H, a.D / 8);
+    else pwaOutGateBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(oh, g, og, S, n, a.H, a.D);
+  }
+  linearFwdBf(a.out, og, msaOut, rows, 1.f);
+  s.xn = reinterpret_cast<real*>(xn); s.pn = reinterpret_cast<real*>(pn); s.w = reinterpret_cast<real*>(wb);
+  s.vh = reinterpret_cast<real*>(vh); s.oh = reinterpret_cast<real*>(og); s.g = reinterpret_cast<real*>(g);
+  s.W = W;
+  return s;
+}
+template <class MD, class PD>
+inline void pwaBackwardBf(Pwa& a, const PwaSave& s, const real* msaMask, const MD* dout, MD* dmsa, PD* dpair) {
+  Scratch scratch;
+  const int S = s.S, n = s.n, HD = a.H * a.D, SD = S * a.D;
+  const size_t rows = (size_t)S * n, nn = (size_t)n * n;
+  const bf *xn = reinterpret_cast<const bf*>(s.xn), *pn = reinterpret_cast<const bf*>(s.pn),
+           *wb = reinterpret_cast<const bf*>(s.w), *vh = reinterpret_cast<const bf*>(s.vh),
+           *og = reinterpret_cast<const bf*>(s.oh), *g = reinterpret_cast<const bf*>(s.g),
+           *W = static_cast<const bf*>(s.W);
+  real* dw = ARENA.get((size_t)a.H * nn);
+  {
+    Scratch sc;
+    const bf* dyb;
+    if constexpr (sizeof(MD) == 2) { dyb = dout; } else { dyb = toBf(dout, rows * a.Cm); }
+    bf* dog = bfGet(rows * HD);
+    linearBwdBf(a.out, og, dyb, dog, rows);
+    bf* dvg = bfGet(rows * 2 * HD);
+    {
+      Scratch sc2;
+      bf* doh = bfGet(rows * HD);
+      if (a.D % 8 == 0)
+        pwaGateBwdBf8K<<<blocks(rows * HD / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(dog),
+            reinterpret_cast<const uint4*>(og), reinterpret_cast<const uint4*>(g), reinterpret_cast<uint4*>(doh),
+            reinterpret_cast<uint4*>(dvg), S, n, a.H, a.D / 8);
+      else pwaGateBwdBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(dog, og, g, doh, dvg, S, n, a.H, a.D);
+      bmmBf(false, true, n, n, SD, doh, (long long)n * SD, vh, (long long)n * SD, dw, (long long)nn, a.H);
+      bf* dvh = bfGet(rows * HD);
+      bmmBf(true, false, n, SD, n, wb, (long long)nn, doh, (long long)n * SD, dvh, (long long)n * SD, a.H);
+      const float* mm = a.chaiMask ? msaMask : nullptr;
+      if (a.D % 8 == 0)
+        pwaValBwdBf8K<<<blocks(rows * HD / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(dvh), mm,
+            reinterpret_cast<uint4*>(dvg), S, n, a.H, a.D / 8);
+      else pwaValBwdBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(dvh, mm, dvg, S, n, a.H, a.D);
+    }
+    if (a.v.hasBias) colSumBf(a.v.b.g, dvg, rows, HD, 2 * HD);
+    if (a.gate.hasBias) colSumBf(a.gate.b.g, dvg + HD, rows, HD, 2 * HD);
+    const Linear* roles[2] = {&a.v, &a.gate};
+    if (a.v.w.g && a.gate.w.g) {
+      Scratch sc2;
+      real* dW = ARENA.get((size_t)a.Cm * 2 * HD);
+      mmATBf(xn, dvg, dW, (int)rows, a.Cm, 2 * HD, 0.f);
+      unpackLinearGrads(roles, 2, dW);
+    } else {
+      for (int r = 0; r < 2; ++r)
+        if (roles[r]->w.g) {
+          Scratch sc2;
+          bf* dr = bfGet(rows * HD);
+          GK(cudaMemcpy2DAsync(dr, HD * sizeof(bf), dvg + r * HD, 2 * HD * sizeof(bf), HD * sizeof(bf), rows,
+                               cudaMemcpyDeviceToDevice, STREAM));
+          if (roles[r]->trans) mmATBf(dr, xn, roles[r]->w.g, (int)rows, HD, a.Cm);
+          else mmATBf(xn, dr, roles[r]->w.g, (int)rows, a.Cm, HD);
+        }
+    }
+    bf* dxn = bfGet(rows * a.Cm);
+    mmBTBf(dvg, W, dxn, (int)rows, a.Cm, 2 * HD);
+    lnBackward(a.ln, s.ln, dxn, dmsa, rows, true);
+  }
+  bf* dflat = bfGet(nn * a.H);
+  pwaWeightsBwdBfK<<<blocks((size_t)n * a.H, 8), 256, 0, STREAM>>>(dw, wb, dflat, n, a.H);
+  bf* dpn = bfGet(nn * a.Cz);
+  linearBwdBf(a.logits, pn, dflat, dpn, nn);
+  lnBackward(a.pn, s.lp, dpn, dpair, nn, true);
+}
+#endif
 // msa [S, n, Cm] += pwa(msa, pair)
 inline PwaSave pwaForward(const Pwa& a, const real* msa, const real* msaMask, const real* seqMask, const real* pair,
                           real* msaOut, int S, int n) {
+#ifndef GRAD_F64
+  if (BF16 && (a.Cm | a.Cz | a.H | (a.H * a.D)) % 2 == 0)
+    return pwaForwardBf(a, msa, msaMask, seqMask, pair, msaOut, S, n);
+#endif
   size_t rows = (size_t)S * n, nn = (size_t)n * n;
   const int HD = a.H * a.D;
   PwaSave s{}; s.S = S; s.n = n;
@@ -976,8 +1265,16 @@ inline PwaSave pwaForward(const Pwa& a, const real* msa, const real* msaMask, co
   a.out.forward(o, msaOut, rows, 1);
   return s;
 }
+#ifndef GRAD_F64
+inline void pwaBackward(Pwa& a, const PwaSave& s, const real* msaMask, const bf* dout, bf* dmsa, bf* dpair) {
+  pwaBackwardBf(a, s, msaMask, dout, dmsa, dpair);
+}
+#endif
 // dout [S n, Cm] -> dmsa (added), dpair (added)
 inline void pwaBackward(Pwa& a, const PwaSave& s, const real* msaMask, const real* dout, real* dmsa, real* dpair) {
+#ifndef GRAD_F64
+  if (s.bf) { pwaBackwardBf(a, s, msaMask, dout, dmsa, dpair); return; }
+#endif
   Scratch scratch;
   const int S = s.S, n = s.n, HD = a.H * a.D, SD = S * a.D;
   size_t rows = (size_t)S * n, nn = (size_t)n * n;
