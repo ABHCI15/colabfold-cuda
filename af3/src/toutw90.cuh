@@ -46,8 +46,7 @@ inline bool willUseFp8T2E8() {
 }
 // (t2bytes16.h: run<320, 384, 448>'s 16-bit forms with 16-bit sums)
 inline bool willUseBytes16() {
-  static const bool on = LF_T2_BYTES16 && hopperKernels() && !fp8Asked90() && haccAllowed();
-  return on && bytes16::MODEL && PAIR16;      // (asked every time: OpenDDE's confidence head holds a 32-bit pair)
+  return LF_T2_BYTES16 && hopperKernels() && !fp8Asked90() && bytes16::MODEL && PAIR16;
 }
 #endif
 
@@ -934,6 +933,9 @@ toutW90F16R2K(const __grid_constant__ Params p) {
           }
         }
       }
+#pragma unroll
+      for (int i = 0; i < BN / 4; ++i) asm volatile("" : "+r"(acc[i]));
+      tr90::reportWideHacc(acc, r0 < p.L, r0 + 8 < p.L, p.pvOvf);
       epilogueFinishH<C>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
     } else {
       float acc[BN / 2];
@@ -1185,6 +1187,9 @@ toutW90F16R3K(const __grid_constant__ Params p) {
           }
         }
       }
+#pragma unroll
+      for (int i = 0; i < BN / 4; ++i) asm volatile("" : "+r"(acc[i]));
+      tr90::reportWideHacc(acc, r0 < p.L, r0 + 8 < p.L, p.pvOvf);
       epilogueFinishH<C, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
     } else {
       float acc[BN / 2];
@@ -2854,13 +2859,14 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 
   if (mode == 2) {
     bool hacc = haccAllowed();
-#if LF_TOUTW90_B128_512
 #if defined(LF_AF3_MAIN_TU)
-    if (useB128_512) {
-      p.pvOvf = tr90::wideHaccFlag();
-      hacc = p.pvOvf != nullptr;
-    }
+    if (v2 >= 2 && ptrAligned && C <= 448) p.pvOvf = tr90::wideHaccFlag();
+#if LF_TOUTW90_B128_512
+    if (useB128_512) p.pvOvf = tr90::wideHaccFlag();
 #endif
+    hacc = p.pvOvf != nullptr;
+#endif
+#if LF_TOUTW90_B128_512
     if (p.t2b && !(hacc && v2 >= 2 && ptrAligned && (C <= 448 || C == 512))) { fprintf(stderr, "toutw90: a gate stored as bytes reached a kernel that reads halves\n"); lfExit(1); }
     if (useB128_512) {
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, 128,
@@ -2877,12 +2883,14 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN,
                        CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
       launchF16TU(C, 3, hacc, p, STREAM);
+      CK(cudaGetLastError());
       return true;
     }
     if (v2 == 2 && ptrAligned && C <= 448) {
       constexpr int BN = C / 2;
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
       launchF16TU(C, 2, hacc, p, STREAM);
+      CK(cudaGetLastError());
       return true;
     }
     if (v2 == 1 && ptrAligned) {

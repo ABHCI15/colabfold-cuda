@@ -40,12 +40,12 @@ namespace tinw90 {
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
               const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, unsigned* pvOvf, cudaStream_t stream) {
   gStream = stream;
-  if (C == 320) run16<320>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
-  else if (C == 384) run16<384>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
+  if (C == 320) run16<320>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf);
+  else if (C == 384) run16<384>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf);
 #if LF_TINW90_F16_C512
   else if (C == 512) run16<512>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf);
 #endif
-  else if (C == 448) run16<448>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
+  else if (C == 448) run16<448>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf);
   else {
     fprintf(stderr, "tinw90::tu_run16: unsupported width %d (LF_TINW90_F16_C512=%d)\n", C, LF_TINW90_F16_C512);
     exit(1);

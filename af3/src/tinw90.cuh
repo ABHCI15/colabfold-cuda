@@ -385,6 +385,13 @@ __device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&
   using namespace tr90;
   constexpr int NAB = C / 32;
   const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
+  const int q = row0 + 16 * warp + (lane >> 2);
+  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
+  // A/B use the whole fragment. At 320 and 448 the last T2 panel has just 64 live columns.
+  if (C % 128 == 64 && t == NAB + C / 128)
+    reportWideHacc<16>(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
+  else
+    reportWideHacc(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
   if (t < NAB) {
     const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
     if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -1134,12 +1141,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           arriveEmpty(k1s);
           if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
-          if (row0 < (int)p.pp) {
-            const int q = row0 + 16 * warp + (lane >> 2);
-            auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
-            reportWideHacc(accH, liveRow(q), liveRow(q + 8), p.pvOvf);
-            store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
-          }
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
           continue;
         }
 #endif
@@ -1213,7 +1215,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 #define LF_TINW_PP_MOL1 1
 #endif
     static const int ppEnv = -1;
-    const bool hacc = C == 512 ? (pvOvf != nullptr) : haccAllowed();
+    const bool hacc = pvOvf != nullptr;
     static const int cl2Mode = 2;
 #if LF_TINW90_F16_C512
     const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512);
@@ -2471,20 +2473,13 @@ inline bool enabled16() {
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
-#if LF_TINW90_F16_C512
-  const bool t2b = (C <= 448) && LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
-#else
-  const bool t2b = LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
-#endif
+  // The separate LN path writes half gates even when its output uses half sums.
+  unsigned* pvOvf = pairBf ? tr90::wideHaccFlag() : nullptr;
+  const bool t2b = pvOvf && C <= 448 && toutw90::willUseBytes16() &&
+                   (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
   toutw90::WIDE_T2_E8_PTR = t2b ? static_cast<const void*>(t2) : nullptr;
-  unsigned* pvOvf = nullptr;
-#if LF_TINW90_F16_C512
-  if constexpr (C == 512) {
-    if (pairBf) pvOvf = tr90::wideHaccFlag();
-  }
-#endif
   tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf, STREAM);
-  if constexpr (C == 512) CK(cudaGetLastError());
+  CK(cudaGetLastError());
 }
 #endif
 

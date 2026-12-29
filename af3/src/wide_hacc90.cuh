@@ -15,12 +15,13 @@ inline unsigned* wideHaccFlag() {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 // The two rows of a WGMMA fragment are eight apart. A padded row must
 // never request a retry. Keep only two packed peaks, preserving NaNs.
-template <int N>
+template <int Words = 0, int N>
 __device__ __forceinline__ void reportWideHacc(const uint32_t (&acc)[N], bool live0, bool live1, unsigned* ovf) {
-  static_assert(N % 2 == 0, "paired rows");
+  constexpr int used = Words ? Words : N;
+  static_assert(used >= 2 && used <= N && used % 2 == 0, "paired live rows");
   uint32_t a = acc[0], b = acc[1];
 #pragma unroll
-  for (int i = 2; i < N; i += 2) {
+  for (int i = 2; i < used; i += 2) {
     asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(a) : "r"(acc[i]));
     asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(b) : "r"(acc[i + 1]));
   }
