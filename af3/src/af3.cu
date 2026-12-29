@@ -805,6 +805,10 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRI_PURE32_I8
+    trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&
+        lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89);
+#endif
 #if LF_TRI_CHROUTE_Q4
     trimul_chroute_q4::modelOn = (LF_TRI_CHROUTE_Q4 == 2 || m == "openbind0") && lfmath::allowApprox() &&
         !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
@@ -1696,6 +1700,12 @@ static int foldMain(int argc, char** argv) {
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
+#if LF_TRI_PURE32_I8
+    if (LEVERS.erase(trimul_pure32_i8::workKey)) {
+      SCRATCH_ASKED.erase(trimul_pure32_i8::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_pure32_i8::workKey });
+    }
+#endif
 #if LF_TRI_CHROUTE_Q4
     if (LEVERS.erase(trimul_chroute_q4::workKey)) {
       SCRATCH_ASKED.erase(trimul_chroute_q4::workKey);
