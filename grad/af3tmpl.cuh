@@ -99,8 +99,9 @@ __global__ void tmplGeometryBwdK(const real* d, const int* bin, const real* pb, 
     else if (k < bins + 4) acc += uv[p * 3 + (k - bins - 1)] * g;
     else acc += bb[p] * g;
   }
-  if (k < bins) dW0[(size_t)k * C + c] += acc;
-  else (k == bins ? dW1 : k == bins + 1 ? dW4 : k == bins + 2 ? dW5 : k == bins + 3 ? dW6 : dW7)[c] += acc;
+  real* dst = k < bins ? (dW0 ? dW0 + (size_t)k * C + c : nullptr)
+                       : (k == bins ? dW1 : k == bins + 1 ? dW4 : k == bins + 2 ? dW5 : k == bins + 3 ? dW6 : dW7);
+  if (dst) dst[k < bins ? 0 : c] += acc;
 }
 // fused nine-projection slot input: query (+ featBias) + W2[aa_j] + W3[aa_i] + W0[bin] + pb W1 + uv . W4..6 + bb W7
 __global__ void tmplInputK(real* __restrict__ act, const real* __restrict__ query, const real* __restrict__ featBias,
@@ -302,7 +303,8 @@ __global__ void __launch_bounds__(256) tmplTriCenterLn64BfK(const bf* __restrict
     if (r < rows) tile[tx][c] = __bfloat162float(ccm[(size_t)c * rows + r]);
   }
   __syncthreads();
-  const float g0 = g[tx], g1 = g[tx + 32], b0 = b[tx], b1 = b[tx + 32];
+  const float g0 = g ? g[tx] : 1.f, g1 = g ? g[tx + 32] : 1.f;
+  const float b0 = b ? b[tx] : 0.f, b1 = b ? b[tx + 32] : 0.f;
   for (int k = ty; k < 32; k += 8) {
     const size_t r = r0 + k;
     if (r >= rows) break;
@@ -504,7 +506,7 @@ inline TemplateSave templateForward(TemplateEmbedder& m, const std::vector<Templ
                                     const real* pair, const real* pairMask, int n, real* out) {
   TemplateSave s{}; s.n = n; s.templates = templates;
   for (const auto& sl : slots) s.live += sl.repeat != 0;
-  if (!s.live) return s;
+  if (!s.live || n <= 0) return s;
   const size_t pairs = (size_t)n * n, PC = pairs * m.Ct;
 #ifndef GRAD_F64
   if (BF16) {
@@ -584,11 +586,19 @@ inline void tmplSlotFeaturesBwd(TemplateEmbedder& m, const TemplateSlot& sl, con
     }
   }
   const size_t smem = (size_t)(62 + m.bins) * 64 * sizeof(real);
-  if (m.Ct == 64 && n > 0 && smem <= 80 * 1024) {
+  int dev = 0, maxOptin = 48 * 1024;
+  if (m.Ct == 64 && n > 0) {
+    static int optinCache[64] = {};
+    GK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 64 && optinCache[dev] > 0) maxOptin = optinCache[dev];
+    else {
+      GK(cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+      if (dev >= 0 && dev < 64) optinCache[dev] = maxOptin;
+    }
+  }
+  if (m.Ct == 64 && n > 0 && smem <= std::min<size_t>(80 * 1024, (size_t)maxOptin)) {
     Scratch sc;
     static int smemOk[64] = {};
-    int dev = 0;
-    GK(cudaGetDevice(&dev));
     if (smem > 48 * 1024 && (dev < 0 || dev >= 64 || smem > (size_t)smemOk[dev])) {
       GK(cudaFuncSetAttribute(tmplFeatBwd64K<DA>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
       if (dev >= 0 && dev < 64) smemOk[dev] = (int)smem;
@@ -652,13 +662,13 @@ inline void tmplSlotStackBwdFp(TemplateEmbedder& m, const LnSave& loSave, const 
 // dout -> every parameter; dpair added (the query's path only: the residual into the pair is the caller's)
 inline void templateBackward(TemplateEmbedder& m, const std::vector<TemplateSlot>& slots, const TemplateSave& s,
                              const real* pairMask, const real* dout, real* dpair) {
-  if (!s.live) return;
+  if (!s.live || s.n <= 0) return;
   Scratch scratch;
   const int n = s.n, nb = (int)m.blocks.size();
   const size_t pairs = (size_t)n * n, PC = pairs * m.Ct;
   const real scale = (real)(1 / (1e-7 + s.templates));
   const bool prevBf = BF16;
-  if (s.bf) BF16 = true;
+  BF16 = s.bf;
 #ifndef GRAD_F64
   bool anyParallel = false;
   for (int b = 0; b < nb; ++b) anyParallel |= m.blocks[b].parallel;
