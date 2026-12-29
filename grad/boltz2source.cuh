@@ -17,7 +17,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
@@ -34,46 +37,356 @@ struct SourceRun {                      // rows x cols port elements from pw (+ 
   real k; int kind;                     // 0 the constant k, 1 k * m[a], 2 k * m[a] * m[b]
 };
 
-__global__ void sourceGatherK(const SourceRun* runs, const real* mw) {
-  const SourceRun R = runs[blockIdx.x];
-  const size_t n = (size_t)R.rows * R.cols;
-  for (size_t e = threadIdx.x; e < n; e += blockDim.x) {
-    const size_t r = e / R.cols, c = e % R.cols;
-    const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol;
+enum : uint32_t {
+  SR_1D       = 1u << 0,   // flattened 1D indexing: pOff = e, a = a0 + e * aCol, b = b0 + e * bCol
+  SR_POW2     = 1u << 1,   // cols is a power of two (shift in bits 16..23)
+  SR_VEC4     = 1u << 2,   // float32 1D contiguous (aCol == 1, kind 0 or 1, 16-byte aligned, count % 4 == 0)
+  SR_UNIQ_A   = 1u << 3,   // every a in this run has global refcount 1 (plain store in scatter, no atomic)
+  SR_UNIQ_B   = 1u << 4,   // every b in this run has global refcount 1
+  SR_B_COL    = 1u << 5,   // kind == 2 with bRow == 0 && bCol == 1 (scale along c)
+  SR_B_ROW    = 1u << 6    // kind == 2 with bRow == 1 && bCol == 0 (scale along r)
+};
+
+struct SourceTransTile {
+  uint32_t runIdx, r0, c0, flags;
+  uint32_t portIdx;
+  size_t pOff;
+};
+struct SourceSlice {
+  uint32_t runIdx, e0, count, flags;
+  uint32_t portIdx;
+  size_t pOff;
+};
+struct SourcePackBlock {
+  uint32_t first, nSlices, total;
+};
+
+struct SourceScatterCtx {
+  real* mg;                               // default contiguous gradient slab
+  real* const* paramG;                    // non-null only when any source Param::g was frozen/redirected
+  const size_t* paramOff;                 // each source's 64-aligned slab offset
+  const int* chunkParam;                  // [total / 64] -> source Param index
+  real* const* portG;                     // non-null only when any port Param::g changed since init
+  unsigned long long* fxBuf;              // non-null when DETERMINISTIC && sharedChunks > 0
+  const int* chunkFxOff;                  // [total / 64] -> compact offset in fxBuf (or -1)
+};
+
+__device__ __forceinline__ const real* sourcePortGrad(const SourceRun& R, uint32_t portIdx, size_t pOff,
+                                                      const SourceScatterCtx& ctx) {
+  if (!ctx.portG) return R.pg;
+  const real* base = ctx.portG[portIdx];
+  return base ? base + pOff : nullptr;
+}
+
+__device__ __forceinline__ void sourceWriteGrad(long long idx, real val, bool unique, const SourceScatterCtx& ctx) {
+  real* dst = ctx.mg + idx;
+  if (ctx.paramG) {
+    const int p = ctx.chunkParam[idx >> 6];
+    real* pg = ctx.paramG[p];
+    if (!pg) return;
+    dst = pg + ((size_t)idx - ctx.paramOff[p]);
+  }
+  if (unique) {
+    *dst = val;
+    return;
+  }
+  if (ctx.fxBuf) {
+    const int fo = ctx.chunkFxOff[idx >> 6];
+    if (fo >= 0) {
+      atomicAdd(ctx.fxBuf + (size_t)fo + (idx & 63), (unsigned long long)__double2ll_rn((double)val * FIXED_GRAD));
+      return;
+    }
+  }
+  atomicAdd(dst, val);
+}
+
+// 32 x 32 shared-memory tiled transpose gather: mw[a0 + r + c * aCol] coalesced on load, pw[r * pRow + c] coalesced on store
+__global__ void sourceGatherTransK(const SourceRun* __restrict__ runs, const SourceTransTile* __restrict__ tiles,
+                                   const real* __restrict__ mw) {
+  __shared__ real sh[32][33];
+  const SourceTransTile T = tiles[blockIdx.x];
+  const SourceRun R = runs[T.runIdx];
+  const uint32_t nr = min(32u, R.rows - T.r0), nc = min(32u, R.cols - T.c0);
+  const uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  if (tx < nr) {
+    const long long r = (long long)(T.r0 + tx);
+    for (uint32_t dc = ty; dc < nc; dc += 8) {
+      const long long c = (long long)(T.c0 + dc);
+      sh[dc][tx] = mw[R.a0 + r + c * R.aCol];
+    }
+  }
+  __syncthreads();
+  if (tx < nc) {
+    const long long c = (long long)(T.c0 + tx);
+    const real mbCol = (R.kind == 2 && (T.flags & SR_B_COL)) ? mw[R.b0 + c] : (real)1;
+    for (uint32_t dr = ty; dr < nr; dr += 8) {
+      const long long r = (long long)(T.r0 + dr);
+      real v;
+      if (R.kind == 1) v = R.k * sh[tx][dr];
+      else {
+        const real mb = (T.flags & SR_B_COL) ? mbCol : mw[R.b0 + r];
+        v = R.k * (sh[tx][dr] * mb);
+      }
+      R.pw[r * R.pRow + c] = v;
+    }
+  }
+}
+
+// 32 x 32 shared-memory tiled transpose scatter: pg[r * pRow + c] coalesced on load, mg[a0 + r + c * aCol] coalesced on store,
+// and folded LayerNorm scale gradients (kind == 2) reduced across rows/columns before a single atomic per tile
+__global__ void sourceScatterTransK(const SourceRun* __restrict__ runs, const SourceTransTile* __restrict__ tiles,
+                                    const real* __restrict__ mw, SourceScatterCtx ctx) {
+  __shared__ real sh[32][33];
+  __shared__ real shRed[8][33];
+  const SourceTransTile T = tiles[blockIdx.x];
+  const SourceRun R = runs[T.runIdx];
+  const real* pg = sourcePortGrad(R, T.portIdx, T.pOff, ctx);
+  if (!pg) return;
+  const uint32_t nr = min(32u, R.rows - T.r0), nc = min(32u, R.cols - T.c0);
+  const uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  if (tx < nc) {
+    const long long c = (long long)(T.c0 + tx);
+    for (uint32_t dr = ty; dr < nr; dr += 8) {
+      const long long r = (long long)(T.r0 + dr);
+      sh[tx][dr] = R.k * pg[r * R.pRow + c];
+    }
+  }
+  __syncthreads();
+  const bool uniqA = (T.flags & SR_UNIQ_A) != 0;
+  const bool uniqB = (T.flags & SR_UNIQ_B) != 0 && R.rows <= 32 && R.cols <= 32;
+  if (R.kind == 1) {
+    if (tx < nr) {
+      const long long r = (long long)(T.r0 + tx);
+      for (uint32_t dc = ty; dc < nc; dc += 8) {
+        const long long c = (long long)(T.c0 + dc);
+        sourceWriteGrad(R.a0 + r + c * R.aCol, sh[dc][tx], uniqA, ctx);
+      }
+    }
+    return;
+  }
+  if (T.flags & SR_B_ROW) {
+    const long long r = (long long)(T.r0 + tx);
+    const real mb = tx < nr ? mw[R.b0 + r] : (real)0;
+    real accB = 0;
+    if (tx < nr) {
+      for (uint32_t dc = ty; dc < nc; dc += 8) {
+        const long long c = (long long)(T.c0 + dc);
+        const long long a = R.a0 + r + c * R.aCol;
+        const real g = sh[dc][tx], ma = mw[a];
+        sourceWriteGrad(a, g * mb, uniqA, ctx);
+        accB += g * ma;
+      }
+    }
+    shRed[ty][tx] = accB;
+    __syncthreads();
+    if (ty == 0 && tx < nr) {
+      for (int k = 1; k < 8; ++k) accB += shRed[k][tx];
+      sourceWriteGrad(R.b0 + r, accB, uniqB, ctx);
+    }
+  } else {
+    const long long r = (long long)(T.r0 + tx);
+    for (uint32_t dc = ty; dc < nc; dc += 8) {
+      const long long c = (long long)(T.c0 + dc);
+      const real mb = mw[R.b0 + c];
+      real prodB = 0;
+      if (tx < nr) {
+        const long long a = R.a0 + r + c * R.aCol;
+        const real g = sh[dc][tx], ma = mw[a];
+        sourceWriteGrad(a, g * mb, uniqA, ctx);
+        prodB = g * ma;
+      }
+      for (int o = 16; o; o >>= 1) prodB += __shfl_xor_sync(~0u, prodB, o);
+      if (tx == 0) sourceWriteGrad(R.b0 + c, prodB, uniqB, ctx);
+    }
+  }
+}
+
+__device__ __forceinline__ void sourceCoord(uint32_t e, uint32_t cols, uint32_t flags, uint32_t& r, uint32_t& c) {
+  if (flags & SR_1D) { r = 0; c = e; return; }
+  if (flags & SR_POW2) {
+    const uint32_t sh = (flags >> 16) & 31u;
+    r = e >> sh; c = e & (cols - 1u);
+    return;
+  }
+  r = e / cols; c = e - r * cols;
+}
+
+__global__ void sourceGatherPackedK(const SourceRun* __restrict__ runs, const SourceSlice* __restrict__ slices,
+                                    const SourcePackBlock* __restrict__ pblocks, const real* __restrict__ mw) {
+  __shared__ uint32_t shEnd[33];
+  const SourcePackBlock B = pblocks[blockIdx.x];
+  if (B.nSlices == 1) {
+    const SourceSlice S = slices[B.first];
+    const SourceRun R = runs[S.runIdx];
+#ifndef GRAD_F64
+    if (S.flags & SR_VEC4) {
+      float4* dst = reinterpret_cast<float4*>(R.pw + S.e0);
+      const uint32_t n4 = S.count >> 2;
+      if (R.kind == 0) {
+        const float kv = R.k;
+        const float4 v4 = make_float4(kv, kv, kv, kv);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = v4;
+      } else {
+        const float4* src = reinterpret_cast<const float4*>(mw + R.a0 + S.e0);
+        const float kv = R.k;
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+          const float4 u = src[i];
+          dst[i] = make_float4(kv * u.x, kv * u.y, kv * u.z, kv * u.w);
+        }
+      }
+      return;
+    }
+#endif
+    for (uint32_t t = threadIdx.x; t < S.count; t += blockDim.x) {
+      uint32_t r, c;
+      sourceCoord(S.e0 + t, R.cols, S.flags, r, c);
+      real v = R.k;
+      if (R.kind >= 1) {
+        const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol;
+        if (R.kind == 1) v = R.k * mw[a];
+        else v = R.k * (mw[a] * mw[R.b0 + (long long)r * R.bRow + (long long)c * R.bCol]);
+      }
+      R.pw[(long long)r * R.pRow + c] = v;
+    }
+    return;
+  }
+  if (threadIdx.x == 0) {
+    uint32_t acc = 0;
+    shEnd[0] = 0;
+    for (uint32_t i = 0; i < B.nSlices; ++i) { acc += slices[B.first + i].count; shEnd[i + 1] = acc; }
+  }
+  __syncthreads();
+  for (uint32_t t = threadIdx.x; t < B.total; t += blockDim.x) {
+    uint32_t lo = 0, hi = B.nSlices;
+    while (lo + 1 < hi) {
+      const uint32_t mid = (lo + hi) >> 1;
+      if (shEnd[mid] <= t) lo = mid; else hi = mid;
+    }
+    const SourceSlice S = slices[B.first + lo];
+    const SourceRun R = runs[S.runIdx];
+    uint32_t r, c;
+    sourceCoord(S.e0 + (t - shEnd[lo]), R.cols, S.flags, r, c);
     real v = R.k;
-    if (R.kind == 1) v = R.k * mw[a];
-    else if (R.kind == 2) v = R.k * (mw[a] * mw[R.b0 + (long long)r * R.bRow + (long long)c * R.bCol]);
+    if (R.kind >= 1) {
+      const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol;
+      if (R.kind == 1) v = R.k * mw[a];
+      else v = R.k * (mw[a] * mw[R.b0 + (long long)r * R.bRow + (long long)c * R.bCol]);
+    }
     R.pw[(long long)r * R.pRow + c] = v;
   }
 }
-__global__ void sourceScatterK(const SourceRun* runs, const real* mw, real* mg) {
-  const SourceRun R = runs[blockIdx.x];
-  if (R.kind == 0) return;
-  const size_t n = (size_t)R.rows * R.cols;
-  for (size_t e = threadIdx.x; e < n; e += blockDim.x) {
-    const size_t r = e / R.cols, c = e % R.cols;
-    const real g = R.k * R.pg[(long long)r * R.pRow + c];
+
+__global__ void sourceScatterPackedK(const SourceRun* __restrict__ runs, const SourceSlice* __restrict__ slices,
+                                     const SourcePackBlock* __restrict__ pblocks, const real* __restrict__ mw,
+                                     SourceScatterCtx ctx) {
+  __shared__ uint32_t shEnd[33];
+  const SourcePackBlock B = pblocks[blockIdx.x];
+  if (B.nSlices == 1) {
+    const SourceSlice S = slices[B.first];
+    const SourceRun R = runs[S.runIdx];
+    const real* pg = sourcePortGrad(R, S.portIdx, S.pOff, ctx);
+    if (!pg) return;
+#ifndef GRAD_F64
+    if ((S.flags & SR_VEC4) && (S.flags & SR_UNIQ_A) && !ctx.paramG &&
+        (((uintptr_t)(pg + S.e0) | (uintptr_t)(ctx.mg + R.a0 + S.e0)) & 15u) == 0) {
+      const float4* src = reinterpret_cast<const float4*>(pg + S.e0);
+      float4* dst = reinterpret_cast<float4*>(ctx.mg + R.a0 + S.e0);
+      const float kv = R.k;
+      const uint32_t n4 = S.count >> 2;
+      for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 u = src[i];
+        dst[i] = make_float4(kv * u.x, kv * u.y, kv * u.z, kv * u.w);
+      }
+      return;
+    }
+#endif
+    const bool uniqA = (S.flags & SR_UNIQ_A) != 0, uniqB = (S.flags & SR_UNIQ_B) != 0;
+    for (uint32_t t = threadIdx.x; t < S.count; t += blockDim.x) {
+      uint32_t r, c;
+      sourceCoord(S.e0 + t, R.cols, S.flags, r, c);
+      const real g = R.k * pg[(long long)r * R.pRow + c];
+      const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol;
+      if (R.kind == 1) { sourceWriteGrad(a, g, uniqA, ctx); continue; }
+      const long long b = R.b0 + (long long)r * R.bRow + (long long)c * R.bCol;
+      sourceWriteGrad(a, g * mw[b], uniqA, ctx);
+      sourceWriteGrad(b, g * mw[a], uniqB, ctx);
+    }
+    return;
+  }
+  if (threadIdx.x == 0) {
+    uint32_t acc = 0;
+    shEnd[0] = 0;
+    for (uint32_t i = 0; i < B.nSlices; ++i) { acc += slices[B.first + i].count; shEnd[i + 1] = acc; }
+  }
+  __syncthreads();
+  for (uint32_t t = threadIdx.x; t < B.total; t += blockDim.x) {
+    uint32_t lo = 0, hi = B.nSlices;
+    while (lo + 1 < hi) {
+      const uint32_t mid = (lo + hi) >> 1;
+      if (shEnd[mid] <= t) lo = mid; else hi = mid;
+    }
+    const SourceSlice S = slices[B.first + lo];
+    const SourceRun R = runs[S.runIdx];
+    const real* pg = sourcePortGrad(R, S.portIdx, S.pOff, ctx);
+    if (!pg) continue;
+    uint32_t r, c;
+    sourceCoord(S.e0 + (t - shEnd[lo]), R.cols, S.flags, r, c);
+    const real g = R.k * pg[(long long)r * R.pRow + c];
     const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol;
-    if (R.kind == 1) { atomicAdd(mg + a, g); continue; }
+    const bool uniqA = (S.flags & SR_UNIQ_A) != 0, uniqB = (S.flags & SR_UNIQ_B) != 0;
+    if (R.kind == 1) { sourceWriteGrad(a, g, uniqA, ctx); continue; }
     const long long b = R.b0 + (long long)r * R.bRow + (long long)c * R.bCol;
-    atomicAdd(mg + a, g * mw[b]); atomicAdd(mg + b, g * mw[a]);
+    sourceWriteGrad(a, g * mw[b], uniqA, ctx);
+    sourceWriteGrad(b, g * mw[a], uniqB, ctx);
   }
 }
+
+__global__ void sourceZeroActiveParamsK(real* const* __restrict__ paramG, const size_t* __restrict__ paramN, int nm) {
+  const int p = blockIdx.y;
+  if (p >= nm) return;
+  real* dst = paramG[p];
+  if (!dst) return;
+  const size_t n = paramN[p];
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) dst[i] = 0;
+}
+
+__global__ void sourceFinishChunkFxK(const int* __restrict__ chunks, const unsigned long long* __restrict__ fxBuf,
+                                     SourceScatterCtx ctx, size_t total) {
+  const int c = chunks[blockIdx.x];
+  const size_t idx = (size_t)c * 64 + threadIdx.x;
+  if (idx >= total) return;
+  const unsigned long long fv = fxBuf[(size_t)blockIdx.x * 64 + threadIdx.x];
+  if (!fv) return;
+  real* dst = ctx.mg + idx;
+  if (ctx.paramG) {
+    const int p = ctx.chunkParam[c];
+    real* pg = ctx.paramG[p];
+    if (!pg) return;
+    dst = pg + (idx - ctx.paramOff[p]);
+  }
+  *dst += (real)((double)(long long)fv / FIXED_GRAD);
+}
+
+__global__ void sourceFillNanK(real* w, size_t n) {
+  const real v = (real)NAN;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) w[i] = v;
+}
+
 __global__ void sourceFromPortK(const SourceRun* runs, real* mw) {
   const SourceRun R = runs[blockIdx.x];
   if (R.kind != 1 || R.k == 0) return;
-  const size_t n = (size_t)R.rows * R.cols;
-  for (size_t e = threadIdx.x; e < n; e += blockDim.x) {
-    const size_t r = e / R.cols, c = e % R.cols;
+  const uint32_t n = R.rows * R.cols;
+  for (uint32_t e = threadIdx.x; e < n; e += blockDim.x) {
+    const uint32_t r = e / R.cols, c = e - r * R.cols;
     mw[R.a0 + (long long)r * R.aRow + (long long)c * R.aCol] = R.pw[(long long)r * R.pRow + c] / R.k;
   }
 }
 // the sources gathered against the port's values: mismatches (copies and constants bitwise, products to 2 ulp)
 __global__ void sourceCheckK(const SourceRun* runs, const real* mw, unsigned long long* bad, double* worst) {
   const SourceRun R = runs[blockIdx.x];
-  const size_t n = (size_t)R.rows * R.cols;
-  for (size_t e = threadIdx.x; e < n; e += blockDim.x) {
-    const size_t r = e / R.cols, c = e % R.cols;
+  const uint32_t n = R.rows * R.cols;
+  for (uint32_t e = threadIdx.x; e < n; e += blockDim.x) {
+    const uint32_t r = e / R.cols, c = e - r * R.cols;
     const long long a = R.a0 + (long long)r * R.aRow + (long long)c * R.aCol, b = R.b0 + (long long)r * R.bRow + (long long)c * R.bCol;
     real v = R.kind == 0 ? R.k : R.kind == 1 ? R.k * mw[a] : R.k * (mw[a] * mw[b]);
     const real p = R.pw[(long long)r * R.pRow + c];
@@ -86,6 +399,16 @@ __global__ void nanCountK(const real* w, size_t n, unsigned long long* bad) {
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
     if (isnan((double)w[i])) atomicAdd(bad, 1ull);
 }
+__global__ void nanCountSlabsK(const real* __restrict__ w, const size_t* __restrict__ off, const size_t* __restrict__ len,
+                               const int* __restrict__ chunkParam, size_t total, unsigned long long* bad) {
+  unsigned long long local = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+    const int p = chunkParam[i >> 6];
+    if (p >= 0 && i - off[p] < len[p] && isnan((double)w[i])) ++local;
+  }
+  for (int o = 16; o; o >>= 1) local += __shfl_xor_sync(~0u, local, o);
+  if ((threadIdx.x & 31) == 0 && local) atomicAdd(bad, local);
+}
 
 struct Boltz2Source {
   std::vector<std::string> names;       // the sources, Boltz-2's keys
@@ -93,6 +416,29 @@ struct Boltz2Source {
   real *w = nullptr, *g = nullptr; size_t total = 0;
   std::vector<size_t> offset;           // each source's offset in the slabs
   SourceRun* runs = nullptr; unsigned nRuns = 0;
+
+  // execution plan for gather / scatter: tiled transposes, packed slices, unique-store flags, and DETERMINISTIC / frozen metadata
+  std::vector<Param*> portParams;
+  std::vector<real*> lastParamG, lastPortG;
+  real **dParamG = nullptr, **dPortG = nullptr;
+  size_t *dParamOff = nullptr, *dParamN = nullptr;
+  int *dChunkParam = nullptr, *dChunkFxOff = nullptr, *dSharedChunks = nullptr;
+  unsigned nSharedChunks = 0;
+  SourceTransTile* dTransTiles = nullptr; unsigned nTransTiles = 0;
+  SourceSlice *dGatherSlices = nullptr, *dScatterSlices = nullptr;
+  SourcePackBlock *dGatherBlocks = nullptr, *dScatterBlocks = nullptr;
+  unsigned nGatherBlocks = 0, nScatterBlocks = 0;
+
+  static void skipWs(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r') ++p; }
+  static std::string nextTok(const char*& p) {
+    skipWs(p);
+    const char* s = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+    return std::string(s, (size_t)(p - s));
+  }
+  static long long nextI64(const char*& p) { skipWs(p); char* e = nullptr; long long v = std::strtoll(p, &e, 10); p = e; return v; }
+  static size_t nextU64(const char*& p) { skipWs(p); char* e = nullptr; size_t v = (size_t)std::strtoull(p, &e, 10); p = e; return v; }
+  static float nextF32(const char*& p) { skipWs(p); char* e = nullptr; float v = std::strtof(p, &e); p = e; return v; }
 
   // ports: the training graph's parameters (their names the walk's, their w the bundle's values as loaded);
   // walk: the weight walk's lines for the bundle; dir: make_boltz2_map.py's output
@@ -107,27 +453,48 @@ struct Boltz2Source {
     for (int i = 0; i < nb; ++i) bundleId[all[i]] = i;
     names.assign(all.begin() + nb, all.end());
     // the slabs: every source 64-element aligned
+    total = 0;
     offset.resize(nm);
-    for (int i = 0; i < nm; ++i) { offset[i] = total; total += ((size_t)M.meta("boltz2source." + std::to_string(i) + ".n") + 63) / 64 * 64; }
-    GK(cudaMalloc(&w, total * sizeof(real))); GK(cudaMalloc(&g, total * sizeof(real)));
-    GK(cudaMemset(g, 0, total * sizeof(real)));
-    { std::vector<real> nan(total, (real)NAN); GK(cudaMemcpy(w, nan.data(), total * sizeof(real), cudaMemcpyHostToDevice)); }
-    params.resize(nm);
+    std::vector<size_t> paramLengths(nm);
     for (int i = 0; i < nm; ++i) {
-      Param& p = params[i]; p.name = names[i]; p.n = (size_t)M.meta("boltz2source." + std::to_string(i) + ".n");
+      offset[i] = total;
+      paramLengths[i] = (size_t)M.meta("boltz2source." + std::to_string(i) + ".n");
+      total += (paramLengths[i] + 63) / 64 * 64;
+    }
+    GK(cudaMalloc(&w, std::max<size_t>(total, 1) * sizeof(real)));
+    GK(cudaMalloc(&g, std::max<size_t>(total, 1) * sizeof(real)));
+    GK(cudaMemsetAsync(g, 0, total * sizeof(real), STREAM));
+    if (total) sourceFillNanK<<<(unsigned)std::min<size_t>(blocks(total), 1024), 256, 0, STREAM>>>(w, total);
+    params.resize(nm);
+    ps.all.clear();
+    for (int i = 0; i < nm; ++i) {
+      Param& p = params[i]; p.name = names[i]; p.n = paramLengths[i];
       p.w = w + offset[i]; p.g = g + offset[i];
     }
     for (auto& p : params) ps.add(p);
+
+    const size_t nChunks = total / 64;
+    std::vector<int> chunkParam(std::max<size_t>(nChunks, 1), -1);
+    for (int i = 0; i < nm; ++i) {
+      const size_t c0 = offset[i] / 64, cn = (paramLengths[i] + 63) / 64;
+      for (size_t c = 0; c < cn; ++c) chunkParam[c0 + c] = i;
+    }
+    GK(cudaMalloc(&dParamOff, std::max<size_t>(nm, 1) * sizeof(size_t)));
+    GK(cudaMalloc(&dParamN, std::max<size_t>(nm, 1) * sizeof(size_t)));
+    GK(cudaMalloc(&dChunkParam, chunkParam.size() * sizeof(int)));
+    if (nm) {
+      GK(cudaMemcpyAsync(dParamOff, offset.data(), nm * sizeof(size_t), cudaMemcpyHostToDevice, STREAM));
+      GK(cudaMemcpyAsync(dParamN, paramLengths.data(), nm * sizeof(size_t), cudaMemcpyHostToDevice, STREAM));
+    }
+    GK(cudaMemcpyAsync(dChunkParam, chunkParam.data(), chunkParam.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+
     // the converter's runs, by bundle tensor
     const int* RR = M.i("boltz2map.runs"); const int* BS = M.i("boltz2map.bstep"); const float* KK = M.f("boltz2map.k");
     const size_t nr = M.len("boltz2map.runs") / 9;
     std::vector<std::vector<size_t>> byTensor(nb);
     for (size_t r = 0; r < nr; ++r) byTensor[RR[r * 9]].push_back(r);
     struct E { int kind; float k; long long a, b; };
-    // a bundle tensor's elements read straight from its runs - sorted by their first element, disjoint - rather than
-    // expanded into a table of them: a stacked tensor (all 64 pairformer blocks in one) is read a block at a time by
-    // dozens of port tensors in turn, and a table of the last few was rebuilt for nearly every one (~15 minutes)
-    struct BT { std::vector<size_t> first, run; size_t extent = 0; };
+    struct BT { std::vector<size_t> first, count, run; size_t extent = 0; };
     std::vector<BT> bt(nb);
     for (int t = 0; t < nb; ++t) {
       std::vector<size_t> rs = byTensor[t];
@@ -136,7 +503,7 @@ struct Boltz2Source {
       for (size_t r : rs) {
         const size_t f = (size_t)RR[r * 9 + 1], c = (size_t)RR[r * 9 + 2];
         if (!b.first.empty() && f < b.extent) { fprintf(stderr, "boltz2 source: %s: overlapping runs in the map\n", all[t].c_str()); exit(1); }
-        b.first.push_back(f); b.run.push_back(r); b.extent = std::max(b.extent, f + c);
+        b.first.push_back(f); b.count.push_back(c); b.run.push_back(r); b.extent = std::max(b.extent, f + c);
       }
     }
     auto element = [&](size_t r, size_t j) {          // run r's j-th element
@@ -146,45 +513,61 @@ struct Boltz2Source {
       if (q[3] == 2) e.b = (long long)offset[q[7]] + q[8] + (long long)j * BS[r];
       return e;
     };
-    auto at = [&](int t, long long i) -> E {             // (no run: a zero, as the table's default was)
+    auto atHinted = [&](int t, long long i, size_t& hint) -> E {
       const BT& b = bt[t];
-      auto u = std::upper_bound(b.first.begin(), b.first.end(), (size_t)i);
+      const size_t idx = (size_t)i;
+      if (hint < b.first.size()) {
+        const size_t f0 = b.first[hint];
+        if (idx >= f0 && idx < f0 + b.count[hint]) return element(b.run[hint], idx - f0);
+        if (hint + 1 < b.first.size() && idx >= b.first[hint + 1] && idx < b.first[hint + 1] + b.count[hint + 1]) {
+          ++hint;
+          return element(b.run[hint], idx - b.first[hint]);
+        }
+      }
+      auto u = std::upper_bound(b.first.begin(), b.first.end(), idx);
       if (u == b.first.begin()) return E{};
-      const size_t k = (size_t)(u - b.first.begin()) - 1, r = b.run[k];
-      return (size_t)i < b.first[k] + (size_t)RR[r * 9 + 2] ? element(r, (size_t)i - b.first[k]) : E{};
+      const size_t k = (size_t)(u - b.first.begin()) - 1;
+      hint = k;
+      return idx < b.first[k] + b.count[k] ? element(b.run[k], idx - b.first[k]) : E{};
     };
     auto tensorId = [&](const std::string& nmB) {
       auto it = bundleId.find(nmB);
       if (it == bundleId.end()) { fprintf(stderr, "boltz2 source: the walk reads %s, which the map does not cover\n", nmB.c_str()); exit(1); }
       return it->second;
     };
-    // the walk's lines by port name
+    // the walk's lines by port name (parsed lock-free without std::istringstream's locale mutex)
     std::map<std::string, std::vector<std::string>> lines;
     for (const auto& l : walk) {
-      std::istringstream in(l); char kind; std::string nmP; in >> kind >> nmP;
-      if (kind == 'm') continue;
-      lines[nmP].push_back(l);
+      const char* p = l.c_str();
+      const std::string kTok = nextTok(p);
+      if (kTok.empty() || kTok[0] == 'm') continue;
+      lines[nextTok(p)].push_back(l);
     }
     uint64_t fp = 1469598103934665603ull;   // (the runs' fingerprint: the same map and walk give the same runs)
-    std::vector<SourceRun> host, others;  // (others: the walk's tensors the graph does not read - their values only)
+    std::vector<SourceRun> host, others;
+    std::vector<uint32_t> hostPortIdx;
+    std::vector<size_t> hostPOff;
     size_t covered = 0;
     std::set<std::string> loaded;
     for (Param* P : ports.all) {
       if (!lines.count(P->name)) { fprintf(stderr, "boltz2 source: %s is not a tensor of the weight walk\n", P->name.c_str()); exit(1); }
       loaded.insert(P->name);
     }
-    std::vector<Param> extra;             // (each a temporary: the bundle's values, on the device for the check)
+    portParams = ports.all;
+    std::vector<Param> extra;
     for (auto& [nmP, ls] : lines) if (!loaded.count(nmP)) {
       Param q; q.name = nmP; q.n = M.len(nmP); q.w = nullptr; q.g = nullptr;
-      std::vector<real> h(M.f(nmP), M.f(nmP) + q.n);
       GK(cudaMalloc(&q.w, std::max<size_t>(q.n, 1) * sizeof(real)));
-      GK(cudaMemcpy(q.w, h.data(), q.n * sizeof(real), cudaMemcpyHostToDevice));
+      if constexpr (sizeof(real) == sizeof(float)) {
+        GK(cudaMemcpyAsync(q.w, M.f(nmP), q.n * sizeof(real), cudaMemcpyHostToDevice, STREAM));
+      } else {
+        std::vector<real> h(M.f(nmP), M.f(nmP) + q.n);
+        GK(cudaMemcpy(q.w, h.data(), q.n * sizeof(real), cudaMemcpyHostToDevice));
+      }
       extra.push_back(q);
     }
     std::vector<Param*> todo(ports.all.begin(), ports.all.end());
     for (auto& q : extra) todo.push_back(&q);
-    // each port tensor's runs on its own thread (they read the map and the walk, and write nothing shared), then appended
-    // in the tensors' order - the same runs, in the same order, as one thread made
     struct Out { SourceRun run; size_t p0; float k; };
     std::vector<std::vector<Out>> outs(todo.size());
     auto compose = [&](size_t ti) {
@@ -193,51 +576,66 @@ struct Boltz2Source {
       auto it = lines.find(P->name);
       std::vector<E> d(P->n, E{0, 0.f, -1, -1});
       for (const std::string& l : it->second) {
-        std::istringstream in(l); char kind; std::string nmP; in >> kind >> nmP;
+        const char* cur = l.c_str();
+        const std::string kTok = nextTok(cur);
+        const char kind = kTok[0];
+        const std::string nmP = nextTok(cur);
         if (kind == 'b') {
-          std::string src; size_t first, n; in >> src >> first >> n;
+          const std::string src = nextTok(cur);
+          const size_t first = nextU64(cur), n = nextU64(cur);
           const int t = tensorId(src); const BT& b = bt[t];
           if (n != P->n || first + n > b.extent) { fprintf(stderr, "boltz2 source: %s: a slice the map cannot hold\n", nmP.c_str()); exit(1); }
-          // (the runs over [first, first + n), in order; a gap between them zeros)
           size_t k = (size_t)(std::upper_bound(b.first.begin(), b.first.end(), first) - b.first.begin());
           if (k > 0) --k;
           for (size_t i = 0; i < n; ++i) d[i] = E{};
           for (; k < b.first.size() && b.first[k] < first + n; ++k) {
-            const size_t r = b.run[k], f = b.first[k], c = (size_t)RR[r * 9 + 2];
+            const size_t r = b.run[k], f = b.first[k], c = b.count[k];
             for (size_t j = f < first ? first - f : 0; j < c && f + j < first + n; ++j) d[f + j - first] = element(r, j);
           }
         } else if (kind == 'z') {
         } else if (kind == 'c') {
-          size_t n; in >> n; for (size_t i = 0; i < n; ++i) { float v; in >> v; d[i] = E{0, v, -1, -1}; }
+          const size_t n = nextU64(cur);
+          for (size_t i = 0; i < n; ++i) d[i] = E{0, nextF32(cur), -1, -1};
         } else if (kind == 'p') {
-          size_t n; char op; int rank; in >> n >> op >> rank;
+          (void)nextU64(cur);
+          const std::string opTok = nextTok(cur);
+          const char op = opTok[0];
+          const int rank = (int)nextI64(cur);
           size_t dims[6]; long long dst, ds[6], off[2] = {0, 0}, ss[2][6] = {};
-          for (int k = 0; k < rank; ++k) in >> dims[k];
-          in >> dst; for (int k = 0; k < rank; ++k) in >> ds[k];
+          for (int k = 0; k < rank; ++k) dims[k] = nextU64(cur);
+          dst = nextI64(cur);
+          for (int k = 0; k < rank; ++k) ds[k] = nextI64(cur);
           const int nsrc = op == 'o' ? 0 : op == 'x' ? 2 : 1;
           int src[2] = {-1, -1};
           std::string sn[2];
-          for (int q = 0; q < nsrc; ++q) { in >> sn[q] >> off[q]; for (int k = 0; k < rank; ++k) in >> ss[q][k]; }
+          for (int q = 0; q < nsrc; ++q) {
+            sn[q] = nextTok(cur); off[q] = nextI64(cur);
+            for (int k = 0; k < rank; ++k) ss[q][k] = nextI64(cur);
+          }
           for (int q = 0; q < nsrc; ++q) src[q] = tensorId(sn[q]);
           if (op == 'i') { fprintf(stderr, "boltz2 source: %s is an integer view, not a parameter\n", nmP.c_str()); exit(1); }
-          size_t total = 1; for (int k = 0; k < rank; ++k) total *= dims[k];
-          for (size_t o = 0; o < total; ++o) {
-            size_t r = o; long long dd = dst, a = off[0], c = off[1];
-            for (int k = rank - 1; k >= 0; --k) { long long i = (long long)(r % dims[k]); r /= dims[k]; dd += i * ds[k]; a += i * ss[0][k]; c += i * ss[1][k]; }
+          size_t nEl = 1; for (int k = 0; k < rank; ++k) nEl *= dims[k];
+          size_t idx[6] = {}, hint0 = 0, hint1 = 0;
+          long long dd = dst, a = off[0], c = off[1];
+          for (size_t o = 0; o < nEl; ++o) {
             E v{0, 1.f, -1, -1};
-            if (op == 'v') v = at(src[0], a);
-            else if (op == 'x') {           // (a constant scales the other side; two copies make a product)
-              E x = at(src[0], a), y = at(src[1], c);
+            if (op == 'v') v = atHinted(src[0], a, hint0);
+            else if (op == 'x') {
+              E x = atHinted(src[0], a, hint0), y = atHinted(src[1], c, hint1);
               if (x.kind == 0 && y.kind == 0) v = E{0, x.k * y.k, -1, -1};
               else if (x.kind == 0 || y.kind == 0) { v = x.kind ? x : y; v.k *= x.kind ? y.k : x.k; }
               else if (x.kind == 1 && y.kind == 1) v = E{2, x.k * y.k, x.a, y.a};
               else { fprintf(stderr, "boltz2 source: %s: a product of a product\n", nmP.c_str()); exit(1); }
             }
             d[dd] = v;
+            for (int k = rank - 1; k >= 0; --k) {
+              if (++idx[k] < dims[k]) { dd += ds[k]; a += ss[0][k]; c += ss[1][k]; break; }
+              const long long span = (long long)(dims[k] - 1);
+              idx[k] = 0; dd -= span * ds[k]; a -= span * ss[0][k]; c -= span * ss[1][k];
+            }
           }
         } else { fprintf(stderr, "boltz2 source: %s: a walk line of kind %c\n", nmP.c_str(), kind); exit(1); }
       }
-      // 1D runs, then rows of them
       struct R1 { size_t p0, n; int kind; float k; long long a, as, b, bs; };
       std::vector<R1> r1;
       for (size_t i = 0; i < P->n; ++i) {
@@ -262,7 +660,7 @@ struct Boltz2Source {
           if (rows == 1) { pRow = dp; aRow = da; bRow = db; }
           else if (dp != pRow || (s.kind && da != aRow) || (s.kind == 2 && db != bRow)) break;
           ++rows;
-          if ((size_t)rows * s.n >= (1u << 16)) break;      // (a block's share of work)
+          if ((size_t)rows * s.n >= (1u << 16)) break;
         }
         out.push_back({SourceRun{P->w + s.p0, P->g ? P->g + s.p0 : nullptr, (unsigned)rows, (unsigned)s.n, pRow, s.a, aRow, s.as, s.b, bRow, s.bs, (real)s.k, s.kind}, s.p0, s.k});
         q += rows;
@@ -275,14 +673,19 @@ struct Boltz2Source {
       for (unsigned t = 0; t < T; ++t) pool.emplace_back([&] { for (size_t ti; (ti = next++) < todo.size();) compose(ti); });
       for (auto& th : pool) th.join();
     }
+    const size_t nPort = ports.all.size();
     for (size_t ti = 0; ti < todo.size(); ++ti) {
-      const bool trains = loaded.count(todo[ti]->name) > 0;
+      const bool trains = ti < nPort;
       for (const Out& o : outs[ti]) {
         const SourceRun& R = o.run;
         const long long f[] = {(long long)ti, (long long)o.p0, (long long)R.rows, (long long)R.cols, R.pRow, R.a0, R.aRow, R.aCol, R.b0, R.bRow, R.bCol, R.kind};
         for (long long x : f) { fp ^= (uint64_t)x; fp *= 1099511628211ull; }
         uint32_t kb; memcpy(&kb, &o.k, 4); fp ^= kb; fp *= 1099511628211ull;
-        (trains ? host : others).push_back(R);
+        if (trains) {
+          host.push_back(R);
+          hostPortIdx.push_back((uint32_t)ti);
+          hostPOff.push_back(o.p0);
+        } else others.push_back(R);
       }
       if (trains) covered += todo[ti]->n;
       std::vector<Out>().swap(outs[ti]);
@@ -291,22 +694,30 @@ struct Boltz2Source {
     const unsigned nOther = (unsigned)others.size();
     SourceRun* otherRuns = nullptr;
     GK(cudaMalloc(&otherRuns, std::max<size_t>(others.size(), 1) * sizeof(SourceRun)));
-    GK(cudaMemcpy(otherRuns, others.data(), others.size() * sizeof(SourceRun), cudaMemcpyHostToDevice));
+    if (nOther) GK(cudaMemcpyAsync(otherRuns, others.data(), others.size() * sizeof(SourceRun), cudaMemcpyHostToDevice, STREAM));
     GK(cudaMalloc(&runs, std::max<size_t>(host.size(), 1) * sizeof(SourceRun)));
-    GK(cudaMemcpy(runs, host.data(), host.size() * sizeof(SourceRun), cudaMemcpyHostToDevice));
+    if (nRuns) GK(cudaMemcpyAsync(runs, host.data(), host.size() * sizeof(SourceRun), cudaMemcpyHostToDevice, STREAM));
+
+    // build the coalesced transpose + packed-slice execution plan and global refcounts
+    buildSchedule(host, hostPortIdx, hostPOff);
+
     // the sources: from the port through the copies, then the carried ones
     if (nOther) sourceFromPortK<<<nOther, 256, 0, STREAM>>>(otherRuns, w);
-    sourceFromPortK<<<nRuns, 256, 0, STREAM>>>(runs, w);
+    if (nRuns) sourceFromPortK<<<nRuns, 256, 0, STREAM>>>(runs, w);
     for (int i = 0; i < nm; ++i) {
       const std::string key = "boltz2source." + std::to_string(i);
       if (!M.has(key)) continue;
       if (M.len(key) != params[i].n) { fprintf(stderr, "boltz2 source: %s carries %zu values, %zu expected\n", names[i].c_str(), M.len(key), params[i].n); exit(1); }
-      std::vector<real> h(M.f(key), M.f(key) + params[i].n);
-      GK(cudaMemcpy(params[i].w, h.data(), h.size() * sizeof(real), cudaMemcpyHostToDevice));
+      if constexpr (sizeof(real) == sizeof(float)) {
+        GK(cudaMemcpyAsync(params[i].w, M.f(key), params[i].n * sizeof(real), cudaMemcpyHostToDevice, STREAM));
+      } else {
+        std::vector<real> h(M.f(key), M.f(key) + params[i].n);
+        GK(cudaMemcpy(params[i].w, h.data(), h.size() * sizeof(real), cudaMemcpyHostToDevice));
+      }
     }
     unsigned long long* bad; double* worst; GK(cudaMalloc(&bad, 8)); GK(cudaMalloc(&worst, 8));
-    GK(cudaMemset(bad, 0, 8)); GK(cudaMemset(worst, 0, 8));
-    for (auto& p : params) nanCountK<<<64, 256, 0, STREAM>>>(p.w, p.n, bad);
+    GK(cudaMemsetAsync(bad, 0, 8, STREAM)); GK(cudaMemsetAsync(worst, 0, 8, STREAM));
+    if (total) nanCountSlabsK<<<(unsigned)std::min<size_t>(blocks(total), 1024), 256, 0, STREAM>>>(w, dParamOff, dParamN, dChunkParam, total, bad);
     unsigned long long nNan; GK(cudaMemcpy(&nNan, bad, 8, cudaMemcpyDeviceToHost));
     if (nNan) {
       for (auto& p : params) {
@@ -316,8 +727,8 @@ struct Boltz2Source {
       }
       fprintf(stderr, "boltz2 source: %llu source elements are neither read by the port nor carried by the map\n", nNan); exit(1);
     }
-    GK(cudaMemset(bad, 0, 8));
-    sourceCheckK<<<nRuns, 256, 0, STREAM>>>(runs, w, bad, worst);
+    GK(cudaMemsetAsync(bad, 0, 8, STREAM));
+    if (nRuns) sourceCheckK<<<nRuns, 256, 0, STREAM>>>(runs, w, bad, worst);
     if (nOther) sourceCheckK<<<nOther, 256, 0, STREAM>>>(otherRuns, w, bad, worst);
     unsigned long long nb2; double wd; GK(cudaMemcpy(&nb2, bad, 8, cudaMemcpyDeviceToHost)); GK(cudaMemcpy(&wd, worst, 8, cudaMemcpyDeviceToHost));
     GK(cudaFree(bad)); GK(cudaFree(worst)); GK(cudaFree(otherRuns));
@@ -332,22 +743,220 @@ struct Boltz2Source {
     for (auto& q : extra) printf("  (not read by the graph: %s)\n", q.name.c_str());
     if (nb2) exit(1);
   }
+
+  void buildSchedule(const std::vector<SourceRun>& host, const std::vector<uint32_t>& portIdx, const std::vector<size_t>& pOff) {
+    // 1. elementwise global reference counts across all live scatter targets (clamped at 2)
+    std::vector<uint8_t> ref(total, 0);
+    auto bump = [&](long long idx) {
+      if (idx >= 0 && (size_t)idx < total && ref[(size_t)idx] < 2) ++ref[(size_t)idx];
+    };
+    for (const SourceRun& R : host) {
+      if (R.kind == 0) continue;
+      for (uint32_t r = 0; r < R.rows; ++r) {
+        const long long ar = R.a0 + (long long)r * R.aRow, br = R.b0 + (long long)r * R.bRow;
+        for (uint32_t c = 0; c < R.cols; ++c) {
+          bump(ar + (long long)c * R.aCol);
+          if (R.kind == 2) bump(br + (long long)c * R.bCol);
+        }
+      }
+    }
+    // 2. compact 64-element fixed-point chunk table for DETERMINISTIC scatter on contended chunks
+    const size_t nChunks = total / 64;
+    std::vector<int> chunkFxOff(std::max<size_t>(nChunks, 1), -1), sharedChunks;
+    for (size_t c = 0; c < nChunks; ++c) {
+      bool shared = false;
+      const uint8_t* p = ref.data() + c * 64;
+      for (int j = 0; j < 64; ++j) if (p[j] >= 2) { shared = true; break; }
+      if (shared) {
+        chunkFxOff[c] = (int)(sharedChunks.size() * 64);
+        sharedChunks.push_back((int)c);
+      }
+    }
+    nSharedChunks = (unsigned)sharedChunks.size();
+    GK(cudaMalloc(&dChunkFxOff, chunkFxOff.size() * sizeof(int)));
+    GK(cudaMemcpyAsync(dChunkFxOff, chunkFxOff.data(), chunkFxOff.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    if (nSharedChunks) {
+      GK(cudaMalloc(&dSharedChunks, sharedChunks.size() * sizeof(int)));
+      GK(cudaMemcpyAsync(dSharedChunks, sharedChunks.data(), sharedChunks.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    }
+
+    // 3. classify each run: 2D shared-memory transpose tiles vs packed 1D/2D slices
+    std::vector<SourceTransTile> transTiles;
+    std::vector<SourceSlice> gSlices, sSlices;
+    constexpr uint32_t SLICE_MAX = 1024;
+    for (uint32_t ri = 0; ri < (uint32_t)host.size(); ++ri) {
+      const SourceRun& R = host[ri];
+      const uint32_t n = R.rows * R.cols;
+      if (!n) continue;
+      uint32_t flags = 0;
+      if (R.kind >= 1) {
+        bool uA = true, uB = R.kind == 2;
+        for (uint32_t r = 0; r < R.rows && (uA || uB); ++r) {
+          const long long ar = R.a0 + (long long)r * R.aRow, br = R.b0 + (long long)r * R.bRow;
+          for (uint32_t c = 0; c < R.cols; ++c) {
+            if (uA && ref[(size_t)(ar + (long long)c * R.aCol)] != 1) uA = false;
+            if (uB && ref[(size_t)(br + (long long)c * R.bCol)] != 1) uB = false;
+          }
+        }
+        if (uA) flags |= SR_UNIQ_A;
+        if (uB) flags |= SR_UNIQ_B;
+      }
+      if (R.kind == 2 && R.bRow == 0 && R.bCol == 1) flags |= SR_B_COL;
+      if (R.kind == 2 && R.bRow == 1 && R.bCol == 0) flags |= SR_B_ROW;
+
+      const bool isTrans = R.kind >= 1 && R.rows >= 8 && R.cols >= 8 && R.pRow >= (long long)R.cols &&
+                           R.aRow == 1 && (R.aCol >= 8 || R.aCol <= -8) &&
+                           (R.kind == 1 || (flags & (SR_B_COL | SR_B_ROW)) != 0);
+      if (isTrans) {
+        for (uint32_t r0 = 0; r0 < R.rows; r0 += 32)
+          for (uint32_t c0 = 0; c0 < R.cols; c0 += 32)
+            transTiles.push_back(SourceTransTile{ri, r0, c0, flags, portIdx[ri], pOff[ri]});
+        continue;
+      }
+      const bool flat1D = R.rows == 1 ||
+                          (R.pRow == (long long)R.cols &&
+                           (R.kind == 0 || R.aRow == (long long)R.cols * R.aCol) &&
+                           (R.kind != 2 || R.bRow == (long long)R.cols * R.bCol));
+      if (flat1D) flags |= SR_1D;
+      else if ((R.cols & (R.cols - 1u)) == 0) {
+        uint32_t sh = 0; while ((1u << sh) < R.cols) ++sh;
+        flags |= SR_POW2 | (sh << 16);
+      }
+      for (uint32_t e0 = 0; e0 < n; e0 += SLICE_MAX) {
+        const uint32_t cnt = std::min(SLICE_MAX, n - e0);
+        uint32_t sf = flags;
+        if constexpr (sizeof(real) == 4) {
+          if (flat1D && (R.kind == 0 || (R.kind == 1 && R.aCol == 1)) && (cnt & 3u) == 0 &&
+              (((uintptr_t)(R.pw + e0)) & 15u) == 0 &&
+              (R.kind == 0 || (((uintptr_t)(w + R.a0 + e0)) & 15u) == 0) &&
+              (!R.pg || (((uintptr_t)(R.pg + e0)) & 15u) == 0)) {
+            sf |= SR_VEC4;
+          }
+        }
+        const SourceSlice sl{ri, e0, cnt, sf, portIdx[ri], pOff[ri]};
+        gSlices.push_back(sl);
+        if (R.kind != 0) sSlices.push_back(sl);
+      }
+    }
+
+    auto packSlices = [](const std::vector<SourceSlice>& in, std::vector<SourcePackBlock>& blocksOut) {
+      for (uint32_t i = 0; i < (uint32_t)in.size();) {
+        if (in[i].count >= 512 || (in[i].flags & SR_VEC4)) {
+          blocksOut.push_back(SourcePackBlock{i, 1, in[i].count});
+          ++i;
+          continue;
+        }
+        uint32_t first = i, cnt = 0, tot = 0;
+        while (i < (uint32_t)in.size() && cnt < 32 && !(in[i].flags & SR_VEC4) && tot + in[i].count <= 1024) {
+          tot += in[i].count; ++cnt; ++i;
+        }
+        blocksOut.push_back(SourcePackBlock{first, cnt, tot});
+      }
+    };
+    std::vector<SourcePackBlock> gBlocks, sBlocks;
+    packSlices(gSlices, gBlocks);
+    packSlices(sSlices, sBlocks);
+
+    nTransTiles = (unsigned)transTiles.size();
+    nGatherBlocks = (unsigned)gBlocks.size();
+    nScatterBlocks = (unsigned)sBlocks.size();
+    if (nTransTiles) {
+      GK(cudaMalloc(&dTransTiles, transTiles.size() * sizeof(SourceTransTile)));
+      GK(cudaMemcpyAsync(dTransTiles, transTiles.data(), transTiles.size() * sizeof(SourceTransTile), cudaMemcpyHostToDevice, STREAM));
+    }
+    if (nGatherBlocks) {
+      GK(cudaMalloc(&dGatherSlices, gSlices.size() * sizeof(SourceSlice)));
+      GK(cudaMalloc(&dGatherBlocks, gBlocks.size() * sizeof(SourcePackBlock)));
+      GK(cudaMemcpyAsync(dGatherSlices, gSlices.data(), gSlices.size() * sizeof(SourceSlice), cudaMemcpyHostToDevice, STREAM));
+      GK(cudaMemcpyAsync(dGatherBlocks, gBlocks.data(), gBlocks.size() * sizeof(SourcePackBlock), cudaMemcpyHostToDevice, STREAM));
+    }
+    if (nScatterBlocks) {
+      GK(cudaMalloc(&dScatterSlices, sSlices.size() * sizeof(SourceSlice)));
+      GK(cudaMalloc(&dScatterBlocks, sBlocks.size() * sizeof(SourcePackBlock)));
+      GK(cudaMemcpyAsync(dScatterSlices, sSlices.data(), sSlices.size() * sizeof(SourceSlice), cudaMemcpyHostToDevice, STREAM));
+      GK(cudaMemcpyAsync(dScatterBlocks, sBlocks.data(), sBlocks.size() * sizeof(SourcePackBlock), cudaMemcpyHostToDevice, STREAM));
+    }
+
+    lastParamG.resize(params.size());
+    for (size_t i = 0; i < params.size(); ++i) lastParamG[i] = params[i].g;
+    lastPortG.resize(portParams.size());
+    for (size_t i = 0; i < portParams.size(); ++i) lastPortG[i] = portParams[i]->g;
+  }
+
   // the port's tensors from the sources (after every optimiser step, and after swapping in the EMA). 🔴 FROM WHERE THE
   // SOURCES ARE NOW, not from this slab: Of3Optimizer::swapEma swaps each parameter's POINTER with its EMA's, so
   // gathering from `w` rebuilt the live weights under the EMA's name - validation and the EMA's evaluation scored the
   // live ones, and the B-factor head (read through the pointer) the EMA's beside them. The EMA's slab lays the sources
   // out at the same 64-aligned offsets; a parameter that is not where that says is refused.
   void gather() {
+    if (params.empty()) return;
     const real* base = params[0].w - offset[0];
     for (size_t i = 0; i < params.size(); ++i)
       if (params[i].w != base + offset[i]) { fprintf(stderr, "boltz2 source: %s is not at its offset in the slab gathered from\n", names[i].c_str()); exit(1); }
-    sourceGatherK<<<nRuns, 256, 0, STREAM>>>(runs, base);
+    if (nTransTiles) sourceGatherTransK<<<nTransTiles, dim3(32, 8), 0, STREAM>>>(runs, dTransTiles, base);
+    if (nGatherBlocks) sourceGatherPackedK<<<nGatherBlocks, 256, 0, STREAM>>>(runs, dGatherSlices, dGatherBlocks, base);
   }
-  // the port's gradients onto the sources (their g zeroed first)
+
+  // the port's gradients onto the sources (their g zeroed first; frozen source or port parameters skipped, DETERMINISTIC
+  // contended chunks accumulated in 2^40 fixed point)
   void scatter() {
-    GK(cudaMemsetAsync(g, 0, total * sizeof(real), STREAM));
-    sourceScatterK<<<nRuns, 256, 0, STREAM>>>(runs, w, g);
+    if (params.empty()) return;
+    const real* mw = params[0].w - offset[0];
+    bool customParamG = false, anyParamG = false;
+    for (size_t i = 0; i < params.size(); ++i) {
+      if (params[i].g) anyParamG = true;
+      if (params[i].g != g + offset[i]) customParamG = true;
+    }
+    if (!anyParamG) return;
+    if (customParamG) {
+      bool changed = !dParamG;
+      if (!changed) {
+        for (size_t i = 0; i < params.size(); ++i) if (params[i].g != lastParamG[i]) { changed = true; break; }
+      }
+      if (changed) {
+        for (size_t i = 0; i < params.size(); ++i) lastParamG[i] = params[i].g;
+        if (!dParamG) GK(cudaMalloc(&dParamG, params.size() * sizeof(real*)));
+        GK(cudaMemcpyAsync(dParamG, lastParamG.data(), params.size() * sizeof(real*), cudaMemcpyHostToDevice, STREAM));
+      }
+      size_t maxN = 1;
+      for (const auto& p : params) if (p.g && p.n > maxN) maxN = p.n;
+      const unsigned bx = (unsigned)std::min<size_t>((maxN + 255) / 256, 256);
+      sourceZeroActiveParamsK<<<dim3(bx, (unsigned)params.size()), 256, 0, STREAM>>>(dParamG, dParamN, (int)params.size());
+    } else {
+      GK(cudaMemsetAsync(g, 0, total * sizeof(real), STREAM));
+    }
+
+    bool customPortG = dPortG != nullptr;
+    if (!customPortG) {
+      for (size_t i = 0; i < portParams.size(); ++i) if (portParams[i]->g != lastPortG[i]) { customPortG = true; break; }
+    }
+    if (customPortG) {
+      bool changed = !dPortG;
+      if (!changed) {
+        for (size_t i = 0; i < portParams.size(); ++i) if (portParams[i]->g != lastPortG[i]) { changed = true; break; }
+      }
+      if (changed) {
+        for (size_t i = 0; i < portParams.size(); ++i) lastPortG[i] = portParams[i]->g;
+        if (!dPortG) GK(cudaMalloc(&dPortG, std::max<size_t>(portParams.size(), 1) * sizeof(real*)));
+        if (!portParams.empty())
+          GK(cudaMemcpyAsync(dPortG, lastPortG.data(), portParams.size() * sizeof(real*), cudaMemcpyHostToDevice, STREAM));
+      }
+    }
+
+    Scratch sc;
+    unsigned long long* fxBuf = nullptr;
+    if (DETERMINISTIC && nSharedChunks > 0) {
+      const size_t nFx = (size_t)nSharedChunks * 64;
+      fxBuf = reinterpret_cast<unsigned long long*>(ARENA.get((nFx * 8 + sizeof(real) - 1) / sizeof(real)));
+      GK(cudaMemsetAsync(fxBuf, 0, nFx * 8, STREAM));
+    }
+    const SourceScatterCtx ctx{g, customParamG ? dParamG : nullptr, dParamOff, dChunkParam,
+                               customPortG ? dPortG : nullptr, fxBuf, dChunkFxOff};
+    if (nTransTiles) sourceScatterTransK<<<nTransTiles, dim3(32, 8), 0, STREAM>>>(runs, dTransTiles, mw, ctx);
+    if (nScatterBlocks) sourceScatterPackedK<<<nScatterBlocks, 256, 0, STREAM>>>(runs, dScatterSlices, dScatterBlocks, mw, ctx);
+    if (fxBuf) sourceFinishChunkFxK<<<nSharedChunks, 64, 0, STREAM>>>(dSharedChunks, fxBuf, ctx, total);
   }
+
   int index(const std::string& nm) const { for (size_t i = 0; i < names.size(); ++i) if (names[i] == nm) return (int)i; return -1; }
 };
 
