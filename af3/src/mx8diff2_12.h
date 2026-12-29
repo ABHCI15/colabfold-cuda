@@ -34,7 +34,7 @@
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
 #ifndef LF_MX8DF2_SHORT_SM12
-#define LF_MX8DF2_SHORT_SM12 0    // 1: 80x64 K128 ST2 + 64x96/64x128 wave-cost GEMM, UpSwiglu2 BM=96/128/160 wave-cost, QKVg graph fork; 0: stock
+#define LF_MX8DF2_SHORT_SM12 1    // 1: 80x64 K128 ST2 + 64x96/64x128 wave-cost GEMM, UpSwiglu2 BM=96/128/160 wave-cost, QKVg graph fork; 0: stock
 #endif
 #ifndef LF_MX8DF2_1P_SM12
 // (off: alone it is a third faster, but in a fold's replayed steps it is not: RTX PRO 6000, five samples, the diffusion stage +2.2% at 400 tokens
