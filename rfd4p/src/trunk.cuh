@@ -777,8 +777,11 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   const std::string tr = pre + ".transition_out";
   const bool doTri = d.useTriMult && hasW(wn(pre + ".tri_mult_out.linear_a_p.weight"));
   const std::string firstNorm = doTri ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
-  TP* norm = scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);      // (+16 rows: the triangle's GEMMs read a padded count)
-  if (rows % 16 != 0) CK(cudaMemsetAsync(norm + rows * P, 0, 16 * (size_t)P * sizeof(TP), STREAM));
+  auto allocNorm = [&]() {
+    TP* p = scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);  // the triangle GEMMs read a padded count
+    if (rows % 16 != 0) CK(cudaMemsetAsync(p + rows * P, 0, 16 * (size_t)P * sizeof(TP), STREAM));
+    return p;
+  };
 
   const bool fuse = longForm(rows, std::is_same_v<TZ, half>);
   // Infer transition hidden width from weight shape so bias-free pair transitions work too.
@@ -790,7 +793,6 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   if constexpr (std::is_same_v<TZ, half>)
     trI8 = !tr8 && transitionI8_80() && n >= trans_i8_80::PT_MIN_N &&
            P == trans_i8_80::PT_P && hidden == trans_i8_80::PT_H;
-  F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
   const uint8_t triBm = (layerIdx >= 0 && (size_t)layerIdx < d.triInBiasMask.size())
@@ -805,9 +807,13 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   if constexpr (std::is_same_v<TZ, half>) {
     raw = fuse && doTri && !triBiased && d.triMultGate == 0 && triInAvailable(P, d.TRI);
   }
+  // A raw or unfused INT8 transition reads z directly. Only its fallback needs norm.
+  TP* norm = trI8 && (raw || !fuse) ? nullptr : allocNorm();
+  F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
-  float2* st3 = (trI8 && doTri && fuse && raw) ? scratch<float2>("rfd4p.pu.st3", rows) : nullptr;
+  // On STREAM the outgoing triangle finishes reading st1 before the incoming one writes st3.
+  float2* st3 = trI8 ? st1 : nullptr;
   if (raw) {
     if (d.pairWrite == 1) hadamardThenLn<TZ, TP, true>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
     else hadamardThenLn<TZ, TP, false>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
@@ -869,7 +875,10 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
                              wn(tr + ".linear_2.weight"), wn(tr + ".linear_2.bias"))) {
         return;
       }
-      if (st3 || !fuse) layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
+      if (!norm) {
+        norm = allocNorm();
+        layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
+      }
     }
   }
 #endif
