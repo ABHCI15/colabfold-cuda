@@ -1556,7 +1556,11 @@ bool launch(bool pairBf16, bool tr, int C,
 #if LF_MXFP8_TRIIN_1P256_SM12
     case 256: {
       const unsigned grid = (unsigned)((cs + 127) / 128);
+#if LF_MX8TRI_LIVE_SM12
+      const int liveAb64 = liveAb;
+#else
       const int liveAb64 = liveAb * 2;
+#endif
       if (pairBf16) {
         if (tr) mx8TriIn1P256K<true, P16><<<grid, 256, SMEM_1P256, stream>>>(
             pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb64, ovf);

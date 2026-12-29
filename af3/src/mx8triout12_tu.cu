@@ -234,7 +234,11 @@ static __global__ void __launch_bounds__(NW * 32, MINB)
 mx8TriOut1PK(const __grid_constant__ CUtensorMap tmW, const uint4* sfW,
              const B16* prod, const float* cnScale, const float* cnOffset,
              const half* t2, P16* pair,
-             int L, int Lp, RectDesc rm, int K, unsigned* ovf) {
+             int L, int Lp, RectDesc rm, int K,
+#if LF_MX8TRI_LIVE_SM12
+             int prodLim,
+#endif
+             unsigned* ovf) {
 #if MX8TO12_DEV
   static_assert((C % 64) == 0 && C >= 256 && C <= 512, "wide C multiple of 64");
   static_assert(NW == 4 || NW == 8, "4 or 8 warps");
@@ -298,7 +302,11 @@ mx8TriOut1PK(const __grid_constant__ CUtensorMap tmW, const uint4* sfW,
     const bool validL = (rowL < plane);
     const size_t srcOff = validL ? rowL : 0;
     for (int c = cLoad0; c < kLim; c += cStep)
+#if LF_MX8TRI_LIVE_SM12
+      cp16(Ps + sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && c < prodLim);
+#else
       cp16(Ps + sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL);
+#endif
     cpCommit();
     cpWait<0>();
     __syncthreads();
@@ -526,6 +534,9 @@ mx8TriOut1PK(const __grid_constant__ CUtensorMap tmW, const uint4* sfW,
 #else
   (void)tmW; (void)sfW; (void)prod; (void)cnScale; (void)cnOffset; (void)t2; (void)pair;
   (void)L; (void)Lp; (void)rm; (void)K; (void)ovf;
+#if LF_MX8TRI_LIVE_SM12
+  (void)prodLim;
+#endif
 #endif
 }
 
@@ -584,8 +595,11 @@ void launch(int C, bool use8W,
             const CUtensorMap* tmW, const uint4* sfW,
             const B16* prod, const float* cnScale, const float* cnOffset,
             const half* t2, void* pair,
-            int L, int Lp, RectDesc rm, int K, unsigned* ovf, cudaStream_t stream) {
+            int L, int Lp, RectDesc rm, int K, int prodLim, unsigned* ovf, cudaStream_t stream) {
   if (!tmW) return;
+#if !LF_MX8TRI_LIVE_SM12
+  (void)prodLim;
+#endif
   size_t rows = rm.J ? rm.size : (size_t)Lp * (size_t)Lp;
   if (!rm.J && L > 0 && L < Lp) rows = (size_t)(L - 1) * Lp + L;
   P16* p16 = reinterpret_cast<P16*>(pair);
@@ -594,12 +608,20 @@ void launch(int C, bool use8W,
     constexpr int CC = decltype(cTag)::value;
     constexpr int MB = decltype(mbTag)::value;
     const unsigned grid = (unsigned)((rows + 63u) / 64u);
+#if LF_MX8TRI_LIVE_SM12
+    mx8TriOut1PK<CC, 4, MB><<<grid, 128, sm, stream>>>(*tmW, sfW, prod, cnScale, cnOffset, t2, p16, L, Lp, rm, K, prodLim, ovf);
+#else
     mx8TriOut1PK<CC, 4, MB><<<grid, 128, sm, stream>>>(*tmW, sfW, prod, cnScale, cnOffset, t2, p16, L, Lp, rm, K, ovf);
+#endif
   };
   auto go8 = [&](auto cTag) {
     constexpr int CC = decltype(cTag)::value;
     const unsigned grid = (unsigned)((rows + 127u) / 128u);
+#if LF_MX8TRI_LIVE_SM12
+    mx8TriOut1PK<CC, 8, 1><<<grid, 256, sm, stream>>>(*tmW, sfW, prod, cnScale, cnOffset, t2, p16, L, Lp, rm, K, prodLim, ovf);
+#else
     mx8TriOut1PK<CC, 8, 1><<<grid, 256, sm, stream>>>(*tmW, sfW, prod, cnScale, cnOffset, t2, p16, L, Lp, rm, K, ovf);
+#endif
   };
   switch (C) {
     case 256: go4(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{}); break;
