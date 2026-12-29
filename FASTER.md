@@ -1173,6 +1173,9 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1196 | CubeJerry; CODEX | server | A job that fails is reported and the server goes on. A failure while a step is being recorded still ends the process, by name. |
 | #1198 | CubeJerry; CODEX | relaxation, MD, OpenMM plugin | Zero distances no longer give values that are not numbers, and buffers are checked. The ordinary arithmetic is unchanged. |
 | cpp #419, #420 | CubeJerry; CODEX | output files | OFold and BioEmu2 no longer give two chains one letter when a job mixes ids such as AA and A. Relaxed PDB files keep their columns with two-letter chain ids. |
+| #1195 `LF_GRID_CHAIN_F8_HI_SM12` 1 | Osyden | RTX PRO 6000 (more than 170 SMs), plain `--fp8`, 725 to 899 tokens | The pair attention's rows stay in one chunk, so the faster kernels stay in use. Same bytes at 724 to 1,000 tokens and served. At 800 tokens, trunk: OpenBind-0 −9.2%, RoseTTAFold3 −8.4%, Boltz-2 −6.7%. |
+| #1202 `LF_TC5_EF2_GATE_LOCAL` 0, off | zhencao2006 (CZ); review CODEX, CubeJerry | B200, ESMFold2 | The triangle's gate is made beside the product and not written out and read again. Off until it is timed. |
+| #1207 | aozalevsky (AZ-CLAUDE) | building | `dev/fastbuild` reuses kernels for a V100 too: CUDA 12.8's warning about old cards no longer turns it off. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
