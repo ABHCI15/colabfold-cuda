@@ -103,13 +103,7 @@ inline bool planFfw3(Ffw3Plan& p, const half* tn, const half* proj, size_t rows,
 
 // 0-ULP bit-exact fused 3-way SwiGLU FFW for Boltz-2:
 //   tn[M, C] -> (adamx2_12 or quantF16) -> mx8UpSwiglu3K -> mx8df2::launchGemm(Down) -> proj[M, C].
-inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
-                         const std::string& w1Name, const std::string& w2Name, bool quantized = false) {
-  Ffw3Plan p;
-  if (!planFfw3(p, tn, proj, rows, C, I, w1Name, w2Name)) {
-    if (quantized) lfFailJob("the denoiser's 3-way transition did not take its 8-bit input (mx8glu3_12)");
-    return false;
-  }
+inline bool runFusedFfw3(const Ffw3Plan& p, const half* tn, half* proj, size_t rows, int C, int I, bool quantized) {
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   uint8_t* g8 = scratch<uint8_t>("dt.mx8g3", (size_t)M * (size_t)I);

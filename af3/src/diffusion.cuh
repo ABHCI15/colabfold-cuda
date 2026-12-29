@@ -6754,6 +6754,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
     bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
     [[maybe_unused]] bool tnMx2 = false, tnMx3 = false;
+    [[maybe_unused]] bool planMx3 = false;
+#if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    // One plan per block, shared by the fused writer and its consumer. Keep misses
+    // local to this invocation so a cold capture miss can retry on a later call.
+    mx8glu3_12::Ffw3Plan p3;
+    bool triedMx3 = false;
+    [[maybe_unused]] auto prepareMx3 = [&] {
+      if constexpr (std::is_same_v<T, half>) {
+        if (!triedMx3) {
+          triedMx3 = true;
+          planMx3 = mx8glu3_12::planFfw3(p3, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2");
+        }
+      }
+      return planMx3;
+    };
+#endif
     if constexpr (std::is_same_v<T, half>) {
       const bool on = fp8Denoiser();
       const bool dOn = fp8Denoiser();
@@ -6824,7 +6840,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       if (wUpI8 && (!useAct16 || LF_ACTBF_SM8X)) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false; }
       if (useAct16) { ADALN_ACT_BF = actBf; ADALN_ACT_F16 = actF16; }
-      [[maybe_unused]] bool planMx3 = false;
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         mx8df2::FfwPlan p2;
@@ -6835,11 +6850,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
 #if LF_ADA_MX2_SM12 && LF_ADA_MX2_GLU3_SM12 && LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
-        mx8glu3_12::Ffw3Plan p3;
-        if (!adamx2_12::ADALN_MX2.q8 && !useAct16 && !blk16 && !tok && !shardedQ && up && !wUpI8 && C == 768 && grows &&
-            mx8glu3_12::planFfw3(p3, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+        if (!adamx2_12::ADALN_MX2.q8 && !useAct16 && !ADA_RAW && !blk16 && !tok && !shardedQ && up && !wUpI8 &&
+            C == 768 && grows && n >= 195 && n <= 65535 && krows == 5 * n && ((ldr | ldn) & 3) == 0 && prepareMx3()) {
           adamx2_12::ADALN_MX2 = {p3.x8, p3.sfX, p3.ovf, false, false};
-          planMx3 = true;
         }
       }
 #endif
@@ -6902,7 +6915,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && up && !noResidual &&
-            mx8glu3_12::runFusedFfw3(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx3)) {
+            prepareMx3() && mx8glu3_12::runFusedFfw3(p3, at(tn, C), at(proj, C), krows, C, I, tnMx3)) {
           upSwF16Done = sp24Done = true;
         }
 #if LF_ADA_MX2_SM12 && LF_ADA_MX2_GLU3_SM12
