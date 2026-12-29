@@ -42,12 +42,12 @@ template <int N> static __device__ __forceinline__ void cpWait() { asm volatile(
 static __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 static __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 static __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -138,7 +138,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) ldsm4(la[ks], Xw + xAt(lane & 15, ks * 16 + (lane >> 4) * 8));
     __syncwarp();
-#pragma unroll
+#pragma unroll 1
     for (int it = 0; it < 8; ++it) {
       const int u = it * 32 + lane, r = u >> 4, c = (u & 15) * 8;
       const bool ok = (r < lenJ);
@@ -460,8 +460,10 @@ bool ready() {
   }
   if (maj != 12 || min != 0 || (size_t)maxSmem < SMEM) return false;
   cudaFuncAttributes a0{}, a1{};
-  if (cudaFuncGetAttributes(&a0, goutGin12K<true>) != cudaSuccess || a0.ptxVersion != 120 ||
-      cudaFuncGetAttributes(&a1, goutGin12K<false>) != cudaSuccess || a1.ptxVersion != 120) {
+  if (cudaFuncGetAttributes(&a0, goutGin12K<true>) != cudaSuccess ||
+      a0.binaryVersion != 120 || a0.ptxVersion < 120 || a0.numRegs <= 4 ||
+      cudaFuncGetAttributes(&a1, goutGin12K<false>) != cudaSuccess ||
+      a1.binaryVersion != 120 || a1.ptxVersion < 120 || a1.numRegs <= 4) {
     (void)cudaGetLastError();
     return false;
   }
