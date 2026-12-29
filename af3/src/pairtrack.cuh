@@ -4448,9 +4448,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   }
   const bool anyI8 = g80I8 || i8In;
+#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+  bool gridWaFull = false;
+  if constexpr (std::is_same_v<T, half>) {
+    gridWaFull = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
+                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
+                 gridwa::canFull(pre, pair, n, C, Wd, heads, pairs);
+  }
+#else
+  constexpr bool gridWaFull = false;
+#endif
   bool g16Fused = false;
   if constexpr (std::is_same_v<T, half>) {
-    g16Fused = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
+    g16Fused = !rawBias && !gFused && !anyI8 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
                grid16_80::prepareGrid16(pre, n, C, Wd, heads, pairs);
   }
   const bool anyFused80 = anyI8 || g16Fused;
@@ -4461,22 +4471,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   bool mx8FuseBias = false;
 #endif
   if constexpr (std::is_same_v<T, half>) {
-    mx8PairIn = !rawBias && !gFused && !anyFused80 && !mg::splitting(pair) && !GRID_JOIN.want &&
+    mx8PairIn = !rawBias && !gFused && !anyFused80 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
                 mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs);
   }
 #else
   constexpr bool mx8PairIn = false;
-#endif
-#if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
-  bool gridWaFull = false;
-  if constexpr (std::is_same_v<T, half>) {
-    gridWaFull = !rawBias && !gFused && !anyFused80 && !mx8PairIn && !mg::splitting(pair) && !GRID_JOIN.want &&
-                 (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
-                 gridwa::canFull(pre, pair, n, C, Wd, heads, pairs);
-  }
-#else
-  constexpr bool gridWaFull = false;
 #endif
   T* norm = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
   int stride = gridBiasStride(n);
