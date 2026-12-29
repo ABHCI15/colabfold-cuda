@@ -10,16 +10,20 @@
 //   - bwdBf80SingleK_BC128<DKV, CLIP>: Wave-3 128-key x 1-row backward for --no-db / non-rowShared (K >= 128,
 //     grid >= 216). Runs 256 threads at <= 127 regs, 0 B stack/spills, 41.5 KB SMEM -> 2 CTAs/SM = 16 warps/SM on
 //     A100/A30/RTX 3050 (+33% occupancy over 12w/SM base/W2), cutting dQ atomics and Q+dO reads 2x with HOut L2 order.
-//   - bwdBf80WarpRowK2<DKV, CLIP>, bwdBf80RowK<DKV, G, CLIP>, bwdBf80SingleK<DKV, CLIP>: BC=64 fallbacks for K < 128
-//     or small CTA counts (< 216), upgraded with HOut grid order (4x smaller Bias+dnb L2 working set).
-//   - gridFwdBf80K<WQ> & fwdBf80K<OT, WQ, CLIP>: XOR-swizzled ldmatrix.x4 / ldmatrix.x4.trans forward kernels with
-//     pre-scaled bias*LOG2E (biasBfL2), dynamic kaZero single-FFMA score path, NaN-safe alpha==1 skip, 4-stage
-//     software-pipelined EX2 interleaved with PV HMMA, and HOut grid order (4x smaller Bias L2 footprint); 0 B spills,
-//     16 warps/SM.
+//   - bwdBf80RowK<DKV, G, CLIP>, bwdBf80SingleK<DKV, CLIP>: BC=64 fallbacks for K < 128 or small CTA counts
+//     (< 216), upgraded with HOut grid order (4x smaller Bias+dnb L2 working set).
+//   - gridFwdBf80K<WQ> & fwdBf80K<OT, WQ, CLIP>: XOR-swizzled ldmatrix.x4 / ldmatrix.x4.trans forward kernels using
+//     standard unscaled biasBf (multiplied by LOG2E in FP32, matching bwdBf80* and backwardBf), dynamic kaZero fast
+//     path, NaN-safe alpha==1 skip, 4-stage software-pipelined EX2 interleaved with PV HMMA, and HOut grid order
+//     (4x smaller Bias L2 footprint); 0 B spills, 16 warps/SM.
 //
 // Portability: all sm_80 PTX is guarded by __CUDA_ARCH__ >= 800 so sm_75 builds emit clean empty stubs, and host
-// dispatch checks device compute capability major == 8, opt-in SMEM headroom, and ptxVersion in [80, 89).
+// dispatch checks device compute capability in [80, 89), opt-in SMEM headroom, and ptxVersion in [80, 89) per device
+// under a mutex with CUDA stream capture guards.
 #pragma once
+#include <array>
+#include <atomic>
+#include <mutex>
 
 #ifndef LF_GRAD_FLASH80
 #define LF_GRAD_FLASH80 0
@@ -33,17 +37,26 @@
 #ifndef LF_GRAD_FLASH80_MIN_CTAS_128
 #define LF_GRAD_FLASH80_MIN_CTAS_128 216
 #endif
-#ifndef LF_GRAD_FLASH80_WARPROW2
-#define LF_GRAD_FLASH80_WARPROW2 1
-#endif
-#ifndef LF_GRAD_FLASH80_WARPROW2_MIN_N
-#define LF_GRAD_FLASH80_WARPROW2_MIN_N 256
-#endif
 
 namespace grad {
 namespace flash {
 
 #if LF_GRAD_FLASH80
+
+// Runtime toggle (default true when compiled with -DLF_GRAD_FLASH80=1) and thread-local dispatch trace for gates.
+inline bool FLASH80_ENABLED = true;
+enum Flash80Path {
+  F80_NONE = 0,
+  F80_GRID_FWD = 1,
+  F80_FWD = 2,
+  F80_BWD_WR2_128 = 3,
+  F80_BWD_SGL_128 = 4,
+  F80_BWD_ROW4 = 5,
+  F80_BWD_ROW2 = 6,
+  F80_BWD_SGL64 = 7,
+};
+inline thread_local Flash80Path FLASH80_LAST_FWD = F80_NONE;
+inline thread_local Flash80Path FLASH80_LAST_BWD = F80_NONE;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ int swz32(int r, int c8) { return r * 32 + ((c8 ^ ((r >> 1) & 3)) << 3); }
@@ -255,39 +268,6 @@ __device__ __forceinline__ void computePAndDS16_Z(
 }
 #endif
 
-// Pre-scaled bias tile (bf16(bias * LOG2E)) for gridFwdBf80K so unmasked tiles evaluate logits in 1 FFMA/score.
-__global__ void biasBfL2K(Sdpa a, uint16_t* __restrict__ out, int Bb, int Hh, int Qp, int Kp) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= (size_t)Bb * Hh * Qp * Kp) return;
-  const int k = (int)(i % Kp), q = (int)((i / Kp) % Qp), h = (int)((i / ((size_t)Kp * Qp)) % Hh);
-  const int b = (int)(i / ((size_t)Kp * Qp * Hh));
-  float v = 0.f;
-  if (q < a.Q && k < a.K)
-    for (int j = 0; j < 2; ++j) {
-      const Bias& B = a.bias[j];
-      if (B.p && B.sq != 0) v += B.p[B.off(b) + h * B.sh + (long long)q * B.sq + k];
-    }
-  out[i] = (uint16_t)(bf2(v * LOG2E, 0.f) & 0xffff);
-#endif
-}
-
-inline BiasTile biasBfL2(const Sdpa& a, int Qp, int Kp) {
-  BiasTile t;
-  bool any = false, perB = false, perH = false;
-  for (int j = 0; j < 2; ++j) {
-    const Bias& B = a.bias[j];
-    if (B.p && B.sq != 0) { any = true; perB |= B.sb != 0; perH |= B.sh != 0; }
-  }
-  if (!any) return t;
-  const int Bb = perB ? a.B : 1, Hh = perH ? a.H : 1;
-  const size_t n = (size_t)Bb * Hh * Qp * Kp;
-  uint16_t* out = reinterpret_cast<uint16_t*>(ARENA.get((n + 1) / 2));
-  biasBfL2K<<<blocks(n), 256, 0, STREAM>>>(a, out, Bb, Hh, Qp, Kp);
-  t.p = out; t.sb = perB ? (long long)Hh * Qp * Kp : 0; t.sh = perH ? (long long)Qp * Kp : 0; t.ld = Kp;
-  return t;
-}
-
 template <int G>
 inline constexpr size_t bwdBf80RowSmem() {
   // dKV[(G-1)*16KB] + Tb[8KB] + Stg[2*8KB] + Kb[4KB] + QV[2*768B]
@@ -303,11 +283,6 @@ inline constexpr size_t bwdBf80WarpRow2Bc128Smem() {
 inline constexpr size_t bwdBf80SingleBc128Smem() {
   // Kb[8KB] + Stg[8KB] + Sb[8KB] + Tb[16KB] + QV[1KB] + KaS[512B] = 42,496 B (41.5 KB -> 2 CTAs/SM = 16w/SM on A100/A30/3050!)
   return 8192 + 8192 + 8192 + 16384 + 1024 + 512;
-}
-inline constexpr size_t bwdBf80WarpRow2Smem() {
-  // Kb[8KB] + Stg[32KB] + Tb[16KB] + Sb[8KB] + DnbRed[8KB] + QV[3KB] + KaS[512B] + RgPtrs[128B] + VaS1[4KB] = 81,536 B (79.6 KB)
-  // 2 * 81,536 = 163,072 B <= 166,912 B (163 KB opt-in) -> 2 CTAs/SM = 16 warps/SM on A100 & A30!
-  return 8192 + 32768 + 16384 + 8192 + 8192 + 3072 + 512 + 128 + 4096;
 }
 inline constexpr size_t bwdBf80SingleSmem() {
   // Kb[4KB] + Stg[2*8KB] + Tb[2*8KB] + QV[2*768B] = 38,400 B (37.5 KB -> 3 CTAs/SM on A100/A30)
@@ -937,376 +912,6 @@ bwdBf80SingleK_BC128(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc os_
       if (accV) { xv0 += ldOut(pv); xv1 += ldOut(pv + 1); }
       st2(pk, xk0, xk1);
       st2(pv, xv0, xv1);
-    }
-  }
-#endif
-}
-
-template <class DKV, bool CLIP>
-__global__ void __launch_bounds__(256, 2)
-bwdBf80WarpRowK2(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc os_,
-                 const float* __restrict__ lse, const float* __restrict__ Di,
-                 float* __restrict__ dq, int lddq, DKV* __restrict__ dk, int lddk,
-                 DKV* __restrict__ dv, int lddv, bool accK, bool accV,
-                 uint16_t* __restrict__ dqo, int ldqo, unsigned* __restrict__ cnt) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  constexpr int D = 32;
-  constexpr size_t QV_STRIDE = 192;
-  extern __shared__ __align__(16) unsigned char sm80[];
-  uint16_t* Kb     = reinterpret_cast<uint16_t*>(sm80);
-  uint16_t* Stg    = reinterpret_cast<uint16_t*>(sm80 + 8192);
-  uint16_t* Tb     = reinterpret_cast<uint16_t*>(sm80 + 40960);
-  uint16_t* Sb     = reinterpret_cast<uint16_t*>(sm80 + 57344);
-  float4*   DnbRed = reinterpret_cast<float4*>(sm80 + 65536);
-  float*    QV     = reinterpret_cast<float*>(sm80 + 73728);
-  float*    KaS    = reinterpret_cast<float*>(sm80 + 76800);
-  uint64_t* RgPtrs = reinterpret_cast<uint64_t*>(sm80 + 77312);
-  uint4*    VaS1   = reinterpret_cast<uint4*>(sm80 + 77440);
-
-  const int nkb = (a.K + BC - 1) / BC;
-  const int nbg = (a.B + 1) / 2;
-  const int kb  = blockIdx.x % nkb;
-  const int bg  = (blockIdx.x / nkb) % nbg;
-  const int h   = blockIdx.x / (nkb * nbg);
-  const int tid = threadIdx.x, rg = tid >> 7, ltid = tid & 127, lw = ltid >> 5;
-  const int lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int k0 = kb * BC, kl0 = lw * 16;
-  const int nq = (a.Q + 63) / 64;
-  auto isValidRow = [&]() { return (bg * 2 + rg) < a.B; };
-  {
-    const int bInit = bg * 2 + rg;
-    const int blInit = bInit < a.B ? bInit : (a.B - 1);
-    // Store per-row-group uniform element offsets in 128 B SMEM (added to kernel-param global pointers to preserve ATOMG/LDGSTS/STG!)
-    if (ltid == 0) {
-      const size_t bh = (size_t)blInit * a.H + h;
-      RgPtrs[rg * 8 + 0] = (uint64_t)((size_t)blInit * qs_.sB + (size_t)h * qs_.sH);
-      RgPtrs[rg * 8 + 1] = (uint64_t)((size_t)blInit * os_.sB + (size_t)h * os_.sH);
-      RgPtrs[rg * 8 + 2] = (uint64_t)(bh * a.Q);
-      RgPtrs[rg * 8 + 3] = (uint64_t)((bh + (size_t)a.B * a.H) * a.Q);
-      RgPtrs[rg * 8 + 4] = (uint64_t)((size_t)h * bt.sh + k0);
-      RgPtrs[rg * 8 + 5] = (uint64_t)((size_t)blInit * a.Q * lddq + h * D);
-      RgPtrs[rg * 8 + 6] = (uint64_t)((size_t)blInit * a.K * lddk + h * D);
-      RgPtrs[rg * 8 + 7] = (uint64_t)((size_t)blInit * a.K * lddv + h * D);
-    }
-  }
-  auto ldRgOff = [&](int idx) -> size_t {
-    uint64_t v;
-    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(RgPtrs + rg * 8 + idx));
-    asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(addr));
-    return (size_t)v;
-  };
-
-  auto kbRow  = [&](int r) { return Kb + r * 2048; };
-  auto stageQ = [&](int st, int r, int hq) { return Stg + (st * 2 + r) * 4096 + hq * 2048; };
-  auto stageO = [&](int st, int r, int hq) { return Stg + (st * 2 + r) * 4096 + hq * 2048 + 1024; };
-  auto sbRow  = [&](int r) { return Sb + r * 2048; };
-  auto qvPtr  = [&](int st, int r) { return QV + (st * 2 + r) * QV_STRIDE; };
-
-  auto loadH32Ptr = [&](uint16_t* dst, const uint16_t* base0, const HSrc& s, int n0, int rows) {
-    const uint16_t* base = base0 + (long long)n0 * s.sN;
-    const int ns = (rows * 4) / 128;
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      if (j >= ns) break;
-      const int i = ltid + j * 128;
-      const int r = i >> 2, c8 = i & 3;
-      const bool on = n0 + r < s.N;
-      cp16(dst + swz32(r, c8), on ? base + (long long)r * s.sN + (c8 << 3) : s.p, on);
-    }
-  };
-
-  int qCur = (nq > 1) ? (int)((unsigned)(bg + kb) % (unsigned)nq) : 0;
-
-  auto issueFrom = [&](int st, int q0, const uint16_t* qb0, const uint16_t* ob0,
-                       const uint16_t* tb0, const float* lseb, const float* lgb, const float* Dib) {
-    loadH32Ptr(stageQ(st, rg, 0), qb0, qs_, q0, 32);
-    loadH32Ptr(stageO(st, rg, 0), ob0, os_, q0, 32);
-    loadH32Ptr(stageQ(st, rg, 1), qb0, qs_, q0 + 32, 32);
-    loadH32Ptr(stageO(st, rg, 1), ob0, os_, q0 + 32, 32);
-    if (bt.p) {
-      const uint16_t* base = tb0 + (size_t)q0 * bt.ld;
-      uint16_t* dst = Tb + st * 4096;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int i = tid + j * 256;
-        const int r = i >> 3, c8 = i & 7;
-        cp16(dst + swz64(r, c8), base + (size_t)r * bt.ld + (c8 << 3), true);
-      }
-    }
-    if (ltid < 64) {
-      float* qv = qvPtr(st, rg);
-      const int q = q0 + ltid;
-      const bool in = q < a.Q;
-      cp4(qv + 3 * ltid,     in ? lseb + q : lseb, in);
-      cp4(qv + 3 * ltid + 1, in ? lgb  + q : lgb,  in);
-      cp4(qv + 3 * ltid + 2, in ? Dib  + q : Dib,  in);
-    }
-  };
-  uint32_t va0[4];
-  {
-    const int bInit = bg * 2 + rg;
-    const int blInit = bInit < a.B ? bInit : (a.B - 1);
-    loadH32Ptr(kbRow(rg), hrow(ks_, blInit, h, 0), ks_, k0, 64);
-    const size_t bh = (size_t)blInit * a.H + h;
-    const float* lseb0 = lse + bh * a.Q;
-    issueFrom(0, qCur * 64, hrow(qs_, blInit, h, 0), hrow(os_, blInit, h, 0),
-              bt.p ? bt.p + (size_t)h * bt.sh + k0 : nullptr,
-              lseb0, lseb0 + (size_t)a.B * a.H * a.Q, Di + bh * a.Q);
-    cpCommit();
-    if (ltid < 64) KaS[rg * 64 + ltid] = keyAdd(a, blInit, h, k0 + ltid);
-    aFragS(va0, vs_, blInit, h, k0 + kl0 + g, 2 * t);
-    uint32_t va1[4];
-    aFragS(va1, vs_, blInit, h, k0 + kl0 + g, 16 + 2 * t);
-    VaS1[tid] = make_uint4(va1[0], va1[1], va1[2], va1[3]);
-  }
-  float dka[4][4], dva[4][4];
-#pragma unroll
-  for (int n = 0; n < 4; ++n)
-#pragma unroll
-    for (int e = 0; e < 4; ++e) dka[n][e] = dva[n][e] = 0.f;
-
-  for (int it = 0; it < nq; ++it) {
-    const int st = it & 1, q0 = qCur * 64;
-    const int qNext = (qCur + 1 < nq) ? (qCur + 1) : 0;
-    if (it + 1 < nq) {
-      if (it == 0) __syncthreads();
-      const size_t bhOff = ldRgOff(2);
-      issueFrom(st ^ 1, qNext * 64,
-                qs_.p + ldRgOff(0),
-                os_.p + ldRgOff(1),
-                bt.p + ldRgOff(4),
-                lse + bhOff,
-                lse + ldRgOff(3),
-                Di + bhOff);
-    }
-    qCur = qNext;
-    cpCommit();
-    cpWait1();
-    __syncthreads();
-
-    const bool fullQ = q0 + 64 <= a.Q;
-    const bool fullTile = fullQ && (k0 + BC <= a.K);
-
-#pragma unroll 1
-    for (int hq = 0; hq < 2; ++hq) {
-      const uint16_t* Qs = stageQ(st, rg, hq);
-      const uint16_t* Os = stageO(st, rg, hq);
-      uint16_t* SbR = sbRow(rg);
-      const int owner = hq;
-
-      uint32_t ka[2][4];
-      {
-        const int m = lane >> 3, kr = kl0 + (m & 1) * 8 + (lane & 7), c_bit = m >> 1;
-        ldsm4(ka[0], kbRow(rg) + swz32(kr, c_bit));
-        ldsm4(ka[1], kbRow(rg) + swz32(kr, 2 + c_bit));
-      }
-
-      // Pipeline u=0 then u=1 (16 queries each) so P[0..1] dies before u=1 QK/dOV/softmax (0 spills, 0 SMEM parking!)
-      float dpt0[2][4], dpt1[2][4];
-      auto runHalf = [&](int u, float (&dptH)[2][4]) {
-        float saH[2][4];
-#pragma unroll
-        for (int k = 0; k < 2; ++k)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) saH[k][e] = dptH[k][e] = 0.f;
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          const int qr = (u * 2 + k) * 8 + (lane & 7), c8 = lane >> 3;
-          uint32_t qb4[4];
-          ldsm4(qb4, Qs + swz32(qr, c8));
-          mma16(saH[k], ka[0], qb4[0], qb4[1]);
-          mma16(saH[k], ka[1], qb4[2], qb4[3]);
-        }
-        {
-          uint32_t va1[4];
-          const unsigned va1Addr = static_cast<unsigned>(__cvta_generic_to_shared(VaS1 + tid));
-          asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
-                       : "=r"(va1[0]), "=r"(va1[1]), "=r"(va1[2]), "=r"(va1[3]) : "r"(va1Addr));
-#pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int qr = (u * 2 + k) * 8 + (lane & 7), c8 = lane >> 3;
-            uint32_t ob4[4];
-            ldsm4(ob4, Os + swz32(qr, c8));
-            mma16(dptH[k], va0, ob4[0], ob4[1]);
-            mma16(dptH[k], va1, ob4[2], ob4[3]);
-          }
-        }
-
-        const float ka0 = KaS[rg * 64 + kl0 + g], ka1 = KaS[rg * 64 + kl0 + g + 8];
-        computePAndDS16_80<CLIP>(saH, dptH, Tb + st * 4096, bt.p != nullptr, kl0,
-                                 qvPtr(st, rg), hq, u, q0, a.Q, fullQ, lane, t, a.scale, ka0, ka1);
-
-        const int mr = u * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
-        {
-          uint32_t pa[4];
-          cToA(pa, saH[0], saH[1]);
-#pragma unroll
-          for (int np = 0; np < 2; ++np) {
-            uint32_t bo[4];
-            ldT4(bo, Os + swz32(mr, np * 2 + (lane >> 4)));
-            mma16(dva[2 * np],     pa, bo[0], bo[1]);
-            mma16(dva[2 * np + 1], pa, bo[2], bo[3]);
-          }
-        }
-        {
-          uint32_t da[4];
-          cToA(da, dptH[0], dptH[1]);
-#pragma unroll
-          for (int np = 0; np < 2; ++np) {
-            uint32_t bq[4];
-            ldT4(bq, Qs + swz32(mr, np * 2 + (lane >> 4)));
-            mma16(dka[2 * np],     da, bq[0], bq[1]);
-            mma16(dka[2 * np + 1], da, bq[2], bq[3]);
-          }
-        }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          const int jj = u * 2 + k;
-          *reinterpret_cast<uint32_t*>(SbR + swz32(kl0 + g,     jj) + 2 * t) = bf2(dptH[k][0], dptH[k][1]);
-          *reinterpret_cast<uint32_t*>(SbR + swz32(kl0 + g + 8, jj) + 2 * t) = bf2(dptH[k][2], dptH[k][3]);
-        }
-        if (a.bias[0].grad && rg != owner) {
-          const bool vr = isValidRow();
-#pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int jj = u * 2 + k;
-            DnbRed[jj * 128 + ltid] = vr ? make_float4(dptH[k][0], dptH[k][1], dptH[k][2], dptH[k][3])
-                                         : make_float4(0.f, 0.f, 0.f, 0.f);
-          }
-        }
-      };
-
-      runHalf(0, dpt0);
-      runHalf(1, dpt1);
-
-      __syncthreads();
-
-      if (a.bias[0].grad && rg == owner) {
-        const bool vr = isValidRow();
-        real* g0 = a.bias[0].grad + h * a.bias[0].sh + k0;
-        const int bsq0 = (int)a.bias[0].sq;
-        const int qb = q0 + hq * 32 + 2 * t;
-        const int base = qb * bsq0 + kl0 + g;
-        auto flushHalf = [&](int u, const float (&dptH)[2][4]) {
-          if (fullTile) {
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-              const int jj = u * 2 + k;
-              const float4 p = DnbRed[jj * 128 + ltid];
-              const float v0 = (vr ? dptH[k][0] : 0.f) + p.x;
-              const float v1 = (vr ? dptH[k][1] : 0.f) + p.y;
-              const float v2 = (vr ? dptH[k][2] : 0.f) + p.z;
-              const float v3 = (vr ? dptH[k][3] : 0.f) + p.w;
-              const int o0 = base + jj * 8 * bsq0;
-              atomicAdd(g0 + o0,            v0);
-              atomicAdd(g0 + o0 + bsq0,     v1);
-              atomicAdd(g0 + o0 + 8,        v2);
-              atomicAdd(g0 + o0 + bsq0 + 8, v3);
-            }
-          } else {
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-              const int jj = u * 2 + k;
-              const float4 p = DnbRed[jj * 128 + ltid];
-              const float vv[4] = {
-                (vr ? dptH[k][0] : 0.f) + p.x, (vr ? dptH[k][1] : 0.f) + p.y,
-                (vr ? dptH[k][2] : 0.f) + p.z, (vr ? dptH[k][3] : 0.f) + p.w
-              };
-#pragma unroll
-              for (int e = 0; e < 4; ++e) {
-                const int qo = jj * 8 + (e & 1), ko = (e >> 1) * 8;
-                if (qb + qo < a.Q && k0 + kl0 + g + ko < a.K)
-                  atomicAdd(g0 + base + qo * bsq0 + ko, vv[e]);
-              }
-            }
-          }
-        };
-        flushHalf(0, dpt0);
-        flushHalf(1, dpt1);
-      }
-
-      const int q8_w = (lw & 1) * 2;
-      const int np_w = lw >> 1;
-      const int qw   = hq * 32 + (lw & 1) * 16;
-      float dqa[2][4];
-      dqa[0][0] = dqa[0][1] = dqa[0][2] = dqa[0][3] = 0.f;
-      dqa[1][0] = dqa[1][1] = dqa[1][2] = dqa[1][3] = 0.f;
-#pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        uint32_t A[4], bk[4];
-        {
-          const int m = lane >> 3;
-          const int k = s * 16 + (m >> 1) * 8 + (lane & 7);
-          ldT4(A, SbR + swz32(k, q8_w + (m & 1)));
-        }
-        const int kr = s * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
-        ldT4(bk, kbRow(rg) + swz32(kr, np_w * 2 + (lane >> 4)));
-        mma16(dqa[0], A, bk[0], bk[1]);
-        mma16(dqa[1], A, bk[2], bk[3]);
-      }
-      if (isValidRow()) {
-        float* dqb = dq + ldRgOff(5);
-        const int odd = g & 1;
-        const int cbase = np_w * 16 + 2 * t + odd;
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-          const int qe = q0 + qw + (g & ~1) + r * 8;
-          float* rowp = dqb + (long long)qe * lddq + cbase;
-          const bool in0 = fullQ || qe < a.Q;
-          const bool in1 = fullQ || (qe + 1 < a.Q);
-#pragma unroll
-          for (int n = 0; n < 2; ++n) {
-            const float c0 = dqa[n][r * 2] * a.scale, c1 = dqa[n][r * 2 + 1] * a.scale;
-            const float x = __shfl_xor_sync(~0u, odd ? c0 : c1, 4);
-            if (in0) atomicAdd(rowp + n * 8, odd ? x : c0);
-            if (in1) atomicAdd(rowp + lddq + n * 8, odd ? c1 : x);
-          }
-        }
-      }
-      if (hq == 0) __syncthreads();
-    }
-  }
-
-  const int bEnd = bg * 2 + rg;
-  const bool validEnd = bEnd < a.B;
-  if (dqo) {
-    int* lastP = reinterpret_cast<int*>(QV + 760);
-    __threadfence();
-    __syncthreads();
-    if (validEnd && ltid == 0) {
-      const size_t bh = (size_t)bEnd * a.H + h;
-      lastP[rg] = (atomicAdd(cnt + bh, 1u) == (unsigned)(nkb - 1));
-    }
-    __syncthreads();
-    if (validEnd && lastP[rg]) {
-      __threadfence();
-      const float* dqb = dq + ldRgOff(5);
-      for (int i = ltid; i < a.Q * (D / 4); i += 128) {
-        const int qq = i / (D / 4), c = (i % (D / 4)) * 4;
-        const float4 v = __ldcg(reinterpret_cast<const float4*>(dqb + (long long)qq * lddq + c));
-        *reinterpret_cast<uint2*>(dqo + ((size_t)bEnd * a.Q + qq) * ldqo + h * D + c) = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
-      }
-    }
-  }
-
-  if (validEnd) {
-    DKV* dkb = dk + ldRgOff(6);
-    DKV* dvb = dv + ldRgOff(7);
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      const int kk = k0 + kl0 + g + r * 8;
-      if (kk >= a.K) continue;
-#pragma unroll
-      for (int n = 0; n < 4; ++n) {
-        DKV* pk = dkb + (long long)kk * lddk + n * 8 + 2 * t;
-        DKV* pv = dvb + (long long)kk * lddv + n * 8 + 2 * t;
-        float xk0 = dka[n][r * 2] * a.scale, xk1 = dka[n][r * 2 + 1] * a.scale;
-        float xv0 = dva[n][r * 2],           xv1 = dva[n][r * 2 + 1];
-        if (accK) { xk0 += ldOut(pk); xk1 += ldOut(pk + 1); }
-        if (accV) { xv0 += ldOut(pv); xv1 += ldOut(pv + 1); }
-        st2(pk, xk0, xk1);
-        st2(pv, xv0, xv1);
-      }
     }
   }
 #endif
@@ -1967,8 +1572,9 @@ bwdBf80SingleK(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc os_,
 #endif
 }
 
-// Upgraded gridFwdBf80K<WQ>: expects bt pre-scaled by LOG2E (biasBfL2), uses dynamic kaZero single-FFMA score path,
-// NaN-safe alpha==1 rescale skip, and 4-stage software-pipelined EX2 (SFU) interleaved with PV HMMA (Tensor Core).
+// Upgraded gridFwdBf80K<WQ>: uses standard unscaled biasBf (multiplied by LOG2E in FP32, matching bwdBf80* and
+// backwardBf), dynamic kaZero fast path, NaN-safe alpha==1 rescale skip, and 4-stage software-pipelined EX2 (SFU)
+// interleaved with PV HMMA (Tensor Core).
 template <int WQ>
 __global__ void __launch_bounds__(32 * WQ, 512 / (32 * WQ))
 gridFwdBf80K(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_,
@@ -2084,8 +1690,8 @@ gridFwdBf80K(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_,
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             const uint32_t w = r4[jj * 2 + (e >> 1)];
-            const float biasL2 = __uint_as_float((e & 1) ? (w & 0xffff0000u) : (w << 16));
-            const float x = fmaf(sacc[j + jj][e], sl2, biasL2);
+            const float bias = __uint_as_float((e & 1) ? (w & 0xffff0000u) : (w << 16));
+            const float x = fmaf(sacc[j + jj][e], sl2, bias * LOG2E);
             sacc[j + jj][e] = x;
             rmax[e >> 1] = fmaxf(rmax[e >> 1], x);
           }
@@ -2102,8 +1708,8 @@ gridFwdBf80K(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_,
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             const uint32_t w = r4[jj * 2 + (e >> 1)];
-            const float biasL2 = __uint_as_float((e & 1) ? (w & 0xffff0000u) : (w << 16));
-            const float x = fmaf(sacc[j + jj][e], sl2, biasL2 + ((e & 1) ? kk.y : kk.x));
+            const float bias = __uint_as_float((e & 1) ? (w & 0xffff0000u) : (w << 16));
+            const float x = fmaf(sacc[j + jj][e], sl2, fmaf(bias, LOG2E, (e & 1) ? kk.y : kk.x));
             sacc[j + jj][e] = x;
             rmax[e >> 1] = fmaxf(rmax[e >> 1], x);
           }
@@ -2409,52 +2015,93 @@ fwdBf80K(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, OT* __restrict__ o, 
 #endif
 }
 
-inline bool flash80DeviceOk(const void* fn, size_t needSmem) {
-  int dev = 0, major = 0, minor = 0, optin = 0;
-  GK(cudaGetDevice(&dev));
-  GK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  GK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  GK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+inline bool flash80DeviceOk(int dev, const void* fn, size_t minOptin) {
+  int major = 0, minor = 0, optin = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
   const int cc = major * 10 + minor;
-  if (cc < 80 || cc >= 89 || (size_t)optin < needSmem) return false;
+  if (cc < 80 || cc >= 89 || (size_t)optin < minOptin) return false;
   cudaFuncAttributes fa{};
-  if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) return false;
+  if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
   return fa.ptxVersion >= 80 && fa.ptxVersion < 89;
 }
 
-inline bool flash80GridFwdReady() {
-  static bool init80 = false, ready = false;
-  if (!init80) {
-    constexpr size_t s8 = fwdBf80Smem<8>(), s4 = fwdBf80Smem<4>();
-    const bool ok8 = flash80DeviceOk((const void*)gridFwdBf80K<8>, s8);
-    const bool ok4 = flash80DeviceOk((const void*)gridFwdBf80K<4>, s4);
-    ready = ok8 || ok4;
-    init80 = true;
+template <class Fn>
+inline bool flash80PrepKernel(int dev, Fn fn, size_t needSmem, size_t minOptin, bool carveout100 = false) {
+  if (!flash80DeviceOk(dev, (const void*)fn, minOptin)) return false;
+  if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)needSmem) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
   }
-  return ready;
+  if (carveout100 && cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return true;
 }
 
-inline bool launchGridFwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, const HSrc& ks_, const HSrc& vs_,
+// Per-device, thread-safe, CUDA-capture-safe attribute initializer (matches flash_tc5.cuh::bwdTcRun).
+// Returns 0 on failure / active capture before cache warm; otherwise bit 7 (0x80) | kernel-ok bitmask.
+template <class InitFn>
+inline uint8_t flash80GetState(std::mutex& mu, std::array<std::atomic<uint8_t>, 64>& cache, InitFn&& initFn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  uint8_t st = dev < (int)cache.size() ? cache[dev].load(std::memory_order_acquire) : uint8_t(0);
+  if (st & 0x80u) return st;
+  std::lock_guard<std::mutex> hold(mu);
+  st = dev < (int)cache.size() ? cache[dev].load(std::memory_order_relaxed) : uint8_t(0);
+  if (st & 0x80u) return st;
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  // With --default-stream per-thread, even a zero handle can be capturing.
+  // Only a valid active capture can record the fallback. Leave this cache cold.
+  GK(cudaStreamIsCapturing(STREAM, &cs));
+  if (cs == cudaStreamCaptureStatusActive) return 0;
+  if (cs == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
+  st = (uint8_t)(0x80u | (initFn(dev) & 0x7fu));
+  if (dev < (int)cache.size()) cache[dev].store(st, std::memory_order_release);
+  return st;
+}
+
+inline bool launchGridFwdBf80(const Sdpa& a, const BiasTile& bt, const __nv_bfloat16* q, int ldq,
+                              const __nv_bfloat16* k, int ldk, const __nv_bfloat16* v, int ldv,
                               __nv_bfloat16* o, int ldo, float* lse, __nv_bfloat16* gate, int ldg,
                               __nv_bfloat16* og, int ldog, const float* ka2, int kpad) {
-  if (a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0) return false;
-  static bool init80 = false, ok8 = false, ok4 = false;
-  if (!init80) {
+  FLASH80_LAST_FWD = F80_NONE;
+  if (!FLASH80_ENABLED || a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0) return false;
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = flash80GetState(mu, cache, [](int dev) -> uint8_t {
     constexpr size_t s8 = fwdBf80Smem<8>(), s4 = fwdBf80Smem<4>();
-    ok8 = flash80DeviceOk((const void*)gridFwdBf80K<8>, s8);
-    if (ok8) GK(cudaFuncSetAttribute(gridFwdBf80K<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s8));
-    ok4 = flash80DeviceOk((const void*)gridFwdBf80K<4>, s4);
-    if (ok4) GK(cudaFuncSetAttribute(gridFwdBf80K<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s4));
-    init80 = true;
-  }
+    uint8_t bits = 0;
+    if (flash80PrepKernel(dev, gridFwdBf80K<8>, s8, s8)) bits |= 1u;
+    if (flash80PrepKernel(dev, gridFwdBf80K<4>, s4, s4)) bits |= 2u;
+    return bits;
+  });
+  const bool ok8 = (st & 1u) != 0, ok4 = (st & 2u) != 0;
+  if (!ok8 && !ok4) return false;
+  const HSrc qs_ = hsrc<32>(q, ldq, a.B, a.Q, a.H), ks_ = hsrc<32>(k, ldk, a.B, a.K, a.H), vs_ = hsrc<32>(v, ldv, a.B, a.K, a.H);
   if (ok8 && a.Q >= 64) {
     const size_t grid = (size_t)((a.Q + 127) / 128) * a.H * a.B;
     gridFwdBf80K<8><<<(unsigned)grid, 256, fwdBf80Smem<8>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse, gate, ldg, og, ldog, ka2, kpad);
+    GK(cudaGetLastError());
+    FLASH80_LAST_FWD = F80_GRID_FWD;
     return true;
   }
   if (ok4) {
     const size_t grid = (size_t)((a.Q + 63) / 64) * a.H * a.B;
     gridFwdBf80K<4><<<(unsigned)grid, 128, fwdBf80Smem<4>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse, gate, ldg, og, ldog, ka2, kpad);
+    GK(cudaGetLastError());
+    FLASH80_LAST_FWD = F80_GRID_FWD;
     return true;
   }
   return false;
@@ -2463,32 +2110,34 @@ inline bool launchGridFwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_
 template <class OT>
 inline bool launchFwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, const HSrc& ks_, const HSrc& vs_,
                           OT* o, int ldo, float* lse) {
-  if (a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0 || a.seqQ || a.seqK || a.bias[1].p) return false;
-  static bool init80 = false, ok8 = false, ok4 = false;
-  if (!init80) {
+  FLASH80_LAST_FWD = F80_NONE;
+  if (!FLASH80_ENABLED || a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0 || a.seqQ || a.seqK || a.bias[1].p) return false;
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = flash80GetState(mu, cache, [](int dev) -> uint8_t {
     constexpr size_t s8 = fwdBf80Smem<8>(), s4 = fwdBf80Smem<4>();
-    ok8 = flash80DeviceOk((const void*)fwdBf80K<OT, 8, false>, s8);
-    if (ok8) {
-      GK(cudaFuncSetAttribute(fwdBf80K<OT, 8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s8));
-      GK(cudaFuncSetAttribute(fwdBf80K<OT, 8, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s8));
-    }
-    ok4 = flash80DeviceOk((const void*)fwdBf80K<OT, 4, false>, s4);
-    if (ok4) {
-      GK(cudaFuncSetAttribute(fwdBf80K<OT, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s4));
-      GK(cudaFuncSetAttribute(fwdBf80K<OT, 4, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s4));
-    }
-    init80 = true;
-  }
+    uint8_t bits = 0;
+    if (flash80PrepKernel(dev, fwdBf80K<OT, 8, false>, s8, s8) &&
+        flash80PrepKernel(dev, fwdBf80K<OT, 8, true>,  s8, s8)) bits |= 1u;
+    if (flash80PrepKernel(dev, fwdBf80K<OT, 4, false>, s4, s4) &&
+        flash80PrepKernel(dev, fwdBf80K<OT, 4, true>,  s4, s4)) bits |= 2u;
+    return bits;
+  });
+  const bool ok8 = (st & 1u) != 0, ok4 = (st & 2u) != 0;
   if (ok8 && a.Q >= 64) {
     const size_t grid = (size_t)((a.Q + 127) / 128) * a.H * a.B;
     if (a.clip) fwdBf80K<OT, 8, true><<<(unsigned)grid, 256, fwdBf80Smem<8>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse);
     else        fwdBf80K<OT, 8, false><<<(unsigned)grid, 256, fwdBf80Smem<8>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse);
+    GK(cudaGetLastError());
+    FLASH80_LAST_FWD = F80_FWD;
     return true;
   }
   if (ok4) {
     const size_t grid = (size_t)((a.Q + 63) / 64) * a.H * a.B;
     if (a.clip) fwdBf80K<OT, 4, true><<<(unsigned)grid, 128, fwdBf80Smem<4>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse);
     else        fwdBf80K<OT, 4, false><<<(unsigned)grid, 128, fwdBf80Smem<4>(), STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse);
+    GK(cudaGetLastError());
+    FLASH80_LAST_FWD = F80_FWD;
     return true;
   }
   return false;
@@ -2499,59 +2148,31 @@ inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
                           const HSrc& os_, const float* lse, const float* Di, float* dq, int lddq, DKV* dk, int lddk,
                           DKV* dv, int lddv, bool accK, bool accV, uint16_t* dqoK, int ldqo, unsigned* cnt,
                           bool rowShared, bool hasFx) {
-  if (a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0 || a.seqQ || a.seqK || a.dqFx || hasFx || a.bias[1].grad)
+  FLASH80_LAST_BWD = F80_NONE;
+  if (!FLASH80_ENABLED || a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0 || a.seqQ || a.seqK || a.dqFx || hasFx || a.bias[1].grad)
     return false;
-  static bool init80 = false, okWR2_128 = false, okSgl128 = false, okWarpRow2 = false, okRow4 = false, okRow2 = false, okSgl = false;
-  if (!init80) {
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = flash80GetState(mu, cache, [](int dev) -> uint8_t {
     constexpr size_t sw2_128 = bwdBf80WarpRow2Bc128Smem(), ss128 = bwdBf80SingleBc128Smem();
-    constexpr size_t sw2 = bwdBf80WarpRow2Smem(), s4 = bwdBf80RowSmem<4>(), s2 = bwdBf80RowSmem<2>(), s1 = bwdBf80SingleSmem();
-    int dev = 0, optin = 0;
-    GK(cudaGetDevice(&dev));
-    GK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-    // BC=128 kernels: 74.1 KB (2 CTAs/SM = 16w/SM on 163 KB sm_80, 1 CTA/SM = 8w/SM on 99 KB sm_86) and 41.5 KB (2 CTAs/SM = 16w/SM on both).
-    okWR2_128 = (size_t)optin >= sw2_128 && flash80DeviceOk((const void*)bwdBf80WarpRowK2_BC128<DKV, false>, sw2_128);
-    if (okWR2_128) {
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2_BC128<DKV, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sw2_128));
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2_BC128<DKV, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2_BC128<DKV, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sw2_128));
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2_BC128<DKV, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    okSgl128 = (size_t)optin >= 2 * ss128 && flash80DeviceOk((const void*)bwdBf80SingleK_BC128<DKV, false>, ss128);
-    if (okSgl128) {
-      GK(cudaFuncSetAttribute(bwdBf80SingleK_BC128<DKV, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ss128));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK_BC128<DKV, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK_BC128<DKV, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ss128));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK_BC128<DKV, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    // BC=64 fallbacks require >= 2 CTAs/SM SMEM headroom for WarpRowK2 (163 KB+), Row4 (160 KB+), and Row2 (96 KB+).
-    okWarpRow2 = (size_t)optin >= 2 * sw2 && flash80DeviceOk((const void*)bwdBf80WarpRowK2<DKV, false>, sw2);
-    if (okWarpRow2) {
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2<DKV, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sw2));
-      GK(cudaFuncSetAttribute(bwdBf80WarpRowK2<DKV, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    okRow4 = (size_t)optin >= 2 * s4 && flash80DeviceOk((const void*)bwdBf80RowK<DKV, 4, false>, s4);
-    if (okRow4) {
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s4));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 4, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s4));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 4, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    okRow2 = (size_t)optin >= 2 * s2 && flash80DeviceOk((const void*)bwdBf80RowK<DKV, 2, false>, s2);
-    if (okRow2) {
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s2));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 2, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s2));
-      GK(cudaFuncSetAttribute(bwdBf80RowK<DKV, 2, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    okSgl = flash80DeviceOk((const void*)bwdBf80SingleK<DKV, false>, s1);
-    if (okSgl) {
-      GK(cudaFuncSetAttribute(bwdBf80SingleK<DKV, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s1));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK<DKV, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK<DKV, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s1));
-      GK(cudaFuncSetAttribute(bwdBf80SingleK<DKV, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    }
-    init80 = true;
-  }
+    constexpr size_t s4 = bwdBf80RowSmem<4>(), s2 = bwdBf80RowSmem<2>(), s1 = bwdBf80SingleSmem();
+    uint8_t bits = 0;
+    // BC=128 kernels: 74.1 KB (2 CTAs/SM on 163 KB sm_80, 1 CTA/SM on 99 KB sm_86) and 41.5 KB (2 CTAs/SM on both).
+    if (flash80PrepKernel(dev, bwdBf80WarpRowK2_BC128<DKV, false>, sw2_128, sw2_128, true) &&
+        flash80PrepKernel(dev, bwdBf80WarpRowK2_BC128<DKV, true>,  sw2_128, sw2_128, true)) bits |= 1u;
+    if (flash80PrepKernel(dev, bwdBf80SingleK_BC128<DKV, false>, ss128, 2 * ss128, true) &&
+        flash80PrepKernel(dev, bwdBf80SingleK_BC128<DKV, true>,  ss128, 2 * ss128, true)) bits |= 2u;
+    // BC=64 fallbacks require >= 2 CTAs/SM SMEM headroom for Row4 (160 KB+) and Row2 (96 KB+).
+    if (flash80PrepKernel(dev, bwdBf80RowK<DKV, 4, false>, s4, 2 * s4, true) &&
+        flash80PrepKernel(dev, bwdBf80RowK<DKV, 4, true>,  s4, 2 * s4, true)) bits |= 4u;
+    if (flash80PrepKernel(dev, bwdBf80RowK<DKV, 2, false>, s2, 2 * s2, true) &&
+        flash80PrepKernel(dev, bwdBf80RowK<DKV, 2, true>,  s2, 2 * s2, true)) bits |= 8u;
+    if (flash80PrepKernel(dev, bwdBf80SingleK<DKV, false>, s1, s1, true) &&
+        flash80PrepKernel(dev, bwdBf80SingleK<DKV, true>,  s1, s1, true)) bits |= 16u;
+    return bits;
+  });
+  const bool okWR2_128 = (st & 1u) != 0, okSgl128 = (st & 2u) != 0;
+  const bool okRow4 = (st & 4u) != 0, okRow2 = (st & 8u) != 0, okSgl = (st & 16u) != 0;
 
   const int nkb = (a.K + BC - 1) / BC;
   const int nkb128 = (a.K + 127) / 128;
@@ -2567,26 +2188,25 @@ inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
         else
           bwdBf80WarpRowK2_BC128<DKV, false><<<(unsigned)grid128, 256, bwdBf80WarpRow2Bc128Smem(), STREAM>>>(
               a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
+        GK(cudaGetLastError());
+        FLASH80_LAST_BWD = F80_BWD_WR2_128;
         return true;
       }
-    }
-    if (wantG == 0 && LF_GRAD_FLASH80_WARPROW2 && okWarpRow2 && !a.clip &&
-        a.B >= LF_GRAD_FLASH80_WARPROW2_MIN_N && a.K >= LF_GRAD_FLASH80_WARPROW2_MIN_N) {
-      const size_t grid = (size_t)nkb * a.H * ((a.B + 1) / 2);
-      bwdBf80WarpRowK2<DKV, false><<<(unsigned)grid, 256, bwdBf80WarpRow2Smem(), STREAM>>>(
-          a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
-      return true;
     }
     if ((wantG == 0 || wantG == 4) && okRow4 && a.B >= 4) {
       const size_t grid = (size_t)nkb * a.H * ((a.B + 3) / 4);
       if (a.clip) bwdBf80RowK<DKV, 4, true><<<(unsigned)grid, THREADS, bwdBf80RowSmem<4>(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
       else        bwdBf80RowK<DKV, 4, false><<<(unsigned)grid, THREADS, bwdBf80RowSmem<4>(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
+      GK(cudaGetLastError());
+      FLASH80_LAST_BWD = F80_BWD_ROW4;
       return true;
     }
     if ((wantG == 0 || wantG == 2) && okRow2 && a.B >= 2) {
       const size_t grid = (size_t)nkb * a.H * ((a.B + 1) / 2);
       if (a.clip) bwdBf80RowK<DKV, 2, true><<<(unsigned)grid, THREADS, bwdBf80RowSmem<2>(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
       else        bwdBf80RowK<DKV, 2, false><<<(unsigned)grid, THREADS, bwdBf80RowSmem<2>(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
+      GK(cudaGetLastError());
+      FLASH80_LAST_BWD = F80_BWD_ROW2;
       return true;
     }
   }
@@ -2599,6 +2219,8 @@ inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
       else
         bwdBf80SingleK_BC128<DKV, false><<<(unsigned)grid128, 256, bwdBf80SingleBc128Smem(), STREAM>>>(
             a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
+      GK(cudaGetLastError());
+      FLASH80_LAST_BWD = F80_BWD_SGL_128;
       return true;
     }
   }
@@ -2606,6 +2228,8 @@ inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
     const size_t grid = (size_t)nkb * a.H * a.B;
     if (a.clip) bwdBf80SingleK<DKV, true><<<(unsigned)grid, THREADS, bwdBf80SingleSmem(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
     else        bwdBf80SingleK<DKV, false><<<(unsigned)grid, THREADS, bwdBf80SingleSmem(), STREAM>>>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqoK, ldqo, cnt);
+    GK(cudaGetLastError());
+    FLASH80_LAST_BWD = F80_BWD_SGL64;
     return true;
   }
   return false;
