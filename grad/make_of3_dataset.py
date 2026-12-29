@@ -121,8 +121,16 @@ def main():
         sys.exit(f"--max-resolution must be finite and > 0 (got {a.max_resolution})")
     if a.released_before and _parse_iso_date(a.released_before) is None:
         sys.exit(f"--released-before must be a valid YYYY-MM-DD date (got {a.released_before!r})")
-    ids = open(a.ids).read().split() if os.path.exists(a.ids) else [x for x in a.ids.split(",") if x]
-    val = [x for x in a.val.split(",") if x]
+    if os.path.exists(a.ids):
+        with open(a.ids) as f:
+            raw_ids = f.read().split()
+    else:
+        raw_ids = a.ids.split(",")
+    ids = list(dict.fromkeys(x.strip().lower() for x in raw_ids if x.strip()))
+    val = list(dict.fromkeys(x.strip().lower() for x in a.val.split(",") if x.strip()))
+    overlap = sorted(set(ids) & set(val))
+    if overlap:
+        sys.exit(f"PDB ids appear in both --ids and --val: {', '.join(overlap)}")
     raw = os.path.join(a.out, "raw"); os.makedirs(raw, exist_ok=True)
     built = {}
     for pdb in ids + val:

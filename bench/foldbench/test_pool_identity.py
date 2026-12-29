@@ -124,6 +124,64 @@ class PoolIdentityTests(unittest.TestCase):
         self.assertIn("[-100.00, -100.00]", result.stdout)
         self.assertIn("FAIL", result.stdout)
 
+    def test_reused_run_across_pooled_pairs_is_refused(self):
+        write_run(self.root, "mode", self.reference, [(42, 0, 0.8)])
+        write_run(self.root, "other", self.reference, [(42, 0, 0.8)])
+        ok = subprocess.run(
+            [sys.executable, pool.__file__, "default:default", "mode:mode"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for repeat in ("default:mode", "mode/.:other", "other:mode/"):
+            with self.subTest(repeat=repeat):
+                result = subprocess.run(
+                    [sys.executable, pool.__file__, "default:mode", repeat],
+                    cwd=self.root, capture_output=True, text=True,
+                )
+                self.assert_rejected(result, "more than one pooled pair")
+
+    def test_seed_ids_validates_declared_seeds_and_list(self):
+        run = self.root / "seedcheck"
+        folder = run / "eval" / "run"
+        folder.mkdir(parents=True)
+        (folder / "prediction_reference.csv").write_text("pdb_id,seed\na,41\nb,42\n", encoding="utf-8")
+        meta = run / "run.json"
+        for seeds in ("the input's", [41]):
+            meta.write_text(json.dumps({"seeds": seeds}), encoding="utf-8")
+            self.assertEqual(pool.seed_ids(str(run), {"a"}), {41})
+        meta.write_text(json.dumps({"seeds": [41]}), encoding="utf-8")
+        self.assertEqual(pool.seed_ids(str(run), {"missing"}), {41})
+        meta.write_text(json.dumps({"seeds": "41"}), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "run.json"):
+            pool.seed_ids(str(run), {"b"})
+        meta.write_text(json.dumps({"seeds": [41, 42]}), encoding="utf-8")
+        self.assertEqual(pool.seed_ids(str(run), {"a"}), {41, 42})
+
+    def test_seed_ids_rejects_bool_and_preserves_json_float_precision(self):
+        run = self.root / "seedjson"
+        folder = run / "eval" / "run"
+        folder.mkdir(parents=True)
+        (folder / "prediction_reference.csv").write_text(
+            "pdb_id,seed\nhi,9007199254740993\nlo,9007199254740992\n",
+            encoding="utf-8",
+        )
+        meta = run / "run.json"
+        for bad in (
+            '{"seeds": [true]}',
+            '{"seeds": [false]}',
+            '{"seeds": 1.0000000000000001}',
+            '{"seeds": [1.0000000000000001]}',
+        ):
+            with self.subTest(raw_json=bad):
+                meta.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "seed"):
+                    pool.seed_ids(str(run), {"hi"})
+
+        meta.write_text('{"seeds": [9007199254740993.0]}', encoding="utf-8")
+        self.assertEqual(pool.seed_ids(str(run), {"hi"}), {9007199254740993})
+        with self.assertRaisesRegex(SystemExit, "run.json"):
+            pool.seed_ids(str(run), {"lo"})
+
 
 if __name__ == "__main__":
     unittest.main()

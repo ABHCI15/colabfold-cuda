@@ -74,7 +74,7 @@ class MakeOf3DatasetTests(unittest.TestCase):
 
             self.assertEqual(mmseqs_called, [])
             clusters = (Path(tmp) / "clusters.txt").read_text()
-            self.assertIn("1RNA 1 rna:AUGC", clusters)
+            self.assertIn("1rna 1 rna:AUGC", clusters)
 
     def test_release_date_ignores_placeholders_and_unquotes_iso_dates(self):
         cases = [
@@ -152,6 +152,48 @@ class MakeOf3DatasetTests(unittest.TestCase):
                 ):
                     with self.assertRaises(SystemExit, msg=f"--released-before={bad!r} was not rejected"):
                         MOD.main()
+
+    def test_case_variant_duplicates_deduplicated_and_preserve_cluster_weight(self):
+        fake_gemmi = types.SimpleNamespace(
+            read_structure=lambda p: types.SimpleNamespace(resolution=2.0)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            built_calls = []
+
+            def fake_run(cmd, **kw):
+                built_calls.append(cmd[3])
+                out_dir = Path(cmd[3])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "job.json").write_text(json.dumps({"sequences": [{"rna": {"sequence": "AUGC"}}]}))
+                (out_dir / "example.txt").write_text("job.json preferred=1 weight=3.0\n")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            with mock.patch.object(MOD, "gemmi", fake_gemmi), \
+                    mock.patch.object(MOD, "fetch", side_effect=lambda pdb, raw: os.path.join(raw, f"{pdb}.cif")), \
+                    mock.patch.object(MOD, "release_date", return_value="2020-01-01"), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "argv", [
+                        "make_of3_dataset.py", "--ids=1BRS,1brs,1BrS", "--val=6MRR,6mrr", f"--out={tmp}"
+                    ]):
+                MOD.main()
+
+            self.assertEqual(len(built_calls), 2, f"duplicate PDBs were built multiple times: {built_calls}")
+            train_lines = [l for l in (Path(tmp) / "train.txt").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(train_lines), 1)
+            self.assertIn("weight=3", train_lines[0])
+            val_lines = [l for l in (Path(tmp) / "val.txt").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(val_lines), 1)
+
+    def test_ids_val_overlap_aborts_before_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                MOD, "fetch", side_effect=AssertionError("overlap between --ids and --val reached fetch")
+            ), mock.patch.object(
+                sys, "argv", ["make_of3_dataset.py", "--ids=1BRS,2XYZ", "--val=1brs", f"--out={tmp}"]
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    MOD.main()
+            self.assertIn("1brs", str(cm.exception))
 
 
 if __name__ == "__main__":

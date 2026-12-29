@@ -206,6 +206,71 @@ class GateGuardTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
             self.assertEqual(json.loads(baseline.read_text(encoding="utf-8")), original)
 
+    def test_run_fold_rejects_missing_dash_or_nondecimal_bonds_rms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+
+            def run_with_bonds(name, codes, bonds_out):
+                pdb = Path(tmp) / f"{name}.pdb"
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[0].endswith("cf-ef2"):
+                        pdb.write_text("END\n", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 85.00 pTM 0.8000 sampler 10.0 ms\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, bonds_out, "")
+
+                with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                    return self.gate.run_fold(name, [], None, codes)
+
+            got_dash = run_with_bonds("lig-dash", "GOL,SEP", "nucleic -  ligand -\n")
+            self.assertIn("error", got_dash)
+            self.assertIn("ligand", got_dash["error"])
+
+            got_sci = run_with_bonds("lig-sci", "GOL", "nucleic -  ligand 1.2e+03\n")
+            self.assertIn("error", got_sci)
+            self.assertIn("1.2e+03", got_sci["error"])
+
+            got_nuc_dash = run_with_bonds("dna-dash", "DA,DC,DG,DT", "nucleic -  ligand -\n")
+            self.assertIn("error", got_nuc_dash)
+            self.assertIn("nucleic", got_nuc_dash["error"])
+
+            got_dna_ok = run_with_bonds("dna-ok", "DA,DC,DG,DT", "nucleic 0.044 (40)  ligand -\n")
+            self.assertNotIn("error", got_dna_ok)
+            self.assertEqual(got_dna_ok["nucleic"], 0.044)
+            self.assertNotIn("ligand", got_dna_ok)
+
+    def test_samples_arm_missing_sample_pdb_returns_problem_instead_of_crashing(self):
+        import contextlib
+        import io
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            atom_line = "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 90.00           C\n"
+
+            def fake_run(cmd, **kwargs):
+                out = [a.split("=", 1)[1] for a in cmd if a.startswith("--out=")][0]
+                Path(out).write_text(atom_line, encoding="utf-8")
+                for suffix in ("_confidences.json", "_summary_confidences.json"):
+                    Path(out[:-4] + suffix).write_text("{}", encoding="utf-8")
+                # Deliberately omit _sample0.pdb / _sample1.pdb for --samples=2,3.
+                return subprocess.CompletedProcess(cmd, 0, "best: sample 0\n", "")
+
+            fake_served = types.SimpleNamespace(
+                batch_arm=lambda *a, **k: 0,
+                same_bytes=lambda a, b: Path(a).read_bytes() == Path(b).read_bytes(),
+                served=lambda *a, **k: [],
+                split=lambda inputs, _m: ([], list(inputs)),
+                weights=lambda _m: ("trunk", "tower"),
+            )
+            cases = [("6mrr", ["--sequence=AAAA"], None)]
+            with mock.patch.dict(sys.modules, {"served": fake_served}), \
+                 mock.patch.object(self.gate, "fold_cases", return_value=cases), \
+                 mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                problems = self.gate.samples_arm()
+            self.assertGreater(problems, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

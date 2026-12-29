@@ -66,6 +66,7 @@ TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # 4e-3 in its atoms, so atoms alone cannot tell a reordered sum from a defect there
 ORACLE_BOUND = {"f32": 1e-5, "fast": 5e-3}
 ORACLE_SEAMS = ["trunk pass 3 out", "denoiser, step 0", "confidence pLDDT per atom"]
+NUCLEIC_CODES = {"A", "C", "G", "U", "DA", "DC", "DG", "DT", "I", "DI", "N"}
 
 
 def chain_sequence(pdb, chain):
@@ -131,9 +132,18 @@ def run_fold(name, inputs, ref, codes=None):
             btext = (b.stdout + b.stderr).strip()
             msg = btext.splitlines()[-1] if btext else f"exit {b.returncode}"
             return {"error": "bonds: " + msg}
+        want_cls = set()
+        for code in codes.split(","):
+            c = code.strip().upper()
+            if c:
+                want_cls.add("nucleic" if c in NUCLEIC_CODES else "ligand")
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b.stdout)
-            if v: got[cls] = float(v.group(1))
+            v = re.search(rf"\b{cls}\s+(\S+)", b.stdout)
+            if v and re.fullmatch(r"\d+(?:\.\d+)?", v.group(1)):
+                got[cls] = float(v.group(1))
+            elif cls in want_cls:
+                raw = v.group(1) if v else "missing"
+                return {"error": f"bonds: missing or invalid {cls} RMS ({raw})"}
     if name == "kras-sotorasib":           # the declared covalent bond, Cys12 SG to the ligand's C25
         atoms = {}
         with open(pdb) as f:
@@ -233,6 +243,7 @@ def samples_arm():
     # (0.02 - 0.06 A over 200 - 1,000 tokens, 0.17 on 6MRR, whose samples are 0.04 - 1.0 A from --f32's), where a served or
     # batched fold keeps every byte
     def near(a, b, rmsd=0.3, plddt=0.3):
+        if not all(os.path.exists(f) for f in (a, b)): return False
         rows = [[(l[12:26], [float(l[30 + 8 * i:38 + 8 * i]) for i in range(3)], float(l[60:66]))
                  for l in open(f) if l.startswith(("ATOM", "HETATM"))] for f in (a, b)]
         if not rows[0] or [x[0] for x in rows[0]] != [x[0] for x in rows[1]]: return False
