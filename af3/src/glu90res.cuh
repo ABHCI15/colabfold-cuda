@@ -29,21 +29,21 @@ template <int C, int FORM> struct ResLay {
   static constexpr bool F16 = FORM == RES16;
   static constexpr int EB = F16 ? 2 : 1, KB = 128 / EB;               // bytes a value, channels a 128-byte box row
   static constexpr int N = !F16 || C <= 320 ? 256 : 128, M = 64 * (256 / N), KCH = (C + KB - 1) / KB;
+  static constexpr int OPING = (LF_GLU90_RES8_FAST && FORM == RES8OUT8) ? 2 : 1;
 #if LF_GLU90_RES_FAST
   // Keep C=320's four bf16 stages (spare 1792 B hold ca/cb/ba, not bb); widen
   // C=384/448 rings to 6/5 stages for bf16 while leaving FP8 (NS=8) untouched.
   static constexpr int NS = F16 ? (C == 384 ? 6 : C == 448 ? 5 : 4) : 8;
   static constexpr int COEFFS = F16 ? (C == 320 ? 3 : 4) : 0;
   static constexpr int WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
-  static constexpr int OPING = (LF_GLU90_RES8_FAST && FORM == RES8OUT8) ? 2 : 1;
   static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OPING * OB;
   static constexpr int P0 = B0 + 256, PB = COEFFS * (N / 2) * sizeof(float), BYTES = P0 + PB + 1024;
-  static_assert((2 * NS + 3) * sizeof(uint64_t) <= 256, "glu90 resident barriers");
-  static_assert(BYTES <= 232448, "glu90 resident shared memory, including alignment reserve");
 #else
   static constexpr int NS = F16 ? 4 : 8, WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
-  static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OB, BYTES = B0 + 1024 + 256;
+  static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OPING * OB, BYTES = B0 + 1024 + 256;
 #endif
+  static_assert((2 * NS + 3) * sizeof(uint64_t) <= 256, "glu90 resident barriers");
+  static_assert(BYTES <= 232448, "glu90 resident shared memory, including alignment reserve");
 };
 static_assert(ResLay<320, RES16>::BYTES <= 232448 && ResLay<512, RES16>::BYTES <= 232448 && ResLay<512, RES8>::BYTES <= 232448, "glu90 resident shared memory");
 #if LF_GLU90
