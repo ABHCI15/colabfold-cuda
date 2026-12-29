@@ -72,7 +72,7 @@ def single_sample_seed(seeds, pdb_id):
     if isinstance(item, bool):
         sys.exit(f"{pdb_id}: invalid run.json seeds {seeds!r} without a ranking table")
     try:
-        return str(integer_id({"pdb_id": pdb_id, "seed": item}, "seed"))
+        return str(integer_id({"pdb_id": pdb_id, "seed": str(item)}, "seed"))
     except ValueError as exc:
         sys.exit(f"{exc} (from run.json seeds {seeds!r} without a ranking table)")
 

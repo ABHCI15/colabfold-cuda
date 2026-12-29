@@ -340,7 +340,7 @@ with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
                 self.assertEqual(rows[0]["seed"], expected)
 
     def test_single_sample_rejects_multiple_or_invalid_seeds(self):
-        for bad in ("42,66", [42, 66], [], "abc", "42.5", True):
+        for bad in ("42,66", [42, 66], [], "abc", "42.5", True, 10**309, [10**309]):
             with self.subTest(seeds=bad), tempfile.TemporaryDirectory() as td:
                 _, cmd, env = self._build_single_sample_layout(Path(td), seeds=bad)
                 r = subprocess.run(cmd, env=env, capture_output=True, text=True)
