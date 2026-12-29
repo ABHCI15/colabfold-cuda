@@ -3402,3 +3402,73 @@ distance to the anchor 0.208 A against the reference's p90 of 0.254.
 Both switches stay 0. Whether either should default on is a separate decision: the change is small and gated, but it
 is also two more instantiations of a hand-written fragment layout on a card this repository no longer builds for.
 
+
+## A V100 (sm_70): the triangle's operands in f16, where cuBLAS has no bf16 contraction (2026-12-29)
+
+Below 8.0 the library has no native bf16 contraction for the shape the triangle issues; asked for one it answers with
+an fp32 emulation. On a V100 that kernel runs at 3.3 TFLOP/s where a native f16 kernel on the same shape runs at 26.7,
+and it is a tenth of a short fold's GPU time and a quarter of a long one's.
+
+The operands were already a template parameter - `triIn128<TA>` writes its planes as `TA`, `triOut128<TP>` reads its
+product as `TP` - so what moves is this block's declarations plus the contraction's two element types: `ccMajor() < 8`
+takes `half`, everything from Ampere on keeps `bf16`. The product follows the operands because bf16 beside f16
+operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
+`cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-3 before it is
+written: f16 tops out at 65,504 and this product runs well past that on the longer folds. Nothing scales it back - its
+only reader is the centre norm, and a LayerNorm is invariant under a uniform power-of-two scaling, so the eighth
+cancels exactly, bar a rounding-level effect on the `1e-5f` under its rsqrt. The divisor is sized by the longest fold
+measured, not by the shortest; sizing it on the shortest is how the first attempt at this died.
+
+**Where these numbers were measured.** On `aacfe7fc`, with the tree that commit exports, on one V100. This section's
+commit is rebased onto the current tip, and upstream changed these same three files by +992/-110 in between, so every
+figure below belongs to the earlier tip. The rebased tree was compiled and spot-checked on one short fold (three
+pairs); the three-length table was not re-measured on it and is not this commit's number.
+
+**Time**, both arms in one job interleaved on one node, GPU clocks at full for every fold:
+
+| length | pairs | delta | spread of the delta |
+|---|---|---|---|
+| 261 | 3 | -7.7% | 17 ms |
+| 643 | 2 | -16.2% | 0.1 ms |
+| 1000 | 3 | -20.8% | 124 ms |
+
+A separate twelve-seed run at 1000 reproduces it: fold totals give -21.1%, the ratio varying 0.1% across the seeds. The
+gain tracks the emulation's share of the fold rather than the length itself - 9.6% of a 261-residue fold, 25.1% of a
+1000-residue one - and lands at 0.81-0.83 of that share: three points, no extrapolation past them.
+
+**Numbers**, same seed, superposed CA RMSD against the unmodified binary. The noise floor is zero - a repeated run of
+the same seed with the same binary reproduces its output file exactly - so every difference below is the arm's.
+
+| length | superposed CA RMSD | worst single CA | pLDDT |
+|---|---|---|---|
+| 261 | 0.004 A | 0.027 A | 95.43 / 95.43 |
+| 643 | 0.047 A | 0.186 A | 85.45 / 85.45 |
+| 1000 | 0.453 A | 2.23 A | 44.03 / 44.04 |
+
+At 1000 the model is a low-confidence one (mean pLDDT 48.8, 88.7% of residues under 70), and the 2.23 A point sits in
+a stretch of the N-terminal 22-41 whose pLDDT is 42-64 in both arms; no secondary structure was assigned, so it is not
+asserted to be a loop. Anchored seed spread (anchor seed 42, seeds 1-12, one sample a seed) does not change with the
+arm: medians 0.370/0.369 A at 261, 9.897/9.824 at 643, 74.875/74.337 at 1000, one-sided Mann-Whitney p 0.55 / 0.50 /
+0.57.
+
+**Against the same seed's `--f32` fold**, mask fixed by that reference and shared by both arms. At 261 the mask covers
+98.5% of the residues and the two arms sit 0.004-0.008 A from it, in mixed directions. At 1000 the criterion does not
+resolve: the mask covers 11.3%, and the reference is itself 11 to 38 A from its own `--f32` fold at the same seed while
+the arm moves the same-seed structure by 0.45 A - the comparison is measuring something 25 to 80 times the effect.
+Recorded as not applicable at that length, with the literal per-seed comparison kept beside it (all three seeds further
+from the reference than the unmodified binary is).
+
+**The library kernel flips**, which is what stands in for a per-symbol SASS check when a change writes no kernel: the
+fp32-emulation kernel leaves the fold's kernel table and native f16 tensor-core kernels take its place, in all eight
+arm folds measured. The persistent out kernel is retained; a product of four bytes would have pushed its
+shared-memory footprint past what this card allows and silently swapped it for the one-shot form, which costs more
+than the contraction gains - measured on a probe built that way (261 +4.8%, 1000 -7.4%).
+
+**Acceptance.** `af3/gate.py --only=af3`, against the A100 baseline this tree ships, reads 8/9 on the unmodified binary
+and 7/9 on this one. `af3-glycan` moves on both (2.62 below the baseline's pLDDT for the unmodified binary, 0.71 below
+for this one - the arm moves it closer). `af3-kitchen-sink` moves only with the arm, upwards, with pLDDT and pTM both
+rising and the ligand term unchanged. The count is one higher because the tolerance is two-sided: it counts movement,
+not degradation. Both cases are the CCD-ligand ones, and both are what a card without its own baseline moves.
+
+The switch stays 0. Whether a card this repository still builds for should default to a route reviewed on one fixture
+set is a separate decision.

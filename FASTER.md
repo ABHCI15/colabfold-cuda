@@ -44,6 +44,7 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | #81 | skips: the PDE nothing reads, the last MSA block's MSA update, modules whose output weights are exactly zero, mask-ones rows |
 | #82 | Chai-1's grouped outer product on f16 operands, with R45's front end kept |
 | #78 | ESMFold2: the samples of one trunk walked together, as many at once as the card holds |
+| v100-tri-f16 | triangle operands in f16 on pre-Ampere cards, where the library's bf16 answer is an fp32 emulation (V100: 261 -7.7%, 1000 -20.8%; off by default) |
 
 ## Branch survey 2 (2026-12-21)
 
