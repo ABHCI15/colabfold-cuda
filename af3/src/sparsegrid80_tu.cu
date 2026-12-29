@@ -3806,6 +3806,12 @@ __device__ double d_check[7];
 __device__ float d_recon[MAXQB * 128];  // my gated reconstruction, the four heads concatenated
 __device__ float d_act[MAXQB * 128];    // what the kernel actually wrote to gathered
 __device__ double d_gath[3];            // 0 ||act-recon||^2, 1 ||act||^2, 2 positions
+// Is the missing contribution mostly a RESCALING of the kept one? D dense, S sparse, P = S - D.
+// WARP's single shared gain is bounded by ||P||^2 - <S,P>^2/||S||^2; KITE's counterexample shows a
+// large remainder there can still be pure per-head denominators, so d_hadj carries sum_h
+// (zs_h/zd_h) S_h as well - exact when the omitted keys contribute nothing to the numerator.
+__device__ float d_hadj[MAXQB * 128];
+__device__ double d_gain[5];            // 0 ||D||^2, 1 ||P||^2, 2 <S,P>, 3 ||S||^2, 4 ||D-HADJ||^2
 __device__ int d_gsel[3];              // 0 min group, 1 max group, 2 the G in force             // the end-to-end check: 0 error^2, 1 actual^2, 2 samples
 __device__ unsigned long long d_hist[HIST];
 
@@ -3830,6 +3836,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
   int* s_sel = (int*)(s_q + 32);             // [nkBlk]  1 where the selector kept the block
   __shared__ float s_mx[4];
   __shared__ float s_od[32], s_os[32], s_g[32];
+  __shared__ float s_ratio;
 
   for (int kb = tid; kb < nkBlk; kb += blockDim.x) s_sel[kb] = 0;
   if (tid < 32) { s_od[tid] = 0.f; s_os[tid] = 0.f; s_g[tid] = 0.f; }
@@ -3894,6 +3901,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
     s_os[tid] = zs > 0.f ? os / zs : 0.f;
     const float gr = __half2float(qkvg[(((size_t)b * N + q) * 16 + (12 + h)) * 32 + tid]);
     s_g[tid] = 1.f / (1.f + __expf(-gr));           // the head's own sigmoid gate, per channel
+    if (tid == 0) s_ratio = zd > 0.f ? zs / zd : 0.f;   // this head's retained mass (WARP)
   }
   __syncthreads();
 
@@ -3910,6 +3918,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
       }
       atomicAdd(&d_proj[(size_t)qb * 128 + c], dacc);
       atomicAdd(&d_sprs[(size_t)qb * 128 + c], sacc);
+      atomicAdd(&d_hadj[(size_t)qb * 128 + c], s_ratio * sacc);
     }
     if (tid < 32) d_recon[(size_t)qb * 128 + h * 32 + tid] = s_g[tid] * s_os[tid];
     if (tid == 0 && h == 0) { d_pos[qb][0] = b; d_pos[qb][1] = q; }
@@ -3981,6 +3990,7 @@ __global__ void recall_clear_k(int nqBlk) {
   d_sprs[i] = 0.f;
   d_recon[i] = 0.f;
   d_act[i] = 0.f;
+  d_hadj[i] = 0.f;
 }
 
 // WARP: save what the kernel ACTUALLY wrote, before any projection touches it, and hold it against
@@ -4035,6 +4045,28 @@ __global__ void recall_resid_k(const float* __restrict__ dest, int pair16, int n
   }
   if ((threadIdx.x & 31) == 0) { atomicAdd(&d_resid[0], num); atomicAdd(&d_resid[1], den); }
   if (threadIdx.x == 0) atomicAdd(&d_resid[2], 1.0);
+
+  // D = S - P. Pooled, so the dot products are summed over every sampled position before any
+  // division - one gain for the whole set, which is what the bound is about.
+  double dd = 0.0, pp = 0.0, sp = 0.0, ss = 0.0, hh = 0.0;
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    const double S = d_sprs[(size_t)qb * C + c];
+    const double P = d_proj[(size_t)qb * C + c];
+    const double D = S - P;
+    const double H = d_hadj[(size_t)qb * C + c];
+    dd += D * D; pp += P * P; sp += S * P; ss += S * S;
+    hh += (D - H) * (D - H);
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) {
+    dd += __shfl_xor_sync(~0u, dd, m); pp += __shfl_xor_sync(~0u, pp, m);
+    sp += __shfl_xor_sync(~0u, sp, m); ss += __shfl_xor_sync(~0u, ss, m);
+    hh += __shfl_xor_sync(~0u, hh, m);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    atomicAdd(&d_gain[0], dd); atomicAdd(&d_gain[1], pp); atomicAdd(&d_gain[2], sp);
+    atomicAdd(&d_gain[3], ss); atomicAdd(&d_gain[4], hh);
+  }
 }
 
 // The end-to-end check, run after the projection has written: what the shipped projection ACTUALLY
@@ -4187,6 +4219,18 @@ inline void report() {
               "\n  projected gated delta over the pre-add destination: %.4f  (%.0f positions)",
               sqrt(rs[0] / rs[1]), rs[2]);
     }
+    double gn[5] = {};
+    cudaMemcpyFromSymbol(gn, d_gain, sizeof(gn));
+    if (gn[0] > 0) {
+      // how much of the missing contribution is a rescaling of the kept one
+      const double unc = sqrt(gn[1] / gn[0]);
+      const double one = gn[3] > 0 ? sqrt(fmax(0.0, gn[1] - gn[2] * gn[2] / gn[3]) / gn[0]) : unc;
+      const double per = sqrt(gn[4] / gn[0]);
+      fprintf(stderr,
+              "\n  error against the dense update: uncorrected %.4f | best single gain %.4f"
+              " | per-head denominators %.4f",
+              unc, one, per);
+    }
     if (gh[2] > 0 && gh[1] > 0)
       fprintf(stderr,
               "\n  attention reconstruction vs what the kernel wrote: %.4f relative  (%.0f positions)",
@@ -4318,6 +4362,7 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     recall::noteGroup(gSel, G, stream);
     // KITE: clear before each projected launch, not after - the trailing clear lived in a check
     // that the fused path skips, so nothing reset these and they summed across calls.
+    RECALL_DEST.sampled = projOn;
     if (projOn)
       recall::recall_clear_k<<<(unsigned)((nqBlk * 128 + 255) / 256), 256, 0, stream>>>(nqBlk);
     recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
@@ -4336,6 +4381,12 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
 #if LF_SPARSE_GRID80_FIXED && LF_SPARSE_GRID80_K == 128
   if (fixed80 && !(((uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)biasSelBuf) & 15)) {
     sparseFixed128K<<<beanGrid, 64, 16384, stream>>>(qkvg, biasSelBuf, BlkIdx, out, n, scale);
+#if LF_SPARSE_GRID80_RECALL
+    // KITE: this writer returns before the save below, which would leave the saved-output
+    // prediction reading a cleared d_act plus bias on that opt-in build.
+    if (RECALL_DEST.on && RECALL_DEST.C == 128 && RECALL_DEST.Wout && LF_SPARSE_GRID80_RECALL != 2)
+      recall::recall_gathered_k<<<(unsigned)nqBlk, 128, 0, stream>>>(out, n, nqBlk);
+#endif
     return;
   }
 #endif

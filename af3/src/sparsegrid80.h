@@ -329,6 +329,7 @@ struct RecallDest {
   const float* outBias;  // added once by the projection, not per head
   int n, C, r0;
   bool tr, pair16, on;
+  bool sampled;   // set by launch: true only when this call recorded sampled positions
 };
 inline RecallDest RECALL_DEST{};
 // Launched by the caller once the output projection has written, to check what it actually added
