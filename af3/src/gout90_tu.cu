@@ -127,7 +127,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
     }
     return;
   }
-  if (goE8 || gatherE8) { fprintf(stderr, "goutTrans90K: goE8/gatherE8 packed without use3\n"); std::exit(1); }
+  if (goE8) { fprintf(stderr, "goutTrans90K: goE8 packed without use3\n"); std::exit(1); }
   auto go = [&](auto kern, bool& attr) {
     lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
     lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p);
@@ -142,13 +142,22 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       p3.narrow = gt3Narrow(p.tiles, sms);
       trim16::dispatch([&](auto trimTag) {
         constexpr bool RF3 = decltype(trimTag)::value;
+#if LF_O16_BYTES
+        if (gatherE8) {
+          static LF_TLS bool a3fh_pp_x8 = false;
+          lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, true>), a3fh_pp_x8, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP,X8>");
+          lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3, true>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+          return;
+        }
+#endif
         static LF_TLS bool a3fh_pp = false;
-        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
-        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, false>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
+        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
       });
       return;
     }
   }
+  if (gatherE8) { fprintf(stderr, "goutTrans90K: gatherE8 packed without use3/goutTrans3F16K\n"); std::exit(1); }
   switch (kind) {
     case 0: go(goutTrans90K<false, PT, true,  false, false, false>, a0); break;
     case 1: if (w1h) go(goutTrans90K<false, PT, true, true, false, false, true>, a1h); else go(goutTrans90K<false, PT, true, true, false, false>, a1); break;

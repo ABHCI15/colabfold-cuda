@@ -1907,6 +1907,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                 p.items = qtp3 * rg4 * heads;
+#if LF_O16_BYTES
+                const bool doGatherE8_16 = GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f &&
+                                           (rows == (size_t)n) &&
+                                           (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8);
+                if (doGatherE8_16) {
+                  p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
+                  p.out8 = true;
+                  GATE_OUT.gatherE8 = true;
+                }
+#endif
                 if (!launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3))
                   failLong4xDomain("streamRows16_4x3", p.n, p.rows, p.heads);
               }

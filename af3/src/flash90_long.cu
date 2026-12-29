@@ -17,6 +17,7 @@ static __device__ __forceinline__ void ldsm4x(uint32_t (&d)[4], uint32_t a) {
 //   - streamRows8  (1Q / 2Q, PREFIX=0/16/20, ROW_HEADS=true/false)
 //   - balancedQueries / longBias (769..896 including H100A 9fc9478c E8 + 966e2dd1 half WRAP13)
 //   - keepKV (705..768 half, 961..1024 E8)
+#include "q16bytes.h"
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
 #include <algorithm>
@@ -1472,6 +1473,14 @@ struct PVAcc4x3 {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     return asU32(__floats2half2_rn(fv.x * iv, fv.y * iv));
   }
+#if LF_FL90
+  FL90_DEVI uint16_t packOutE8(int et, int side, float iv) const {
+    const float2 fv = __half22float2(asH2(o[2 * et + side]));
+    uint16_t e;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e) : "f"(fv.x * iv), "f"(fv.y * iv));
+    return e;
+  }
+#endif
 };
 
 // OPUS 669ce00a: 16-bit R=4 rows x TQ=3 query tiles (PV_HACC, NST=3, QSLOTS=1, 223,296 B SMEM).
@@ -1644,6 +1653,28 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
         const int i = qOff + warp * 16 + side * 8 + g;
+#if LF_O16_BYTES != 0
+        if constexpr (EXP_FMA != 0) {
+          if (p.out8) {
+            const uint32_t e0 = acc.packOutE8(0, side, inv);
+            const uint32_t e1 = acc.packOutE8(1, side, inv);
+            const uint32_t e2 = acc.packOutE8(2, side, inv);
+            const uint32_t e3 = acc.packOutE8(3, side, inv);
+            const uint32_t w0 = e0 | (e1 << 16), w1 = e2 | (e3 << 16);
+            const uint32_t s = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+            if (live && i < n) {
+              const uint2 out2 = (tig & 1) ? make_uint2(s, w1) : make_uint2(w0, s);
+              const int byteOff = ((tig >> 1) << 3) + ((tig & 1) << 4);
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
+                                        + (size_t)i * p.outPosStride + h * D + byteOff) = out2;
+              const uint32_t ao[4] = { acc.o[side], acc.o[2 + side], acc.o[4 + side], acc.o[6 + side] };
+              bad |= expCarry2(acc.sideSum(ao, side));
+              if (!isfinite(inv)) { bad |= 0x80008000u; }
+            }
+            continue;
+          }
+        }
+#endif
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) { r[et] = acc.packOut(et, side, inv); }
@@ -1828,6 +1859,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 template <int LAST>
 static bool run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223296;
+  if (p.out8 && (!LF_O16_BYTES || !p.approx || p.outSc < 16.f)) {
+    fprintf(stderr, "flash90_4x3: p.out8 requires LF_O16_BYTES && approx && outSc >= 16 (n=%d, outSc=%g)\n", p.n, p.outSc);
+    exit(1);
+  }
 #if LF_FLASH90_LONG_RCP
   const int qt1 = (p.n + BQ - 1) / BQ;
   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
