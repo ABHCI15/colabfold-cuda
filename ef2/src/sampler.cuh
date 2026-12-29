@@ -10,6 +10,7 @@
 // The draws are this port's own (a seeded mt19937), so a fold is a different sample from the
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
+#include <climits>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -610,12 +611,28 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
 // The features the output files are written from, read off the device once a fold: the writers then run on any thread
 struct OutputFeatures {
   std::vector<int> asym, res, mol, a2t; std::vector<float> refPos;
-  OutputFeatures(int T, int A) : asym(T), res(T), mol(T), a2t(A), refPos((size_t)A * 3) {
+  // (number: the residue numbers the structure file prints. `res` is the MODEL's position, which a job's residueNumbering does not
+  // touch: a job numbered from 101 had its structure from 101 and its confidences from 1. Read off pdb.template when dir names it)
+  std::vector<int> number;
+  OutputFeatures(int T, int A, const std::string& dir = "") : asym(T), res(T), mol(T), a2t(A), refPos((size_t)A * 3) {
     CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(res.data(), Idev("residue_index"), T * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(mol.data(), Idev("mol_type"), T * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), (size_t)A * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(refPos.data(), W("ref_pos"), (size_t)A * 12, cudaMemcpyDeviceToHost));
+    if (dir.empty()) return;
+    std::ifstream in(dir + "/pdb.template");
+    if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
+    std::vector<float> slots;
+    const auto atoms = pdbAtoms(in, &slots);
+    number.assign(T, INT_MIN);
+    for (size_t i = 0; i < atoms.size(); ++i) {
+      const size_t slot = (size_t)std::lround(slots[i * 3]) * 1000 + (size_t)std::lround(slots[i * 3 + 1]);
+      int& n = number.at(a2t.at(slot));
+      if (n == INT_MIN) n = atoms[i].seq;
+    }
+    for (int t = 0; t < T; ++t)
+      if (number[t] == INT_MIN) throw std::runtime_error("token " + std::to_string(t) + " has no atom in pdb.template");
   }
 };
 inline std::vector<ScoreAtom> structureAtoms(const std::string& dir, const OutputFeatures& ft) {

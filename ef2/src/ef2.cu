@@ -849,7 +849,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
     EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0;
   };
-  const OutputFeatures outFt(T, A);
+  const OutputFeatures outFt(T, A, !warm && (external || out != "/dev/null") ? o.dir : std::string());
   if (noConfidence || writeFailed) {
     if (split) finishSplit();
     if (!warm && !writeFailed && out != "/dev/null") {

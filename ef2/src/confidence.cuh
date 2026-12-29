@@ -935,7 +935,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   fprintf(f, "],\n \"token_chain_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i] - first + 1).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
-  for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
+  for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", ft.number.empty() ? res[i] + 1 : ft.number[i]);
   fprintf(f, "]}\n");
   closeOut(f, stem + "_confidences.json");
   }
