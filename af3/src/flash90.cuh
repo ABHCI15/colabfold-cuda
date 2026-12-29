@@ -22,7 +22,12 @@ inline LF_TLS bool PV8T_REFUSED = false;
 inline bool PV_HACC_REFUSED = false;
 inline unsigned* pvOvfDev() {
   static LF_TLS unsigned* d = nullptr;
+#if LF_FL8_LONG_DIAG
+  constexpr size_t bytes = LONG_PV_WORDS * sizeof(unsigned);
+  if (!d) { CK(cudaMalloc(&d, bytes)); CK(cudaMemset(d, 0, bytes)); }
+#else
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
+#endif
   return d;
 }
 #if LF_FL_SP_PASSES != 0
@@ -43,7 +48,27 @@ inline bool pvOverflowed() {
   if (!PV_HACC_USED || PV_HACC_OFF) return false;
   unsigned v = 0u;
   CK(cudaStreamSynchronize(STREAM));
+#if LF_FL8_LONG_DIAG
+  unsigned sample[LONG_PV_WORDS];
+  CK(cudaMemcpy(sample, pvOvfDev(), sizeof sample, cudaMemcpyDeviceToHost));
+  v = sample[0];
+  if (sample[1]) {
+    unsigned num = 0, den = 0;
+    for (unsigned i = 0; i < LONG_PV_BINS; ++i) {
+      num = std::max(num, sample[2 + 2 * i]);
+      den = std::max(den, sample[3 + 2 * i]);
+    }
+    auto unpack = [](unsigned h) {
+      const int e = int(h >> 10);
+      return e == 31 ? INFINITY : ldexpf(float((h & 1023u) + (e ? 1024u : 0u)), (e ? e : 1) - 25);
+    };
+    fprintf(stderr, "pv8_long_final max_n=%u num=%g den=%g num_frac=%g den_frac=%g ovf_any=%u\n",
+            sample[1], unpack(num), unpack(den), unpack(num) / 65504.f, unpack(den) / 65504.f, v);
+    CK(cudaMemset(pvOvfDev() + 1, 0, sizeof sample - sizeof(unsigned)));
+  }
+#else
   CK(cudaMemcpy(&v, pvOvfDev(), sizeof v, cudaMemcpyDeviceToHost));
+#endif
   static LF_TLS int force = 0;
   if (force > 0) { --force; v = 1u; }
   if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
@@ -98,6 +123,15 @@ static inline int pvHaccVScaleK(int n = 0) {
     k = k < 6 ? 6 : k;
   }
   return k;
+}
+// Hopper, --fp8 --approx, 2049..4096. Try the full grid independently
+// of the KV format. V8T uses V/16, so its headroom needs its own check.
+#ifndef LF_FL8_LONG_CHAIN
+#define LF_FL8_LONG_CHAIN 0   // 1 chain only, 2 also pack K8/V16, 3 prefer packed K8/V8T
+#endif
+static inline bool longChain8(int n) {
+  return LF_FL8_LONG_CHAIN > 0 && n > 2048 && n <= 4096 && pv8ApproxOn() &&
+         !PV_HACC_OFF && !PV_HACC_HOLD && pvHaccVScaleK(n) >= 6;
 }
 inline int pv8Level() {
   static const int v = 6;
@@ -277,7 +311,7 @@ static inline bool pv8tWillConsume(int n, int heads, int D) {
   const bool ap = pv8ApproxOn() || vsmoothV8tOn();
   if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
   const int minN = fl8_4x4_400On() ? 385 : 577;
-  if (D != 32 || heads != 4 || n < minN || n > 2048) return false;
+  if (D != 32 || heads != 4 || n < minN || (n > 2048 && !(LF_FL8_LONG_CHAIN >= 3 && longChain8(n)))) return false;
   static const bool fl192s = true;
   if (!fl192s) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
@@ -286,7 +320,7 @@ static inline bool pv8tWillConsume(int n, int heads, int D) {
 static inline bool kv816PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
+  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || (n > 2048 && !(LF_FL8_LONG_CHAIN >= 2 && longChain8(n)))) return false;
   if (pv8tWillConsume(n, heads, D)) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);

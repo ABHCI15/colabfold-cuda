@@ -1221,6 +1221,32 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
                            const float* gateLut = nullptr, const GPre4x4* gp = nullptr, const VCorr4x4* vcPre = nullptr) {
   const bool live = row0 + wg < p.rows;
+#if LF_FL8_LONG_DIAG
+  // Only the ungated packed 8-bit path. Its launcher always obtains
+  // p.pvOvf from pvOvfDev(). The reductions include only live outputs.
+  if constexpr (APPROX && VSUB && GATED == 0) {
+    if (p.n > 2048 && p.n <= 4096 && p.heads == 4 && p.pv8t && p.pv8tPack && p.pvOvf) {
+      unsigned num = 0, den = 0;
+      auto absMax = [](unsigned h) { return max(h & 0x7fffu, (h >> 16) & 0x7fffu); };
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        if (live && qOff + warp * 16 + side * 8 + g < p.n) {
+          den = max(den, absMax(acc.l[side]));
+#pragma unroll
+          for (int et = 0; et < 4; ++et) num = max(num, absMax(acc.o[2 * et + side]));
+        }
+      }
+      num = __reduce_max_sync(~0u, num);
+      den = __reduce_max_sync(~0u, den);
+      if ((threadIdx.x & 31u) == 0u) {
+        unsigned* bins = p.pvOvf + 2 + 2 * (blockIdx.x % LONG_PV_BINS);
+        atomicMax(bins, num);
+        atomicMax(bins + 1, den);
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicMax(p.pvOvf + 1, (unsigned)p.n);
+      }
+    }
+  }
+#endif
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
 #pragma unroll

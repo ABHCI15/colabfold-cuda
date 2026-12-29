@@ -30,6 +30,15 @@
 #endif
 
 namespace fl90 {
+#ifndef LF_FL8_LONG_DIAG
+#define LF_FL8_LONG_DIAG 0
+#endif
+#if LF_FL8_LONG_DIAG
+// pvOvfDev()[0] retains its usual meaning. The remaining words hold the
+// longest packed grid and per-bin maxima of |O| and |L| before division.
+constexpr unsigned LONG_PV_BINS = 128;
+constexpr unsigned LONG_PV_WORDS = 2 + 2 * LONG_PV_BINS;
+#endif
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_FL90 1
 #else

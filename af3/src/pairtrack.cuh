@@ -3777,7 +3777,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // the old last chunk was under 64 rows (e.g. 1044 -> 502 + 502 + 40), unlocking Hopper fusion on every row.
       static const bool chain = true;
       static const int chainMax = 2048;
-      if (chain && !lean && !f8 && n <= chainMax && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+      const bool long8 = fl90::longChain8(n) && !f8 && PAIR16 && MASK_ALL_ONES && heads == 4 && D == 32 && fp8TriHopper();
+      if (chain && !lean && !f8 && (n <= chainMax || long8) && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
@@ -3801,7 +3802,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
           R = n;
       }
-      if ((fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8) && !lean && !mg::splitting(pair)) R = n;
+      // A completed fused producer reserved the whole grid (including gathered)
+      // before it wrote Q and KV. Consume the same layout even if free space fell.
+      if (((long8 && fusedRowGin) || fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8) && !lean && !mg::splitting(pair)) R = n;
       // Wave-aware chunk sizing above 1,400 tokens (OPUS C96 / AF3_GRID_WAVE=0 opt-out): chooses multiple-of-4 R in
       // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
       // for 4x3 on 114 SMs -> exact 44.000 full waves/chunk at 4096), while banning 1..63-row tails that break GATE_OUT.
@@ -5436,7 +5439,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // row attention and column attention when both fusions fit in memory.
         static const bool chain = true;
         static const int chainMax = 2048;
-        const bool extend = k8 ? (q8 && n <= chainMax) : (n <= chainMax);
+        const bool extend = k8 ? (q8 && (n <= chainMax || fl90::longChain8(n))) : (n <= chainMax);
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
