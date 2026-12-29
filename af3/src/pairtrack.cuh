@@ -1055,6 +1055,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triin12host.cuh"
 #endif
+#include "mx8touttin12.h"
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8touttin12host.cuh"
+#endif
 #include "mx8grid12.h"
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8grid12host.cuh"
@@ -2392,10 +2396,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
-          const bool inMx12 = !tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+          const bool skipMx12 = !outgoing && !tcIn && !tcWide && !in8 && !in90 && (CC == 320 || CC == 448) && C == CC &&
+            mx8tt12::consume(pair, a8, b8, t2, n, np8, cs8, C, K);
+#else
+          constexpr bool skipMx12 = false;
+#endif
+          const bool inMx12 = skipMx12 || (!tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
             mx8ti12::run(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
-                         a8, b8, t2, n, np8, cs8, C, K, !outgoing);
+                         a8, b8, t2, n, np8, cs8, C, K, !outgoing));
 #else
           constexpr bool inMx12 = false;
 #endif
@@ -2459,14 +2469,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
 #endif
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k];
-          //  outgoing with fuseTinG8 swaps operands to produce prodT[c][j][i] = pb[c][i][j] for contiguous incoming a/b stores)
+          //  outgoing with fuseTinG8 or fuseMx12 swaps operands to produce prodT[c][j][i] = pb[c][i][j] for contiguous incoming a/b stores)
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+          const bool fuseMx12 = outgoing && !fuseTinG8 && !fuseGinG8 && !outG8 && !in8 && !inAda && inMx12 &&
+            (CC == 320 || CC == 448) && C == CC && into(pair) == pair &&
+            mx8tt12::canRun(pair, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                            t2, a8, b8, n, np8, cs8, C, K, abElems8);
+#else
+          constexpr bool fuseMx12 = false;
+#endif
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
             triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
-          else if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
+          else if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
 #else
-          if (outgoing && !fuseTinG8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
+          if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
 #endif
           if (fuseTinG8) {
@@ -2474,7 +2492,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           } else if (fuseGinG8) {
             if (f8a::FUSE_GIN_G8.h16 && f8a::FUSE_GIN_G8.pvOvf) fl90::PV_HACC_USED = true;
             f8a::toutGinP16(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8);
-          } else if (outG8) {
+          }
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+          else if (fuseMx12) {
+            if (!mx8tt12::run(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                              t2, pair, a8, b8, n, np8, cs8, C, K, abElems8))
+              lfFailJob("mx8tt12 armed with transposed contraction but did not run");
+          }
+#endif
+          else if (outG8) {
 #if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
             if (!in8) lfFailJob("triOutG8K wants triIn8K");
 #else
@@ -5842,6 +5868,21 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                              wIn.wt, wIn.inv / f8a::XN_SCALE, nullptr, nullptr, n, np8Tri };
       }
     }
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+    if ((C == 320 || C == 448) && PAIR16 && MXFP8_WIDE_MODEL && fp8Tensor() && (ccOf() == 120 || ccOf() == 121) &&
+        !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
+        !triangleBiased(pre + ".triangleMultiplicationOutgoing") && !triangleBiased(pre + ".triangleMultiplicationIncoming") &&
+        !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK &&
+        n >= mx8tt12::minTokens(C) && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
+      const std::string outPre = pre + ".triangleMultiplicationOutgoing";
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      mx8tt12::arm(outPre, inPre, pair, MASK_ALL_ONES ? nullptr : mask,
+                   Wh(outPre + ".outputProjection"),
+                   W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                   Wh(inPre + ".projection"), Wh(inPre + ".gate"), Wh(inPre + ".gatingLinear"),
+                   n, np8Tri, C, live::planes(outPre, C), live::planes(inPre, C));
+    }
+#endif
   }
 #if AF3_OUTIN16
   OUTIN16 = {};
@@ -5859,6 +5900,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
   if (!pairfuse80::FUSE_TIN.done) pairfuse80::FUSE_TIN = {};
   if (!f8a::FUSE_TIN_G8.done) f8a::FUSE_TIN_G8 = {};
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+  if (!mx8tt12::FUSE.done) mx8tt12::FUSE = {};
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
     pair_mla::maybeSolve(pair, n, C, pre, !(MASK_ALL_ONES || !mask),
@@ -6032,6 +6076,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   tout90::FUSE_TIN8 = {};
   pairfuse80::FUSE_TIN = {};
   f8a::FUSE_TIN_G8 = {};
+#if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
+  mx8tt12::FUSE = {};
+#endif
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!pairfuse80::FUSE_GIN.done) pairfuse80::FUSE_GIN = {};
   if (!f8a::FUSE_GIN_G8.done) {
