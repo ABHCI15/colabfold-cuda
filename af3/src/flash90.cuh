@@ -99,7 +99,30 @@ inline void releaseSeer16() {
 #endif
   auto& m = seer::metaDev16();
   if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
+#if LF_FL16_SEER_WIDE != 0
+  auto& mw = seer::metaDev16Wide();
+  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; mw = {}; }
+#endif
 }
+#if LF_FL16_SEER_WIDE != 0
+inline bool prepareSeer16Wide(int n) {
+  auto& m = seer::metaDev16Wide();
+  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
+  const int maxRg4 = (n + 3) / 4;
+  constexpr int maxH = seer::MAX_H;
+  constexpr size_t scores = (size_t)maxH * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * maxH * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4, maxH};
+  return true;
+}
+#endif
 #endif
 #endif
 #if !defined(LF_FLASH90_TU)
@@ -3019,6 +3042,15 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
   p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
   p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0
+  if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+      !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= seer::MAX_H &&
+      seer::launchWide16MeanSelector(qkvg, bias, p.n, (int)rows, GATE_OUT.row0, stride, p.heads,
+                                     p.qBytes, p.qBytes ? 1.f : (scale * LOG2E), STREAM)) {
+    p.spBuf = seer::metaDev16Wide().spBuf64;
+    p.spPrebuilt = true;
+  }
+#endif
   launchStreamRows16_4x4TU(p, sms, (n - 1) % BK + 1, rowHeads, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
 }
 #endif

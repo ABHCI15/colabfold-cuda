@@ -4275,6 +4275,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_FL_SP_PASSES != 0
         fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        fl90::GATE_OUT.row0 = (int)r0;
 #endif
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = true;
@@ -5348,6 +5349,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         fl90::GATE_OUT.sparseOk = sparseBlock && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        fl90::GATE_OUT.row0 = (int)r0;
 #endif
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         // (V at 2^-5 for the 4 x 4 kernel's 16-bit sums: only where runGated8 below, or the bf16 output's flash90, is what reads it)
