@@ -20,8 +20,12 @@ inline LF_TLS bool PV8_APPROX = false;
 inline LF_TLS bool PV8T_REFUSED = false;
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
-inline unsigned* pvOvfDev() {
+inline unsigned*& pvOvfSlot() {
   static LF_TLS unsigned* d = nullptr;
+  return d;
+}
+inline unsigned* pvOvfDev() {
+  unsigned*& d = pvOvfSlot();
 #if LF_FL8_LONG_DIAG
   constexpr size_t bytes = LONG_PV_WORDS * sizeof(unsigned);
   if (!d) { CK(cudaMalloc(&d, bytes)); CK(cudaMemset(d, 0, bytes)); }
@@ -73,6 +77,14 @@ inline bool pvOverflowed() {
   if (force > 0) { --force; v = 1u; }
   if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
   return v != 0u;
+}
+// Unconditionally clear *pvOvfDev() (and LF_FL8_LONG_DIAG tail bins) if allocated, regardless of PV_HACC_USED or PV_HACC_OFF.
+inline void clearPvOvfDev() {
+#if LF_FL8_LONG_DIAG
+  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, LONG_PV_WORDS * sizeof(unsigned)));
+#else
+  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, sizeof(unsigned)));
+#endif
 }
 inline void resetJobPvHacc() {
   PV_HACC_OFF = PV_HACC_REFUSED;
