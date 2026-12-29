@@ -57,6 +57,7 @@ built() {   # every build finished, its errors printed
 }
 build grad/test-flash -O1 grad/test_flash.cu
 build grad/test-flash80 -O2 grad/test_flash80.cu
+build grad/test-fuse80 -O2 grad/test_fuse80.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
 build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
@@ -140,6 +141,7 @@ built
 # the arithmetic's last bit, not a defect: it moved with an unrelated change of rounding, see README.)
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
 run grad/test-flash80                                   # sm_80 BF16 FlashAttention-2 gate (skips when LF_GRAD_FLASH80=0)
+run grad/test-fuse80                                    # sm_80 BF16 Pairformer/TriMul fused kernels gate (skips when LF_GRAD_FUSE80=0)
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
 run grad/test-af2-frozen --L=128 --S=64 --blocks=4      # frozen weights, DETERMINISTIC, forwardOnly
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks
