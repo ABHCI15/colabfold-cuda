@@ -723,7 +723,15 @@ FL90_DEVI void loadBiasMaskXor4x4(int t, int tq, int s, int n, int tig, uint32_t
   }
 }
 
-template <int N, bool IS_LAST, int STG, bool BIAS_T = false>
+// WARP #1253. A key pair straddling n keeps the low half. Avoid a data
+// dependent branch between the mixed QK/PV operations of sparse LAST=64.
+FL90_DEVI void selectTail8(uint32_t& a, uint32_t& b, int j, int n) {
+  const uint32_t mask = ((0u - (uint32_t)(j >= n)) & 0x0000ffffu) |
+                        ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u);
+  a = (a & ~mask) | (0xfc00fc00u & mask);
+  b = (b & ~mask) | (0xfc00fc00u & mask);
+}
+template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool SELECT_TAIL = false>
 FL90_DEVI void loadBiasMask4x4(int t, int tq, int s, int n, int tig,
                                uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                                uint32_t (&B)[16]) {
@@ -733,7 +741,9 @@ FL90_DEVI void loadBiasMask4x4(int t, int tq, int s, int n, int tig,
 #pragma unroll
     for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
       const int j = baseJ + nb * 8;
-      if (j + 1 >= n) {
+      if constexpr (SELECT_TAIL && N == 64) {
+        selectTail8(B[2 * nb], B[2 * nb + 1], j, n);
+      } else if (j + 1 >= n) {
         if (j >= n) { B[2 * nb] = 0xfc00fc00u; B[2 * nb + 1] = 0xfc00fc00u; }
         else { B[2 * nb] = (B[2 * nb] & 0xffffu) | 0xfc000000u; B[2 * nb + 1] = (B[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
       }
@@ -782,7 +792,7 @@ FL90_DEVI void loadBiasLo8_4x4(int t, int tq, int s, int n, int tig,
   }
 }
 
-template <int N, bool IS_LAST, int STG, bool BIAS_T = false>
+template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool SELECT_TAIL = false>
 FL90_DEVI void loadBiasHi8_4x4(int t, int tq, int s, int n, int tig,
                                uint32_t bBase2, uint32_t bBase3, uint32_t (&S)[16]) {
   if constexpr (N >= 48) {
@@ -796,7 +806,9 @@ FL90_DEVI void loadBiasHi8_4x4(int t, int tq, int s, int n, int tig,
 #pragma unroll
       for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
         const int j = baseJ + nb * 8;
-        if (j + 1 >= n) {
+        if constexpr (SELECT_TAIL && N == 64) {
+          selectTail8(S[2 * nb], S[2 * nb + 1], j, n);
+        } else if (j + 1 >= n) {
           if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
           else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
         }
@@ -812,15 +824,15 @@ FL90_DEVI void copyBiasLo8_4x4(const uint32_t (&B8)[8], uint32_t (&S)[16]) {
   for (int i = 0; i < NL; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S[i]) : "r"(B8[i]));
 }
 
-template <int N, bool IS_LAST, int STG, bool BIAS_T = false>
+template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool SELECT_TAIL = false>
 FL90_DEVI void seedBiasHi8_4x4(int t, int tq, int s, int n, int tig,
                                uint32_t bBase2, uint32_t bBase3,
                                const uint32_t (&B8)[8], uint32_t (&S)[16]) {
   copyBiasLo8_4x4<N>(B8, S);
-  loadBiasHi8_4x4<N, IS_LAST, STG, BIAS_T>(t, tq, s, n, tig, bBase2, bBase3, S);
+  loadBiasHi8_4x4<N, IS_LAST, STG, BIAS_T, SELECT_TAIL>(t, tq, s, n, tig, bBase2, bBase3, S);
 }
 
-template <bool E5, int N, bool IS_FIRST, bool CLAST, bool PACK, int STG, bool NO_COMMIT, bool BIAS_T = false, bool USE_B8 = true>
+template <bool E5, int N, bool IS_FIRST, bool CLAST, bool PACK, int STG, bool NO_COMMIT, bool BIAS_T = false, bool USE_B8 = true, bool SELECT_TAIL = false>
 FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
                                   uint32_t bBase2, uint32_t bBase3, const uint32_t (&B8)[8],
                                   uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
@@ -859,9 +871,9 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
 #if LF_FL8_4X4_OPT
   if constexpr (NO_COMMIT) {
     if constexpr (USE_B8) {
-      loadBiasHi8_4x4<N, CLAST, STG, BIAS_T>(t, tq, curS, n, tig, bBase2, bBase3, nextS);
+      loadBiasHi8_4x4<N, CLAST, STG, BIAS_T, SELECT_TAIL>(t, tq, curS, n, tig, bBase2, bBase3, nextS);
     } else {
-      loadBiasMask4x4<N, CLAST, STG, BIAS_T>(t, tq, curS, n, tig, bBase0, bBase1, bBase2, bBase3, nextS);
+      loadBiasMask4x4<N, CLAST, STG, BIAS_T, SELECT_TAIL>(t, tq, curS, n, tig, bBase0, bBase1, bBase2, bBase3, nextS);
     }
     __syncwarp();
     fenceR(S);
@@ -885,7 +897,7 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
 #if LF_FL8_4X4_OPT
     if constexpr (USE_B8) copyBiasLo8_4x4<N>(B8, nextS);
 #else
-    seedBiasHi8_4x4<N, CLAST, STG, BIAS_T>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
+    seedBiasHi8_4x4<N, CLAST, STG, BIAS_T, SELECT_TAIL>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
 #endif
     fenceR(S);
     fenceR(nextS);
@@ -898,11 +910,11 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     mmaOL_H8<E5>(acc.l, acc.o, S, vd0);
     if constexpr (N >= 48) mmaOL_H8<E5>(acc.l, acc.o, S + 4, vd0 + 2ull);
     wgCommit();
-    seedBiasHi8_4x4<N, CLAST, STG, BIAS_T>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
+    seedBiasHi8_4x4<N, CLAST, STG, BIAS_T, SELECT_TAIL>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
   }
 }
 
-template <bool E5, int N, int NW, bool IS_FIRST, bool NLAST, bool PACK, int STG, bool BIAS_T = false>
+template <bool E5, int N, int NW, bool IS_FIRST, bool NLAST, bool PACK, int STG, bool BIAS_T = false, bool SELECT_TAIL = false>
 FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxtPh, uint64_t* full,
                                        int n, int tig, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                                        uint32_t (&B8)[8], uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
@@ -941,11 +953,11 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
   barWait(full + nxtS, nxtPh);
   loadBiasLo8_4x4<NW, NLAST, STG, BIAS_T>(tNext, tq, nxtS, n, tig, bBase0, bBase1, B8);
 #if LF_FL8_4X4_OPT
-  loadBiasHi8_4x4<NW, NLAST, STG, BIAS_T>(tNext, tq, nxtS, n, tig, bBase2, bBase3, nextS);
+  loadBiasHi8_4x4<NW, NLAST, STG, BIAS_T, SELECT_TAIL>(tNext, tq, nxtS, n, tig, bBase2, bBase3, nextS);
   __syncwarp();
   fenceR(S);
 #else
-  seedBiasHi8_4x4<NW, NLAST, STG, BIAS_T>(tNext, tq, nxtS, n, tig, bBase2, bBase3, B8, nextS);
+  seedBiasHi8_4x4<NW, NLAST, STG, BIAS_T, SELECT_TAIL>(tNext, tq, nxtS, n, tig, bBase2, bBase3, B8, nextS);
 #endif
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
