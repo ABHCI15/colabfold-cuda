@@ -1562,7 +1562,7 @@ void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* d
                       uint8_t* x8, cudaStream_t stream);
 #if LF_MSA_OUT_GLU90 >= 2
 bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
-                        int n, int S, const float* gamma, const float* beta, const uint8_t* w1,
+                        int n, int S, int I, const float* gamma, const float* beta, const uint8_t* w1,
                         const uint8_t* w2, float inv1, float inv2, cudaStream_t stream);
 #endif
 
@@ -1581,18 +1581,30 @@ inline bool msaRoute192(int n, int S, int sc, const char* route, bool taken = fa
 // Called only for the full 8 x 8 PWA, before the bias-free MSA transition.
 inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float* dst,
                          int n, int S, const std::string& pre) {
-  constexpr int C = 192, I = 768;
+  constexpr int C = 192;
   const size_t rows = (size_t)n * S;
   if (pre.empty()) return msaRoute192(n, S, S, "no-transition");
   if (!hopperKernels() || !fp8TriHopper()) return msaRoute192(n, S, S, "precision");
-  if (!use8Float(C, I, rows) || rows > 0x7fffffff) return msaRoute192(n, S, S, "rows");
+  if (rows > 0x7fffffff) return msaRoute192(n, S, S, "rows");
   if (PAIR16 || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED) return msaRoute192(n, S, S, "pair-residual");
   if (lastTrunkTransition(pre) || isDeadTransition(pre)) return msaRoute192(n, S, S, "inactive");
   if (!hasW(pre + ".transition1") || !hasW(pre + ".transition2")) return msaRoute192(n, S, S, "missing");
   if (hasW(pre + ".transition1a")) return msaRoute192(n, S, S, "split");
   if (hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias")) return msaRoute192(n, S, S, "bias");
-  if (lenW(pre + ".transition1") != 2 * I * C || lenW(pre + ".transition2") != I * C)
+  // Use the same hidden width and contiguous W2 prefix as transition()
+  // and packed8(). The stack's channel count does not determine I.
+  const size_t up = lenW(pre + ".transition1"), down = lenW(pre + ".transition2");
+#if LF_MSA_OUT_TRACE
+  static LF_TLS unsigned shapes = 0;
+  if (shapes < 4) {
+    ++shapes;
+    fprintf(stderr, "msa192 shape n=%d up=%zu down=%zu I=%zu\n", n, up, down, up / (2 * C));
+  }
+#endif
+  if (!up || up > 0x7fffffff || up % (2 * C) || down < up / 2)
     return msaRoute192(n, S, S, "dimensions");
+  const int I = (int)(up / (2 * C));
+  if (!use8Float(C, I, rows)) return msaRoute192(n, S, S, "width-or-rows");
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");
   const Packed8 w = packed8(pre, C, I, true, capturingNow());
@@ -1603,7 +1615,7 @@ inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float
 #if LF_MSA_OUT_GLU90 >= 2
   // A rejected cluster launch has not changed the MSA or scratch state.
   if (!lfmath::allowApprox() || !haccAllowed()) msaRoute192(n, S, S, "norm-math", true);
-  else if (tu_launchMsaFused8(oh, gate, wo, dst, n, S, gamma, beta, w.w1, w.w2,
+  else if (tu_launchMsaFused8(oh, gate, wo, dst, n, S, I, gamma, beta, w.w1, w.w2,
                               1.f / (F8_XSC * w.s1), 1.f / w.s2, STREAM))
     return msaRoute192(n, S, S, "cluster", true);
   else msaRoute192(n, S, S, "norm-launch", true);
@@ -1611,7 +1623,8 @@ inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float
   msaRoute192(n, S, S, "norm", true);
 #endif
   // Preserve transition()'s exact chunk sizes and cuBLAS down projection.
-  const size_t chunk = std::min<size_t>(65536, rows);
+  const size_t rowsPer = std::max<size_t>(BM, std::min<size_t>(65536, ((size_t)1 << 29) / I / BM * BM));
+  const size_t chunk = std::min(rowsPer, rows);
   uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
   uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
   for (size_t offset = 0; offset < rows; offset += chunk) {

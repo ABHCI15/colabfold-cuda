@@ -511,16 +511,16 @@ bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bflo
 
 #if LF_MSA_OUT_GLU90 >= 2
 bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
-                        int n, int S, const float* gamma, const float* beta, const uint8_t* w1,
+                        int n, int S, int I, const float* gamma, const float* beta, const uint8_t* w1,
                         const uint8_t* w2, float inv1, float inv2, cudaStream_t stream) {
-  constexpr int C = 192, I = 768;
+  constexpr int C = 192;
   MsaFused8Params p{};
   p.head = {oh, gate, wo, gamma, beta, dst, n, S, 0, S * n};
   constexpr auto sw = CU_TENSOR_MAP_SWIZZLE_128B;
-  p.w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w1, {C, 2 * I, 1},
-                    {C, 2 * I * C}, {128, 64, 1}, sw);
-  p.w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2, {I, C, 1},
-                    {I, I * C}, {128, 64, 1}, sw);
+  p.w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w1, {(uint64_t)C, 2ull * I, 1},
+                    {(uint64_t)C, 2ull * I * C}, {128, 64, 1}, sw);
+  p.w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2, {(uint64_t)I, (uint64_t)C, 1},
+                    {(uint64_t)I, (uint64_t)I * C}, {128, 64, 1}, sw);
   p.rows = p.head.rows; p.tiles = I / HN;
   p.inv1 = inv1; p.inv2 = inv2; p.hsc = 1.f;
   return launchFused8<192, true>(p, stream);
