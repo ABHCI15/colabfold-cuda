@@ -6,6 +6,7 @@
 #include "ef2trans12.h"
 #if LF_EF2_TRANS12
 #include <cuda_fp8.h>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -107,6 +108,18 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, uint32_t a) {
 #ifndef LF_SM12_MX8_UNIT_MMA
 #define LF_SM12_MX8_UNIT_MMA 0
 #endif
+#if LF_EF2_TRANS12_H16W1
+__device__ __forceinline__ void qmma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if EF2TR12_DEV && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+               : "+r"(c[0]), "+r"(c[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+  __trap();
+#endif
+}
+#endif
 __device__ __forceinline__ void qmma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   asm("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
@@ -188,6 +201,9 @@ struct Cfg64_8W {
   static_assert((size_t)NW * 16 * 32 * 4 <= OFF_BAR, "epilogue staging fits");
 };
 
+#if LF_EF2_TRANS12_H16W1
+template <bool H16_W1>
+#endif
 static __global__ void __launch_bounds__(256, 2)
 ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ CUtensorMap tmW2,
                     float invS1, float invS2,
@@ -357,10 +373,16 @@ ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_const
 
   for (int j = 0; j < nch; ++j) {
     float ha[4][4], hb[4][4];
+#if LF_EF2_TRANS12_H16W1
+    uint32_t haH[4][2] = {}, hbH[4][2] = {};
+    if constexpr (!H16_W1)
+#endif
+    {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      ha[k][0] = ha[k][1] = ha[k][2] = ha[k][3] = 0.f;
-      hb[k][0] = hb[k][1] = hb[k][2] = hb[k][3] = 0.f;
+      for (int k = 0; k < 4; ++k) {
+        ha[k][0] = ha[k][1] = ha[k][2] = ha[k][3] = 0.f;
+        hb[k][0] = hb[k][1] = hb[k][2] = hb[k][3] = 0.f;
+      }
     }
 
     for (int kc = 0; kc < KC; ++kc) {
@@ -375,16 +397,36 @@ ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_const
         ldsm4(aReg, xT + offA(kk));
         ldsm4(b0, wT + offB(wn * 64 + 0,  kk));
         ldsm4(b1, wT + offB(wn * 64 + 16, kk));
-        qmma8f(ha[0], aReg, b0[0], b0[1]);
-        qmma8f(ha[1], aReg, b0[2], b0[3]);
-        qmma8f(ha[2], aReg, b1[0], b1[1]);
-        qmma8f(ha[3], aReg, b1[2], b1[3]);
+#if LF_EF2_TRANS12_H16W1
+        if constexpr (H16_W1) {
+          qmma8h(haH[0], aReg, b0[0], b0[1]);
+          qmma8h(haH[1], aReg, b0[2], b0[3]);
+          qmma8h(haH[2], aReg, b1[0], b1[1]);
+          qmma8h(haH[3], aReg, b1[2], b1[3]);
+        } else
+#endif
+        {
+          qmma8f(ha[0], aReg, b0[0], b0[1]);
+          qmma8f(ha[1], aReg, b0[2], b0[3]);
+          qmma8f(ha[2], aReg, b1[0], b1[1]);
+          qmma8f(ha[3], aReg, b1[2], b1[3]);
+        }
         ldsm4(b0, wT + offB(wn * 64 + 32, kk));
         ldsm4(b1, wT + offB(wn * 64 + 48, kk));
-        qmma8f(hb[0], aReg, b0[0], b0[1]);
-        qmma8f(hb[1], aReg, b0[2], b0[3]);
-        qmma8f(hb[2], aReg, b1[0], b1[1]);
-        qmma8f(hb[3], aReg, b1[2], b1[3]);
+#if LF_EF2_TRANS12_H16W1
+        if constexpr (H16_W1) {
+          qmma8h(hbH[0], aReg, b0[0], b0[1]);
+          qmma8h(hbH[1], aReg, b0[2], b0[3]);
+          qmma8h(hbH[2], aReg, b1[0], b1[1]);
+          qmma8h(hbH[3], aReg, b1[2], b1[3]);
+        } else
+#endif
+        {
+          qmma8f(hb[0], aReg, b0[0], b0[1]);
+          qmma8f(hb[1], aReg, b0[2], b0[3]);
+          qmma8f(hb[2], aReg, b1[0], b1[1]);
+          qmma8f(hb[3], aReg, b1[2], b1[3]);
+        }
       }
       stepRelease(s);
     }
@@ -394,6 +436,21 @@ ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_const
       const int rl0 = wm * RM + g, rl1 = rl0 + 8;
       const size_t gr0 = row0 + (size_t)rl0, gr1 = row0 + (size_t)rl1;
       bool nfLo = false, nfHi = false;
+#if LF_EF2_TRANS12_H16W1
+      if constexpr (H16_W1) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&haH[k][0]));
+          const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&haH[k][1]));
+          const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&hbH[k][0]));
+          const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&hbH[k][1]));
+          ha[k][0] = a0.x; ha[k][1] = a0.y; ha[k][2] = a1.x; ha[k][3] = a1.y;
+          hb[k][0] = b0.x; hb[k][1] = b0.y; hb[k][2] = b1.x; hb[k][3] = b1.y;
+          nfLo |= !(isfinite(a0.x) && isfinite(a0.y) && isfinite(b0.x) && isfinite(b0.y));
+          nfHi |= !(isfinite(a1.x) && isfinite(a1.y) && isfinite(b1.x) && isfinite(b1.y));
+        }
+      }
+#endif
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         const float v0 = siluT(ha[k][0] * invS1) * (hb[k][0] * invS1);
@@ -510,15 +567,39 @@ ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_const
 #endif
 }
 
+#if LF_EF2_TRANS12_H16W1
+static std::atomic<int> sH16Ready[64]{};
+#endif
+
 // ---- Host Entry Points ----
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, ef2Tr12ProbeK) != cudaSuccess) { cudaGetLastError(); return false; }
   if (a.maxThreadsPerBlock != 32 || !resolveTmaEncoder()) return false;
+#if LF_EF2_TRANS12_H16W1
+  if (cudaFuncSetAttribute(ef2Trans1PE8_64_8WK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  int dev = 0, blks = 0;
+  cudaFuncAttributes ah{};
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+      cudaFuncGetAttributes(&ah, ef2Trans1PE8_64_8WK<true>) == cudaSuccess &&
+      ah.localSizeBytes == 0 && ah.numRegs > 4 &&
+      cudaFuncSetAttribute(ef2Trans1PE8_64_8WK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blks, ef2Trans1PE8_64_8WK<true>, 256, SMEM) == cudaSuccess &&
+      blks >= 2) {
+    sH16Ready[dev].store(1, std::memory_order_release);
+  } else {
+    (void)cudaGetLastError();
+    if (dev >= 0 && dev < 64) sH16Ready[dev].store(0, std::memory_order_release);
+  }
+#else
   if (cudaFuncSetAttribute(ef2Trans1PE8_64_8WK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
     cudaGetLastError();
     return false;
   }
+#endif
   return true;
 }
 
@@ -588,9 +669,33 @@ void launch(const PackedW& pw, __nv_bfloat16* pair,
             size_t rows, unsigned* dOvf, cudaStream_t stream) {
   if (!pair || !lnScale || !lnOffset || rows == 0 || pw.I < 64 || (pw.I & 63) != 0) return;
   const unsigned grid = (unsigned)((rows + BM - 1) / BM);
+#if LF_EF2_TRANS12_H16W1
+  ef2Trans1PE8_64_8WK<false><<<grid, 256, SMEM, stream>>>(
+      pw.tmW1, pw.tmW2, pw.invS1, pw.invS2, pair, lnScale, lnOffset, rows, pw.I, dOvf);
+#else
   ef2Trans1PE8_64_8WK<<<grid, 256, SMEM, stream>>>(
       pw.tmW1, pw.tmW2, pw.invS1, pw.invS2, pair, lnScale, lnOffset, rows, pw.I, dOvf);
+#endif
 }
+
+#if LF_EF2_TRANS12_H16W1
+void launchH16W1(const PackedW& pw, __nv_bfloat16* pair,
+                 const float* lnScale, const float* lnOffset,
+                 size_t rows, unsigned* dOvf, cudaStream_t stream) {
+  if (!pair || !lnScale || !lnOffset || rows == 0 || pw.I < 64 || (pw.I & 63) != 0) return;
+  int dev = 0;
+  const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+                      sH16Ready[dev].load(std::memory_order_acquire) != 0);
+  if (!devOk) (void)cudaGetLastError();
+  if (!dOvf || !devOk) {
+    launch(pw, pair, lnScale, lnOffset, rows, dOvf, stream);
+    return;
+  }
+  const unsigned grid = (unsigned)((rows + BM - 1) / BM);
+  ef2Trans1PE8_64_8WK<true><<<grid, 256, SMEM, stream>>>(
+      pw.tmW1, pw.tmW2, pw.invS1, pw.invS2, pair, lnScale, lnOffset, rows, pw.I, dOvf);
+}
+#endif
 
 }  // namespace ef2tr12
 #endif

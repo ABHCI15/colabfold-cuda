@@ -157,6 +157,13 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
   const PackedW* pw = cachedWeights(Tn, I, ovf);
   if (!pw) return false;
   OVF_USED = true;
+#if LF_EF2_TRANS12_H16W1 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+  if (!OVF_OFF && !OVF_HOLD && recycles && ccOf() == 120 && lfmath::allowApprox()) {
+    launchH16W1(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+    return true;
+  }
+#endif
   launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
   return true;
 }
