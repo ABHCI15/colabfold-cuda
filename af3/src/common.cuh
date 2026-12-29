@@ -2704,6 +2704,19 @@ inline bool gridQ8hBuilt() {
 inline bool gridQ8Built() {
   return LF_GRID_Q8 && (gridQ8Image() == 64 || (LF_GRID_Q8_SM89 && gridQ8Image() == 32));
 }
+
+#ifndef LF_GRID_F32_APPROX_SM12
+#define LF_GRID_F32_APPROX_SM12 0
+#endif
+#ifndef LF_GRID_F32_APPROX_SM89
+#define LF_GRID_F32_APPROX_SM89 0
+#endif
+// Local choice for FP8 pair attention. Leave the job's approximation
+// level alone for triangles, transitions, OPM and the denoiser.
+inline bool gridFp8Approx(int pairC) {
+  return lfmath::allowApprox() && !(pairC == 128 &&
+         ((LF_GRID_F32_APPROX_SM12 && ccOf() == 120) || (LF_GRID_F32_APPROX_SM89 && ccOf() == 89)));
+}
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;

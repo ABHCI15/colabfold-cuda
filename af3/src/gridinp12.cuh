@@ -523,13 +523,13 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 // nothing and transposes on the way: from 96 (2-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16
 inline int minTokens() {
-  if (ccMajor() == 12 && !lfmath::allowApprox() && (gemm16Sms() >= 150 || (gridQ8Built() && (ccOf() == 121 || gemm16Sms() < 114)))) return 96;
+  if (ccMajor() == 12 && !gridFp8Approx(128) && (gemm16Sms() >= 150 || (gridQ8Built() && (ccOf() == 121 || gemm16Sms() < 114)))) return 96;
   if (LF_GRID_IN_P12_GATED_SM89 && ccOf() == 89 && gridQ8Built() &&
-      (!lfmath::allowApprox() || (LF_GRID_IN_P12_GATED_H16_SM89 && LF_GRID_IN_H16_SM89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD))) return 96;
+      (!gridFp8Approx(128) || (LF_GRID_IN_P12_GATED_H16_SM89 && LF_GRID_IN_H16_SM89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD))) return 96;
   return 240;
 }
 #elif LF_GRID_IN_P12
-inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() && gridQ8Built() ? 96 : 240; }
+inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !gridFp8Approx(128) && gridQ8Built() ? 96 : 240; }
 #else
 inline int minTokens() { return 240; }
 #endif

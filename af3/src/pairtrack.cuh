@@ -3783,7 +3783,7 @@ inline bool gridChainF8(int n) {
 #endif
     devCached = dev;
   }
-  const int thr = (hiSm12Lines && !lfmath::allowApprox()) ? 725 : from;
+  const int thr = (hiSm12Lines && !gridFp8Approx(128)) ? 725 : from;
   return n >= thr;
 }
 #include "triattn_ada.h"
@@ -4004,8 +4004,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // FP8 attention where the card has it (flash8Run): k and v written e4m3 by the projection, the f16 kernel's
       // k and v never written
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
+      const bool approxGrid = gridFp8Approx(f8 ? C : 0);
 #if LF_GRID_QG_PACK
-      const bool wantQ8 = (lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
+      const bool wantQ8 = (approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
                           (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
                           gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
       const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
@@ -4234,14 +4235,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (sm_120's FP8 chunk, where #299's kernel, on 150 SMs and more, reads f16 queries: the queries e4m3 out of gridInK, or gridIn8hSm12K under --approx, GRID_Q8)
         GRID_Q8 = GridQ8{};
 #if LF_GRID_QG_PACK
-        if (wantQ8) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); GRID_Q8.qgPack = wantQgPack; }
+        if (wantQ8) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); GRID_Q8.qgPack = wantQgPack; }
 #else
-        if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
+        if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
         if (GRID_Q8.qs == 0.f && whole && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
-            !tc5a::ready() && !lfmath::allowApprox() && gridQ8Built() &&
+            !tc5a::ready() && !approxGrid && gridQ8Built() &&
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
             !useMla8 &&
 #endif
@@ -4525,7 +4526,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
               , sm100VCorrUsed
 #endif
-              );
+              , approxGrid);
         }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         else if (spWide128 && !q8 && !fl90::GATE_OUT.in
@@ -6161,13 +6162,14 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string gPre = pre + ".pairAttention1";
       const int heads = (int)M.meta(gPre + ".heads"), D = (int)M.meta(gPre + ".dimension"), Wd = heads * D;
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
-      const bool q8Ok = lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built();
+      const bool approxGrid = gridFp8Approx(f8 ? C : 0);
+      const bool q8Ok = approxGrid ? gridQ8hBuilt() : gridQ8Built();
       const int stride = gridBiasStride(n);
       const float* gateBias = hasW(gPre + ".gatingQueryBias") ? W(gPre + ".gatingQueryBias") : nullptr;
       const float* qb = gateBias ? gateBias - 3 * C : nullptr;
       const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
       const bool qbOk = !qb || (extended && ((uintptr_t)qb & 7) == 0);
-      const bool wantOvf = LF_GRID_IN_H16 && LF_GRID_IN_H16_SM89 && lfmath::allowApprox() && haccAllowed() &&
+      const bool wantOvf = LF_GRID_IN_H16 && LF_GRID_IN_H16_SM89 && approxGrid && haccAllowed() &&
                            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
       const bool useH = wantOvf && LF_GRID_IN_P12_GATED_H16_SM89 && (extended || n <= 448);
       if (f8 && q8Ok && heads <= 8 && Wd == 128 && (stride % 8) == 0 && qbOk && (!wantOvf || useH) &&
@@ -6265,7 +6267,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
           goutgin12::canArm(n, C, heads, D, gridBiasStride(n),
                             D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn(),
-                            PAIR16, lfmath::allowApprox(), MASK_ALL_ONES || !mask, mg::splitting(pair),
+                            PAIR16, gridFp8Approx(C), MASK_ALL_ONES || !mask, mg::splitting(pair),
                             RESIDUAL_INTO, RESIDUAL_UNTRANSPOSED, TIGHT_STACK, shortPair((size_t)n * n, C),
                             gridFusedFits(), M.flag("trunk.dialect.bf16TriAttBias"),
                             go12::on(), gridQ8Built(), flash8LinesReady(n, 4))) {

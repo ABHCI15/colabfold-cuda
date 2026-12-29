@@ -4154,7 +4154,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_VSMOOTH_SM100
                       , const float* vCorr100 = nullptr
 #endif
-                      ) {
+                      , bool allowHalfGrid = true) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int BK = 64, RR = 3, BQ = 64;
@@ -4177,7 +4177,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #endif
                                               ); return; }
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
-  if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8
+  if (allowHalfGrid && flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8
 #if LF_GRID_QG_PACK
       , qgPack
 #endif

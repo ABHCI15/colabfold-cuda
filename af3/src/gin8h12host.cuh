@@ -88,7 +88,7 @@ inline bool run(const float* pair, const std::string& pre, const std::string& wq
   const size_t wHi = whi < rows ? whi : rows;
   const int cc = ccOf();
   if (C != 128 || !kv8 || wide || (vt8 && (n < 240 || q0 % n || rows % n || wlo % n)) ||
-      !((LF_GRIDIN8H_SM12 && (cc == 120 || cc == 121)) || (LF_GRIDIN8H_SM89 && cc == 89)) || !lfmath::allowApprox() || !haccAllowed() ||
+      !((LF_GRIDIN8H_SM12 && (cc == 120 || cc == 121)) || (LF_GRIDIN8H_SM89 && cc == 89)) || !gridFp8Approx(C) || !haccAllowed() ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !pair || !out || n <= 0 || (rows + 127) / 128 < MIN_BLOCKS || wlo > wHi ||
       q0 + rows >= ((size_t)1 << 31) || (size_t)n * n >= ((size_t)1 << 31) || (bias && (!Wb || heads <= 0 || heads > 16)) ||
       !fitsSmem(SMEM) || (((uintptr_t)out | (uintptr_t)(bias ? Wb : nullptr)) & 15) || ((uintptr_t)kv8 & 7))

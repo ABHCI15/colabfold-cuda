@@ -2756,7 +2756,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   unsigned* ovf = nullptr;
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
-    if (((LF_GRID_IN_H16_SM89 && ccOf() == 89) || ccOf() == 120) && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
+    if (((LF_GRID_IN_H16_SM89 && ccOf() == 89) || ccOf() == 120) && gridFp8Approx(kv8 ? C : 0) && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
     if (ovf) fl90::PV_HACC_USED = true;
   }
 #endif
