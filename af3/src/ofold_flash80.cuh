@@ -59,7 +59,7 @@
 //   LF_OFOLD_FLASH80_W6_CERT_TAU : log2 skip threshold in [6, 16] (default 8)
 //   LF_OFOLD_FLASH80_W6_CERT_MIN_N : min Lk for certified skipping (default 384)
 #ifndef LF_OFOLD_FLASH80_W6
-#define LF_OFOLD_FLASH80_W6 0
+#define LF_OFOLD_FLASH80_W6 2
 #endif
 #ifndef LF_OFOLD_FLASH80_W6_RR2
 #define LF_OFOLD_FLASH80_W6_RR2 1

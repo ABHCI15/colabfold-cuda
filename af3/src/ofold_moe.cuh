@@ -28,7 +28,7 @@
 #endif
 // 0 off, 1 all eligible devices, 2 Ampere only. Independent of LF_OFOLD_FLASH80_W6.
 #ifndef LF_OFOLD_MOE80_W6
-#define LF_OFOLD_MOE80_W6 0
+#define LF_OFOLD_MOE80_W6 2
 #endif
 // Wave-8 Move-37: Direct half* MoE bridge (zero float* intermediate + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_HALF_MOE_BRIDGE
