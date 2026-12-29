@@ -147,12 +147,11 @@ __global__ void __launch_bounds__(32)
 projectK(half*, const half*, const float*, const float*, const float*, size_t) {}
 #endif
 
-inline bool ready(bool prepare) {
+inline bool ready() {
   static thread_local int prepared = -1;
   int dev;
   if (cudaGetDevice(&dev) != cudaSuccess) return false;
   if (dev == prepared) return true;
-  if (!prepare) return false;
   cudaStreamCaptureStatus st;
   if (cudaStreamIsCapturing(STREAM, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone)
     return false;

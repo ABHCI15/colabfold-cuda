@@ -1147,18 +1147,20 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
   size_t cySize = std::max(n * D, hasPairTrack ? pairs * P : (size_t)1);
 #if LF_RFD4P_ZCYCLE_TF32 && LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
   // deferZero also checks half storage, RMSNorm, width, both tracks and the projection size.
-  // A graph primed at larger depth may capture depth one with the same small scratch.
+  // A single cycle needs the broadcast row even on a cold thread. The dense
+  // fallback below still grows both slots if delta is not aligned.
   const float *zcWeight = nullptr, *zcScale = nullptr, *zcBias = nullptr;
-  if (deferZero && F32_TF32 && pairs <= INT32_MAX && zcycle::ready(cycles > 1)) {
+  const bool zcEligible = deferZero && F32_TF32 && pairs <= INT32_MAX;
+  if (zcEligible && cycles > 1 && zcycle::ready()) {
     const float* weight = W(wn("nn.z_cycle_proj.weight"));
     zcScale = optW(wn("nn.z_cycle_norm.weight"));
     zcBias = optW(wn("nn.z_cycle_proj.bias"));
     if ((((uintptr_t)z | (uintptr_t)zInitZ | (uintptr_t)weight |
-          (uintptr_t)zcScale | (uintptr_t)zcBias) & 15) == 0) {
+          (uintptr_t)zcScale | (uintptr_t)zcBias) & 15) == 0)
       zcWeight = weight;
-      cySize = std::max(n * D, (size_t)384);  // single track and the first cycle's one row
-    }
   }
+  if (zcEligible && (cycles == 1 || zcWeight))
+    cySize = std::max(n * D, (size_t)384);
 #endif
   if (hasPairTrack && !deferZero) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
   for (int cycle = 0; cycle < cycles; ++cycle) {
