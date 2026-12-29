@@ -340,11 +340,13 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   const int t3 = ((M + 127) / 128) * ((N + 127) / 128);
 
 #if LF_DT_F16_WAVE12
-  // Recalibrated sm_120a wave costs (ST=2 3-CTA 64x128/96x96 vs ST=3 2-CTA 96x128/128x128).
-  const int c0 = waveCost3(t0, 155, 240, 340);
-  const int c1 = waveCost2(t1, 150, 260);
-  const int c2 = waveCost3(t2, 145, 215, 335);
-  const int c3 = waveCost2(t3, 185, 315);
+  // Recalibrated sm_120a wave costs (ST=2 3-CTA 64x128/96x96 vs ST=3 2-CTA 96x128/128x128),
+  // gated to high-SM sm_120 (sms >= 170: RTX 5090 / PRO 6000); sms == 70 and 148 keep stock weights.
+  const bool wave12 = (sms >= 170);
+  const int c0 = wave12 ? waveCost3(t0, 155, 240, 340) : waveCost3(t0, 155, 238, 318);
+  const int c1 = wave12 ? waveCost2(t1, 150, 260)      : waveCost2(t1, 150, 285);
+  const int c2 = wave12 ? waveCost3(t2, 145, 215, 335) : waveCost3(t2, 135, 205, 280);
+  const int c3 = wave12 ? waveCost2(t3, 185, 315)      : waveCost2(t3, 198, 373);
 #else
   const int c0 = waveCost3(t0, 155, 238, 318);
   const int c1 = waveCost2(t1, 150, 285);
