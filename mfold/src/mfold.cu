@@ -44,13 +44,17 @@ static const char* USAGE =
     "  --out=<dir>       where to write (default mfold-out)\n"
     "  --name=<id>       the record's entry_id (default the FASTA header, else \"sequence\")\n"
     "  --ensemble=<K>    average over K document realisations (default 1)\n"
+#if LF_MFOLD_FAST
     "  --batch-size=<B>  max realisations batched together on LF_MFOLD_FAST=1 --approx (default 8)\n"
+#endif
     "  --seed=<N>        the realisations' seed (default 0)\n"
     "  --top=<N>         keep only the N highest-scoring pairs in contacts.json (default all)\n"
     "  --weights=<dir>   the exported weights (default weights/mfold/ beside the binary)\n"
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
+#if LF_MFOLD_FAST
     "  --approx[=1|2]    allow approximate paths (enables BF16 fast path when built with -DLF_MFOLD_FAST=1)\n"
+#endif
     "  --mem             the device memory each stage holds\n"
     "\n"
     "The weights are not in the checkout. Export them once:\n"
@@ -309,7 +313,7 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
         hIds.insert(hIds.end(), pr.ids.begin(), pr.ids.end());
         hIds.insert(hIds.end(), pr.posToken.begin(), pr.posToken.end());
       }
-      CK(cudaMemcpy(ids, hIds.data(), (size_t)cur * cacheRows * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cudaMemcpyAsync(ids, hIds.data(), (size_t)cur * cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       mfold_fast::forwardBatch(c, ids, cur, P, L, logits);
       for (int bi = 0; bi < cur; ++bi) {
         const float* lgb = logits + (size_t)bi * (L + 1) * c.vocab;
@@ -348,7 +352,9 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   }
   CK(cudaStreamSynchronize(STREAM));
   *secsOut = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+#if LF_MFOLD_FAST
   memReport("mfold: post-fold");
+#endif
 
   std::vector<float> score = download(Pacc, (size_t)L * L);
   for (auto& v : score) v /= (float)ensemble;
@@ -459,7 +465,9 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
+#if LF_MFOLD_FAST
     else if (!strncmp(argv[i], "--batch-size=", 13)) { if (!lf::intFlag("--batch-size", argv[i] + 13, batchMax, 1)) return 1; }
+#endif
     else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for the oracle arm; processSettings
                                                         //  turns --exact into --f32 and drops --fast)
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
@@ -572,11 +580,11 @@ int main(int argc, char** argv) {
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   M.upload(0);
 #if LF_MFOLD_FAST
-  if (fastBf16Enabled() && !M.hostOnly.empty() && c.headDim == 64 && c.heads == 4 * c.kvHeads) {
+  if (fastBf16Enabled() && !M.hostOnly.empty() && c.layers > 0 && c.headDim == 64 && c.heads == 4 * c.kvHeads) {
     mfold_fast::prepareWeights(c);
   }
-#endif
   memReport("mfold: post-upload");
+#endif
   if (2 * L + 9 > c.ctx) {
     fprintf(stderr, "Error: %d residues need %d tokens, past the model's %d\n", L, 2 * L + 9, c.ctx);
     return 1;

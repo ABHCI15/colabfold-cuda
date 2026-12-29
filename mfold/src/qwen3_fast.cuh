@@ -696,7 +696,7 @@ flashGqa4TreeBf16K(const bf16* __restrict__ qkv, const bf16* __restrict__ K, con
       float mNew = fmaxf(mRun[i], sc);
       float corr = (mRun[i] == -INFINITY) ? 0.f : __expf(mRun[i] - mNew);
       if (mNew == -INFINITY) corr = 1.f;
-      float ew = __expf(sc - mNew);
+      float ew = (sc == -INFINITY) ? 0.f : __expf(sc - mNew);
       lRun[i] = lRun[i] * corr + ew;
       mRun[i] = mNew;
       const bf16* vo = Vb + (size_t)ow * kStride;
@@ -761,7 +761,7 @@ inline void forwardBatch(const mfold::Config& c, const int* ids, int B, int P, i
     if (invCached) CK(lfFree(invCached));
     CK(devMalloc(&invCached, half * sizeof(float)));
     std::vector<float> h = mfold::invFreq(c);
-    CK(cudaMemcpy(invCached, h.data(), half * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(invCached, h.data(), half * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     invHalf = half;
   }
   float* inv = invCached;
