@@ -13,6 +13,9 @@
 // the gating happens in registers - then C/128 tiles of the gating linear. A projection column 2ch is a's channel
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
+#ifndef LF_SKIP_TRIIN_GEMM448_SM89
+#define LF_SKIP_TRIIN_GEMM448_SM89 0
+#endif
 #include "fused256.cuh"
 #include "liveplanes.cuh"
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
@@ -643,7 +646,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // but on a Hopper card in 8-bit, whose tinw90 takes 320 and 448 of a bf16 pair below)
   const bool wide90 = (C == 320 || C == 448) && PAIR16 && tinw90::enabled();
 #if LF_WIDEGEMM80
-  const bool wide448 = (C == 448) && PAIR16 && widegemm80::eligibleCard();
+  const bool wide448 = (!(LF_SKIP_TRIIN_GEMM448_SM89 && ccOf() == 89) && C == 448) && PAIR16 && widegemm80::eligibleCard();
   if (!wide90 && !wide448 && (C < 384 || C % 128 != 0)) return false;
 #else
   if (!wide90 && (C < 384 || C % 128 != 0)) return false;
