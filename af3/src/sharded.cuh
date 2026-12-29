@@ -632,7 +632,7 @@ inline void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int
   const int np = padded(n); const size_t cs = (size_t)np * np;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   float* pair = baseOf(z.local, lo, n, C);
-  std::string pgOf[2] = { operandWeight(pre, C, 0), operandWeight(pre, C, 1) };
+  std::string pgOf[2] = { operandWeight<T>(pre, C, 0), operandWeight<T>(pre, C, 1) };
   float alpha = divideByLength ? 1.f / n : 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   size_t per = std::max<size_t>(32, CHUNK / (4 * C));

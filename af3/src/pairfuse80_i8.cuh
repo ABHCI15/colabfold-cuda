@@ -3666,7 +3666,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
     const Segment& s = M.segs[e.seg];
     const auto& hm = s.halfMirrors;
     auto mit = hm.find(halfGroup(k));
-    if (mit == hm.end() || mit->second == nullptr) return false;
+    if (mit == hm.end() || mit->second == nullptr || !WH_AT.count(k)) return false;
     auto wfit = WF.find(k);
     if (wfit != WF.end()) {
       if (!s.device || e.devOffset == Model::DROPPED || wfit->second != s.device + e.devOffset)
@@ -3686,7 +3686,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   static const std::string kSuffix = ".pairTransition.transition1";
   for (const auto& kv : M.index) {
     const std::string& name = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || name.size() <= kSuffix.size()) continue;
+    if (!weightOnDevice(name, kv.second) || name.size() <= kSuffix.size()) continue;
     if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
     const std::string B = name.substr(0, name.size() - kSuffix.size());
     if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;
@@ -3786,7 +3786,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   static const std::string kSuffix = ".pairTransition.transition1";
   for (const auto& kv : M.index) {
     const std::string& name = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || name.size() <= kSuffix.size()) continue;
+    if (!weightOnDevice(name, kv.second) || name.size() <= kSuffix.size()) continue;
     if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
     const std::string B = name.substr(0, name.size() - kSuffix.size());
     if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;
@@ -3902,7 +3902,7 @@ inline bool prepareToutTin(bool forceRescan = false) {
   static const std::string kSuffix = ".triangleMultiplicationOutgoing.outputProjection";
   for (const auto& kv : M.index) {
     const std::string& woutName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || woutName.size() <= kSuffix.size()) continue;
+    if (!weightOnDevice(woutName, kv.second) || woutName.size() <= kSuffix.size()) continue;
     if (woutName.compare(woutName.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
     const std::string B = woutName.substr(0, woutName.size() - kSuffix.size());
     if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;
@@ -3997,7 +3997,7 @@ inline bool prepareGinBoundary(const std::string& woutSuffix,
   const bool msaFree = M.flag("trunk.dialect.msaFree");
   for (const auto& kv : M.index) {
     const std::string& woutName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || woutName.size() <= woutSuffix.size()) continue;
+    if (!weightOnDevice(woutName, kv.second) || woutName.size() <= woutSuffix.size()) continue;
     if (woutName.compare(woutName.size() - woutSuffix.size(), woutSuffix.size(), woutSuffix) != 0) continue;
     const std::string B = woutName.substr(0, woutName.size() - woutSuffix.size());
     if (msaFree && B.compare(0, 16, "trunk.msaBlocks.") == 0) continue;

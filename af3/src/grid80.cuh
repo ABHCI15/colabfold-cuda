@@ -1373,7 +1373,7 @@ inline bool preparePackedI8(const std::string& reqPre, int reqC, int reqWd, int 
   static const std::string kSuffix = ".pairBiasProjection";
   for (const auto& kv : M.index) {
     const std::string& wbName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || wbName.size() <= kSuffix.size()) continue;
+    if (!weightOnDevice(wbName, kv.second) || wbName.size() <= kSuffix.size()) continue;
     if (kv.second.seg < 0 || kv.second.seg >= (int)M.segs.size() || !M.segs[kv.second.seg].device) continue;
     if (wbName.compare(wbName.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
     const std::string pre = wbName.substr(0, wbName.size() - kSuffix.size());

@@ -78,7 +78,7 @@ inline void prepareModel() {
   const std::string t1Suffix = ".pairTransition.transition1";
   const size_t cutSuffix = sizeof(".transition1") - 1;
   for (const auto& [name, e] : M.index) {
-    if (e.kind != 't' || e.devOffset == Model::DROPPED) continue;
+    if (!weightOnDevice(name, e)) continue;
     if (name.size() <= t1Suffix.size() ||
         name.compare(name.size() - t1Suffix.size(), t1Suffix.size(), t1Suffix) != 0)
       continue;

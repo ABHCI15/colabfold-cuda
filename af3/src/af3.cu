@@ -460,10 +460,76 @@ static int foldMain(int argc, char** argv) {
   };
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
+  auto af3CondMatF32 = [](const std::string& name) {
+    if (name.compare(0, 34, "diffusion.transformer.superBlocks.") != 0) return false;
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    const std::string leaf = name.substr(dot + 1);
+    return leaf == "SingleCondScaleWeights" || leaf == "SingleCondBias" || leaf == "AdaptiveZeroCondWeights" ||
+           leaf == "ffwSingleCondScaleWeights" || leaf == "ffwSingleCondBias" || leaf == "ffwAdaptiveZeroCondWeights";
+  };
+  auto af3DropF32 = [&](const std::string& name, bool singleTransF32, bool condFolded) {
+    if (name.compare(0, 34, "diffusion.transformer.superBlocks.") == 0) {
+      if (name.find(".blocks.") == std::string::npos) return false;
+      const size_t dot = name.rfind('.');
+      if (dot == std::string::npos) return false;
+      const std::string leaf = name.substr(dot + 1);
+      if (leaf == "qProjection" || leaf == "kProjection" || leaf == "vProjection" || leaf == "gatingQuery" ||
+          leaf == "Transition2" || leaf == "ffwTransition1" || leaf == "ffwAToB" || leaf == "ffwTransition2")
+        return true;
+      return condFolded && af3CondMatF32(name);
+    }
+    const bool msaBlk = name.compare(0, 16, "trunk.msaBlocks.") == 0;
+    const bool stackBlk = msaBlk ||
+        name.compare(0, 23, "trunk.pairformerBlocks.") == 0 ||
+        name.compare(0, 22, "trunk.pairMixerBlocks.") == 0 ||
+        name.compare(0, 18, "confidence.blocks.") == 0 ||
+        name.compare(0, 21, "ddeConfidence.blocks.") == 0;
+    if (!stackBlk) return false;
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0) return false;
+    const size_t prev = name.rfind('.', dot - 1);
+    if (prev == std::string::npos) return false;
+    const std::string mod = name.substr(prev + 1, dot - prev - 1), leaf = name.substr(dot + 1);
+    if (mod == "singleAttention")
+      return leaf == "qProjection" || leaf == "kProjection" || leaf == "vProjection" ||
+             leaf == "gatingQuery" || leaf == "outputProjection";
+    if (mod == "singleTransition")
+      return !singleTransF32 && (leaf == "transition1" || leaf == "transition2");
+    if (mod == "pairTransition")
+      return leaf == "transition1";
+    if (mod == "pairAttention1" || mod == "pairAttention2")
+      return leaf == "qProjection" || leaf == "kProjection" || leaf == "vProjection" || leaf == "gatingQuery";
+    if (mod == "triangleMultiplicationOutgoing" || mod == "triangleMultiplicationIncoming")
+      return leaf == "projection" || leaf == "gate" || leaf == "gatingLinear" || leaf == "outputProjection";
+    if (msaBlk && mod == "msaTransition")
+      return leaf == "transition1" || leaf == "transition2";
+    return false;
+  };
   Trunk t{};
   if (haveWeights) {
     M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0);
-    if (fast) warmSegmentHalf(0);
+    // Drop the f32 device copies of weights read only through their f16 mirror under --fast.
+    // Keep f32 when --f32 is active, when Boltz-2's affinity second pass runs in f32, or when a
+    // server holds Boltz-2 affinity weights (a future job may ask for --affinity without --fast-affinity).
+    const bool canCompact = fast && (affinityChain.empty() || fastAffinity) &&
+                            (serveDir.empty() || M.flag("affinity.absent"));
+    if (fast) {
+      if (canCompact) {
+        setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));
+        const bool condFolded = foldTransformerCondHalf();
+        warmSegmentHalf(0, condFolded ? af3CondMatF32 : std::function<bool(const std::string&)>{});
+        const bool singleTransF32 = M.flag("trunk.dialect.singleTransitionF32");
+        const size_t freed = compactWeights(0, [&](const std::string& k) {
+          return af3DropF32(k, singleTransF32, condFolded);
+        });
+        if (proc().mem)
+          fprintf(stderr, "  compact weights: %.2f GB f32 dropped (%.2f GB f32 kept)\n",
+                  freed / 1e9, M.segs[0].deviceBytes / 1e9);
+      } else {
+        warmSegmentHalf(0);
+      }
+    }
   }      // now, beside the cuBLAS warm-up (both are needed before any fold)
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
@@ -534,7 +600,7 @@ static int foldMain(int argc, char** argv) {
       const double s = M.meta("sbatch.tokens"); pair = std::max(pair, s * s * std::max(M.meta("trunk.embedder.pairChannels"), M.meta("ddeConfidence.pairChannels")) * 4);
     }
     if (26 * pair + 6e9 < (double)roomNow()) return;
-    forgetDerivedWeights();
+    forgetDerivedWeights(/*keepCompactedMirrors=*/true);
     CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
     forgetScratch();
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)

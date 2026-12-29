@@ -4554,6 +4554,53 @@ inline int diffusionBiasStride(int n, int heads) {
 #ifndef LF_DIFF_OUT_E8
 #define LF_DIFF_OUT_E8 1
 #endif
+inline bool foldTransformerCondHalf() {
+  const std::string T = "diffusion.transformer";
+  if (!M.has(T + ".channels") || !M.has(T + ".condChannels") || !M.has(T + ".blocksPerSuperBlock") ||
+      !hasW(T + ".superBlocks.0.pairLogitsProjection"))
+    return false;
+  const int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels");
+  const int perSuper = (int)M.meta(T + ".blocksPerSuperBlock");
+  std::vector<std::string> names;
+  for (int sb = 0; hasW(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb)
+    for (int k = 0; k < perSuper; ++k) names.push_back(T + ".superBlocks." + std::to_string(sb) + ".blocks." + std::to_string(k));
+  if (names.empty()) return false;
+  const int nblocks = (int)names.size();
+  const int Ca = (Cc + 1 + 7) / 8 * 8;
+  const size_t ldn = (size_t)nblocks * 4 * C, ldr = (size_t)nblocks * 2 * C;
+  const size_t nn = (size_t)Ca * ldn, nr = (size_t)Ca * ldr;
+  float* wn = poolAlloc(nn); float* wr = poolAlloc(nr);
+  CK(cudaMemsetAsync(wn, 0, nn * 4, STREAM)); CK(cudaMemsetAsync(wr, 0, nr * 4, STREAM));
+  for (int b = 0; b < nblocks; ++b) {
+    const std::string& B = names[b];
+    for (int slot = 0; slot < 2; ++slot) {
+      std::string pre = B + (slot ? ".ffw" : ".");
+      foldCondK<<<blocks((size_t)Cc * C), 256, 0, STREAM>>>(wn + (size_t)b * 4 * C + slot * 2 * C, ldn,
+        ADA_RAW ? ones(Cc) : W(pre + "SingleCondLayerNormScale"), W(pre + "SingleCondScaleWeights"), W(pre + "SingleCondBias"),
+        Cc, C);
+      CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C, ADA_RAW ? ones(C) : W(pre + "SingleCondScaleBias"),
+                         C * 4, cudaMemcpyDeviceToDevice, STREAM));
+      if (hasW(pre + "SingleCondShift"))
+        CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C + C, W(pre + "SingleCondShift"),
+                           C * 4, cudaMemcpyDeviceToDevice, STREAM));
+      CK(cudaMemcpy2DAsync(wr + (size_t)b * 2 * C + slot * C, ldr * 4, W(pre + "AdaptiveZeroCondWeights"), C * 4,
+                           C * 4, Cc, cudaMemcpyDeviceToDevice, STREAM));
+      CK(cudaMemcpyAsync(wr + (size_t)Cc * ldr + (size_t)b * 2 * C + slot * C, W(pre + "AdaptiveZeroCondBias"),
+                         C * 4, cudaMemcpyDeviceToDevice, STREAM));
+    }
+  }
+  const std::string kNorm = T + ".condNorm~", kRaw = T + ".condRaw~";
+  half* hn = dallocT<half>(nn); half* hr = dallocT<half>(nr);
+  const size_t nhn = ((nn & 3) == 0 && (((uintptr_t)wn & 15) == 0) && (((uintptr_t)hn & 7) == 0)) ? (nn >> 2) : nn;
+  const size_t nhr = ((nr & 3) == 0 && (((uintptr_t)wr & 15) == 0) && (((uintptr_t)hr & 7) == 0)) ? (nr >> 2) : nr;
+  toHalfK<<<blocks(nhn), 256, 0, STREAM>>>(wn, hn, nn);
+  toHalfK<<<blocks(nhr), 256, 0, STREAM>>>(wr, hr, nr);
+  CK(cudaFreeAsync(wn, STREAM)); CK(cudaFreeAsync(wr, STREAM));
+  WH[kNorm] = hn; WLEN[kNorm] = nn; WH_PERM.insert(kNorm);
+  WH[kRaw] = hr; WLEN[kRaw] = nr; WH_PERM.insert(kRaw);
+  return true;
+}
+
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
 #if LF_DIFF_ATTN80 && LF_DIFF_ATTN80_BK32
   if (DIFF_HALF && !capturingNow()) diffattn80::prepareBk32();
@@ -4570,7 +4617,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   for (int sb = 0; hasW(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb)
     for (int k = 0; k < perSuper; ++k) names.push_back(T + ".superBlocks." + std::to_string(sb) + ".blocks." + std::to_string(k));
   tc.nblocks = (int)names.size();
-  if (tc.wNorm.empty() || (!DIFF_HALF && !WF.count(tc.wNorm)) || (DIFF_HALF && !WH.count(tc.wNorm) && !WF.count(tc.wNorm))) {
+  if (DIFF_HALF && WH_PERM.count(T + ".condNorm~") && WH_PERM.count(T + ".condRaw~")) {
+    tc.wNorm = T + ".condNorm~"; tc.wRaw = T + ".condRaw~";
+  } else if (tc.wNorm.empty() || (!DIFF_HALF && !WF.count(tc.wNorm)) || (DIFF_HALF && !WH.count(tc.wNorm) && !WF.count(tc.wNorm))) {
     static LF_TLS bool hooked = false;
     if (!hooked) { FORGET_HOOKS.push_back([] { TCACHE.wNorm.clear(); TCACHE.wRaw.clear(); }); hooked = true; }
     // the folded weights, once per process, built on the device from its copy of the weights (on

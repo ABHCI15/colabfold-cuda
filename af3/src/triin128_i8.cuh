@@ -562,7 +562,7 @@ inline bool prepare(bool forceRescan = false) {
 
   for (const auto& kv : M.index) {
     const std::string& projName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED) continue;
+    if (!weightOnDevice(projName, kv.second)) continue;
     const bool mOut = projName.size() > kOutProj.size() &&
                       projName.compare(projName.size() - kOutProj.size(), kOutProj.size(), kOutProj) == 0;
     const bool mIn  = !mOut && projName.size() > kInProj.size() &&

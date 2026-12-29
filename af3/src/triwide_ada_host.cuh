@@ -99,7 +99,7 @@ inline void prepareModel() {
   std::vector<Target> targets;
   const std::string projSuffix = ".projection";
   for (const auto& [name, e] : M.index) {
-    if (e.kind != 't' || e.devOffset == Model::DROPPED) continue;
+    if (!weightOnDevice(name, e)) continue;
     if (name.size() <= projSuffix.size() ||
         name.compare(name.size() - projSuffix.size(), projSuffix.size(), projSuffix) != 0)
       continue;

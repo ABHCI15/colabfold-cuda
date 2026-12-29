@@ -1259,18 +1259,28 @@ __global__ void rectGatedAddK(float* pair, const T* t1, const T* t2, TriRect r, 
 
 // [projection | gate] of ONE operand (side 0 = a, 1 = b) as a (C, 2C) matrix, from the interleaved (C, 2C)
 // projection and gate (column 2ch is a's channel ch, 2ch + 1 b's)
-__global__ void operandWeightK(const float* proj, const float* gate, float* out, int C, int side) {
+template <class T>
+__global__ void operandWeightK(const T* proj, const T* gate, T* out, int C, int side) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * C) return;
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
   out[t] = o < C ? proj[(size_t)k * 2 * C + 2 * o + side] : gate[(size_t)k * 2 * C + 2 * (o - C) + side];
 }
+template <class T = float>
 inline std::string operandWeight(const std::string& pre, int C, int side) {
   std::string key = pre + ".operand" + std::to_string(side) + "~";
-  if (!WF.count(key) && !WH.count(key)) {
-    float* d = dalloc((size_t)C * 2 * C);
-    operandWeightK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(W(pre + ".projection"), W(pre + ".gate"), d, C, side);
-    deviceWeight(key, d, (size_t)C * 2 * C);
+  if constexpr (std::is_same_v<T, half>) {
+    if (!WH.count(key)) {
+      half* d = dallocT<half>((size_t)C * 2 * C);
+      operandWeightK<half><<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), d, C, side);
+      WH[key] = d; WLEN[key] = (size_t)C * 2 * C;
+    }
+  } else {
+    if (!WF.count(key) && !WH.count(key)) {
+      float* d = dalloc((size_t)C * 2 * C);
+      operandWeightK<float><<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(W(pre + ".projection"), W(pre + ".gate"), d, C, side);
+      deviceWeight(key, d, (size_t)C * 2 * C);
+    }
   }
   return key;
 }
@@ -1279,7 +1289,7 @@ inline std::string operandBias(const std::string& pre, int C, int side) {
   std::string key = pre + ".operandBias" + std::to_string(side) + "~";
   if (!WF.count(key) && !WH.count(key)) {
     float* d = dalloc((size_t)2 * C);
-    operandWeightK<<<blocks((size_t)2 * C), 256, 0, STREAM>>>(W(pre + ".projectionBias"), W(pre + ".gateBias"), d, C, side);
+    operandWeightK<float><<<blocks((size_t)2 * C), 256, 0, STREAM>>>(W(pre + ".projectionBias"), W(pre + ".gateBias"), d, C, side);
     deviceWeight(key, d, (size_t)2 * C);
   }
   return key;
@@ -1560,7 +1570,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
     if (!biased && blockedFused(n, C)) { triangleBlockedFused(pair, mask, n, C, pre, outgoing, divideByLength, np); return; }
   size_t cs = (size_t)np * np;
   // each operand's own half of [projection | gate], so the two passes together project once
-  std::string pgOf[2] = { operandWeight(pre, C, 0), operandWeight(pre, C, 1) };
+  std::string pgOf[2] = { operandWeight<T>(pre, C, 0), operandWeight<T>(pre, C, 1) };
   float alpha = divideByLength ? 1.f / n : 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   size_t per = std::min(cs, std::max<size_t>(32, CHUNK / (4 * C)));      // rows a chunk of the row-wise steps (no rectangle is over a plane: at 96 tokens 6 MB of scratch, not 161)
