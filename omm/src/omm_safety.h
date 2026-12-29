@@ -186,8 +186,9 @@ inline bool buildConstraintClusters(int n, const std::vector<double>& mass,
             return false;
         }
         const double mi = mass[ci[k]], mj = mass[cj[k]];
-        if (!std::isfinite(mi) || mi < 0.0 || !std::isfinite(mj) || mj < 0.0) {
-            err = "non-finite or negative mass on constrained atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
+        if (!std::isfinite(mi) || mi < 0.0 || !std::isfinite(mj) || mj < 0.0 ||
+            (mi > 0.0 && !std::isfinite(1.0 / mi)) || (mj > 0.0 && !std::isfinite(1.0 / mj))) {
+            err = "non-finite, negative, or non-invertible mass on constrained atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
             return false;
         }
         if (mi == 0.0 && mj == 0.0) {
@@ -348,12 +349,13 @@ OMM_HD inline float safeBondScale(float k, float r, float r0) {
 }
 
 OMM_HD inline float safeTorsionCos(float dotMN, float m2, float n2) {
+    const double prod = (double)m2 * (double)n2;
 #ifdef __CUDA_ARCH__
-    const float mn = sqrtf(m2) * sqrtf(n2);
+    const double mn = sqrt(prod);
 #else
-    const float mn = std::sqrt(m2) * std::sqrt(n2);
+    const double mn = std::sqrt(prod);
 #endif
-    const float c = (mn == 0.f && !isNaNF(dotMN)) ? 1.f : dotMN / mn;
+    const float c = (mn == 0.0 && !isNaNF(dotMN)) ? 1.f : (float)((double)dotMN / mn);
     return c < -1.f ? -1.f : (c > 1.f ? 1.f : c);
 }
 

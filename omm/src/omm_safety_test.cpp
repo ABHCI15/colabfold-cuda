@@ -171,6 +171,8 @@ void testConstraintValidation() {
           "reject negative mass on constrained atom");
     check(!omm::buildConstraintClusters(2, {0.0, 0.0}, {0}, {1}, {0.1}, hc, err),
           "reject dual-zero-mass star constraint");
+    check(!omm::buildConstraintClusters(2, {0x1p-1024, 1.0}, {0}, {1}, {0.1}, hc, err),
+          "reject subnormal positive mass whose reciprocal overflows to +inf");
     check(omm::buildConstraintClusters(2, {12.011, 0.0}, {0}, {1}, {0.1}, hc, err),
           "accept single pinned zero-mass atom paired with massive atom");
 }
@@ -228,7 +230,12 @@ void testBondedSingularities() {
     omm::safeTorsionCoefs(10.f, 0.04f, 0.2f, nanfVal, 0.01f, 0.02f, -0.01f, im, in_, p, r);
     check(std::isnan(im), "torsion coefs propagate NaN");
 
-    // 3. Large/small norms avoid m2*n2 float32 overflow/underflow in safeTorsionCos; numerator NaNs never swallowed on 0/0.
+    // 3. Large/small/subnormal/collinear norms stay exact via double-precision sqrt(m2*n2); numerator NaNs preserved on 0/0.
+    check(omm::safeTorsionCos(6.f, 6.f, 6.f) == 1.f, "safeTorsionCos exact +1 on collinear (6,6,6)");
+    check(omm::safeTorsionCos(-6.f, 6.f, 6.f) == -1.f, "safeTorsionCos exact -1 on antiparallel (-6,6,6)");
+    const float subD = 0x1p-148f;
+    check(std::fabs(omm::safeTorsionCos(-subD, subD, 2.f * subD) - (-0.707106781f)) < 1e-6f,
+          "safeTorsionCos accurate on subnormal norms");
     check(std::fabs(omm::safeTorsionCos(-1e20f, 1e20f, 1e20f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 overflow");
     check(std::fabs(omm::safeTorsionCos(-1e-24f, 1e-24f, 1e-24f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 underflow");
     check(std::isnan(omm::safeTorsionCos(nanfVal, 0.f, 1.f)), "safeTorsionCos propagates NaN dotMN when mn=0");
