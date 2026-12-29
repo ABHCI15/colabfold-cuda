@@ -377,7 +377,12 @@ for port in "${ports[@]}"; do
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu)
-  [ "$port" != af2 ] || extra=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here/af3/src/tout90_tu.cu" "$here/af3/src/gout90_tu.cu" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
+  if [ "$port" = af2 ]; then
+    # The grid and triangle dispatchers reference explicit instantiations in the two hot units.
+    # Keep the sources hashed for the ready check and the sources linked into cf-af2 in sync.
+    af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/{tout90,gout90}{,_hot}_tu.cu)
+    extra=("${af2_hopper[@]}" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
+  fi
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
   # and folds in one process)
@@ -430,8 +435,7 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
-  # (and af3's Hopper units: the grid attention's, which its triangle attention launches, and the fused outer product's)
-  [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here/af3/src/tout90_tu.cu" "$here/af3/src/gout90_tu.cu")
+  [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
   # (a port's units side by side, as many at once as the machine has cores: AF3's Hopper kernels are twenty of them, each
   # empty for another card)
   objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
