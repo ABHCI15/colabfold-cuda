@@ -724,10 +724,26 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
 // channels, between the kernels before and after it as the program runs them, every plane from 160 to 480 in 16s against cuBLASLt's
 // tile 20: 6 to 35% less, and level at 384, which stays with cuBLASLt.
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
-inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, const void* a, const void* b, const void* p) {
-  const bool sm120Ok = ccOf() == 120 && gemm16Sms() < 150 && np < 496 && np != 384;
-  const bool sm89Ok = LF_TRI8_PROD12_SM89 && ccOf() == 89 && gemm16Sms() <= 72 && np <= 208;
-  if (!LF_TRI8_PROD12 || (!sm120Ok && !sm89Ok)) return false;
+#ifndef LF_TRI8_PROD12_HI_SM12
+#define LF_TRI8_PROD12_HI_SM12 1         // 1: enable triProd8K on high-SM sm_120 (sms >= 170) while working set C*np*np*4 <= L2
+#endif
+inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p) {
+  const int cc = ccOf(), sms = gemm16Sms();
+  const bool sm120Lo = cc == 120 && sms < 150 && np < 496 && np != 384;
+  bool sm120Hi = false;
+  if (LF_TRI8_PROD12_HI_SM12 && cc == 120 && sms >= 170 && C > 0 && np >= 16 && np <= 512) {
+    static LF_TLS size_t l2Bytes = 0;
+    if (!l2Bytes) {
+      int dev = 0, sz = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sz, cudaDevAttrL2CacheSize, dev) == cudaSuccess && sz > 0)
+        l2Bytes = (size_t)sz;
+      else
+        l2Bytes = 64u << 20;
+    }
+    sm120Hi = (size_t)C * (size_t)np * (size_t)np * 4u <= l2Bytes;
+  }
+  const bool sm89Ok = LF_TRI8_PROD12_SM89 && cc == 89 && sms <= 72 && np <= 208;
+  if (!LF_TRI8_PROD12 || (!sm120Lo && !sm120Hi && !sm89Ok)) return false;
   if (sm89Ok) {
     static LF_TLS int compiled = -1;
     if (compiled < 0) { CaptureRelaxed scope; compiled = f8a::triProd8Compiled() ? 1 : 0; }
@@ -750,7 +766,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (!capturingNow()) fp8LtHold();
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
-  if (triProd8Takes(np, ldA, csA, ldC, csC, a, b, p)) {
+  if (triProd8Takes(np, ldA, csA, ldC, csC, C, a, b, p)) {
     CK(f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM));
     return;
   }
