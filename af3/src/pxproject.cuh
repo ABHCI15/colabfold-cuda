@@ -339,6 +339,98 @@ inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, co
   return true;
 }
 
+// The dihedral Boltz's DihedralPotential measures, and its gradient, for one quadruple. Protenix's
+// variant is dihedralPx above; this is the plain one, moved here from forceguide.cuh so that a host
+// test can reach it. forceguide.cuh's dihedral() calls it.
+struct DihedralG { double phi; double g[12]; };
+
+inline DihedralG dihedralBoltz(const double* xi, const double* xj, const double* xk, const double* xl) {
+  DihedralG out{};
+  double* g = out.g;
+  double rij[3], rkj[3], rkl[3];
+  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
+  auto cross = [](const double* a, const double* b, double* o) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+  };
+  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+  double nijk[3], njkl[3], cr[3];
+  cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
+  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; out.phi = 0.0; return out; }
+  double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
+  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+  out.phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
+
+  const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
+  double gi[3], gl[3];
+  for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
+  for (int c = 0; c < 3; ++c) {
+    g[c] = gi[c];                                   // i
+    g[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
+    g[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
+    g[9 + c] = gl[c];                               // l
+  }
+  return out;
+}
+
+// Boltz's PlanarBondPotential over one bond's six atoms, in the constraint's own order. It builds
+// two impropers by position - [1,2,3,0] and [4,5,0,3], read back from Boltz's own compute_args -
+// and holds each |phi| under the buffer with a flat bottom that has no lower bound. Returns how
+// many of the two were outside it, so a caller can tell an inert bond from a corrected one.
+//
+// This lives here, rather than inline in the refinement loop, because a term buried in that loop
+// cannot be unit-tested: an earlier version of it added no gradient at all and still reported
+// itself as active on every fold.
+inline int planarGradient(const int* six, const float* x, const double* update, double buffer,
+                          double weight, double* grad) {
+  static constexpr int IMPROPER[2][4] = {{1, 2, 3, 0}, {4, 5, 0, 3}};
+  int fired = 0;
+  for (const auto& imp : IMPROPER) {
+    double xs[4][3];
+    const int q[4] = {six[imp[0]], six[imp[1]], six[imp[2]], six[imp[3]]};
+    for (int v = 0; v < 4; ++v)
+      for (int c = 0; c < 3; ++c)
+        xs[v][c] = (double)x[(size_t)q[v] * 3 + c] + update[(size_t)q[v] * 3 + c];
+    const DihedralG d = dihedralBoltz(xs[0], xs[1], xs[2], xs[3]);
+    const double a = d.phi < 0 ? -d.phi : d.phi;      // (AbsDihedralPotential's variable)
+    const double flip = d.phi < 0 ? -1.0 : 1.0;       // (...and its gradient, flipped below zero)
+    if (!(a > buffer)) continue;                      // (flat enough: no energy, no gradient)
+    ++fired;
+    for (int v = 0; v < 4; ++v)
+      for (int c = 0; c < 3; ++c) grad[(size_t)q[v] * 3 + c] += weight * flip * d.g[v * 3 + c];
+  }
+  return fired;
+}
+
+// Boltz's PoseBustersPotential over the same pairs. It is a FlatBottomPotential, so the force does
+// not grow with the excursion as the quadratic above does: dE/dd is -1 below the interval and +1
+// above it, whatever the distance. Where the VDW clamp has crossed a pair's bounds both tests hold
+// at once, and Boltz writes the derivative in two statements, the positive one last
+// (FlatBottomPotential.compute_function), so +1 is what stands.
+inline bool pairGradientFlat(const std::vector<PairBound>& pairs, const float* x, const double* update,
+                             double* grad, double weight) {
+  for (const auto& p : pairs) {
+    const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
+    double r[3], n2 = 0;
+    for (int c = 0; c < 3; ++c) {
+      r[c] = (x[a+c] + update[a+c]) - (x[b+c] + update[b+c]);
+      n2 += r[c] * r[c];
+    }
+    const double len = std::max(std::sqrt(n2), 1e-8);
+    if (!std::isfinite(len)) return false;
+    double dE = 0.0;
+    if (len < p.lower) dE = -1.0;
+    if (len > p.upper) dE = 1.0;
+    if (dE == 0.0) continue;
+    const double f = weight * dE / len;
+    for (int c = 0; c < 3; ++c) {
+      grad[a+c] += f * r[c];
+      grad[b+c] -= f * r[c];
+    }
+  }
+  return true;
+}
+
 // Rows in different connected components share no atom, so their J J^T blocks are
 // independent. Group once per table and preserve input order within each block.
 struct PairGroup {

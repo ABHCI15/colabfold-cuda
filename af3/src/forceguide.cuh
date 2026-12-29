@@ -36,8 +36,11 @@
 //   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
-#if LF_PHYS_GUIDE
+// pxproject.cuh is host-only and carries the dihedral both the guided and the forced-contact
+// builds measure, so it comes in whichever switches are set; symcom.cuh is the guidance term's own.
 #include "pxproject.cuh"
+#if LF_PHYS_GUIDE
+#include "symcom.cuh"
 #include <algorithm>
 #include <memory>
 #if LF_FORCE_TRACE
@@ -114,6 +117,12 @@ inline double unionLambda(double t) {
   const double a = -2.0;
   return 8.0 + (0.0 - 8.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
 }
+// ExponentialInterpolation(start=1, end=5, alpha=-2): SymmetricChainCOMPotential's buffer, which is
+// a schedule rather than a constant - 1 A apart will do at the first step, 5 A by the last.
+inline double comBuffer(double t) {
+  const double a = -2.0;
+  return 1.0 + (5.0 - 1.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
+}
 inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) / (double)steps; }
 
 // 2.0 A is both models' own buffer; --define=LF_PHYS_GUIDE_BUFFER=<A> moves it, for a test that
@@ -142,17 +151,45 @@ struct ModelGuidance {
   bool vdwScheduled;   // Boltz's steric weight falls to 0 past t = 0.4; Protenix's is constant
   bool stereoAtan2;    // Protenix uses a signed atan2 and regularised derivatives
   bool chiralProject;  // project x0 before the gradient updates
+  // The component distance bounds. Both models restrain the same RDKit intervals, with their own
+  // relative buffers around them, and differ only in the penalty: Boltz's PoseBustersPotential is a
+  // FlatBottomPotential (constant force outside the interval), Protenix's PairwiseDistancePotential
+  // is quadratic. Protenix's three buffers are all zero in configs_base, so its bounds are the bare
+  // intervals; Boltz widens bonds and angles by an eighth and clashes by a tenth.
+  double pairWeight, pairBondBuffer, pairAngleBuffer, pairClashBuffer;
+  int pairInterval;
+  bool pairQuadratic;  // Protenix's quadratic penalty rather than Boltz's flat bottom
+  // boltz2's SymmetricChainCOMPotential, the heaviest weight in its set. Its buffer is a schedule
+  // rather than a constant (comBuffer below). Protenix's registry has a term of the same shape, but
+  // its shipped list is configuration rather than code, so its weight is left at zero here.
+  double comWeight;
+  int comInterval;
+  // boltz2's PlanarBondPotential: two impropers a planar double bond, |phi| held under the buffer.
+  double planarWeight, planarBuffer;
+  int planarInterval;
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
-    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false};
+    0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false,
+    0.01, 0.125, 0.125, 0.10, 1, false, 0.5, 4, 0.05, 0.26180, 1};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
-    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true};
+    0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true,
+    0.5,  0.0,   0.0,   0.0,  1, true,  0.0, 1, 0.00, 0.26180, 1};
 static_assert(!BOLTZ2_GUIDANCE.chiralProject && !BOLTZ2_GUIDANCE.vdwVina && BOLTZ2_GUIDANCE.vdwScheduled &&
               !BOLTZ2_GUIDANCE.lastStep && !BOLTZ2_GUIDANCE.stereoAtan2 && BOLTZ2_GUIDANCE.mu == 1.0);
 static_assert(PROTENIX2_GUIDANCE.chiralProject && PROTENIX2_GUIDANCE.vdwVina && !PROTENIX2_GUIDANCE.vdwScheduled &&
               PROTENIX2_GUIDANCE.lastStep && PROTENIX2_GUIDANCE.stereoAtan2 &&
               PROTENIX2_GUIDANCE.chiralWeight == 0.0 && PROTENIX2_GUIDANCE.mu == 0.1);
+// The tail of each row above, which a positional initialiser makes easy to put in the wrong column.
+static_assert(!BOLTZ2_GUIDANCE.pairQuadratic && BOLTZ2_GUIDANCE.pairWeight == 0.01 &&
+              BOLTZ2_GUIDANCE.pairBondBuffer == 0.125 && BOLTZ2_GUIDANCE.pairAngleBuffer == 0.125 &&
+              BOLTZ2_GUIDANCE.pairClashBuffer == 0.10 && BOLTZ2_GUIDANCE.pairInterval == 1);
+static_assert(PROTENIX2_GUIDANCE.pairQuadratic && PROTENIX2_GUIDANCE.pairWeight == 0.5 &&
+              PROTENIX2_GUIDANCE.pairBondBuffer == 0.0 && PROTENIX2_GUIDANCE.pairAngleBuffer == 0.0 &&
+              PROTENIX2_GUIDANCE.pairClashBuffer == 0.0 && PROTENIX2_GUIDANCE.pairInterval == 1);
+static_assert(BOLTZ2_GUIDANCE.comWeight == 0.5 && BOLTZ2_GUIDANCE.comInterval == 4 &&
+              BOLTZ2_GUIDANCE.planarWeight == 0.05 && BOLTZ2_GUIDANCE.planarInterval == 1);
+static_assert(PROTENIX2_GUIDANCE.comWeight == 0.0 && PROTENIX2_GUIDANCE.planarWeight == 0.0);
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
@@ -523,30 +560,10 @@ inline double dihedral(const double* xi, const double* xj, const double* xk, con
 #else
   (void)stereoAtan2;
 #endif
-  double rij[3], rkj[3], rkl[3];
-  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
-  auto cross = [](const double* a, const double* b, double* o) {
-    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
-  };
-  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
-  double nijk[3], njkl[3], cr[3];
-  cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
-  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
-  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
-  double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
-  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
-  const double phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
-
-  const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
-  double gi[3], gl[3];
-  for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
-  for (int c = 0; c < 3; ++c) {
-    g[c] = gi[c];                                   // i
-    g[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
-    g[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
-    g[9 + c] = gl[c];                               // l
-  }
-  return phi;
+  // the plain convention, in pxproject.cuh so that a host test can reach it
+  const lf::pxproject::DihedralG d = lf::pxproject::dihedralBoltz(xi, xj, xk, xl);
+  for (int c = 0; c < 12; ++c) g[c] = d.g[c];
+  return d.phi;
 }
 
 inline bool connActive() { return LF_PHYS_GUIDE && M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
@@ -581,8 +598,99 @@ inline const Conns& conns() {
 }
 
 #if LF_PHYS_GUIDE
+// ---------------------------------------------------------------- symmetric chains
+// boltz2's SymmetricChainCOMPotential. Chains that are copies of one entity have their centroids
+// held at least comBuffer(t) apart, so two copies cannot settle on top of each other.
+//
+// Two details are Boltz's rather than the obvious choice, and both are kept:
+//   - a chain of one atom takes no part (chain_sizes > 1), so a lone ion never pushes anything;
+//   - the gradient is gathered back to the atoms, not shared among them (grad_atom = grad_com[
+//     com_index]), so every atom of a chain carries the chain's whole gradient and the force on a
+//     chain grows with its atom count. Dividing by the atom count would be the true derivative of
+//     a centroid, and would not be Boltz.
+struct SymChains { std::vector<int> a, b; bool any = false; };
+
+inline bool comActive() {
+  return LF_PHYS_GUIDE && guide().comWeight > 0 && M.has("batch.symmetricChains") &&
+         M.len("batch.symmetricChains") >= 2;
+}
+
+inline const SymChains& symChains() {
+  static const SymChains NONE;
+  if (!comActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS SymChains held;
+  const long id = M.segs[M.at("batch.symmetricChains").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = SymChains{};
+  const size_t count = M.len("batch.symmetricChains"), n = count / 2;
+  if (count % 2) lfFailJob("symmetric chains require a [2, P] index");
+  const float* idx = M.f("batch.symmetricChains");
+  const Vdw& vd = vdw();
+  for (size_t k = 0; k < n; ++k) {
+    const float fa = idx[k], fb = idx[n + k];
+    if (fa != std::floor(fa) || fb != std::floor(fb) || fa < 0 || fb < 0 ||
+        (int)fa >= vd.chains || (int)fb >= vd.chains || fa == fb)
+      lfFailJob("symmetric chains name a chain the batch does not hold");
+    const int a = (int)fa, b = (int)fb;
+    // Boltz drops a chain of a single atom; chainBig already carries that test for the steric term
+    if (a >= (int)vd.chainBig.size() || b >= (int)vd.chainBig.size() ||
+        !vd.chainBig[(size_t)a] || !vd.chainBig[(size_t)b]) continue;
+    held.a.push_back(a);
+    held.b.push_back(b);
+  }
+  held.any = !held.a.empty();
+  if (held.any)
+    printf("symmetric chains: %zu pair(s) of copies, buffer 1.0 to 5.0 A, weight %.3f, every %d iterations\n",
+           held.a.size(), guide().comWeight, guide().comInterval);
+  seen = id;
+  return held;
+}
+
+// ---------------------------------------------------------------- planar double bonds
+// boltz2's PlanarBondPotential. The export carries six atoms a bond; the potential builds two
+// impropers from them by index - [1,2,3,0] and [4,5,0,3] - and holds each |dihedral| under the
+// buffer (0.26180 rad, 15 degrees). The order of the six is part of the constraint: see
+// planarGuidance in cpp/featurise/af3_export.h for how it is reproduced without a SMARTS engine.
+struct Planars { std::vector<int> six; bool any = false; };   // six atoms a bond, the match's own order
+
+inline bool planarActive() {
+  return LF_PHYS_GUIDE && guide().planarWeight > 0 && M.has("batch.planarIndex") &&
+         M.len("batch.planarIndex") >= 6;
+}
+
+inline const Planars& planars() {
+  static const Planars NONE;
+  if (!planarActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Planars held;
+  const long id = M.segs[M.at("batch.planarIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Planars{};
+  const size_t count = M.len("batch.planarIndex");
+  if (count % 6) lfFailJob("planar bonds require a [6, N] index");
+  const float* idx = M.f("batch.planarIndex");
+  // The six go through as they are: pxproject::planarGradient takes the two impropers from them by
+  // position, which is where Boltz's [1,2,3,0] and [4,5,0,3] live, and where a test can reach them.
+  for (size_t k = 0; k < count; ++k) {
+    const float v = idx[k];
+    if (v < 0 || v != std::floor(v)) lfFailJob("planar bonds name a slot that is not an atom");
+    held.six.push_back((int)v);
+  }
+  held.any = !held.six.empty();
+  if (held.any)
+    printf("planar bonds: %zu bond(s), %zu improper(s), buffer %.5f rad, weight %.3f, every %d iterations\n",
+           count / 6, count / 3, guide().planarBuffer, guide().planarWeight, guide().planarInterval);
+  seen = id;
+  return held;
+}
+
+// Both models restrain these bounds, so the export carries them for either; the weight says which
+// asked. Only Protenix projects, so the layout below is built for it alone.
 inline bool pairwiseActive() {
-  return M.has("batch.pairwiseIndex") && guide().chiralProject;
+  return M.has("batch.pairwiseIndex") && guide().pairWeight > 0;
 }
 
 struct Pairwise {
@@ -599,6 +707,7 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
     lfFailJob("pairwise distances require atom radii and chain assignments");
   const Vdw& vd = vdw();
   const Chirals& ch = chirals();
+  const ModelGuidance& G = guide();
   auto held = std::make_unique<Pairwise>();
   const size_t count = M.len("batch.pairwiseIndex"), n = count / 2;
   if (!n || count % 2) lfFailJob("pairwise distances require a [2,M] index");
@@ -623,13 +732,17 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
     if (i == j || !std::isfinite(lo[k]) || !std::isfinite(hi[k]) ||
         (bond[k] != 0.f && bond[k] != 1.f) || (angle[k] != 0.f && angle[k] != 1.f))
       lfFailJob("invalid pairwise distance row " + std::to_string(k));
-    // The export carries the component intervals. Protenix clamps them in the potential
-    // with an fp32 radius limit. Its three relative buffers are all zero in configs_base.
+    // The export carries the component intervals. Both models clamp them in the potential with an
+    // fp32 radius limit - Boltz's bond_cutoffs, 0.35 plus the pair's mean radius, is the same
+    // number - and widen them by their own relative buffers, which are all zero for Protenix.
     const float limit = 0.35f + 0.5f * (vd.radius[i] + vd.radius[j]);
-    held->bounds.push_back(lf::pxproject::pairBound(i, j, lo[k], hi[k], bond[k] != 0.f, angle[k] != 0.f, limit));
+    held->bounds.push_back(lf::pxproject::pairBound(i, j, lo[k], hi[k], bond[k] != 0.f, angle[k] != 0.f, limit,
+                                                    G.pairBondBuffer, G.pairAngleBuffer, G.pairClashBuffer));
   }
-  if (!held->projection.init(ch.q, (int)M.meta("batch.dense"), M.i("batch.asymId"),
-                            M.len("batch.asymId"), held->bounds))
+  // Protenix alone projects x0 before refining it; Boltz has no projection step to lay out for.
+  if (G.chiralProject &&
+      !held->projection.init(ch.q, (int)M.meta("batch.dense"), M.i("batch.asymId"),
+                             M.len("batch.asymId"), held->bounds))
     lfFailJob("pairwise distances require a valid chain for each projected atom");
   return held;
 }
@@ -638,7 +751,7 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
 // (whether the job has anything for guideContacts to do: the sampler's captured loop cannot stop for it)
 inline bool guided() {
 #if LF_PHYS_GUIDE
-  if (pairwiseActive()) return true;
+  if (pairwiseActive() || comActive() || planarActive()) return true;
 #endif
   return active() || connActive() || chiralActive() || stereoActive() || vdwActive();
 }
@@ -659,6 +772,15 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const Stereos& st = stereos();
   const Vdw& vd = vdw();
 #if LF_PHYS_GUIDE
+  const SymChains& sy = symChains();
+  const Planars& pl = planars();
+  const bool doCom = sy.any;
+  const bool doPlanar = pl.any;
+#else
+  constexpr bool doCom = false;
+  constexpr bool doPlanar = false;
+#endif
+#if LF_PHYS_GUIDE
   const auto& layout = pw ? pw->projection : ch.projection;
 #endif
   if (step >= steps && !G.lastStep) return d;
@@ -667,11 +789,15 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const bool doContacts = p.any && w > 0;
   const double wVdw = vdwWeight(t);
   const bool doVdw = vd.any && wVdw > 0;
-  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs) return d;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs && !doCom && !doPlanar) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
     if ((size_t)st.q[k] >= atoms) lfFailJob("stereo bonds: a bond lies outside the sampler's atoms");
+#if LF_PHYS_GUIDE
+  for (size_t k = 0; k < pl.six.size(); ++k)
+    if ((size_t)pl.six[k] >= atoms) lfFailJob("planar bonds: a bond lies outside the sampler's atoms");
+#endif
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
   for (size_t k = 0; k < c.a.size(); ++k)
@@ -687,6 +813,9 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
 #if LF_PHYS_GUIDE
   std::vector<double> projected, correction;
   StericList steric;              // its buffers are kept across the samples, its contents are not
+  // the chain centroids and their gradient, one entry a chain, reused across the samples
+  std::vector<double> com, gcom;
+  std::vector<int> comCount;
 #endif
 #if LF_PHYS_GUIDE && LF_STERIC_VERIFY
   std::vector<double> gradBefore(n3);
@@ -718,8 +847,25 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool chiralIt = ch.any && !G.chiralProject && (it % G.chiralInterval) == 0;
       const bool stereoIt = st.any && (it % G.stereoInterval) == 0;
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !doPairs) continue;
+      const bool pairIt = doPairs && (it % G.pairInterval) == 0;
+      const bool comIt = doCom && (it % G.comInterval) == 0;
+      const bool planarIt = doPlanar && (it % G.planarInterval) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt && !comIt && !planarIt) continue;
       std::fill(grad.begin(), grad.end(), 0.0);
+#if LF_PHYS_GUIDE
+      // the symmetric chains: their centroids held apart, the gradient gathered back to the atoms
+      if (comIt) {
+        lf::symcom::centroids(vd.live, vd.chain, x, upd.data(), vd.chains, com, comCount);
+        if (!lf::symcom::gradient(sy.a, sy.b, com, vd.chains, comBuffer(t), G.comWeight, gcom))
+          lfFailJob("non-finite centroid distance during refinement");
+        lf::symcom::scatter(vd.live, vd.chain, gcom, vd.chains, grad.data());
+      }
+      // the planar double bonds: a flat bottom on |phi| with no lower bound, two impropers a bond
+      if (planarIt)
+        for (size_t k = 0; k + 5 < pl.six.size(); k += 6)
+          lf::pxproject::planarGradient(&pl.six[k], x, upd.data(), G.planarBuffer, G.planarWeight,
+                                        grad.data());
+#endif
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
         for (size_t k = 0; k < c.a.size(); ++k) {
@@ -738,7 +884,11 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           }
         }
 #if LF_PHYS_GUIDE
-      if (pw && !lf::pxproject::pairGradient(pw->bounds, x, upd.data(), grad.data(), 0.5))
+      // the component distance bounds: Protenix's quadratic term, or Boltz's PoseBusters flat bottom
+      if (pw && pairIt &&
+          !(G.pairQuadratic
+                ? lf::pxproject::pairGradient(pw->bounds, x, upd.data(), grad.data(), G.pairWeight)
+                : lf::pxproject::pairGradientFlat(pw->bounds, x, upd.data(), grad.data(), G.pairWeight)))
         lfFailJob("non-finite pairwise distance during refinement");
 #endif
       // the stereocentres: a flat bottom on the signed dihedral, weight applied here
