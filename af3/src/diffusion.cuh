@@ -6153,6 +6153,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
+#if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  bool chaiQkvOnlyBudget = true;
+  if constexpr (std::is_same_v<T, half>) {
+    if (ADA_RAW && (ccOf() == 120 || ccOf() == 121) && D == 48 && C == 768 && Wd == 768 && tc.nblocks > 0) {
+      const std::string b0 = Tn + ".superBlocks.0.blocks.0.qkv~";
+      if (!WH.count(b0) && !capturingNow()) {
+        const size_t need = (size_t)tc.nblocks * 2u * (size_t)C * (size_t)(3 * Wd) * sizeof(half);
+        chaiQkvOnlyBudget = roomFor(need);
+      }
+    }
+  }
+#endif
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -6205,7 +6217,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
                 ;
 #if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-      if (!qkvOnly && ADA_RAW && (ccOf() == 120 || ccOf() == 121) && !tok && !shardedQ &&
+      if (!qkvOnly && chaiQkvOnlyBudget && ADA_RAW && (ccOf() == 120 || ccOf() == 121) && !tok && !shardedQ &&
           MASK_ALL_ONES && !FLASH_QHI && !flashRegStaged() && !kqNorm && !rope &&
           !blk16 && !fp8Denoiser() && !diffE8Lt() && !useO8 && !useO8Lt && !tc.biasIsE8 &&
           b < (int)tc.biasHalf.size() &&

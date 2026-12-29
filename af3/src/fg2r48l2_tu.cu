@@ -6,6 +6,7 @@
 #if LF_FG2R48_L2_SM12
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <type_traits>
 
 namespace fg2r48l2 {
@@ -709,11 +710,18 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
 #if LF_CHAI_DIFF_SM12
 bool readyQkvOnly(int cc) {
   if (cc != 120 && cc != 121) return false;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lk(mu);
   bool ok = true;
+  bool apiErr = false;
   auto one = [&](auto* f) {
+    if (!ok) return;
     cudaFuncAttributes a{};
-    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
-         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
+    if (cudaFuncGetAttributes(&a, f) != cudaSuccess) { ok = false; apiErr = true; return; }
+    if (a.ptxVersion < 120) { ok = false; return; }
+    if (cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+      ok = false; apiErr = true;
+    }
   };
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
   one(fg2r48K<half, false, false, false, true>);
@@ -722,7 +730,7 @@ bool readyQkvOnly(int cc) {
   one(fg2r48K<half, false, false, true>);
   one(fg2r48K<half, true, false, true>);
 #endif
-  if (!ok) (void)cudaGetLastError();
+  if (apiErr) (void)cudaGetLastError();
   return ok;
 }
 
@@ -735,11 +743,18 @@ void launchHalfQkvOnly(bool useA16, const half* qkv, const half* bias, int biasS
 #if LF_TOK_PACK12
 bool readyPackQkvOnly(int cc) {
   if (cc != 120 && cc != 121) return false;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lk(mu);
   bool ok = true;
+  bool apiErr = false;
   auto one = [&](auto* f) {
+    if (!ok) return;
     cudaFuncAttributes a{};
-    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
-         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
+    if (cudaFuncGetAttributes(&a, f) != cudaSuccess) { ok = false; apiErr = true; return; }
+    if (a.ptxVersion < 120) { ok = false; return; }
+    if (cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) != cudaSuccess) {
+      ok = false; apiErr = true;
+    }
   };
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
   one(fg2r48K<half, false, true, false, true>);
@@ -748,7 +763,7 @@ bool readyPackQkvOnly(int cc) {
   one(fg2r48K<half, false, true, true>);
   one(fg2r48K<half, true, true, true>);
 #endif
-  if (!ok) (void)cudaGetLastError();
+  if (apiErr) (void)cudaGetLastError();
   return ok;
 }
 
