@@ -278,7 +278,7 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
     if (!p) return false;
     fl90::PV_HACC_USED = true;
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_MXFP8_WIDE_BM96_SM12
-    if (canBM96(rows, C)) {
+    if ((C == 256 || C == 320) && canBM96(rows, C)) {
       unsigned* ovfB = nullptr;
       const int bmBit = (C == 256) ? BM96_1P_256_BIT : BM96_1P_320_BIT;
       if (ensureReadyBM96(bmBit, ovfB) &&
