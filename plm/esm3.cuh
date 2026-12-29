@@ -49,16 +49,17 @@ __device__ inline float reduce(float x) {
 }
 
 // One warp per query and head, online softmax with no quadratic score allocation.
-// Optional compacted validIdx[0..nValid) skips unframed residues in both queries and keys (window == n).
+// Optional compacted validIdx[0..nValid) skips unframed residues in both queries and keys (only when window == n).
 template<int H>
 __global__ void geometry(const Row* __restrict__ rows, const float3* __restrict__ vectors, float* __restrict__ out,
                          int n, int window, const float* __restrict__ rotationScale,
                          const float* __restrict__ distanceScale, const int* __restrict__ validIdx = nullptr,
                          int nValid = 0) {
+  const bool useValid = (validIdx != nullptr && window == n);
   size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int h = (int)(warp % H), qIdx = (int)(warp / H), lane = threadIdx.x & 31;
   int r = 0;
-  if (validIdx) {
+  if (useValid) {
     if (qIdx >= nValid) return;
     r = __ldg(validIdx + qIdx);
   } else {
@@ -76,7 +77,7 @@ __global__ void geometry(const Row* __restrict__ rows, const float3* __restrict_
   float rs = log1pf(expf(__ldg(rotationScale + h))) / sqrtf(3.f);
   float ds = log1pf(expf(__ldg(distanceScale + h))) / sqrtf(3.f);
   float m = -INFINITY, z = 0.f, x = 0.f, y = 0.f, b = 0.f;
-  if (validIdx) {
+  if (useValid) {
     for (int idx = lane; idx < nValid; idx += 32) {
       int k = __ldg(validIdx + idx);
       float3 a = base[stride + k], v = base[2 * stride + k], t = base[4 * stride + k];
@@ -162,9 +163,9 @@ inline const float* backbone(const std::vector<Row>& host, bool bf16) {
     if (r.valid) hValid.push_back(i);
   }
   const bool framed = !hValid.empty();
-  // Compacted valid-index dispatch skips unframed queries/keys; only use when enough rows are unframed
-  // to pay for indirection + zero-fill (dense full-backbone inputs stay on the contiguous k loop).
-  const bool compactValid = framed && hValid.size() * 4 < (size_t)n * 3;
+  // Compacted valid-index dispatch skips unframed queries/keys on the BF16 fast path; keep --f32 / FP32
+  // fallback on the contiguous k loop so FP32 online-softmax reduction order remains bit-identical.
+  const bool compactValid = bf16 && framed && hValid.size() * 4 < (size_t)n * 3;
   auto* rows=scratch<Row>("tracks.rows",n);
   CK(cudaMemcpyAsync(rows,host.data(),host.size()*sizeof(Row),cudaMemcpyHostToDevice,STREAM));
   int* validIdx = nullptr;
@@ -177,8 +178,11 @@ inline const float* backbone(const std::vector<Row>& host, bool bf16) {
       Cw("tracks/structure_per_res_plddt"),Cw("tracks/structure_tokens"),Cw("tracks/ss8"),
       Cw("tracks/sasa"),Cw("tracks/function"),Cw("tracks/residue"));
   Esmc e{n,C,24,4096,48,0,float(sqrt(48./36.))};
-  auto* rope=scratch<float2>("tracks.rope",(size_t)n*32);
-  esmcRopeTableK<<<blocks((size_t)n*32),256,0,STREAM>>>(rope,n);
+  float2* rope = nullptr;
+  if (bf16) {
+    rope = scratch<float2>("tracks.rope", (size_t)n * 32);
+    esmcRopeTableK<<<blocks((size_t)n * 32), 256, 0, STREAM>>>(rope, n);
+  }
   int* chain=scratch<int>("tracks.chain",n);
   CK(cudaMemsetAsync(chain,0,(size_t)n*sizeof(int),STREAM));
   struct OneChainGuard {

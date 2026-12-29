@@ -269,6 +269,36 @@ int main() {
     CK(cudaFree(dQ)); CK(cudaFree(dK)); CK(cudaFree(dQKV)); CK(cudaFree(dPack));
   }
 
+  // 3b. Direct FP32 parity for qkNormRopeK<48, false, false> (C=1536, heads=24) vs layerNorm + ropeK
+  {
+    const int R = 65, C = 1536, heads = 24;
+    std::vector<float> hQkv((size_t)R * 3 * C), hQs(C), hKs(C);
+    for (auto& v : hQkv) v = dist(rng);
+    for (auto& v : hQs) v = 0.5f + 0.5f * dist(rng);
+    for (auto& v : hKs) v = 0.5f + 0.5f * dist(rng);
+    float *dQkv = upload(hQkv.data(), hQkv.size()), *dQs = upload(hQs.data(), C), *dKs = upload(hKs.data(), C);
+    float *dQRef = dalloc((size_t)R * C), *dKRef = dalloc((size_t)R * C);
+    float *dQOpt = dalloc((size_t)R * C), *dKOpt = dalloc((size_t)R * C);
+    auto* dRope = dallocT<float2>((size_t)R * 32);
+    esmcRopeTableK<<<blocks((size_t)R * 32), 256, 0, STREAM>>>(dRope, R);
+    layerNorm(dQkv, dQRef, R, C, dQs, nullptr, 1e-5f, 3 * C, C);
+    layerNorm(dQkv + C, dKRef, R, C, dKs, nullptr, 1e-5f, 3 * C, C);
+    ropeK<<<blocks((size_t)R * heads * 32), 256, 0, STREAM>>>(dQRef, R, heads, C);
+    ropeK<<<blocks((size_t)R * heads * 32), 256, 0, STREAM>>>(dKRef, R, heads, C);
+    qkNormRopeK<48, false, false><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(
+        dQkv, dQOpt, dKOpt, R, dQs, dKs, dRope, 1e-5f);
+    CK(cudaStreamSynchronize(STREAM));
+    float mxQ = 0.f, mxK = 0.f; bool finQ = true, finK = true;
+    double rQ = relRmsVec(download(dQRef, (size_t)R * C), download(dQOpt, (size_t)R * C), mxQ, finQ);
+    double rK = relRmsVec(download(dKRef, (size_t)R * C), download(dKOpt, (size_t)R * C), mxK, finK);
+    bool pass = finQ && finK && rQ < 5e-6 && rK < 5e-6;
+    printf("qkNormRopeK<48,0,0> R=65     rQ=%.2e rK=%.2e ok=%d\n", rQ, rK, pass ? 1 : 0);
+    ok &= pass;
+    CK(cudaFree(dQkv)); CK(cudaFree(dQs)); CK(cudaFree(dKs));
+    CK(cudaFree(dQRef)); CK(cudaFree(dKRef)); CK(cudaFree(dQOpt)); CK(cudaFree(dKOpt));
+    CK(cudaFree(dRope));
+  }
+
   // 4. nearestCode bit-exactness (aligned + unaligned + exact ties) and RTX 4090 speedup
   {
     const int Q = 256;
@@ -370,6 +400,43 @@ int main() {
       CK(cudaFree(dRows)); CK(cudaFree(dVec)); CK(cudaFree(dRs)); CK(cudaFree(dDs));
       CK(cudaFree(dValid)); CK(cudaFree(dRef)); CK(cudaFree(dOpt));
     }
+    // Windowed precondition guard: validIdx must be ignored when window < n (no cross-window leakage)
+    {
+      const int n = 64, win = 16, Hh = esm3forward::Heads;
+      std::vector<esm3forward::Row> hRows(n);
+      std::vector<int> hValid;
+      for (int i = 0; i < n; ++i) {
+        hRows[i] = {};
+        bool v = (i % 3 != 0);
+        hRows[i].valid = v ? 1 : 0;
+        makeOrthoRot(hRows[i].rotation, dist(rng) * 3.14f, dist(rng) * 3.14f, dist(rng) * 3.14f);
+        if (v) hValid.push_back(i);
+      }
+      std::vector<float3> hVec((size_t)n * 5 * Hh);
+      for (auto& v : hVec) v = make_float3(dist(rng), dist(rng), dist(rng));
+      std::vector<float> hRs(Hh), hDs(Hh);
+      for (int h = 0; h < Hh; ++h) { hRs[h] = dist(rng) * 0.5f; hDs[h] = dist(rng) * 0.5f; }
+      auto* dRows = upload(hRows.data(), hRows.size());
+      auto* dVec = upload(hVec.data(), hVec.size());
+      auto* dRs = upload(hRs.data(), Hh);
+      auto* dDs = upload(hDs.data(), Hh);
+      int* dValid = upload(hValid.data(), hValid.size());
+      const size_t outN = (size_t)n * Hh * 3;
+      std::vector<float> hPoison(outN, 77.5f);
+      float *dRef = upload(hPoison.data(), outN), *dGuarded = upload(hPoison.data(), outN);
+      esm3forward::geometry<esm3forward::Heads><<<blocks((size_t)n * Hh * 32), 256, 0, STREAM>>>(
+          dRows, dVec, dRef, n, win, dRs, dDs);
+      esm3forward::geometry<esm3forward::Heads><<<blocks((size_t)n * Hh * 32), 256, 0, STREAM>>>(
+          dRows, dVec, dGuarded, n, win, dRs, dDs, dValid, (int)hValid.size());
+      CK(cudaStreamSynchronize(STREAM));
+      float mx = 0.f; bool fin = true;
+      double rrms = relRmsVec(download(dRef, outN), download(dGuarded, outN), mx, fin);
+      bool pass = fin && rrms == 0.0 && mx == 0.f;
+      printf("geometry windowed guard      rrms=%.3e max=%.3e ok=%d\n", rrms, mx, pass ? 1 : 0);
+      ok &= pass;
+      CK(cudaFree(dRows)); CK(cudaFree(dVec)); CK(cudaFree(dRs)); CK(cudaFree(dDs));
+      CK(cudaFree(dValid)); CK(cudaFree(dRef)); CK(cudaFree(dGuarded));
+    }
   }
 
   // 6. Full ESM3 esmcBlock + geometricBlock with DROPPED FP32 projection weights (compactWeights simulation):
@@ -434,6 +501,20 @@ int main() {
       esmcBlock(e, dX, dSeq, 0, nullptr, false, {}, false);
       CK(cudaStreamSynchronize(STREAM));
       hFp32Ref[ci] = download(dX, (size_t)L * C);
+      // Verify --f32 / FP32 fallback stays bit-identical even if a non-null cosSin table is passed
+      if (L == 65) {
+        float* dXRope = upload(hInputs[ci].data(), hInputs[ci].size());
+        auto* dRope = dallocT<float2>((size_t)L * 32);
+        esmcRopeTableK<<<blocks((size_t)L * 32), 256, 0, STREAM>>>(dRope, L);
+        esmcBlock(e, dXRope, dSeq, 0, dRope, false, {}, false);
+        CK(cudaStreamSynchronize(STREAM));
+        float mx = 0.f; bool fin = true;
+        double r = relRmsVec(hFp32Ref[ci], download(dXRope, (size_t)L * C), mx, fin);
+        bool pass = fin && r == 0.0 && mx == 0.f;
+        printf("ESM3 fp32 + cosSin exact     rrms=%.3e max=%.3e ok=%d\n", r, mx, pass ? 1 : 0);
+        ok &= pass;
+        CK(cudaFree(dXRope)); CK(cudaFree(dRope));
+      }
       CK(cudaFree(dX)); CK(cudaFree(dSeq));
       releaseScratch();
     }

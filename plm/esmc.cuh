@@ -1256,8 +1256,12 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     dim3 g((unsigned)((R + 7) / 8), 3);
     auto runPack = [&](auto tag) {
       constexpr int K = decltype(tag)::value;
-      if (fuseQkvEpi) qkNormRopeK<K, true, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg, qkvSx, qkvSw);
-      else qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      if constexpr (K != 48) {
+        if (fuseQkvEpi) qkNormRopeK<K, true, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg, qkvSx, qkvSw);
+        else qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      } else {
+        qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      }
     };
     if (C == 960) runPack(std::integral_constant<int, 30>{});
     else if (C == 1152) runPack(std::integral_constant<int, 36>{});
@@ -1270,7 +1274,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else if (cosSin && C == 1152 && e.heads == 18) {
     q = scratch<float>("esmc.q", R * C); k = scratch<float>("esmc.k", R * C);
     qkNormRopeK<36><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
-  } else if (cosSin && C == 1536 && e.heads == 24) {
+  } else if ((useHalf || bf16) && cosSin && C == 1536 && e.heads == 24) {
     q = scratch<float>("esmc.q", R * C); k = scratch<float>("esmc.k", R * C);
     qkNormRopeK<48><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
   } else {
