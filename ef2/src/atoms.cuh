@@ -105,7 +105,7 @@ __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mo
         const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
         return make_float4(a.x, a.y, b.x, b.y);
       };
-      float4 v = __ldg(reinterpret_cast<const float4*>(xr) + lane);
+      float4 v = d ? reinterpret_cast<const float4*>(xr)[lane] : __ldg(reinterpret_cast<const float4*>(xr) + lane);   // (written below when d is given)
       if (d) {
         const float4 dv = DH ? ld4h(reinterpret_cast<const half*>(d) + (size_t)row * 128, lane)
                              : __ldg(reinterpret_cast<const float4*>(d + (size_t)row * 128) + lane);
@@ -140,7 +140,7 @@ __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mo
   if (C == 128) {
     if constexpr (std::is_same_v<TY, half>) {
       if ((((uintptr_t)xr | (uintptr_t)m | (uintptr_t)dm | (uintptr_t)dr) & 15) == 0 && ((uintptr_t)yr & 7) == 0) {
-        float4 v = __ldg(reinterpret_cast<const float4*>(xr) + lane);
+        float4 v = d ? reinterpret_cast<const float4*>(xr)[lane] : __ldg(reinterpret_cast<const float4*>(xr) + lane);   // (written below when d is given)
         if (dr) {
           float4 dv = __ldg(reinterpret_cast<const float4*>(dr) + lane);
           float4 gv = __ldg(reinterpret_cast<const float4*>(dm + gateWhich * 128) + lane);
@@ -165,7 +165,7 @@ __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mo
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int c = k * 32 + lane;
-      float v = __ldg(xr + c);
+      float v = d ? xr[c] : __ldg(xr + c);
       if (dr) {
         v += __ldg(dm + gateWhich * 128 + c) * __ldg(dr + c);
         xr[c] = v;
