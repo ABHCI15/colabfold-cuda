@@ -7,6 +7,9 @@
 #ifndef LF_FL8_PAIR8_CYCLE
 #define LF_FL8_PAIR8_CYCLE 0
 #endif
+#ifndef LF_FL8_BIAS_FIRST
+#define LF_FL8_BIAS_FIRST 0   // bit 0 LAST=16, bit 1 LAST=32
+#endif
 
 // The three LAST wrappers also include this file. Define the selector and its host entry point once.
 #if LF_FL_SP_SEER != 0 && !defined(FL8_4X4_LAST)
@@ -649,6 +652,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
 #ifndef LF_FLASH90_GATED_LUT
 #define LF_FLASH90_GATED_LUT 1
 #endif
+#ifndef LF_FL8_P8_TEN
+#define LF_FL8_P8_TEN 0   // 1 pair-only specialization, 2 also fix the small packed producer settings
+#endif
 
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false, int PAIR8 = 0, bool GATED = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
@@ -701,7 +707,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int perRowP8 = qFullP8 + (p8Rem1 ? 1 : 0);
   const int perSgP8 = 2 * perRowP8 + 1, rg8 = rg4 >> 1;
   const int totalItemsP8 = rg8 * heads * perSgP8;
-  const bool use3w = (bal.kvFirst == 3);
+  // At LAST=32 the regular dispatcher passes PAIR8=2. Its PAIR8=1
+  // specialization below checks the producer settings on the host.
+  constexpr bool fixedP8 = LF_FL8_P8_TEN >= 2 && LAST == 32 && ROW_HEADS && PAIR8 == 1 &&
+                           APPROX && V8T == 2 && GATHER_E8 && ONE_FENCE && QWG && !GATED && !SPARSE;
+  const bool use3w = !fixedP8 && (bal.kvFirst == 3);
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, use3w ? 2 : 1); barInit(empty + s, 16); }
     for (int qs = 0; qs < QSLOTS; ++qs) { barInit(qFull + qs, 1); barInit(qEmpty + qs, 16); }
@@ -1134,8 +1144,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const int pTid = tid & 127;
-    const bool hintQ = p.qHint >= 1;
-    const bool hintB = p.qHint >= 2;
+    const bool hintQ = !fixedP8 && p.qHint >= 1;
+    const bool hintB = !fixedP8 && p.qHint >= 2;
     uint64_t polQ = 0, polB = 0;
     if (hintQ) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ));
     if (hintB) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polB));
@@ -1256,9 +1266,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             }
           };
           if constexpr (V8T == 2) {
+            constexpr bool biasFirst = ROW_HEADS && GATHER_E8 && QWG && !GATED && !SPARSE &&
+                ((LAST == 16 && (LF_FL8_BIAS_FIRST & 1)) || (LAST == 32 && (LF_FL8_BIAS_FIRST & 2)));
+            if constexpr (biasFirst) issueB();
             tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, row0 >> 2);
             if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, (row0 >> 2) + 1); }
-            issueB();
+            if constexpr (!biasFirst) issueB();
           } else {
             issueB();
             if (V8T == 0 && p.pv8tPack) {
@@ -1282,7 +1295,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           }
           ++u;
         };
-        const int tStart = (!SPARSE && k > 0 && bal.kvFirst) ? (bal.kvFirst >= 2 ? 2 : 1) : 0;
+        const int tStart = (!fixedP8 && !SPARSE && k > 0 && bal.kvFirst) ? (bal.kvFirst >= 2 ? 2 : 1) : 0;
         for (int t = 0; t < tStart; ++t) issueKV(t);
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
@@ -1301,7 +1314,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
-        const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
+        const int qHp = fixedP8 ? 0 : p.qHp;
+        const int qC0 = qHp ? 0 : (h * D), qR0 = row0 + h * qHp;
         barExpect(qFull + qs, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
         tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, qC0, q0,          qR0);
         tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, qC0, q0 + BQ,     qR0);
@@ -2107,6 +2121,19 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
                 static thread_local bool sReady = false;
                 launchSp(btTag, streamRows8_4x4K<LAST, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>, gridP8, SMEM8T_P8, sReady);
                 return;
+              }
+#endif
+#if LF_FL8_P8_TEN
+              // Ten Q tiles take four quads and one paired item per eight rows.
+              // Reserve PAIR8=2 (with the triple body) for the regular route.
+              if constexpr (LAST == 32 && decltype(rhTag)::value && CAN_1F_QWG) {
+                if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
+                  auto k10 = streamRows8_4x4K<32, true, true, false, 2, true, true, BT, true, 1>;
+                  static thread_local bool ready10 = false;
+                  setSmemOnce4(k10, ready10, SMEM8T_P8);
+                  launchPdl4Bal(k10, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                  return;
+                }
               }
 #endif
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>;
