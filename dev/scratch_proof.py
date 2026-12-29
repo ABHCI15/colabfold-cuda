@@ -44,7 +44,7 @@ if PORT not in ("af2", "af3", "ef2"):
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, PORT))
 import gate  # noqa: E402  (the port's gate's fold cases)
-from served import split, weights  # noqa: E402
+from served import split, stop_server, weights  # noqa: E402
 
 TMP = arg("tmp", f"/tmp/{PORT}-scratch-proof")
 if not TMP:
@@ -171,16 +171,10 @@ def served_run(mode, run, model, order, tag, startup_timeout=300):
                 return None, f"{name} (#{k + 1}) exit {code}: " + _read_text(job + ".log")[-300:]
             outs.append((f"#{k + 1} {name}", out))
     finally:
-        if proc.poll() is None:
-            with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-                f.write("quit\n")
-            os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
-            try:
-                proc.wait(60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        shutdown_error = stop_server(proc, jobs)
         log.close()
+    if shutdown_error:
+        return None, shutdown_error
     return outs, None
 
 

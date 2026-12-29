@@ -310,6 +310,23 @@ def _read_text(path):
         return f.read()
 
 
+def stop_server(proc, jobs):
+    """Return a shutdown error even if the last job already wrote a successful .done."""
+    code = proc.poll()
+    if code is None:
+        with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
+            f.write("quit\n")
+        os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
+        try:
+            code = proc.wait(60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return "server shutdown timeout after 60s"
+    if code:
+        return f"server exited with status {code}"
+
+
 def served(port, server, cases, tmp, startup_timeout=300):
     if not cases:
         return [f"{port}: no cases to run"]
@@ -374,15 +391,9 @@ def served(port, server, cases, tmp, startup_timeout=300):
                     after = ", ".join(c[0] for c in order[:k]) or "nothing"
                     problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
         finally:
-            if proc.poll() is None:
-                with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-                    f.write("quit\n")
-                os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
-                try:
-                    proc.wait(60)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            shutdown_error = stop_server(proc, jobs)
+    if shutdown_error:
+        problems.append(f"{port}: {shutdown_error}")
     return problems
 
 
