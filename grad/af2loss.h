@@ -1033,7 +1033,7 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
 #endif
   parallelLogical(nF, [&](int f0, int f1, int w) {
     double s = 0.0;
-    double* wx = dX ? &dXp[(size_t)w * M * 3] : nullptr;
+    double* wx = dX ? dXp.data() + (size_t)w * M * 3 : nullptr;
     double* wy = dX ? wx + M : nullptr;
     double* wz = dX ? wy + M : nullptr;
     for (int f = f0; f < f1; ++f) {
@@ -1058,7 +1058,7 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
   if (dX && W > 0) {
     for (size_t q = 0; q < (size_t)nP * 3; ++q) dX[q] += 0.0;
     for (int w = 0; w < W; ++w) {
-      const double* wx = &dXp[(size_t)w * M * 3];
+      const double* wx = dXp.data() + (size_t)w * M * 3;
       const double* wy = wx + M;
       const double* wz = wy + M;
       for (size_t k = 0; k < M; ++k) {
@@ -1684,10 +1684,10 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
         const double* pz = py + M;
         if (doBoth) {
           double s1 = 0.0, s2 = 0.0;
-          double* wx1 = &dXp1[((size_t)l * NW + w) * M * 3];
+          double* wx1 = dXp1.data() + ((size_t)l * NW + w) * M * 3;
           double* wy1 = wx1 + M;
           double* wz1 = wy1 + M;
-          double* wx2 = &dXp2[((size_t)l * NW + w) * M * 3];
+          double* wx2 = dXp2.data() + ((size_t)l * NW + w) * M * 3;
           double* wy2 = wx2 + M;
           double* wz2 = wy2 + M;
           for (int f = f0; f < f1; ++f) {
@@ -1714,7 +1714,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
         } else {
           const double clVal = doClamped ? W.fapeClamp : 0.0;
           const double scVal = doClamped ? (wBb * u) : (wBb * (1 - u));
-          double* wx = &(doClamped ? dXp1 : dXp2)[((size_t)l * NW + w) * M * 3];
+          double* wx = (doClamped ? dXp1 : dXp2).data() + ((size_t)l * NW + w) * M * 3;
           double* wy = wx + M;
           double* wz = wy + M;
           double s = 0.0;
@@ -1746,7 +1746,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
         for (int w = 0; w < NW; ++w) s += part1[(size_t)l * NW + w];
         v += u * (s / Z);
         for (int w = 0; w < NW; ++w) {
-          const double* wx = &dXp1[((size_t)l * NW + w) * M * 3];
+          const double* wx = dXp1.data() + ((size_t)l * NW + w) * M * 3;
           const double* wy = wx + M;
           const double* wz = wy + M;
           for (size_t k = 0; k < M; ++k) {
@@ -1760,7 +1760,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
         for (int w = 0; w < NW; ++w) s += part2[(size_t)l * NW + w];
         v += (1 - u) * (s / Z);
         for (int w = 0; w < NW; ++w) {
-          const double* wx = &dXp2[((size_t)l * NW + w) * M * 3];
+          const double* wx = dXp2.data() + ((size_t)l * NW + w) * M * 3;
           const double* wy = wx + M;
           const double* wz = wy + M;
           for (size_t k = 0; k < M; ++k) {
