@@ -20,6 +20,9 @@
 #ifndef LF_GLU90_RES_STMATRIX
 #define LF_GLU90_RES_STMATRIX 1
 #endif
+#ifndef LF_GLU90_RES8_FAST
+#define LF_GLU90_RES8_FAST 1   // (glu90ResK RES8OUT8: double-buffered outs + wait_group.read 1 + 4x stmatrix.m8n8.x4 instead of 32x STS.16)
+#endif
 namespace glu90 {
 // (ResForm and ParamsR: glu90.cuh)
 template <int C, int FORM> struct ResLay {
@@ -32,7 +35,8 @@ template <int C, int FORM> struct ResLay {
   static constexpr int NS = F16 ? (C == 384 ? 6 : C == 448 ? 5 : 4) : 8;
   static constexpr int COEFFS = F16 ? (C == 320 ? 3 : 4) : 0;
   static constexpr int WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
-  static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OB;
+  static constexpr int OPING = (LF_GLU90_RES8_FAST && FORM == RES8OUT8) ? 2 : 1;
+  static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OPING * OB;
   static constexpr int P0 = B0 + 256, PB = COEFFS * (N / 2) * sizeof(float), BYTES = P0 + PB + 1024;
   static_assert((2 * NS + 3) * sizeof(uint64_t) <= 256, "glu90 resident barriers");
   static_assert(BYTES <= 232448, "glu90 resident shared memory, including alignment reserve");
@@ -210,7 +214,6 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
       tl += cnt;
     } else {
       const int cw = wg - 1, w = t / 32, l = t % 32;
-      __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + L::O0 + cw * L::OB);
       mbar_wait(wbar, seg & 1);
       for (int i = 0; i < cnt; ++i, ++tl) {
         if ((int)(tl & 1) != cw) continue;
@@ -275,7 +278,11 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         if (t == 0) mbar_arrive(&empty[prev]);
         ++mine;
         fence_regs(acc);
-        if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + L::O0 + (cw * L::OPING + (L::OPING == 2 ? (int)(mine & 1u) : 0)) * L::OB);
+        if (t == 0) {
+          if constexpr (L::OPING == 2) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+          else asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        }
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
         if constexpr (L::F16) {
 #if LF_GLU90_RES_FAST
@@ -356,6 +363,39 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
           }
         }
 #endif
+        } else if constexpr (LF_GLU90_RES8_FAST && FORM == RES8OUT8) {
+          uint8_t* box = reinterpret_cast<uint8_t*>(outs);
+          const int q = l & 3, src0 = (l & ~3) | ((q & 1) << 1), mtx = l >> 3;
+          const uint32_t permSel = (q & 2) ? 0x7632u : 0x5410u;
+          const uint32_t srow = (uint32_t)(16 * w + (l & 7) + 8 * (mtx & 1));
+#pragma unroll
+          for (int g2 = 0; g2 < H / 32; ++g2) {
+            uint32_t r[4];
+#pragma unroll
+            for (int p2 = 0; p2 < 2; ++p2) {
+              const int j0 = 4 * g2 + 2 * p2, j1 = j0 + 1;
+              auto packPair = [&](int j, uint32_t& eA, uint32_t& eB) {
+                float hv[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                  const float ya = acc[4 * j + e] * p.inv1, yb = acc[4 * (j + H / 8) + e] * p.inv1;
+                  hv[e] = ya * sigm(ya) * yb;
+                }
+                eA = pack_e4x2(hv[0] * p.hsc, hv[1] * p.hsc);
+                eB = pack_e4x2(hv[2] * p.hsc, hv[3] * p.hsc);
+              };
+              uint32_t a0, b0, a1, b1;
+              packPair(j0, a0, b0);
+              packPair(j1, a1, b1);
+              const uint32_t pA = a0 | (a1 << 16), pB = b0 | (b1 << 16);
+              r[2 * p2]     = __byte_perm(__shfl_sync(0xffffffffu, pA, src0), __shfl_sync(0xffffffffu, pA, src0 | 1), permSel);
+              r[2 * p2 + 1] = __byte_perm(__shfl_sync(0xffffffffu, pB, src0), __shfl_sync(0xffffffffu, pB, src0 | 1), permSel);
+            }
+            const uint32_t gran = (uint32_t)(2 * g2 + (mtx >> 1));
+            const uint32_t at = su32(box + srow * 128u + ((gran ^ (srow & 7u)) << 4));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(at), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
+          }
         } else {
           const int rl = w * 16 + l / 4;
 #pragma unroll

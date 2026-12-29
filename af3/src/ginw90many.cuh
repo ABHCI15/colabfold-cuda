@@ -9,14 +9,20 @@
 #ifndef LF_GINW90_COEFF_SMEM
 #define LF_GINW90_COEFF_SMEM 1
 #endif
+#ifndef LF_GINW90_FAST
+#define LF_GINW90_FAST 1
+#endif
 
 namespace ginw90 {
-template <int C, int NW> struct LayMany {
-  static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1), X = ROWS * CP, STG = NW * 2 * STG_BUF;
+template <int C, int NW, bool PACK_E8 = false> struct LayMany {
+  static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1), X = ROWS * CP;
+  static constexpr int STG_HALF = (LF_GINW90_FAST && PACK_E8) ? 4096 : STG_BUF;
+  static constexpr int STG_PING = (LF_GINW90_FAST && PACK_E8 && C <= 384) ? 2 : 1;
+  static constexpr int STG = NW * STG_PING * 2 * STG_HALF;
   static constexpr int NSL = (232448 - 256 - X - STG) / 16384 < 6 ? (232448 - 256 - X - STG) / 16384 : 6;
 #if LF_GINW90_COEFF_SMEM
-  // Cache the target widths without shrinking the weight ring; 448/512 channels lack room for all three FP32 vectors.
-  static constexpr bool CACHE_COEFF = NW == 3 && (C == 320 || C == 384);
+  // Cache the target widths without shrinking the weight ring; compact 4 KB e4m3 staging frees 24 KiB at 448/512.
+  static constexpr bool CACHE_COEFF = NW == 3 && (C == 320 || C == 384 || (LF_GINW90_FAST && PACK_E8 && (C == 448 || C == 512)));
   static constexpr int COEFF_O = X + NSL * 16384 + STG + 256;
   static constexpr int SMEM = COEFF_O + (CACHE_COEFF ? 3 * C * 4 : 0);
   static_assert(!CACHE_COEFF || (COEFF_O > 232448 / 2 && SMEM <= 232448), "ginw90 coefficient cache: one CTA/SM");
@@ -61,19 +67,22 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 #endif
 
 template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false>
-__global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  using LY = LayMany<C, NW, K8Q8 && PACK>;
+  constexpr bool PACK_E8 = K8Q8 && PACK;
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
   constexpr int KC = CP / 128;
   constexpr int NSL64 = C / 64;         // 5, 6, 7, or 8
-  constexpr int NB = (4 * C) / 128, NSL = LayMany<C, NW>::NSL, SLOT = 16384, ROWS = LayMany<C, NW>::ROWS;
+  constexpr int NB = (4 * C) / 128, NSL = LY::NSL, SLOT = 16384, ROWS = LY::ROWS;
+  constexpr int STG_HALF = LY::STG_HALF, STG_PING = LY::STG_PING;
   constexpr uint32_t SLAB = ROWS * 128u;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                             // ROWS rows of CP e4m3, 128 columns after 128 columns
   uint8_t* sW = sX + ROWS * CP;                   // weight slots, 128 x 128 each
-  uint8_t* sStage = sW + NSL * SLOT;              // two halves of a block a warpgroup
-  uint64_t* bars = reinterpret_cast<uint64_t*>(sStage + LayMany<C, NW>::STG);
+  uint8_t* sStage = sW + NSL * SLOT;              // two halves of a block (x STG_PING) a warpgroup
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sStage + LY::STG);
   uint64_t *wFull = bars, *wEmpty = bars + NSL;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -81,11 +90,11 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
   const int t64 = PACK ? p.n * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
   const int nIter = tiles > (int)blockIdx.x ? (tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
 #if LF_GINW90_COEFF_SMEM
-  float* const sCoeff = reinterpret_cast<float*>(smem + LayMany<C, NW>::COEFF_O);
-  if constexpr (LayMany<C, NW>::CACHE_COEFF) {
+  float* const sCoeff = reinterpret_cast<float*>(smem + LY::COEFF_O);
+  if constexpr (LY::CACHE_COEFF) {
     // Immutable model coefficients, published by the existing CTA barrier below; no prescaling or rounding.
     if (nIter > 0) {
-      for (int ch = tid; ch < C; ch += LayMany<C, NW>::NTH) {
+      for (int ch = tid; ch < C; ch += LY::NTH) {
         sCoeff[ch] = p.gamma[ch];
         sCoeff[C + ch] = p.beta[ch];
         if (p.qb) sCoeff[2 * C + ch] = p.qb[ch];
@@ -104,8 +113,20 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
   __syncthreads();
 
   if (wg == 0) {
-    setmaxnreg_dec<24>();
+    setmaxnreg_dec<LF_GINW90_FAST && NW == 3 ? 32 : 24>();
     if (warp == 0 && lane == 0) {
+#if LF_GINW90_FAST
+      uint64_t polLast;
+      asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polLast));
+      auto tmaLoadW = [&](void* dst, const CUtensorMap* tm, uint64_t* bar, int c0, int c1) {
+        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+                     :: "r"(smem_u32(dst)), "l"(tm), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(0), "l"(polLast) : "memory");
+      };
+#else
+      auto tmaLoadW = [&](void* dst, const CUtensorMap* tm, uint64_t* bar, int c0, int c1) {
+        tma_load_3d(dst, tm, bar, c0, c1, 0);
+      };
+#endif
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
@@ -118,10 +139,10 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             if (u > 0) { mbar_wait(wEmpty + s, (u - 1) & 1); }
             if (isB) {
               mbar_expect(wFull + s, 2048u);
-              tma_load_3d(sW + s * SLOT, &p.tm_wb, wFull + s, 128 * kc, 0, 0);
+              tmaLoadW(sW + s * SLOT, &p.tm_wb, wFull + s, 128 * kc, 0);
             } else {
               mbar_expect(wFull + s, SLOT);
-              tma_load_3d(sW + s * SLOT, &p.tm_w, wFull + s, 128 * kc, 128 * b, 0);
+              tmaLoadW(sW + s * SLOT, &p.tm_w, wFull + s, 128 * kc, 128 * b);
             }
           }
         }
@@ -154,25 +175,65 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
     // ---- 8-lane/row LDG.128 -> STS.64 fused bf16->e4m3 LayerNorm (4 rows/warp in parallel, zero STS.16!)
     {
       const size_t base = wg0 + 16 * wiw;
+      constexpr int BURST = (LF_GINW90_FAST && !VERIFY && STATSIN && C <= 384) ? 2 : 1;
+#if LF_GINW90_FAST
+      uint64_t polFirst = 0ull;
+      if constexpr (STATSIN) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polFirst));
+      }
+      auto loadPair16 = [&](const __nv_bfloat16* ptr) -> uint4 {
+        if constexpr (STATSIN) {
+          uint4 v;
+          asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(polFirst));
+          return v;
+        } else {
+          return __ldg(reinterpret_cast<const uint4*>(ptr));
+        }
+      };
+#else
+      auto loadPair16 = [&](const __nv_bfloat16* ptr) -> uint4 {
+        return __ldg(reinterpret_cast<const uint4*>(ptr));
+      };
+#endif
 #pragma unroll 1
-      for (int u4 = 0; u4 < 16; u4 += 4) {
+      for (int u0 = 0; u0 < 16; u0 += 4 * BURST) {
+        uint4 rawB[BURST][NSL64];
+#pragma unroll
+        for (int br = 0; br < BURST; ++br) {
+          const int u4 = u0 + 4 * br;
+          const size_t qq = base + u4 + sg;
+          size_t src = p.q0 + qq;
+          bool ok = qq < p.rows;
+          const int key = 4 * sg + u4 / 4;
+          if constexpr (PACK) {
+            const unsigned tok = V_STM ? kt * 64u + 16u * wiw + key : kt * 64u + 16u * wiw + u4 + sg;
+            ok = tok < n && prow < n;
+            src = p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok;
+          } else if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
+          const __nv_bfloat16* rp = p.pair + src * C;
+#pragma unroll
+          for (int sl = 0; sl < NSL64; ++sl) {
+            rawB[br][sl] = ok ? loadPair16(rp + sl * 64 + (slane << 3)) : make_uint4(0u, 0u, 0u, 0u);
+          }
+        }
+#pragma unroll
+        for (int br = 0; br < BURST; ++br) {
+        const int u4 = u0 + 4 * br;
         const size_t qq = base + u4 + sg;
         size_t src = p.q0 + qq;
         bool ok = qq < p.rows;
-        // Rows four apart use opposite bank halves in each 16-lane STS.64.
         const int key = 4 * sg + u4 / 4;
         if constexpr (PACK) {
           const unsigned tok = V_STM ? kt * 64u + 16u * wiw + key : kt * 64u + 16u * wiw + u4 + sg;
           ok = tok < n && prow < n;
           src = p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok;
         } else if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
-        const __nv_bfloat16* rp = p.pair + src * C;
-        uint4 raw[NSL64];         // (the row's bf16 pairs as they came: half the registers of 32-bit values)
+        const uint4 (&raw)[NSL64] = rawB[br];
         float s = 0.f, ss = 0.f;
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl) {
-          const uint4 x = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (slane << 3))) : make_uint4(0u, 0u, 0u, 0u);
-          raw[sl] = x;
+          const uint4 x = raw[sl];
           auto add = [&](uint32_t u) { const float a = bflo(u), b = bfhi(u); s += a; ss = fmaf(a, a, ss); s += b; ss = fmaf(b, b, ss); };
           // STATSIN: the producing gout already summed and squared these channels. VERIFY keeps the
           // reduction so the output stays bit-identical and the two can be compared.
@@ -259,10 +320,10 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
         for (int sl = 0; sl < NSL64; ++sl) {
           const int ch = sl * 64 + (slane << 3);
 #if LF_GINW90_COEFF_SMEM
-          const float4 g0 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch));
-          const float4 g1 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch + 4));
-          const float4 b0 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch) : __ldg(reinterpret_cast<const float4*>(p.beta + ch));
-          const float4 b1 = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.beta + ch + 4));
+          const float4 g0 = LY::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch));
+          const float4 g1 = LY::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.gamma + ch + 4));
+          const float4 b0 = LY::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch) : __ldg(reinterpret_cast<const float4*>(p.beta + ch));
+          const float4 b1 = LY::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + C + ch + 4) : __ldg(reinterpret_cast<const float4*>(p.beta + ch + 4));
 #else
           const float4 g0 = __ldg(reinterpret_cast<const float4*>(p.gamma + ch));
           const float4 g1 = __ldg(reinterpret_cast<const float4*>(p.gamma + ch + 4));
@@ -284,6 +345,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
           const uint32_t offz = swz128(trow, cbz & ~15u) + (cbz & 15u);
           asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
                        :: "r"(sX_u + (uint32_t)(KC - 1) * SLAB + offz), "r"(0u), "r"(0u) : "memory");
+        }
         }
       }
     }
@@ -313,10 +375,13 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
       fence_regs(acc);
       const int mtx = lane >> 3;
       const int srow = V_STM ? 16 * wiw + packRow(lane & 15) : 16 * wiw + (lane & 7) + 8 * (mtx & 1);
-      const uint32_t sw128 = (uint32_t)(srow & 7), sw64 = (uint32_t)((srow >> 1) & 3), sb_u = smem_u32(sStage) + (uint32_t)(cw * 2 * STG_BUF);
+      const int ping = (STG_PING == 2) ? (b & 1) : 0;
+      const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
+      [[maybe_unused]] const uint32_t sw128 = (uint32_t)(srow & 7);
+      const uint32_t sb_u = smem_u32(sStage) + (uint32_t)((cw * STG_PING + ping) * 2 * STG_HALF);
       const bool wide = prow < n;
       auto secOf = [&](int h) { return (128 * b + 64 * h) / C; };
-      uint32_t o[2][16];
+      uint32_t o[2][PACK_E8 ? 8 : 16];
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int col0 = 128 * b + 64 * h, sec = secOf(h), loc0 = col0 - sec * C;
@@ -329,7 +394,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
             if (gate) {
 #if LF_GINW90_COEFF_SMEM
-              const float4 bv = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + 2 * C + loc0 + 8 * c + 4 * q) : __ldg(reinterpret_cast<const float4*>(p.qb + loc0 + 8 * c + 4 * q));
+              const float4 bv = LY::CACHE_COEFF ? *reinterpret_cast<const float4*>(sCoeff + 2 * C + loc0 + 8 * c + 4 * q) : __ldg(reinterpret_cast<const float4*>(p.qb + loc0 + 8 * c + 4 * q));
 #else
               const float4 bv = __ldg(reinterpret_cast<const float4*>(p.qb + loc0 + 8 * c + 4 * q));
 #endif
@@ -362,24 +427,27 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             float b0 = 0.f, b1 = 0.f;
             if (gate) {
 #if LF_GINW90_COEFF_SMEM
-              const float2 bv = LayMany<C, NW>::CACHE_COEFF ? *reinterpret_cast<const float2*>(sCoeff + 2 * C + loc0 + 8 * c + 2 * q) : __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
+              const float2 bv = LY::CACHE_COEFF ? *reinterpret_cast<const float2*>(sCoeff + 2 * C + loc0 + 8 * c + 2 * q) : __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
 #else
               const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
 #endif
               b0 = bv.x; b1 = bv.y;
             }
-            o[h][2 * c] = pack_h2(fmaf(acc[4 * cc], invV, b0), fmaf(acc[4 * cc + 1], invV, b1));
-            o[h][2 * c + 1] = pack_h2(fmaf(acc[4 * cc + 2], invV, b0), fmaf(acc[4 * cc + 3], invV, b1));
+            if constexpr (!PACK_E8) {
+              o[h][2 * c] = pack_h2(fmaf(acc[4 * cc], invV, b0), fmaf(acc[4 * cc + 1], invV, b1));
+              o[h][2 * c + 1] = pack_h2(fmaf(acc[4 * cc + 2], invV, b0), fmaf(acc[4 * cc + 3], invV, b1));
+            }
           }
         }
       }
       mid();
-      tma_wait_all();
+      if constexpr (STG_PING == 2) { tma_wait_read1(); }
+      else { tma_wait_all(); }
       named_bar_sync(bar, 128);
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int sec = secOf(h);
-        const uint32_t sb = sb_u + (uint32_t)(h * STG_BUF);
+        const uint32_t sb = sb_u + (uint32_t)(h * STG_HALF);
         if (K8Q8 && sec != 2) {
 #pragma unroll
           for (int c2 = 0; c2 < 2; ++c2) {
@@ -400,10 +468,12 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
           }
 #endif
         } else {
+          if constexpr (!PACK_E8) {
 #pragma unroll
-          for (int c2 = 0; c2 < 4; ++c2) {
-            const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
-            stsm_x4(sb + (uint32_t)srow * 128u + ((gran ^ sw128) << 4), o[h][4 * c2], o[h][4 * c2 + 1], o[h][4 * c2 + 2], o[h][4 * c2 + 3]);
+            for (int c2 = 0; c2 < 4; ++c2) {
+              const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+              stsm_x4(sb + (uint32_t)srow * 128u + ((gran ^ sw128) << 4), o[h][4 * c2], o[h][4 * c2 + 1], o[h][4 * c2 + 2], o[h][4 * c2 + 3]);
+            }
           }
         }
       }
@@ -414,8 +484,8 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int col0 = 128 * b + 64 * h, sec = secOf(h), loc0 = col0 - sec * C;
-          const uint32_t sb = sb_u + (uint32_t)(h * STG_BUF);
-          const void* sp = sStage + (cw * 2 + h) * STG_BUF;
+          [[maybe_unused]] const uint32_t sb = sb_u + (uint32_t)(h * STG_HALF);
+          const void* sp = sStage + ((cw * STG_PING + ping) * 2 + h) * STG_HALF;
           if constexpr (PACK) {
             if (sec == 1) {
               const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
@@ -486,7 +556,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
           for (int k = KC; k >= 1; --k) mbar_arrive(wEmpty + (w - k) % NSL);
         }
       };
-      if constexpr (NSL >= 2 * KC) {     // 256-384 channels: the producer stays a full block ahead
+      if constexpr (NSL >= (LF_GINW90_FAST ? KC + 1 : 2 * KC)) {     // producer stays ahead of consumer epilogue across all widths (256..512)
         issue();
         retire();
 #pragma unroll 1
@@ -519,8 +589,8 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream) {
   auto go = [&](auto c) {
     constexpr int CC = decltype(c)::value;
-    using L = LayMany<CC, 3>;
     if (pack) {
+      using LP = LayMany<CC, 3, true>;
       dispatchPackV(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
         // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
@@ -528,22 +598,23 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
         if constexpr (ginmoments::at(CC)) {
           if (p.statsIn && p.vcnt) {
             static LF_TLS bool av = false;
-            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS>), av, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
-            ginw90ManyK<CC, 3, true, true, false, true, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS>), av, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
+            ginw90ManyK<CC, 3, true, true, false, true, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
             return;
           }
           if (p.statsIn) {
             static LF_TLS bool as = false;
-            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS>), as, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
-            ginw90ManyK<CC, 3, true, true, true, false, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS>), as, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
+            ginw90ManyK<CC, 3, true, true, true, false, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
             return;
           }
         }
         static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
-        ginw90ManyK<CC, 3, true, true, false, false, VBIAS><<<grid, L::NTH, L::SMEM, stream>>>(p);
+        lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS>), a, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
+        ginw90ManyK<CC, 3, true, true, false, false, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
       });
     } else {
+      using L = LayMany<CC, 3, false>;
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true>), a, (size_t)L::SMEM, "ginw90::ginw90ManyK<C,3,1>");
       ginw90ManyK<CC, 3, true><<<grid, L::NTH, L::SMEM, stream>>>(p);

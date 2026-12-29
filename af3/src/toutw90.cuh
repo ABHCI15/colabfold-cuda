@@ -64,6 +64,9 @@ struct Params {
 };
 
 #if !defined(LF_AF3_MAIN_TU)
+#ifndef LF_TOUT8_TMA
+#define LF_TOUT8_TMA 1   // (toutW90Fp8K: double-buffered sP at C<=384, sT2 before wait_group, full mprod burst, L2::evict_last on mw)
+#endif
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   const float mx = __uint_as_float(__ldg(mxBits));
   return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
@@ -110,6 +113,10 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* m, uin
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];\n"
                :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1) : "memory");
 }
+__device__ __forceinline__ void tma_load_2d_hint(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
 __device__ __forceinline__ void tma_load_3d(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
@@ -117,6 +124,9 @@ __device__ __forceinline__ void tma_load_3d(void* dst, const CUtensorMap* m, uin
 __device__ __forceinline__ void tma_store_3d(const CUtensorMap* m, const void* src, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                :: "l"(m), "r"(smem_u32(src)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+__device__ __forceinline__ uint64_t evictLastPolTma() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -1757,9 +1767,12 @@ toutW90Fp8K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, NBLK = (C + 127) / 128, W_RING = 3;
   constexpr int A_BYTES = NSL * 8192, A8_BYTES = NSL8 * 8192;
-  constexpr int PHASE_A = A_BYTES + 16384 + 2 * C * 4;
-  constexpr int PHASE_C = A8_BYTES + W_RING * 16384 + 32768;
-  constexpr int BAR_O   = (PHASE_A > PHASE_C ? PHASE_A : PHASE_C);
+  constexpr bool TMA_OPT = (LF_TOUT8_TMA != 0);
+  constexpr int T2_BYTES = (TMA_OPT && T2_E8) ? 8192 : 16384;
+  constexpr int P_PING   = (TMA_OPT && T2_E8 && C <= 384) ? 2 : 1;
+  constexpr int PHASE_A  = A_BYTES + 16384 + 2 * C * 4;
+  constexpr int PHASE_C  = A8_BYTES + W_RING * 16384 + T2_BYTES + P_PING * 16384;
+  constexpr int BAR_O    = (PHASE_A > PHASE_C ? PHASE_A : PHASE_C);
 
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA    = sm;
@@ -1769,14 +1782,14 @@ toutW90Fp8K(const __grid_constant__ Params p) {
 
   uint8_t* sW  = sm + A8_BYTES;
   uint8_t* sT2 = sW + W_RING * 16384;
-  uint8_t* sP  = sT2 + 16384;
+  uint8_t* sP0 = sT2 + T2_BYTES;
 
   uint64_t* bP  = reinterpret_cast<uint64_t*>(sm + BAR_O);
   uint64_t* bW  = bP + 2;
   uint64_t* bTP = bW + W_RING;
   // (the product ring: slots 0-1 at sProd, the rest past phase A's own bytes and below BAR_O - which phase C's weights,
   // gate and pair take only after the last slab is read)
-  constexpr int PA_END = (A_BYTES + 16384 + 2 * C * 4 + 1023) / 1024 * 1024;
+  constexpr int PA_END = (PHASE_A + 1023) / 1024 * 1024;
   constexpr int NXS = LF_TOUT_PR ? (BAR_O - PA_END) / 8192 : 0;
 #ifndef LF_TOUT_PRMAX
 #define LF_TOUT_PRMAX 16
@@ -1793,6 +1806,11 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   const int tile = (int)blockIdx.x;
   if (tile >= p.tiles) return;
   const int myI = tile / p.tilesRow, myJ0 = (tile % p.tilesRow) * 64;
+
+  auto ld2Last = [&](void* dst, const CUtensorMap* mw_, uint64_t* bar, int c0, int c1) {
+    if constexpr (TMA_OPT) tma_load_2d_hint(dst, mw_, bar, c0, c1, evictLastPolTma());
+    else tma_load_2d(dst, mw_, bar, c0, c1);
+  };
 
   for (int i = tid; i < C; i += 128) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
@@ -1912,18 +1930,30 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     for (int s = 0; s < W_RING; ++s) {
       if (LIVE && s >= N8 * NBLK) break;
       mbar_expect(bW + s, 16384);
-      tma_load_2d(sW + s * 16384, &p.mw, bW + s, (s % N8) * 128, (s / N8) * 128);
+      ld2Last(sW + s * 16384, &p.mw, bW + s, (s % N8) * 128, (s / N8) * 128);
     }
   }
   for (int nb = 0; nb < NBLK; ++nb) {
     const bool fullBlk = (nb * 128 + 64 < C);
+    uint8_t* sP = sP0 + ((P_PING == 2) ? ((nb & 1) * 16384) : 0);
     if (tid == 0) {
-      if (nb > 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
       mbar_expect(bTP, fullBlk ? (T2_E8 ? 24576u : 32768u) : (T2_E8 ? 12288u : 16384u));
-      tma_load_3d(sT2,        &p.mt2, bTP, nb * 128,      myJ0, myI);
-      if (fullBlk) { tma_load_3d(sT2 + (T2_E8 ? 4096 : 8192), &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
-      tma_load_3d(sP,         &p.mp,  bTP, nb * 128,      myJ0, myI);
-      if (fullBlk) { tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI); }
+      if constexpr (TMA_OPT) {
+        tma_load_3d(sT2, &p.mt2, bTP, nb * 128, myJ0, myI);
+        if (fullBlk) { tma_load_3d(sT2 + (T2_E8 ? 4096 : 8192), &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
+        if (nb > 0) {
+          if constexpr (P_PING == 2) { asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory"); }
+          else { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+        }
+        tma_load_3d(sP, &p.mp, bTP, nb * 128, myJ0, myI);
+        if (fullBlk) { tma_load_3d(sP + 8192, &p.mp, bTP, nb * 128 + 64, myJ0, myI); }
+      } else {
+        if (nb > 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+        tma_load_3d(sT2,        &p.mt2, bTP, nb * 128,      myJ0, myI);
+        if (fullBlk) { tma_load_3d(sT2 + (T2_E8 ? 4096 : 8192), &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
+        tma_load_3d(sP,         &p.mp,  bTP, nb * 128,      myJ0, myI);
+        if (fullBlk) { tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI); }
+      }
     }
     float acc[64];
     constexpr bool TAIL = LF_TRI_KTAIL && (C & 127) != 0;            // (320/448: the last K chunk and the last N block half zero fill)
@@ -1950,7 +1980,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
         if (tid == 0) {
           const int rslot = oldT % W_RING;
           mbar_expect(bW + rslot, 16384);
-          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
+          ld2Last(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
         }
       }
       ++wTick;
@@ -1964,7 +1994,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
         if ((nxtT / N8) < NBLK) {
           const int rslot = oldT % W_RING;
           mbar_expect(bW + rslot, 16384);
-          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
+          ld2Last(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
         }
       }
     }
@@ -2287,10 +2317,13 @@ static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t 
     toutW90Fp8V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
     return;
   }
+  constexpr bool TMA_OPT = (LF_TOUT8_TMA != 0);
   constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
-  constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
-  constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
   if (t2E8) {
+    constexpr int t2b = TMA_OPT ? 8192 : 16384;
+    constexpr int pping = (TMA_OPT && C <= 384) ? 2 : 1;
+    constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + t2b + pping * 16384;
+    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
     withLive(p.slabs < C / 64, [&](auto live) {
       constexpr bool LV = decltype(live)::value;
       static LF_TLS bool a = false;
@@ -2298,6 +2331,8 @@ static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t 
       toutW90Fp8K<C, true, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
     });
   } else {
+    constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
+    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
     withLive(p.slabs < C / 64, [&](auto live) {
       constexpr bool LV = decltype(live)::value;
       static LF_TLS bool a = false;

@@ -12,6 +12,9 @@
 #ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
 #define LF_TRI_KTAIL 1
 #endif
+#ifndef LF_TINW90_FAST // (tinw90Fp8K256PP: SMEM lnSc/lnOf cache, ping-pong sOa (1 barSync/store), L2::evict_first on pair/a/b/t2, L2::evict_last on mw)
+#define LF_TINW90_FAST 1
+#endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
 #if !defined(LF_TINW90_TU)
@@ -1633,7 +1636,35 @@ __device__ __forceinline__ void chunk16s8(float (&acc)[8], uint64_t da, uint64_t
 #ifndef LF_TINW8_STMATRIX
 #define LF_TINW8_STMATRIX 1
 #endif
-template <int C, bool T2_E8 = false>
+#if LF_TINW90_FAST
+__device__ __forceinline__ uint64_t tinEvictFirst() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+__device__ __forceinline__ uint64_t tinEvictLast() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+__device__ __forceinline__ uint4 tinLdg128First(const void* ptr) {
+  uint4 v; uint64_t pol = tinEvictFirst();
+  asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+  return v;
+}
+__device__ __forceinline__ void tinStg128First(void* ptr, uint4 v) {
+  uint64_t pol = tinEvictFirst();
+  asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;\n"
+               :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void tinStg64First(void* ptr, uint2 v) {
+  uint64_t pol = tinEvictFirst();
+  asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;\n"
+               :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void tinTma3Last(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(tr90::su(bar)), "r"(c0), "r"(c1), "r"(0), "l"(pol) : "memory");
+}
+#endif
+template <int C, bool T2_E8 = false, bool NO_TRAIL_SYNC = false, bool EVICT_ST = false>
 __device__ __forceinline__ void store8_256(const Params& p, const float* acc, float inv, float m0, float m1,
                                            long long row0, int t, int wg, uint16_t* sOa) {
   using namespace tr90;
@@ -1677,8 +1708,18 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
     };
     if (qq < p.cs) {
       const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
-      *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.a) + at) = unpack(vec[slot(w16, 2 * ch)]);
-      *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = unpack(vec[slot(w16, 2 * ch + 1)]);
+      const uint4 va = unpack(vec[slot(w16, 2 * ch)]);
+      const uint4 vb = unpack(vec[slot(w16, 2 * ch + 1)]);
+#if LF_TINW90_FAST
+      if constexpr (EVICT_ST) {
+        tinStg128First(reinterpret_cast<uint8_t*>(p.a) + at, va);
+        tinStg128First(reinterpret_cast<uint8_t*>(p.b) + at, vb);
+      } else
+#endif
+      {
+        *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.a) + at) = va;
+        *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = vb;
+      }
     }
 #else
     const int r0 = 16 * warp + g;
@@ -1707,7 +1748,7 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
       *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = make_uint4(pick(lo, 8), pick(hi, 8), pick(lo, 24), pick(hi, 24));
     }
 #endif
-    barSync(1 + wg);
+    if constexpr (!NO_TRAIL_SYNC) { barSync(1 + wg); }
   } else {
     // vectorGate=true weight order: each lane writes 8 consecutive halfs (uint4 STG.128) for both qa and qb!
     const int c0 = (t - NAB) * 128 + 8 * q4;
@@ -1730,8 +1771,18 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
                             | (e8x2(acc[16 * j + 6] * inv, acc[16 * j + 7] * inv) << 16);
           const uint32_t f1 = e8x2(acc[16 * j + 10] * inv, acc[16 * j + 11] * inv)
                             | (e8x2(acc[16 * j + 14] * inv, acc[16 * j + 15] * inv) << 16);
-          if (qa < p.pp) { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + ra * C + c0 + j * 32) = make_uint2(e0, e1); }
-          if (qb < p.pp) { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + rb * C + c0 + j * 32) = make_uint2(f0, f1); }
+          if (qa < p.pp) {
+#if LF_TINW90_FAST
+            if constexpr (EVICT_ST) { tinStg64First(reinterpret_cast<uint8_t*>(p.t2) + ra * C + c0 + j * 32, make_uint2(e0, e1)); } else
+#endif
+            { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + ra * C + c0 + j * 32) = make_uint2(e0, e1); }
+          }
+          if (qb < p.pp) {
+#if LF_TINW90_FAST
+            if constexpr (EVICT_ST) { tinStg64First(reinterpret_cast<uint8_t*>(p.t2) + rb * C + c0 + j * 32, make_uint2(f0, f1)); } else
+#endif
+            { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + rb * C + c0 + j * 32) = make_uint2(f0, f1); }
+          }
         } else {
           uint4 va, vb;
 #pragma unroll
@@ -1740,8 +1791,18 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
             reinterpret_cast<half2*>(&va)[i] = __floats2half2_rn(acc[u] * inv, acc[u+1] * inv);
             reinterpret_cast<half2*>(&vb)[i] = __floats2half2_rn(acc[u+2] * inv, acc[u+3] * inv);
           }
-          if (qa < p.pp) { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
-          if (qb < p.pp) { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
+          if (qa < p.pp) {
+#if LF_TINW90_FAST
+            if constexpr (EVICT_ST) { tinStg128First(p.t2 + ra * C + c0 + j * 32, va); } else
+#endif
+            { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
+          }
+          if (qb < p.pp) {
+#if LF_TINW90_FAST
+            if constexpr (EVICT_ST) { tinStg128First(p.t2 + rb * C + c0 + j * 32, vb); } else
+#endif
+            { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
+          }
         }
       }
     }
@@ -1753,9 +1814,10 @@ template <int C> struct Lay8_256 {
   static constexpr int KC = (C + 127) / 128, NAB = C / 32, NT = NAB + KC, N256 = (NT + 1) / 2;
   static constexpr int W_STG = 4, W_BYTES = 32768;
   static constexpr int A_WG = KC * 8192;
-  static constexpr int OUT_WG = 4096;   // 32 ch x 64 rows x 2 bytes (a+b e4m3)
+  static constexpr int OUT_WG = LF_TINW90_FAST ? 8192 : 4096;   // 2x 4 KB ping-pong (32 ch x 64 rows x 2 B)
   static constexpr int W_O = 0, A_O = W_STG * W_BYTES, OUT_O = A_O + 2 * A_WG, BAR_O = OUT_O + 2 * OUT_WG;
-  static constexpr int SMEM = BAR_O + 256 + 1024;
+  static constexpr int LN_O = BAR_O + 256;
+  static constexpr int SMEM = LN_O + (LF_TINW90_FAST ? 2 * C * 4 : 0) + 1024;
   static_assert(SMEM <= 232448, "tinw90Fp8K256 shared memory");
 };
 
@@ -1952,9 +2014,16 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
   uint64_t* wFull  = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
   uint64_t* wEmpty = wFull + W_STG;
   uint64_t* order  = wEmpty + W_STG;
+#if LF_TINW90_FAST
+  float* sLnSc = reinterpret_cast<float*>(smem + L::LN_O);
+  float* sLnOf = sLnSc + C;
+#endif
   const int tid = threadIdx.x, group = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int rowTiles128 = (p.rowTiles + 1) / 2;
   const int count = (rowTiles128 - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+#if LF_TINW90_FAST
+  for (int i = tid; i < C; i += 384) { sLnSc[i] = p.lnSc[i]; sLnOf[i] = p.lnOf[i]; }
+#endif
   if (tid == 0) {
     for (int s = 0; s < W_STG; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, 8); }
     barInit(order + 0, 1);
@@ -1966,6 +2035,9 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 0) {
       barArrive(order + 0);
+#if LF_TINW90_FAST
+      const uint64_t polLast = tinEvictLast();
+#endif
       int wIdx = 0;
       for (int it = 0; it < count; ++it) {
         for (int pp = 0; pp < NL; ++pp) {
@@ -1978,11 +2050,20 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
             const uint32_t dst = su(sW) + (uint32_t)(st * L::W_BYTES);
             if (oddLast) {
               barExpect(wFull + st, 16384u);
+#if LF_TINW90_FAST
+              tinTma3Last(dst, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256, polLast);
+#else
               tma3(dst, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256);
+#endif
             } else {
               barExpect(wFull + st, (uint32_t)L::W_BYTES);
+#if LF_TINW90_FAST
+              tinTma3Last(dst,          &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256, polLast);
+              tinTma3Last(dst + 16384u, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp + 1) * 128 : pt * 256 + 128, polLast);
+#else
               tma3(dst,          &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp) * 128 : pt * 256);
               tma3(dst + 16384u, &p.mw, wFull + st, ks * 128, PACK32 ? tile(2 * pp + 1) * 128 : pt * 256 + 128);
+#endif
             }
             ++wIdx;
           }
@@ -2025,7 +2106,11 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
       const __nv_bfloat16* rp = p.pair + src * C;
 #pragma unroll
       for (int sl = 0; sl < NSL64; ++sl)
+#if LF_TINW90_FAST
+        rawAll[r][sl] = okAll[r] ? tinLdg128First(rp + sl * 64 + (sub << 3)) : make_uint4(0u, 0u, 0u, 0u);
+#else
         rawAll[r][sl] = okAll[r] ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (sub << 3))) : make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 #pragma unroll
     for (int r4 = 0; r4 < 16; r4 += 4) {
@@ -2059,10 +2144,17 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
         uint32_t q0 = 0u, q1 = 0u;
         if (ok) {
           const int ch = sl * 64 + (sub << 3);
+#if LF_TINW90_FAST
+          const float4 g0 = *reinterpret_cast<const float4*>(sLnSc + ch);
+          const float4 g1 = *reinterpret_cast<const float4*>(sLnSc + ch + 4);
+          const float4 b0 = *reinterpret_cast<const float4*>(sLnOf + ch);
+          const float4 b1 = *reinterpret_cast<const float4*>(sLnOf + ch + 4);
+#else
           const float4 g0 = __ldg(reinterpret_cast<const float4*>(p.lnSc + ch));
           const float4 g1 = __ldg(reinterpret_cast<const float4*>(p.lnSc + ch + 4));
           const float4 b0 = __ldg(reinterpret_cast<const float4*>(p.lnOf + ch));
           const float4 b1 = __ldg(reinterpret_cast<const float4*>(p.lnOf + ch + 4));
+#endif
           auto q2 = [&](uint32_t bf, float ga, float gb, float ba, float bb) -> uint32_t {
             return e8x2(fmaf(fmaf(bflo(bf), rstd, nmr), ga, ba) * 16.f,
                         fmaf(fmaf(bfhi(bf), rstd, nmr), gb, bb) * 16.f);
@@ -2113,7 +2205,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
           if (wt == 0) barArrive(order + (1 - wg));
           ++ordStep;
           if (row0 < p.pp) {
-            store8_256<C, T2_E8>(p, acc64, inv, m0, m1, row0, PACK32 ? tile(2 * pp) : 2 * pt, wg, sOa);
+            store8_256<C, T2_E8, LF_TINW90_FAST != 0, LF_TINW90_FAST != 0>(p, acc64, inv, m0, m1, row0, PACK32 ? tile(2 * pp) : 2 * pt, wg, sOa);
           }
           continue;
         }
@@ -2146,8 +2238,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 
       if (row0 < p.pp) {
         const int t0 = PACK32 ? tile(2 * pp) : 2 * pt;
-        store8_256<C, T2_E8>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
-        store8_256<C, T2_E8>(p, acc + 64, inv, m0, m1, row0, PACK32 ? tile(2 * pp + 1) : t0 + 1, wg, sOa);
+        store8_256<C, T2_E8, LF_TINW90_FAST != 0, LF_TINW90_FAST != 0>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
+        store8_256<C, T2_E8, LF_TINW90_FAST != 0, LF_TINW90_FAST != 0>(p, acc + 64, inv, m0, m1, row0, PACK32 ? tile(2 * pp + 1) : t0 + 1, wg, LF_TINW90_FAST ? (sOa + 2048) : sOa);
       }
     }
   }

@@ -203,7 +203,22 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
 }  // namespace goutw90
 
 #if defined(LF_GOUTW90_TU)       // (goutw90_tu.cu alone: cf-af3's main unit and the training programs do not compile the kernel)
+#ifndef LF_GOUTW90_FAST
+#define LF_GOUTW90_FAST 1        // (goutw90K: overlap sP TMA load behind WGMMA, skip dead otail sl=1 TMA/epilogue, L2 hints on mx/mw)
+#endif
 namespace goutw90 {
+#if LF_GOUTW90_FAST && LF_GIN90
+__device__ __forceinline__ uint64_t gwEvictFirst() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+__device__ __forceinline__ uint64_t gwEvictLast() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+__device__ __forceinline__ void gwTmaLoad3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(tr90::su(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+#endif
 
 // The reduction as a compile-time chain: slab KS contributes four m64n128k16 products at the
 // gathered slab's 8,192-byte stride and the weight slab's 16,384. KS == 0 opens the accumulator
@@ -332,6 +347,9 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
   uint8_t* sP = st + L::XT;
   uint8_t* sWg = sW + ((WRES || L::WSHARE) ? 0 : wg * L::WONE);  // shared: one block for the CTA
   uint32_t phase = 0, wphase = 0;
+#if LF_GOUTW90_FAST
+  const uint64_t polFirst = gwEvictFirst(), polLast = gwEvictLast();
+#endif
 
   for (int k = 0; k < nLoop; ++k) {
     const bool live = !L::WSHARE || (first + k * stride) < p.tiles;
@@ -342,7 +360,11 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
       barExpect(full + wg, L::XT);
 #pragma unroll
       for (int ks = 0; ks < L::KSL; ++ks)
+#if LF_GOUTW90_FAST
+        gwTmaLoad3(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar * p.n + b0, 0, polFirst);
+#else
         tma3(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar * p.n + b0);
+#endif
     }
     if (live) { barWait(full + wg, phase & 1); ++phase; barSync(1 + wg); }
 
@@ -394,8 +416,13 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
             barExpect(wBar + sg, L::WSEG);
 #pragma unroll
             for (int ks = 0; ks < L::KSTG; ++ks)
+#if LF_GOUTW90_FAST
+              gwTmaLoad3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
+                         (sg * L::KSTG + ks) * L::KPS, nb * 128, 0, polLast);
+#else
               tma3(su(sW) + sg * L::WSEG + ks * WSLAB, &p.mw, wBar + sg,
                    (sg * L::KSTG + ks) * L::KPS, nb * 128);
+#endif
           }
         }
         // no `continue` for a dry warpgroup: it still waits on each slab's barrier below
@@ -409,16 +436,31 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         barWait(wBar + wg, wphase & 1); ++wphase;
         barSync(1 + wg);
       }
+      const bool otail = (L::CP > C) && nb == L::NBLK - 1;
       // this column block's pair rows, for the residual and the store
       if (live && issuer) {
+#if LF_GOUTW90_FAST
+        barExpect(full + wg, otail ? (L::PT / 2) : L::PT);
+        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                     :: "r"(su(sP)), "l"(&p.mp), "r"(su(full + wg)),
+                        "r"(nb * 128), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        if (!otail) {
+          asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                       :: "r"(su(sP) + 8192), "l"(&p.mp), "r"(su(full + wg)),
+                          "r"(nb * 128 + 64), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        }
+#else
         barExpect(full + wg, L::PT);
 #pragma unroll
         for (int sl = 0; sl < 2; ++sl)
           asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                        :: "r"(su(sP) + sl * 8192), "l"(&p.mp), "r"(su(full + wg)),
                           "r"(nb * 128 + 64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+#endif
       }
+#if !LF_GOUTW90_FAST
       if (live) { barWait(full + wg, phase & 1); ++phase; barSync(1 + wg); }
+#endif
 
       float acc[64];
       if constexpr (!L::WSHARE || KSP == 1) {
@@ -507,6 +549,9 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
 #undef GW_SEG
       }
       fenceF(acc);
+#if LF_GOUTW90_FAST
+      barWait(full + wg, phase & 1); ++phase; barSync(1 + wg);
+#endif
 
       const uint32_t rl = 16 * wiw + g;
       const float* ob = sOb + nb * 128;
@@ -516,9 +561,11 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
       // same zero from here. The column a lane reads is 8 * nbb + 2 * q, so nbb < 8 is exactly the
       // live half (max 63) and nbb >= 8 exactly the dead one (min 64): the test is on nbb alone,
       // uniform across the warp.
-      const bool otail = (L::CP > C) && nb == L::NBLK - 1;
 #pragma unroll
       for (int nbb = 0; nbb < 16; ++nbb) {
+#if LF_GOUTW90_FAST
+        if (otail && nbb >= 8) break;
+#endif
         const float2 b = (otail && nbb >= 8) ? make_float2(0.f, 0.f)
                                              : *reinterpret_cast<const float2*>(ob + 8 * nbb + 2 * q);
         uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nbb >> 3) * 8192 + swz(rl, (uint32_t)((nbb & 7) * 16)) + 4 * q);
@@ -541,6 +588,18 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
+#if LF_GOUTW90_FAST
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mp), "r"(su(sP)), "r"(nb * 128),
+                        "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        if (!otail) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mp), "r"(su(sP) + 8192), "r"(nb * 128 + 64),
+                          "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        }
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+#else
 #pragma unroll
         for (int sl = 0; sl < 2; ++sl)
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -548,6 +607,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
                           "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+#endif
       }
       barSync(1 + wg);
     }
