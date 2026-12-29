@@ -122,7 +122,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
 }
 
 #ifndef LF_FL16_SEER_MIN_N
-#define LF_FL16_SEER_MIN_N 900
+#define LF_FL16_SEER_MIN_N 961      // (OpenBind-0, H100: the trunk +1.5% at 900 tokens, -5% at 961, -4% at 1,000, -9% at 1,400)
 #endif
 #ifndef LF_FL16_SEER_K
 #define LF_FL16_SEER_K 6
