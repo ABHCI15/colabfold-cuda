@@ -35,6 +35,9 @@
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
+#if defined(_MSC_VER) && !defined(__CUDACC__)
+#include <intrin.h>
+#endif
 
 namespace b2contact {
 
@@ -153,6 +156,25 @@ inline std::vector<std::array<float, 3>> chainAtoms(const std::vector<Token>& T,
 
 namespace detail {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define B2C_UNLIKELY(x) __builtin_expect(!!(x), 0)
+static inline int b2cCtz32(unsigned x) noexcept { return __builtin_ctz(x); }
+#elif defined(_MSC_VER)
+#define B2C_UNLIKELY(x) (x)
+static inline int b2cCtz32(unsigned x) noexcept {
+  unsigned long idx = 0;
+  _BitScanForward(&idx, x);
+  return (int)idx;
+}
+#else
+#define B2C_UNLIKELY(x) (x)
+static inline int b2cCtz32(unsigned x) noexcept {
+  int n = 0;
+  while ((x & 1u) == 0u) { x >>= 1; ++n; }
+  return n;
+}
+#endif
+
 // IEEE-754 hardware sqrt for s >= 0 (or +Inf / NaN), bypassing -fmath-errno's branch in g++ -O3.
 static inline double sqrtNonNeg64(double s) noexcept {
 #if defined(__SSE2__) && !defined(__CUDACC__)
@@ -244,10 +266,11 @@ static inline int boxClassify32(float alx, float aly, float alz, float ahx, floa
 
 static inline bool atomWithin32Exact(float ax, float ay, float az, float bx, float by, float bz, const CutEnv& E) noexcept {
   const float d0 = ax - bx, d1 = ay - by, d2 = az - bz;
-  const float s = ((d0 * d0) + (d1 * d1)) + (d2 * d2);
+  const float aa = d0 * d0, bb = d1 * d1, cc = d2 * d2;
+  const float s = (aa + bb) + cc;
   if (s > E.c2Hi32) return false;
   if (s < E.c2Lo32) return true;
-  return (double)std::sqrt(s) < E.cutoff;
+  return (double)dist32({ax, ay, az}, {bx, by, bz}) < E.cutoff;
 }
 
 // SIMD + flat padded-SoA exact atom-pair check for float32 distance < cutoff (all atoms finite, non-empty).
@@ -280,10 +303,10 @@ static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* 
         const __m512 dz = _mm512_sub_ps(vz, _mm512_loadu_ps(pbz + j));
         const __m512 s = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
         __mmask16 cand = _mm512_cmp_ps_mask(s, vHi16, _CMP_LE_OQ);
-        if (__builtin_expect(cand != 0, 0)) {
+        if (B2C_UNLIKELY(cand != 0)) {
           if (_mm512_cmp_ps_mask(s, vLo16, _CMP_LT_OQ) != 0) return true;
           while (cand) {
-            const int lane = __builtin_ctz((unsigned)cand);
+            const int lane = b2cCtz32((unsigned)cand);
             cand &= (cand - 1);
             if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
           }
@@ -295,12 +318,16 @@ static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* 
       const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
       const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
       const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+#if defined(__FMA__)
       const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+#else
+      const __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+#endif
       int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
-      if (__builtin_expect(cand != 0, 0)) {
+      if (B2C_UNLIKELY(cand != 0)) {
         if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
         while (cand) {
-          const int lane = __builtin_ctz((unsigned)cand);
+          const int lane = b2cCtz32((unsigned)cand);
           cand &= (cand - 1);
           if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
         }
@@ -322,10 +349,10 @@ static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* 
       const __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
 #endif
       int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
-      if (__builtin_expect(cand != 0, 0)) {
+      if (B2C_UNLIKELY(cand != 0)) {
         if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
         while (cand) {
-          const int lane = __builtin_ctz((unsigned)cand);
+          const int lane = b2cCtz32((unsigned)cand);
           cand &= (cand - 1);
           if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
         }
@@ -349,7 +376,7 @@ static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* 
       const float32x4_t s1 = vfmaq_f32(vfmaq_f32(vmulq_f32(dx1, dx1), dy1, dy1), dz1, dz1);
       sMin = vminq_f32(sMin, vminq_f32(s0, s1));
     }
-    if (__builtin_expect(vmaxvq_u32(vcleq_f32(sMin, vHi)) != 0u, 0)) {
+    if (B2C_UNLIKELY(vmaxvq_u32(vcleq_f32(sMin, vHi)) != 0u)) {
       if (vmaxvq_u32(vcltq_f32(sMin, vLo)) != 0u) return true;
       for (int j = 0; j < lenB; ++j) {
         if (atomWithin32Exact(xi, yi, zi, pbx[j], pby[j], pbz[j], E)) return true;
@@ -406,10 +433,10 @@ static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* 
         const __m512 dz = _mm512_sub_ps(vz, _mm512_loadu_ps(pbz + j));
         const __m512 s = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
         __mmask16 cand = _mm512_cmp_ps_mask(s, vHi16, _CMP_LE_OQ);
-        if (__builtin_expect(cand != 0, 0)) {
+        if (B2C_UNLIKELY(cand != 0)) {
           if (_mm512_cmp_ps_mask(s, vLo16, _CMP_LT_OQ) != 0) return true;
           while (cand) {
-            const int lane = __builtin_ctz((unsigned)cand);
+            const int lane = b2cCtz32((unsigned)cand);
             cand &= (cand - 1);
             if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
                                   (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
@@ -422,12 +449,16 @@ static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* 
       const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
       const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
       const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+#if defined(__FMA__)
       const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+#else
+      const __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+#endif
       int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
-      if (__builtin_expect(cand != 0, 0)) {
+      if (B2C_UNLIKELY(cand != 0)) {
         if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
         while (cand) {
-          const int lane = __builtin_ctz((unsigned)cand);
+          const int lane = b2cCtz32((unsigned)cand);
           cand &= (cand - 1);
           if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
                                 (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
@@ -450,10 +481,10 @@ static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* 
       const __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
 #endif
       int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
-      if (__builtin_expect(cand != 0, 0)) {
+      if (B2C_UNLIKELY(cand != 0)) {
         if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
         while (cand) {
-          const int lane = __builtin_ctz((unsigned)cand);
+          const int lane = b2cCtz32((unsigned)cand);
           cand &= (cand - 1);
           if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
                                 (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
@@ -478,7 +509,7 @@ static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* 
       const float32x4_t s1 = vfmaq_f32(vfmaq_f32(vmulq_f32(dx1, dx1), dy1, dy1), dz1, dz1);
       sMin = vminq_f32(sMin, vminq_f32(s0, s1));
     }
-    if (__builtin_expect(vmaxvq_u32(vcleq_f32(sMin, vHi)) != 0u, 0)) {
+    if (B2C_UNLIKELY(vmaxvq_u32(vcleq_f32(sMin, vHi)) != 0u)) {
       if (vmaxvq_u32(vcltq_f32(sMin, vLo)) != 0u) return true;
       for (int j = 0; j < lenB; ++j) {
         if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
@@ -564,7 +595,7 @@ static inline bool sweepSoaBoxes(const BoxF32& A, const SoaBoxes& B, size_t beg,
       const __mmask16 inM = nearM & _mm512_cmp_ps_mask(sRep, vLo, _CMP_LT_OQ);
       unsigned uNear = (unsigned)nearM;
       while (uNear) {
-        const int lane = __builtin_ctz(uNear);
+        const int lane = b2cCtz32(uNear);
         uNear &= (uNear - 1u);
         if (inM & (1u << lane)) {
           if (!onInside(j + (size_t)lane)) return false;
@@ -606,7 +637,7 @@ static inline bool sweepSoaBoxes(const BoxF32& A, const SoaBoxes& B, size_t beg,
       const int inM = nearM & _mm256_movemask_ps(_mm256_cmp_ps(sRep, vLo, _CMP_LT_OQ));
       unsigned uNear = (unsigned)nearM;
       while (uNear) {
-        const int lane = __builtin_ctz(uNear);
+        const int lane = b2cCtz32(uNear);
         uNear &= (uNear - 1u);
         if (inM & (1u << lane)) {
           if (!onInside(j + (size_t)lane)) return false;
@@ -692,7 +723,7 @@ struct TokenVoxelGrid {
     return (ux << 42) | (uy << 21) | uz;
   }
 
-  void build(const SoaBoxes& src, const std::vector<BoxF64>& boxes64, double cutoff) {
+  void build(const SoaBoxes& src, const std::vector<BoxF64>& boxes64, double cutoff, bool isFp32 = false) {
     valid = false;
     const size_t M = src.size();
     // For M <= 512, direct L1-resident SIMD SoA AABB sweep is faster than probing 27 hash cells.
@@ -709,7 +740,9 @@ struct TokenVoxelGrid {
       if (b.rad > mr) mr = b.rad;
     }
     maxR = mr;
-    const double H = (cutoff + 2.0 * mr) * (1.0 + 1e-9) + 1e-6;
+    // Pocket queries compare FP32 dist32 (< 5 * 2^-24 relative rounding), so inflate cells accordingly.
+    const double relPad = isFp32 ? 1e-5 : 1e-9;
+    const double H = (cutoff + 2.0 * mr) * (1.0 + relPad) + 1e-6;
     if (!(H > 1e-6) || !std::isfinite(H)) return;
     double maxSpan = 0.0;
     for (int k = 0; k < 3; ++k) {
@@ -1094,7 +1127,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
       std::vector<std::array<float, 3>> bxFallback;
       if (!bxEmpty && !bxFinite) bxFallback = chainAtoms(T, pocketAsym);
 
-      if (bxFinite) pGrid.build(A.chainSoa[(size_t)bci], A.tokBox64, cutoff);
+      if (bxFinite) pGrid.build(A.chainSoa[(size_t)bci], A.tokBox64, cutoff, true);
 
       std::vector<int> pocketIdx;
       pocketIdx.reserve((size_t)n);
