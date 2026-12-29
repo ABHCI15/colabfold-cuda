@@ -39,9 +39,18 @@ def chains(pdb):
     return {k: "".join(v) for k, v in out.items()}
 
 
+_GPU_TOKEN = re.compile(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?")
+
+
 def gpu_count():
     v = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if v is not None: return len([x for x in v.split(",") if x.strip()])
+    if v is not None:
+        n = 0
+        for raw in v.split(","):
+            if not _GPU_TOKEN.fullmatch(raw.strip()):
+                break
+            n += 1
+        return n
     r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
 
