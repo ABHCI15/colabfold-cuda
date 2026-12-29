@@ -24,7 +24,7 @@
 #define LF_GINW90_W40K 1
 #endif
 #ifndef LF_GINW90_W40K_ROW
-#define LF_GINW90_W40K_ROW 0
+#define LF_GINW90_W40K_ROW 1
 #endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"

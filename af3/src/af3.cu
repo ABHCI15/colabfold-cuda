@@ -4,12 +4,12 @@
 #define LF_PV_PHASE_TRACE 0
 #endif
 #ifndef LF_PV_STAGE_RETRY
-#define LF_PV_STAGE_RETRY 0
+#define LF_PV_STAGE_RETRY 1
 #endif
 // Keep the original stage-retry mode available. Set to 0 to check only
 // after a sampler batch, preserving overlap between confidence samples.
 #ifndef LF_PV_CONF_RETRY
-#define LF_PV_CONF_RETRY 1
+#define LF_PV_CONF_RETRY 0
 #endif
 // AlphaFold 3 in CUDA - the driver.
 //
@@ -816,7 +816,7 @@ static int foldMain(int argc, char** argv) {
 #define LF_FL_SEER8_MODELS 7
 #endif
 #ifndef LF_FL_SEER16_MODELS
-#define LF_FL_SEER16_MODELS 1
+#define LF_FL_SEER16_MODELS 7
 #endif
   int seerWideHeads = 0, seerWideMsaHeads = 0;
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
