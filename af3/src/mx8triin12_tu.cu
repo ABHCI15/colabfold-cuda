@@ -3,6 +3,9 @@
 // defined(__CUDA_ARCH_FEAT_SM121_ALL) so multi-arch builds (sm_75..121a) compile clean with zero warnings and zero spills.
 #include "mx8triin12.h"
 #if LF_MXFP8_TRIIN_SM12
+#ifndef LF_MX8TI12_WIDE320_NOSPILL
+#define LF_MX8TI12_WIDE320_NOSPILL 1
+#endif
 #include <cmath>
 #include <cstring>
 #include "pair16.h"
@@ -1062,17 +1065,58 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
   if (__any_sync(~0u, badProl) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncthreads();
 
+#if LF_MX8TI12_WIDE320_NOSPILL
+  constexpr bool PACK_SA = (C == 320 && TR);
+  uint32_t sA[PACK_SA ? 1 : NK64][PACK_SA ? 1 : MT];
+  uint32_t sAPack[PACK_SA ? ((NK64 * MT + 1) / 2) : 1];
+  const int rA0 = wm * WM + g + ((lane & 1) << 3);
+  if constexpr (PACK_SA) {
+#pragma unroll
+    for (int i = 0; i < (NK64 * MT + 1) / 2; ++i) {
+      const int i0 = 2 * i, i1 = i0 + 1;
+      const uint32_t lo = (uint32_t)sSfX[(i0 / MT) * BM + rA0 + (i0 % MT) * 16];
+      const uint32_t hi = (i1 < NK64 * MT) ? (uint32_t)sSfX[(i1 / MT) * BM + rA0 + (i1 % MT) * 16] : 0u;
+      sAPack[i] = lo | (hi << 16);
+    }
+  } else {
+#pragma unroll
+    for (int kb = 0; kb < NK64; ++kb)
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) sA[kb][mt] = (uint32_t)sSfX[kb * BM + rA0 + mt * 16];
+  }
+#else
   uint32_t sA[NK64][MT];
   const int rA0 = wm * WM + g + ((lane & 1) << 3);
 #pragma unroll
   for (int kb = 0; kb < NK64; ++kb)
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) sA[kb][mt] = (uint32_t)sSfX[kb * BM + rA0 + mt * 16];
+#endif
   fence_async_smem();
   __syncthreads();
 
   if (tid == 0 && (ST - 1) < gSteps) issueTK(ST - 1, 0, ST - 1);
 
+#if LF_MX8TI12_WIDE320_NOSPILL
+  float msk[PACK_SA ? 1 : MT][PACK_SA ? 1 : 2];
+  auto loadMaskRow = [&](size_t q) -> float {
+    if (liveAbTile > 0 && q < pp) {
+      const unsigned u = (unsigned)q, iq = u / (unsigned)np, jq = u - iq * (unsigned)np;
+      const unsigned ii = TR ? jq : iq, jj = TR ? iq : jq;
+      if (ii < (unsigned)n && jj < (unsigned)n) return mask ? __ldg(mask + (size_t)ii * n + jj) : 1.f;
+    }
+    return 0.f;
+  };
+  if constexpr (!PACK_SA) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        msk[mt][h] = loadMaskRow(row0 + (size_t)(wm * WM + mt * 16 + g + h * 8));
+      }
+    }
+  }
+#else
   float msk[MT][2];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt)
@@ -1089,6 +1133,7 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
       }
       msk[mt][h] = mv;
     }
+#endif
 
   auto offA = [&](int kb, int mt, int kk) -> uint32_t {
     const int row = wm * WM + mt * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
@@ -1152,8 +1197,20 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
           if (mt + 1 < MT) ldsm4(aReg[nxt], sXbase + offA(kb, mt + 1, kk));
 #pragma unroll
           for (int nt = 0; nt < NT; ++nt) {
+#if LF_MX8TI12_WIDE320_NOSPILL
+            uint32_t sfA_cur;
+            if constexpr (PACK_SA) {
+              const int sIdx = kb * MT + mt;
+              sfA_cur = (sIdx & 1) ? (sAPack[sIdx >> 1] >> 16) : (sAPack[sIdx >> 1] & 0xFFFFu);
+            } else {
+              sfA_cur = sA[kb][mt];
+            }
+            if (kk == 0) mx8<0>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sfA_cur, sB[nt]);
+            else         mx8<1>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sfA_cur, sB[nt]);
+#else
             if (kk == 0) mx8<0>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sB[nt]);
             else         mx8<1>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sB[nt]);
+#endif
           }
         }
       }
@@ -1172,7 +1229,13 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
         const size_t qBaseMt = row0 + (size_t)(wm * WM + mt * 16);
         const size_t q0 = qBaseMt + (size_t)g;
         const bool live0 = (q0 < pp), live1 = (q0 + 8 < pp);
+#if LF_MX8TI12_WIDE320_NOSPILL
+        float m0, m1;
+        if constexpr (PACK_SA) { m0 = loadMaskRow(q0); m1 = loadMaskRow(q0 + 8); }
+        else { m0 = msk[mt][0]; m1 = msk[mt][1]; }
+#else
         const float m0 = msk[mt][0], m1 = msk[mt][1];
+#endif
         const float *p0 = af[mt][0], *g0 = af[mt][2], *p1 = af[mt][1], *g1 = af[mt][3];
         const float va00 = p0[0] * sigmH(g0[0]) * m0, vb00 = p0[1] * sigmH(g0[1]) * m0;
         const float va01 = p0[2] * sigmH(g0[2]) * m1, vb01 = p0[3] * sigmH(g0[3]) * m1;
@@ -1200,6 +1263,17 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
           const unsigned u = (unsigned)q, iq = u / (unsigned)np;
           return (size_t)(u - iq * (unsigned)np) * (unsigned)np + iq;
         };
+#if LF_MX8TI12_WIDE320_NOSPILL
+        unsigned trIq = 0u, trJq = 0u;
+        if constexpr (PACK_SA) {
+          const size_t qStart = row0 + (size_t)(wm * WM + g);
+          if (qStart < pp) {
+            const unsigned u0 = (unsigned)qStart;
+            trIq = u0 / (unsigned)np;
+            trJq = u0 - trIq * (unsigned)np;
+          }
+        }
+#endif
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
           const size_t qBaseMt = row0 + (size_t)(wm * WM + mt * 16);
@@ -1219,9 +1293,21 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
             }
             turn(hw);
             if (liveRow) {
+#if LF_MX8TI12_WIDE320_NOSPILL
+              const size_t dstRow = PACK_SA ? ((size_t)trJq * (unsigned)np + trIq) : t2Row(qRow);
+              stCsU4(reinterpret_cast<uint4*>(t2 + dstRow * (size_t)C + cDst),
+                     make_uint4(hw[0], hw[1], hw[2], hw[3]));
+#else
               stCsU4(reinterpret_cast<uint4*>(t2 + t2Row(qRow) * (size_t)C + cDst),
                      make_uint4(hw[0], hw[1], hw[2], hw[3]));
+#endif
             }
+#if LF_MX8TI12_WIDE320_NOSPILL
+            if constexpr (PACK_SA) {
+              trJq += 8u;
+              while (trJq >= (unsigned)np) { trJq -= (unsigned)np; ++trIq; }
+            }
+#endif
           }
         }
       }
