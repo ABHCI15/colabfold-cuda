@@ -25,7 +25,10 @@
 #include <vector>
 #if defined(__AVX2__) && !defined(__CUDACC__)
 #include <immintrin.h>
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
 
@@ -152,6 +155,28 @@ static inline uint64_t hashVoxel(int64_t x, int64_t y, int64_t z) noexcept {
   return h;
 }
 
+#if defined(__AVX2__) && !defined(__CUDACC__)
+static inline int ctz32(uint32_t m) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanForward(&idx, m);
+  return (int)idx;
+#else
+  return __builtin_ctz(m);
+#endif
+}
+
+static inline int bsr32(uint32_t m) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanReverse(&idx, m);
+  return (int)idx;
+#else
+  return 31 - __builtin_clz(m);
+#endif
+}
+#endif
+
 static inline uint32_t floatBitsNonNeg(float x) noexcept {
   if (x == 0.0f) return 0u;
   uint32_t u;
@@ -198,7 +223,7 @@ static inline int sweepRefCell(float bx, float by, float bz, int chB,
       const int sureM = _mm256_movemask_ps(_mm256_cmp_ps(d2, vLo, _CMP_LT_OQ)) & nearM;
       uint32_t m = (uint32_t)nearM;
       while (m) {
-        const int lane = 31 - __builtin_clz(m);
+        const int lane = bsr32(m);
         m &= ~(1u << lane);
         const int idx = p + lane;
         if ((((uint32_t)sureM >> lane) & 1u) || exactHitCoords(bx, by, bz, rx[idx], ry[idx], rz[idx])) {
@@ -210,7 +235,7 @@ static inline int sweepRefCell(float bx, float by, float bz, int chB,
       }
     }
   }
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
   if (p - cs0 >= 4) {
     const float32x4_t vbx = vdupq_n_f32(bx), vby = vdupq_n_f32(by), vbz = vdupq_n_f32(bz);
     const int32x4_t vch = vdupq_n_s32(chB);
@@ -742,9 +767,8 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     const int nRef = (int)S.refRes.size();
     if (nRef > 0 && multiResolvedChains) {
       if (coordsGridSafe) {
-        // Exact 3D spatial voxel grid (CELL = 16.0, INV_CELL = 0.0625 = 2^-4 > 15.0 A so binary FP floor never misses a < 15 A pair).
+        // Exact 3D spatial voxel grid (CELL = 16.0, INV_CELL_D = 0.0625 = 2^-4 > 15.0 A so binary FP floor never misses a < 15 A pair).
         constexpr double INV_CELL_D = 0.0625;
-        constexpr float INV_CELL_F = 0.0625f;
         const int64_t bx0 = (int64_t)std::floor((double)refMinX * INV_CELL_D) - 1;
         const int64_t bx1 = (int64_t)std::floor((double)refMaxX * INV_CELL_D) + 1;
         const int64_t by0 = (int64_t)std::floor((double)refMinY * INV_CELL_D) - 1;
@@ -761,12 +785,6 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
           // Reverse dense L1-resident grid on refRes only + chain-aware cell pruning + stride-16 dynamic swap-delete + SoA SIMD.
           const int nx = (int)nx64, ny = (int)ny64, nz = (int)nz64;
           const int G = nx * ny * nz, sy = nz, sx = ny * nz;
-          const bool fastOrigin = (std::fabs(refMinX) < 1e6f) && (std::fabs(refMaxX) < 1e6f) &&
-                                  (std::fabs(refMinY) < 1e6f) && (std::fabs(refMaxY) < 1e6f) &&
-                                  (std::fabs(refMinZ) < 1e6f) && (std::fabs(refMaxZ) < 1e6f);
-          const float ox = fastOrigin ? (float)((double)bx0 * 16.0) : 0.f;
-          const float oy = fastOrigin ? (float)((double)by0 * 16.0) : 0.f;
-          const float oz = fastOrigin ? (float)((double)bz0 * 16.0) : 0.f;
           const int dGid[27] = {
               0,
               -1, 1, -sy, sy, -sx, sx,
@@ -804,16 +822,9 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
 
           for (int i = 0; i < nRef; ++i) {
             const int tRef = refResP[i];
-            int gx, gy, gz;
-            if (fastOrigin) {
-              gx = (int)((tp[tRef].c[0] - ox) * INV_CELL_F);
-              gy = (int)((tp[tRef].c[1] - oy) * INV_CELL_F);
-              gz = (int)((tp[tRef].c[2] - oz) * INV_CELL_F);
-            } else {
-              gx = (int)((int64_t)std::floor((double)tp[tRef].c[0] * INV_CELL_D) - bx0);
-              gy = (int)((int64_t)std::floor((double)tp[tRef].c[1] * INV_CELL_D) - by0);
-              gz = (int)((int64_t)std::floor((double)tp[tRef].c[2] * INV_CELL_D) - bz0);
-            }
+            const int gx = (int)((int64_t)std::floor((double)tp[tRef].c[0] * INV_CELL_D) - bx0);
+            const int gy = (int)((int64_t)std::floor((double)tp[tRef].c[1] * INV_CELL_D) - by0);
+            const int gz = (int)((int64_t)std::floor((double)tp[tRef].c[2] * INV_CELL_D) - bz0);
             const int gid = gx * sx + gy * sy + gz;
             rgP[i] = gid;
             const int ch = tp[tRef].chain;
@@ -873,20 +884,13 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
             if (!tp[b].resolved) return;
             const float bx = tp[b].c[0], by = tp[b].c[1], bz = tp[b].c[2];
             if (bx < fMinX || bx > fMaxX || by < fMinY || by > fMaxY || bz < fMinZ || bz > fMaxZ) return;
-            int gx, gy, gz;
-            if (fastOrigin) {
-              gx = (int)((bx - ox) * INV_CELL_F);
-              gy = (int)((by - oy) * INV_CELL_F);
-              gz = (int)((bz - oz) * INV_CELL_F);
-            } else {
-              const int64_t cx = (int64_t)std::floor((double)bx * INV_CELL_D);
-              const int64_t cy = (int64_t)std::floor((double)by * INV_CELL_D);
-              const int64_t cz = (int64_t)std::floor((double)bz * INV_CELL_D);
-              if (cx < bx0 || cx > bx1 || cy < by0 || cy > by1 || cz < bz0 || cz > bz1) return;
-              gx = (int)(cx - bx0);
-              gy = (int)(cy - by0);
-              gz = (int)(cz - bz0);
-            }
+            const int64_t cx = (int64_t)std::floor((double)bx * INV_CELL_D);
+            const int64_t cy = (int64_t)std::floor((double)by * INV_CELL_D);
+            const int64_t cz = (int64_t)std::floor((double)bz * INV_CELL_D);
+            if (cx < bx0 || cx > bx1 || cy < by0 || cy > by1 || cz < bz0 || cz > bz1) return;
+            const int gx = (int)(cx - bx0);
+            const int gy = (int)(cy - by0);
+            const int gz = (int)(cz - bz0);
             const int gid = gx * sx + gy * sy + gz;
             const uint8_t st = actStP[gid];
             const int chB = tp[b].chain;
@@ -1149,13 +1153,13 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
                                           _mm256_mul_ps(dz, dz));
           uint32_t m = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(d2, vLim, _CMP_LE_OQ));
           while (m) {
-            const int lane = __builtin_ctz(m);
+            const int lane = detail::ctz32(m);
             pushCand(b + lane);
             m &= m - 1;
           }
         }
       }
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
       {
         const float32x4_t vax = vdupq_n_f32(axf), vay = vdupq_n_f32(ayf), vaz = vdupq_n_f32(azf);
         const float32x4_t vLim = vdupq_n_f32(pivotHiSq);
@@ -1231,7 +1235,7 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
         }
       }
     }
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
     {
       const float32x4_t vax = vdupq_n_f32(axf), vay = vdupq_n_f32(ayf), vaz = vdupq_n_f32(azf);
       const float32x4_t vScale = vdupq_n_f32(1e-3f);
