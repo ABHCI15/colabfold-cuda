@@ -827,7 +827,7 @@ struct Segment { const float* data; size_t bytes; float* device; std::map<std::s
                  long id = ++SEGMENTS_MADE;           // (never given twice: a file's place in Model::segs is, to the next input's)
                  int fd = -1;
                  size_t deviceBytes = 0; std::vector<Run> runs;
-                 bool bundle = false; std::string dir; std::vector<std::string> files; std::vector<BRec> recs;
+                 bool bundle = false; bool compacted = false; std::string dir; std::vector<std::string> files; std::vector<BRec> recs;
                  std::map<int, std::vector<float>> hostCopies;     // a bundle tensor the host read, decoded
                  std::vector<BRec> srcRecs; size_t scratchElems = 0; std::vector<GPart> parts;   // (gathered tensors)
                  // RESIDENT int8 (loadBundle's residentPrefix): tensors kept on the device as their codes and scales,
@@ -1697,6 +1697,7 @@ struct Model {
     size_t freed = s.deviceBytes - at * 4;
     s.device = fresh; s.deviceBytes = at * 4;
     for (Entry* e : dropped) e->devOffset = DROPPED;
+    if (!dropped.empty()) s.compacted = true;
     return freed;
   }
   // a file's bytes onto the device: from the mapping through small pinned buffers, three threads
@@ -3368,6 +3369,7 @@ inline half* buildConcatHalf(const std::string& key) {
   return WH[key] = d;
 }
 inline LF_TLS std::set<std::string> WH_MIRROR;     // the f16 views into a file's mirror (freed with it)
+inline LF_TLS std::set<std::string> WH_PERM;       // permanent pre-folded f16 weights kept across foldsAlone (freed on unload)
 // a file's f16 copy, made once per GROUP - the first f16 read of any of its weights converts every
 // float tensor of that group in ONE launch (it was ~800 allocations and conversions, one a weight, in
 // the first fold); each tensor starts on 16 bytes, as its own allocation did, for the vector loads.
@@ -3375,6 +3377,9 @@ inline LF_TLS std::set<std::string> WH_MIRROR;     // the f16 views into a file'
 // bundle (f/) and ESM-C (c/), which reads only its f32 copy - mirroring it too was 1.2 GB never read
 inline std::string halfGroup(const std::string& k) { size_t at = k.find('/'); return at == std::string::npos ? "" : k.substr(0, at); }
 inline LF_TLS std::map<std::string, half*> WH_AT;
+inline bool weightOnDevice(const std::string& name, const Entry& e) {
+  return e.kind == 't' && (e.devOffset != Model::DROPPED || WH_AT.count(name) > 0);
+}
 __global__ void __launch_bounds__(256, 8)
 convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_t* __restrict__ from,
               const size_t* __restrict__ to, const size_t* __restrict__ len) {
@@ -3394,7 +3399,7 @@ convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_
   size_t base = n4 << 2;
   if (tid < (n & 3)) h[base + tid] = __float2half(__ldg(f + base + tid));
 }
-inline const half* segmentHalf(const std::string& k) {
+inline const half* segmentHalf(const std::string& k, const std::function<bool(const std::string&)>& skip = nullptr) {
   const Entry& e0 = M.at(k);
   Segment& s = M.segs[e0.seg];
   std::string group = halfGroup(k);
@@ -3404,7 +3409,8 @@ inline const half* segmentHalf(const std::string& k) {
     constexpr size_t CONV_CHUNK = 65536;
     std::vector<size_t> from, to, len, nameTo; std::vector<std::string> names; size_t total = 0;
     for (auto& [name, e] : M.index) {
-      if (e.seg != e0.seg || e.kind != 't' || halfGroup(name) != group) continue;
+      if (e.seg != e0.seg || e.kind != 't' || e.devOffset == Model::DROPPED || halfGroup(name) != group) continue;
+      if (skip && skip(name)) continue;
       names.push_back(name); nameTo.push_back(total);
       for (size_t off = 0; off < e.length; off += CONV_CHUNK) {
         from.push_back(e.devOffset + off);
@@ -3436,10 +3442,10 @@ inline const half* segmentHalf(const std::string& k) {
   if (it == WH_AT.end()) { fprintf(stderr, "%s is not a float tensor of its file\n", k.c_str()); lfExit(1); }
   return it->second;
 }
-inline void warmSegmentHalf(int seg) {
+inline void warmSegmentHalf(int seg, const std::function<bool(const std::string&)>& skip = nullptr) {
   for (auto& [name, e] : M.index)
-    if (e.seg == seg && e.kind == 't' && halfGroup(name).empty()) {
-      segmentHalf(name);
+    if (e.seg == seg && e.kind == 't' && e.devOffset != Model::DROPPED && halfGroup(name).empty() && !(skip && skip(name))) {
+      segmentHalf(name, skip);
       return;
     }
 }
@@ -3526,23 +3532,46 @@ inline const half* Wh(const std::string& k) {
   return WH[k] = h;
 }
 // a file's device copy without the entries `drop` names (they must have their f16 mirror already):
-// every cached f32 pointer into it forgotten
+// every cached f32 pointer into it and any address-keyed pack derived from it forgotten
 inline size_t compactWeights(int seg, const std::function<bool(const std::string&)>& drop) {
+  CK(lfDeviceSynchronize());
+  for (auto& f : FORGET_HOOKS) f();
   size_t freed = M.compact(seg, drop);
   for (auto it = WF.begin(); it != WF.end();) {
     if (M.has(it->first) && M.at(it->first).seg == seg) it = WF.erase(it); else ++it;
   }
   return freed;
 }
-inline void forgetDerivedWeights() {
+inline void forgetDerivedWeights(bool keepCompactedMirrors = false) {
   ++MEM_GEN;
   CK(lfDeviceSynchronize());
   for (auto& f : FORGET_HOOKS) f();     // (first: a hook that owns a weight it named takes the name along, and it is not freed again below)
   for (const auto& k : WF_VIEW) { WF.erase(k); WLEN.erase(k); }
   WF_VIEW.clear();
-  for (auto& [k, h] : WH) if (!WH_MIRROR.count(k)) { if (WH_POOL.erase(h)) CK(cudaFreeAsync(h, STREAM)); else CK(lfFree(h)); }
-  WH.clear(); WH_MIRROR.clear(); WH_AT.clear(); WH_POOL.clear();
-  for (auto& s : M.segs) { for (auto& [g, h] : s.halfMirrors) CK(lfFree(h)); s.halfMirrors.clear(); }
+  for (auto it = WH.begin(); it != WH.end();) {
+    if (keepCompactedMirrors && WH_PERM.count(it->first)) { ++it; continue; }
+    if (!WH_MIRROR.count(it->first)) {
+      if (WH_POOL.erase(it->second)) CK(cudaFreeAsync(it->second, STREAM));
+      else CK(lfFree(it->second));
+    }
+    it = WH.erase(it);
+  }
+  WH_MIRROR.clear();
+  if (!keepCompactedMirrors) {
+    WH_PERM.clear();
+    WH_AT.clear(); WH_POOL.clear();
+    for (auto& s : M.segs) { for (auto& [g, h] : s.halfMirrors) CK(lfFree(h)); s.halfMirrors.clear(); }
+  } else {
+    for (auto it = WH_AT.begin(); it != WH_AT.end();) {
+      if (M.has(it->first) && M.segs[M.at(it->first).seg].compacted) ++it;
+      else it = WH_AT.erase(it);
+    }
+    for (auto& s : M.segs) {
+      if (s.compacted) continue;
+      for (auto& [g, h] : s.halfMirrors) CK(lfFree(h));
+      s.halfMirrors.clear();
+    }
+  }
   for (auto it = WF.begin(); it != WF.end();) {
     if (M.has(it->first) && it->second == M.dev(it->first)) { ++it; continue; }
     if (CONCAT_POOL.erase(it->second)) CK(cudaFreeAsync(it->second, STREAM));

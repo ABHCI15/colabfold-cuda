@@ -101,7 +101,7 @@ inline void prepareModel() {
   std::vector<Target> targets;
   const std::string suffix = ".pairBiasProjection";
   for (const auto& [name, e] : M.index) {
-    if (e.kind != 't' || e.devOffset == Model::DROPPED) continue;
+    if (!weightOnDevice(name, e)) continue;
     if (name.size() <= suffix.size() ||
         name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
       continue;

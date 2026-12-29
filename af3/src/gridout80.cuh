@@ -746,7 +746,7 @@ inline bool admitGridOut() {
     const Segment& s = M.segs[e.seg];
     const auto& hm = s.halfMirrors;
     auto mit = hm.find(halfGroup(k));
-    if (mit == hm.end() || mit->second == nullptr) return false;
+    if (mit == hm.end() || mit->second == nullptr || !WH_AT.count(k)) return false;
     auto wfit = WF.find(k);
     if (wfit != WF.end()) {
       if (!s.device || e.devOffset == Model::DROPPED || wfit->second != s.device + e.devOffset)
@@ -777,7 +777,7 @@ inline bool admitGridOut() {
 
   for (const auto& kv : M.index) {
     const std::string& woutName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED) continue;
+    if (!weightOnDevice(woutName, kv.second)) continue;
     const bool m1 = woutName.size() > kSuf1.size() &&
                     woutName.compare(woutName.size() - kSuf1.size(), kSuf1.size(), kSuf1) == 0;
     const bool m2 = !m1 && woutName.size() > kSuf2.size() &&

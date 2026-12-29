@@ -919,7 +919,7 @@ inline void prepareModel() {
   static const std::string kSuffix = ".pairBiasProjection";
   for (const auto& kv : M.index) {
     const std::string& wbName = kv.first;
-    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED || wbName.size() <= kSuffix.size()) continue;
+    if (!weightOnDevice(wbName, kv.second) || wbName.size() <= kSuffix.size()) continue;
     if (wbName.compare(wbName.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
     const std::string pre = wbName.substr(0, wbName.size() - kSuffix.size());
     if (msaFree && pre.compare(0, 16, "trunk.msaBlocks.") == 0) continue;

@@ -1352,14 +1352,12 @@ inline void coldWide8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, i
   static_assert(8 * 384 + 16 + 2 * chunk <= 16384);  // bytes per hidden column
   static_assert((sizeof(float2) + 2 * 320) * chunk <= 16384 * 320);  // stats and optional aligned copy
   const size_t n = (size_t)C * I;
-  auto* raw = reinterpret_cast<half*>(gated8);
   auto* w2 = reinterpret_cast<B16*>(gated8);
   auto* wt = w2 + 2 * n;
   auto* cs = reinterpret_cast<float*>(wt + 2 * n);
   auto* gated = reinterpret_cast<B16*>(cs + 4 * I);
   auto* stats = reinterpret_cast<float2*>(x8);
-  toHalfK<<<blocks(2 * n), 256, 0, STREAM>>>(W(pre + ".transition1"), raw, 2 * n);
-  foldK<<<blocks(2 * I), 256, 0, STREAM>>>(raw, gamma, beta, C, I, wt, cs, cs + 2 * I);
+  foldK<<<blocks(2 * I), 256, 0, STREAM>>>(Wh(pre + ".transition1"), gamma, beta, C, I, wt, cs, cs + 2 * I);
   toBf16WK<<<blocks(n), 256, 0, STREAM>>>(W(pre + ".transition2"), w2, n);
   const float one = 1.f;
   for (size_t off = 0; off < rows; off += chunk) {
