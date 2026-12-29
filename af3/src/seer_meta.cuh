@@ -25,6 +25,19 @@
 #define LF_FL8_SEER_4K_K 6
 #endif
 #define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+// The same choice of key tiles for the wide gated models (8-bit, packed keys, any number of heads). 1: Mol-1, 2: OpenDDE.
+#ifndef LF_FL8_SEER_WIDE
+#define LF_FL8_SEER_WIDE 0
+#endif
+#ifndef LF_FL8_SEER_WIDE_MIN_N
+#define LF_FL8_SEER_WIDE_MIN_N 900
+#endif
+#ifndef LF_FL8_SEER_WIDE_K
+#define LF_FL8_SEER_WIDE_K 6
+#endif
+#if LF_FL8_SEER_WIDE && !LF_FL8_SP_SEER_4K
+#error "LF_FL8_SEER_WIDE needs LF_FL8_SP_SEER_4K (the 64-bit tile masks)"
+#endif
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -274,6 +287,13 @@ inline MetaBuf16& metaDev16() {
   static LF_TLS MetaBuf16 m{};
   return m;
 }
+#if LF_FL8_SEER_WIDE
+// One allocation a job, before its first pass: the bias maxima of the tiles, then the masks [ceil(n/4)][heads][64].
+struct MetaWide { float* bMax = nullptr; uint32_t* sp = nullptr; int n = 0, heads = 0; };
+inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
+void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
+                          uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
                                int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {
   auto& m = metaDev16();

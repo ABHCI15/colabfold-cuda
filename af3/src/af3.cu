@@ -802,6 +802,7 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_FL_SEER16_MODELS
 #define LF_FL_SEER16_MODELS 1
 #endif
+  int seerWideHeads = 0;   // (LF_FL8_SEER_WIDE: the heads of its model's pair attention)
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #endif
   {
@@ -820,6 +821,9 @@ static int foldMain(int argc, char** argv) {
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
+#if LF_FL8_SEER_WIDE
+    seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 : ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 : 0;
+#endif
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
@@ -1563,10 +1567,18 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
+#if LF_FL8_SEER_WIDE
+    const bool seer8WideJob = seerWideHeads > 0 && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
+        flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        fl90::prepareSeerWide(t.n, seerWideHeads);
+#else
+    constexpr bool seer8WideJob = false;
+#endif
     // Keep the previous selector outside the new policy. On allocation
     // refusal stay dense instead of trying the old fatal allocation.
     const bool seer8BoxJob = seer8Base && seer8Box && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
-    const bool seer8Job = seer8MeanJob || seer8BoxJob;
+    const bool seer8Job = seer8MeanJob || seer8BoxJob || seer8WideJob;
     if (seer8BoxJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
@@ -1583,7 +1595,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob;
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {

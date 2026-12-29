@@ -71,7 +71,30 @@ inline bool prepareSeer16(int n) {
   m = {q, q + elems, b, reinterpret_cast<uint32_t*>(b + scores)};
   return true;
 }
+#if LF_FL8_SEER_WIDE
+inline bool prepareSeerWide(int n, int heads) {
+  auto& m = seer::metaWide();
+  if (capturingNow() || m.sp || n < 1 || n > seer::MAX_N16 || heads < 1 || heads > seer::MAX_H) return false;
+  const size_t scores = (size_t)heads * seer::MAX_TILES16 * seer::MAX_TILES16 * sizeof(float);
+  const size_t bytes = scores + 64 + (size_t)((n + 3) / 4) * heads * seer::MAX_TILES16 * sizeof(uint64_t);
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  m = {b, reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores), n, heads};
+  return true;
+}
+inline void releaseSeerWide() {
+  auto& m = seer::metaWide();
+  if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; m = {}; }
+}
+#endif
 inline void releaseSeer16() {
+#if LF_FL8_SEER_WIDE
+  releaseSeerWide();
+#endif
   auto& m = seer::metaDev16();
   if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
 }
@@ -3076,6 +3099,19 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         //  keep this path active when LF_FL_SP_SEER=1 too since p.spPrebuilt stays false and #886 writes buf[0]=1)
         p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                    r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
+#endif
+#if LF_FL8_SEER_WIDE && defined(LF_AF3_MAIN_TU)
+        // (a job of the wide selector: its own masks, or this launch stays dense)
+        if (auto& wide = seer::metaWide(); wide.sp) {
+          p.spBuf = nullptr;
+          if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f && r == (size_t)n &&
+              n == wide.n && heads == wide.heads && qt1 >= 4 && qt1 <= seer::MAX_TILES16) {
+            seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
+                                       seer::FL16_CHAIN_FLOOR_MASK, wide.bMax, wide.sp, STREAM);
+            p.spBuf = wide.sp;
+            p.spPrebuilt = true;
+          }
+        }
 #endif
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, PV8_E5_MODEL);
         continue;

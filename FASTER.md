@@ -1241,6 +1241,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #431, #436, #438 | an0308x (#431, #436), NAEV95 (#438) | input preparation, all cards | Faster writers with the same bytes. Authors: AlphaFold 3 families 1.6 to 1.9 times, AlphaFold 2 1.1 to 1.6 times, RFdiffusion's batch checks 3.9 to 4.7 times. |
 | colabfold-cpp #432 to #435, #437, #445 | CubeJerry (#432, #435, #437), andorfc (MAIZE; #433, #434), kierandidi (#445) | input preparation | Linked ligands, aromatic rings in a user's own components for Boltz-2, empty JSON fields, `.` gaps in Stockholm files, skippable zstd frames, atom numbers past 99,999 in CONECT lines, and number flags out of range are handled. |
 | colabfold-cpp #448 | rdk; review CubeJerry | `--confidence=summary` | A number past the double range in the full confidence file is refused, as in the other modes. |
+| `LF_FL8_SEER_WIDE`, off until timed and scored | sacdallago (#1190's selector), GENIE (the gated kernel's sparse form) | Mol-1 (1), OpenDDE (2) on Hopper, `--fp8 --approx=2`, `LF_FL8_SEER_WIDE_MIN_N` tokens and up | Six of the 64-token key tiles for each head, chosen afresh in every block, for any number of heads. The selector reads the packed queries and keys itself. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
