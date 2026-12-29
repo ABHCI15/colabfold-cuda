@@ -381,11 +381,14 @@ swaFwdTiledK(const float* __restrict__ qkvg, const int* __restrict__ valid, int 
         for (int d = 0; d < 32; ++d) dot += Qs[iq][d] * Ks[lane][d];
         s = dot * scale;
       }
-      float tileMx = s;
-      for (int off = 16; off; off >>= 1) tileMx = fmaxf(tileMx, __shfl_xor_sync(~0u, tileMx, off));
-      if (tileMx > -INFINITY) {
-        float mNew = fmaxf(mx[m], tileMx);
-        float alpha = mx[m] > -INFINITY ? __expf(mx[m] - mNew) : 0.f;
+      const bool hasWin = __any_sync(~0u, inWin);
+      const bool hasNaN = __any_sync(~0u, inWin && isnan(s));
+      if (hasWin) {
+        float tileMx = s;
+        for (int off = 16; off; off >>= 1) tileMx = fmaxf(tileMx, __shfl_xor_sync(~0u, tileMx, off));
+        if (hasNaN) tileMx = NAN;
+        float mNew = (hasNaN || isnan(mx[m])) ? NAN : fmaxf(mx[m], tileMx);
+        float alpha = (hasNaN || isnan(mx[m])) ? NAN : (mx[m] > -INFINITY ? __expf(mx[m] - mNew) : 0.f);
         float p = inWin ? __expf(s - mNew) : 0.f;
         float pSum = p;
         for (int off = 16; off; off >>= 1) pSum += __shfl_xor_sync(~0u, pSum, off);
@@ -395,7 +398,10 @@ swaFwdTiledK(const float* __restrict__ qkvg, const int* __restrict__ valid, int 
         Ps[iq][lane] = p;
         __syncwarp();
 #pragma unroll
-        for (int j = 0; j < 32; ++j) o[m] += Ps[iq][j] * Vs[j][lane];
+        for (int j = 0; j < 32; ++j) {
+          const float pj = Ps[iq][j];
+          if (pj != 0.f) o[m] += pj * Vs[j][lane];
+        }
         __syncwarp();
       }
     }
@@ -467,7 +473,10 @@ swaBwdQTiledK(const float* __restrict__ qkvg, const float* __restrict__ ctx, con
       dSs[iq][lane] = ds;
       __syncwarp();
 #pragma unroll
-      for (int j = 0; j < 32; ++j) dq[m] += dSs[iq][j] * Ks[j][lane];
+      for (int j = 0; j < 32; ++j) {
+        const float dsj = dSs[iq][j];
+        if (dsj != 0.f) dq[m] += dsj * Ks[j][lane];
+      }
       __syncwarp();
     }
   }
@@ -536,8 +545,10 @@ swaBwdKVTiledK(const float* __restrict__ qkvg, const float* __restrict__ dctx, c
       __syncwarp();
 #pragma unroll
       for (int j = 0; j < 32; ++j) {
-        dk[m] += dSs[ik][j] * Qs[j][lane];
-        dv[m] += Ps[ik][j] * dOs[j][lane];
+        const float dsj = dSs[ik][j];
+        if (dsj != 0.f) dk[m] += dsj * Qs[j][lane];
+        const float pj = Ps[ik][j];
+        if (pj != 0.f) dv[m] += pj * dOs[j][lane];
       }
       __syncwarp();
     }
@@ -740,10 +751,14 @@ struct SwaRun {
 #endif
 };
 inline void swaStackForward(SwaStack& st, const AtomLayout& L, const real* c0, const real* x, real* out, SwaRun& r) {
-  const size_t AC = (size_t)L.A * st.C;
+  r.acts.clear();
 #ifndef GRAD_F64
   r.bfSaves.clear();
-  if (BF16 && st.C % HD == 0 && st.hidden % 8 == 0) {
+#endif
+  if (L.A <= 0 || st.C <= 0) return;
+  const size_t AC = (size_t)L.A * st.C;
+#ifndef GRAD_F64
+  if (BF16 && st.C > 0 && st.C % HD == 0 && st.hidden > 0 && st.hidden % 8 == 0) {
     r.acts.assign(st.blocks.size() + 1, nullptr);
     for (auto& p : r.acts) p = ARENA.get(AC);
     GK(cudaMemcpyAsync(r.acts[0], x, AC * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
@@ -768,6 +783,7 @@ inline void swaStackForward(SwaStack& st, const AtomLayout& L, const real* c0, c
 }
 // dout -> dx (written), dc0 (added)
 inline void swaStackBackward(SwaStack& st, const AtomLayout& L, const real* c0, const SwaRun& r, const real* dout, real* dx, real* dc0) {
+  if (L.A <= 0 || st.C <= 0) return;
   Scratch scratch;
   const size_t AC = (size_t)L.A * st.C;
   real* d = cloneR(dout, AC);

@@ -832,11 +832,14 @@ struct Ef2Save {
 
 #ifndef GRAD_F64
 inline bool ef2CanBf16(const Ef2Denoiser& m) {
-  return BF16 && m.Cz % 32 == 0 && m.Ct % 32 == 0 && m.Ca % 32 == 0 && m.Hd % 8 == 0 && m.H > 0 && m.H % 2 == 0 &&
-         (m.Ct % m.H == 0) && m.zT[0].Hd % 8 == 0 && m.zT[1].Hd % 8 == 0 && m.sT[0].Hd % 8 == 0 && m.sT[1].Hd % 8 == 0;
+  return BF16 && m.Cz > 0 && m.Cz % 32 == 0 && m.Ct > 0 && m.Ct % 32 == 0 && m.Ca > 0 && m.Ca % 32 == 0 &&
+         m.Hd > 0 && m.Hd % 8 == 0 && m.H > 0 && m.H % 2 == 0 && (m.Ct % m.H == 0) &&
+         m.zT[0].Hd > 0 && m.zT[0].Hd % 8 == 0 && m.zT[1].Hd > 0 && m.zT[1].Hd % 8 == 0 &&
+         m.sT[0].Hd > 0 && m.sT[0].Hd % 8 == 0 && m.sT[1].Hd > 0 && m.sT[1].Hd % 8 == 0;
 }
 inline Ef2Save ef2ForwardBf(Ef2Denoiser& m, const Ef2Batch& b, const float* zTrunk, const float* sInputs, const float* x,
                             float t, float* out) {
+  if (b.T <= 0 || b.L.A <= 0) return Ef2Save{};
   Ef2Save s{};
   s.bfMode = true;
   const int T = b.T, A = b.L.A, Cz = m.Cz, Ct = m.Ct, Ca = m.Ca, nb = (int)m.blocks.size();
@@ -940,6 +943,7 @@ inline Ef2Save ef2ForwardBf(Ef2Denoiser& m, const Ef2Batch& b, const float* zTru
 }
 inline void ef2BackwardBf(Ef2Denoiser& m, const Ef2Batch& b, const Ef2Save& s, const float* dout,
                           float* dzTrunk, float* dsInputs, float* dx) {
+  if (b.T <= 0 || b.L.A <= 0) return;
   Scratch scratch;
   const int T = b.T, A = b.L.A, Cz = m.Cz, Ct = m.Ct, Ca = m.Ca, nb = (int)m.blocks.size();
   const size_t P = (size_t)T * T, TC = (size_t)T * Ct, AC = (size_t)A * Ca;
@@ -1052,6 +1056,7 @@ inline void ef2BackwardBf(Ef2Denoiser& m, const Ef2Batch& b, const Ef2Save& s, c
 #endif
 
 inline Ef2Save ef2Forward(Ef2Denoiser& m, const Ef2Batch& b, const real* zTrunk, const real* sInputs, const real* x, real t, real* out) {
+  if (b.T <= 0 || b.L.A <= 0) return Ef2Save{};
 #ifndef GRAD_F64
   if (ef2CanBf16(m)) return ef2ForwardBf(m, b, zTrunk, sInputs, x, t, out);
 #endif
@@ -1120,6 +1125,7 @@ inline Ef2Save ef2Forward(Ef2Denoiser& m, const Ef2Batch& b, const real* zTrunk,
 // dout [A, 3] -> every parameter; dzTrunk, dsInputs, dx (added; any may be null)
 inline void ef2Backward(Ef2Denoiser& m, const Ef2Batch& b, const Ef2Save& s, const real* zTrunk, const real* sInputs,
                         const real* dout, real* dzTrunk, real* dsInputs, real* dx) {
+  if (b.T <= 0 || b.L.A <= 0) return;
 #ifndef GRAD_F64
   if (s.bfMode) { ef2BackwardBf(m, b, s, dout, dzTrunk, dsInputs, dx); return; }
 #endif
