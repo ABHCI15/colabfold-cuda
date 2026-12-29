@@ -3924,6 +3924,15 @@ inline bool projectColumn90(const std::string& block, const goutw90::Params& gp,
   // must agree on flat 64-row tiles, including for n % 64 != 0.
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {(uint64_t)C, rows, 1},
                       {(uint64_t)C * 2, rows * C * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_GINW90_COL_WRES
+  if (C == 320) {
+    p.colWres = ginw90::getColWres320(weight);
+    if (p.colWres) {
+      p.rowX64 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1},
+                            {(uint64_t)C, rows * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    }
+  }
+#endif
   const unsigned grid = (unsigned)std::min<size_t>(sms, (rows + 127) / 128);
   ginw90::launchE4_ColumnTU(C, grid, p, STREAM);
   // Use transition()'s chunk boundaries and scaling, including the remainder.

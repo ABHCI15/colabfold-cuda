@@ -26,6 +26,9 @@
 #ifndef LF_GINW90_W40K_ROW
 #define LF_GINW90_W40K_ROW 1
 #endif
+#ifndef LF_GINW90_COL_WRES
+#define LF_GINW90_COL_WRES 0
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -129,6 +132,10 @@ struct Params {
   unsigned long long* vcnt = nullptr;   // VERIFY arm only (LF_GIN_VERIFY)
 #if LF_GINW90_W40K
   const uint8_t* w40k = nullptr;
+#endif
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+  CUtensorMap rowX64;
+  const uint8_t* colWres = nullptr;
 #endif
 };
 
@@ -2053,6 +2060,31 @@ __global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __rest
   }
 }
 #endif
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+// Pre-swizzle [320][320] column-out E4M3 weight into 100 KiB contiguous resident SMEM layout:
+// b=0 (n=0..127): 40 KiB (2x16K SW128 + 8K SW64)
+// b=1 (n=128..255): 40 KiB (2x16K SW128 + 8K SW64)
+// b=2 (n=256..319): 20 KiB (2x8K SW128 + 4K SW64)
+__global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __restrict__ wOut) {
+  constexpr int C = 320, TOT = C * C;
+  for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < TOT; idx += (int)(gridDim.x * blockDim.x)) {
+    const int n = idx / C, k = idx - n * C;
+    const int b = n >> 7, r = n & 127, kc = k >> 7;
+    const bool tailB = (b == 2);
+    const uint32_t bBase = (uint32_t)(b * 40960);
+    const uint32_t slab128 = tailB ? 8192u : 16384u;
+    uint32_t off;
+    if (kc < 2) {
+      const uint32_t kl = (uint32_t)(k & 127);
+      off = (uint32_t)kc * slab128 + (uint32_t)r * 128u + ((kl & ~15u) ^ (((uint32_t)r & 7u) << 4)) + (kl & 15u);
+    } else {
+      const uint32_t kl = (uint32_t)(k & 63);
+      off = 2u * slab128 + (uint32_t)r * 64u + ((kl & ~15u) ^ ((((uint32_t)r >> 1) & 3u) << 4)) + (kl & 15u);
+    }
+    wOut[bBase + off] = w8[idx];
+  }
+}
+#endif
 
 #if defined(LF_GINW90_TU)
 #define GW90_API
@@ -2078,6 +2110,11 @@ GW90_API void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, 
   const size_t eQ = (size_t)NQ * C;
   packSwz40KK<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, stream>>>(w8, w40k, C, NQ);
   packSwz40KBiasK<<<std::min<unsigned>(64u, (unsigned)((16 * C + 255) / 256)), 256, 0, stream>>>(w8 + eQ, w40k + eQ, C);
+}
+#endif
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+GW90_API void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t stream) {
+  packSwzColWres320K<<<256u, 256, 0, stream>>>(w8, wOut);
 }
 #endif
 
@@ -2185,6 +2222,9 @@ void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, i
 #if LF_GINW90_W40K
 void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, cudaStream_t stream);
 #endif
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t stream);
+#endif
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
@@ -2201,6 +2241,20 @@ void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream
 #endif
 
 #if !defined(LF_GINW90_TU)
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+inline const uint8_t* getColWres320(const uint8_t* w8) {
+  static std::map<const uint8_t*, uint8_t*> cache;
+  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hook;
+  auto it = cache.find(w8);
+  if (it != cache.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  uint8_t* dst = wpool<uint8_t>(320u * 320u);
+  launchPackColWres320TU(w8, dst, STREAM);
+  cache.emplace(w8, dst);
+  return dst;
+}
+#endif
 
 #if !defined(LF_GINW3)
 #define LF_GINW3 1                       // (ginw90many.cuh; 0: ginw90K256 at every size)

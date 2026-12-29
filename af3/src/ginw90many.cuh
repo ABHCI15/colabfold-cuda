@@ -86,6 +86,56 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
   mma128s8<0, 0, 1>(acc, alo, ahi, blo, bhi);
   mma128s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
 }
+#if LF_GINW90_COL_WRES && LF_GOUTW_LN90
+GW90_DEVI void wgmma_wait2() { asm volatile("wgmma.wait_group.sync.aligned 2;\n" ::: "memory"); }
+template <int OA, int OB, int SD = 1>
+GW90_DEVI void mma64s8(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %37;\n"
+      "mov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, da, db, 0, 1, 1;\n}\n"
+      : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),
+        "=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]),
+        "=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]),
+        "=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31])
+      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %37;\n"
+      "mov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, da, db, 1, 1, 1;\n}\n"
+      : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+        "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+        "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+        "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4));
+  }
+}
+GW90_DEVI void chunk64s8z(float (&acc)[32], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma64s8<0, 0, 0>(acc, alo, ahi, blo, bhi);
+  mma64s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
+}
+GW90_DEVI void chunk64s8(float (&acc)[32], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma64s8<0, 0, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
+}
+GW90_DEVI void chunk64s8Half(float (&acc)[32], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma64s8<0, 0, 1>(acc, alo, ahi, blo, bhi);
+  mma64s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
+}
+#endif
 #endif
 
 #if LF_GINW90_W40K
@@ -965,7 +1015,234 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
 #endif
 
 #if LF_GOUTW_LN90
+#if LF_GINW90_COL_WRES
+// Resident 100 KiB Wout + compact 40 KiB sX + 80 KiB sRes for C=320 column-out + residual + LayerNorm.
+// 2 independent consumer WGs (256 threads, 0 producer WG, 0 loop weight loads, 0 __syncthreads() in loop),
+// sRes TMA load overlapped behind all 3 WGMMAs (acc0[64], acc1[64], acc2[32] m64n64k32), exact lnPairE4K order.
+struct LayColWres320 {
+  static constexpr int C = 320, NW = 2, NTH = 256, NSL64 = 5;
+  static constexpr int W_BYTES = C * C;              // 102,400 B (100 KiB, 1024B-aligned)
+  static constexpr int X_WG    = 20480;              // 2x8K SW128 + 4K SW64 (1024B-aligned)
+  static constexpr int RES_WG  = NSL64 * 8192;       // 40,960 B (40 KiB, 1024B-aligned)
+  static constexpr int X_O     = W_BYTES;            // 102,400
+  static constexpr int RES_O   = X_O + NW * X_WG;    // 143,360
+  static constexpr int GAM_O   = RES_O + NW * RES_WG;// 225,280
+  static constexpr int BET_O   = GAM_O + C * 4;      // 226,560
+  static constexpr int BAR_O   = BET_O + C * 4;      // 227,840
+  static constexpr int SMEM    = BAR_O + 64;         // 227,904 <= 232,448
+  static_assert((W_BYTES % 1024) == 0 && (X_WG % 1024) == 0 && (RES_WG % 1024) == 0 && SMEM <= 232448, "LayColWres320");
+};
+
+__global__ void __launch_bounds__(LayColWres320::NTH, 1) ginw90ColWres320K(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  using L = LayColWres320;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* const sW     = smem;
+  uint8_t* const sX0    = smem + L::X_O;
+  uint8_t* const sRes0  = smem + L::RES_O;
+  float* const sGamma   = reinterpret_cast<float*>(smem + L::GAM_O);
+  float* const sBeta    = reinterpret_cast<float*>(smem + L::BET_O);
+  uint64_t* const bars  = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
+  uint64_t* const bW    = bars;          // [1]
+  uint64_t* const bX    = bars + 1;      // [2]
+  uint64_t* const bRes  = bars + 3;      // [2]
+
+  const int tid = threadIdx.x, cw = tid >> 7, wt = tid & 127, wiw = wt >> 5, lane = wt & 31;
+  const int g = lane >> 2, q = lane & 3, y = 16 * wiw + g;
+  const int bar = 1 + cw;
+  const bool elect = (wiw == 0 && lane == 0);
+
+  for (int ch = tid; ch < L::C; ch += L::NTH) {
+    sGamma[ch] = p.gamma[ch];
+    sBeta[ch]  = p.beta[ch];
+  }
+  if (tid == 0) {
+    mbar_init(bW, 1);
+    for (int i = 0; i < L::NW; ++i) { mbar_init(bX + i, 1); mbar_init(bRes + i, 1); }
+    fence_barrier_init();
+    prefetch_map(&p.tm_o);
+    prefetch_map(&p.rowX);
+    prefetch_map(&p.rowX64);
+    uint64_t polLast;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polLast));
+    mbar_expect(bW, (uint32_t)L::W_BYTES);
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+                 :: "r"(smem_u32(sW)), "l"(p.colWres), "r"((uint32_t)L::W_BYTES), "r"(smem_u32(bW)), "l"(polLast) : "memory");
+  }
+  __syncthreads();
+  mbar_wait(bW, 0);
+
+  const int t64 = (int)((p.rows + 63) / 64), tiles = (t64 + L::NW - 1) / L::NW;
+  const int nIter = tiles > (int)blockIdx.x ? (tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
+  uint8_t* const mySX   = sX0 + cw * L::X_WG;
+  uint8_t* const mySRes = sRes0 + cw * L::RES_WG;
+  const uint32_t sW_u   = smem_u32(sW);
+  const uint32_t sX_u   = smem_u32(mySX);
+  const float alpha     = p.rowAlpha;
+
+  uint64_t polFirst;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polFirst));
+  auto tmaLoadEvict = [&](void* dst, const CUtensorMap* tm, uint64_t* m, int c0, int c1) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+                 :: "r"(smem_u32(dst)), "l"(tm), "r"(smem_u32(m)), "r"(c0), "r"(c1), "r"(0), "l"(polFirst) : "memory");
+  };
+
+  float2 gain[L::NSL64], offset[L::NSL64];
+#pragma unroll
+  for (int sl = 0; sl < L::NSL64; ++sl) {
+    const int ch = 64 * sl + 2 * lane;
+    gain[sl]   = *reinterpret_cast<const float2*>(sGamma + ch);
+    offset[sl] = *reinterpret_cast<const float2*>(sBeta + ch);
+  }
+
+  for (int t = 0; t < nIter; ++t) {
+    const size_t wg0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * (64 * L::NW) + (size_t)(64 * cw);
+    if (wg0 >= p.rows) break;
+    if (t > 0) {
+      if (elect) tma_wait_all();
+      named_bar_sync(bar, 128);
+    }
+    if (elect) {
+      mbar_expect(bX + cw, (uint32_t)L::X_WG);
+      tmaLoadEvict(mySX,         &p.rowX,   bX + cw, 0,   (int)wg0);
+      tmaLoadEvict(mySX + 8192,  &p.rowX,   bX + cw, 128, (int)wg0);
+      tmaLoadEvict(mySX + 16384, &p.rowX64, bX + cw, 256, (int)wg0);
+      mbar_expect(bRes + cw, (uint32_t)L::RES_WG);
+#pragma unroll
+      for (int sl = 0; sl < L::NSL64; ++sl) {
+        tmaLoadEvict(mySRes + sl * 8192, &p.tm_o, bRes + cw, sl * 64, (int)wg0);
+      }
+    }
+    mbar_wait(bX + cw, t & 1);
+
+    float acc0[64], acc1[64], acc2[32];
+    const uint64_t da0 = smem_desc128(sX_u);
+    const uint64_t da1 = smem_desc128(sX_u + 8192u);
+    const uint64_t da2 = smem_desc64(sX_u + 16384u);
+    wgmma_fence();
+    // b = 0 (cols 0..127)
+    chunk128s8z(acc0,    da0, smem_desc128(sW_u));
+    chunk128s8<0>(acc0,  da1, smem_desc128(sW_u + 16384u));
+    chunk128s8Half(acc0, da2, smem_desc64(sW_u + 32768u));
+    wgmma_commit();
+    // b = 1 (cols 128..255)
+    chunk128s8z(acc1,    da0, smem_desc128(sW_u + 40960u));
+    chunk128s8<0>(acc1,  da1, smem_desc128(sW_u + 40960u + 16384u));
+    chunk128s8Half(acc1, da2, smem_desc64(sW_u + 40960u + 32768u));
+    wgmma_commit();
+    // b = 2 (cols 256..319, m64n64k32)
+    chunk64s8z(acc2,    da0, smem_desc128(sW_u + 81920u));
+    chunk64s8(acc2,     da1, smem_desc128(sW_u + 81920u + 8192u));
+    chunk64s8Half(acc2, da2, smem_desc64(sW_u + 81920u + 16384u));
+    wgmma_commit();
+
+    mbar_wait(bRes + cw, t & 1);
+
+    auto addBlk128 = [&](int b, float (&acc)[64]) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        auto* lo = reinterpret_cast<uint32_t*>(mySRes + (2 * b + (j >> 3)) * 8192 + swz128(y, (j & 7) * 16) + 4 * q);
+        auto* hi = lo + 8 * 128 / 4;
+        const uint32_t o0 = *lo, o1 = *hi;
+        uint32_t out0, out1;
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out0) : "f"(bfhi(o0) + (acc[4 * j + 1] * alpha + 0.f)), "f"(bflo(o0) + (acc[4 * j] * alpha + 0.f)));
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out1) : "f"(bfhi(o1) + (acc[4 * j + 3] * alpha + 0.f)), "f"(bflo(o1) + (acc[4 * j + 2] * alpha + 0.f)));
+        *lo = out0;
+        *hi = out1;
+      }
+    };
+    wgmma_wait2();
+    fence_regs(acc0);
+    addBlk128(0, acc0);
+
+    wgmma_wait1();
+    fence_regs(acc1);
+    addBlk128(1, acc1);
+
+    wgmma_wait0();
+    fence_regs(acc2);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      auto* lo = reinterpret_cast<uint32_t*>(mySRes + 4 * 8192 + swz128(y, j * 16) + 4 * q);
+      auto* hi = lo + 8 * 128 / 4;
+      const uint32_t o0 = *lo, o1 = *hi;
+      uint32_t out0, out1;
+      asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out0) : "f"(bfhi(o0) + (acc2[4 * j + 1] * alpha + 0.f)), "f"(bflo(o0) + (acc2[4 * j] * alpha + 0.f)));
+      asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out1) : "f"(bfhi(o1) + (acc2[4 * j + 3] * alpha + 0.f)), "f"(bflo(o1) + (acc2[4 * j + 2] * alpha + 0.f)));
+      *lo = out0;
+      *hi = out1;
+    }
+
+    fence_proxy_async();
+    named_bar_sync(bar, 128);
+    if (elect) {
+#pragma unroll
+      for (int sl = 0; sl < L::NSL64; ++sl) {
+        tma_store_3d(&p.tm_o, mySRes + sl * 8192, sl * 64, (int)wg0, 0);
+      }
+      tma_commit();
+    }
+
+    // Exact lnPairE4K warp-per-row LayerNorm (bit-identical reduction order), writing compact SW128+SW64 sX.
+#pragma unroll 2
+    for (int row = wiw; row < 64; row += 4) {
+      float v[2 * L::NSL64], s = 0.f, ss = 0.f;
+#pragma unroll
+      for (int sl = 0; sl < L::NSL64; ++sl) {
+        const auto raw = *reinterpret_cast<const uint32_t*>(mySRes + sl * 8192 + swz128(row, 4 * lane));
+        v[2 * sl] = bflo(raw); v[2 * sl + 1] = bfhi(raw);
+      }
+#pragma unroll
+      for (int e = 0; e < 2 * L::NSL64; ++e) s += v[e];
+#pragma unroll
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      const float mean = s * (1.f / L::C);
+#pragma unroll
+      for (int e = 0; e < 2 * L::NSL64; ++e) { const float d = v[e] - mean; ss = fmaf(d, d, ss); }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+      const float r = rsqrtf(ss * (1.f / L::C) + 1e-5f), nmr = -mean * r;
+#pragma unroll
+      for (int sl = 0; sl < 4; ++sl) {
+        const uint16_t val = (uint16_t)cvt_e4x2(
+            fmaf(fmaf(v[2 * sl], r, nmr), gain[sl].x, offset[sl].x) * 16.f,
+            fmaf(fmaf(v[2 * sl + 1], r, nmr), gain[sl].y, offset[sl].y) * 16.f);
+        const uint32_t col = (sl & 1) * 64 + lane * 2;
+        *reinterpret_cast<uint16_t*>(mySX + (sl >> 1) * 8192 + swz128(row, col)) = val;
+      }
+      {
+        const uint16_t val = (uint16_t)cvt_e4x2(
+            fmaf(fmaf(v[8], r, nmr), gain[4].x, offset[4].x) * 16.f,
+            fmaf(fmaf(v[9], r, nmr), gain[4].y, offset[4].y) * 16.f);
+        *reinterpret_cast<uint16_t*>(mySX + 16384 + swz64(row, lane * 2)) = val;
+      }
+    }
+    fence_proxy_async();
+    named_bar_sync(bar, 128);
+    if (elect) {
+      tma_store_3d(&p.rowX,   mySX,         0,   (int)wg0, 0);
+      tma_store_3d(&p.rowX,   mySX + 8192,  128, (int)wg0, 0);
+      tma_store_3d(&p.rowX64, mySX + 16384, 256, (int)wg0, 0);
+      tma_commit();
+    }
+  }
+  if (elect) tma_wait_all();
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+#endif
+
 void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream) {
+#if LF_GINW90_COL_WRES
+  if (C == 320 && p.colWres) {
+    constexpr int sm = LayColWres320::SMEM;
+    static LF_TLS bool attrW = false;
+    lf_tu::setSmemOnce(ginw90ColWres320K, attrW, (size_t)sm, "ginw90::ginw90ColWres320K");
+    ginw90ColWres320K<<<grid, LayColWres320::NTH, sm, stream>>>(p);
+    return;
+  }
+#endif
   auto launch = [&](auto c) {
     constexpr int CC = decltype(c)::value;
     using L = LayMany<CC, 2, true, true>;
