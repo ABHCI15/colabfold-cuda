@@ -218,6 +218,9 @@ inline void packQkvg(const GridAttn& g, bf* W, float* dW, bool back) {
   packQkvgK<<<blocks((size_t)g.C * 4 * HD), 256, 0, STREAM>>>(W, dW, L[0]->w.w, L[1]->w.w, L[2]->w.w, L[3]->w.w,
       L[0]->w.g, L[1]->w.g, L[2]->w.g, L[3]->w.g, L[0]->trans, L[1]->trans, L[2]->trans, L[3]->trans, g.C, HD, back);
 }
+#ifdef LF_TEST_GRID_BIAS
+inline unsigned gridBiasFwdSeen = 0, gridBiasBwdSeen = 0;   // row bit 0, column bit 1
+#endif
 // BF16: the normalised pair and q, k, v, gate kept in bf16, the four projections one bf16 GEMM into [nn, 4 HD]
 // (bindcraft2's packed Q|K|V|G), the attention reading q, k, v there in place
 // (rs: out = rs.in + drop(the update) where rs.in is set, out written whole; else the update added into out)
@@ -230,6 +233,9 @@ inline GridSave gridForwardBf(const GridAttn& g, const Dialect& d, const real* p
   const bool fusedBias = g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans;
   bf *xn = nullptr, *act = nullptr;
   if (fusedBias) {
+#ifdef LF_TEST_GRID_BIAS
+    gridBiasFwdSeen |= 1u << g.transpose;
+#endif
     act = bfGet(nn * g.C);
     if (!g.transpose) xn = act;
     s.ln = lnForwardPairBias(g.ln, pair, act, nn, g.bias.w, s.nb, g.H, nullptr,
@@ -331,6 +337,9 @@ inline void gridBackwardBf(GridAttn& g, const Dialect& d, const GridSave& s, con
   bf* dact = bfGet(nn * g.C);
   mmBTBf(dqkvg, W, dact, (int)nn, g.C, P);
   if (g.C == 128 && (g.H == 4 || g.H == 8) && !g.bias.hasBias && !g.bias.trans) {
+#ifdef LF_TEST_GRID_BIAS
+    gridBiasBwdSeen |= 1u << g.transpose;
+#endif
     lnBackwardPairBias(g.ln, s.ln, dact, dpair, nn, true, dnb, g.bias.w, g.H,
                        g.transpose && d.swapTransposedBias ? n : 0, g.transpose ? n : 0);
   } else {

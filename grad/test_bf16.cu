@@ -7,6 +7,7 @@
 #include <cstring>
 #include <curand.h>
 #define LF_TEST_TRI_CM 1
+#define LF_TEST_GRID_BIAS 1
 #include "af2.cuh"
 #include "af3.cuh"
 using namespace grad;
@@ -124,6 +125,69 @@ static void checkTriCenter(int C, size_t rows, bool fixed) {
   const auto db = hostv(got.b.g, C), db0 = hostv(ref.b.g, C);
   report("centre db vs two-pass BF16", rms(db, db0), 5e-5);
   if (rows == 9) printf("  cancellation db[0] reference %.9g fused %.9g\n", db0[0], db[0]);
+}
+
+// Grid attention consumes a BF16 activation but projects the unrounded affine LN result in float.
+// Use separate FP32 GEMMs and the old gridBiasK and swap01 as an independent layout and adjoint check.
+static void checkGridBias(int n, int H, bool col, bool swap) {
+  Scratch scratch;
+  setBf16(true);
+  const int C = 128;
+  const size_t rows = (size_t)n * n, count = rows * C, nh = rows * H;
+  printf("grid bias n=%d H=%d column=%d swapBias=%d\n", n, H, col, swap);
+  auto input = [&](size_t len, float sd) {
+    float* p = ARENA.get(len);   // all lengths even
+    if (curandGenerateNormal(gen, p, len, 0.f, sd) != CURAND_STATUS_SUCCESS) {
+      fprintf(stderr, "grid bias input generation failed\n"); exit(1);
+    }
+    return p;
+  };
+  LayerNorm ref;
+  ref.C = C;
+  ref.g.w = input(C, 1.f); ref.b.w = input(C, .3f);
+  ref.g.g = input(C, .5f); ref.b.g = input(C, .5f);
+  LayerNorm got = ref;
+  got.g.g = grad::cloneR(ref.g.g, C); got.b.g = grad::cloneR(ref.b.g, C);
+  Linear proj;
+  proj.K = C; proj.N = H; proj.hasBias = false;
+  proj.w.w = input(C * H, .1f); proj.w.g = input(C * H, .5f);
+  Param w = proj.w;
+  w.g = grad::cloneR(proj.w.g, C * H);
+  float *x = input(count, 1.f), *dnb = input(nh, 1.f);
+  float *dx0 = input(count, .5f), *dx = grad::cloneR(dx0, count);
+  const bf* dy = toBf(input(count, 1.f), count);
+
+  float *row = ARENA.get(count), *raw = ARENA.get(nh), *nb0 = ARENA.get(nh);
+  LnSave s0 = lnForward(ref, x, row, rows);
+  proj.forward(row, raw, rows);
+  af3::gridBiasK<<<blocks(nh), 256, 0, STREAM>>>(raw, nb0, n, H, swap, false);
+  bf* y0 = toBf(row, count);
+  const bf* dr = dy;
+  if (col) {
+    bf *t = bfGet(count), *u = bfGet(count);
+    swap01(y0, t, n, n, C); y0 = t;
+    swap01(dy, u, n, n, C); dr = u;
+  }
+  float *draw = ARENA.zeros(nh), *drow = ARENA.get(count);
+  af3::gridBiasK<<<blocks(nh), 256, 0, STREAM>>>(draw, dnb, n, H, swap, true);
+  bfToFK<<<blocks(count), 256, 0, STREAM>>>(dr, drow, count);
+  proj.backward(row, draw, drow, rows, true);
+  lnBackward(ref, s0, drow, dx0, rows, true);
+
+  bf* y = bfGet(count);
+  float* nb = ARENA.get(nh);
+  LnSave s = lnForwardPairBias(got, x, y, rows, w, nb, H, nullptr, swap ? n : 0, false, col ? n : 0);
+  lnBackwardPairBias(got, s, dy, dx, rows, true, dnb, w, H, swap ? n : 0, col ? n : 0);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  std::vector<unsigned short> a(count), b(count);
+  GK(cudaMemcpy(a.data(), y0, count * sizeof(bf), cudaMemcpyDeviceToHost));
+  GK(cudaMemcpy(b.data(), y, count * sizeof(bf), cudaMemcpyDeviceToHost));
+  if (a != b) { fprintf(stderr, "grid BF16 activation differs from LN plus swap01\n"); ++fails; }
+  report("grid nb", rms(hostv(nb, nh), hostv(nb0, nh)), 5e-5);
+  report("grid accumulated dx", rms(hostv(dx, count), hostv(dx0, count)), 5e-5);
+  report("grid accumulated dg", rms(hostv(got.g.g, C), hostv(ref.g.g, C)), 5e-5);
+  report("grid accumulated db", rms(hostv(got.b.g, C), hostv(ref.b.g, C)), 5e-5);
+  report("grid accumulated dw", rms(hostv(w.g, C * H), hostv(proj.w.g, C * H)), 5e-5);
 }
 
 int main(int argc, char** argv) {
@@ -280,8 +344,18 @@ int main(int argc, char** argv) {
     fprintf(stderr, "BF16 blocks missed fused centre (forward %u, backward %u)\n", triCenterFwdRuns, triCenterBwdRuns);
     ++fails;
   }
+  if (af3::gridBiasFwdSeen != 3 || af3::gridBiasBwdSeen != 3) {
+    fprintf(stderr, "BF16 grid missing row or column fusion (forward mask %u, backward %u)\n",
+            af3::gridBiasFwdSeen, af3::gridBiasBwdSeen);
+    ++fails;
+  }
   const bool oldBf = BF16, oldFixed = DETERMINISTIC;
   ARENA.reset();
+  setDeterministic(false);
+  checkGridBias(17, 4, false, false);
+  checkGridBias(17, 4, true, false);
+  setDeterministic(true);
+  checkGridBias(257, 8, true, true);   // 65 rows per full block, crosses a backward tile
   for (bool fixed : {false, true}) {
     checkTriCenter(32, 32769, fixed);   // one CTA reuses the tile
     checkTriCenter(64, 1, fixed);
