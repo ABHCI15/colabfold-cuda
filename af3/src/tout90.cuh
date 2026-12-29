@@ -2612,10 +2612,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.seerT = (L + 63) / 64;
     fl90::SEER_READY = p.seerQ != nullptr;
   }
+#ifndef LF_FL16_SEER_BYTES
+#define LF_FL16_SEER_BYTES 0
+#endif
 #if LF_FL16_SP_SEER != 0
   else if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
            FUSE_GIN.heads == 4 && !useEdge && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
-           L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && tgHaccHost && !p.q16b) {
+           L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && tgHaccHost &&
+           (LF_FL16_SEER_BYTES != 0 || !p.q16b)) {
     auto& sm = seer::metaDev16();
     p.seerQ = sm.qMean;
     p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
