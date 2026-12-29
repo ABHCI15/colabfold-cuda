@@ -336,10 +336,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
   const of3::Layout& L = *B.L;
   Diffusion D;
   const size_t A = L.atoms();
-  const double sd = W.sigmaData;
-  const double lw = (std::isfinite(sigma) && sigma > 0 && std::isfinite(sd) && sd > 0)
-                        ? (sigma * sigma + sd * sd) / ((sigma * sd) * (sigma * sd))
-                        : 0.0;
+  const double lw = (sigma * sigma + W.sigmaData * W.sigmaData) / ((sigma * W.sigmaData) * (sigma * W.sigmaData));
   std::vector<double> wa(A, 0);
   std::vector<size_t> live;
   live.reserve(A);
