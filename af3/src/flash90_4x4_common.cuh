@@ -1181,6 +1181,9 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
 #ifndef LF_FL8_VCORR_PRE
 #define LF_FL8_VCORR_PRE 1
 #endif
+#ifndef LF_FL8_EPILOGUE_OPT
+#define LF_FL8_EPILOGUE_OPT 1
+#endif
 // The gate words of one writeOut4x4 call (GATED == 1, or GATED == 2 with E4M3 p.qBytes), loaded ahead so an item's
 // loads are all in flight before its first store: p.out and p.gate8 may alias as far as the compiler knows, so
 // otherwise every load waits behind the previous store.
@@ -1215,7 +1218,9 @@ FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff,
 }
 // V-Smooth p.vCorr is a read-only [heads, 32] vector invariant across both sides and all 3-4 writeOut4x4 calls of an
 // item; loading it once via __ldg avoids 24-32 redundant LDG.64s serialized behind p.out stores.
-struct VCorr4x4 { float2 v[4]; };
+struct VCorr4x4 {
+  float2 v[4];
+};
 template <bool VSUB>
 FL90_DEVI VCorr4x4 vcorrPre4x4(const Params& p, int h, int tig) {
   VCorr4x4 r{};
@@ -1227,13 +1232,24 @@ FL90_DEVI VCorr4x4 vcorrPre4x4(const Params& p, int h, int tig) {
         r.v[et] = __ldg(reinterpret_cast<const float2*>(vc + 8 * et));
       }
     }
+#if LF_FL8_EPILOGUE_OPT
+    else {
+      const float vs = -p.vShift;
+#pragma unroll
+      for (int et = 0; et < 4; ++et) r.v[et] = make_float2(vs, vs);
+    }
+#endif
   }
   return r;
 }
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
-                           const float* gateLut = nullptr, const GPre4x4* gp = nullptr, const VCorr4x4* vcPre = nullptr) {
+                           const float* gateLut = nullptr, const GPre4x4* gp = nullptr, const VCorr4x4* vcPre = nullptr
+#if LF_FL8_EPILOGUE_OPT
+                           , uint32_t* badAccum = nullptr
+#endif
+                           ) {
   const bool live = row0 + wg < p.rows;
 #if LF_FL8_LONG_DIAG
   // Only the ungated packed 8-bit path. Its launcher always obtains
@@ -1400,6 +1416,18 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
     } else if constexpr (GATHER_E8) {
       uint32_t e0, e1, e2, e3;
       if constexpr (VSUB) {
+#if LF_FL8_EPILOGUE_OPT
+        // In APPROX streamRows8_4x4K (badAccum != nullptr, p.pvOvf = pvOvfDev() unconditionally),
+        // any live lane with l == 0 (!isfinite(inv)) or l == inf/NaN (expCarry2_4(sideMax)) sets
+        // bad |= 0x80008000u and triggers pvOvf fallback, discarding the kernel output.
+        // On all finite l > 0, cm == 1.0f bit-for-bit.
+        if (APPROX && LF_FL8_VCORR_PRE && vcPre && badAccum) {
+          e0 = acc.packOutAddE8(0, side, inv, vcPre->v[0]);
+          e1 = acc.packOutAddE8(1, side, inv, vcPre->v[1]);
+          e2 = acc.packOutAddE8(2, side, inv, vcPre->v[2]);
+          e3 = acc.packOutAddE8(3, side, inv, vcPre->v[3]);
+        } else
+#endif
         if (p.vCorr) {
           const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
           const float* vc = p.vCorr + h * 32 + 2 * tig;
@@ -1473,6 +1501,32 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       }
 #endif
       uint32_t r[4];
+#if LF_FL8_EPILOGUE_OPT
+      if constexpr (VSUB) {
+        if (APPROX && LF_FL8_VCORR_PRE && vcPre && badAccum) {
+#pragma unroll
+          for (int et = 0; et < 4; ++et) {
+            r[et] = acc.packOutAdd(et, side, inv, vcPre->v[et]);
+          }
+        } else {
+#pragma unroll
+          for (int et = 0; et < 4; ++et) {
+            if (p.vCorr) {
+              const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
+              const float2 v = LF_FL8_VCORR_PRE
+                  ? __ldg(reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig))
+                  : *reinterpret_cast<const float2*>(p.vCorr + h * 32 + 8 * et + 2 * tig);
+              r[et] = acc.packOutAdd(et, side, inv, make_float2(v.x * cm, v.y * cm));
+            } else {
+              r[et] = acc.packOutSub(et, side, inv, p.vShift);
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+      }
+#else
 #pragma unroll
       for (int et = 0; et < 4; ++et) {
         if constexpr (VSUB) {
@@ -1491,6 +1545,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
           r[et] = acc.packOut(et, side, inv);
         }
       }
+#endif
       const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
       const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
       const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -1509,7 +1564,12 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       }
     }
   }
+#if LF_FL8_EPILOGUE_OPT
+  if (badAccum) { *badAccum |= bad; }
+  else if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
   if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#endif
 }
 #endif
 
