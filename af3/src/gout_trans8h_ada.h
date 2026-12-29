@@ -15,7 +15,7 @@
 #define LF_GOUT_TRANS8H_ADA_SMS 58       // (measured on 142 SMs, DAYLIT RTX 4070 Ti 60 SMs: -2.3 to -5.6%, and NVIDIA L4 58 SMs: 0-ULP bit-exact, trunk -0.75% to -2.25% at L=600..1400)
 #endif
 #ifndef LF_GOUT_TRANS8H_SM12
-#define LF_GOUT_TRANS8H_SM12 0           // opt-in (=1) on Blackwell sm_120a / sm_121a; 0-byte SASS diff when 0
+#define LF_GOUT_TRANS8H_SM12 1   // RTX PRO 6000, same bytes: OpenBind-0 trunk -1.6 to -4.9%, whole folds -1.1 to -2.2%
 #endif
 #ifndef LF_GOUT_TRANS8H_SM12_SMS
 #define LF_GOUT_TRANS8H_SM12_SMS 0
