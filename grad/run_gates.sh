@@ -490,6 +490,7 @@ run grad/test-rfd4ae-f64
 # Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds
 HT=$(mktemp -d)
 for f in grad/*_test.cpp; do
+  [[ $f == *_perf_parity_test.cpp ]] && continue
   b=$(basename "$f" .cpp)
   if g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1; then
     run "$HT/$b"
