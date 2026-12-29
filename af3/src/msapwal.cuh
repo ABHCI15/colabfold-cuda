@@ -12,7 +12,7 @@
 // projections on the tensor cores out of shared memory, their weights read from the device in fragment order (pack).
 #pragma once
 #ifndef LF_MSAPWAL_SM12
-#define LF_MSAPWAL_SM12 0
+#define LF_MSAPWAL_SM12 1   // RTX PRO 6000 trunk at 200 / 400 tokens: Chai-1 -16.0 / -8.6%, Boltz-2 -11.2 / -2.7%
 #endif
 namespace pwal {
 // whether an SM holds this many blocks of this much shared memory (the donor's common.cuh smHolds)
