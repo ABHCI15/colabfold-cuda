@@ -914,7 +914,10 @@ static int foldMain(int argc, char** argv) {
 #define LF_PV8T_OB0 1      // 0: OpenBind-0's pair attention keeps its values in FP16 from 385 tokens too, as AlphaFold 2's monomer models do
 #endif
     fl90::PV8T_REFUSED = !LF_PV8T_OB0 && m == "openbind0";
-    fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3") && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
+#ifndef LF_MOL1_PV8_E5
+#define LF_MOL1_PV8_E5 0      // Mol-1's 8-bit pair attention with --approx: weights with five exponent bits, off until scored
+#endif
+    fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3" || (LF_MOL1_PV8_E5 && m == "mol1")) && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
