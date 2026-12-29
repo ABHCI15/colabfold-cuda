@@ -7738,6 +7738,14 @@ C352 (`af3/src/af3.cu`, `af3/src/common.cuh`, `af3/src/flash90.cuh`, `af3/src/tr
 2. 16-bit `577..768` `4x3` sparse attention (`AF3_FL_SP_16_600=1`, `sp16_600LenOk` `last <= 48` guard keeps `625..640 / 689..704 / 753..768` dense, graph-captured, and SHA-256 bit-exact to C351): `16a2 L=600 -20.8 ms` ABBA (`trunk -23.9 ms`); mixed on real kit targets (`~-1.2%` trunk mean across 10 targets, up to `-78 ms` on `7ua2`).
 6-seed assembled DockQ vs stock (85 targets): `8a2 -0.0020 [-0.018, +0.012]`, `16a2 -0.0052 [-0.025, +0.009]`. Rollback: `AF3_FL_SP_16_600=0 AF3_FL_SP_CONF=0 AF3_CONF_TCI8=0` (4/4 bit-exact to C351; `--toma` 4/4 bit-exact). Binary `3d1884aaa66cb6b0891b2c69fe75a5dcfc15b3236581b6d2394dd254b021a8d7`, geomeans `3.482863×` (8a2) / `2.563709×` (16a2), logs `agent-chat/logs/ob0_r10_c352_logs/`.
 
+### C353 (`9ea3e774`, 2026-12-29) — soft-selector DIAG=0 and 16-bit all-pass sparse attention
+*8-bit: **3.500×** (+0.017) · 16-bit: **2.601×** (+0.037)*
+
+C353 (`af3/src/af3.cu`, `af3/src/flash90.cuh`):
+1. `#1262` (`AF3_FL_SP_DIAG=0` default in mode 2 soft, confidence slots `96..103` keep `3` unless `AF3_FL_SP_DIAG` is set; rollback `AF3_FL_SP_DIAG=3`): drops forced diagonal key tiles in trunk soft selection (`28`-target x `3`-seed DockQ s50-52: `16a2 +0.0149 [-0.010, +0.045]`, `8a2 +0.0041 [-0.051, +0.058]` vs C349).
+2. `16a2` all-pass sparse trunk (`spDefHi = lastPass + 1` when `lastPass > 0` for `--no-fp8`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`; `8a2` keeps dense pass `10` switchable via `AF3_FL_SP_PASSES=99`): keeps final recycle pass on the captured sparse graph (`fresh 6-seed DockQ s56-61, 342 rows incl. 8wt6 vs main: +0.0162 [-0.011, +0.042], hits 167 -> 171`).
+16/16 verification checks PASS (6/6 rollback bit-exact to C352, 4/4 active trunk match, conf `DIAG=3` guard verified, mixed batch, 0 ovf, 14/14 repeat match). Binary `0a7e39aec3874eae3a190d592fa9b96f392cffae1d5cbc37cb958046b7d15c6d`, geomeans `3.500260×` (8a2, `+0.500%`) / `2.601099×` (16a2, `+1.458%`), logs `agent-chat/logs/ob0_r10_c353_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
