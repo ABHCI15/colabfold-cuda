@@ -46,7 +46,7 @@ struct ShimSave {
   std::vector<double> mix;
   real *xmix = nullptr, *acc = nullptr, *single = nullptr, *z1 = nullptr, *zero = nullptr, *s = nullptr;
   real* zeroMask = nullptr;          // [T]: 1 where the token has no tower row
-  int* rowTok = nullptr;             // [R]: the token a row lands on, or -1
+  int* rowTok = nullptr;             // [R]: sole token, -1 for none, -2 for a shared row
   const int* tokenToRow = nullptr;
   int R = 0, T = 0;
   bool bf = false;
@@ -60,11 +60,20 @@ __global__ void scatterTokensK(const real* rows, const int* tokenToRow, const re
   int token = (int)(t / C), c = (int)(t % C), r = tokenToRow[token];
   out[t] = r < 0 ? zero[c] : rows[(size_t)r * C + c];
 }
-__global__ void gatherTokensK(const real* ds, const int* rowTok, real* out, int R, int C) {
+__global__ void gatherTokensK(const real* ds, const int* rowTok, const int* tokenToRow,
+                              real* out, int R, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)R * C) return;
   int r = (int)(t / C), c = (int)(t % C), token = rowTok[r];
-  out[t] = token < 0 ? 0 : ds[(size_t)token * C + c];
+  if (token != -2) {
+    out[t] = token < 0 ? 0 : ds[(size_t)token * C + c];
+    return;
+  }
+  // Multiple atom tokens can share a residue. Reduce in token order only for those rows.
+  real sum = 0;
+  for (int i = 0; i < T; ++i)
+    if (tokenToRow[i] == r) sum += ds[(size_t)i * C + c];
+  out[t] = sum;
 }
 // [b*T, 2C] = [s_i * s_j | s_i - s_j] for rows i0..i0+b
 __global__ void pairJoinK(const real* s, real* out, int T, int i0, int b, int C) {
@@ -149,9 +158,9 @@ __global__ void shimMapTokensK(const int* t2r, float* zeroMask, int* rowTok, int
   const int r = t2r[t];
   zeroMask[t] = r < 0 ? 1.f : 0.f;
   if (r < 0) return;
-  // Match the host shim's one-token-per-row check before scatterTokensK reads rows[r].
-  // Fail on the device for a malformed map so the valid path needs no host round trip.
-  if (r >= R || atomicCAS(rowTok + r, -1, t) != -1) __trap();
+  if (r >= R) { __trap(); return; }
+  // Only the first claimant can replace -1. All subsequent claimants leave -2.
+  if (atomicCAS(rowTok + r, -1, t) != -1) atomicExch(rowTok + r, -2);
 }
 // per-(state, row) LayerNorm stats across all S hidden states in one launch (saved for backward)
 __global__ void shimStatsK(const float* const* __restrict__ states, float* __restrict__ mean, float* __restrict__ rstd,
@@ -407,7 +416,7 @@ inline void shimBackwardBf(Shim& m, const ShimSave& s, const real* dlmZ, const r
     exit(1);
   }
   real* dsingle = ARENA.get((size_t)R * P);
-  gatherTokensK<<<blocks((size_t)R * P), 256, 0, STREAM>>>(ds, s.rowTok, dsingle, R, P);
+  gatherTokensK<<<blocks((size_t)R * P), 256, 0, STREAM>>>(ds, s.rowTok, s.tokenToRow, dsingle, R, T, P);
   bf* daccBf = bfGet((size_t)R * P);
   linearBwdBf(m.down, static_cast<const bf*>(s.accBf), toBf(dsingle, (size_t)R * P), daccBf, R);
   bf* dxmixBf = bfGet((size_t)R * Cm);
@@ -426,7 +435,7 @@ inline void shimBackwardBf(Shim& m, const ShimSave& s, const real* dlmZ, const r
 }
 #endif
 // states [S] of [R, Cm] (plm Run's xs[0..L-1] and out), tokenToRow [T] (device; -1: no row) -> lmZ [T, T, P] (null:
-// only the token states, s.s)
+// only the token states, s.s). Keep states and tokenToRow alive and unchanged through shimBackward.
 inline ShimSave shimForward(Shim& m, const std::vector<const real*>& states, int R, const int* tokenToRow, int T, real* lmZ) {
 #ifndef GRAD_F64
   if (BF16 && m.S > 0 && m.Cm > 0 && (m.Cm | m.P) % 2 == 0) return shimForwardBf(m, states, R, tokenToRow, T, lmZ);
@@ -445,8 +454,9 @@ inline ShimSave shimForward(Shim& m, const std::vector<const real*>& states, int
   std::vector<int> r2t(std::max(R, 1), -1); std::vector<real> zm(T, 0);
   for (int t = 0; t < T; ++t) {
     if (t2r[t] < 0) { zm[t] = 1; continue; }
-    if (t2r[t] >= R || r2t[t2r[t]] >= 0) { fprintf(stderr, "token %d: row %d is not one token's\n", t, t2r[t]); exit(1); }
-    r2t[t2r[t]] = t;
+    if (t2r[t] >= R) { fprintf(stderr, "token %d: row %d out of range for %d rows\n", t, t2r[t], R); exit(1); }
+    int& token = r2t[t2r[t]];
+    token = token == -1 ? t : -2;
   }
   s.zeroMask = ARENA.get(T); GK(cudaMemcpyAsync(s.zeroMask, zm.data(), T * sizeof(real), cudaMemcpyHostToDevice, STREAM));
   s.rowTok = (int*)ARENA.get(std::max(R, 1));
@@ -510,7 +520,7 @@ inline void shimBackward(Shim& m, const ShimSave& s, const real* dlmZ, const rea
   if (m.norm.b.g) add(m.norm.b.g, doff, Cm);
   if (R == 0) return;
   real* dsingle = ARENA.get((size_t)R * P);
-  gatherTokensK<<<blocks((size_t)R * P), 256, 0, STREAM>>>(ds, s.rowTok, dsingle, R, P);
+  gatherTokensK<<<blocks((size_t)R * P), 256, 0, STREAM>>>(ds, s.rowTok, s.tokenToRow, dsingle, R, T, P);
   real* dacc = ARENA.get((size_t)R * P); m.down.backward(s.acc, dsingle, dacc, R);
   real* dxmix = ARENA.get((size_t)R * Cm); m.proj.backward(s.xmix, dacc, dxmix, R);
   std::vector<double> dmix(S);

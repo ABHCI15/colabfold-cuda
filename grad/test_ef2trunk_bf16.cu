@@ -89,13 +89,14 @@ static g::ef2::Tokens makeTokens(int T, unsigned seed) {
   return g::ef2::Tokens{devI(ri), devI(asym), devI(sym), devI(ent), devI(ti), devR(bonds), T};
 }
 
-static int* makeTokenToRow(int T, int R) {
+static int* makeTokenToRow(int T, int R, bool shared = false) {
   std::vector<int> t2r(T, -1);
   int r = R - 1;
   for (int t = 0; t < T && r >= 0; ++t) {
     if (T - t > r + 1 && (t % 11 == 3)) continue;  // leave a sparse set of row-less tokens (-1)
     t2r[t] = r--;
   }
+  if (shared && T > 3) t2r[3] = t2r[0];  // two nonadjacent tokens share a row, some still have no row
   return devI(t2r);
 }
 
@@ -126,7 +127,7 @@ static int gradcheckPipeline(bool parcae, double rel, bool verbose) {
   g::ef2::ZInit zm; g::ef2::forEachParam(zm, Si, C, in.fn(0.08));
   g::ef2::Trunk tk; g::ef2::forEachParam(tk, C, pf, nb, nl, nc, parcae, in.fn(0.08));
   g::ef2::Distogram dg; g::ef2::forEachParam(dg, C, B, in.fn(0.08));
-  int* t2r = makeTokenToRow(T, R);
+  int* t2r = makeTokenToRow(T, R, parcae);
   std::vector<g::real*> st(S), dst(S); std::vector<const g::real*> stc(S);
   for (int k = 0; k < S; ++k) {
     stc[k] = st[k] = devR(gaussH((size_t)R * Cm, 300 + k, 1.0));
@@ -304,7 +305,7 @@ static void checkPipelineAccuracy(bool parcae) {
   g::ef2::Trunk tk; g::ef2::forEachParam(tk, C, pf, nb, nl, nc, parcae, in.fn(0.04));
   g::ef2::Distogram dg; g::ef2::forEachParam(dg, C, B, in.fn(0.04));
 
-  int* t2r = makeTokenToRow(T, R);
+  int* t2r = makeTokenToRow(T, R, parcae);
   std::vector<float*> st(S), dst(S); std::vector<const float*> stc(S);
   for (int k = 0; k < S; ++k) {
     stc[k] = st[k] = devR(gaussH((size_t)R * Cm, 1000 + k, 1.0));
