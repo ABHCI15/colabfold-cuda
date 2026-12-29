@@ -170,7 +170,14 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
     const size_t wg0 = row0 + 64 * cw;
     const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prow = PACK ? wt / KT : 0u, kt = PACK ? wt - prow * KT : 0u;
-    if (t > 0) named_bar_sync(bar, 128);
+    if (t > 0) {
+      // A padded group still writes both stages but skips every store commit.
+      // With no new commit, wait_group.read 1 can leave the last live store reading stage 1.
+      if constexpr (STG_PING == 2) {
+        if (elect && prow >= n) tma_wait_all();
+      }
+      named_bar_sync(bar, 128);
+    }
 
     // ---- 8-lane/row LDG.128 -> STS.64 fused bf16->e4m3 LayerNorm (4 rows/warp in parallel, zero STS.16!)
     {
