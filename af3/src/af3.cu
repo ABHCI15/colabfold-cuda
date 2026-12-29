@@ -2470,7 +2470,7 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, filesAhead, headGuess, maxContact,
+      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, samples, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scoresLater = structural ? matrixjson::Task<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
