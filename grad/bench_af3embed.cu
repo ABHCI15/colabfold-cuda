@@ -21,6 +21,9 @@ static std::vector<float> gaussF(size_t n, unsigned seed, float sd) {
   }
   return v;
 }
+#ifdef GRAD_F64
+#error "bench_af3embed.cu fills its buffers with float32: build it without -DGRAD_F64"
+#endif
 static g::real* devF(const std::vector<float>& h) {
   g::real* d; GK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(g::real)));
   GK(cudaMemcpy(d, h.data(), h.size() * sizeof(g::real), cudaMemcpyHostToDevice));
