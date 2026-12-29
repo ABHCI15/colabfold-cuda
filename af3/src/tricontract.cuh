@@ -238,9 +238,20 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
   if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
   return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
 }
+// LF_TRI_F16_AB: the triangle contraction's operand planes follow the card - f16 where bf16 tensor cores
+// are absent (ccMajor() < 8), bf16 everywhere else, where cuBLAS has a native bf16 kernel and the
+// cheaper storage is the better one.  A flag, default 0.  This is not the pair's storage (that is
+// P16/LF_PAIR_FP16, pair16.h): it is the plane the input kernel writes and the contraction reads.
+#ifndef LF_TRI_F16_AB
+#define LF_TRI_F16_AB 0
+#endif
+inline bool triF16Ab() { return LF_TRI_F16_AB && ccMajor() < 8; }
+// `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
+// caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
 inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
-                      const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
-                      __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
+                      const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
+                      void* Cm, int ldc, long long sC, int batch,
+                      cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k, batch);
   const Bf16Sm89Pick pick = s89.tile ? s89 : bf16TileSm86(ta, tb, m, nn, k);
@@ -257,8 +268,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-      auto layout = [&](int rows, int cols, int ld, long long stride, int count) {
-        cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, CUDA_R_16BF, rows, cols, ld));
+      auto layout = [&](int rows, int cols, int ld, long long stride, int count, cudaDataType dt) {
+        cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, dt, rows, cols, ld));
         if (count > 1) {
           CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)));
           CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
@@ -267,8 +278,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       };
       const int ar = ta == CUBLAS_OP_N ? m : k, ac = ta == CUBLAS_OP_N ? k : m;
       const int br = tb == CUBLAS_OP_N ? k : nn, bc = tb == CUBLAS_OP_N ? nn : k;
-      cublasLtMatrixLayout_t a1 = layout(ar, ac, lda, 0, 1), b1 = layout(br, bc, ldb, 0, 1), c1 = layout(m, nn, ldc, 0, 1);
-      pl.la = layout(ar, ac, lda, sA, batch); pl.lb = layout(br, bc, ldb, sB, batch); pl.lc = layout(m, nn, ldc, sC, batch);
+      cublasLtMatrixLayout_t a1 = layout(ar, ac, lda, 0, 1, abd), b1 = layout(br, bc, ldb, 0, 1, abd), c1 = layout(m, nn, ldc, 0, 1, cd);
+      pl.la = layout(ar, ac, lda, sA, batch, abd); pl.lb = layout(br, bc, ldb, sB, batch, abd); pl.lc = layout(m, nn, ldc, sC, batch, cd);
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
       size_t ws = 0;     // no workspace: captured in a CUDA graph as it is
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
@@ -331,8 +342,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       return;
     }
   }
-  CB(cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, CUDA_R_16BF, lda, sA, B, CUDA_R_16BF, ldb, sB, &zero,
-    Cm, CUDA_R_16BF, ldc, sC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  CB(cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, abd, lda, sA, B, abd, ldb, sB, &zero,
+    Cm, cd, ldc, sC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 // The contraction in the OUTGOING layout for either direction (the incoming one's operands written transposed, RectMap's
 // T): p[c][i][j] = sum_k a[c][i][k] b[c][j][k], the contracted index contiguous in both - the only layout an FP8 GEMM
@@ -783,10 +794,16 @@ inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const 
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);
 }
-inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
-                            const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
+inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
+                            const void* b, void* p, cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
+                            bool planAll = false) {
+  // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
+  // re-instantiated, and their own cc gates would exclude pre-Ampere anyway.
+  const bool bf16ab = (abd == CUDA_R_16BF);
+  const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
+  __nv_bfloat16* p16 = (__nv_bfloat16*)p;
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
-  if (lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
+  if (bf16ab && lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
     static LF_TLS int mxReady = -1;
     if (mxReady < 0) {
       CaptureRelaxed scope;
@@ -796,45 +813,47 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
       const size_t mxBytes = trimul_mx_rhad64::scratchBytes(np, C);
       if (leverForScratch("tri.mxrhad64", { {"tri.mxrhad64", mxBytes} })) {
         unsigned char* mxBuf = scratch<unsigned char>("tri.mxrhad64", mxBytes);
-        trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a, b, p, mxBuf);
+        trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, mxBuf);
         return;
       }
     }
   }
 #endif
 #if LF_TRI_HAD64_I8 && defined(LF_AF3_MAIN_TU)
-  if (lfmath::allowApprox() && int8Asked() && trihad64_i8::eligible(ccOf(), np, cs, C)) {
+  if (bf16ab && lfmath::allowApprox() && int8Asked() && trihad64_i8::eligible(ccOf(), np, cs, C)) {
     const size_t hBytes = trihad64_i8::scratchBytes(np, C);
     if (leverForScratch("tri.had64i8", { {"tri.had64i8", hBytes} })) {
       unsigned char* hBuf = scratch<unsigned char>("tri.had64i8", hBytes);
-      CB(trihad64_i8::run(H, STREAM, outgoing, np, C, alpha, a, b, p, hBuf));
+      CB(trihad64_i8::run(H, STREAM, outgoing, np, C, alpha, a16, b16, p16, hBuf));
       return;
     }
   }
 #endif
 #if LF_TRI_BEAN80 && defined(LF_AF3_MAIN_TU)
-  if (lfmath::allowApprox() && tribean80::eligible(ccOf(), np, cs, C, a, b, p) && tribean80::ready()) {
+  if (bf16ab && lfmath::allowApprox() && tribean80::eligible(ccOf(), np, cs, C, a16, b16, p16) && tribean80::ready()) {
     const size_t tbBytes = tribean80::scratchBytes(np, C);
     if (leverForScratch("tri.bean80", { {"tri.bean80", tbBytes} })) {
       unsigned char* tbBuf = scratch<unsigned char>("tri.bean80", tbBytes);
-      tribean80::run(outgoing, np, C, alpha, a, b, p, tbBuf, STREAM);
+      tribean80::run(outgoing, np, C, alpha, a16, b16, p16, tbBuf, STREAM);
       return;
     }
   }
 #endif
   const float zero = 0.f;
   if (bf16TileBig(!outgoing, np, C) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
-    if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
-    else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
+    if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C, abd, cd);
+    else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
     return;
   }
   const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
-    struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
+    struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, lp; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
-    static LF_TLS std::map<std::tuple<int, bool, int, size_t>, Plan> plans;     // the plan holds the batch and its stride
+    // the plan holds the batch, its stride and the two element types: one layout served all four
+    // descriptors while they were all bf16, and cannot express a product of another type
+    static LF_TLS std::map<std::tuple<int, bool, int, size_t, int, int>, Plan> plans;
     if (!lt) CB(cublasLtCreate(&lt));
-    auto it = plans.find({np, outgoing, C, cs});
+    auto it = plans.find({np, outgoing, C, cs, (int)abd, (int)cd});
     if (it == plans.end()) {
       // (the key needs no planAll: inside the window both take the 128x128 candidate, outside only planAll plans)
       Plan pl{}; 
@@ -842,15 +861,18 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
       cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-      CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+      CB(cublasLtMatrixLayoutCreate(&pl.l, abd, np, np, np));
+      CB(cublasLtMatrixLayoutCreate(&pl.lp, cd, np, np, np));
       int batch = C; long long stride = (long long)cs;
       CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
       CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+      CB(cublasLtMatrixLayoutSetAttribute(pl.lp, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+      CB(cublasLtMatrixLayoutSetAttribute(pl.lp, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
       size_t ws = 0;     // no workspace: the plan is captured in the trunk's CUDA graph as it is
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
       cublasLtMatmulHeuristicResult_t res[32]; int got = 0;
-      CB(cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 32, res, &got));
+      CB(cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.lp, pl.lp, pref, 32, res, &got));
       CB(cublasLtMatmulPreferenceDestroy(pref));
       for (int i = 0; i < got && !pl.ok; ++i) {
         int tile = 0, splitk = 1; size_t sz;
@@ -860,17 +882,17 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
           pl.algo = res[i].algo; pl.ok = true;
         }
       }
-      it = plans.emplace(std::make_tuple(np, outgoing, C, cs), pl).first;
+      it = plans.emplace(std::make_tuple(np, outgoing, C, cs, (int)abd, (int)cd), pl).first;
     }
     if (it->second.ok) {          // (a cuBLAS without that candidate keeps its own pick, below)
       const Plan& pl = it->second;
-      CB(cublasLtMatmul(lt, pl.op, &alpha, outgoing ? b : a, pl.l, outgoing ? a : b, pl.l, &zero, p, pl.l, p, pl.l,
+      CB(cublasLtMatmul(lt, pl.op, &alpha, outgoing ? b : a, pl.l, outgoing ? a : b, pl.l, &zero, p, pl.lp, p, pl.lp,
                         &pl.algo, nullptr, 0, STREAM));
       return;
     }
   }
-  if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
-  else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
+  if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C, abd, cd);
+  else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
 }
 
 
