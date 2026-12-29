@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <cuda_fp8.h>
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -1213,8 +1214,18 @@ static bool encode2D(CUtensorMap* m, const void* p, int K, int rows, uint32_t bo
 }
 
 #if LF_MX8DF2_1P_SM12
-static thread_local bool g1pReady = false;  // set by ready(), on the thread that launches
+static std::atomic<uint64_t> g_ready1PMask{0};
+
+static bool ready1PForCurrentDevice() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return ((g_ready1PMask.load(std::memory_order_acquire) >> (unsigned)dev) & 1ULL) != 0ULL;
+}
 #endif
+
 bool ready() {
   RelaxedCaptureGuard capGuard;
   cudaFuncAttributes p{}, a{};
@@ -1250,15 +1261,23 @@ bool ready() {
   }
 #endif
 #if LF_MX8DF2_1P_SM12
-  auto g1p32 = mx8DiffGemm1PK<32, 192, 2, 3, 2, 2, 4>;
-  auto g1p64 = mx8DiffGemm1PK<64, 192, 2, 2, 2, 2, 4>;
-  if (cudaFuncGetAttributes(&a, g1p32) != cudaSuccess || cudaFuncGetAttributes(&a, g1p64) != cudaSuccess ||
-      cudaFuncSetAttribute(g1p32, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_1P_32x192) != cudaSuccess ||
-      cudaFuncSetAttribute(g1p64, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_1P_64x192) != cudaSuccess) {
-    (void)cudaGetLastError();
-    g1pReady = false;  // (the two-pass kernels do not depend on it)
-  } else {
-    g1pReady = true;
+  {
+    int dev = 0;
+    const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+    if (!devOk) (void)cudaGetLastError();
+    auto g1p32 = mx8DiffGemm1PK<32, 192, 2, 3, 2, 2, 4>;
+    auto g1p64 = mx8DiffGemm1PK<64, 192, 2, 2, 2, 2, 4>;
+    const bool ok1P = devOk &&
+        cudaFuncGetAttributes(&a, g1p32) == cudaSuccess &&
+        cudaFuncGetAttributes(&a, g1p64) == cudaSuccess &&
+        cudaFuncSetAttribute(g1p32, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_1P_32x192) == cudaSuccess &&
+        cudaFuncSetAttribute(g1p64, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_1P_64x192) == cudaSuccess;
+    if (ok1P) {
+      g_ready1PMask.fetch_or(1ULL << (unsigned)dev, std::memory_order_release);
+    } else {
+      (void)cudaGetLastError();
+      if (devOk) g_ready1PMask.fetch_and(~(1ULL << (unsigned)dev), std::memory_order_release);
+    }
   }
 #endif
   return true;
@@ -1445,8 +1464,7 @@ bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
 bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
                   half* Y, int M, int N, int K, int Np, int ldy, float alpha,
                   unsigned* ovf, cudaStream_t stream, bool side) {
-  if (!g1pReady || side || !X || !w8 || !sfW || !Y ||
-      reinterpret_cast<const void*>(X) == reinterpret_cast<const void*>(Y))
+  if (side || !X || !w8 || !sfW || !Y || !ready1PForCurrentDevice())
     return false;
   if (M <= 0 || N < 192 || (N % 192) != 0 || K < 128 || (K & 127) != 0 ||
       K > (INT_MAX / 2) || ldy < N || (ldy & 7) != 0 || Np < N ||
@@ -1454,6 +1472,11 @@ bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
     return false;
   const int Kbytes = 2 * K;
   if (M > INT_MAX / std::max(Kbytes, ldy)) return false;
+  const size_t xBytes = (size_t)M * (size_t)K * sizeof(half);
+  const size_t yBytes = ((size_t)(M - 1) * (size_t)ldy + (size_t)N) * sizeof(half);
+  const uintptr_t x0 = reinterpret_cast<uintptr_t>(X), x1 = x0 + xBytes;
+  const uintptr_t y0 = reinterpret_cast<uintptr_t>(Y), y1 = y0 + yBytes;
+  if (x1 < x0 || y1 < y0 || (x0 < y1 && y0 < x1)) return false;
   const int sms = deviceSmCount();
   if (sms < 170) return false;
   const int gridN = N / 192;
