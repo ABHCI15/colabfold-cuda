@@ -254,7 +254,8 @@ lnQuantPairGridInK(const P16* pair, uint8_t* __restrict__ x8, uint16_t* __restri
   for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   badWarp |= !(isfinite(mean) && isfinite(var));
   const float inv = (var == 0.f && isfinite(mean)) ? rsqrtf(1e-5f) : rsqrtf(var * (1.f / (float)C) + 1e-5f);
-  uint8_t* dstRow = x8 + (size_t)loc * (size_t)C;
+  constexpr bool RECOMP_DST = !TR && (C == 512);
+  uint8_t* dstRow = RECOMP_DST ? nullptr : (x8 + (size_t)loc * (size_t)C);
 #pragma unroll
   for (int kb = 0; kb < NK64; ++kb) {
     const int c = kb * 64 + lane * 2;
@@ -272,7 +273,7 @@ lnQuantPairGridInK(const P16* pair, uint8_t* __restrict__ x8, uint16_t* __restri
     const float invS = ue8m0Inv(code);
     const uint32_t q16 = e4x2(y0 * invS, y1 * invS);
     const uint32_t peer = __shfl_xor_sync(~0u, q16, 1);
-    if ((lane & 1) == 0) *reinterpret_cast<uint32_t*>(dstRow + c) = q16 | (peer << 16);
+    if ((lane & 1) == 0) *reinterpret_cast<uint32_t*>((RECOMP_DST ? (x8 + (size_t)loc * (size_t)C) : dstRow) + c) = q16 | (peer << 16);
     const uint32_t c0 = __shfl_sync(~0u, code, 0), c1 = __shfl_sync(~0u, code, 16);
     if (lane == 0) sfX[(size_t)kb * cntPad + loc] = (uint16_t)(c0 | (c1 << 8));
   }
