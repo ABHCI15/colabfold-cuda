@@ -13,8 +13,8 @@
 #ifndef LF_MXFP8_DIFF_SM12
 #define LF_MXFP8_DIFF_SM12 1
 #endif
-#ifndef LF_MX8DF12_OPT_SM12 // opt-in (=1): sm_121a GB10 MXFP8 denoiser enablement, div-free 2D quantF16K, and MERGE_C e4x4
-#define LF_MX8DF12_OPT_SM12 0
+#ifndef LF_MX8DF12_OPT_SM12 // the GB10 (sm_121a) takes these kernels too; quantisers without a division, e4x4 in one instruction. Same bytes on an sm_120 (0: before)
+#define LF_MX8DF12_OPT_SM12 1
 #endif
 #if LF_MXFP8_DIFF_SM12
 #include <cstdint>
