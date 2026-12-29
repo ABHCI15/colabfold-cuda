@@ -358,6 +358,9 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   if (c1 < best) { pick = 1; best = c1; }
   if (c2 < best) { pick = 2; best = c2; }
   if (c3 < best) { pick = 3; best = c3; }
+  // (GB10, 48 SMs: 128x128 2-CTA tiles beat the stock wave-cost choice on every measured
+  //  diffusion layout; retain the stock choice when that grid is under-filled)
+  if (sms <= 48 && t3 >= (sms * 2) / 3) pick = 3;
 
   const int Kbytes = 2 * K;
   CUtensorMap tmA, tmB;
