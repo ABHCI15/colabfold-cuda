@@ -213,6 +213,7 @@ rmsNormIn80K(const __half* __restrict__ x, float* __restrict__ y, size_t rows,
   constexpr int C = 384;
   const int sw = threadIdx.x >> 4;
   const int lane = threadIdx.x & 15;
+  const unsigned halfMask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
   const size_t row = (size_t)blockIdx.x * 16 + sw;
   if (row >= rows) return;
   const uint4* xr = reinterpret_cast<const uint4*>(x + row * C);
@@ -231,7 +232,7 @@ rmsNormIn80K(const __half* __restrict__ x, float* __restrict__ y, size_t rows,
          (f2.x * f2.x + f2.y * f2.y) + (f3.x * f3.x + f3.y * f3.y);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(halfMask, v, o);
   const float inv = rsqrtf(v * (1.f / 384.f) + eps);
   #pragma unroll
   for (int q = 0; q < 3; ++q) {
@@ -722,6 +723,7 @@ hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict_
 
   const int sw = tid >> 4;
   const int lane = tid & 15;
+  const unsigned halfMask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
   constexpr int SW_ROWS = (TILE < 16) ? (16 / TILE) : 1;
   const int dj = (TILE < 16) ? (sw & (TILE - 1)) : sw;
   const int diGroup = (TILE < 16) ? (sw / TILE) : 0;
@@ -780,7 +782,7 @@ hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict_
       sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
     }
     #pragma unroll
-    for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+    for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(halfMask, sum, o);
     const float mean = sum * (1.f / 384.f);
     float var = 0.f;
     #pragma unroll
@@ -794,7 +796,7 @@ hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict_
       var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
     }
     #pragma unroll
-    for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+    for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(halfMask, var, o);
     if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
   }
 }
@@ -813,6 +815,7 @@ hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__
   __syncthreads();
   const int sw = tid >> 4;
   const int lane = tid & 15;
+  const unsigned halfMask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
   const int j = (int)blockIdx.x * 16 + sw;
   if (j >= n) return;
   const size_t row = (size_t)i * n + j;
@@ -862,7 +865,7 @@ hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__
     sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(halfMask, sum, o);
   const float mean = sum * (1.f / 384.f);
   float var = 0.f;
   #pragma unroll
@@ -876,7 +879,7 @@ hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__
     var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+  for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(halfMask, var, o);
   if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
 }
 #endif

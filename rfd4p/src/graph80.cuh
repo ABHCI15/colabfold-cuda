@@ -54,6 +54,7 @@ inline bool ensureCublasWorkspace() {
   cudaStreamSynchronize(STREAM);
   if (cublasSetWorkspace(H, ws, WS_BYTES) != CUBLAS_STATUS_SUCCESS) {
     lfFree(ws);
+    (void)cudaGetLastError();
     ws = nullptr;
     boundH = nullptr;
     ++MEM_GEN;
