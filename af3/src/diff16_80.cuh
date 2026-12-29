@@ -52,8 +52,18 @@
 #define LF_DIFF16_GA_64X64_SM80 1
 #endif
 
+#ifndef LF_TC5_DIFF16
+#define LF_TC5_DIFF16 0
+#endif
+#if LF_TC5_DIFF16 && defined(LF_AF3_MAIN_TU)
+#include "tc5diff16.h"
+#define LF_DIFF16_TC5 1
+#else
+#define LF_DIFF16_TC5 0
+#endif
+
 #define LF_DIFF16_ANY_SM80 (LF_DIFF16_GA_SM80 || LF_DIFF16_QKV_SM80 || LF_DIFF16_HYBQK_SM80 || \
-                            LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80 || LF_DIFF16_HYBQK_W8_SM80)
+                            LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80 || LF_DIFF16_HYBQK_W8_SM80 || LF_DIFF16_TC5)
 
 namespace diff16 {
 
@@ -955,7 +965,36 @@ inline bool has164kSmem() {
   return big;
 }
 
+#if LF_DIFF16_TC5
+// As with ccOf(), the loaded image is fixed per rank. Pass the address across the
+// TU boundary, never a host snapshot of the step selected during graph capture.
+inline LF_TLS const unsigned long long* tc5Offsets = nullptr;
+inline bool tc5Ready() {
+  static LF_TLS int state = 0;
+  if (state) return state == 1;
+  if (capturingNow()) return false;
+  state = -1;
+  if (!tc5diff16::configure()) return false;
+  void* p = nullptr;
+  CK(cudaGetSymbolAddress(&p, LF_DT_OFF));
+  tc5Offsets = static_cast<const unsigned long long*>(p);
+  (void)tc5a::encoder();
+  state = 1;
+  return true;
+}
+
+// W^T X^T: the short MMA dimension is the number of token rows. Increase it
+// in groups of 16 to avoid a nearly empty second wave on a full B200.
+inline int tc5Rows(int rows) {
+  const int sm = gemm16Sms();
+  return rows <= 16 * sm ? 16 : rows <= 32 * sm ? 32 : 48;
+}
+#endif
+
 inline bool gaActive() {
+#if LF_DIFF16_TC5
+  if (ccOf() == 100) return tc5Ready();
+#endif
 #if LF_DIFF16_GA_SM80
   return sm80AmpereOk();
 #else
@@ -1093,6 +1132,9 @@ inline bool probePackW8(int bn, bool swiglu2) {
 //     (192 CTAs = 1.78 c/SM, halving FP16 weight traffic vs 64x64); M=5000 -> 160x128 (192 CTAs).
 //   - On 56-SM A30: M=1000 -> 128x64 (96 CTAs = 1.71 c/SM), M=2000 -> 128x128 (96 CTAs = 1.71 c/SM).
 inline std::pair<int, int> selectGaTile(int rows, bool bigSmem, bool useW8) {
+#if LF_DIFF16_TC5
+  if (ccOf() == 100 && !useW8) return {tc5Rows(rows), 768};
+#endif
   const int sms = gemm16Sms();
 #if LF_DIFF16_GA_64X64_SM80
   const int ctas128x64  = 12 * ((rows + 127) / 128);
@@ -1179,6 +1221,11 @@ inline std::pair<int, int> selectWideTile(int rows, int N, bool bigSmem, bool is
 // Static (shape, card) eligibility predicates (Rule 2: zero free-memory dependence; guards S=1 starvation
 // and A100 FP16-weight shapes where cuBLAS 64x128_BK64 / 128x128_ST5 is faster).
 inline bool gaShapeOk(int rows, int period, int kO, int kW2, bool useW8) {
+#if LF_DIFF16_TC5
+  if (ccOf() == 100)
+    return !useW8 && rows >= 512 && rows <= INT_MAX - 64 && period > 0 && period <= 65535 &&
+           kO == 768 && kW2 == 1536;
+#endif
   if (rows < 512 || period <= 0 || (rows % period) != 0) return false;
   const int ns = rows / period;
   if (ns <= 0 || ns > 65535 || period > 65535) return false;
@@ -1277,6 +1324,9 @@ struct SlabCache {
   bool     hooked = false;
   std::map<F16Key, const half*> f16Entries;
   std::map<W8Key,  PackedW8>    w8Entries;
+#if LF_DIFF16_TC5
+  std::map<const half*, std::string> tc5Names;
+#endif
 
   void evict() {
     if (slab) {
@@ -1294,6 +1344,9 @@ struct SlabCache {
     fromPool = false;
     f16Entries.clear();
     w8Entries.clear();
+#if LF_DIFF16_TC5
+    tc5Names.clear();
+#endif
   }
 
   void ensureHook() {
@@ -1427,6 +1480,10 @@ inline bool probeGaVariantT(int bm, int bn, bool big, bool l2keep, bool useW8, b
 }
 
 inline bool probeGaVariant(int rows, int I, bool raw, bool act16, bool anyUp, bool useW8) {
+#if LF_DIFF16_TC5
+  // anyUp changes the preceding SwiGLU and Ampere's cache policy, not this product.
+  if (ccOf() == 100) return !useW8 && rows >= 512 && I == 1536 && tc5Ready();
+#endif
   const bool big = has164kSmem();
   const bool l2keep = useGaL2Keep(rows, I, act16, anyUp);
   const auto [bm, bn] = selectGaTile(rows, big, useW8);
@@ -1495,6 +1552,38 @@ inline bool probeUpW8Variant(int rows, int I) {
 // - Calls CACHE.evict() BEFORE allocating any replacement slab (Rule 4 peak-VRAM bound).
 // - Fails at the job level via scratchReportOOM + lfFailJob on OOM or missing pre-capture prep (Rules 3 & 4).
 inline bool prepareSlab(const std::vector<PackSpec>& specs) {
+#if LF_DIFF16_TC5
+  decltype(CACHE.tc5Names) nextNames;
+  if (ccOf() == 100) {
+    if (!tc5Ready()) return false;
+    bool resident = CACHE.slab != nullptr;
+    for (const auto& s : specs) {
+      if (!s.W || s.isW8 || s.swiglu2 || s.colOff || s.ldW != 768 || s.N != 768 || s.bn != 768 ||
+          (s.K != 768 && s.K != 1536)) return false;
+      resident = resident && CACHE.f16Entries.count(F16Key(s.W, s.K, s.ldW, s.colOff, s.N, s.bn));
+    }
+    // PackSpec carries only Wh(name). A segment can contain many tensors, so
+    // recover the names once per slab and check linear()'s exact element count.
+    if (!resident) {
+      for (const auto& s : specs) nextNames.try_emplace(s.W);
+      for (const auto& [name, p] : WH) {
+        auto it = nextNames.find(p);
+        if (it == nextNames.end()) continue;
+        if (!it->second.empty()) return false;  // ambiguous owner
+        it->second = name;
+      }
+    }
+    const auto& names = resident ? CACHE.tc5Names : nextNames;
+    for (const auto& s : specs) {
+      auto it = names.find(s.W);
+      if (it == names.end() || it->second.empty()) return false;
+      auto w = WH.find(it->second);
+      if (w == WH.end() || w->second != s.W || !hasW(w->first) || lenW(w->first) != (size_t)s.K * s.N)
+        return false;
+    }
+    if (resident) return true;
+  }
+#endif
   CACHE.ensureHook();
   if (specs.empty()) return true;
 
@@ -1564,6 +1653,11 @@ inline bool prepareSlab(const std::vector<PackSpec>& specs) {
       half* dstW = reinterpret_cast<half*>(slab + off);
       off += slabAlign((size_t)s.K * (size_t)s.N * sizeof(half));
       const size_t nel = (size_t)s.K * (size_t)s.N;
+#if LF_DIFF16_TC5
+      if (s.bn == 768 && ccOf() == 100) {
+        tc5diff16::pack(s.W, dstW, s.K, STREAM);
+      } else
+#endif
       if (s.bn == 64) {
         packF16SliceK<64><<<blocks(nel), 256, 0, STREAM>>>(s.W, s.K, s.ldW, s.colOff, s.N, dstW);
       } else {
@@ -1576,6 +1670,9 @@ inline bool prepareSlab(const std::vector<PackSpec>& specs) {
   pdlMarkPack();
   CACHE.w8Entries.swap(nextW8);
   CACHE.f16Entries.swap(nextF16);
+#if LF_DIFF16_TC5
+  CACHE.tc5Names.swap(nextNames);
+#endif
   CACHE.slab = slab;
   CACHE.slabBytes = totalBytes;
   CACHE.fromPool = fromPool;
@@ -1678,6 +1775,41 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
 inline bool runLinearGatedAddAdaLn(const half* X, const half* W, void* actPtr, const half* gate, int ldg,
                                    const half* scale, const half* shift, int lds, half* out,
                                    int rows, int K, int period, int I, float alpha, bool raw, bool act16, bool anyUp, bool useW8) {
+#if LF_DIFF16_TC5
+  if (ccOf() == 100) {
+    if (!gaShapeOk(rows, period, 768, I, useW8) || (K != 768 && K != I) || !tc5Offsets ||
+        !X || !out || !actPtr || !gate || !scale || !shift || ldg < 768 || lds < 768 || ((ldg | lds) & 3) ||
+        (((uintptr_t)X | (uintptr_t)out | (uintptr_t)actPtr) & 15) ||
+        (((uintptr_t)gate | (uintptr_t)scale | (uintptr_t)shift) & 7)) return false;
+    const half* wp = lookupF16(W, K, 768, 0, 768, 768);
+    if (!wp) return false;
+    // Match gatedAddAdaLn's Vec, five-sample and approximate token-grid arithmetic.
+    const int sms = tri90::smCount();
+    const bool five = rows == 5 * period;
+    const bool sample = five && period >= 195 && adaTokGrid(act16) && sms >= 114;
+    // The aligned BF16 W8 warp wins before TokW8K, even above 448 when
+    // LF_ADALN_W8_MAX is raised. Its update and affine stay in FP32.
+    // act/out are aligned above, and the stock projection is aligned scratch.
+    const bool w8 = LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && act16 && !raw && five &&
+                    (period <= 194 || (sample && period <= LF_ADALN_W8_MAX)) &&
+                    !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
+                    (((uintptr_t)gate | (uintptr_t)scale | (uintptr_t)shift) & 15) == 0;
+    const bool token = sample && !w8 && period > 448 && rows <= 64 * sms;
+    const bool a2 = token && act16 && !raw && lfmath::allowApprox() && gaaA2On();
+    const bool drop = sample && (token ? act16 : (period >= 384 && period > 2 * sms)) &&
+                      lfmath::allowApprox() && !fp8Denoiser() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
+    const int tile = tc5Rows(rows);
+    const uint64_t stride = (uint64_t)K * sizeof(half);
+    const auto mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, X, {(uint64_t)K, (uint64_t)rows, 1},
+                               {stride, stride * rows}, {32, (uint32_t)tile, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    const auto mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {32, 128, (uint64_t)(K / 32 * 6)},
+                               {64, 8192}, {32, 128, 6}, CU_TENSOR_MAP_SWIZZLE_64B);
+    tc5diff16::launch(mx, mw, tile, {actPtr, gate, scale, shift, out, tc5Offsets, rows, K, period, ldg, lds,
+                                     alpha, raw, act16, sample && !raw, a2, drop}, STREAM);
+    CK(cudaGetLastError());
+    return true;
+  }
+#endif
   if (raw) {
     if (act16) return runLinearGatedAddAdaLnT<true, true>(X, W, actPtr, gate, ldg, scale, shift, lds, out, rows, K, period, I, alpha, anyUp, useW8);
     return runLinearGatedAddAdaLnT<true, false>(X, W, actPtr, gate, ldg, scale, shift, lds, out, rows, K, period, I, alpha, anyUp, useW8);
