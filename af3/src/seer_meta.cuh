@@ -13,7 +13,7 @@
 #define LF_FL_SP_SEER 1
 #endif
 #ifndef LF_FL16_SP_SEER
-#define LF_FL16_SP_SEER 0
+#define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
 
 #if LF_FL_SP_SEER != 0
