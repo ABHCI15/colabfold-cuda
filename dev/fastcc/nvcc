@@ -100,7 +100,9 @@ for c in ([real, '--version'], ['g++', '--version']):
     h.update(vr.stdout + b'\0')
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
-h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else a.replace(root, '@') for a in args if counts(a)]).encode())
+root_re = re.compile(re.escape(root) + r'(?=$|' + re.escape(os.sep) + r')')
+norm_arg = lambda a: root_re.sub('@', a)
+h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
 for f in sorted(seen, key=rel): h.update(f'\0{rel(f)} {seen[f]}'.encode())
 obj = os.path.join(cache, os.path.basename(src)[:-3] + '-' + h.hexdigest()[:32] + '.o')
 def note(w): print(f'fastcc {w} {os.path.basename(src)}', flush=True)

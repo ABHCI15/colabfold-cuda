@@ -347,7 +347,7 @@ class FastccNvccTests(unittest.TestCase):
             self.assertEqual(kind, "passthrough", f"{flag} must bypass cache")
 
     def test_block_comment_and_digraph_include_bypass_cache(self):
-        hdr = self.tree / "src" / "hidden.h"
+        hdr = self.src.parent / "hidden.h"
         hdr.write_text("#define V 1\n", encoding="utf-8")
         out = self.tmp / "inc.o"
         for label, snippet in (
@@ -355,10 +355,39 @@ class FastccNvccTests(unittest.TestCase):
             ("multi-line block comment", '/* line1\nline2 */ #include "hidden.h"\n'),
             ("digraph %:include", '%:include "hidden.h"\n'),
         ):
-            src = self.tree / "src" / "tricky.cu"
+            src = self.src.parent / "tricky.cu"
             src.write_text(snippet + "int f() { return V; }\n", encoding="utf-8")
             kind, _, _, _ = self._run_wrapper(["-c", str(src), "-o", str(out)])
             self.assertEqual(kind, "passthrough", f"{label} must bypass cache")
+
+    def test_root_normalization_requires_path_boundary(self):
+        # Two sibling trees `a` and `b` passing external defines `/tmp/.../a_ext` vs `/tmp/.../b_ext`
+        # must NOT collide on `-DP=@_ext` in the shared cache.
+        tree_a = self.tmp / "a"
+        tree_b = self.tmp / "b"
+        for td in (tree_a, tree_b):
+            td.mkdir()
+            (td / "build.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (td / "u.cu").write_text("int f() { return 1; }\n", encoding="utf-8")
+        out_a = self.tmp / "a.o"
+        out_b = self.tmp / "b.o"
+        ext_a = os.path.realpath(str(tree_a)) + "_ext"
+        ext_b = os.path.realpath(str(tree_b)) + "_ext"
+        old_tree = self.tree
+        try:
+            self.tree = tree_a
+            k1, c1, log1, calls1 = self._run_wrapper(["-c", str(tree_a / "u.cu"), f"-DP={ext_a}", "-o", str(out_a)])
+            self.assertEqual((k1, c1), ("exit", 0))
+            self.assertEqual(len(calls1), 1)
+            self.assertIn("fastcc compiled", log1)
+
+            self.tree = tree_b
+            k2, c2, log2, calls2 = self._run_wrapper(["-c", str(tree_b / "u.cu"), f"-DP={ext_b}", "-o", str(out_b)])
+            self.assertEqual((k2, c2), ("exit", 0))
+            self.assertEqual(len(calls2), 1, "sibling tree external path define falsely hit other tree's cache")
+            self.assertIn("fastcc compiled", log2)
+        finally:
+            self.tree = old_tree
 
 
 if __name__ == "__main__":
