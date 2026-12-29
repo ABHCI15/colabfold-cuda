@@ -2998,9 +2998,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   __syncthreads();
   if (wg == 0) {
     setmaxnreg_dec<24>();
+    auto splitTile = [&](int tile) {
+      return P8 && !TAIL && p.half0 && tile >= p.half0;
+    };
     if (warp == 2 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
+        const bool split = splitTile(tile);
         if constexpr (EARLY_X) {
           // H100A fe9927c: Phase 2 uses only sX[0..48 KiB), so once Phase 1 finishes (m1Done),
           // stage WG1's next 16 KiB of prod8 in sX[48..64 KiB) during the transition!
@@ -3015,11 +3019,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             if (pass && it > 0) mbar_wait(xEmpty, (it - 1) & 1);
             const int c = 1 - pass;
             // A split task is last on this CTA. WG1 only keeps barriers and never waits on xRead.
-#if LF_EF2_HOPPER_WAVE_GEN
-            if (c && p.half0 && tile >= p.half0) continue;
-#else
-            if constexpr (!EDGE) if (c && p.half0 && tile >= p.half0) continue;
-#endif
+            if (c && split) continue;
             uint64_t* ready = c ? xRead : xFull;
             mbar_expect(ready, 16384);
 #pragma unroll
@@ -3034,7 +3034,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           continue;
         }
         if (it > 0) mbar_wait(xEmpty, (it - 1) & 1);
-        mbar_expect(xFull, 2 * FX_WG);
+        mbar_expect(xFull, split ? FX_WG : 2 * FX_WG);
         if constexpr (TAIL) {
           if (tile >= p.body_tiles) {
             const int j0 = (tile - p.body_tiles) * BJ;
@@ -3047,21 +3047,28 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const TileAt at = tileAt(tile, p.half0, p.tiles_j, p.body_tiles, p.eh);
           if (at.edge) {
             const int i0 = at.i0, j0 = at.j0;
-            for (int c = 0; c < NCWG; ++c)
+            for (int c = 0; c < NCWG; ++c) {
+              if (c && split) continue;
               for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * FX_WG + cb * FX_BOX, &p.tm_xe, xFull, j0, i0 + p.eh / 2 * c, 64 * cb);
+            }
             continue;
           }
         }
         const TileAt whole = tileAt(tile, p.half0, p.tiles_j);
         const int i0 = whole.i0, j0 = whole.j0;
-        for (int c = 0; c < NCWG; ++c)
+        for (int c = 0; c < NCWG; ++c) {
+          if (c && split) continue;
           for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * FX_WG + cb * FX_BOX, &p.tm_x, xFull, j0, i0 + c, 64 * cb);
+        }
       }
     } else if (warp == 0 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
         if (it > 0) mbar_wait(zEmpty, (it - 1) & 1);
-        mbar_expect(zFull, 4 * CHUNK_BYTES);
+        // Z is both input and output. In a split wave a full load also
+        // reads rows owned by another CTA. Each store map spans one WG.
+        const bool split = splitTile(tile);
+        mbar_expect(zFull, split ? 2 * CHUNK_BYTES : 4 * CHUNK_BYTES);
         if constexpr (TAIL) {
           if (tile >= p.body_tiles) {
             const int j0 = (tile - p.body_tiles) * BJ;
@@ -3074,15 +3081,17 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const TileAt at = tileAt(tile, p.half0, p.tiles_j, p.body_tiles, p.eh);
           if (at.edge) {
             const int i0 = at.i0, j0 = at.j0;
+            const CUtensorMap* zm = split ? &p.tm_oe : &p.tm_ze;
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_ze, zFull, 64 * kc, j0, i0);
+            for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, zm, zFull, 64 * kc, j0, i0);
             continue;
           }
         }
         const TileAt whole = tileAt(tile, p.half0, p.tiles_j);
         const int i0 = whole.i0, j0 = whole.j0;
+        const CUtensorMap* zm = split ? &p.tm_o : &p.tm_z;
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull, 64 * kc, j0, i0);
+        for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, zm, zFull, 64 * kc, j0, i0);
       }
     } else if (warp == 1 && lane == 0) {
       uint32_t w1c = 0, w2c = 0, p1c = 0;
