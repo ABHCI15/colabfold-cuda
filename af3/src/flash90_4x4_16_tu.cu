@@ -273,9 +273,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     const uint32_t g = (uint32_t)(row0 >> 2);
     const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
     const uint64_t* base = m64 + (((g * 4u + (uint32_t)h) << 6) + (uint32_t)qt0);
+    #pragma unroll 1
     for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[i];
     if constexpr (PAIR8 != 0) {
       if (isPair && row0 + 4 < p.rows) {
+        #pragma unroll 1
         for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[4 * 64 + i];
       }
     }
