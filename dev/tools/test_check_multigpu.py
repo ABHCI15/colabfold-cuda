@@ -152,6 +152,16 @@ class CheckMultiGpuTest(unittest.TestCase):
                 report = json.loads((Path(td) / "multigpu-report.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(report["correctness"]), 2)
 
+    def test_main_rejects_nonpositive_sizes_and_negative_big(self):
+        for bad_flags in (["--sizes=0"], ["--sizes=4,-2"], ["--sizes=abc"], ["--big=-4"]):
+            with self.subTest(flags=bad_flags), \
+                 mock.patch.object(sys, "argv", ["check-multigpu.py", "--skip-build", "--gpus=1", *bad_flags]), \
+                 mock.patch.object(cm, "fold") as fold_mock:
+                with self.assertRaises(SystemExit) as ctx:
+                    cm.main()
+                self.assertEqual(ctx.exception.code, 2)
+                fold_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
