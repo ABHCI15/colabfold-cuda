@@ -3,6 +3,9 @@
 // Included inside diffusion.cuh when LF_DT_F16_SM12 != 0 && LF_AF3_MAIN_TU && LF_FL90 && !LF_EF2_BUILD.
 #pragma once
 #include "dtf16_12.h"
+#ifndef LF_CHAI_DIFF_SM12
+#define LF_CHAI_DIFF_SM12 0
+#endif
 #ifndef LF_DT_F16_SM12_MIN_SMS
 #define LF_DT_F16_SM12_MIN_SMS 150  // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
 #endif
@@ -97,6 +100,30 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   return ran;
 }
 
+#if LF_CHAI_DIFF_SM12
+// Capture-safe readiness + weight-slice warmup check matching run() exact predicates.
+inline bool canRun(const half* X, const half* Y, size_t rows, int K, int N, const std::string& wName) {
+  if (!active() || rows < 256 || K <= 0 || (K & 31) != 0 || N < 64 || (N & 7) != 0 ||
+      !X || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
+      rows > (size_t)INT_MAX / (size_t)std::max(K, N) ||
+      lenW(wName) != (size_t)K * (size_t)N)
+    return false;
+  if (!ensureReady()) return false;
+  const int sms = tri90::smCount();
+  if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
+  if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < sms) return false;
+  const half* wPtr = nullptr;
+  if (capturingNow()) {
+    auto it = WH.find(wName);
+    if (it == WH.end()) return false;
+    wPtr = it->second;
+  } else {
+    wPtr = Wh(wName);
+  }
+  return wPtr && packedSlice(wPtr, K, N, N, 0) != nullptr;
+}
+#endif
+
 // Named-weight full projection entry point (used inside diffLinear16F<half> for exact FP16-F32).
 // Lazy Wh(wName) is called strictly after all shape/arch/readiness guards pass.
 inline bool run(const half* X, half* Y, size_t rows, int K, int N, const std::string& wName,
@@ -109,7 +136,7 @@ inline bool run(const half* X, half* Y, size_t rows, int K, int N, const std::st
   if (!ensureReady()) return false;
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
-  if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < 3 * sms) return false;
+  if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < (LF_CHAI_DIFF_SM12 ? sms : 3 * sms)) return false;
   const half* wPtr = Wh(wName);
   const half* wt = packedSlice(wPtr, K, N, N, 0);
   if (!wt) return false;

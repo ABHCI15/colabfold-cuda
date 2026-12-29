@@ -4798,6 +4798,13 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
 }
 #include "fg2r48l2.h"
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_CHAI_DIFF_SM12
+inline LF_TLS int FG2R48_QKVONLY_READY = -1;
+inline LF_TLS unsigned* FG2R48_QKVONLY_OVF = nullptr;
+#if LF_TOK_PACK12
+inline LF_TLS int FG2R48_QKVONLY_PACK = -1;
+#endif
+#endif
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
 inline LF_TLS bool FG2R48_BIAS_E8 = false;
 inline LF_TLS bool FG2R48_BIAS_E8_RAN = false;
@@ -4807,19 +4814,21 @@ inline LF_TLS unsigned* FG2R48_E8_OVF = nullptr;
 inline LF_TLS int FG2R48_E8_PACK = -1;
 #endif
 #endif
-template <class OT>
+template <class OT, bool QKV_ONLY = false>
 inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
                                    int n, int heads, size_t rows, float scale, const float* qBias
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
                                    , bool biasE8 = false
 #endif
                                    ) {
-  if constexpr (!std::is_same_v<OT, uint8_t> && !std::is_same_v<OT, half>) return false;
-  else {
+  if constexpr ((!std::is_same_v<OT, uint8_t> && !std::is_same_v<OT, half>) ||
+                (QKV_ONLY && (!LF_CHAI_DIFF_SM12 || !std::is_same_v<OT, half>))) {
+    return false;
+  } else {
     const int cc = ccOf();
-    if ((cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+    if ((cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && !QKV_ONLY && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
-    if (biasE8 && cc != 89) return false;
+    if (biasE8 && (QKV_ONLY || cc != 89)) return false;
 #endif
     if (!qkvg || !bias || !out || n < 256 || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
     const size_t sms = (size_t)gemm16Sms();
@@ -4881,6 +4890,30 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
       return true;
     }
 #endif
+#if LF_CHAI_DIFF_SM12
+    if constexpr (QKV_ONLY) {
+      if (FG2R48_QKVONLY_READY < 0) {
+        if (capturingNow()) return false;
+        const bool rdy = fg2r48l2::readyQkvOnly(cc);
+        if (rdy) FG2R48_QKVONLY_OVF = fl90::pvOvfDev();
+        FG2R48_QKVONLY_READY = (rdy && FG2R48_QKVONLY_OVF != nullptr) ? 1 : 0;
+      }
+      if (FG2R48_QKVONLY_READY <= 0 || !FG2R48_QKVONLY_OVF) return false;
+      fl90::PV_HACC_USED = true;
+#if LF_TOK_PACK12
+      const bool packCard = (cc == 120 && (sms < 114 || (LF_TOK_PACK12_HI_SM12 && sms >= 170))) || (cc == 121 && sms < 114);
+      if (packCard && FG2R48_QKVONLY_PACK < 0 && !capturingNow())
+        FG2R48_QKVONLY_PACK = fg2r48l2::readyPackQkvOnly(cc) ? 1 : 0;
+      const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
+      if (packCard && FG2R48_QKVONLY_PACK > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
+        fg2r48l2::launchPackHalfQkvOnly(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, FG2R48_QKVONLY_OVF, STREAM);
+        return true;
+      }
+#endif
+      fg2r48l2::launchHalfQkvOnly(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, FG2R48_QKVONLY_OVF, STREAM);
+      return true;
+    }
+#endif
     static LF_TLS int state = -1;
     static LF_TLS unsigned* ovf = nullptr;
     if (state < 0) {
@@ -4904,13 +4937,41 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
       return true;
     }
 #endif
-    if constexpr (std::is_same_v<OT, uint8_t>)
+    if constexpr (std::is_same_v<OT, uint8_t>) {
       fg2r48l2::launchOut8(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);
-    else
+    } else {
       fg2r48l2::launchHalf(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);
+    }
     return true;
   }
 }
+#if LF_CHAI_DIFF_SM12
+inline bool flashGrid2R48L2Sm12QkvOnlyReady(const half* qkv, const half* bias, int stride, const half* out,
+                                            int n, int heads, size_t rows, const float* qBias) {
+  const int cc = ccOf();
+  if ((cc != 120 && cc != 121) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (!qkv || !bias || !out || n < 256 || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
+  const size_t sms = (size_t)gemm16Sms();
+  const size_t blks = (size_t)((n + fg2r48l2::BQ - 1) / fg2r48l2::BQ) * rows * (size_t)heads;
+  if (blks < sms || (stride & 7) != 0) return false;
+  if (((uintptr_t)qkv | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
+  if (qBias && ((uintptr_t)qBias & 3u)) return false;
+  if (!fitsSmem(fg2r48l2::SMEM)) return false;
+  if (FG2R48_QKVONLY_READY < 0) {
+    if (capturingNow()) return false;
+    const bool rdy = fg2r48l2::readyQkvOnly(cc);
+    if (rdy) FG2R48_QKVONLY_OVF = fl90::pvOvfDev();
+    FG2R48_QKVONLY_READY = (rdy && FG2R48_QKVONLY_OVF != nullptr) ? 1 : 0;
+  }
+  if (FG2R48_QKVONLY_READY <= 0 || !FG2R48_QKVONLY_OVF) return false;
+#if LF_TOK_PACK12
+  const bool packCard = (cc == 120 && (sms < 114 || (LF_TOK_PACK12_HI_SM12 && sms >= 170))) || (cc == 121 && sms < 114);
+  if (packCard && FG2R48_QKVONLY_PACK < 0 && !capturingNow())
+    FG2R48_QKVONLY_PACK = fg2r48l2::readyPackQkvOnly(cc) ? 1 : 0;
+#endif
+  return true;
+}
+#endif
 #endif
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
                               int n, int heads, size_t rows, float scale, const float* qBias
