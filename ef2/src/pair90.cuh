@@ -4280,6 +4280,7 @@ static_assert(F16_SMEM <= 232448, "triOutTrans90F16K shared memory over sm_90's 
 #define LF_TRI90_F16_L2H 0  // L2 evict_first on streaming X/Z/O + evict_last(0.5) on reused weights W/W1/W2 (0-BYTE exact)
 #endif
 #if LF_TRI90 && LF_TRI90_F16_L2H
+T90_DEVI uint64_t f16_evict_first() { uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
 T90_DEVI uint64_t f16_evict_last05() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 0.5;\n" : "=l"(pol)); return pol; }
 T90_DEVI void f16_tma3_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
@@ -4309,7 +4310,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
 #if LF_TRI90_F16_L2H
-  const uint64_t polF = dt_evict_first(), polL = f16_evict_last05();
+  const uint64_t polF = f16_evict_first(), polL = f16_evict_last05();
 #endif
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   if (tid == 0) {
