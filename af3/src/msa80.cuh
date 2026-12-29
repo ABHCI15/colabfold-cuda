@@ -28,12 +28,8 @@ namespace msa80 {
 
 #if defined(LF_AF3_MAIN_TU) && !defined(LF_MSA80_DEVICE_ONLY) && LF_MSA80 && (LF_TC5_MSA & 1)
 #define M80_TC5_OPM 1
-// Cold capture cannot populate either weight cache. Let the same mma.sync
-// kernel read [1024,C] directly, zero-filling the short final panel.
-struct OpmWeight { const half* data; bool direct; };
 #else
 #define M80_TC5_OPM 0
-using OpmWeight = const half*;
 #endif
 
 #define M80_DEVI __device__ __forceinline__
@@ -68,16 +64,25 @@ __global__ void packOpmWOutK(const half* __restrict__ W, int C, half* __restrict
 }
 
 // PT: __nv_bfloat16, __half, or float (pair storage); C in {128, 256, 320, 384, 448, 512}; AFTER: opmBiasAfterNorm
+#if M80_TC5_OPM
+template <class PT, int C, bool AFTER, bool DIRECT = false>
+__device__ __forceinline__ void
+opmOut80Body(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
+             const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
+             int i0, int bi, int n, float up) {
+#else
 template <class PT, int C, bool AFTER>
 __global__ void __launch_bounds__(256, 2)
-#if M80_TC5_OPM
-opmOut80K(const half* __restrict__ P, OpmWeight Wt, const float* __restrict__ bias,
-#else
 opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
-#endif
           const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
           int i0, int bi, int n, float up) {
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if M80_TC5_OPM
+  if constexpr (DIRECT && (__CUDA_ARCH__ != 1000)) return;
+#else
+  constexpr bool DIRECT = false;
+#endif
   constexpr int GROUPS = (C + 127) / 128;
   const int grp = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % GROUPS);
   const size_t tileIdx = (gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / GROUPS);
@@ -93,12 +98,8 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
   const int g = lane >> 2, tig = lane & 3;
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 
-#if M80_TC5_OPM
-  const int stride = Wt.direct ? C : 128;
-  const half* Wg = Wt.data + (size_t)grp * (Wt.direct ? 128 : 1024 * 128);
-#else
-  const half* Wg = Wt + (size_t)grp * 1024 * 128;
-#endif
+  constexpr int stride = DIRECT ? C : 128;
+  const half* Wg = Wt + (size_t)grp * (DIRECT ? 128 : 1024 * 128);
 
   // Per-thread copy geometry for A [128][32] (2 x 16B) and B [32][128] (2 x 16B)
   const int rA0 = tid >> 2, cA0 = (tid & 3) * 8;
@@ -119,32 +120,19 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
       srcA[i] = P;
     }
   }
-#if M80_TC5_OPM
-  const bool liveB = !Wt.direct || grp * 128 + nB0 < C;
+  const bool liveB = !DIRECT || grp * 128 + nB0 < C;
   const half* srcB0 = Wg + (size_t)kB0 * stride + (liveB ? nB0 : 0);
-#else
-  const half* srcB0 = Wg + (size_t)kB0 * 128 + nB0;
-#endif
   const size_t kStepA = (size_t)n * 32;
 
   auto issue = [&](int kc, int st) {
     half* base = smH + (size_t)st * OPM_STAGE_HALVES;
     if (kc < 32) {
       const size_t aOff = (size_t)kc * kStepA;
-#if M80_TC5_OPM
       const size_t bOff = (size_t)kc * 32 * stride;
-#else
-      const size_t bOff = (size_t)kc * 32 * 128;
-#endif
       cpAsync16(base + dA0,        srcA[0] + aOff, okA[0]);
       cpAsync16(base + dA0 + 2048, srcA[1] + aOff, okA[1]);
-#if M80_TC5_OPM
       cpAsync16(base + dB0,        srcB0 + bOff,               liveB);
       cpAsync16(base + dB0 + 2048, srcB0 + bOff + 16 * stride, liveB);
-#else
-      cpAsync16(base + dB0,        srcB0 + bOff,        true);
-      cpAsync16(base + dB0 + 2048, srcB0 + bOff + 2048, true);
-#endif
     }
     cpCommit();
   };
@@ -262,6 +250,24 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+
+#if M80_TC5_OPM
+template <class PT, int C, bool AFTER>
+__global__ void __launch_bounds__(256, 2)
+opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
+          const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
+          int i0, int bi, int n, float up) {
+  opmOut80Body<PT, C, AFTER, false>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
+}
+
+template <class PT, int C, bool AFTER>
+__global__ void __launch_bounds__(256, 2)
+opmOut80DirectK(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
+                const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
+                int i0, int bi, int n, float up) {
+  opmOut80Body<PT, C, AFTER, true>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
+}
+#endif
 
 // =================================================================================================
 // 2. opmInWide: Fused OPM front end for CM in {128, 192}, O = 32 (single or dual LayerNorm)
@@ -789,13 +795,17 @@ inline const half* packOpmWOut(const half* W, int C) {
   }
   const int groups = (C + 127) >> 7;
   const size_t nel = (size_t)groups * 1024 * 128;
+#if M80_TC5_OPM
+  half* Wt = dev >= 0 ? tc5msa::allocDev(dev, nel) : wpool<half>(nel);
+#else
   half* Wt = wpool<half>(nel);
+#endif
   packOpmWOutK<<<(unsigned)((nel + 255) / 256), 256, 0, STREAM>>>(W, C, Wt);
   return cache[key] = Wt;
 }
 
 template <class PT, int C>
-inline void launchOpmOut(const half* P, OpmWeight Wt, const float* bias, const float* norm, float* pair,
+inline void launchOpmOut(const half* P, const half* Wt, const float* bias, const float* norm, float* pair,
                          float* keep, int i0, int bi, int n, float up, bool after) {
   constexpr int GROUPS = (C + 127) / 128;
   const size_t pp = (size_t)bi * n;
@@ -804,26 +814,66 @@ inline void launchOpmOut(const half* P, OpmWeight Wt, const float* bias, const f
   const dim3 grid = rowTiles <= 65535 ? dim3(GROUPS, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * GROUPS), 1);
   if (after) {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((opmOut80K<PT, C, true>), (int)OPM_OUT_SMEM); attr = true; }
+    if (!attr) {
+#if M80_TC5_OPM
+      CaptureRelaxed scope;
+#endif
+      smemAttr((opmOut80K<PT, C, true>), (int)OPM_OUT_SMEM);
+      attr = true;
+    }
     opmOut80K<PT, C, true><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
   } else {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((opmOut80K<PT, C, false>), (int)OPM_OUT_SMEM); attr = true; }
+    if (!attr) {
+#if M80_TC5_OPM
+      CaptureRelaxed scope;
+#endif
+      smemAttr((opmOut80K<PT, C, false>), (int)OPM_OUT_SMEM);
+      attr = true;
+    }
     opmOut80K<PT, C, false><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
   }
   CK(cudaGetLastError());
 }
+
+#if M80_TC5_OPM
+template <class PT, int C>
+inline void launchOpmOutDirect(const half* P, const half* Wt, const float* bias, const float* norm, float* pair,
+                               float* keep, int i0, int bi, int n, float up, bool after) {
+  constexpr int GROUPS = (C + 127) / 128;
+  const size_t pp = (size_t)bi * n;
+  const size_t rowTiles = (pp + OPM_BM - 1) / OPM_BM;
+  if (rowTiles == 0) return;
+  const dim3 grid = rowTiles <= 65535 ? dim3(GROUPS, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * GROUPS), 1);
+  if (after) {
+    static LF_TLS bool attr = false;
+    if (!attr) { CaptureRelaxed scope; smemAttr((opmOut80DirectK<PT, C, true>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOut80DirectK<PT, C, true><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { CaptureRelaxed scope; smemAttr((opmOut80DirectK<PT, C, false>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOut80DirectK<PT, C, false><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
+  }
+  CK(cudaGetLastError());
+}
+#endif
 
 template <int C>
 inline void runOpmOutWidth(bool p16, const half* P, const half* Wout, const float* bias, const float* norm,
                            float* pair, float* keep, int i0, int bi, int n, float up, bool after) {
 #if M80_TC5_OPM
   const half* packed = packOpmWOut(Wout, C);
-  if (!packed && !tc5msa::aligned(Wout)) {
-    fprintf(stderr, "runOpmOut capture requires 16-byte aligned weights or an eager pack\n");
-    lfExit(1);
+  if (!packed) {
+    if (!tc5msa::aligned(Wout))
+      lfFailJob("runOpmOut capture requires 16-byte aligned weights or an eager pack");
+    if (p16) {
+      launchOpmOutDirect<P16, C>(P, Wout, bias, norm, pair, keep, i0, bi, n, up, after);
+    } else {
+      launchOpmOutDirect<float, C>(P, Wout, bias, norm, pair, keep, i0, bi, n, up, after);
+    }
+    return;
   }
-  const OpmWeight Wt{packed ? packed : Wout, !packed};
+  const half* Wt = packed;
 #else
   const half* Wt = packOpmWOut(Wout, C);
 #endif
@@ -839,7 +889,7 @@ inline void runOpmOut(bool p16, int C, const half* P, const half* Wout, const fl
 #if defined(LF_AF3_MAIN_TU) && M80_TC5_OPM
   if (ccOf() == 100) {
     // Both paths require trunk's mask-product plane. There is no implicit count.
-    if (!norm) { fprintf(stderr, "runOpmOut requires norm\n"); lfExit(1); }
+    if (!norm) lfFailJob("runOpmOut requires norm");
     if (tc5msa::tryOpm(p16, C, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after)) return;
   }
 #endif
@@ -899,7 +949,13 @@ inline void runVgToHeads128(const half* ln, const half* Wv, const half* Wg,
   if (ccOf() == 100 && tc5msa::tryVg(ln, Wv, Wg, vh, gate, sc, n, ldw)) return;
 #endif
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(vgToHeads128K, (int)SMEM_VG128); attr = true; }
+  if (!attr) {
+#if defined(LF_AF3_MAIN_TU) && LF_MSA80 && (LF_TC5_MSA & 2)
+    CaptureRelaxed scope;
+#endif
+    smemAttr(vgToHeads128K, (int)SMEM_VG128);
+    attr = true;
+  }
   dim3 grid(4u, (unsigned)((ldw + 3) / 4), (unsigned)((sc + ATT128_R - 1) / ATT128_R));
   vgToHeads128K<<<grid, 128, SMEM_VG128, STREAM>>>(ln, Wv, Wg, vh, gate, sc, n, ldw);
   CK(cudaGetLastError());
@@ -911,7 +967,13 @@ inline void runFromHeadsOut128(const half* oh, const half* gate, const half* Wou
   if (ccOf() == 100 && tc5msa::tryOut(oh, gate, Wout, msa, sc, n)) return;
 #endif
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(fromHeadsOut128K, (int)SMEM_OUT128); attr = true; }
+  if (!attr) {
+#if defined(LF_AF3_MAIN_TU) && LF_MSA80 && (LF_TC5_MSA & 2)
+    CaptureRelaxed scope;
+#endif
+    smemAttr(fromHeadsOut128K, (int)SMEM_OUT128);
+    attr = true;
+  }
   dim3 grid((unsigned)((n + 3) / 4), (unsigned)((sc + ATT128_R - 1) / ATT128_R));
   fromHeadsOut128K<<<grid, 256, SMEM_OUT128, STREAM>>>(oh, gate, Wout, msa, sc, n);
   CK(cudaGetLastError());

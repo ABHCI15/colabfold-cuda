@@ -14,12 +14,14 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #if defined(LF_AF3_MAIN_TU)
+#include <algorithm>
 #include <map>
 #include <tuple>
+#include <vector>
 #endif
 
 namespace tc5msa {
-bool configure(int device, bool capture, size_t limit);
+bool configure(int device, bool capture);
 void pack(const half* w, half* t, int K, int N, cudaStream_t stream);
 #if LF_TC5_MSA & 1
 void opm(bool p16, int C, const half* P, const CUtensorMap& w, const float* bias, const float* norm,
@@ -44,7 +46,42 @@ inline bool capturing() {
 
 inline bool ready(int& device, bool capture) {
   CK(cudaGetDevice(&device));
-  return configure(device, capture, smemLimit());
+  return configure(device, capture);
+}
+
+// Per-device bump-slab pool so single-thread multi-device caches never alias a slab from another ordinal.
+inline half* allocDev(int device, size_t nel) {
+  struct DevPool {
+    char* chunk = nullptr;
+    size_t used = 0, have = 0;
+    std::vector<char*> chunks;
+  };
+  static LF_TLS std::map<int, DevPool> pools;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      int orig = -1;
+      CK(cudaGetDevice(&orig));
+      for (auto& kv : pools) {
+        if (kv.first != orig) CK(cudaSetDevice(kv.first));
+        for (char* c : kv.second.chunks) CK(lfFree(c));
+        if (kv.first != orig) CK(cudaSetDevice(orig));
+      }
+      pools.clear();
+    });
+    hooked = true;
+  }
+  DevPool& dp = pools[device];
+  const size_t bytes = (nel * sizeof(half) + 255) / 256 * 256;
+  if (dp.used + bytes > dp.have) {
+    dp.have = std::max<size_t>(bytes, (size_t)16 << 20);
+    CK(keptMalloc(&dp.chunk, dp.have));
+    dp.chunks.push_back(dp.chunk);
+    dp.used = 0;
+  }
+  half* p = reinterpret_cast<half*>(dp.chunk + dp.used);
+  dp.used += bytes;
+  return p;
 }
 
 // Two adjacent 64-wide K tiles are separate SW128 atoms. TMA zero-fills
@@ -72,7 +109,7 @@ inline bool weight(CUtensorMap& m, const half* w, int K, int N, int device, bool
       hooked = true;
     }
     // The pool cannot give back a single slice. Retry encoding into the same allocation.
-    it = cache.emplace(key, Entry{wpool<half>((size_t)K * N)}).first;
+    it = cache.emplace(key, Entry{allocDev(device, (size_t)K * N)}).first;
   }
   Entry& e = it->second;
   if (!e.ready) {

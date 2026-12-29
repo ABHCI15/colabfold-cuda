@@ -2,6 +2,7 @@
 // image contains only stubs, distinguished by the native launch bound.
 #include "tc5msa.h"
 #if LF_TC5_MSA & 3
+#include <set>
 #include "pair16.h"
 
 namespace tc5msa {
@@ -383,16 +384,18 @@ bool native(Kernel f, int bytes, size_t limit) {
 }
 }  // namespace
 
-bool configure(int device, bool capture, size_t limit) {
-  static thread_local int configured = -1;
-  if (device == configured) return true;
+bool configure(int device, bool capture) {
+  static thread_local std::set<int> configured;
+  if (configured.count(device)) return true;
   if (capture) return false;
-  int major = 0, minor = 0;
+  int major = 0, minor = 0, optin = 0;
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  const size_t limit = optin > 0 ? (size_t)optin : 0;
   if (major != 10 || minor != 0 || !native(packK, 0, limit)) return false;
 #if LF_TC5_MSA & 1
   if (!native(opmK, OpmBytes, limit)) return false;
@@ -400,7 +403,7 @@ bool configure(int device, bool capture, size_t limit) {
 #if LF_TC5_MSA & 2
   if (!native(vgK, VgBytes, limit) || !native(outK, OutBytes, limit)) return false;
 #endif
-  configured = device;
+  configured.insert(device);
   return true;
 }
 
