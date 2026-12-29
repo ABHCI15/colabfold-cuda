@@ -13,6 +13,10 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef LF_GRAD_FLASH80
+#define LF_GRAD_FLASH80 0
+#endif
+
 namespace grad {
 namespace flash {
 
@@ -1332,16 +1336,26 @@ inline HSrc hsrc(const X* x, int ld, int B, int N, int H) {
   s.N = Np; s.W = DP;
   return s;
 }
+#if LF_GRAD_FLASH80
+template <class OT>
+inline bool launchFwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, const HSrc& ks_, const HSrc& vs_,
+                          OT* o, int ldo, float* lse);
+#endif
 template <int D, class X, class OT = float>
 inline void forwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, const X* v, int ldv,
                       OT* o, int ldo, float* lse) {
   Scratch scratch;
   const int Npq = (a.Q + 63) / 64 * 64, Npk = (a.K + 63) / 64 * 64;
   const HSrc qs_ = hsrc<D>(q, ldq, a.B, a.Q, a.H), ks_ = hsrc<D>(k, ldk, a.B, a.K, a.H), vs_ = hsrc<D>(v, ldv, a.B, a.K, a.H);
+  const BiasTile bt = biasBf(a, Npq, Npk);
+#if LF_GRAD_FLASH80
+  if constexpr (D == 32) {
+    if (launchFwdBf80<OT>(a, bt, qs_, ks_, vs_, o, ldo, lse)) return;
+  }
+#endif
   static bool attr = false;
   const size_t smem = fwdBfSmem<D>();
   if (!attr) { GK(cudaFuncSetAttribute(fwdBf<D, OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); attr = true; }
-  const BiasTile bt = biasBf(a, Npq, Npk);
   const size_t grid = (size_t)((a.Q + BR - 1) / BR) * a.H * a.B;
   fwdBf<D, OT><<<(unsigned)grid, THREADS, smem, STREAM>>>(a, bt, qs_, ks_, vs_, o, ldo, lse);
 }
@@ -1573,6 +1587,9 @@ __global__ void keyTermsK(Sdpa a, float* __restrict__ out, int Kp) {
 }  // namespace flash
 }  // namespace grad
 #include "flash_tc5.cuh"
+#if LF_GRAD_FLASH80
+#include "flash80.cuh"
+#endif
 namespace grad {
 namespace flash {
 // the grid attention's forward through gridFwdBf where its shape allows (false: the caller takes the general path);
@@ -1591,6 +1608,11 @@ inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const 
   const BiasTile bt = biasBf(a, Npq, Npk);
   float* ka2 = ARENA.get((size_t)a.B * Npk);   // (no per-key bias here: keyAdd is the same for every head)
   keyTermsK<<<blocks((size_t)a.B * Npk), 256, 0, STREAM>>>(a, ka2, Npk);
+#if LF_GRAD_FLASH80
+  if (a.D == 32 && a.B > 0 && a.Q > 0 && a.K > 0 && !(tc && tc5::ready())) {
+    if (launchGridFwdBf80(a, bt, q, ldq, k, ldk, v, ldv, o, ldo, lse, gate, ldg, og, ldog, ka2, Npk)) return true;
+  }
+#endif
   // (one row of 64 queries a block: two rows sharing the bias tile, or 128 queries sharing K and V, measured the same
   // at 512 tokens - 11.6, 11.6 and 11.5 ms a pairformer block's forward - though the kernel reads L2 at 74% of its
   // throughput: what is left is latency, ~15 instructions a score at 4 blocks of 4 warps an SM. Where shared memory
@@ -1731,6 +1753,15 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
   bool rowShared = a.bias[0].grad || a.bias[1].grad;
   for (int j = 0; j < 2; ++j)
     if (a.bias[j].grad && a.bias[j].sb != 0) rowShared = false;
+#if LF_GRAD_FLASH80
+  if constexpr (D == 32) {
+    if (!clusters && launchBwdBf80<DKV>(a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV,
+                                        dqoK, ldqo, cnt, rowShared, fx[0] != nullptr || fx[1] != nullptr)) {
+      if (dqo && !inK) narrowDqK<<<blocks((size_t)a.B * a.Q * a.H * D), 256, 0, STREAM>>>(dq, lddq, dqo, ldqo, a.H * D, (size_t)a.B * a.Q);
+      return;
+    }
+  }
+#endif
   if (clusters && rowShared && a.B % CR == 0) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3((unsigned)grid); cfg.blockDim = dim3(THREADS); cfg.dynamicSmemBytes = smemC; cfg.stream = STREAM;
