@@ -8,7 +8,7 @@ struct Packed {
   uint8_t* w8 = nullptr;
   uint16_t* sfW = nullptr;
   CUtensorMap tmW{};
-#if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12
   CUtensorMap tmW2{};  // C=384 only: same packed weights, 128-row box instead of 64
 #endif
   const half *wp = nullptr, *wgate = nullptr, *wgl = nullptr;
@@ -59,7 +59,7 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
   CK(keptMalloc(&p.w8, (size_t)ntot * 128 * (size_t)C));
   CK(keptMalloc(&p.sfW, (size_t)ntot * (size_t)nk64 * 128 * sizeof(uint16_t)));
   bool encoded = encodeWeightMap(&p.tmW, p.w8, C);
-#if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12
   if (encoded && C == 384) encoded = encodeWeightMap2P(&p.tmW2, p.w8, C);
 #endif
   if (!encoded) {
@@ -104,7 +104,13 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
     return false;
   unsigned* ovf = nullptr;
   const int minWide = C == 384 ? LF_MXFP8_TRIIN_1PWIDE_384_MIN_N : LF_MXFP8_TRIIN_1PWIDE_MIN_N;
-  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && n < minWide &&
+  const bool bigSmemOk =
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
+      (C == 384 ? fitsSmem(SMEM_1P384) : (C == 512 ? fitsSmem(SMEM_1P512) : true));
+#else
+      true;
+#endif
+  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && (n < minWide || !bigSmemOk) &&
                          (C == 320 || C == 384 || C == 512);
   if (!ensureReady(C, shortWide, ovf)) return false;
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
@@ -136,7 +142,7 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   const int liveAb = (K + 31) / 32;
   fl90::PV_HACC_USED = true;
   const CUtensorMap* tmW = &p->tmW;
-#if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12
   if (C == 384) tmW = &p->tmW2;
 #endif
   return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, tmW, p->sfW,
