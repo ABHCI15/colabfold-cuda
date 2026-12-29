@@ -690,6 +690,9 @@ mx8ToutTinK(const __grid_constant__ CUtensorMap tmWout,
     }
     if (__any_sync(~0u, badProl) && lane == 0 && ovf) atomicExch(ovf, 1u);
   }
+  if constexpr (SPLIT_CG) {
+    fence_async_smem();  // Order generic-proxy sRed accesses in sm[0..16KB) before issueWin(0/1) TMA writes
+  }
   __syncthreads();
 
   // ==================== PHASE 2: Incoming mx8triin12 (exact stock tile/pack layout, in-place t2) ====================
