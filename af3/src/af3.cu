@@ -810,7 +810,7 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
 #if LF_TRI_PURE32_I8
     trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&
-        lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89);
+        lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86);
 #endif
 #if LF_TRI_CHROUTE_Q4
     trimul_chroute_q4::modelOn = (LF_TRI_CHROUTE_Q4 == 2 || m == "openbind0") && lfmath::allowApprox() &&

@@ -123,6 +123,7 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
   const half2 hHalf = __float2half2_rn(0.5f);
   const half2 hQtr  = __float2half2_rn(0.25f);
 
+  __syncwarp();  // ensure prior lane-strided staging into wBuf is visible before cross-lane reads
   float amax = 0.f;
   for (int st = 0; st < nSteps; ++st) {
     int k = -1;
@@ -248,7 +249,7 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
   }
   if (lane == 0) {
     const float corr = use256 ? 1.0f : 1.4142135623730951f;
-    *sOut  = (amax * corr * invPreScale) * (1.f / 127.f);
+    *sOut  = (amax * (corr * (1.f / 127.f))) * invPreScale;
     *muOut = mu;
   }
 }
@@ -403,8 +404,8 @@ quantIn_pure32_k(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
                         *reinterpret_cast<const uint32_t*>(&h2),
                         *reinterpret_cast<const uint32_t*>(&h3));
     };
-    uint4 u0 = (k0 < N) ? load8bf16(xHead + (size_t)k0 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 u1 = (k1 < N) ? load8bf16(xHead + (size_t)k1 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u0 = (k0 < N && gCol < N) ? load8bf16(xHead + (size_t)k0 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u1 = (k1 < N && gCol < N) ? load8bf16(xHead + (size_t)k1 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
     if (k0 < Kpad) {
       auto storePair = [&](int p, uint32_t w0, uint32_t w1) {
         const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0));
@@ -649,7 +650,7 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
 }  // namespace
 
 bool eligible(int cc, int np, size_t cs, int C) {
-  if (cc != 80 && cc != 86 && cc != 89) return false;
+  if (cc != 80 && cc != 86) return false;
   if (np < LF_TRI_PURE32_MIN_NP || np > 3072) return false;
   if (C <= 0 || C > 256) return false;
   if (cs != (size_t)np * (size_t)np) return false;

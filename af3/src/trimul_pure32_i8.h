@@ -26,7 +26,7 @@
 namespace trimul_pure32_i8 {
 
 inline constexpr const char* workKey = "tripure32.ws";
-inline bool modelOn = false;
+inline thread_local bool modelOn = false;
 inline thread_local bool foldOn = false;
 
 bool eligible(int cc, int np, size_t cs, int C);
