@@ -1663,25 +1663,27 @@ static int foldMain(int argc, char** argv) {
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
     struct PendingNpy { std::string part, finalPath; };
     std::vector<PendingNpy> pending;      // (written to <name>.part and committed only once this group finishes without overflow and wins)
-    bool pendingHandled = false;
     struct PendingNpyGuard {
       std::vector<PendingNpy>& files;
-      bool& handled;
-      ~PendingNpyGuard() noexcept {
-        if (!handled) for (const auto& p : files) unlink(p.part.c_str());
+      size_t next = 0;
+      void discard() noexcept {
+        for (; next < files.size(); ++next) unlink(files[next].part.c_str());
       }
-    } pendingGuard{ pending, pendingHandled };
+      ~PendingNpyGuard() noexcept { discard(); }
+    } pendingGuard{pending};
     auto npyPath = [&](const std::string& name) {
       std::string part = name + ".part";
       pending.push_back({ part, name });
       return part;
     };
     auto commitPendingNpy = [&](bool keep) {
-      pendingHandled = true;
-      for (const auto& p : pending) {
-        if (!keep) unlink(p.part.c_str());
-        else if (rename(p.part.c_str(), p.finalPath.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
-          lfFailJob("Error: cannot write " + p.finalPath + ": " + strerror(errno));
+      if (!keep) { pendingGuard.discard(); return; }
+      for (size_t& i = pendingGuard.next; i < pending.size(); ++i) {
+        const auto& p = pending[i];
+        if (rename(p.part.c_str(), p.finalPath.c_str()) != 0) {
+          const int err = errno;
+          pendingGuard.discard();     // lfFailJob can exit without unwinding on the command line.
+          lfFailJob("Error: cannot write " + p.finalPath + ": " + strerror(err));
         }
       }
     };
