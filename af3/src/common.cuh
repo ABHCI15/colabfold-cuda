@@ -1169,12 +1169,34 @@ struct ResidentInt8 { const signed char* codes; size_t elements; int block;
 inline size_t residentScaleBytes(const BRec& b) { return 4 * (size_t)b.rowBlocks * b.block; }
 struct Model {
   std::map<std::string, Entry> index;
-  std::map<std::string, int> textMeta;    // non-numeric `m` keys per segment, for duplicate detection
+  std::map<std::string, int> textMeta;    // text-only metadata keys per segment, for duplicate detection
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   // Optional derived resident-weight caches. Notify before resident names/storage can be reused;
   // ordinary input unloads do not invalidate a resident tower.
   std::vector<std::function<void()>> residentForgetHooks;
+
+  // AF2's exporter writes its model name as text. Every other metadata key
+  // must be numeric so a bad job can be rejected before a required meta() read.
+  enum class MetaKind { Number, Text, Invalid };
+  static MetaKind readMeta(std::istream& in, const std::string& name, double& value) {
+    std::string raw, extra;
+    if (!(in >> raw)) return MetaKind::Invalid;
+    const MetaKind text = name == "meta/model" ? MetaKind::Text : MetaKind::Invalid;
+    if (in >> extra) return text;
+    const size_t pos = (raw[0] == '+' || raw[0] == '-') ? 1 : 0;
+    if (pos + 1 < raw.size() && raw[pos] == '0' && (raw[pos + 1] == 'x' || raw[pos + 1] == 'X'))
+      return text;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(raw.c_str(), &end);
+    if (end != raw.c_str() + raw.size()) return text;
+    // A rounded, nonzero subnormal is still a usable value.
+    if (!std::isfinite(v) || (errno == ERANGE && v == 0.0)) return MetaKind::Invalid;
+    value = v;
+    return MetaKind::Number;
+  }
+
   bool tryLoad(const std::string& dir, std::string& err) {
     std::ifstream idx(dir + "/model.idx");
     if (!idx) { err = "no " + dir + "/model.idx"; return false; }
@@ -1199,24 +1221,11 @@ struct Model {
       if (!(in >> kind >> name)) return rollback(-1, "malformed line in " + dir + "/model.idx");
       Entry e{kind, 0, 0, 0, seg};
       if (kind == 'm') {
-        std::string raw;
-        if (!(in >> raw)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
         if (index.count(name) || textMeta.count(name)) return rollback(-1, name + " is in two model directories");
-        std::string extra;
-        // Non-numeric metadata (e.g. AF2's `m meta/model <name>`): track key without inserting a bogus 0.0 entry.
-        if (in >> extra) { textMeta[name] = seg; continue; }
-        const size_t pos = (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) ? 1 : 0;
-        if (pos + 1 < raw.size() && raw[pos] == '0' && (raw[pos + 1] == 'x' || raw[pos + 1] == 'X')) {
-          textMeta[name] = seg;
-          continue;
-        }
-        errno = 0;
-        char* end = nullptr;
-        const double v = std::strtod(raw.c_str(), &end);
-        if (end != raw.c_str() + raw.size()) { textMeta[name] = seg; continue; }
-        if (errno == ERANGE && (std::isinf(v) || v == 0.0))
+        const auto type = readMeta(in, name, e.value);
+        if (type == MetaKind::Invalid)
           return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
-        e.value = v;
+        if (type == MetaKind::Text) { textMeta[name] = seg; continue; }
       } else {
         if (!(in >> e.offset >> e.length))
           return rollback(-1, "malformed tensor line for " + name + " in " + dir + "/model.idx");
@@ -1281,6 +1290,7 @@ struct Model {
     int seg = (int)segs.size();
     Segment sg{nullptr, 0, nullptr}; sg.bundle = true; sg.dir = dir;
     auto addMeta = [&](const std::string& name, double v) {
+      if (textMeta.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
       auto it = index.find(name);
       if (it != index.end()) {
         if (it->second.kind != 'm' || it->second.value != v) { fprintf(stderr, "%s is in two bundles, differently\n", name.c_str()); lfExit(1); }
@@ -1303,7 +1313,7 @@ struct Model {
       size_t n = b.elements;
       if (map) { byName[name] = b; shapeOf[name] = std::vector<long long>(shape.begin(), shape.end()); continue; }
       std::string key = prefix + "/" + name;
-      if (index.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); lfExit(1); }
+      if (index.count(key) || textMeta.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); lfExit(1); }
       if (!residentPrefix.empty() && b.kind == 6 && !name.compare(0, residentPrefix.size(), residentPrefix)) {
         auto align = [](size_t v) { return (v + 255) / 256 * 256; };
         Segment::Res r{b, align(sg.residentBytes), 0};
@@ -1331,8 +1341,22 @@ struct Model {
       const std::string mapName = "the weight walk";
       std::string line; std::map<std::string, int> srcIndex;
       while (std::getline(mf, line)) {
-        std::istringstream in(line); char kind; std::string name; in >> kind >> name;
-        if (kind == 'm') { double v; in >> v; addMeta(name, v); continue; }
+        std::istringstream in(line); char kind; std::string name;
+        if (!(in >> kind >> name)) { fprintf(stderr, "%s: malformed line\n", mapName.c_str()); lfExit(1); }
+        if (kind == 'm') {
+          double v = 0;
+          const auto type = readMeta(in, name, v);
+          if (type == MetaKind::Invalid) {
+            fprintf(stderr, "%s: malformed metadata line for %s\n", mapName.c_str(), name.c_str()); lfExit(1);
+          }
+          if (type == MetaKind::Text) {
+            if (index.count(name) || textMeta.count(name)) {
+              fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1);
+            }
+            textMeta[name] = seg;
+          } else addMeta(name, v);
+          continue;
+        }
         BRec b{};
         size_t n;
         if (kind == 'b') {
@@ -1394,7 +1418,7 @@ struct Model {
           b.kind = 5; b.file = -1; g.rec = (int)sg.recs.size(); sg.parts.push_back(g);
         }
         else { fprintf(stderr, "%s: a line of kind %c\n", mapName.c_str(), kind); lfExit(1); }
-        if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
+        if (index.count(name) || textMeta.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
         b.elements = n;
         at = (at + 3) / 4 * 4;
         Entry e{'t', 0, n, 0, seg}; e.devOffset = at; e.rec = (int)sg.recs.size(); b.dst = at; at += n;

@@ -109,27 +109,14 @@ int main() {
     assert(countOpenFds() == fdsBefore);
   }
 
-  // 7. Non-numeric metadata (AF2's `m meta/model <name>`, multi-word text, C99 hex tokens)
-  //    and special jsNumber scalars (including valid IEEE 754 subnormal and NaN/Infinity).
+  // 7. AF2's model name is text. Numeric metadata includes nonzero subnormals.
   fs::path textMeta = root / "text_meta";
   writeDir(textMeta,
            "m meta/model model_1_ptm\n"
-           "m meta/partial 68x\n"
-           "m meta/spaced 1 model\n"
-           "m meta/words my model\n"
-           "m meta/words3 a b c\n"
-           "m meta/erange_multi 1e500 foo\n"
-           "m meta/hex 0xdeadbeef\n"
-           "m meta/hex_upper 0X1.fp3\n"
-           "m meta/hex_plus +0x10\n"
-           "m meta/hex_minus -0Xff\n"
            "m meta/L 42\n"
            "m meta/zero 0.0\n"
            "m meta/neg -3.5e-2\n"
            "m meta/sub 5e-324\n"
-           "m meta/nan NaN\n"
-           "m meta/inf Infinity\n"
-           "m meta/ninf -Infinity\n"
            "t c 0 4\n",
            32);
   {
@@ -141,23 +128,15 @@ int main() {
       fs::remove_all(root, ec);
       return 1;
     }
-    for (const char* tk : {"meta/model", "meta/partial", "meta/spaced", "meta/words",
-                           "meta/words3", "meta/erange_multi", "meta/hex",
-                           "meta/hex_upper", "meta/hex_plus", "meta/hex_minus"}) {
-      assert(!mt.has(tk));
-      assert(mt.meta(tk, -1.0) == -1.0);
-      assert(mt.textMeta.count(tk) == 1);
-    }
+    assert(!mt.has("meta/model") && mt.meta("meta/model", -1.0) == -1.0);
+    assert(mt.textMeta.count("meta/model") == 1);
     assert(mt.has("meta/L") && mt.meta("meta/L") == 42.0);
     assert(mt.has("meta/zero") && mt.meta("meta/zero") == 0.0);
     assert(mt.has("meta/neg") && std::fabs(mt.meta("meta/neg") - (-0.035)) < 1e-12);
     assert(mt.has("meta/sub") && mt.meta("meta/sub") > 0.0 && mt.meta("meta/sub") < 1e-320);
-    assert(mt.has("meta/nan") && std::isnan(mt.meta("meta/nan")));
-    assert(mt.has("meta/inf") && std::isinf(mt.meta("meta/inf")) && mt.meta("meta/inf") > 0);
-    assert(mt.has("meta/ninf") && std::isinf(mt.meta("meta/ninf")) && mt.meta("meta/ninf") < 0);
     assert(mt.has("c") && mt.len("c") == 4);
     auto mtDropped = mt.unload(0);
-    assert(mtDropped.size() == 8);  // only index keys (7 numeric meta + 1 tensor), not textMeta
+    assert(mtDropped.size() == 5);  // four numeric entries and one tensor
     assert(mt.textMeta.empty());
   }
 
@@ -227,6 +206,28 @@ int main() {
     assert(countOpenFds() == fdsBefore);
   }
 
+  // A failed job must leave the resident base intact and the next job free
+  // to use the same keys. Access required numbers exactly as the fold does.
+  const fs::path request = root / "request";
+  for (const char* invalid : {"broken", "68x", "1 model", "a b c", "1e500 foo",
+                              "0xdeadbeef", "0X1.fp3", "+0x10", "-0Xff", "NaN",
+                              "Infinity", "-Infinity", "+inf", "1e500", "1e-400", ""}) {
+    const std::string prefix = "m meta/model model_1_ptm\nm batch.tokens 16\nt job 0 4\nm meta/tokens ";
+    writeDir(request, prefix + invalid + "\n", 16);
+    err.clear();
+    assert(!m.tryLoad(request.string(), err));
+    assert(err.find("malformed metadata line for meta/tokens") != std::string::npos);
+    assert(m.segs.size() == 1 && m.index.size() == 3 && m.textMeta.empty());
+    assert(m.meta("meta/n") == 4.0 && countOpenFds() == fdsBefore);
+    writeDir(request, prefix + "16\n", 16);
+    assert(m.tryLoad(request.string(), err));
+    assert(m.meta("meta/tokens") == 16.0 && m.meta("batch.tokens") == 16.0);
+    assert(m.len("job") == 4 && m.textMeta.at("meta/model") == 1);
+    m.unload(1);
+    assert(m.segs.size() == 1 && m.index.size() == 3 && m.textMeta.empty());
+    assert(countOpenFds() == fdsBefore);
+  }
+
   // 8b. Cross-directory duplicates with text metadata first (text-then-numeric, text-then-tensor,
   //     text-then-text) and served-mode segment unload + reload.
   fs::path jobText = root / "job_text";
@@ -271,19 +272,19 @@ int main() {
   assert(m.segs.size() == 1 && m.index.size() == 3 && m.textMeta.empty());
   assert(countOpenFds() == fdsBefore);
 
-  // Unloading seg 1 must preserve seg 0's textMeta entries while clearing seg 1's.
+  // A model name on the base must survive unloading a numeric job.
   {
     fs::path baseText = root / "base_text";
-    writeDir(baseText, "m meta/base base_v1\nt base 0 4\n", 16);
+    writeDir(baseText, "m meta/model model_1_ptm\nt base 0 4\n", 16);
     Model ms;
     std::string serr;
     assert(ms.tryLoad(baseText.string(), serr));
-    assert(ms.tryLoad(jobText.string(), serr));
-    assert(ms.textMeta.size() == 2 && ms.textMeta.at("meta/base") == 0 && ms.textMeta.at("meta/model") == 1);
+    assert(ms.tryLoad(good.string(), serr));
+    assert(ms.textMeta.size() == 1 && ms.textMeta.at("meta/model") == 0);
     ms.unload(1);
-    assert(ms.textMeta.size() == 1 && ms.textMeta.at("meta/base") == 0);
-    assert(ms.tryLoad(jobText.string(), serr));
-    assert(!ms.tryLoad(baseText.string(), serr));
+    assert(ms.textMeta.size() == 1 && ms.textMeta.at("meta/model") == 0);
+    assert(ms.tryLoad(good.string(), serr));
+    assert(!ms.tryLoad(jobText.string(), serr));
     ms.unload(0);
     assert(ms.textMeta.empty());
   }
