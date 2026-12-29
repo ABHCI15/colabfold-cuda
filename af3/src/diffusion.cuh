@@ -4682,7 +4682,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
   }
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
+  struct DtBlkReset { ~DtBlkReset() { lfmath::DT_BLK = -1; } } dtBlkReset;
   for (int b = 0; b < tc.nblocks; ++b) {
+    lfmath::DT_BLK = b;   // (#1234)
     if (!tok && tc.nblocks == 24 && qkWinWarmSkip(b)) continue;
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     std::string qBiasKey = B + ".qBias";      // (#863h: the mixed bias where the block takes the mixed Q / K weights - one set)
