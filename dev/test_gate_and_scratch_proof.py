@@ -174,6 +174,18 @@ class ScratchProofTests(Files):
                 self.assertNotIn("all identical", out)
         self.assertEqual(self.run_proof("--modes=0", "--repeat")[0], 0)
 
+    def test_af2_expands_defaults_only_for_served_jobs(self):
+        m = self.subject("--modes=0,1")
+        m.gate.fold_cases = lambda: [("case", ["--a3m=in", "--defaults"], None)]
+        m.gate.DEFAULTS = {"model_1_ptm": ["--recycles=3", "--max-extra=5120"]}
+        self.pdb.write_bytes(b"ATOM  a\n")
+        with patch.object(m, "cold", return_value=(self.pdb, "ok")) as cold, \
+                patch.object(m, "served_run", return_value=([("case", self.pdb)], None)) as run:
+            self.assertEqual(cli(m)[0], 0)
+        self.assertEqual(cold.call_args.args[3], ["--a3m=in", "--defaults"])
+        expected = ("case", ["--a3m=in", *m.gate.DEFAULTS["model_1_ptm"]])
+        self.assertEqual(run.call_args.args[3], [expected, expected])
+
     def test_compare_nonempty_bytes(self):
         for a, b in [(b"END\n", b"REMARK\n"), (b"ATOM  a\r\n", b"ATOM  a\n"),
                      (b"HETATM  a\n", b"HETATM  b\n")]:

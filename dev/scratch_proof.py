@@ -203,6 +203,9 @@ def main():
     cases = [(n, i) for n, _, i in picked]
     by_model = {}
     for name, model, inputs in picked:
+        # Match af2/gate.py: the resident server rejects the standalone's --defaults.
+        if PORT == "af2" and "--defaults" in inputs:
+            inputs = [f for f in inputs if f != "--defaults"] + gate.DEFAULTS[model]
         by_model.setdefault(model, []).append((name, inputs))
     orders = [(f"gate-{model}", model, cs + cs[:1]) for model, cs in by_model.items()]
     named = dict(cases)
