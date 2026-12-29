@@ -73,11 +73,9 @@ inline ConstraintTable boltz2ConstraintTable(const std::string& pre, int C) {
 }
 // chai-1's two restraints through `rows` (14, C), the weight `key` from its row `first`
 inline ConstraintTable chai1ConstraintTable(const std::string& site, const std::string& key, int first, int C) {
-  if (M.has("batch.tokenDistanceRestraint") && !hasW(key)) {
-    fprintf(stderr, "the job has pocket or contact constraints and these chai-1 weights carry no %s: delete the cached"
-                    " blob to fetch the current one\n", key.c_str());
-    lfExit(1);
-  }
+  if (M.has("batch.tokenDistanceRestraint") && !hasW(key))
+    lfFailStreamJob("the job has pocket or contact constraints and these chai-1 weights carry no " + key +
+              ": delete the cached blob to fetch the current one");
   return constraintTableFor(site, "batch.tokenDistanceRestraint", [&] {
     const float* w = M.f(key) + (size_t)first * C;
     return lf::chai1RestraintTable(hostCopy("batch.tokenDistanceRestraint"), hostCopy("batch.tokenPairPocketRestraint"), w, C);

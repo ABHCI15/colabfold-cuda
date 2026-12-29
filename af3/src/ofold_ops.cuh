@@ -286,7 +286,10 @@ template <class T> inline T* tmp(size_t n) {
 #else
   T* p = nullptr;
   if (cudaMallocAsync(&p, std::max<size_t>(n, 1) * sizeof(T), STREAM) != cudaSuccess) {
-    fprintf(stderr, "ofold: out of device memory (%.2f GB more wanted)\n", n * sizeof(T) / 1e9); lfExit(1);
+    (void)cudaGetLastError();
+    char buf[128];
+    snprintf(buf, sizeof buf, "ofold: out of device memory (%.2f GB more wanted)", n * sizeof(T) / 1e9);
+    lfFailStreamJob(buf);
   }
   return p;
 #endif

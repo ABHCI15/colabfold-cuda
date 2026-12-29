@@ -89,7 +89,7 @@ __global__ void affinityBiasK(float* y, const float* b, int n, bool relu) {
 using AffinityTap = std::function<void(const std::string&, const float*, size_t)>;
 
 inline void affinityRequire(const std::string& P) {
-  auto need = [](const std::string& k) { if (!hasW(k)) { fprintf(stderr, "affinity: missing weight %s\n", k.c_str()); lfExit(1); } };
+  auto need = [](const std::string& k) { if (!hasW(k)) lfFailStreamJob("affinity: missing weight " + k); };
   for (auto n : { "boundaries", "distBinEmbed", "sToZIn1", "sToZIn2", "zLinear", "zNormScale", "zNormOffset",
                   "condNormScale", "condNormOffset", "condProj", "outMlp0", "outMlp0Bias", "outMlp1", "outMlp1Bias",
                   "logitsBinary", "logitsBinaryBias" }) need(P + "." + n);
@@ -105,7 +105,7 @@ inline void affinityRequire(const std::string& P) {
       for (auto s : { ".leftNormInputScale", ".leftNormInputOffset", ".projection", ".gate", ".centerNormScale",
                       ".centerNormOffset", ".outputProjection", ".gatingLinear" }) need(q + d + s);
     for (auto a : { ".pairAttention1", ".pairAttention2" })
-      if (!M.has(q + a + ".heads")) { fprintf(stderr, "affinity: missing %s%s.heads\n", q.c_str(), a); lfExit(1); }
+      if (!M.has(q + a + ".heads")) lfFailStreamJob("affinity: missing " + q + a + ".heads");
     for (auto s : { ".inputLayerNormScale", ".inputLayerNormOffset", ".transition1", ".transition2" }) need(q + ".pairTransition" + s);
   }
 }
@@ -136,9 +136,8 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
   show("zIn", z, pairs * C);
 
   const int ne = (int)lenW(P + ".boundaries");
-  if (lenW(P + ".distBinEmbed") != (size_t)(ne + 1) * C) {
-    fprintf(stderr, "%s: %d bin edges against a %zu-row embedding\n", P.c_str(), ne, lenW(P + ".distBinEmbed") / C); lfExit(1);
-  }
+  if (lenW(P + ".distBinEmbed") != (size_t)(ne + 1) * C)
+    lfFailStreamJob(P + ": " + std::to_string(ne) + " bin edges against a " + std::to_string(lenW(P + ".distBinEmbed") / C) + "-row embedding");
   int* bins = scratch<int>("aff.bins", pairs);
   affinityBinK<<<blocks(pairs), 256, 0, STREAM>>>(rep, n, W(P + ".boundaries"), ne, bins);
   float* embed = scratch<float>("aff.embed", pairs * C);
@@ -156,10 +155,11 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
   // the conditioner's planes back before the stack, whose own buffers are the shared tri./grid./tr. families
   releaseScratch({ "aff.z", "aff.zn", "aff.embed", "aff.cat", "aff.ln", "aff.cond", "aff.bins" });
 
-  const bool allOnes = MASK_ALL_ONES;
-  MASK_ALL_ONES = false;          // (the fold's real-tokens shortcut: this mask is the cross set, never all ones)
-  for (int k = 0; k < nb; ++k) pairUpdates<float>(z, mask, n, C, P + ".pf." + std::to_string(k), swap, divide, 4, true);
-  MASK_ALL_ONES = allOnes;
+  {
+    struct RestoreMaskAllOnes { bool saved; ~RestoreMaskAllOnes() { MASK_ALL_ONES = saved; } } restoreMask{MASK_ALL_ONES};
+    MASK_ALL_ONES = false;          // (the fold's real-tokens shortcut: this mask is the cross set, never all ones)
+    for (int k = 0; k < nb; ++k) pairUpdates<float>(z, mask, n, C, P + ".pf." + std::to_string(k), swap, divide, 4, true);
+  }
   show("zStack", z, pairs * C);
 
   float* readMask = scratch<float>("aff.readMask", pairs);
@@ -210,11 +210,9 @@ __global__ void affinityInputsK(float* s, const float* profile, const float* del
 // Both ensembles, averaged as boltz2.py averages them (pred_value, and the probabilities - not the logits).
 inline AffinityResult affinityHead(const float* trunkPair, const float* sInputs, const float* rep, const float* binder,
                                    const float* receptor, int n, const AffinityTap& tap = {}) {
-  if (M.flag("affinity.absent")) {
-    fprintf(stderr, "this boltz2 blob carries no affinity head: convert one with colabfold-jax's\n"
-                    "  converters.convert --model boltz2 --affinity-checkpoint boltz2_aff.ckpt\n");
-    lfExit(1);
-  }
+  if (M.flag("affinity.absent"))
+    lfFailStreamJob("this boltz2 blob carries no affinity head: convert one with colabfold-jax's\n"
+              "  converters.convert --model boltz2 --affinity-checkpoint boltz2_aff.ckpt");
   affinityRequire("affinity.m1"); affinityRequire("affinity.m2");
   AffinityResult r;
   r.m1 = affinityModule(trunkPair, sInputs, rep, binder, receptor, n, "affinity.m1", tap);

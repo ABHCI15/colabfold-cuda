@@ -61,6 +61,10 @@ int main() {
         else TAP().drain();
         return 0;
       }
+      if (input == "bad-model-key") {
+        (void)M.at("no_such_model_key");
+        return 0;
+      }
       if (input == "good-job") {
         assert(TAP().slots.empty());  // the failed writer's slots were released
         TAP().reserve(2, 64);
@@ -89,6 +93,10 @@ int main() {
   submitJob(dir, "03", "bad-shrink\n");
   assert(waitDone(dir / "03.done") == "1");
 
+  // Job 3b: missing model key via M.at() inside --serve -> fails with 1, NOT kill server.
+  submitJob(dir, "03b", "bad-model-key\n");
+  assert(waitDone(dir / "03b.done") == "1");
+
   submitJob(dir, "04", "good-job\n");
   assert(waitDone(dir / "04.done") == "0");
   assert(fs::exists(dir / "ok.txt"));
@@ -96,8 +104,9 @@ int main() {
   submitJob(dir, "05", "quit\n");
   srv.join();
 
-  assert(ran.size() == 4);
-  assert(ran[0] == "bad-out" && ran[1] == "bad-tap" && ran[2] == "bad-shrink" && ran[3] == "good-job");
+  assert(ran.size() == 5);
+  assert(ran[0] == "bad-out" && ran[1] == "bad-tap" && ran[2] == "bad-shrink" &&
+         ran[3] == "bad-model-key" && ran[4] == "good-job");
   fs::remove_all(dir, ec);
   std::printf("serve_job_failure_test: ok\n");
   return 0;

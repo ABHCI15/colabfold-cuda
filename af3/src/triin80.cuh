@@ -11,9 +11,9 @@
 //   - Zero-copy packTriIn80I8K<C>: quantizes Wp, Wgate, Wgl directly from Wh(...) into ONE
 //     contiguous heldPool() slab (skips triInTiles -> saves up to 270 MB VRAM on OpenDDE-v2).
 //   - Free-memory-independent dispatch: decided purely by (model, shape, card) so a fold's bytes
-//     never vary with card occupancy or resident-server history; OOM is reported fatally via
-//     scratchReportOOM() + lfExit(1) (matching tri8::i8Packed, at ~1/3 the VRAM), and changing
-//     block lists evicts any prior slab before allocating the replacement.
+//     never vary with card occupancy or resident-server history. An eager allocation failure
+//     fails the current job. A cold slab request during capture is fatal. Changing the block
+//     list evicts any prior slab before allocating the replacement.
 //   - Direct 16B-vectorized 2-pass FP32 LN -> uint32_t bit-max NaN/Inf-propagating (NaN scale on
 //     non-finite weight columns or live rows; 0.0 on zero/tiny values and padding rows) + IEEE
 //     __fdiv_rn/__fmaf_rn quantization -> warp-private int8 Xs -> register-resident xa[2][KS][4].
@@ -801,15 +801,14 @@ inline bool ensureAttrForC(int C) {
 //   - Reuses the resident slab in O(1) when the block set is unchanged (0 repacks, 0 allocs).
 //   - Evicts any stale slab BEFORE allocating a new contiguous heldPool() slab so peak VRAM
 //     never holds old and new slabs simultaneously.
-//   - Treats a refused allocation as a fatal OOM error (scratchReportOOM + lfExit(1)) instead
-//     of silently falling back to differently rounded arithmetic.
+//   - Treats a refused allocation as a job-level OOM error (scratchReportOOM + lfFailJob) instead
+//     of silently falling back to differently rounded arithmetic or terminating --serve.
 inline bool prepareTriIn(bool forceRescan = false) {
   CACHE.ensureHook();
   if (CACHE.prepared && !forceRescan) return CACHE.slab != nullptr;
-  if (capturingNow()) {
+  if (!lfOutsideCapture(STREAM)) {
     if (CACHE.slab != nullptr) return true;
-    fprintf(stderr, "triin80: weight slab not prepared before stream capture\n");
-    lfExit(1);
+    lfStreamFatal("triin80: weight slab not prepared before stream capture");
   }
 
   struct BlockSpec {
@@ -851,10 +850,8 @@ inline bool prepareTriIn(bool forceRescan = false) {
     const half* Wp  = Wh(projName);
     const half* Wg  = Wh(gateName);
     const half* Wgl = Wh(glName);
-    if (!Wp || !Wg || !Wgl) {
-      fprintf(stderr, "triin80: failed to resolve half weights for %s\n", pre.c_str());
-      lfExit(1);
-    }
+    if (!Wp || !Wg || !Wgl)
+      lfFailJob("triin80: failed to resolve half weights for " + pre);
     auto key = std::make_tuple(Wp, Wg, Wgl, C);
     if (seen.insert(key).second) specs.push_back({ Wp, Wg, Wgl, C });
   }
@@ -895,7 +892,7 @@ inline bool prepareTriIn(bool forceRescan = false) {
   bool fromPool = false;
   if (!allocHeldPack(slab, totalBytes, fromPool)) {
     scratchReportOOM("triin80.i8W", totalBytes);
-    lfExit(1);
+    lfFailJob("triin80: out of device memory");
   }
 
   size_t off = 0;

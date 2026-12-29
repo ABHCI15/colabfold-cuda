@@ -67,68 +67,6 @@
 using half = __half;
 inline LF_TLS cublasHandle_t H;
 inline LF_TLS cudaStream_t STREAM = cudaStreamPerThread;
-// A SECOND STREAM for work a step can run beside its main chain (the denoiser's conditioning beside the atom encoder; a
-// block's transition beside its attention where the transition reads the block's input): its own cuBLAS handle and
-// workspace - cublasSetStream on H would drop H's workspace, which the graph capture needs, and two GEMMs at once cannot
-// share one. Side{after}: the launches that follow go to the second stream, starting once `after` (an event recorded on
-// the main stream) has passed; join() puts them back and makes the main stream wait for them. In a capture these are the
-// graph's edges; eager, real waits. The arithmetic is the main chain's own - only its order in time changes.
-struct SideStream { cudaStream_t s = nullptr; cublasHandle_t h = nullptr; cudaEvent_t ev[4] = {}; void* ws = nullptr; };
-inline LF_TLS SideStream SIDE_STREAM;
-inline SideStream& sideStream() {
-  SideStream& x = SIDE_STREAM;
-  if (!x.s) {
-    if (cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&x.h) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream\n"); exit(1); }
-    cublasSetStream(x.h, x.s);
-    cublasMath_t mode; if (cublasGetMathMode(H, &mode) == CUBLAS_STATUS_SUCCESS) cublasSetMathMode(x.h, mode);
-    if (cudaMalloc(&x.ws, 64 << 20) != cudaSuccess || cublasSetWorkspace(x.h, x.ws, 64 << 20) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream's workspace\n"); exit(1); }
-    for (auto& e : x.ev) if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { fprintf(stderr, "no event\n"); exit(1); }
-  }
-  return x;
-}
-struct Side {
-  cudaStream_t mainS = nullptr; cublasHandle_t mainH = nullptr; cudaEvent_t done = nullptr; bool on = false;
-  Side() {}
-  Side(const Side&) = delete; Side& operator=(const Side&) = delete;      // (one owner: its destructor joins)
-  Side(cudaEvent_t after, cudaEvent_t doneEv) : mainS(STREAM), mainH(H), done(doneEv), on(true) {
-    SideStream& x = sideStream();
-    if (cudaStreamWaitEvent(x.s, after, 0) != cudaSuccess) { fprintf(stderr, "second stream: wait\n"); exit(1); }
-    STREAM = x.s; H = x.h;
-  }
-  // back to the main stream; wait: it waits here for the side's work (else the caller waits on `done` where it needs it)
-  void join(bool wait = true) {
-    if (!on) return;
-    on = false;
-    if (cudaEventRecord(done, STREAM) != cudaSuccess) { fprintf(stderr, "second stream: record\n"); exit(1); }
-    STREAM = mainS; H = mainH;
-    if (wait && cudaStreamWaitEvent(mainS, done, 0) != cudaSuccess) { fprintf(stderr, "second stream: join\n"); exit(1); }
-  }
-  ~Side() { join(); }
-};
-inline bool capturingNow() {
-  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-  return cudaStreamIsCapturing(STREAM, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
-}
-// whether this (captured) step may use the second stream: made in an EAGER step - cuBLAS cannot create a handle inside a
-// capture - so a step forks only once an eager one has run with the switch on
-inline LF_TLS bool SIDE_READY = false;
-// the second stream given back, its workspace with it (made again at its next use): between jobs, with no graph left that names it
-inline void sideStreamGiveBack() {
-  SideStream& x = SIDE_STREAM;
-  SIDE_READY = false;
-  if (!x.s) return;
-  cudaStreamSynchronize(x.s);
-  for (auto& e : x.ev) if (e) cudaEventDestroy(e);
-  if (x.h) cublasDestroy(x.h);
-  if (x.ws) cudaFree(x.ws);
-  cudaStreamDestroy(x.s);
-  x = SideStream{};
-}
-inline bool sideForCapture(bool wanted) {
-  if (!wanted) return false;
-  if (!capturingNow()) { sideStream(); SIDE_READY = true; return false; }
-  return SIDE_READY;
-}
 // process-wide, NOT thread_local: af2's --multi folds several models on threads of one process, and a device-wide
 // synchronisation (cudaDeviceSynchronize, cudaFree, cudaMalloc) on one thread while another captures a graph breaks
 // the capture ("operation not permitted when stream is capturing"). A capture holds this; so does every such call
@@ -201,6 +139,7 @@ struct JobFailure : std::runtime_error {
   fprintf(stderr, "%s\n", msg.c_str());
   lfExit(code);
 }
+#include "side_stream.h"
 
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
 // crashed the process when --out named a folder that did not exist)
@@ -1924,7 +1863,7 @@ struct Model {
   bool has(const std::string& k) const { return index.count(k) > 0; }
   const Entry& at(const std::string& k) const {
     auto it = index.find(k);
-    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); lfExit(1); }
+    if (it == index.end()) lfFailStreamJob("model has no " + k);
     return it->second;
   }
   double meta(const std::string& k) const { return at(k).value; }
@@ -3136,7 +3075,7 @@ __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long lo
   if (c) atomicAdd(out, c);
   if (t) atomicAdd(out + 1, t);
 }
-inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
+inline std::map<std::string, unsigned long long*>& e8SatSites() { static LF_TLS std::map<std::string, unsigned long long*> m; return m; }
 inline bool e8SatOn() { return LF_E8_SAT; }
 inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
   if (!e8SatOn() || !p || !n) return;
