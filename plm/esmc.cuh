@@ -18,6 +18,9 @@
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
 #endif
+#ifndef LF_PLM_ESMC_NOSPILL
+#define LF_PLM_ESMC_NOSPILL 1
+#endif
 
 __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x, int rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -745,6 +748,55 @@ layerNormFp8RegK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* _
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   const float inv = rsqrtf(v / (float)C + eps);
   float* yr1 = (DUAL && y1) ? y1 + row * C : nullptr;
+#if LF_PLM_ESMC_NOSPILL
+  static_assert((MAX_K & 1) == 0, "layerNormFp8RegK expects even MAX_K");
+  __half2 qh[MAX_K / 2];
+  float m = 0.f;
+  #pragma unroll
+  for (int p = 0; p < MAX_K / 2; ++p) {
+    float n2a, n2b;
+    {
+      const int k = 2 * p, c = k * 32 + lane;
+      const float n = (xv[k] - mean) * inv;
+      if constexpr (DUAL) {
+        if (yr1) yr1[c] = n * __ldg(scale1 + c) + __ldg(offset1 + c);
+        n2a = n * __ldg(scale2 + c) + __ldg(offset2 + c);
+      } else {
+        n2a = n;
+        if (scale2) n2a *= __ldg(scale2 + c);
+        if (offset2) n2a += __ldg(offset2 + c);
+      }
+    }
+    {
+      const int k = 2 * p + 1, c = k * 32 + lane;
+      const float n = (xv[k] - mean) * inv;
+      if constexpr (DUAL) {
+        if (yr1) yr1[c] = n * __ldg(scale1 + c) + __ldg(offset1 + c);
+        n2b = n * __ldg(scale2 + c) + __ldg(offset2 + c);
+      } else {
+        n2b = n;
+        if (scale2) n2b *= __ldg(scale2 + c);
+        if (offset2) n2b += __ldg(offset2 + c);
+      }
+    }
+    const __half2 h = __floats2half2_rn(n2a, n2b);
+    qh[p] = h;
+    const float2 qf = __half22float2(h);
+    m = fmaxf(m, fabsf(qf.x));
+    m = fmaxf(m, fabsf(qf.y));
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+  const float sc = m > 0.f ? m / 448.f : 1.f, invS = 1.f / sc;
+  if (!lane) sxOut[row] = sc;
+  __nv_fp8_e4m3* yr8 = x8 + row * C;
+  #pragma unroll
+  for (int p = 0; p < MAX_K / 2; ++p) {
+    const float2 qf = __half22float2(qh[p]);
+    yr8[(2 * p) * 32 + lane] = __nv_fp8_e4m3(qf.x * invS);
+    yr8[(2 * p + 1) * 32 + lane] = __nv_fp8_e4m3(qf.y * invS);
+  }
+#else
   float m = 0.f;
   #pragma unroll
   for (int k = 0; k < MAX_K; ++k) {
@@ -770,6 +822,7 @@ layerNormFp8RegK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* _
   __nv_fp8_e4m3* yr8 = x8 + row * C;
   #pragma unroll
   for (int k = 0; k < MAX_K; ++k) yr8[k * 32 + lane] = __nv_fp8_e4m3(xv[k] * invS);
+#endif
 }
 
 // Fused SwiGLU (+ optional raw FC1 FP8 epilogue) + bit-exact half-rounded FP8 quantization, 256 threads/row.
@@ -783,7 +836,11 @@ swigluFp8K(const float* __restrict__ h, __nv_fp8_e4m3* __restrict__ x8, float* _
   const float4* hr = reinterpret_cast<const float4*>(h + r * 2 * (size_t)F);
   const float4* sw4 = FP8_EPI ? reinterpret_cast<const float4*>(sw) : nullptr;
   const float sxr = FP8_EPI ? __ldg(sxIn + r) : 1.f;
+#if LF_PLM_ESMC_NOSPILL
+  __half2 outH[MAX_V][2];
+#else
   float out[MAX_V][4];
+#endif
   float m = 0.f;
   #pragma unroll
   for (int k = 0; k < MAX_V; ++k) {
@@ -800,9 +857,17 @@ swigluFp8K(const float* __restrict__ h, __nv_fp8_e4m3* __restrict__ x8, float* _
         b.z = __fmul_rn(sxr * wb.z, b.z); b.w = __fmul_rn(sxr * wb.w, b.w);
       }
       float o0 = siluF(a.x) * b.x, o1 = siluF(a.y) * b.y, o2 = siluF(a.z) * b.z, o3 = siluF(a.w) * b.w;
+#if LF_PLM_ESMC_NOSPILL
+      const __half2 h0 = __floats2half2_rn(o0, o1);
+      const __half2 h1 = __floats2half2_rn(o2, o3);
+      outH[k][0] = h0; outH[k][1] = h1;
+      const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+      m = fmaxf(m, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+#else
       roundHalf4(o0, o1, o2, o3);
       out[k][0] = o0; out[k][1] = o1; out[k][2] = o2; out[k][3] = o3;
       m = fmaxf(m, fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))));
+#endif
     }
   }
   #pragma unroll
@@ -818,7 +883,14 @@ swigluFp8K(const float* __restrict__ h, __nv_fp8_e4m3* __restrict__ x8, float* _
   #pragma unroll
   for (int k = 0; k < MAX_V; ++k) {
     const int c4 = k * 256 + threadIdx.x;
+#if LF_PLM_ESMC_NOSPILL
+    if (c4 < f4) {
+      const float2 f0 = __half22float2(outH[k][0]), f1 = __half22float2(outH[k][1]);
+      yr8[c4] = packFp8x4(f0.x * invS, f0.y * invS, f1.x * invS, f1.y * invS);
+    }
+#else
     if (c4 < f4) yr8[c4] = packFp8x4(out[k][0] * invS, out[k][1] * invS, out[k][2] * invS, out[k][3] * invS);
+#endif
   }
 }
 
