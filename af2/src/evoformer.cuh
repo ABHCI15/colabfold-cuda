@@ -2705,6 +2705,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
 #include "af2_pair_ada_host.cuh"
 #endif
+#include "tc5af2tri.h"
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -2883,6 +2884,12 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (skipTin80) af2pf80::FUSE_TIN = {};
 #else
     constexpr bool skipTin80 = false;
+#endif
+#if LF_TC5_AF2_TRI && defined(LF_FLASH90_LINKED)
+    // Whole-plane BF16 only. Both directions leave the padded rows in natural order.
+    if (!skipTin80 && PAIR16 && !LF_PAIR_FP16 && dst == pair && !maskIn &&
+        !shortPair(pairs, C) && tc5af2tri::run(T, blk, w, pair, a, b, t2, L, Lp, plane, outgoing))
+      return;
 #endif
     const size_t smem = triIn256Smem<__nv_bfloat16>(128, 8);
     if (!skipTin80) {
