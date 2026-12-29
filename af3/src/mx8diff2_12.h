@@ -34,7 +34,9 @@
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
 #ifndef LF_MX8DF2_1P_SM12
-#define LF_MX8DF2_1P_SM12 1       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
+// (off: alone it is a third faster, but in a fold's replayed steps it is not: RTX PRO 6000, five samples, the diffusion stage +2.2% at 400 tokens
+//  and +0.8% at 1,000 for Protenix-2, +2.3% at 400 for Mol-1)
+#define LF_MX8DF2_1P_SM12 0       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
