@@ -419,7 +419,7 @@ struct SingleAttn {
   int C = 0, Cz = 0, H = 0, D = 0;
   real gateConst = 0;                  // chai-1: sigmoid(g + 1), its gating linear's bias a constant
 };
-struct SingleSave { LnSave ln, pln; real *xn, *pn, *pl, *qkvg, *o; int n; real* lse = nullptr; };
+struct SingleSave { LnSave ln, pln; real *xn, *pn, *pl, *qkvg, *o; int n; real* lse = nullptr; bool bf = false; real* W = nullptr; void* og = nullptr; };
 inline Sdpa singleSdpa(const SingleAttn& a, int n, const real* seqMask, const real* pl, real* dpl = nullptr) {
   Sdpa s;
   s.B = 1; s.H = a.H; s.Q = n; s.K = n; s.D = a.D; s.scale = 1 / sqrt((real)a.D);
@@ -427,9 +427,118 @@ inline Sdpa singleSdpa(const SingleAttn& a, int n, const real* seqMask, const re
   s.bias[0] = Bias{pl, 0, (long long)n * n, n, dpl};
   return s;
 }
+#ifndef GRAD_F64
+__global__ void singlePairLogitsFwdK(const bf* __restrict__ raw, const real* __restrict__ extra, real* __restrict__ pl,
+                                     size_t nn, int H) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= nn * H) return;
+  const int h = (int)(t / nn);
+  const size_t ij = t % nn;
+  pl[t] = __bfloat162float(raw[ij * H + h]) + (extra ? extra[ij] : 0.f);
+}
+__global__ void singlePairLogitsBwdK(const real* __restrict__ dpl, bf* __restrict__ draw, size_t nn, int H) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= nn * H) return;
+  const int h = (int)(t % H);
+  const size_t ij = t / H;
+  draw[t] = __float2bfloat16(dpl[(size_t)h * nn + ij]);
+}
+__global__ void gateConstSigLdBfK(bf* g, float c, size_t rows, int C, int ld) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C) {
+    bf& x = g[(t / C) * ld + t % C];
+    x = __float2bfloat16(1.f / (1.f + __expf(-(__bfloat162float(x) + c))));
+  }
+}
+inline SingleSave singleForwardBf(const SingleAttn& a, const real* single, const real* pair, const real* seqMask,
+                                  const real* extra, real* out, int n) {
+  const size_t nn = (size_t)n * n;
+  const int HD = a.H * a.D, P = 4 * HD;
+  SingleSave s; s.n = n; s.bf = true;
+  bf* pn = bfGet(nn * a.Cz);
+  s.pln = lnForward(a.pairLn, pair, pn, nn);
+  s.pl = ARENA.get(nn * a.H);
+  {
+    Scratch scratch;
+    bf* raw = bfGet(nn * a.H);
+    linearFwdBf(a.pairProj, pn, raw, nn);
+    singlePairLogitsFwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(raw, extra, s.pl, nn, a.H);
+  }
+  bf* xn = bfGet((size_t)n * a.C);
+  s.ln = lnForward(a.ln, single, xn, n);
+  const Linear* roles[4] = {&a.q, &a.k, &a.v, &a.gate};
+  bf* bias = nullptr;
+  bf* W = packLinears(roles, 4, &bias);
+  bf* qkvg = bfGet((size_t)n * P);
+  mmBf(xn, W, qkvg, n, a.C, P);
+  for (int r = 0; r < 4; ++r)
+    if (roles[r]->hasBias) biasAddLdK<<<blocks((size_t)n * HD), 256, 0, STREAM>>>(qkvg + r * HD, roles[r]->b.w, n, HD, P);
+  bf *q = qkvg, *k = q + HD, *v = k + HD, *gt = v + HD;
+  gateConstSigLdBfK<<<blocks((size_t)n * HD), 256, 0, STREAM>>>(gt, (float)a.gateConst, n, HD, P);
+  bf* ob = bfGet((size_t)n * HD);
+  bf* og = bfGet((size_t)n * HD);
+  {
+    const Sdpa sd_ = singleSdpa(a, n, seqMask, s.pl);
+    s.lse = ARENA.get((size_t)2 * sd_.B * sd_.H * sd_.Q);
+    sdpaForwardBf(sd_, q, P, k, P, v, P, ob, HD, s.lse);
+  }
+  gateMulBfK<<<blocks((size_t)n * HD), 256, 0, STREAM>>>(og, ob, gt, n, HD, P);
+  linearFwdBf(a.out, og, out, n, 1.f);
+  s.xn = reinterpret_cast<real*>(xn);
+  s.pn = reinterpret_cast<real*>(pn);
+  s.qkvg = reinterpret_cast<real*>(qkvg);
+  s.o = reinterpret_cast<real*>(ob);
+  s.W = reinterpret_cast<real*>(W);
+  s.og = og;
+  return s;
+}
+template <class PD>
+inline void singleBackwardBf(SingleAttn& a, const SingleSave& s, const real* seqMask, const real* dout, real* dsingle,
+                             PD* dpair, real* dextra) {
+  Scratch scratch;
+  const int n = s.n, HD = a.H * a.D, P = 4 * HD;
+  const size_t nn = (size_t)n * n;
+  const bf *xn = reinterpret_cast<const bf*>(s.xn), *pn = reinterpret_cast<const bf*>(s.pn),
+           *qkvg = reinterpret_cast<const bf*>(s.qkvg), *ob = reinterpret_cast<const bf*>(s.o),
+           *W = reinterpret_cast<const bf*>(s.W), *og = static_cast<const bf*>(s.og);
+  const bf *q = qkvg, *k = q + HD, *v = k + HD, *gt = v + HD;
+  const bf* dyb = toBf(dout, (size_t)n * a.C);
+  bf* dog = bfGet((size_t)n * HD);
+  linearBwdBf(a.out, og, dyb, dog, n);
+  bf* dqkvg = bfGet((size_t)n * P);
+  bf* dO = bfGet((size_t)n * HD);
+  real* Di = ARENA.get((size_t)n * a.H);
+  gateBwdLdDiBfK<<<blocks((size_t)n * a.H * 32), 256, 0, STREAM>>>(dog, ob, gt, dO, dqkvg + 3 * HD, Di, n, a.H, a.D, P, n);
+  real* dq = ARENA.get((size_t)n * HD);
+  real* dpl = ARENA.zeros(nn * a.H);
+  sdpaBackwardBf(singleSdpa(a, n, seqMask, s.pl, dpl), q, P, k, P, v, P, dO, HD, dq, HD,
+                 dqkvg + HD, P, dqkvg + 2 * HD, P, nullptr, HD, s.lse, Di, dqkvg, P);
+  const Linear* roles[4] = {&a.q, &a.k, &a.v, &a.gate};
+  for (int r = 0; r < 4; ++r)
+    if (roles[r]->hasBias) colSumBf(roles[r]->b.g, dqkvg + r * HD, n, HD, P);
+  if (a.q.w.g) {
+    Scratch sc;
+    real* dW = ARENA.get((size_t)a.C * P);
+    mmATBf(xn, dqkvg, dW, n, a.C, P, 0.f);
+    unpackLinearGrads(roles, 4, dW);
+  }
+  bf* dxn = bfGet((size_t)n * a.C);
+  mmBTBf(dqkvg, W, dxn, n, a.C, P);
+  lnBackward(a.ln, s.ln, dxn, dsingle, n, true);
+  if (dextra) for (int h = 0; h < a.H; ++h) add(dextra, dpl + h * nn, nn);
+  bf* draw = bfGet(nn * a.H);
+  singlePairLogitsBwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(dpl, draw, nn, a.H);
+  bf* dpn = bfGet(nn * a.Cz);
+  linearBwdBf(a.pairProj, pn, draw, dpn, nn);
+  lnBackward(a.pairLn, s.pln, dpn, dpair, nn, true);
+}
+#endif
 // single [n, Cs] += attention; pair [n, n, Cz] read for the logits; extra [n, n] (may be null) added to every head
 inline SingleSave singleForward(const SingleAttn& a, const real* single, const real* pair, const real* seqMask,
                                 const real* extra, real* out, int n) {
+#ifndef GRAD_F64
+  if (BF16) return singleForwardBf(a, single, pair, seqMask, extra, out, n);
+#endif
   size_t nn = (size_t)n * n;
   const int HD = a.H * a.D;
   SingleSave s; s.n = n;
@@ -462,6 +571,9 @@ inline SingleSave singleForward(const SingleAttn& a, const real* single, const r
 template <class PD>   // (PD: the pair gradient's type)
 inline void singleBackward(SingleAttn& a, const SingleSave& s, const real* seqMask, const real* dout, real* dsingle,
                            PD* dpair, real* dextra) {
+#ifndef GRAD_F64
+  if (s.bf) { singleBackwardBf(a, s, seqMask, dout, dsingle, dpair, dextra); return; }
+#endif
   Scratch scratch;
   const int n = s.n, HD = a.H * a.D;
   size_t nn = (size_t)n * n;
