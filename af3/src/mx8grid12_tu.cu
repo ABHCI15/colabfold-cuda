@@ -4,6 +4,7 @@
 #include "mx8grid12.h"
 #if LF_MXFP8_GRID_SM12
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include "pair16.h"
@@ -1333,6 +1334,19 @@ static bool prepWidth() {
   return true;
 }
 
+#if LF_MXFP8_GRID_1P256_SM12
+static std::atomic<uint64_t> g_ready1P256Mask{0};
+
+static bool ready1P256ForCurrentDevice() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return ((g_ready1P256Mask.load(std::memory_order_acquire) >> (unsigned)dev) & 1ULL) != 0ULL;
+}
+#endif
+
 bool ready() {
   cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8g12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
@@ -1340,10 +1354,22 @@ bool ready() {
     return false;
   }
   if (!lf_tu::tmaEncoder()) return false;
+  if (!(prepWidth<256>() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>()))
+    return false;
 #if LF_MXFP8_GRID_1P256_SM12
-  if (!prep1P256()) return false;
+  {
+    int dev = 0;
+    const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+    if (!devOk) (void)cudaGetLastError();
+    if (devOk && prep1P256()) {
+      g_ready1P256Mask.fetch_or(1ULL << (unsigned)dev, std::memory_order_release);
+    } else {
+      (void)cudaGetLastError();
+      if (devOk) g_ready1P256Mask.fetch_and(~(1ULL << (unsigned)dev), std::memory_order_release);
+    }
+  }
 #endif
-  return prepWidth<256>() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
+  return true;
 }
 
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int K, int N) {
@@ -1456,7 +1482,7 @@ bool launchGridInPair(int C, bool tr, const void* pairP16, const float* lnScale,
 bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
-  if (!tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut) return false;
+  if (!ready1P256ForCurrentDevice() || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut) return false;
   if (n <= 0 || Wd <= 0 || N <= 0 || 4 * Wd != N || (N & 31) != 0) return false;
   if ((((uintptr_t)qkvgOut) & 15u) != 0) return false;
   const size_t prs = rows * (size_t)n;
@@ -1593,7 +1619,7 @@ bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScal
                                const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
-  if (!tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut || !wbT || !biasOut) return false;
+  if (!ready1P256ForCurrentDevice() || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut || !wbT || !biasOut) return false;
   if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || 4 * Wd != N || (N & 31) != 0) return false;
   if (biasStride < n || (biasStride & 7) != 0) return false;
   if ((((uintptr_t)qkvgOut | (uintptr_t)biasOut) & 15u) != 0) return false;
