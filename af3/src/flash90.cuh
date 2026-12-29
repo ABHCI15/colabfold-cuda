@@ -453,6 +453,23 @@ static inline float d64f16VScale(int n, int heads) {
 static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
+static inline bool q16ShortWillConsume(int n, int heads, int D) {
+#if LF_Q8O8_16_FULL
+  if (!bytes16::active() || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  if (D != 32 || heads != 4) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return false;
+  // L=385..400: flash90K_q6Fold (requires sms==132 & pvHaccPlan.useKeepKV)
+  if (n >= 385 && n <= 400 && sms == 132) {
+    const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
+    return pl.useKeepKV && pl.vScaleK >= 4;
+  }
+  return false;
+#else
+  (void)n; (void)heads; (void)D;
+  return false;
+#endif
+}
 static inline bool q16PreWant(int n, int heads, int D, bool k8) {
   static const bool on = true;
   if (!on || k8 || D != 32 || heads != 4) return false;
@@ -1778,7 +1795,29 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 },
                   CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
-              const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
+              CUtensorMap mTQ{};
+#if LF_Q8O8_16_FULL
+              if (qBytes && sms == 132 && p.approx && p.outSc >= 16.f) {
+                armQPre();
+                const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
+                const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
+                mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * rowS,
+                    dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * rowS,
+                    dims8, strides8, { 32, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                const cuuint32_t boxK4[] = { 32u, (cuuint32_t)BK, 2u, 2u };
+                const cuuint32_t step4[] = { 1u, 1u, 1u, 1u };
+                const CUresult rK = tc5a::encoder()(&p.mq8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                    const_cast<half*>(qkvg + at * rowS), shape, pitch, boxK4, step4,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                if (rK == CUDA_SUCCESS) p.bHint = 1;
+                p.qBytes = true;
+                qbg.ok = true;
+              } else
+#endif
+              {
+              mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                   dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
               if (LF_Q6FOLD_TMA4) {
                 // WARP 39a8d5b0 #943: 4D TMA maps for flash90K_q6Fold K+V (16 KB in 1 tma4) and Q (8 KB in 2 tma4s)
@@ -1796,6 +1835,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
                 if (rK == CUDA_SUCCESS && rQ == CUDA_SUCCESS) p.bHint = 1;
               }
+              }
+#if LF_Q8O8_16_FULL
+              if (sms == 132 && GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f && (rows == (size_t)n) &&
+                  (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8)) {
+                p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
+                p.out8 = true;
+                GATE_OUT.gatherE8 = true;
+              }
+#endif
               launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, STREAM, usePdl3);
             } else {
               launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);

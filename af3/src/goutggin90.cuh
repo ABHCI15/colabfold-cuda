@@ -540,9 +540,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     barExpect(xFull + bs, X_E8 ? 8192u : (uint32_t)L::HTILE);
     if constexpr (EDGE) {
       if (isEdge) {
+        if constexpr (X_E8) {
+          tma3LoadHint(dst, &p.mxEdge, xFull + bs, 0, b0, ar, xPol);
+        } else {
 #pragma unroll
-        for (int sl = 0; sl < 2; ++sl) {
-          tma3LoadHint(dst + sl * 8192u, &p.mxEdge, xFull + bs, 64 * sl, b0, ar, xPol);
+          for (int sl = 0; sl < 2; ++sl) {
+            tma3LoadHint(dst + sl * 8192u, &p.mxEdge, xFull + bs, 64 * sl, b0, ar, xPol);
+          }
         }
         return;
       }
@@ -1530,6 +1534,57 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           return;
         }
       }
+#if LF_Q8O8_16_FULL
+      if constexpr (!PACKED && !K8 && HACC && !gridbias90::biased<PT>) {
+        if (blk == 0 && p.q16b) {
+          const __half2 scH2 = __float2half2_rn(p.q16s);
+          const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
+          const uint32_t sw = (uint32_t)(rl & 7);
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
+            uint32_t s0, s1; uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]),     "r"(sc2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 128u + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 128u + off) = e1;
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + cw);
+          if (issuer) {
+            if constexpr (EDGE) {
+              if (isEdge) {
+                const uint32_t rStr = (p.er == 2) ? 4096u : 2048u;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                  if (r >= p.er) break;
+                  if (ar + r < p.n) {
+                    tma3StoreHint(&p.mo8Edge, su(Ys) + (uint32_t)r * rStr, 0, ar + r, b0, qkvPol);
+                  }
+                }
+              } else {
+                tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              }
+            } else {
+              tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+            }
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            if constexpr (DYN) {
+              if (startNextP && tNxt < p.tiles) {
+                asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+                issuePId(tNxt);
+              }
+            } else if (startNextP && k + NST_BUF < nIter) {
+              asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+              issueP(k + NST_BUF);
+            }
+          }
+          return;
+        }
+      }
+#endif
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         if constexpr (PACKED) {
           if (blk == 1) {
@@ -2258,9 +2313,20 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias;
     p.q8s = q8 ? ((LF_QK_BALANCE ? 2.0f : 0.25f) * FUSE_GIN.qs) : 0.f;
-    const bool q16Pre = !k8 && FUSE_GIN.qs > 0.f && fl90::q16PreWant(n, 4, 32, false);
+    const bool q16Short = LF_Q8O8_16_FULL && !k8 && !wantColKv16Pack && ggFold && ggHacc && !biased &&
+                          lfmath::allowApprox() && !fp8TriHopper() && fl90::q16ShortWillConsume(n, 4, 32);
+    const bool q16Pre = !k8 && FUSE_GIN.qs > 0.f && (fl90::q16PreWant(n, 4, 32, false) || q16Short);
     FUSE_GIN.q16Pre = q16Pre;
     p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;
+#if LF_Q8O8_16_FULL
+    if (q16Short && q16Pre) {
+      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out,
+                         { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
+                         { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
+                         { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.q16b = true; fl90::Q_BYTES = true;
+    }
+#endif
     FUSE_GIN.vScale = fl90::pvHaccVScale(n, 4, 32, k8, q8);
     p.vs = FUSE_GIN.vScale;
     static const bool prePairOn = true;
@@ -2277,15 +2343,32 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if LF_FL_SP_SEER != 0
     fl90::SEER_READY = false;
 #endif
+    static const int ggK136EnvE = -1;
+    const bool ggK136E = lfmath::allowApprox() && ggFold && (ggK136EnvE >= 0 ? (ggK136EnvE != 0) : true);
+#if LF_Q8O8_16_FULL
+    if (go.gatherE8 && !(!k8 && !q8 && ggFold && ggHacc && ggK136E && !biased && !goE8)) {
+      fprintf(stderr, "runGateGin<edge>: unconsumed gatherE8\n"); lfExit(1);
+    }
+#else
     if (go.gatherE8) { fprintf(stderr, "runGateGin<edge>: unconsumed gatherE8\n"); lfExit(1); }
+#endif
     ParamsGGE p{};
     const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + er - 1) / er;
     fillBase(p, bodyTilesRow, bodyTiles + edgeTiles);
     p.bodyTiles = edgeTiles;   // edge tiles run first (t < edgeTiles) so they never sit in the tail wave
     p.er = er;
-    p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
-                          { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                          { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_Q8O8_16_FULL
+    if (go.gatherE8) {
+      p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                            { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C },
+                            { 128, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+    } else
+#endif
+    {
+      p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
+                            { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                            { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     p.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
                           { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2293,7 +2376,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                           { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
                           { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
                           { 64, 1, (uint32_t)ew }, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (k8) {
+    if (k8 || (LF_Q8O8_16_FULL && p.q16b)) {
       p.mo8Edge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out,
                              { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
                              { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
@@ -2311,13 +2394,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-    static const int ggK136Env = -1;
-    const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
+    const bool ggK136 = ggK136E;
 #if LF_RF3_FUSE
     if (biased) tu_launchGoutGinBias(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, qkvE8, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), false, go.qb ? go.qb + 384 : nullptr, ob);
     else
 #endif
-    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, qkvE8, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse());
+    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, qkvE8, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), LF_Q8O8_16_FULL && go.gatherE8);
 #else
     if (k8 && q8) {
       if (useDyn && ggHacc) {
@@ -2465,7 +2547,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (LF_O16_BYTES && go.gatherE8)
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (LF_Q16_BYTES && bytes16::MODEL && p.q16s != 0.f && lfmath::allowApprox()) {
+    if (LF_Q16_BYTES && bytes16::active() && p.q16s != 0.f && lfmath::allowApprox()) {
       p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
                          { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
       p.q16b = true; fl90::Q_BYTES = true;
@@ -2542,7 +2624,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #endif
   const unsigned grid = (unsigned)std::min((p.tiles + (gg3wg ? 3 : LayGG::RW) - 1) / (gg3wg ? 3 : LayGG::RW), sms);
   if (go.gatherE8 && !(k8 && q8 && goE8 && ggFold && (ggHacc || ggE8F32) && qkvE8 && p.kvPack != nullptr) &&
-      !(LF_O16_BYTES && !k8 && !q8 && wantColKv16Pack && ggFold && ggHacc && ggK136_2 && !biased && p.kvPack != nullptr)) {
+      !(LF_O16_BYTES && !k8 && !q8 && ggFold && ggHacc && ggK136_2 && !biased &&
+        ((wantColKv16Pack && p.kvPack != nullptr) || (LF_Q8O8_16_FULL && !goE8)))) {
     fprintf(stderr, "runGateGin: unconsumed gatherE8 (k8=%d q8=%d goE8=%d fold=%d hacc=%d qkvE8=%d pk=%d)\n",
             (int)k8, (int)q8, (int)goE8, (int)ggFold, (int)ggHacc, (int)qkvE8, (int)(p.kvPack != nullptr));
     lfExit(1);

@@ -11,7 +11,7 @@
 // Opt in to direct byte stores for 16-bit column attention. Preserve the row-only
 // LF_O16_BYTES=2 diagnostic, which rounds through half before packing.
 #ifndef LF_O16_COL_BYTES
-#define LF_O16_COL_BYTES 0
+#define LF_O16_COL_BYTES LF_Q8O8_16_FULL
 #endif
 #include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
@@ -5701,19 +5701,29 @@ inline bool ggE8F32On() {
 // map: computed, never stored.)
 // Row attention uses goutgGin90K. Optional column packing needs the folded F16 transition.
 inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
-  if (!LF_O16_BYTES || !bytes16::MODEL || hasOb || hasQb || !lfmath::allowApprox() || !haccAllowed() ||
+  if (!LF_O16_BYTES || !(tr ? bytes16::colActive() : bytes16::active()) || hasOb || hasQb || !lfmath::allowApprox() || !haccAllowed() ||
       !hopperKernels() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)
     return false;
   if (!tr) {
+#if LF_Q8O8_16_FULL
+    return FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 &&
+           (fl90::kv16PackWillConsume(n, 4, 32) || fl90::q16ShortWillConsume(n, 4, 32));
+#else
     return FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 && fl90::kv16PackWillConsume(n, 4, 32);
+#endif
   }
 #if LF_O16_COL_BYTES && (LF_O16_BYTES == 1)
   if (!GT_ALU || fp8Asked90() || !fl90::trunkHacc16() || n < 256 || n < h90Min()) return false;
   const FuseTrans& ft = FUSE_TRANS;
   if (!ft.want || ft.relu || ft.b1 || ft.b2) return false;
   const fl90::PvHaccPlan pl16 = fl90::pvHaccPlan(n, 4, 32, false, false);
-  // Reuse the existing 4x4 / balanced 4x2 writer. Both require outSc >= 16.
-  if (!pl16.use4x4 || pl16.mode != 2 || pl16.vScaleK < 4) return false;
+  // Reuse the existing 4x4 / balanced 4x2 writer (outSc >= 16) or short-window Q8/O8 writer (L=385..400).
+  const bool writerOk = (pl16.use4x4 && pl16.mode == 2 && pl16.vScaleK >= 4)
+#if LF_Q8O8_16_FULL
+                        || fl90::q16ShortWillConsume(n, 4, 32)
+#endif
+                        ;
+  if (!writerOk) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int rem = n & 63, bodyTilesRow = n / 64, tilesRow = (n + 63) / 64;
   const int fullPairs = (n * tilesRow + 1) / 2;

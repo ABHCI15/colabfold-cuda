@@ -5645,6 +5645,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #if LF_ADA384_ON
   ada384::loopStart();
   for (; k < blocks_; ++k) {
+#if LF_Q8O8_16_FULL
+    struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
+    bytes16::LAST_BLOCK = (k + 1 == blocks_);
+#endif
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     if (!nextB.empty()) ada384::NEXT_B = nextB;
 #if LF_GT3_TIN8
@@ -5656,6 +5660,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   ada384::loopStart();
 #else
   for (; k < blocks_; ++k) {
+#if LF_Q8O8_16_FULL
+    struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
+    bytes16::LAST_BLOCK = (k + 1 == blocks_);
+#endif
 #if LF_GT3_TIN8
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     pairformerBlock<T>(t, k, nextB);

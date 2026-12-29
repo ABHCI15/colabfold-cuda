@@ -13,6 +13,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
+#include "q16bytes.h"
 #ifndef LF_HOPPER_NO_SERIAL_WAITS
 #define LF_HOPPER_NO_SERIAL_WAITS 1
 #endif
@@ -1632,7 +1633,27 @@ struct LayQ6Fold {
   static_assert(BYTES <= 232448, "LayQ6Fold shared memory");
 };
 
+#if LF_Q8O8_16_FULL
+// BIO-RAT / WARP #1122: direct-register unpack of 16x32 E4M3 ldsm4x -> 2x4 FP16 HGMMA_RS A-fragments (+0 B SMEM).
+FL90_DEVI void unpackQ8Reg(const uint32_t (&q8)[4], uint32_t (&qReg)[2][4], int g, int tig) {
+  const int srcLo = (g << 2) | (tig >> 1), srcHi = srcLo | 2;
+  const bool hi16 = (tig & 1) != 0;
+#pragma unroll
+  for (int kq = 0; kq < 2; ++kq) {
+    const uint32_t w0 = __shfl_sync(~0u, q8[2 * kq],     srcLo);
+    const uint32_t w1 = __shfl_sync(~0u, q8[2 * kq + 1], srcLo);
+    const uint32_t w2 = __shfl_sync(~0u, q8[2 * kq],     srcHi);
+    const uint32_t w3 = __shfl_sync(~0u, q8[2 * kq + 1], srcHi);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][0]) : "h"((uint16_t)(hi16 ? (w0 >> 16) : (w0 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][1]) : "h"((uint16_t)(hi16 ? (w1 >> 16) : (w1 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][2]) : "h"((uint16_t)(hi16 ? (w2 >> 16) : (w2 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][3]) : "h"((uint16_t)(hi16 ? (w3 >> 16) : (w3 & 0xffffu))));
+  }
+}
+template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true, bool Q8O8 = false>
+#else
 template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true>
+#endif
 __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant__ KeepKvTailP p) {
 #if LF_FL90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = LayQ6Fold<NST, E8>;
@@ -1762,6 +1783,16 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           const int r0 = rowOf(kk);
           if (r0 < 0) return;
           if (kk > 0) barWait(qEmpty, (kk - 1) & 1);
+#if LF_Q8O8_16_FULL
+          if constexpr (Q8O8 && !E8) {
+            if (p.qBytes) {
+              barExpect(qFull, R * 2048u);
+              tma3(su(smem) + L::O_Q,            &p.mg, qFull, h * D, qt * BQ,       r0);
+              tma3(su(smem) + L::O_Q + 2 * 2048u, &p.mg, qFull, h * D, (qt + 1) * BQ, r0);
+              return;
+            }
+          }
+#endif
           barExpect(qFull, R * Q_B);
           if constexpr (E8) {
 #pragma unroll
@@ -1811,9 +1842,24 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           const bool need6 = doQ6At(k);
           if (need6) {
             if (u6 > 0) barWait(q6Empty, (u6 - 1) & 1);
+#if LF_Q8O8_16_FULL
+            if constexpr (Q8O8 && !E8) {
+              if (p.qBytes) {
+                barExpect(q6Full, 2 * 512u);
+                tma3(su(smem) + L::O_Q6,        &p.mTQ, q6Full, h * D, 384, row0);
+                tma3(su(smem) + L::O_Q6 + 512u, &p.mTQ, q6Full, h * D, 384, row0 + 1);
+              } else {
+                barExpect(q6Full, 2 * Q6_B);
+                tma3(su(smem) + L::O_Q6,        &p.mTQ, q6Full, h * D, 384, row0);
+                tma3(su(smem) + L::O_Q6 + Q6_B, &p.mTQ, q6Full, h * D, 384, row0 + 1);
+              }
+            } else
+#endif
+            {
             barExpect(q6Full, 2 * Q6_B);
             tma3(su(smem) + L::O_Q6,        &p.mTQ, q6Full, h * D, 384, row0);
             tma3(su(smem) + L::O_Q6 + Q6_B, &p.mTQ, q6Full, h * D, 384, row0 + 1);
+            }
           }
 #pragma unroll 1
           for (int t = 0; t < TILES; ++t) {
@@ -1882,13 +1928,46 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       if (!doQ6At(k)) { adv7(hS, hPh); continue; }
       const bool live = (row0 + wr) < p.rows;
       barWait(q6Full, q6k & 1); ++q6k;
+#if LF_Q8O8_16_FULL
+      const uint32_t qBase = su(smem) + L::O_Q6 + (uint32_t)wr * ((Q8O8 && !E8 && p.qBytes) ? 512u : (uint32_t)Q6_B);
+#else
       const uint32_t qBase = su(smem) + L::O_Q6 + (uint32_t)wr * (uint32_t)Q6_B;
+#endif
       uint32_t qa[E8 ? 1 : 2][4];
       const int rr = lane & 15;
       if constexpr (E8) {
         const int sw = (rr >> 2) & 1;
         ldsm4x(qa[0], qBase + rr * 32u + ((((lane >> 4) ^ sw)) << 4));
       } else {
+#if LF_Q8O8_16_FULL
+        if constexpr (Q8O8) {
+          if (p.qBytes) {
+            const int sw = (rr >> 2) & 1;
+            uint32_t q8[4];
+            ldsm4x(q8, qBase + rr * 32u + ((((lane >> 4) ^ sw)) << 4));
+            unpackQ8Reg(q8, qa, g, tig);
+          } else {
+            const int sw = (rr >> 1) & 3;
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+              uint32_t v[4];
+              ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
+              if (p.qPre) {
+                qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
+              } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                  float2 f = __half22float2(asH2(v[j]));
+                  const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+                  if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+                  qa[ks][j] = pack2(f.x * qs, f.y * qs);
+                }
+              }
+            }
+          }
+        } else
+#endif
+        {
         const int sw = (rr >> 1) & 3;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -1905,6 +1984,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
               qa[ks][j] = pack2(f.x * qs, f.y * qs);
             }
           }
+        }
         }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -2099,6 +2179,27 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           if constexpr (!APPROX) m |= expCarry2K(r[e4]);
         }
         if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad6 = 1u;
+#if LF_Q8O8_16_FULL
+        if constexpr (Q8O8 && !E8) {
+          if (p.out8) {
+            if (live && i < n && ((expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3])) & 0x80008000u)) hBad6 = 1u;
+            uint16_t b[4];
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+            const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+            const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+            const uint32_t K = (tig & 1) ? B : A;
+            const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+            if (live && i < n) {
+              const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+              const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                        + (size_t)i * p.outPosStride + h * D + off8) = out8;
+            }
+            continue;
+          }
+        }
+#endif
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -2165,13 +2266,46 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     const int q0 = (qt + wq) * BQ;
     const bool live = (row0 + wr) < p.rows;
     barWait(qFull, k & 1);
+#if LF_Q8O8_16_FULL
+    const uint32_t qBase = su(smem) + L::O_Q + (uint32_t)wg * ((Q8O8 && !E8 && p.qBytes) ? 2048u : (uint32_t)Q_B);
+#else
     const uint32_t qBase = su(smem) + L::O_Q + (uint32_t)wg * (uint32_t)Q_B;
+#endif
     uint32_t qa[E8 ? 1 : 2][4];
     const int rr = wiw * 16 + (lane & 15);
     if constexpr (E8) {
       const int sw = (rr >> 2) & 1;
       ldsm4x(qa[0], qBase + rr * 32u + ((((lane >> 4) ^ sw)) << 4));
     } else {
+#if LF_Q8O8_16_FULL
+      if constexpr (Q8O8) {
+        if (p.qBytes) {
+          const int sw = (rr >> 2) & 1;
+          uint32_t q8[4];
+          ldsm4x(q8, qBase + rr * 32u + ((((lane >> 4) ^ sw)) << 4));
+          unpackQ8Reg(q8, qa, g, tig);
+        } else {
+          const int sw = (rr >> 1) & 3;
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            uint32_t v[4];
+            ldsm4x(v, qBase + rr * 64u + (((ks * 2 + (lane >> 4)) ^ sw) << 4));
+            if (p.qPre) {
+              qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3];
+            } else {
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                float2 f = __half22float2(asH2(v[j]));
+                const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+                if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+                qa[ks][j] = pack2(f.x * qs, f.y * qs);
+              }
+            }
+          }
+        }
+      } else
+#endif
+      {
       const int sw = (rr >> 1) & 3;
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
@@ -2188,6 +2322,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             qa[ks][j] = pack2(f.x * qs, f.y * qs);
           }
         }
+      }
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -2454,6 +2589,27 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         if constexpr (!APPROX) m |= expCarry2K(r[e4]);
       }
       if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad = 1u;
+#if LF_Q8O8_16_FULL
+      if constexpr (Q8O8 && !E8) {
+        if (p.out8) {
+          if (live && i < n && ((expCarry2K(r[0]) | expCarry2K(r[1]) | expCarry2K(r[2]) | expCarry2K(r[3])) & 0x80008000u)) hBad = 1u;
+          uint16_t b[4];
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (live && i < n) {
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+          }
+          continue;
+        }
+      }
+#endif
       const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
       const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
       const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -2471,10 +2627,17 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 #endif
 }
 
+#if LF_Q8O8_16_FULL
+template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true, bool Q8O8 = false>
+static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t stream, bool usePdl) {
+  using L = LayQ6Fold<NST, E8>;
+  auto k = flash90K_q6Fold<Q6_MODE, NST, E8, APPROX, Q8O8>;
+#else
 template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true>
 static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t stream, bool usePdl) {
   using L = LayQ6Fold<NST, E8>;
   auto k = flash90K_q6Fold<Q6_MODE, NST, E8, APPROX>;
+#endif
   static thread_local int ok = -1;
   if (ok < 0) {
     int dev = 0, clSup = 0;
@@ -2524,6 +2687,13 @@ void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CU
   const int totalItems = rowGroups * pt.heads;
   constexpr int splitTail = 1;
   constexpr bool fl192s = true;
+#if LF_Q8O8_16_FULL
+  if (LF_FL_Q6FOLD && sms == 132 && pt.approx && fl192s && pt.outSc >= 16.f &&
+      pt.noGate && pt.heads == 4 && pt.n >= 385 && pt.n <= 400 && (pt.qBytes || pt.out8) &&
+      launchQ6FoldCl2<2, LF_Q6FOLD_NST5 ? 5 : 4, false, true, true>(pt, (unsigned)sms, stream, usePdl)) {
+    return;
+  }
+#endif
   if (LF_FL_Q6FOLD && sms == 132 && pt.approx && fl192s && pt.outSc >= 16.f &&
       pt.noGate && pt.heads == 4 && pt.n >= 385 && pt.n <= 400 &&
       launchQ6FoldCl2<2, LF_Q6FOLD_NST5 ? 5 : 4, false, true>(pt, (unsigned)sms, stream, usePdl)) {

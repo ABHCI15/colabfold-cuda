@@ -893,7 +893,7 @@ static int foldMain(int argc, char** argv) {
     trim16::rf3 = (m == "rosettafold3" || (LF_TRIM16_OB0 && m == "openbind0")) && !fp8Asked90() && !proc().f32 && lfmath::allowApprox() && hopperKernels();
 #endif
 #endif
-    bytes16::OWN = bytes16::MODEL = m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
+    bytes16::OWN = bytes16::MODEL = (LF_Q8O8_16_FULL && m == "openbind0") || m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
 #ifndef LF_PAIRFUSE80_I8_SM89_RF3

@@ -268,7 +268,13 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     lf_tu::launchPdl(kern, dim3(grid), dim3(LayGG_<3>::NTHR), sm, stream, usePdl, pp);
   };
   if (useEdge) {
+#if LF_Q8O8_16_FULL
+    if (gatherE8 && !(!k8 && !q8 && ggFold && ggHacc && ggK136 && !goE8 && !gridbias90::biased<PGE>)) {
+      fprintf(stderr, "tu_launchGoutGin: gatherE8 unsupported on edge\n"); exit(1);
+    }
+#else
     if (gatherE8) { fprintf(stderr, "tu_launchGoutGin: gatherE8 unsupported on edge\n"); exit(1); }
+#endif
     const PGE& p = *pge;
     if (k8 && q8) {
       if (goE8 && ggFold && ggHacc) {
@@ -312,6 +318,16 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     } else if (k8) {
       static LF_TLS bool a=false; go(goutHotK<FGG<true, false, PGE, false, false, false, false>>(), a, LayGG::AF_O, p);
     } else {
+#if LF_Q8O8_16_FULL
+      if constexpr (!gridbias90::biased<PGE>) if (gatherE8 && ggFold && ggHacc && ggK136 && !goE8) {
+        trim16::dispatch([&](auto trimTag) {
+          constexpr bool RF3 = decltype(trimTag)::value;
+          if (useDyn) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true,  true, true, false, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p); }
+          else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, false, true, true, false, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p); }
+        });
+        return;
+      }
+#endif
       if (goE8 || gatherE8) { fprintf(stderr, "tu_launchGoutGin: goE8/gatherE8 requires ggFold && ggHacc\n"); exit(1); }
       if (useDyn && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true, true, true>>(), a, LayGG::K136_SMEM, p); }
@@ -337,6 +353,22 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   const bool pk = (p.kvPack != nullptr);
 #if LF_O16_BYTES
   if constexpr (!gridbias90::biased<PG>) if (gatherE8 && !k8 && !q8) {
+#if LF_Q8O8_16_FULL
+    if (!(ggFold && ggHacc && ggK136 && !goE8)) { fprintf(stderr, "tu_launchGoutGin: O stored as bytes wants the 16-bit-sum form\n"); exit(1); }
+    trim16::dispatch([&](auto trimTag) {
+      constexpr bool RF3 = decltype(trimTag)::value;
+      if (pk) {
+#if LF_FL16_SP_SEER != 0 && defined(LF_FL16_SEER_BYTES) && LF_FL16_SEER_BYTES != 0
+        static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3, SEER>>(), a, LayGG::K136_SMEM, p);
+#else
+        static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p);
+#endif
+      } else {
+        static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, false, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p);
+      }
+    });
+    return;
+#else
     if (!(ggFold && ggHacc && ggK136 && pk && !goE8)) { fprintf(stderr, "tu_launchGoutGin: O stored as bytes wants the packed 16-bit-sum form\n"); exit(1); }
     trim16::dispatch([&](auto trimTag) {
       constexpr bool RF3 = decltype(trimTag)::value;
@@ -347,6 +379,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
 #endif
     });
     return;
+#endif
   }
 #endif
 #if LF_RF3_FUSE

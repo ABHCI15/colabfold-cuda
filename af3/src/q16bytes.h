@@ -1,5 +1,10 @@
 #pragma once
 #include <stdint.h>
+// Default-off macro enabling full-range 16-bit Q8/O8/COL_O8 (L=385..400, >=577) across OB0/Boltz-2/RF3
+// under --no-fp8 --approx, declining the last Pairformer trunk block. One-byte storage decoded to FP16 before every product.
+#ifndef LF_Q8O8_16_FULL
+#define LF_Q8O8_16_FULL 0
+#endif
 // Low FP16 bits rounded away in the 16-bit triangle attention's keys, values and queries (Hopper, --no-fp8 --approx; NaN and Inf kept).
 // 6, 8, 8 = the bits WARP keeps (#1170, there by truncation of shifted keys). Fewer switching bits: clock at the power limit
 #ifndef LF_KTRIM16
@@ -19,6 +24,9 @@ template <bool RF3> struct RoundBits {
 };
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
 inline bool OWN = false;        // (the same as the model has it: MODEL is false for a fold whose 16-bit pair attention is sparse)
+inline thread_local bool LAST_BLOCK = false;   // (true on the last Pairformer block: declined by LF_Q8O8_16_FULL)
+inline bool active() { return MODEL && !(LF_Q8O8_16_FULL && LAST_BLOCK); }
+inline bool colActive() { return (LF_Q8O8_16_FULL ? OWN : MODEL) && !(LF_Q8O8_16_FULL && LAST_BLOCK); }
 
 #ifndef LF_RND16_HSET
 #define LF_RND16_HSET 1
