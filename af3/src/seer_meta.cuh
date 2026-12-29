@@ -24,7 +24,22 @@
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+#ifndef LF_FL16_SEER_WIDE
+#define LF_FL16_SEER_WIDE 0
+#endif
+#ifndef LF_FL16_SEER_WIDE_MODELS
+#define LF_FL16_SEER_WIDE_MODELS 7   // 1: protenix2, 2: mol1, 4: opendde
+#endif
+#ifndef LF_FL16_SEER_WIDE_MIN_N
+#define LF_FL16_SEER_WIDE_MIN_N 961
+#endif
+#ifndef LF_FL16_SEER_WIDE_K
+#define LF_FL16_SEER_WIDE_K 6
+#endif
+#ifndef LF_FL16_SEER_WIDE_STRIDE
+#define LF_FL16_SEER_WIDE_STRIDE 4
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -225,6 +240,11 @@ inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL16_SEER_WIDE != 0
+void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                int stride, int heads, int topK, uint64_t chainFloor,
+                                bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 
 inline void ckCuda(cudaError_t e) {
@@ -283,6 +303,30 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL16_SEER_WIDE != 0
+struct MetaBuf16Wide {
+  float*    bMax    = nullptr; // [MAX_H][MAX_TILES16][MAX_TILES16] FP32 (256 KiB at H=16)
+  uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][maxH][MAX_TILES16] u64
+  int       maxRg4  = 0;
+  int       maxH    = 0;
+};
+inline MetaBuf16Wide& metaDev16Wide() {
+  static LF_TLS MetaBuf16Wide m{};
+  return m;
+}
+inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                     int stride, int heads, bool qBytes, float qScale, cudaStream_t stream,
+                                     int minN = LF_FL16_SEER_WIDE_MIN_N, int topK = LF_FL16_SEER_WIDE_K) {
+  auto& m = metaDev16Wide();
+  const int rg4 = (rows + 3) / 4;
+  if (!m.spBuf64 || !m.bMax || !qkvg || !bias || heads <= 4 || heads > m.maxH ||
+      rows < 1 || rg4 > m.maxRg4 || chunkRow0 < 0 || chunkRow0 + rows > n ||
+      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
+                             qBytes, qScale, m.bMax, m.spBuf64, stream);
+  return true;
+}
+#endif
 #endif
 #endif
 

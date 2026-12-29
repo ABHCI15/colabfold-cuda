@@ -41,7 +41,7 @@ struct Fl16SmemCfg {
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_Q = O_ONES + 2048;
   static constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
-  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + (LF_FL16_SP_SEER ? 16 : 0);
+  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + ((LF_FL16_SP_SEER || LF_FL16_SEER_WIDE) ? 16 : 0);
   // The transposed SW64 B operand of m64n40k16 holds 32 V columns, then
   // 8 columns of 1/outSc at O_ONES. The latter use 16 rows of 64 bytes.
   // Every K step advances V but reduces the leading offset by the same
@@ -291,31 +291,42 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     const uint32_t* buf = p.spBuf;
     const int qt0 = q0 >> 6;
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+#if LF_FL16_SEER_WIDE != 0
+    if (!buf || heads > 16 || tiles > 64 || (unsigned)row0 >= (unsigned)p.rows ||
+        (unsigned)h >= (unsigned)heads || (unsigned)qt0 >= (unsigned)tiles || buf[0] != 3u ||
+        buf[2] != (uint32_t)tiles || buf[3] != (uint32_t)heads ||
+        (buf[5] == 0u ? (p.rows != n) : (buf[5] != (uint32_t)p.rows))) return fullM;
+    const uint32_t hStride = (uint32_t)heads;
+    const int rBaseOff = (int)buf[4];
+#else
     // This kernel only takes the four-head, 64-bit selector layout.
     if (!buf || heads != 4 || tiles > 64 || p.rows != n || (unsigned)row0 >= (unsigned)p.rows ||
         (unsigned)h >= 4u || (unsigned)qt0 >= (unsigned)tiles || buf[0] != 3u ||
         buf[2] != (uint32_t)tiles || buf[3] != 4u) return fullM;
+    constexpr uint32_t hStride = 4u;
+    constexpr int rBaseOff = 0;
+#endif
     const uint32_t spDiag = buf[1];
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
     uint64_t m = 0ull;
     const uint32_t g = (uint32_t)(row0 >> 2);
     const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
-    const uint64_t* base = m64 + (((g * 4u + (uint32_t)h) << 6) + (uint32_t)qt0);
+    const uint64_t* base = m64 + (((g * hStride + (uint32_t)h) << 6) + (uint32_t)qt0);
     #pragma unroll 1
     for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[i];
     if constexpr (PAIR8 != 0) {
       if (isPair && row0 + 4 < p.rows) {
         #pragma unroll 1
-        for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[4 * 64 + i];
+        for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[hStride * 64u + i];
       }
     }
     if (spDiag & 2u) {
-      const int rt = row0 >> 6;
+      const int rt = (rBaseOff + row0) >> 6;
       if (rt < tiles) m |= (1ull << rt);
       if (spDiag & 8u) { if (rt > 0) m |= (1ull << (rt - 1)); if (rt + 1 < tiles) m |= (1ull << (rt + 1)); }
       if constexpr (PAIR8 != 0) {
         if (isPair) {
-          const int rt2 = (row0 + 4) >> 6;
+          const int rt2 = (rBaseOff + row0 + 4) >> 6;
           if (rt2 < tiles) m |= (1ull << rt2);
           if (spDiag & 8u) { if (rt2 > 0) m |= (1ull << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1ull << (rt2 + 1)); }
         }
@@ -1237,33 +1248,33 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
     constexpr size_t SMEM_P8 = Fl16SmemCfg<true, AP, GATED>::SMEM_B;
     if constexpr (AP) {
       if (useBs3) {
-#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0)
         // #1140 supplies a final SPARSE=true parameter. These opt-in kernels
         // stay in the matching LAST unit. F16x4 keeps the dense default.
-        if constexpr (!GATED) {
+        if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
           if (p.spBuf) {
             if constexpr (!decltype(spTag)::value) {
               if (usePair8) {
                 if constexpr (LAST == 32) {
                   if (p8Rem1) {
-                    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, false, RF3, true>;
+                    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3, true>;
                     static thread_local bool ready = false;
                     setSmemOnce4(k, ready, SMEM_P8);
                     launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                     return;
                   }
                 }
-                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, false, RF3, true>;
+                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3, true>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
                 launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, false, RF3, true>;
+            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
-            const bool pairedPeriod = LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;
+            const bool pairedPeriod = !GATED && LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;
             launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse, pairedPeriod);
             return;
           }

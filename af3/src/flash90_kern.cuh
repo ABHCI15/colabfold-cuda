@@ -67,6 +67,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
   bool sparseOk = false;   // (block-sparse 8-bit pair attention: Pairformer blocks >= LF_FL_SP_SKIP_B)
+  int row0 = 0;            // (chunk starting row offset in [0, n) for chunked wide-pair SeerAttention)
   bool wantGatherE8 = false, gatherE8 = false;   // (--approx: flash90 writes E4M3 permuted gathered tile; gout90 consumes E4M3)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool q16Pre = false;       // (producer wrote f16 queries already prescaled by qs with preserved half rounding)
@@ -104,6 +105,9 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #endif
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
+#endif
+#ifndef LF_FL16_SEER_WIDE
+#define LF_FL16_SEER_WIDE 0 // --approx=2, wide gated D=32 models (Protenix-2/Mol-1/OpenDDE) 64-tile SeerAttention
 #endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
