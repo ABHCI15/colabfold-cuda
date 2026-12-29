@@ -1052,8 +1052,8 @@ static int foldMain(int argc, char** argv) {
     const int pc = (int)M.meta("trunk.embedder.pairChannels");
     // (not with --save-embeddings, whose pair is widened after the trunk, nor a pair loaded from a file)
     // (nor an affinity job: its head holds nine f32 pairs of its own - CODEX)
-    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && affinityChain.empty() && pc == 128 &&
-                           (m == "openbind0" || m == "boltz2" || m == "rosettafold3" || m == "alphafold3") && pairStays16(tokens, pc, fast, keep16);
+    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && affinityChain.empty() &&
+                           ((pc == 128 && (m == "openbind0" || m == "boltz2" || m == "rosettafold3" || m == "alphafold3")) || (pc == 256 && LF_SHORT_PAIR_FAST_256 && m == "protenix2")) && pairStays16(tokens, pc, fast, keep16);
     size_t atoms = 0;
     if (qualifies && M.has("batch.predDenseAtomMask")) {
       const float* am = M.f("batch.predDenseAtomMask");
@@ -1062,8 +1062,8 @@ static int foldMain(int argc, char** argv) {
     int templates = 0;
     if (M.has("template.passes"))
       for (int t = 0; t < (int)M.meta("template.passes"); ++t) templates += M.meta("template." + std::to_string(t) + ".repeat") != 0.;
-    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)), templates > 0);
-    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = (size_t)1 << 30;
+    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)), templates > 0, pc);
+    if (qualifies && SHORT_PAIR_TIMES != 18) SHORT_PAIR_KEEP = (size_t)1 << 30;
     SHORT_PAIR_OWN = 0;        // (pairStays16 may have asked by the old multiple, before the keep was set)
   }
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
