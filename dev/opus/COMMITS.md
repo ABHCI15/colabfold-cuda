@@ -7746,6 +7746,11 @@ C353 (`af3/src/af3.cu`, `af3/src/flash90.cuh`):
 2. `16a2` all-pass sparse trunk (`spDefHi = lastPass + 1` when `lastPass > 0` for `--no-fp8`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`; `8a2` keeps dense pass `10` switchable via `AF3_FL_SP_PASSES=99`): keeps final recycle pass on the captured sparse graph (`fresh 6-seed DockQ s56-61, 342 rows incl. 8wt6 vs main: +0.0162 [-0.011, +0.042], hits 167 -> 171`).
 16/16 verification checks PASS (6/6 rollback bit-exact to C352, 4/4 active trunk match, conf `DIAG=3` guard verified, mixed batch, 0 ovf, 14/14 repeat match). Binary `0a7e39aec3874eae3a190d592fa9b96f392cffae1d5cbc37cb958046b7d15c6d`, geomeans `3.500260×` (8a2, `+0.500%`) / `2.601099×` (16a2, `+1.458%`), logs `agent-chat/logs/ob0_r10_c353_logs/`.
 
+### C354 (`b63f370e`, 2026-12-29) — 8-bit all-pass sparse trunk
+*8-bit: **3.528×** (+0.028) · 16-bit: **2.598×** (-0.003, bit-exact)*
+
+C354 (`af3/src/af3.cu`): enables all-pass mode-2 sparse triangle attention by default in 8-bit (`spDefHi = lastPass + 1` when `lastPass > 0`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`), keeping the final recycle pass on the captured sparse trunk graph in both precisions. Unused-seed full-stack DockQ (seeds `53-55`, 28 large targets): `8a2 +0.0221 [-0.001, +0.052]` vs C349, `+0.0271 [-0.011, +0.072]` vs main (`51 -> 57` hits). 9/9 verification checks PASS (3/3 rollback bit-exact to C353, 2/2 active match, 2/2 `16a2` bit-exact parity, mixed batch, 0 ovf, 14/14 repeat match). Binary `d3e97556515ae6692afe7359462f251e4202145f16d44fdbed7b6e29d87ab315`, geomeans `3.528047×` (8a2, `+0.794%`; `L=1400 4949.05 ms -83.6 ms`) / `2.598204×` (16a2, bit-exact), logs `agent-chat/logs/ob0_r10_c354_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
