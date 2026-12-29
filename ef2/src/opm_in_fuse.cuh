@@ -135,23 +135,84 @@ project(const B16* __restrict__ m, const float* __restrict__ mask, const float* 
 #endif
 }
 
+struct DeviceCaps {
+  bool ok[2] = {false, false};
+  unsigned gridCap[2] = {0u, 0u};
+};
+
+inline bool probeKernel(const void* kernel, int sms, unsigned& gridCapOut) {
+  cudaFuncAttributes f{};
+  if (cudaFuncGetAttributes(&f, kernel) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (f.binaryVersion < 80 || f.ptxVersion < 80 ||
+      f.maxThreadsPerBlock < 128 || f.sharedSizeBytes > 48 * 1024) return false;
+  int blocksPerSm = 0;
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, 128, 0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    blocksPerSm = 1;
+  }
+  gridCapOut = (unsigned)std::max(1, sms) * (unsigned)std::max(1, blocksPerSm);
+  return true;
+}
+
+inline DeviceCaps probeDevice(int device) {
+  DeviceCaps caps{};
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
+    (void)cudaGetLastError();
+    return caps;
+  }
+  caps.ok[0] = probeKernel((const void*)project<false>, sms, caps.gridCap[0]);
+  caps.ok[1] = probeKernel((const void*)project<true>, sms, caps.gridCap[1]);
+  return caps;
+}
+
+inline bool lookupCaps(int device, cudaStreamCaptureStatus cap, DeviceCaps& out) {
+  static std::mutex mu;
+  static std::map<int, DeviceCaps> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(device);
+  if (it != cache.end()) {
+    out = it->second;
+    return true;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  out = cache.emplace(device, probeDevice(device)).first->second;
+  return true;
+}
+
+inline bool warm() {
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
+  int device = 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaGetDevice(&device) != cudaSuccess || cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  DeviceCaps caps{};
+  return lookupCaps(device, cap, caps) && (caps.ok[0] || caps.ok[1]);
+}
+
 template <bool E8>
 inline bool ready(const B16* m, const float* mask, const float* sc, const float* of, const half* W,
-                  void* a, void* b, int S, int T, int Cm, int Hh) {
+                  void* a, void* b, int S, int T, int Cm, int Hh, unsigned& gridCapOut) {
   if (Cm != 128 || Hh != 32 || S <= 0 || T <= 0 || (E8 && (S & 15)) || (size_t)S * T > INT32_MAX) return false;
   if (!m || !mask || !sc || !of || !W || !a || !b || ((uintptr_t)mask & 3) ||
       (((uintptr_t)m | (uintptr_t)sc | (uintptr_t)of | (uintptr_t)W | (uintptr_t)a | (uintptr_t)b) & 15)) return false;
   if (cudaPeekAtLastError() != cudaSuccess) return false;
-  static thread_local int verified = -1;  // last successful device, separately for each specialization
-  int device;
-  cudaStreamCaptureStatus cap;
-  if (cudaGetDevice(&device) != cudaSuccess || cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) return false;
-  if (cap != cudaStreamCaptureStatusNone) return cap == cudaStreamCaptureStatusActive && verified == device;
-  if (device == verified) return true;
-  cudaFuncAttributes f{};
-  if (cudaFuncGetAttributes(&f, project<E8>) != cudaSuccess || f.binaryVersion < 80 || f.ptxVersion < 80 ||
-      f.maxThreadsPerBlock < 128 || f.sharedSizeBytes > 48 * 1024) return false;
-  verified = device;
+  int device = 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaGetDevice(&device) != cudaSuccess || cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap == cudaStreamCaptureStatusInvalidated) return false;
+  DeviceCaps caps{};
+  if (!lookupCaps(device, cap, caps) || !caps.ok[E8 ? 1 : 0] || caps.gridCap[E8 ? 1 : 0] == 0u) return false;
+  gridCapOut = caps.gridCap[E8 ? 1 : 0];
   return true;
 }
 
@@ -159,10 +220,11 @@ template <bool E8>
 inline bool run(const B16* m, const float* mask, void* a, void* b, int S, int T, int Cm, int Hh, const std::string& Bn) {
   const float* sc = F(Bn + "normScale"), *of = F(Bn + "normOffset");
   const half* W = Fh(Bn + "projection");
-  if (!ready<E8>(m, mask, sc, of, W, a, b, S, T, Cm, Hh)) return false;
+  unsigned gridCap = 0u;
+  if (!ready<E8>(m, mask, sc, of, W, a, b, S, T, Cm, Hh, gridCap)) return false;
   const unsigned tiles = E8 ? ((S + 31u) / 32) * ((T + 1u) / 2) : ((unsigned)S * T + 63) / 64;
-  project<E8><<<std::min(tiles, 1024u), 128, 0, STREAM>>>(m, mask, sc, of, W, (uint4*)a, (uint4*)b, S, T, tiles);
-  const cudaError_t err = cudaPeekAtLastError();
+  project<E8><<<std::min(tiles, gridCap), 128, 0, STREAM>>>(m, mask, sc, of, W, (uint4*)a, (uint4*)b, S, T, tiles);
+  const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) lfFailJob(std::string("OPM input projection: ") + cudaGetErrorString(err));
   return true;
 }
