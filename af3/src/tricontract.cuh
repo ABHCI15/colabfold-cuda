@@ -238,10 +238,10 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
   if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
   return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
 }
-// LF_TRI_F16_AB: the triangle contraction's operand planes follow the card - f16 where bf16 tensor cores
-// are absent (ccMajor() < 8), bf16 everywhere else, where cuBLAS has a native bf16 kernel and the
-// cheaper storage is the better one.  A flag, default 0.  This is not the pair's storage (that is
-// P16/LF_PAIR_FP16, pair16.h): it is the plane the input kernel writes and the contraction reads.
+// LF_TRI_F16_AB selects f16 operands and product in the fused 128-channel
+// triangle on a V100. The T4 fails triFusedFits even at four warps. The
+// contraction still accumulates in f32. The pair uses its own storage flag
+// (P16/LF_PAIR_FP16 in pair16.h).
 #ifndef LF_TRI_F16_AB
 #define LF_TRI_F16_AB 0
 #endif

@@ -3409,9 +3409,10 @@ Below 8.0 the library has no native bf16 contraction for the shape the triangle 
 an fp32 emulation. On a V100 that kernel runs at 3.3 TFLOP/s where a native f16 kernel on the same shape runs at 26.7,
 and it is a tenth of a short fold's GPU time and a quarter of a long one's.
 
-The operands were already a template parameter - `triIn128<TA>` writes its planes as `TA`, `triOut128<TP>` reads its
-product as `TP` - so what moves is this block's declarations plus the contraction's two element types: `ccMajor() < 8`
-takes `half`, everything from Ampere on keeps `bf16`. The product follows the operands because bf16 beside f16
+On this branch `LF_TRI_F16_AB=1` selects FP16 in the fused 128-channel path on a V100 when the job can retry.
+The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536, so
+`triFusedFits<half>()` excludes it. Ampere and newer cards keep bf16.
+The product follows the operands because bf16 beside f16
 operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
 `cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-S before it is
 written (`S = LF_TRI_AB_SCALE_LOG2`, default 3): f16 tops out at 65,504 and this product runs well past that on the
