@@ -1,3 +1,6 @@
+#ifndef LF_FL8_GSMEM
+#define LF_FL8_GSMEM 2
+#endif
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
 #include "seer_meta.cuh"
@@ -978,7 +981,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
   static_assert(!GATED || (V8T != 1 && !GATHER_E8), "gated outputs come with f16 V or the packed e4m3 V");
   static_assert(!IS_P8 || (!SPLIT && ((V8T == 2 && QWG) || (V8T == 0 && !APPROX))), "PAIR8 requires V8T==2+QWG or 8d !APPROX");
-  constexpr int D = 32, NST = 3, QSLOTS = (V8T > 0) ? 2 : 1;
+  constexpr int D = 32, NST = 3;
+  // GSMEM: gated packed-8bit QWG items stage their gate words in the retired second Q slot
+  constexpr bool GSMEM = (LF_FL8_GSMEM >= 2) && (GATED == 1) && (V8T == 2) && QWG && (PAIR8 == 0) && !SPLIT;
+  constexpr int QSLOTS = GSMEM ? 1 : ((V8T > 0) ? 2 : 1);
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = (V8T == 1) ? 2560 : ((V8T == 2) ? 2048 : 4096);
   constexpr int V_BLK = (V8T > 0) ? 10240 : (4 * 4096);
@@ -1070,6 +1076,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
   }
   const float* gateLut = HAS_GATE_LUT ? reinterpret_cast<const float*>(smem + O_GLUT) : nullptr;
+  constexpr int O_GSM = O_GLUT + (HAS_GATE_LUT ? 1024 : 0);
+  constexpr bool GSTAGE = GSMEM && (LF_FL8_GSMEM == 2);
+  static_assert(!GSTAGE || O_GSM + 8 * 4096 <= 232448, "gsmem region");
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -2306,6 +2315,25 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr uint32_t KD_RSTEP = 2048u >> 4;
       const uint32_t vBase0 = __shfl_sync(~0u, smBase + kvOff + K_BLK, 0);
       constexpr uint32_t V8_RSTEP = (V8T == 2) ? 512u : (uint32_t)V_ROW;
+      if constexpr (GSTAGE) {   // the item's whole gate tile, hidden under the K loop
+        // outRowQPack is 0 when LF_FL8_4X4_OPT is off: take the same fallback writeOut takes (KITE)
+        const int gRow = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
+        const int gQ = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
+        const size_t W8g = (size_t)p.heads * 32;
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int i = gQ + warp * 16 + side * 8 + g;
+            const bool on = (gRow + a < p.rows) && (i < p.n);
+            const uint8_t* src = p.gate8 + ((size_t)(gRow + a) * p.n + i) * 2 * W8g + W8g + h * 32 + tig * 8;
+            const uint32_t dst = su(smem + O_GSM) + (uint32_t)(8 * ((2 * a + side) * 512 + tid));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                         :: "r"(dst), "l"(src), "r"(on ? 8 : 0) : "memory");
+          }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+      }
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 thresh0 = __float2half2_rn(-65504.f);
       __half2 thresh1 = __float2half2_rn(-65504.f);
@@ -2396,10 +2424,24 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #undef STEP4_8_QWG
       const int outRow0 = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
       const int qOut = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
-      const GPre4x4 gpre4_0 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 0, h, qOut, warp, g, tig);
-      const GPre4x4 gpre4_1 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 1, h, qOut, warp, g, tig);
-      const GPre4x4 gpre4_2 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 2, h, qOut, warp, g, tig);
-      const GPre4x4 gpre4_3 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 3, h, qOut, warp, g, tig);
+      GPre4x4 gpre4_0, gpre4_1, gpre4_2, gpre4_3;
+      if constexpr (GSTAGE) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncwarp();
+        const uint8_t* gb = smem + O_GSM + 8 * tid;
+        auto rd = [&](int a, int side) -> uint2 {
+          return *reinterpret_cast<const uint2*>(gb + 8 * (2 * a + side) * 512);
+        };
+        gpre4_0.w[0] = rd(0, 0); gpre4_0.w[1] = rd(0, 1);
+        gpre4_1.w[0] = rd(1, 0); gpre4_1.w[1] = rd(1, 1);
+        gpre4_2.w[0] = rd(2, 0); gpre4_2.w[1] = rd(2, 1);
+        gpre4_3.w[0] = rd(3, 0); gpre4_3.w[1] = rd(3, 1);
+      } else {
+        gpre4_0 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 0, h, qOut, warp, g, tig);
+        gpre4_1 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 1, h, qOut, warp, g, tig);
+        gpre4_2 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 2, h, qOut, warp, g, tig);
+        gpre4_3 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 3, h, qOut, warp, g, tig);
+      }
       const VCorr4x4 vcPre4 = vcorrPre4x4<(V8T == 2)>(p, h, tig);
 #if LF_FL8_EPILOGUE_OPT
       uint32_t bad4 = 0u;
