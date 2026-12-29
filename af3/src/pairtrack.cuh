@@ -3856,6 +3856,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+#if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
+        if (GRID_Q8.qs == 0.f && whole && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
+            !tc5a::ready() && !lfmath::allowApprox() && gridQ8Built() &&
+#if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
+            !useMla8 &&
+#endif
+            go12::GATE_OUT12.want && heads == 4 && n >= gp12::minTokens() &&
+            (stride & 7) == 0 && flash8LinesReady(n, 4)) {
+          GRID_Q8.qs = scale * LOG2E;
+          GRID_Q8.takesLines = true;
+        }
+#endif
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)

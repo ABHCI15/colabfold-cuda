@@ -31,6 +31,9 @@
 #ifndef LF_GRID_IN_P12_ADA_QB_SMS
 #define LF_GRID_IN_P12_ADA_QB_SMS 128    // gate bias in runGatedQ8 (all n) and runGatedQ8H (n <= 448)
 #endif
+#ifndef LF_GRID_LINES_HI_SM12
+#define LF_GRID_LINES_HI_SM12 1          // 1: enable LF_GRID_LINES (gridInPK + flash8LinesRun) on high-SM sm_120 (sms >= 170) plain --fp8
+#endif
 namespace gp12 {
 constexpr int WARPS = 8, NC = 64, C = 128, NQ = 512, WQ = 128;
 constexpr size_t STAGE = (size_t)C * NC * 2, SMEM = 3 * STAGE;     // stage 0; stage 1; the bytes to store (1 KB/warp q8, 2 KB/warp q16) - or, first, the rows over the last two
@@ -543,7 +546,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     return true;
   }
 #endif
-  if (ccOf() != 120 || gemm16Sms() >= 114 || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+  const int sms = gemm16Sms();
+  const bool hiLines = LF_GRID_LINES && LF_GRID_LINES_HI_SM12 && !LF_PAIR_FP16 && sms >= 170;
+  if (ccOf() != 120 || !(sms < 114 || hiLines) || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
 #if LF_GRID_LINES
   if (!GRID_Q8.takesLines || !flash8LinesReady(n, 4)) return false;
