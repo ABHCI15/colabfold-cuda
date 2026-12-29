@@ -217,6 +217,10 @@ struct Lay7WgVT {
 };
 static_assert(Lay7WgVT::BYTES <= 232448, "Lay7WgVT smem");
 
+// WARP #1226. Keep the four-mantissa-bit bias encoding used by faster.
+#ifndef LF_TOKW8_NEXT7
+#define LF_TOKW8_NEXT7 0
+#endif
 template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
@@ -414,12 +418,23 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   uint32_t bFold = 0u;
   int cs = 0; uint32_t cph = 0, cStOff = 0, cSD = 0;
 
+  // Only the first four words move above the PV wait. The second LDSM stays in the consumer.
+  constexpr bool AHEAD = B8 && LF_TOKW8_NEXT7;
+  uint32_t raw[4];
+  auto loadRaw = [&](int s, uint32_t ph, uint32_t off) __attribute__((always_inline)) {
+    barWait(full + s, ph);
+#if LF_TOK_BIAS_HOIST
+    ldsm4x(raw, bA0 + off);
+#else
+    ldsm4x(raw, su(smem) + bOffStage + off + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
+#endif
+  };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
     constexpr int LAST_M = decltype(lastTag)::value;
     uint32_t S[keys / 4];
-    barWait(full + cs, cph);
+    if constexpr (!AHEAD) barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
     if constexpr (B8) {
       auto dec2 = [](uint32_t r, uint32_t sel) __attribute__((always_inline)) -> uint32_t {
@@ -429,11 +444,16 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       };
       auto load16 = [&](int nb0) __attribute__((always_inline)) {
         uint32_t r4[4];
+        if (AHEAD && nb0 == 0) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) r4[i] = raw[i];
+        } else {
 #if LF_TOK_BIAS_HOIST
-        ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + cStOff);
+          ldsm4x(r4, (nb0 == 0 ? bA0 : bA1) + cStOff);
 #else
-        ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
+          ldsm4x(r4, bS + brow * 64 + ((((nb0 >> 1) + bkb) ^ ((brow >> 1) & 3)) << 4));
 #endif
+        }
         S[2 * nb0 + 0] = dec2(r4[0], 0x4140u); S[2 * nb0 + 1] = dec2(r4[1], 0x4140u);
         S[2 * nb0 + 2] = dec2(r4[0], 0x4342u); S[2 * nb0 + 3] = dec2(r4[1], 0x4342u);
         if (nb0 + 2 < keys / 8) {
@@ -533,10 +553,16 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
       if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
     }
-    wgCommit(); wgWait0(); fenceR14(acc);
+    wgCommit();
+    if constexpr (AHEAD && !LAST_M) {
+      const bool wrap = cs + 1 == NST;
+      loadRaw(wrap ? 0 : cs + 1, wrap ? cph ^ 1u : cph, wrap ? 0u : cStOff + STAGE_B);
+    }
+    wgWait0(); fenceR14(acc);
     if (lane == 0) barArrive(empty + cs);
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
   };
+  if constexpr (AHEAD) loadRaw(0, 0u, 0u);
   doStep(0, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
   for (int t = 1; t < tiles - 2; ++t)
