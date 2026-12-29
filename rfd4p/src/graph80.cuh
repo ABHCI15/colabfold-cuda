@@ -1,13 +1,13 @@
 // Zero-sync sampling support + per-(depth, wantInsertion) CUDA Graph capture for rfd4p::forward.
 //
-// Guarded by LF_RFD4P_GRAPH80 (default 0). Captures the entire multi-cycle trunk forward pass on
+// Guarded by LF_RFD4P_GRAPH80 (default 1). Captures the entire multi-cycle trunk forward pass on
 // fixed device staging buffers after an eager warm-up pass primes all lazy weight caches, scratch
 // slots, smem attributes, and cuBLAS / cuBLASLt plans. Cross-arch (sm_75..sm_120a), bit-exact vs
 // eager, and gracefully falls back to eager on OOM or capture failure without terminating --serve.
 #pragma once
 
 #ifndef LF_RFD4P_GRAPH80
-#define LF_RFD4P_GRAPH80 0
+#define LF_RFD4P_GRAPH80 1
 #endif
 
 #if LF_RFD4P_GRAPH80

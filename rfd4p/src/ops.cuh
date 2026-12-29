@@ -17,7 +17,7 @@
 #endif
 
 #ifndef LF_RFD4P_GRAPH80
-#define LF_RFD4P_GRAPH80 0
+#define LF_RFD4P_GRAPH80 1
 #endif
 
 namespace rfd4p {
