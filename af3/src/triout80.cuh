@@ -995,32 +995,65 @@ inline const unsigned char* packedI8(const half* Wout) {
 }
 
 template <int C>
-inline const half* packedF16(const half* Wout) {
+inline const half* packedF16(const half* Wout, bool ext = false, bool capturing = false) {
 #if LF_TRIOUT80_F16_EXT
-  // Hooks run on the rank's current device and stream. Never free another
-  // device's allocation or reuse it if a weight address recurs there.
   static LF_TLS std::map<int, std::map<const half*, half*>> byDevice;
-  int dev;
-  CK(cudaGetDevice(&dev));
+  int dev = 0;
+  if (ext) {
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+  } else {
+    CK(cudaGetDevice(&dev));
+  }
   auto& made = byDevice[dev];
 #else
+  (void)ext; (void)capturing;
   static LF_TLS std::map<const half*, half*> made;
 #endif
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
 #if LF_TRIOUT80_F16_EXT
-      int current;
-      CK(cudaGetDevice(&current));
-      auto& made = byDevice[current];
-#endif
+      int current = 0;
+      const bool haveDev = (cudaGetDevice(&current) == cudaSuccess);
+      if (!haveDev) (void)cudaGetLastError();
+      for (auto& dkv : byDevice) {
+        for (auto& kv : dkv.second) {
+          if (haveDev && dkv.first == current) CK(cudaFreeAsync(kv.second, STREAM));
+          else CK(cudaFree(kv.second));
+        }
+      }
+      byDevice.clear();
+#else
       for (auto& kv : made) CK(cudaFreeAsync(kv.second, STREAM));
       made.clear();
+#endif
     });
     hooked = true;
   }
   auto it = made.find(Wout);
   if (it != made.end()) return it->second;
+#if LF_TRIOUT80_F16_EXT
+  if (ext) {
+    // Decline cold packing during capture so a side stream never reads Wout
+    // ahead of a captured Wh() materialization on STREAM.
+    if (capturing) return nullptr;
+    half* d = nullptr;
+    const size_t elems = (size_t)C * C;
+    cudaError_t e = keptMalloc(&d, elems * sizeof(half));
+    if (e != cudaSuccess) {
+      if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+      return nullptr;
+    }
+    packF16K<C><<<(unsigned)((elems + 255) / 256), 256, 0, STREAM>>>(Wout, d);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+      (void)cudaFreeAsync(d, STREAM);
+      return nullptr;
+    }
+    pdlMarkPack();
+    return made.emplace(Wout, d).first->second;
+  }
+#endif
   PackCaptureScope scope;
   half* d = nullptr;
   const size_t elems = (size_t)C * C;
@@ -1167,9 +1200,11 @@ struct F16Device {
     if (capturing || cudaPeekAtLastError() != cudaSuccess) return false;
     cudaFuncAttributes a{};
     cudaError_t e = cudaFuncGetAttributes(&a, kernel);
-    bool ok = e == cudaSuccess && a.binaryVersion == cc && a.ptxVersion == cc &&
+    bool ok = e == cudaSuccess && a.binaryVersion == cc && a.ptxVersion >= cc &&
               a.numRegs > 4 && a.localSizeBytes == 0 && a.sharedSizeBytes + bytes <= (size_t)limit;
     if (ok && bytes > (size_t)a.maxDynamicSharedSizeBytes) {
+      static std::mutex f16AttrMu;
+      std::lock_guard<std::mutex> lock(f16AttrMu);
       e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
       ok = e == cudaSuccess;
     }
@@ -1195,13 +1230,19 @@ inline F16Device* f16Device(bool& capturing) {
   auto it = devices.find(id);
   if (it != devices.end()) return &it->second;
   if (capturing) return nullptr;
-  int major, minor;
+  int major = 0, minor = 0;
   F16Device d;
-  CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, id));
-  CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, id));
+  auto getAttr = [&](cudaDeviceAttr attr, int& out) -> bool {
+    cudaError_t e = cudaDeviceGetAttribute(&out, attr, id);
+    if (e == cudaSuccess) return true;
+    if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+    return false;
+  };
+  if (!getAttr(cudaDevAttrComputeCapabilityMajor, major) ||
+      !getAttr(cudaDevAttrComputeCapabilityMinor, minor) ||
+      !getAttr(cudaDevAttrMultiProcessorCount, d.sms) ||
+      !getAttr(cudaDevAttrMaxSharedMemoryPerBlockOptin, d.limit)) return nullptr;
   d.cc = major * 10 + minor;
-  CK(cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, id));
-  CK(cudaDeviceGetAttribute(&d.limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, id));
   return &devices.emplace(id, d).first->second;
 }
 
@@ -1228,9 +1269,11 @@ inline bool eligibleF16Ext(int cc, int C, int K) {
 template <int C, int WARPS, int STAGES, bool LIVE>
 inline bool launchF16Typed(const __nv_bfloat16* prod, const float* sc, const float* of,
                            const half* Wout, const half* t2, float* pair,
-                           int L, int Lp, RectMap rm, int K, size_t plane, bool prepared = false) {
+                           int L, int Lp, RectMap rm, int K, size_t plane,
+                           bool prepared = false, bool capturing = false) {
   if (!prepared && !ensureF16Attr<C, WARPS, STAGES, LIVE>()) return false;
-  const half* Wp = packedF16<C>(Wout);
+  const half* Wp = packedF16<C>(Wout, prepared, capturing);
+  if (!Wp) return false;
   constexpr int R = 16 * WARPS;
   constexpr size_t bytes = F16Cfg<C, WARPS, STAGES>::SMEM;
   const unsigned gx = (unsigned)((plane + R - 1) / R);
@@ -1254,11 +1297,18 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
                    const half* t2, float* pair, int L, int Lp, RectMap rm, int K) {
 #if LF_TRIOUT80_F16
 #if LF_TRIOUT80_F16_EXT
-  bool capturing;
-  F16Device* device = f16Device(capturing);
-  if (!device || device->cc < 80) return false;
-  const bool ext = device->cc >= 89;
-  if (ext) {
+  // Cheap-gate non-ext architectures (Ampere, Hopper, B200) on ccOf() first so
+  // control cards pay zero extra runtime/map overhead.
+  const int baseCc = ccOf();
+  const bool wantExt = ((LF_TRIOUT80_F16_EXT & 1) && baseCc == 89) ||
+                       ((LF_TRIOUT80_F16_EXT & 2) && (baseCc == 120 || baseCc == 121));
+  bool capturing = false;
+  F16Device* device = nullptr;
+  bool ext = false;
+  if (wantExt) {
+    device = f16Device(capturing);
+    if (!device) return false;
+    ext = true;
     if (!eligibleF16Ext(device->cc, C, K) || !sc || !of || !Wout ||
         (((uintptr_t)sc | (uintptr_t)of) & 7) || ((uintptr_t)Wout & 1) ||
         K <= 0 || K > C || (K & 63) || L <= 0 || L > 65535 || Lp <= 0 ||
@@ -1284,14 +1334,15 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
                                   : (const void*)triOutF16K80<float, C, WARPS, S, live>;
       if (bytes > (size_t)device->limit || !device->native(kernel, bytes, capturing) ||
           !device->native((const void*)packF16K<C>, 0, capturing)) return false;
-      return launchF16Typed<C, WARPS, S, live>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane, true);
+      return launchF16Typed<C, WARPS, S, live>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane, true, capturing);
     };
     auto choose = [&](auto stages) {
       return K < C ? launch(stages, std::true_type{}) : launch(stages, std::false_type{});
     };
     if constexpr (C == 512) {
-      if (F16Cfg<512, 8, 3>::SMEM <= (size_t)device->limit)
-        return choose(std::integral_constant<int, 3>{});
+      if (F16Cfg<512, 8, 3>::SMEM <= (size_t)device->limit &&
+          choose(std::integral_constant<int, 3>{}))
+        return true;
     }
     return choose(std::integral_constant<int, 2>{});
   }
