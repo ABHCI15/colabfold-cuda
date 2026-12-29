@@ -2995,7 +2995,16 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   }
   // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
   if constexpr (std::is_same_v<T, half>)
-    if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Asked() && smHolds(3, ti8f::smem()) &&
+#ifndef LF_TI8F_SM89
+#define LF_TI8F_SM89 0
+#endif
+    if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 &&
+#if LF_TI8F_SM89
+        ((int8Asked() && smHolds(3, ti8f::smem())) ||
+         (ccOf() == 89 && proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD && smHolds(2, ti8f::smem()))) &&
+#else
+        int8Asked() && smHolds(3, ti8f::smem()) &&
+#endif
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
                                          [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
