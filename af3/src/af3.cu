@@ -772,10 +772,18 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
-    tokw8::MODEL_ON = m == "protenix2" || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
-#if LF_DIFF_QK16_WIN
-    diffqk::model = ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
+    tokw8::MODEL_ON = m == "protenix2" || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"))
+#if LF_TOKW8_OB0_B78
+                      || m == "openbind0"
+#endif
+                      ;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+    diffqk::ob0Tokw8 = LF_TOKW8_OB0_B78 && m == "openbind0";
+    diffqk::model = diffqk::ob0Tokw8 ||
+                    ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
                     ((LF_DIFF_QK16_WIN & 2) && m == "openbind0");
+    diffqk::blkLo = diffqk::ob0Tokw8 ? 7 : 6;
+    diffqk::blkHi = diffqk::ob0Tokw8 ? 9 : 12;
 #endif
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
