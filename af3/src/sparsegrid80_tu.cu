@@ -3799,7 +3799,7 @@ __device__ float d_sprs[MAXQB * 128];     // over the four heads: the projected 
 __device__ float d_before[MAXQB * 128];   // the destination as it stands before this attention adds
 __device__ int d_pos[MAXQB][2];           // each query block's sampled (row, query)
 __device__ double d_resid[3];             // 0 projected delta^2, 1 pre-add destination^2, 2 samples
-__device__ double d_check[3];
+__device__ double d_check[4];
 __device__ int d_gsel[3];              // 0 min group, 1 max group, 2 the G in force             // the end-to-end check: 0 error^2, 1 actual^2, 2 samples
 __device__ unsigned long long d_hist[HIST];
 
@@ -4004,7 +4004,7 @@ __global__ void recall_check_k(const float* __restrict__ dest, int pair16, int n
   const int b = d_pos[qb][0], q = d_pos[qb][1];
   const size_t r = (size_t)(r0 + b);
   const size_t pe = tr ? (size_t)q * (size_t)n + r : r * (size_t)n + (size_t)q;
-  double e2 = 0.0, a2 = 0.0;
+  double e2 = 0.0, a2 = 0.0, p2 = 0.0;
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     const float after = pair16
         ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(dest)[pe * (size_t)C + c])
@@ -4013,6 +4013,7 @@ __global__ void recall_check_k(const float* __restrict__ dest, int pair16, int n
     const double pred = (double)d_sprs[(size_t)qb * C + c] + (outBias ? (double)outBias[c] : 0.0);
     e2 += (actual - pred) * (actual - pred);
     a2 += actual * actual;
+    p2 += pred * pred;
     d_proj[(size_t)qb * C + c] = 0.f;      // ready for the next call
     d_sprs[(size_t)qb * C + c] = 0.f;
   }
@@ -4020,8 +4021,9 @@ __global__ void recall_check_k(const float* __restrict__ dest, int pair16, int n
   for (int m = 16; m; m >>= 1) {
     e2 += __shfl_xor_sync(~0u, e2, m);
     a2 += __shfl_xor_sync(~0u, a2, m);
+    p2 += __shfl_xor_sync(~0u, p2, m);
   }
-  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_check[0], e2); atomicAdd(&d_check[1], a2); }
+  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_check[0], e2); atomicAdd(&d_check[1], a2); atomicAdd(&d_check[3], p2); }
   if (threadIdx.x == 0) atomicAdd(&d_check[2], 1.0);
 }
 
@@ -4101,7 +4103,7 @@ inline void report() {
               (gt[0][2] + gt[1][2]) / n2, sqrt((gt[0][0] + gt[1][0]) / (32.0 * n2)));
   }
   {
-    double rs[3] = {}, ck[3] = {};
+    double rs[3] = {}, ck[4] = {};
     int gs[3] = {};
     cudaMemcpyFromSymbol(gs, d_gsel, sizeof(gs));
     if (gs[1] >= 0)
@@ -4109,16 +4111,38 @@ inline void report() {
               gs[0], gs[1], gs[2] - 1, gs[0] * RB, (gs[1] + 1) * RB - 1);
     cudaMemcpyFromSymbol(rs, d_resid, sizeof(rs));
     cudaMemcpyFromSymbol(ck, d_check, sizeof(ck));
+    if (rs[2] > 0) {
+      const double cells = rs[2] * 128.0;
+      fprintf(stderr,
+              "\n  magnitudes (RMS a channel): destination %.6g | projected delta %.6g"
+              " | ratio of the two %.1f",
+              sqrt(rs[1] / cells), sqrt(rs[0] / cells),
+              rs[0] > 0 ? sqrt(rs[1] / rs[0]) : 0.0);
+      if (ck[2] > 0)
+        fprintf(stderr, "\n  the projection actually added %.6g | predicted %.6g",
+                sqrt(ck[1] / cells), sqrt(ck[3] / cells));
+    }
     if (rs[2] > 0 && rs[1] > 0)
       fprintf(stderr,
               "\n  projected gated delta over the pre-add destination: %.4f  (%.0f positions)",
               sqrt(rs[0] / rs[1]), rs[2]);
-    if (ck[2] > 0)
+    if (ck[2] > 0 && ck[1] > 0) {
+      // The destination is bf16 (8 mantissa bits), so "after - before" rounds twice and the
+      // difference carries a floor of sqrt(2) * destRMS * 2^-8 / sqrt(12). When the residual
+      // dwarfs what this attention adds, that floor is percent-level and the check cannot see
+      // below it - a smaller threshold would only be measuring bf16, not the projection.
+      const double cells = rs[2] * 128.0;
+      const double got = sqrt(ck[0] / ck[1]);
+      const double floorRel =
+          sqrt(2.0) * (sqrt(rs[1] / cells) * (1.0 / 256.0) / sqrt(12.0)) / sqrt(ck[1] / cells);
       fprintf(stderr,
-              "\n  end-to-end check, predicted against what the projection added: %.3g relative"
-              "  (%.0f positions)%s",
-              ck[1] > 0 ? sqrt(ck[0] / ck[1]) : 0.0, ck[2],
-              (ck[1] > 0 && sqrt(ck[0] / ck[1]) > 0.05) ? "   <-- FAILS, the ratio above is not trustworthy" : "");
+              "\n  end-to-end check: predicted vs what the projection added, %.4f relative"
+              " against a bf16 floor of %.4f (%.2fx) - %s  (%.0f positions)",
+              got, floorRel, floorRel > 0 ? got / floorRel : 0.0,
+              got <= 2.0 * floorRel ? "at the floor, the projection agrees"
+                                    : "ABOVE the floor, the projection does NOT agree",
+              ck[2]);
+    }
   }
   fprintf(stderr, "\n");
 }
