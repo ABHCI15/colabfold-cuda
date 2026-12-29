@@ -3787,16 +3787,35 @@ __device__ double d_tail[2][2];            // 0 the 96-call cycle, 1 the last te
 // [bin][0] sum of the gated difference squared, [1] sum of the gated dense squared,
 // [2] sum of the mean gate, [3] count. bin 1 is the tail, omitted > 0.9.
 __device__ double d_gate[2][4];
+// The residual ratio WARP and KITE asked for. The gated delta is per head and PRE-projection (32
+// channels); the residual it lands in is POST-projection (C channels), so the delta has to go
+// through the output projection before the two can be divided - a pooled pair RMS cannot normalise
+// it. Projection is linear, so each head projects its own 32 channels through rows [h*32, h*32+32)
+// of Wout and the four are summed AT THE POSITION before squaring, which is why every head of a
+// query block now samples the same query.
+constexpr int MAXQB = 1024;
+__device__ float d_proj[MAXQB * 128];     // over the four heads: the projected gated delta
+__device__ float d_sprs[MAXQB * 128];     // over the four heads: the projected gated sparse output
+__device__ float d_before[MAXQB * 128];   // the destination as it stands before this attention adds
+__device__ int d_pos[MAXQB][2];           // each query block's sampled (row, query)
+__device__ double d_resid[3];             // 0 projected delta^2, 1 pre-add destination^2, 2 samples
+__device__ double d_check[3];
+__device__ int d_gsel[3];              // 0 min group, 1 max group, 2 the G in force             // the end-to-end check: 0 error^2, 1 actual^2, 2 samples
 __device__ unsigned long long d_hist[HIST];
 
 // One block per (head, query block); one sampled row and query each. Exact softmax over every key.
 __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__ bias_log2,
                          const int32_t* __restrict__ BlkIdx, int gSel, int B, int N, int stride,
-                         int nqBlk, int nkBlk, float scaleLog2, int dir, int callBin, int tail) {
+                         int nqBlk, int nkBlk, float scaleLog2, int dir, int callBin, int tail,
+                         const half* __restrict__ Wout, int projOn) {
 #if SPARSEGRID80_DEV
   const int qb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const int b = min(B - 1, gSel * RB + (qb & (RB - 1)));
-  const int q = min(N - 1, qb * QB + ((h * 7) & (QB - 1)));
+  // Head-independent on purpose. The four heads of a query block have to sample the SAME query or
+  // their projected deltas cannot be summed at a position before squaring (KITE: "once per shared
+  // four-head query"; WARP: "compare like positions only"). The spread h used to give is kept by
+  // varying with qb instead. Every statistic below is re-measured under this sampling.
+  const int q = min(N - 1, qb * QB + ((qb * 7) & (QB - 1)));
   const int lastBlk = (N - 1) / BK;
 
   extern __shared__ float sh[];
@@ -3872,6 +3891,23 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
   }
   __syncthreads();
 
+  // Through the output projection, into a per-position accumulator the four heads share.
+  if (projOn && qb < MAXQB && Wout) {
+    for (int c = tid; c < 128; c += blockDim.x) {
+      float dacc = 0.f, sacc = 0.f;
+#pragma unroll
+      for (int d = 0; d < 32; ++d) {
+        const float w = __half2float(Wout[(size_t)(h * 32 + d) * 128 + c]);
+        const float gv = s_g[d];
+        dacc = fmaf(gv * (s_os[d] - s_od[d]), w, dacc);
+        sacc = fmaf(gv * s_os[d], w, sacc);
+      }
+      atomicAdd(&d_proj[(size_t)qb * 128 + c], dacc);
+      atomicAdd(&d_sprs[(size_t)qb * 128 + c], sacc);
+    }
+    if (tid == 0 && h == 0) { d_pos[qb][0] = b; d_pos[qb][1] = q; }
+  }
+
   if (!tid) {
     double total = 0.0, got = 0.0;
     int live = 0;
@@ -3924,7 +3960,84 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
 #else
   (void)qkvg; (void)bias_log2; (void)BlkIdx; (void)gSel; (void)B; (void)N; (void)stride;
   (void)nqBlk; (void)nkBlk; (void)scaleLog2; (void)dir; (void)callBin; (void)tail;
+  (void)Wout; (void)projOn;
 #endif
+}
+
+// Runs after recall_k in the same stream, so d_proj already holds all four heads. It reads the
+// destination BEFORE the output projection writes to it - the pre-add residual WARP named - and
+// keeps a copy so recall_check_k can see what the projection actually added.
+__global__ void recall_resid_k(const float* __restrict__ dest, int pair16, int n, int C,
+                               int r0, int tr, int nqBlk) {
+  const int qb = blockIdx.x;
+  if (qb >= nqBlk || qb >= MAXQB) return;
+  const int b = d_pos[qb][0], q = d_pos[qb][1];
+  const size_t r = (size_t)(r0 + b);
+  const size_t pe = tr ? (size_t)q * (size_t)n + r : r * (size_t)n + (size_t)q;
+  double num = 0.0, den = 0.0;
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    const float p = d_proj[(size_t)qb * C + c];
+    const float dv = pair16
+        ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(dest)[pe * (size_t)C + c])
+        : dest[pe * (size_t)C + c];
+    d_before[(size_t)qb * C + c] = dv;
+    num += (double)p * (double)p;
+    den += (double)dv * (double)dv;
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) {
+    num += __shfl_xor_sync(~0u, num, m);
+    den += __shfl_xor_sync(~0u, den, m);
+  }
+  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_resid[0], num); atomicAdd(&d_resid[1], den); }
+  if (threadIdx.x == 0) atomicAdd(&d_resid[2], 1.0);
+}
+
+// The end-to-end check, run after the projection has written: what the shipped projection ACTUALLY
+// added at this position against what the diagnostic predicts it added. One number that tests the
+// weight layout, the pair index, the gate and the sparse recomputation together - the whole chain
+// the ratio rests on. Without it the ratio would be inferred rather than verified.
+__global__ void recall_check_k(const float* __restrict__ dest, int pair16, int n, int C,
+                               int r0, int tr, int nqBlk, const float* __restrict__ outBias) {
+  const int qb = blockIdx.x;
+  if (qb >= nqBlk || qb >= MAXQB) return;
+  const int b = d_pos[qb][0], q = d_pos[qb][1];
+  const size_t r = (size_t)(r0 + b);
+  const size_t pe = tr ? (size_t)q * (size_t)n + r : r * (size_t)n + (size_t)q;
+  double e2 = 0.0, a2 = 0.0;
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    const float after = pair16
+        ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(dest)[pe * (size_t)C + c])
+        : dest[pe * (size_t)C + c];
+    const double actual = (double)after - (double)d_before[(size_t)qb * C + c];
+    const double pred = (double)d_sprs[(size_t)qb * C + c] + (outBias ? (double)outBias[c] : 0.0);
+    e2 += (actual - pred) * (actual - pred);
+    a2 += actual * actual;
+    d_proj[(size_t)qb * C + c] = 0.f;      // ready for the next call
+    d_sprs[(size_t)qb * C + c] = 0.f;
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) {
+    e2 += __shfl_xor_sync(~0u, e2, m);
+    a2 += __shfl_xor_sync(~0u, a2, m);
+  }
+  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_check[0], e2); atomicAdd(&d_check[1], a2); }
+  if (threadIdx.x == 0) atomicAdd(&d_check[2], 1.0);
+}
+
+__global__ void note_group_k(int g, int G) {
+  atomicMin(&d_gsel[0], g);
+  atomicMax(&d_gsel[1], g);
+  d_gsel[2] = G;
+}
+inline void noteGroup(int g, int G, cudaStream_t s) {
+  static std::atomic<bool> init{false};
+  bool e = false;
+  if (init.compare_exchange_strong(e, true)) {
+    const int seed[3] = {1 << 30, -1, 0};
+    cudaMemcpyToSymbolAsync(d_gsel, seed, sizeof(seed), 0, cudaMemcpyHostToDevice, s);
+  }
+  note_group_k<<<1, 1, 0, s>>>(g, G);
 }
 
 inline void report() {
@@ -3987,6 +4100,26 @@ inline void report() {
               "all rows", (gt[0][1] + gt[1][1]) > 0 ? sqrt((gt[0][0] + gt[1][0]) / (gt[0][1] + gt[1][1])) : 0.0,
               (gt[0][2] + gt[1][2]) / n2, sqrt((gt[0][0] + gt[1][0]) / (32.0 * n2)));
   }
+  {
+    double rs[3] = {}, ck[3] = {};
+    int gs[3] = {};
+    cudaMemcpyFromSymbol(gs, d_gsel, sizeof(gs));
+    if (gs[1] >= 0)
+      fprintf(stderr, "\n  sampled row groups %d-%d of %d (rows %d-%d)",
+              gs[0], gs[1], gs[2] - 1, gs[0] * RB, (gs[1] + 1) * RB - 1);
+    cudaMemcpyFromSymbol(rs, d_resid, sizeof(rs));
+    cudaMemcpyFromSymbol(ck, d_check, sizeof(ck));
+    if (rs[2] > 0 && rs[1] > 0)
+      fprintf(stderr,
+              "\n  projected gated delta over the pre-add destination: %.4f  (%.0f positions)",
+              sqrt(rs[0] / rs[1]), rs[2]);
+    if (ck[2] > 0)
+      fprintf(stderr,
+              "\n  end-to-end check, predicted against what the projection added: %.3g relative"
+              "  (%.0f positions)%s",
+              ck[1] > 0 ? sqrt(ck[0] / ck[1]) : 0.0, ck[2],
+              (ck[1] > 0 && sqrt(ck[0] / ck[1]) > 0.05) ? "   <-- FAILS, the ratio above is not trustworthy" : "");
+  }
   fprintf(stderr, "\n");
 }
 
@@ -3997,6 +4130,13 @@ inline void arm() {
 }
 
 }  // namespace recall
+
+void recallCheck(float* dest, bool pair16, int n, int C, int r0, bool tr, int nqBlk,
+                 const float* outBias, cudaStream_t stream) {
+  if (!dest || nqBlk <= 0 || C != 128) return;
+  recall::recall_check_k<<<(unsigned)nqBlk, 128, 0, stream>>>(
+      dest, pair16 ? 1 : 0, n, C, r0, tr ? 1 : 0, nqBlk, outBias);
+}
 #endif
 
 void launch(const half* qkvg, const half* bias, int stride, half* out,
@@ -4080,9 +4220,19 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     const int callBin = (int)((c / 2u) < (unsigned)recall::CALLB ? (c / 2u) : (unsigned)(recall::CALLB - 1));
     const int tail = c >= 192u ? 1 : 0;     // the last ten pairs sit outside the 96-call cycle
     const size_t shm = ((size_t)n + 32) * sizeof(float) + (size_t)nkBlk * sizeof(int);
+    // The residual ratio only runs where the caller handed us a real destination and the shape the
+    // projection assumes. Under the control (RECALL == 2) the outputs are synthetic, so it stays off.
+    const bool projOn = RECALL_DEST.on && RECALL_DEST.C == 128 && RECALL_DEST.pair &&
+                        RECALL_DEST.Wout && LF_SPARSE_GRID80_RECALL != 2;
+    recall::noteGroup(gSel, G, stream);
     recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
         qkvg, bias, BlkIdx, gSel, B, n, stride, nqBlk, nkBlk,
-        scale * 1.4426950408889634f, (int)(c & 1u), callBin, tail);
+        scale * 1.4426950408889634f, (int)(c & 1u), callBin, tail,
+        projOn ? RECALL_DEST.Wout : nullptr, projOn ? 1 : 0);
+    if (projOn)
+      recall::recall_resid_k<<<(unsigned)nqBlk, 128, 0, stream>>>(
+          RECALL_DEST.pair, RECALL_DEST.pair16 ? 1 : 0, RECALL_DEST.n, RECALL_DEST.C,
+          RECALL_DEST.r0, RECALL_DEST.tr ? 1 : 0, nqBlk);
     recall::arm();
   }
 #endif

@@ -314,6 +314,29 @@ bool ready();
 // True iff the compiled binary contains sm_80 wide sparseFlash80K device code and SMEM attributes are set. Call outside capture.
 bool wideReady();
 
+#ifndef LF_SPARSE_GRID80_RECALL
+#define LF_SPARSE_GRID80_RECALL 0
+#endif
+#if LF_SPARSE_GRID80_RECALL
+// Measurement only. The caller fills this in immediately before launch so the diagnostic can hold
+// its projected gated delta against the destination this attention is about to add into. WARP and
+// KITE both named the same thing: the ACTUAL destination, with into(pair) resolved at the caller,
+// because under a parallel pair update the row pass accumulates into a different buffer than the
+// column pass reads, and a pooled pair RMS cannot stand in for it.
+struct RecallDest {
+  float* pair;           // into(pair), resolved by the caller; bf16 storage when pair16
+  const half* Wout;      // the output projection, [Wd][C] input-major (gridOutSK: Wout + k * C + c)
+  const float* outBias;  // added once by the projection, not per head
+  int n, C, r0;
+  bool tr, pair16, on;
+};
+inline RecallDest RECALL_DEST{};
+// Launched by the caller once the output projection has written, to check what it actually added
+// against what the diagnostic predicted. Defined in the main TU alongside the kernels.
+void recallCheck(float* dest, bool pair16, int n, int C, int r0, bool tr, int nqBlk,
+                 const float* outBias, cudaStream_t stream);
+#endif
+
 // Launch evolved selector + zero-copy Direct-QKVg Bean v0.5.3 sparse attention kernel.
 void launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream);
