@@ -96,6 +96,7 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
     q0Out = (int)qt * BQ;
   };
 
+  constexpr bool RECOMP_LIVE = !SPEC && !LINES && !NOGATE;
   size_t kOffG, vOffG, bOffG;
   uint32_t qa[MT][4];
   int bLiveRows;
@@ -116,8 +117,10 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
       vOffG = ((rl * heads + h) * (size_t)D + (size_t)hVr) * (size_t)NK + (size_t)(hVc * 16);
     }
     bOffG = ((size_t)h * (size_t)n + (size_t)(q0 + hQi)) * (size_t)biasStride + (size_t)hBc;
-    bLiveRows = n - (q0 + hQi);
-    warpLive = (q0 + warp * 32) < n;
+    if constexpr (!RECOMP_LIVE) {
+      bLiveRows = n - (q0 + hQi);
+      warpLive = (q0 + warp * 32) < n;
+    }
 
     if constexpr (LINES) {
       const uint8_t* qb = reinterpret_cast<const uint8_t*>(qkvg) + (rl * (size_t)n) * (size_t)W + h * D;
@@ -150,11 +153,19 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
     const uint32_t vDst = sb + soff + (uint32_t)((size_t)rg * (KT + VT) + KT + vOff(hVr, hVc));
     const uint32_t bDst = sb + soff + (uint32_t)((size_t)RR * (KT + VT) + (size_t)bSwz64(hQi, hC8) * 2);
     const size_t bStep32 = (size_t)32 * (size_t)biasStride;
+    int bLive;
+    if constexpr (RECOMP_LIVE) {
+      int hTmp, q0Tmp; size_t rlTmp; bool liveTmp;
+      decodeBlock(hTmp, rlTmp, liveTmp, q0Tmp);
+      bLive = n - (q0Tmp + hQi);
+    } else {
+      bLive = bLiveRows;
+    }
     cp16A(kDst, K8 + kOffG);
     cp16A(vDst, Vt8 + vOffG);
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-      const bool ok = (r * 32) < bLiveRows;
+      const bool ok = (r * 32) < bLive;
       cp16(bDst + (uint32_t)(r * 32 * LDB * 2), ok ? (bias + bOffG + (size_t)r * bStep32) : bias, ok);
     }
     cpCommit();
@@ -169,13 +180,21 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
     const uint32_t vDst = sb + soff + (uint32_t)((size_t)rg * (KT + VT) + KT + vOff(hVr, hVc));
     const uint32_t bDst = sb + soff + (uint32_t)((size_t)RR * (KT + VT) + (size_t)bSwz64(hQi, hC8) * 2);
     const size_t bStep32 = (size_t)32 * (size_t)biasStride;
+    int bLive;
+    if constexpr (RECOMP_LIVE) {
+      int hTmp, q0Tmp; size_t rlTmp; bool liveTmp;
+      decodeBlock(hTmp, rlTmp, liveTmp, q0Tmp);
+      bLive = n - (q0Tmp + hQi);
+    } else {
+      bLive = bLiveRows;
+    }
     const bool kOk = (j0 + hKr) < n;
     const bool bOk = (j0 + hBc) < n;
     cp16(kDst, kOk ? (K8 + kOffG) : K8, kOk);
     cp16A(vDst, Vt8 + vOffG);
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-      const bool ok = bOk && ((r * 32) < bLiveRows);
+      const bool ok = bOk && ((r * 32) < bLive);
       cp16(bDst + (uint32_t)(r * 32 * LDB * 2), ok ? (bias + bOffG + (size_t)r * bStep32) : bias, ok);
     }
     cpCommit();
@@ -198,7 +217,15 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
       if (tile + 2 < tiles) issueFull(nxtSoff);
       else                  issueLast((tile + 1) * BK, nxtSoff);
     }
-    if (warpLive) {
+    bool wLive;
+    if constexpr (RECOMP_LIVE) {
+      int hTmp, q0Tmp; size_t rlTmp; bool liveTmp;
+      decodeBlock(hTmp, rlTmp, liveTmp, q0Tmp);
+      wLive = (q0Tmp + warp * 32) < n;
+    } else {
+      wLive = warpLive;
+    }
+    if (wLive) {
       const int qm = lane >> 3, l7 = lane & 7;
       const int bRowL = l7 + ((lane >> 3) & 1) * 8, bCAdd = lane >> 4;
       const uint32_t bRowBase = sb + soff + (uint32_t)((size_t)RR * (KT + VT) + (size_t)((warp * 32 + bRowL) * LDB) * 2);
@@ -341,7 +368,10 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
   __syncthreads();
   int h, q0; size_t rl; bool live;
   decodeBlock(h, rl, live, q0);
-  if (!warpLive || !live) return;
+  bool wDead;
+  if constexpr (RECOMP_LIVE) wDead = (q0 + warp * 32) >= n;
+  else wDead = !warpLive;
+  if (wDead || !live) return;
   const int W = heads * D;
   constexpr int ES = D * 4 + 32, EW = 16 * ES;
   uint8_t* Es = smem + (size_t)(tid >> 5) * EW;
