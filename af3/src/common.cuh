@@ -1975,9 +1975,15 @@ inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
 #ifndef LF_SHORT_PAIR_FAST_256
 #define LF_SHORT_PAIR_FAST_256 9
 #endif
+// (LF_SHORT_PAIR_LONG: that multiple counts room that does not grow with the pair, so above 1,400 tokens it is LF_SHORT_PAIR_LONG pairs
+// and 3.02 GB. OpenBind-0 at 4,000 tokens on an 80 GB H100 took the low-memory paths with 38 GB never used. 0: the one multiple at every length)
+#ifndef LF_SHORT_PAIR_LONG
+#define LF_SHORT_PAIR_LONG 5
+#endif
 inline double shortPairTimesFor(bool qualifies, size_t n, size_t atoms, size_t msaRows, bool templates, int C = 128) {
-  const double least = C == 256 ? LF_SHORT_PAIR_FAST_256 : LF_SHORT_PAIR_FAST;
+  double least = C == 256 ? LF_SHORT_PAIR_FAST_256 : LF_SHORT_PAIR_FAST;
   if (!qualifies || !least || !n) return 18;
+  if (LF_SHORT_PAIR_LONG && C == 128) least = std::min(least, LF_SHORT_PAIR_LONG + 3.02e9 / ((double)n * n * C * 4));
   const double pairBytes = (double)n * n * C * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
   return least + (templates ? 2.5 : 0) + (extra + (double)msaRows * n * 64 * 4) / pairBytes;
 }
