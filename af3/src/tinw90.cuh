@@ -2792,8 +2792,9 @@ TINW90_API void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, 
   packK<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(wTiles, w8, C, NT, mx, vecGate);
 }
 #if LF_TINW90_W40K_STM
-TINW90_API void tu_packW40KStm(const half* wTiles, uint8_t* w40k, const unsigned* mx, int C, int NT, cudaStream_t stream) {
+TINW90_API void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, int C, int NT, cudaStream_t stream) {
   const size_t e = (size_t)NT * 128 * C;
+  absMaxK<<<256, 256, 0, stream>>>(wTiles, mx, e);
   packW40KStmK<<<std::min<unsigned>(512u, (unsigned)((e + 255) / 256)), 256, 0, stream>>>(wTiles, w40k, C, NT, mx);
 }
 #endif
@@ -2979,7 +2980,7 @@ TINW90_API void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, b
 bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream);
 void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream);
 #if LF_TINW90_W40K_STM
-void tu_packW40KStm(const half* wTiles, uint8_t* w40k, const unsigned* mx, int C, int NT, cudaStream_t stream);
+void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, int C, int NT, cudaStream_t stream);
 #endif
 void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
@@ -3029,6 +3030,35 @@ inline uint8_t* plane(size_t pp) {
   if (ppAlloc > pp) CK(cudaMemsetAsync(x8 + pp * C, 0, (ppAlloc - pp) * C, STREAM));
   return x8;
 }
+
+#if LF_TINW90_W40K_STM
+// The fused bridge and the standalone projection use the same tiles and
+// scale. Allocate them together so neither path needs the older W8 layout.
+template <int C>
+inline std::pair<uint8_t*, unsigned*> getPackedW40K(const half* wTiles, const std::string& key, bool allowAlloc = true) {
+  static_assert(C == 320 || C == 448);
+  constexpr size_t bytes = (size_t)Lay<C>::NT * 128 * C;
+  static LF_TLS std::map<std::string, uint8_t*> packed;
+  static LF_TLS bool hooked = false;
+  auto it = packed.find(key);
+  if (it != packed.end()) return {it->second, reinterpret_cast<unsigned*>(it->second + bytes)};
+  if (!allowAlloc || !wTiles || capturingNow()) return {nullptr, nullptr};
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& v : packed) CK(cudaFreeAsync(v.second, STREAM));
+      packed.clear();
+    });
+    hooked = true;
+  }
+  uint8_t* buf = poolAllocT<uint8_t>(bytes + 64);
+  auto* mx = reinterpret_cast<unsigned*>(buf + bytes);
+  CK(cudaMemsetAsync(mx, 0, 64, STREAM));
+  tu_packW40KStm(wTiles, buf, mx, C, Lay<C>::NT, STREAM);
+  packed.emplace(key, buf);
+  return {buf, mx};
+}
+#endif
+
 // x8: plane<C>()'s buffer, filled by lnPlaneK's e4m3 form.
 // e8: the planes e4m3 (a byte an element, unscaled - what the FP8 contraction takes) where they are bf16 otherwise
 template <int C>
@@ -3038,9 +3068,6 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   if (!enabled() || (C != 320 && C != 384 && C != 448 && C != 512)) return false;
   using LY = Lay<C>;
   const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
-  static LF_TLS std::map<std::string, std::pair<uint8_t*, unsigned*>> packed;   // (a derived weight: forgotten with the others)
-  static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : packed) { CK(cudaFreeAsync(v.first, STREAM)); CK(cudaFreeAsync(v.second, STREAM)); } packed.clear(); }); hooked = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int G = std::max(1, sms / LY::NT);
   // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
@@ -3055,19 +3082,50 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
 #endif
   const bool direct = sms == 114 && form == 2 && !e8 && pp == cs && pp % 64 == 0;
   const bool vecGate = direct || use256;
-  auto& w8 = packed[vecGate ? key + ".gate8" : key];
-  if (!w8.first) {
-    const size_t e = (size_t)LY::NT * 128 * C;
-    w8.first = poolAllocT<uint8_t>(e); w8.second = poolAllocT<unsigned>(16);
-    CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
-    tu_packW8(wTiles, w8.first, w8.second, C, LY::NT, vecGate, STREAM);
-  }
   Params p{};
   if (x8) p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, { (uint64_t)C, (uint64_t)LY::NT * 128, 1 }, { (uint64_t)C, (uint64_t)LY::NT * 128 * C }, { 128, 128, 1 },
-                    CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.a = a; p.b = b; p.t2 = t2; p.n = n; p.np = np; p.pp = (long long)pp; p.cs = (long long)cs; p.rowTiles = (int)rowTiles;
-  p.mxBits = w8.second; p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf; p.idle = (C - live) / 32;      // (tinw90Fp8K256* alone leave them out)
+  p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf; p.idle = (C - live) / 32;      // (tinw90Fp8K256* alone leave them out)
+
+  // Only the original kernels read p.mw. A cold graph capture owns its
+  // temporary allocation, so a discarded capture cannot publish a cache hit.
+  uint8_t* captureW8 = nullptr;
+  auto mapW8 = [&] {
+    static LF_TLS std::map<std::string, uint8_t*> packed;
+    static LF_TLS bool hooked = false;
+    constexpr size_t bytes = (size_t)LY::NT * 128 * C;
+    const std::string k = vecGate ? key + ".gate8" : key;
+    auto it = packed.find(k);
+    uint8_t* buf;
+    if (it != packed.end()) {
+      buf = it->second;
+    } else {
+      if (capturingNow()) {
+        CK(cudaMallocFromPoolAsync(&captureW8, bytes + 64, heldPool(), STREAM));
+        buf = captureW8;
+      } else {
+        if (!hooked) {
+          FORGET_HOOKS.push_back([] {
+            for (auto& v : packed) CK(cudaFreeAsync(v.second, STREAM));
+            packed.clear();
+          });
+          hooked = true;
+        }
+        buf = poolAllocT<uint8_t>(bytes + 64);
+        packed.emplace(k, buf);
+      }
+      auto* mx = reinterpret_cast<unsigned*>(buf + bytes);
+      CK(cudaMemsetAsync(mx, 0, 64, STREAM));
+      tu_packW8(wTiles, buf, mx, C, LY::NT, vecGate, STREAM);
+    }
+    p.mxBits = reinterpret_cast<unsigned*>(buf + bytes);
+    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, {(uint64_t)C, (uint64_t)LY::NT * 128, 1},
+                      {(uint64_t)C, (uint64_t)bytes}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  };
+  auto finish = [&] {
+    if (captureW8) CK(cudaFreeAsync(captureW8, STREAM));
+    return true;
+  };
   if (use256) {
 #if LF_TINW90_FP8_C512
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
@@ -3084,18 +3142,9 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
 #if LF_TINW90_W40K_STM
       if constexpr (C == 320 || C == 448) {
         if (usePP && t2E8) {
-          static LF_TLS std::map<std::string, uint8_t*> packed40k;
-          static LF_TLS bool hooked40k = false;
-          if (!hooked40k) {
-            FORGET_HOOKS.push_back([] { for (auto& [k, v] : packed40k) { CK(cudaFreeAsync(v, STREAM)); } packed40k.clear(); });
-            hooked40k = true;
-          }
-          uint8_t*& w40k = packed40k[key];
-          if (!w40k && !capturingNow()) {
-            w40k = poolAllocT<uint8_t>((size_t)LY::NT * 128 * C);
-            tu_packW40KStm(wTiles, w40k, w8.second, C, LY::NT, STREAM);
-          }
-          p.w40k = w40k;
+          const auto w = getPackedW40K<C>(wTiles, key);
+          p.w40k = w.first;
+          p.mxBits = w.second;
           if (p.w40k && !tr) {
             p.mt2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, t2,
                                {(uint64_t)C, (uint64_t)pp, 1}, {(uint64_t)C, (uint64_t)pp * C},
@@ -3104,15 +3153,17 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
         }
       }
 #endif
+      if (!p.mxBits) mapW8();
       tu_launchRun8(C, 3, t2E8, e8, usePP, pairBf != nullptr, G, sms, p, nullptr, STREAM);
 #if LF_TINW90_FP8_C512
       if constexpr (C == 512) CK(cudaGetLastError());
 #endif
       toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;
       if (t2E8) { e8Sat("trunk: wide triangle output gate", reinterpret_cast<const __nv_fp8_e4m3*>(t2), pp * C); }
-      return true;
+      return finish();
     }
   }
+  mapW8();
   if (form == 2) {
     if (direct) {
       PlaneParams d{};
@@ -3123,13 +3174,13 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
       };
       d.ma = planeMap(a); d.mb = planeMap(b);
       tu_launchRun8(C, 2, false, false, false, pairBf != nullptr, G, sms, p, &d, STREAM);
-      return true;
+      return finish();
     }
     tu_launchRun8(C, 2, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
-    return true;
+    return finish();
   }
   tu_launchRun8(C, 1, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
-  return true;
+  return finish();
 }
 #endif
 }  // namespace tinw90
