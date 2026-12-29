@@ -3783,7 +3783,7 @@ inline bool gridChainF8(int n) {
 #endif
     devCached = dev;
   }
-  const int thr = (hiSm12Lines && !gridFp8Approx(128)) ? 725 : from;
+  const int thr = (hiSm12Lines && !gridFp8Approx(128, n)) ? 725 : from;
   return n >= thr;
 }
 #include "triattn_ada.h"
@@ -4004,13 +4004,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // FP8 attention where the card has it (flash8Run): k and v written e4m3 by the projection, the f16 kernel's
       // k and v never written
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
-      const bool approxGrid = gridFp8Approx(f8 ? C : 0);
+      const bool approxGrid = gridFp8Approx(f8 ? C : 0, n);
 #if LF_GRID_QG_PACK
       const bool wantQ8 = (approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
                           (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
                           gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
       const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
-      const bool kv8CanHalf = f8 && ccOf() == 89 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens() && !mg::splitting(pair);
+      const bool kv8CanHalf = f8 && ccOf() == 89 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens(n) && !mg::splitting(pair);
       const size_t qStrideAlloc = wantQgPack ? (size_t)(3 * Wd / 2) : (size_t)(4 * Wd);
 #endif
       const size_t f8Row = f8 ? (size_t)3 * Wd : 0;          // (k8, v8 and the transposed v: bytes an element)
@@ -4246,22 +4246,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
             !useMla8 &&
 #endif
-            go12::GATE_OUT12.want && heads == 4 && n >= gp12::minTokens() &&
+            go12::GATE_OUT12.want && heads == 4 && n >= gp12::minTokens(n) &&
             (stride & 7) == 0 && flash8LinesReady(n, 4)) {
           GRID_Q8.qs = scale * LOG2E;
           GRID_Q8.takesLines = true;
         }
 #endif
-        // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
+        // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(n), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
         const bool vtTc5G2 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5grid128::ready();
 #endif
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
         const bool vtTc5 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5fp8::ready();
-        bool vtDone = (f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens()) || vtTc5;
+        bool vtDone = (f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens(n)) || vtTc5;
 #else
-        bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens();
+        bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens(n);
 #endif
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
         if (vtTc5G2) vtDone = true;
@@ -6155,14 +6155,14 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         !shortPair(pairs, C) && gridFusedFits() &&
         !triangleBiased(pre + ".triangleMultiplicationIncoming") && !M.flag("trunk.dialect.bf16TriAttBias") &&
         !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && !isDeadGridAttention(pre + ".pairAttention1") &&
-        n >= gp12::minTokens() && n >= FUSED_WIDE_MIN_TOKENS && M.has(pre + ".pairAttention1.heads") &&
+        n >= gp12::minTokens(n) && n >= FUSED_WIDE_MIN_TOKENS && M.has(pre + ".pairAttention1.heads") &&
         f8a::triOutG8Takes(pair, pair, trianglePlaneSize(n, C), C) &&
         live::planes(pre + ".triangleMultiplicationIncoming", C) == C &&
         lenW(pre + ".triangleMultiplicationIncoming.projection") == (size_t)2 * C * C) {
       const std::string gPre = pre + ".pairAttention1";
       const int heads = (int)M.meta(gPre + ".heads"), D = (int)M.meta(gPre + ".dimension"), Wd = heads * D;
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
-      const bool approxGrid = gridFp8Approx(f8 ? C : 0);
+      const bool approxGrid = gridFp8Approx(f8 ? C : 0, n);
       const bool q8Ok = approxGrid ? gridQ8hBuilt() : gridQ8Built();
       const int stride = gridBiasStride(n);
       const float* gateBias = hasW(gPre + ".gatingQueryBias") ? W(gPre + ".gatingQueryBias") : nullptr;
@@ -6267,7 +6267,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
           goutgin12::canArm(n, C, heads, D, gridBiasStride(n),
                             D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn(),
-                            PAIR16, gridFp8Approx(C), MASK_ALL_ONES || !mask, mg::splitting(pair),
+                            PAIR16, gridFp8Approx(C, n), MASK_ALL_ONES || !mask, mg::splitting(pair),
                             RESIDUAL_INTO, RESIDUAL_UNTRANSPOSED, TIGHT_STACK, shortPair((size_t)n * n, C),
                             gridFusedFits(), M.flag("trunk.dialect.bf16TriAttBias"),
                             go12::on(), gridQ8Built(), flash8LinesReady(n, 4))) {

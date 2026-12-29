@@ -2711,11 +2711,17 @@ inline bool gridQ8Built() {
 #ifndef LF_GRID_F32_APPROX_SM89
 #define LF_GRID_F32_APPROX_SM89 0
 #endif
+#ifndef LF_GRID_F32_APPROX_SM89_MAX_N
+#define LF_GRID_F32_APPROX_SM89_MAX_N 767
+#endif
 // Local choice for FP8 pair attention. Leave the job's approximation
 // level alone for triangles, transitions, OPM and the denoiser.
-inline bool gridFp8Approx(int pairC) {
+// Use the full token count, including when processing a subset of rows.
+// With at least 128 Ada SMs, the FP32 BFW path starts at 768 tokens.
+inline bool gridFp8Approx(int pairC, int n) {
   return lfmath::allowApprox() && !(pairC == 128 &&
-         ((LF_GRID_F32_APPROX_SM12 && ccOf() == 120) || (LF_GRID_F32_APPROX_SM89 && ccOf() == 89)));
+         ((LF_GRID_F32_APPROX_SM12 && ccOf() == 120) ||
+          (LF_GRID_F32_APPROX_SM89 && ccOf() == 89 && n <= LF_GRID_F32_APPROX_SM89_MAX_N)));
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)

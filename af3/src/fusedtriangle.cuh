@@ -2741,7 +2741,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   const half* WbT = (m8Runnable() && Wb) ? gridInTilesT(Wb, C, 16, 16, 16) : Wb;
   // v in flash8's transposed form, 16 bytes at a time (whole grid rows, each padded to 16 keys)
   constexpr bool V16 = LF_GRID_VT16 && C == 128 && WARPS == 8 && NCI == 64 && MT == 1;
-  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= gp12::minTokens() && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
+  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= gp12::minTokens(n) && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
   const unsigned blocksIn = vt16 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + WARPS - 1) / WARPS) : (unsigned)((rows + R - 1) / R);
   // q, k and v alone where the output projection makes the gate (go12, flash.cuh)
   constexpr bool NG = LF_GATE_OUT_SM12 && C == 128 && NCI == 64 && MT == 1;
@@ -2756,7 +2756,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   unsigned* ovf = nullptr;
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
-    if (((LF_GRID_IN_H16_SM89 && ccOf() == 89) || ccOf() == 120) && gridFp8Approx(kv8 ? C : 0) && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
+    if (((LF_GRID_IN_H16_SM89 && ccOf() == 89) || ccOf() == 120) && gridFp8Approx(kv8 ? C : 0, n) && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
     if (ovf) fl90::PV_HACC_USED = true;
   }
 #endif

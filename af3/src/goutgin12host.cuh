@@ -46,7 +46,7 @@ inline bool canArm(int n, int C, int heads, int D, int stride, bool f8, bool pai
     return false;
   if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
   if (ccOf() != 120 || gemm16Sms() < LF_GOUT_GIN_SM12_SMS || n < LF_GOUT_GIN_SM12_MIN) return false;
-  if (n < gp12::minTokens() || !fitsSmem(SMEM)) return false;
+  if (n < gp12::minTokens(n) || !fitsSmem(SMEM)) return false;
   return readyDev();
 }
 
