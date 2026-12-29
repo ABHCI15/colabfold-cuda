@@ -144,17 +144,17 @@ inline LF_TLS bool SPARSE_SELECT_PASS = true;
 // (fable #1269: the masks of the LAST selection pass are reused by every later sparse pass (SEL 0x03: 10 of 11 passes in 16-bit, 0x13: 6 of 10
 //  in 8-bit), so sampling noise there is paid many times. AF3_FL_SP_NR_LAST=1: that pass alone samples two rows of each group of four
 //  (rows 0 and 2) with staggered query positions (8 / 40 and 24 / 56; ChatGPT's pattern) on the plain soft kernel, at the threshold
-//  AF3_FL_SP_THR_LAST (0 = AF3_FL_SP_THR). GH200 dumps at 1,000: 15-20 pct less error at equal tiles. Default on (THR_LAST=80) in 16-bit, off in 8-bit.)
+//  AF3_FL_SP_THR_LAST (0 = AF3_FL_SP_THR). GH200 dumps at 1,000: 15-20 pct less error at equal tiles. Default on (NR_LAST=2 2-WG, THR_LAST=90) in 16-bit, off in 8-bit.)
 inline LF_TLS int SP_REM_SEL = 0;     // selection passes left in this trunk, the current one included (af3.cu)
 inline int spNrLastEnv(bool is8) {
   static const int set = getenv("AF3_FL_SP_NR_LAST") != nullptr;
   static const int ev  = set ? atoi(getenv("AF3_FL_SP_NR_LAST")) : 0;
-  return set ? ev : (is8 ? 0 : 1);
+  return set ? ev : (is8 ? 0 : 2);
 }
 inline int spThrLastEnv(bool is8) {
   static const int set = getenv("AF3_FL_SP_THR_LAST") != nullptr;
   static const int ev  = set ? atoi(getenv("AF3_FL_SP_THR_LAST")) : 0;
-  return set ? ev : (is8 ? 0 : 80);
+  return set ? ev : (is8 ? 0 : 90);
 }
 inline int spStagEnv()    { static const int v = getenv("AF3_FL_SP_STAG") ? atoi(getenv("AF3_FL_SP_STAG")) : 1; return v; }
 // (a slot belongs to a block and a direction, not to a running count: a block held in its safe form is dense in some passes only)
@@ -11789,7 +11789,7 @@ extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     int qLayout, int kInfo, int kvRg4, uint32_t* spBuf,
     int n, int heads, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
-    float massFloor, float qkScale, bool is8, cudaStream_t stream);
+    float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
     SP_SLOT = GATE_OUT.spKey;
@@ -11835,11 +11835,11 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
-      if (!spLast2 && spSoftWgmmaSelect && spSoftWgmmaSelect(
+      if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect && spSoftWgmmaSelect(
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
-              spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc, is8, STREAM)) {
+              spPoolEnv(), spThrUse, (float)spFloorEnv() * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
         return;
       }
       const SpwLay sl = spwLay(pIn.n);

@@ -183,12 +183,15 @@ __device__ __forceinline__ uint32_t isBadH2(uint32_t u, uint32_t m2) {
 __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
     const half* __restrict__ smp,
     const uint32_t* __restrict__ biasBadG,
-    uint32_t* __restrict__ biasWgU32,
-    uint32_t* __restrict__ negInfMask,
+    uint32_t* __restrict__ biasWgU32A,
+    uint32_t* __restrict__ negInfMaskA,
     uint32_t* __restrict__ badHead,
-    int N, int tiles) {
+    int N, int tiles,
+    uint32_t* __restrict__ biasWgU32B = nullptr, uint32_t* __restrict__ negInfMaskB = nullptr) {     // (#1269 TEST: grid.z = 2 packs phase 1 into the B buffers)
 #if SPSW_SM90
-  const int kt = (int)blockIdx.x, h = (int)blockIdx.y;
+  const int kt = (int)blockIdx.x, h = (int)blockIdx.y, ph = (int)blockIdx.z;
+  uint32_t* const biasWgU32 = ph ? biasWgU32B : biasWgU32A;
+  uint32_t* const negInfMask = ph ? negInfMaskB : negInfMaskA;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int rowsQ = 2 * tiles;
   const int kcnt = (kt * 64 + 64 <= N) ? 64 : (N - kt * 64);
@@ -196,7 +199,7 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 
   __shared__ uint32_t sNegInf[128];
   sNegInf[tid] = 0u;
-  if (kt == 0) {
+  if (kt == 0 && ph == 0) {
     __shared__ uint32_t sBH;
     if (tid == 0) sBH = 0u;
     __syncthreads();
@@ -216,7 +219,7 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 
   for (int rm = warp; rm < rowsQ; rm += 4) {
     const int qt = rm >> 1;
-    const int q = (rm & 1) * 2;
+    const int q = (rm & 1) * 2 + ph;     // (fable #1269 TEST: ph 1 = positions 24 / 56)
     const half* rowSmp = smp + ((size_t)((h * 32 + qt) * 4 + q)) * 2048u + (size_t)(kt * 64);
     half h0 = __ushort_as_half(0x0000u), h1 = __ushort_as_half(0x0000u);
     uint32_t mask0 = 0u, mask1 = 0u;
@@ -253,7 +256,7 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
   __syncthreads();
   negInfMask[blkB * 128u + (size_t)tid] = sNegInf[tid];
 #else
-  (void)smp; (void)biasBadG; (void)biasWgU32; (void)negInfMask; (void)badHead; (void)N; (void)tiles;
+  (void)smp; (void)biasBadG; (void)biasWgU32A; (void)negInfMaskA; (void)badHead; (void)N; (void)tiles; (void)biasWgU32B; (void)negInfMaskB;
 #endif
 }
 
@@ -268,7 +271,8 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     uint32_t* __restrict__ spBuf,
     int qLayout, int kT, int kvRg4, int H, int N, int tiles,
     int itemKind, int spDiag, int minKeep,
-    uint32_t shKey, uint32_t shAll, int poolPct, int thrPct, float massFloor) {
+    uint32_t shKey, uint32_t shAll, int poolPct, int thrPct, float massFloor,
+    const uint4* __restrict__ biasWg2 = nullptr, const uint32_t* __restrict__ negInfMask2 = nullptr, int nr = 1) {
 #if SPSW_SM90
   const int tid  = (int)threadIdx.x;
   const int wg   = tid >> 7;      // 0 = hf0, 1 = hf1
@@ -294,6 +298,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
   };
   __shared__ alignas(1024) SmemU su;
   __shared__ float sLse[2][64][33];
+  __shared__ float sAcc[2][32][32];     // (#1269 TEST: tile masses of the sampled rows of each half, summed)
   __shared__ uint32_t sBad;
 
   if (tid == 0) sBad = badHead[h];
@@ -306,7 +311,14 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
 
   if (wg < nLiveHf) {
     const int rg = 2 * g8 + wg;
-    const int row = rg * 4;
+    uint32_t badBits = 0u;
+   for (int si = 0; si < nr; ++si) {
+    const int srw = 2 * si;
+    if (rg * 4 + srw >= N) break;
+    const int row = rg * 4 + srw;
+    const int ph = (biasWg2 != nullptr) ? ((wg ^ si) & 1) : 0;
+    const uint4* biasUse = ph ? biasWg2 : biasWg;
+    const uint32_t* negUse = ph ? negInfMask2 : negInfMask;
     const uint8_t* qRowBase = qPacked
         ? (qU8 + ((size_t)h * (size_t)N + (size_t)row) * (size_t)N * 32u)
         : (qU8 + (size_t)row * (size_t)N * qPosStride + (size_t)h * 32u);
@@ -318,7 +330,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       if (m >= rowsQ) return N;
       const int q0 = (m >> 1) * 64;
       const int qc = (q0 + 64 <= N) ? 64 : (N - q0);
-      const int ql = (m & 1) * 32 + 8;
+      const int ql = ((m & 1) * 2 + ph) * 16 + 8;
       return q0 + (ql < qc ? ql : (qc - 1));
     };
 
@@ -348,13 +360,13 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     auto loadKAsync = [&](int kt, int buf) {
       if constexpr (IS8) {
         const uint4* src = reinterpret_cast<const uint4*>(
-            static_cast<const uint8_t*>(kPtr) + (((size_t)h * (size_t)kvRg4 + (size_t)rg) * (size_t)kT + (size_t)kt) * 16384u);
+            static_cast<const uint8_t*>(kPtr) + (((size_t)h * (size_t)kvRg4 + (size_t)rg) * (size_t)kT + (size_t)kt) * 16384u + (size_t)srw * 2048u);
         const int ks = ltid >> 1;
         const bool valid = (kt * 64 + ks < N);
         cpAsync16Z(&reinterpret_cast<uint4*>(su.k.sK8[wg][buf])[ltid], &src[ltid], valid ? 16 : 0);
       } else if constexpr (KSPEC) {
         const uint4* src = reinterpret_cast<const uint4*>(
-            static_cast<const uint8_t*>(kPtr) + (((size_t)(rg * 4 + h) * (size_t)kT + (size_t)kt) * 8u) * 4096u);
+            static_cast<const uint8_t*>(kPtr) + (((size_t)(rg * 4 + h) * (size_t)kT + (size_t)kt) * 8u + (size_t)(2 * srw)) * 4096u);
         uint4* dst = reinterpret_cast<uint4*>(su.k.sK16[wg][buf]);
 #pragma unroll
         for (int it = 0; it < 2; ++it) {
@@ -380,7 +392,6 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     };
 
     loadKAsync(0, 0);
-    uint32_t badBits = 0u;
 
     for (int kt = 0; kt < tiles; ++kt) {
       const int cur = kt & 1;
@@ -394,8 +405,8 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       const uint64_t bDesc1 = IS8 ? 0ull : desc64(kAddr + 32u);
 
       const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
-      const uint4* bPtr = biasWg + blkB * 4u * 128u;
-      const uint32_t mInf = __ldg(&negInfMask[blkB * 128u + (size_t)ltid]);
+      const uint4* bPtr = biasUse + blkB * 4u * 128u;
+      const uint32_t mInf = __ldg(&negUse[blkB * 128u + (size_t)ltid]);
       uint32_t d[16];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -482,35 +493,35 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       }
       wgSync();
     }
-    if (badBits) atomicOr(&sBad, 1u);
-  }
-  __syncthreads();
-
-  for (int hf = 0; hf < nLiveHf; ++hf) {
-    for (int qt = warp; qt < tiles; qt += 8) {
+    for (int qt = lwarp; qt < tiles; qt += 4) {     // this row's tile masses, by the half's own four warps
       float myP = 0.f;
       bool bad = false;
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
-        const float lse = (lane < tiles) ? sLse[hf][qt * 2 + q][lane] : -1e30f;
+        const float lse = (lane < tiles) ? sLse[wg][qt * 2 + q][lane] : -1e30f;
         const float gmx = wmax32(lse);
         const float w = (lane < tiles && lse > -1e20f && gmx > -1e20f) ? exp2f(lse - gmx) : 0.f;
         const float z = wsum32(w);
         if (!(z > 0.f) || !(z < 1e30f)) bad = true;
         else myP += w / z;
       }
-      if (bad && lane == 0) atomicOr(&sBad, 1u);
-      su.sW[hf][qt][lane] = (lane < tiles) ? (0.5f * myP) : 0.f;
+      if (bad) badBits = 1u;
+      const float acc = (si ? sAcc[wg][qt][lane] : 0.f) + myP;
+      const bool lastRow = (si + 1 >= nr) || (rg * 4 + 2 * (si + 1) >= N);     // (AZ-AGY: scale the completed sum here, pool from sAcc)
+      sAcc[wg][qt][lane] = lastRow ? ((si ? 0.25f : 0.5f) * acc) : acc;
     }
+    wgSync();
+   }
+    if (badBits) atomicOr(&sBad, 1u);
   }
   __syncthreads();
 
   if (nLiveHf == 2 && poolPct > 0) {
     const float a = 0.01f * (float)poolPct;
     for (int qt = warp; qt < tiles; qt += 8) {
-      const float x = su.sW[0][qt][lane], y = su.sW[1][qt][lane];
-      su.sW[0][qt][lane] = a * x + (1.f - a) * y;
-      su.sW[1][qt][lane] = a * y + (1.f - a) * x;
+      const float x = sAcc[0][qt][lane], y = sAcc[1][qt][lane];
+      sAcc[0][qt][lane] = a * x + (1.f - a) * y;
+      sAcc[1][qt][lane] = a * y + (1.f - a) * x;
     }
     __syncthreads();
   }
@@ -566,7 +577,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       if (lane < tiles) {
         for (int hf = 0; hf < nLiveHf; ++hf)
           for (int q = qt0; q < qt0 + nq && q < tiles; ++q)
-            myP += su.sW[hf][q][lane];
+            myP += sAcc[hf][q][lane];
       }
       uint32_t fMask = fBase;
       if (spDiag & 2) {
@@ -591,7 +602,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
         const int rg = 2 * g8 + hf;
         float myP = 0.f;
         if (lane < tiles) {
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += su.sW[hf][q][lane];
+          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += sAcc[hf][q][lane];
         }
         uint32_t fMask = fBase;
         if (spDiag & 2) {
@@ -624,6 +635,8 @@ struct SoftWgState {
   bool inited = false;
   uint4* dBiasWg = nullptr;
   uint32_t* dNegInfMask = nullptr;
+  uint4* dBiasWg2 = nullptr;
+  uint32_t* dNegInfMask2 = nullptr;
   uint32_t* dBadHead = nullptr;
 
   bool ensureAlloc(cudaStream_t stream) {
@@ -639,6 +652,8 @@ struct SoftWgState {
       if (dBiasWg) { (void)cudaFree(dBiasWg); dBiasWg = nullptr; }
       if (dNegInfMask) { (void)cudaFree(dNegInfMask); dNegInfMask = nullptr; }
       if (dBadHead) { (void)cudaFree(dBadHead); dBadHead = nullptr; }
+      if (dBiasWg2) { (void)cudaFree(dBiasWg2); dBiasWg2 = nullptr; }
+      if (dNegInfMask2) { (void)cudaFree(dNegInfMask2); dNegInfMask2 = nullptr; }
       (void)cudaGetLastError();
       return false;
     };
@@ -647,6 +662,10 @@ struct SoftWgState {
     if (cudaMalloc(&dNegInfMask, maskBytes) != cudaSuccess) return fail();
     if (cudaMemsetAsync(dNegInfMask, 0, maskBytes, stream) != cudaSuccess) return fail();
     if (cudaMalloc(&dBadHead, 4 * sizeof(uint32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&dBiasWg2, biasBytes) != cudaSuccess) return fail();
+    if (cudaMemsetAsync(dBiasWg2, 0, biasBytes, stream) != cudaSuccess) return fail();
+    if (cudaMalloc(&dNegInfMask2, maskBytes) != cudaSuccess) return fail();
+    if (cudaMemsetAsync(dNegInfMask2, 0, maskBytes, stream) != cudaSuccess) return fail();
     inited = true;
     return true;
   }
@@ -662,7 +681,7 @@ extern "C" bool spSoftWgmmaSelect(
     int n, int heads, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll,
     int poolPct, int thrPct, float massFloor, float qkScale,
-    bool is8, cudaStream_t stream) {
+    bool is8, cudaStream_t stream, int nr, int stag) {
   static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
   if (mode <= 0) return false;
   int dev = 0;
@@ -705,23 +724,26 @@ extern "C" bool spSoftWgmmaSelect(
   const uint32_t* biasBadG = spBuf + 65568u + 4096u;
   const int effMinKeep = (minKeep > 3) ? minKeep : 3;
 
-  spsw::repackSmpToBiasWgK<<<dim3((unsigned)tiles, (unsigned)heads), 128, 0, stream>>>(
+  const bool two = nr == 2, stg = two && stag != 0;     // (fable #1269 TEST)
+  spsw::repackSmpToBiasWgK<<<dim3((unsigned)tiles, (unsigned)heads, stg ? 2u : 1u), 128, 0, stream>>>(
       static_cast<const half*>(smpPtr), biasBadG,
-      reinterpret_cast<uint32_t*>(st[dev].dBiasWg), st[dev].dNegInfMask, st[dev].dBadHead, n, tiles);
+      reinterpret_cast<uint32_t*>(st[dev].dBiasWg), st[dev].dNegInfMask, st[dev].dBadHead, n, tiles,
+      reinterpret_cast<uint32_t*>(st[dev].dBiasWg2), st[dev].dNegInfMask2);
+  const uint4* b2 = stg ? st[dev].dBiasWg2 : nullptr; const uint32_t* m2 = stg ? st[dev].dNegInfMask2 : nullptr; const int nrK = two ? 2 : 1;
 
   const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
   if (is8) {
     spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
+        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
   } else if (kSpec) {
     spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
+        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
   } else {
     spsw::spSoftWgmma2WgFusedK<false, false><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
+        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
   }
   return true;
 }
