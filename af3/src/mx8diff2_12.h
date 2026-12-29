@@ -27,6 +27,9 @@
 #ifndef LF_MX8DF2_DOWN96_SM12
 #define LF_MX8DF2_DOWN96_SM12 1   // 1: use 128x96 on sms >= 170 Down (1536 -> 768) when tiles128 > sms && tiles96 < 2*sms
 #endif
+#ifndef LF_MX8DF2_UP160_SM12
+#define LF_MX8DF2_UP160_SM12 1    // 1: 2-CTA BM=160 ST=2 UpSwiglu2 on sms >= 170 when it reduces 2-CTA/SM full waves
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
