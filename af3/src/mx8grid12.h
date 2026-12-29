@@ -22,6 +22,9 @@
 #ifndef LF_MXFP8_GRID_1P256_SM12
 #define LF_MXFP8_GRID_1P256_SM12 1  // 1: single-pass zero-scratch C=256 gridIn (0-ULP bit-exact to 2-pass mx8g12<256>)
 #endif
+#ifndef LF_MXFP8_GRID_1PWIDE_SM12
+#define LF_MXFP8_GRID_1PWIDE_SM12 0 // 1: single-pass zero-scratch C in {320, 384} gridIn (0-ULP bit-exact to 2-pass mx8g12)
+#endif
 #if LF_MXFP8_GRID_SM12
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -39,6 +42,13 @@ constexpr size_t SMEM = 512u + (size_t)3 * STG_BYTES + 6u * 8u;  // 49,712 B <= 
 // Prologue overlays sSfX (1 KB) + sB (<= 2 KB) onto stage 3 before stage 3 is issued.
 constexpr size_t SMEM_1P256 = 512u + (size_t)4 * (64u * 64u) + (size_t)4 * (128u * 64u) + 8u * 8u;  // 49,728 B <= 50,176 B -> 2 CTAs/SM
 #endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+// Single-pass C=320 (BM=96, BN=64, 6w, 4-stage TMA ring + 30 KB SWIZZLE_64B sX + 8 mbarriers) and
+// C=384 (BM=96, BN=64, 6w, 3-stage TMA ring + 36 KB SWIZZLE_64B sX + 6 mbarriers); both <= 50,176 B -> 2 CTAs/SM.
+constexpr size_t SMEM_1P320 = 512u + (size_t)4 * (64u * 64u) + (size_t)5 * (96u * 64u) + 8u * 8u;   // 47,680 B <= 50,176 B -> 2 CTAs/SM
+constexpr size_t SMEM_1P384 = 512u + (size_t)3 * (64u * 64u) + (size_t)6 * (96u * 64u) + 6u * 8u;   // 49,712 B <= 50,176 B -> 2 CTAs/SM
+inline constexpr size_t smem1PWide(int C) { return C == 320 ? SMEM_1P320 : SMEM_1P384; }
+#endif
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS (verified via runtime probe launch-bound == 32),
 // resolves cuTensorMapEncodeTiled, and raises dynamic SMEM for all wide mx8GridInGemm2PK / mx8GridOutGemm2PK kernels.
@@ -46,8 +56,8 @@ bool ready();
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [((N+127)/128)*128, K].
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int K, int N);
-#if LF_MXFP8_GRID_1P256_SM12
-// Encodes a 64-row-box 2D SWIZZLE_64B TMA descriptor for single-pass C=256 gridIn over the same packed w8.
+#if LF_MXFP8_GRID_1P256_SM12 || LF_MXFP8_GRID_1PWIDE_SM12
+// Encodes a 64-row-box 2D SWIZZLE_64B TMA descriptor for single-pass C in {256, 320, 384} gridIn over the same packed w8.
 bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K, int N);
 #endif
 
@@ -74,6 +84,12 @@ bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, c
                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
 #endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+// Single-pass zero-scratch C in {320, 384} wide gridIn directly from P16 pair (0-ULP bit-exact to launchGridInPair<C>).
+bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
+                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+#endif
 
 // Launches L2-chunked 2-pass MXFP8 wide gridOut for strided chunked column direction (trOutChunk):
 // reads contiguous P16 g16[rows*n, Wd] and accumulates FP32 product + P16 residual into
@@ -99,6 +115,13 @@ bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScal
                                const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+#endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+// Single-pass zero-scratch C in {320, 384} wide gridIn + fused exact FP32-accum pair bias (heads <= 8, 0-ULP bit-exact).
+bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                                const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
+                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
 #endif
 #endif
 }  // namespace mx8g12
