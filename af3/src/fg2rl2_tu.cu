@@ -23,7 +23,8 @@ static_assert((size_t)WARPS * RR * 16 * 64 <= 2 * STAGE, "epilogue Os fits stage
 #define FG2RL2_DEV 0
 #endif
 
-#if (LF_FG2R_L2_SM12 == 1) && LF_FG2RL2_ST3_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
+    (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_ST3_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890)
 #define FG2RL2_ST3_DEV 1
 #else
 #define FG2RL2_ST3_DEV 0
@@ -712,11 +713,13 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 }
 
 static size_t launchSmemFor(int cc) {
-  return (cc >= 120 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12) ? (3 * STAGE) : (2 * STAGE);
+  if (cc >= 120 && ST3_SM12) return 3 * STAGE;
+  if (cc == 89 && ST3_SM89) return 3 * STAGE;
+  return 2 * STAGE;
 }
 
 static size_t launchSmemNow() {
-  if constexpr (!(LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12)) return 2 * STAGE;
+  if constexpr (!ST3_SM12 && !ST3_SM89) return 2 * STAGE;
   // (a card that cannot be asked: the larger size, which CUDA refuses where it was not granted)
   static std::atomic<int> devSmem[64]{};
   int dev = 0;
