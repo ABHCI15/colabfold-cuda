@@ -98,6 +98,75 @@ class OfoldBatchParityTests(unittest.TestCase):
             self.assertEqual(exc.exception.code, 1)
             self.assertIn("--tol", buf.getvalue())
 
+    def _run_main_with_genuine(self, genuine_arrays):
+        (self.root / "model.idx").write_text(
+            "m ofold.tokens 2\n"
+            "i ofold.token_mask 0 2\n"
+            "t ofold.reference_positions 2 6\n",
+            encoding="utf-8",
+        )
+        words = np.concatenate([
+            np.array([1, 1], dtype=np.int32).view("<u4"),
+            np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32).view("<u4"),
+        ])
+        words.tofile(self.root / "model.bin")
+        job_path = self.root / "job.json"
+        job_path.write_text("{}", encoding="utf-8")
+        npz_path = self.root / "genuine.npz"
+        np.savez(npz_path, **genuine_arrays)
+
+        jax_feat = {k: None for k in self.mod.FIELDS}
+        jax_feat["token_mask"] = np.array([1, 1], dtype=np.int32)
+        jax_feat["reference_positions"] = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+        jax_feat["template"] = {k: None for k in self.mod.TEMPLATE}
+        fake_af3 = types.ModuleType("alphafold3")
+        fake_common = types.ModuleType("alphafold3.common")
+        fake_common.folding_input = types.SimpleNamespace(
+            Input=types.SimpleNamespace(from_json=lambda text: {"raw": text})
+        )
+        fake_const = types.ModuleType("alphafold3.constants")
+        fake_const.decoded_ccd = types.SimpleNamespace(get_ccd=lambda: {})
+        fake_model = types.ModuleType("alphafold3.model")
+        fake_pipe = types.ModuleType("alphafold3.model.pipeline")
+        fake_pipe.ofold_features = types.SimpleNamespace(
+            featurise=lambda job, ccd, augment=False: (jax_feat, None)
+        )
+        stubs = {
+            "alphafold3": fake_af3,
+            "alphafold3.common": fake_common,
+            "alphafold3.constants": fake_const,
+            "alphafold3.model": fake_model,
+            "alphafold3.model.pipeline": fake_pipe,
+        }
+        buf = io.StringIO()
+        argv = ["ofold_batch_parity.py", str(self.root), str(job_path), f"--genuine={npz_path}"]
+        with mock.patch.dict(sys.modules, stubs), contextlib.redirect_stdout(buf), \
+                mock.patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as exc:
+                self.mod.main()
+        return exc.exception.code, buf.getvalue()
+
+    def test_main_genuine_mismatch_exits_nonzero(self):
+        code, out = self._run_main_with_genuine({
+            "token_mask": np.array([[0, 0]], dtype=np.int32),
+            "reference_positions": np.array([[[999.0, 2.0, 3.0], [4.0, 5.0, 6.0]]], dtype=np.float32),
+        })
+        self.assertEqual(code, 1, out)
+        self.assertIn("differ", out)
+
+    def test_main_genuine_empty_dump_exits_nonzero(self):
+        code, out = self._run_main_with_genuine({"unrelated_key": np.array([[1]], dtype=np.int32)})
+        self.assertEqual(code, 1, out)
+        self.assertIn("no matching fields", out)
+
+    def test_main_genuine_exact_match_exits_zero(self):
+        code, out = self._run_main_with_genuine({
+            "token_mask": np.array([[1, 1]], dtype=np.int32),
+            "reference_positions": np.array([[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]], dtype=np.float32),
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("exact", out)
+
 
 if __name__ == "__main__":
     unittest.main()
