@@ -425,7 +425,7 @@ inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsO
   return ent;
 }
 
-// Compute squared distance matrix d2[p * gCnt + g] = |pd[p] - gt[g]|^2 with exact mul+add order (0-ULP vs scalar).
+// Compute squared distance matrix d2[p * gCnt + g] = |pd[p] - gt[g]|^2 with exact mul+add order (0-ULP vs scalar under -ffp-contract=off).
 inline void computeDist2Matrix(const double* px, const double* py, const double* pz, size_t pCnt,
                                const double* gx, const double* gy, const double* gz, size_t gCnt,
                                double* d2Out) {
@@ -1215,7 +1215,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
               needExact = true;
               break;
             }
-            const double sumErr = 1.0e-15 * hiSum;
+            const double sumErr = 1.0e-15 * hiSum + 1e-300;
             dLo = loSum > sumErr ? (loSum - sumErr) : 0.0;
             dHi = hiSum + sumErr;
             dMid = midSum;
@@ -1291,7 +1291,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       sumLo += (dLoBuf[i] == BIG) ? (anyRes ? maxLo + 1.0 : 1.0) : dLoBuf[i];
       sumHi += (dHiBuf[i] == BIG) ? (anyRes ? maxHi + 1.0 : 1.0) : dHiBuf[i];
     }
-    const double sumEps = (2.0 * (double)dLoBuf.size() + 8.0) * 1.12e-16 * sumHi;
+    const double sumEps = (2.0 * (double)dLoBuf.size() + 8.0) * 1.12e-16 * sumHi + 1e-300;
     sumLo = sumLo > sumEps ? (sumLo - sumEps) : 0.0;
     sumHi = sumHi + sumEps;
     const double denom = (double)std::max<size_t>(1, dLoBuf.size());
