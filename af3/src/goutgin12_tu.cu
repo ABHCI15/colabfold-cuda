@@ -87,7 +87,8 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   auto wAt = [](int k, int c) { return k * NC * 2 + (((c >> 3) ^ (k & 7)) << 4); };
   auto yAt = [](int r, int c) { return r * NC + (((c >> 4) ^ ((r >> 1) & 3)) << 4) + (c & 15); };
   auto zOff = [](int jl, int il, int c) -> int {
-    const int ch = (c >> 3) ^ (jl & 7) ^ (il & 7);
+    // Four 16-byte stores per row. Adjacent rows use opposite halves of the 32 banks.
+    const int ch = (c >> 3) ^ ((jl & 1) << 2) ^ (il & 7);
     return ((jl * 16 + il) * 16 + ch) * 16 + (c & 7) * 2;
   };
   unsigned char* const sBuf = smem + 2 * STAGE;
@@ -310,7 +311,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   const unsigned nk = ((unsigned)n + 63u) & ~63u;
   unsigned char* const Xs = Xw;
   uint8_t* const Ys = Xw;
-  const int wSwz = warp & 7;
+  const int wSwz = (warp & 1) << 2;  // zOff(warp, r, c) relative to the warp slice.
   auto xAt2 = [&](int r, int c) { return r * C * 2 + (((c >> 3) ^ (r & 7) ^ wSwz) << 4) + (c & 7) * 2; };
   {
     float4 scC[8], ofC[8];
