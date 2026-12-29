@@ -8,6 +8,7 @@
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
+#include "mx8tri12host.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -784,6 +785,10 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   }
   if (!capturingNow()) fp8LtHold();
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
+#if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
+  mx8tri12::warm();
+  if (mx8tri12::launch(np, ldA, csA, ldC, csC, C, alpha, a, b, p, STREAM)) return;
+#endif
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
   if (triProd8Takes(np, ldA, csA, ldC, csC, C, a, b, p)) {
     CK(f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM));
