@@ -1588,6 +1588,8 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
+          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
+            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
       }
       }
@@ -1633,6 +1635,8 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
+          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
+            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
       }
       }
