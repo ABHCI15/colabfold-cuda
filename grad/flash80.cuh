@@ -23,6 +23,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <climits>
 #include <mutex>
 
 #ifndef LF_GRAD_FLASH80
@@ -2143,6 +2144,14 @@ inline bool launchFwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
   return false;
 }
 
+// All four dBias loops keep the within-tile offsets in int. The key tile
+// origin is already in g0. Even masked lanes form qb * sq before the store
+// predicate, so include the last padded query and a full 128-key tile.
+constexpr bool flash80BiasOffsetsFit(int q, long long sq) {
+  const long long padded = ((long long)q + 63) / 64 * 64;
+  return q > 0 && sq >= 0 && sq <= INT_MAX && (padded - 1) * sq + 127 <= INT_MAX;
+}
+
 template <class DKV>
 inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, const HSrc& ks_, const HSrc& vs_,
                           const HSrc& os_, const float* lse, const float* Di, float* dq, int lddq, DKV* dk, int lddk,
@@ -2151,6 +2160,7 @@ inline bool launchBwdBf80(const Sdpa& a, const BiasTile& bt, const HSrc& qs_, co
   FLASH80_LAST_BWD = F80_NONE;
   if (!FLASH80_ENABLED || a.D != 32 || a.B <= 0 || a.Q <= 0 || a.K <= 0 || a.seqQ || a.seqK || a.dqFx || hasFx || a.bias[1].grad)
     return false;
+  if (a.bias[0].grad && !flash80BiasOffsetsFit(a.Q, a.bias[0].sq)) return false;
   static std::mutex mu;
   static std::array<std::atomic<uint8_t>, 64> cache{};
   const uint8_t st = flash80GetState(mu, cache, [](int dev) -> uint8_t {

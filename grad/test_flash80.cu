@@ -607,6 +607,13 @@ int main() {
   std::printf("test_flash80: LF_GRAD_FLASH80=0: SKIP\nPASS\n");
   return 0;
 #else
+  // Verify dispatch limits without allocating a multi-gigabyte bias.
+  static_assert(flash::flash80BiasOffsetsFit(32768, 65536));
+  static_assert(!flash::flash80BiasOffsetsFit(32769, 65536));
+  static_assert(flash::flash80BiasOffsetsFit(65, (INT_MAX - 127) / 127));
+  static_assert(!flash::flash80BiasOffsetsFit(65, (INT_MAX - 127) / 127 + 1));
+  static_assert(!flash::flash80BiasOffsetsFit(1, 1LL << 32));
+  static_assert(flash::flash80BiasOffsetsFit(65536, 0));
   init();
   if (!deviceSupportsFlash80()) {
     std::printf("test_flash80: device or binary is not Ampere sm_8x: SKIP\nPASS\n");
