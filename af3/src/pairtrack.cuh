@@ -3839,9 +3839,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
           R = n;
       }
-      // A completed fused producer reserved the whole grid (including gathered)
-      // before it wrote Q and KV. Consume the same layout even if free space fell.
-      if (((long8 && fusedRowGin) || fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8) && !lean && !mg::splitting(pair)) R = n;
+      // Completed producers already reserved the whole grid, including gathered.
+      // A second leverRows can shrink after allocation even at n <= 2048. Chunking
+      // here would overwrite the output while the packed Q/KV flags are still set.
+      if (fusedGin && !lean) {
+#if defined(LF_GRID_PIN_TRACE) && LF_GRID_PIN_TRACE
+        if (R < (size_t)n)
+          fprintf(stderr, "grid pin %s n=%d R=%zu tout90=%d gout90=%d row80=%d col80=%d G8=%d\n",
+                  pre.c_str(), n, R, (int)fusedRowGin, (int)fusedColGin, (int)fusedRowGin80, (int)fusedColGin80, (int)fusedRowGinG8);
+#endif
+        R = n;
+      }
       // Wave-aware chunk sizing above 1,400 tokens (OPUS C96 / AF3_GRID_WAVE=0 opt-out): chooses multiple-of-4 R in
       // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
       // for 4x3 on 114 SMs -> exact 44.000 full waves/chunk at 4096), while banning 1..63-row tails that break GATE_OUT.
