@@ -16,6 +16,61 @@
 #include "../../cpp/featurise/msa_draw.h"
 #include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
+#include "cyclic_policy.h"
+
+// Persistent per-thread device cache for Boltz-2 cyclic period; survives unprefixed releaseScratch()
+// between trunk, diffusion, and confidence, and is reset at every job boundary.
+inline LF_TLS float* BOLTZ2_CYCLIC_DEV = nullptr;
+inline LF_TLS size_t BOLTZ2_CYCLIC_CAP = 0;
+inline LF_TLS bool BOLTZ2_CYCLIC_READY = false;
+inline LF_TLS bool BOLTZ2_CYCLIC_ACTIVE = false;
+
+inline void resetBoltz2CyclicPeriod() {
+  BOLTZ2_CYCLIC_READY = false;
+  BOLTZ2_CYCLIC_ACTIVE = false;
+}
+
+inline void freeBoltz2CyclicPeriod() {
+  if (BOLTZ2_CYCLIC_DEV) {
+    CK(lfFree(BOLTZ2_CYCLIC_DEV));
+    BOLTZ2_CYCLIC_DEV = nullptr;
+  }
+  BOLTZ2_CYCLIC_CAP = 0;
+  BOLTZ2_CYCLIC_READY = false;
+  BOLTZ2_CYCLIC_ACTIVE = false;
+}
+
+inline const float* boltz2CyclicPeriod() {
+  if (!M.flag("trunk.dialect.targetFeatAtomOnly")) return nullptr;
+  if (BOLTZ2_CYCLIC_READY) return BOLTZ2_CYCLIC_ACTIVE ? BOLTZ2_CYCLIC_DEV : nullptr;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { freeBoltz2CyclicPeriod(); });
+    hooked = true;
+  }
+  BOLTZ2_CYCLIC_ACTIVE = false;
+  const int tokens = (int)M.meta("batch.tokens", 0);
+  if (tokens <= 0) { BOLTZ2_CYCLIC_READY = true; return nullptr; }
+  const size_t n = (size_t)tokens;
+  const int* asym = M.has("batch.features.asymId") && M.len("batch.features.asymId") >= n ? M.i("batch.features.asymId") : nullptr;
+  const int* res = M.has("batch.features.residueIndex") && M.len("batch.features.residueIndex") >= n ? M.i("batch.features.residueIndex") : nullptr;
+  const int* lig = M.has("batch.isLigand") && M.len("batch.isLigand") >= n ? M.i("batch.isLigand") : nullptr;
+  const float* bonds = M.has("batch.bondMatrix") && M.len("batch.bondMatrix") == n * n ? M.f("batch.bondMatrix") : nullptr;
+  const int* explicitCyc = M.has("batch.features.cyclicPeriod") && M.len("batch.features.cyclicPeriod") >= n ? M.i("batch.features.cyclicPeriod") : nullptr;
+  std::vector<float> period = af3::resolveBoltz2CyclicPeriod(tokens, asym, res, lig, bonds, explicitCyc);
+  if (!af3::hasPositiveCyclicPeriod(period)) { BOLTZ2_CYCLIC_READY = true; return nullptr; }
+  if (n > BOLTZ2_CYCLIC_CAP) {
+    if (BOLTZ2_CYCLIC_DEV) CK(lfFree(BOLTZ2_CYCLIC_DEV));
+    BOLTZ2_CYCLIC_DEV = nullptr;
+    BOLTZ2_CYCLIC_CAP = 0;
+    BOLTZ2_CYCLIC_DEV = dalloc(n);
+    BOLTZ2_CYCLIC_CAP = n;
+  }
+  CK(cudaMemcpyAsync(BOLTZ2_CYCLIC_DEV, period.data(), n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  BOLTZ2_CYCLIC_READY = true;
+  BOLTZ2_CYCLIC_ACTIVE = true;
+  return BOLTZ2_CYCLIC_DEV;
+}
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
 // AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
@@ -187,7 +242,7 @@ template <class PT = float>
 __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex, const int* asymId,
                                   const int* entityId, const int* symId, const float* Wpos, float* pair,
                                   int n, int C, int maxIdx, int maxChain, size_t t0 = 0, size_t tEnd = 0,
-                                  bool residueGate = false) {
+                                  bool residueGate = false, const float* cyclicPeriod = nullptr) {
   // [t0, tEnd): the elements this launch covers (a sharded pair's held rows); tEnd 0, all of them
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
@@ -198,7 +253,9 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
     int positionBins = 2 * maxIdx + 2;
     auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
     bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-    int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
+    int dRes = residueIndex[i] - residueIndex[j];
+    if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+    int offset = clamp(dRes + maxIdx, 2 * maxIdx);
     // (helixfold3, relposSameResidue: the position block gated on an equal residue index in ANY chain)
     int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
     bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
@@ -224,7 +281,9 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
   int positionBins = 2 * maxIdx + 2;
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-  int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
+  int dRes = residueIndex[i] - residueIndex[j];
+  if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+  int offset = clamp(dRes + maxIdx, 2 * maxIdx);
   int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
   bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
   int tokenOffset = clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx);
@@ -1314,7 +1373,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     emb12::recycle(t.pair, W(E + "prevEmbeddingNormScale"), W(E + "prevEmbeddingNormOffset"), Wh(E + "prevEmbedding"), left, right,
                    Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
                    Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"), n,
-                   M.flag("trunk.dialect.relposSameResidue"));
+                   M.flag("trunk.dialect.relposSameResidue"), boltz2CyclicPeriod());
     relDone = true;
   } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
     // (the last pass's pair is t.pair until the outer sum below: its LN first, then the sum, then the projection added)
@@ -1349,7 +1408,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   else if (!relDone) WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
-    base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue")));
+    base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue"), boltz2CyclicPeriod()));
   if (M.has("batch.bondMatrix")) {
     // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
     // without links
