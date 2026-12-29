@@ -429,7 +429,7 @@ __global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT
 // the contact probabilities of every pair (rank 0's; the others return nothing): each rank's rows off its rows of z and
 // of z^T (a transposed share made for this and given back), the rows all-gathered
 template <class ContactsK>
-inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK contacts,
+inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needContacts, ContactsK contacts,
                                              const std::function<void(const float*, size_t)>& save) {
   using B16 = __nv_bfloat16;
   const size_t P = (size_t)T * T;
@@ -440,7 +440,7 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
   const B16* zb = (const B16*)EF2_ZS->local - p0 * C; const B16* zTb = (const B16*)zTS.local - p0 * C;
   // (rows padded to 4 floats in the gathered buffer: allGather moves 16-byte pieces)
   const int rowsHere = sh::storedRows(T, mg::RANK), Tp = (T + 3) / 4 * 4;
-  mg::Shared* probsS = M.has("contact_bins") ? &mg::shared("ef2.contacts", (size_t)T * Tp * 4) : nullptr;
+  mg::Shared* probsS = needContacts ? &mg::shared("ef2.contacts", (size_t)T * Tp * 4) : nullptr;
   float* probs = probsS ? (float*)probsS->local : nullptr;
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * std::max(C, bins)));    // token rows a chunk
   // Once symmetrised, these rows of z^T are dead. The logits (64 or 128 floats) fit in their 256 bf16
