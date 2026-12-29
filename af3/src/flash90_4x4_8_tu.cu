@@ -1385,6 +1385,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
     return m;
   };
+  // LF_FL16_SEER_EARLY adapted for two query slots. Read the mask at
+  // 1 and also send its first tile at 2. The slot metadata stays behind
+  // qEmpty in both cases. The packed V implementation sets kvFirst to 0.
+#ifndef LF_FL8_SEER_EARLY
+#define LF_FL8_SEER_EARLY 0
+#endif
+  constexpr bool EARLY_MASK = SPARSE && (LF_FL8_SEER_EARLY != 0);
+  constexpr bool EARLY_KV = SPARSE && (LF_FL8_SEER_EARLY >= 2);
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const int pTid = tid & 127;
@@ -1544,17 +1552,29 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int t = 0; t < tStart; ++t) issueKV(t);
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
-        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
         SpMaskT spRem = 0;
+        if constexpr (EARLY_MASK) {
+          spRem = getItemMask(q0, row0, h, isTrip, isPair);
+          if constexpr (EARLY_KV) {
+            if constexpr (LAST < 64) spRem |= ((SpMaskT)1 << (tiles - 1));
+            if (k >= QSLOTS && spRem)
+              issueKV(sizeof(SpMaskT) == 8 ? (__ffsll((long long)spRem) - 1) : (__ffs((int)spRem) - 1));
+          }
+        }
+        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
         if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
         if constexpr (SPARSE) {
-          spRem = getItemMask(q0, row0, h, isTrip, isPair);
+          if constexpr (!EARLY_MASK) spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if constexpr (LAST < 64) {
-            spRem |= ((SpMaskT)1 << (tiles - 1));
+            if constexpr (!EARLY_KV) spRem |= ((SpMaskT)1 << (tiles - 1));
             spMeta[qs] = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
           } else {
             const uint32_t cnt = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
             spMeta[qs] = (cnt << 1) | (uint32_t)((spRem >> (tiles - 1)) & (SpMaskT)1);
+          }
+          // Count the full mask before removing the tile already issued.
+          if constexpr (EARLY_KV) {
+            if (k >= QSLOTS) spRem &= spRem - 1;
           }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
@@ -1658,19 +1678,31 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int t = 0; t < tStart; ++t) issueKV(t);
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
-        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
         SpMaskT spRem = 0;
+        if constexpr (EARLY_MASK) {
+          spRem = getItemMask(q0, row0, h, isTrip, isPair);
+          if constexpr (EARLY_KV) {
+            if constexpr (LAST < 64) spRem |= ((SpMaskT)1 << (tiles - 1));
+            if (k >= QSLOTS && spRem)
+              issueKV(sizeof(SpMaskT) == 8 ? (__ffsll((long long)spRem) - 1) : (__ffs((int)spRem) - 1));
+          }
+        }
+        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
         if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
         if constexpr (SPARSE) {
-          spRem = getItemMask(q0, row0, h, isTrip, isPair);
+          if constexpr (!EARLY_MASK) spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if constexpr (LAST < 64) {
             // Pinning the partial physical last tile keeps LAST < 64 on one dense-shaped consumer loop (eliminates
             // branch duplication & stack spills while beating the old two-path consumer even with the extra tail tile).
-            spRem |= ((SpMaskT)1 << (tiles - 1));
+            if constexpr (!EARLY_KV) spRem |= ((SpMaskT)1 << (tiles - 1));
             spMeta[qs] = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
           } else {
             const uint32_t cnt = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
             spMeta[qs] = (cnt << 1) | (uint32_t)((spRem >> (tiles - 1)) & (SpMaskT)1);
+          }
+          // Count the full mask before removing the tile already issued.
+          if constexpr (EARLY_KV) {
+            if (k >= QSLOTS) spRem &= spRem - 1;
           }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
