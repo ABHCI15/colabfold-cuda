@@ -55,6 +55,10 @@ int main(int argc, char** argv) {
     else if (auto v = g::cli::value(argv[i], "--mode")) mode = g::cli::path(argv[i], v);
     else g::cli::unknown(argv[i]);
   }
+  if (mode != "embed" && mode != "heads" && mode != "both") {
+    fprintf(stderr, "--mode expects embed, heads or both (got %s)\n", mode.c_str());
+    return 2;
+  }
 
   g::init();
   g::ARENA.growable();

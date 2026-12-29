@@ -173,7 +173,7 @@ if [ -d $AFREF/alphafold ] && [ -x $AFPY ] && [ -f $AFNPZ ]; then
   run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2sm_oracle.py $al/sm $AFNPZ
   rm -rf "${al:?}"
 else echo "== af2_loss_oracle.py, af2sm_oracle.py: no alphafold checkout at $AFREF, JAX at $AFPY or $AFNPZ here"; fail=1; fi
-run grad/test-af2io
+run grad/test-af2io --require-oracle
 run grad/test-af2io-f64
 run grad/test-af2model                                  # the whole model, pass 0, against JAX
 run grad/test-af2model-f64                              # ...and its backward, each stack a block, 1,024 extra rows

@@ -96,7 +96,8 @@ inline void af2IoLinBwdBf(Linear& l, const float* xF, const bf* xBf, const float
   const int K = l.K, N = l.N;
   if (K % 8 == 0 && N % 8 == 0) {
     Scratch sc;
-    linearBwdBf(l, xBf ? xBf : af2IoToBf(xF, rows * K), dyBf ? dyBf : af2IoToBf(dyF, rows * N), dx, rows, accumulate);
+    const bf* xb = xBf || !l.w.g ? xBf : af2IoToBf(xF, rows * K);
+    linearBwdBf(l, xb, dyBf ? dyBf : af2IoToBf(dyF, rows * N), dx, rows, accumulate);
     return;
   }
   Scratch sc;
@@ -220,8 +221,9 @@ __global__ void af2IoLnBwdFromBfK(const bf* __restrict__ xb, const DY* __restric
 }
 template <class DY>
 inline void af2IoLnBwd(LayerNorm& ln, const LnSave& s, const DY* dy, float* dx, size_t rows, bool accumulate) {
+  if (!rows) return;
   if (dx && s.xb && lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
-  if (s.xb && ln.C <= 768) {
+  if (s.xb && ln.C <= 752) {
     const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
     const bool needParam = (ln.g.g != nullptr) || (ln.b.g != nullptr);
     const size_t sh = needParam ? 8 * 2 * (size_t)ln.C * sizeof(float) : 0;
@@ -246,56 +248,60 @@ inline void af2IoLnBwd(LayerNorm& ln, const LnSave& s, const DY* dy, float* dx, 
 #endif
 
 // Parameter-only LayerNorm backward for stop_gradient recycled inputs (no dx allocation or write)
-__global__ void af2LnParamOnlyBwdK(const real* __restrict__ x, const real* __restrict__ dy,
-                                   const real* __restrict__ mean, const real* __restrict__ rstd,
-                                   real* __restrict__ dg, real* __restrict__ db,
-                                   unsigned long long* __restrict__ fg, unsigned long long* __restrict__ fb,
-                                   size_t rows, int C, bool perWarp) {
-  extern __shared__ real sh[];
-  const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-  const int stride = 2 * C, shLen = (perWarp ? warps : 1) * stride;
-  for (int i = threadIdx.x; i < shLen; i += blockDim.x) sh[i] = 0;
-  __syncthreads();
-  for (size_t r = (size_t)blockIdx.x * warps + warp; r < rows; r += (size_t)gridDim.x * warps) {
-    const real mu = mean[r], rs = rstd[r];
-    for (int c = lane; c < C; c += 32) {
-      const real dv = dy[r * C + c];
-      const real xh = (x[r * C + c] - mu) * rs;
-      if (perWarp) {
-        sh[warp * stride + c] += dv * xh;
-        sh[warp * stride + C + c] += dv;
-      } else {
-        atomicAdd(&sh[c], dv * xh);
-        atomicAdd(&sh[C + c], dv);
-      }
-    }
+// A centered save owns its storage. Never go back to a recycled caller buffer for dscale.
+__device__ inline real af2Centered(LnSave s, size_t r, size_t i) {
+#ifndef GRAD_F64
+  if (s.xb) return __bfloat162float(static_cast<const bf*>(s.xb)[i]);
+#endif
+  return s.x[i] - s.mean[r];
+}
+// Deterministic mode gives a warp sole ownership of a [part, :, channel] slice.
+// Emit every bin (even zeros), then merge in a fixed order without fixed-point rounding or wrap.
+struct Af2IoParts {
+  real* target;
+  int n, parts;
+  real* out;
+  Af2IoParts(real* dst, int width, int count)
+      : target(dst), n(width), parts(count),
+        out(DETERMINISTIC && dst ? ARENA.get((size_t)n * parts) : dst) {}
+  void finish() const {
+    if (out != target) sumColsK<<<blocks(n, 32), 256, 0, STREAM>>>(target, out, parts, n);
   }
-  __syncthreads();
-  for (int c = threadIdx.x; c < C; c += blockDim.x) {
-    real ag = sh[c], ab = sh[C + c];
-    if (perWarp) {
-      for (int w = 1; w < warps; ++w) {
-        ag += sh[w * stride + c];
-        ab += sh[w * stride + C + c];
-      }
-    }
-    if (dg) addFx(&dg[c], fg ? fg + c : nullptr, ag);
-    if (db) addFx(&db[c], fb ? fb + c : nullptr, ab);
+};
+template <bool DET>
+__device__ __forceinline__ void af2IoBin(real* p, real v) {
+  if constexpr (DET) { *p += v; }
+  else { atomicAdd(p, v); }
+}
+template <bool DET>
+__device__ __forceinline__ void af2IoEmit(real* g, size_t i, size_t n, real v) {
+  if (!g) return;
+  if constexpr (DET) { g[(size_t)blockIdx.x * n + i] = v; }
+  else { if (v != 0) atomicAdd(g + i, v); }
+}
+
+template <bool DET>
+__global__ void af2LnParamOnlyBwdK(LnSave s, const real* __restrict__ dy, real* dg, real* db, size_t rows, int C) {
+  const int c = blockIdx.y * 32 + threadIdx.x;
+  if (c >= C) return;
+  real ag = 0, ab = 0;
+  for (size_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    const size_t i = r * C + c;
+    const real g = dy[i];
+    if (dg) ag += g * (af2Centered(s, r, i) * s.rstd[r]);
+    ab += g;
   }
+  af2IoEmit<DET>(dg, c, C, ag);
+  af2IoEmit<DET>(db, c, C, ab);
 }
 inline void af2LnParamOnlyBwd(LayerNorm& ln, const LnSave& s, const real* dy, size_t rows) {
   if (!rows || (!ln.g.g && !ln.b.g)) return;
-  const bool perWarp = (8 * 2 * (size_t)ln.C * sizeof(real) <= 47 * 1024);
-  if (!perWarp && DETERMINISTIC) {
-    Scratch sc;
-    real* t = ARENA.get(rows * ln.C);
-    lnBackward(ln, s, dy, t, rows, false);
-    return;
-  }
-  const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
-  const size_t sh = (perWarp ? 8 : 1) * 2 * (size_t)ln.C * sizeof(real);
-  const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);
-  af2LnParamOnlyBwdK<<<gr, 256, sh, STREAM>>>(s.x, dy, s.mean, s.rstd, ln.g.g, ln.b.g, fg.fx(), fb.fx(), rows, ln.C, perWarp);
+  Scratch sc;
+  const unsigned parts = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
+  const dim3 gr(parts, (unsigned)blocks(ln.C, 32));
+  const Af2IoParts fg(ln.g.g, ln.C, parts), fb(ln.b.g, ln.C, parts);
+  if (DETERMINISTIC) af2LnParamOnlyBwdK<true><<<gr, 32, 0, STREAM>>>(s, dy, fg.out, fb.out, rows, ln.C);
+  else af2LnParamOnlyBwdK<false><<<gr, 32, 0, STREAM>>>(s, dy, fg.out, fb.out, rows, ln.C);
   fg.finish(); fb.finish();
 }
 
@@ -358,14 +364,14 @@ __device__ inline void pairRows(const EmbedInputs& in, int i, int j, bool multim
 }
 
 // Fused prevPair LayerNorm + pair table gather (1 warp per pair; lane 0 computes pairRows once and broadcasts;
-// writes only s.lp.mean/rstd, saving 72 MiB of persistent prevPairLn and 144 MiB of DRAM traffic at L=384)
+// The optional centered BF16 save allows the previous pair to be reused as soon as forward returns.
 __global__ void embedPairLnFwdK(EmbedInputs in, const real* __restrict__ left, const real* __restrict__ leftB,
                                 const real* __restrict__ right, const real* __restrict__ rightB,
                                 const real* __restrict__ dg, const real* __restrict__ dgB,
                                 const real* __restrict__ relW, const real* __restrict__ relB,
                                 const real* __restrict__ prevG, const real* __restrict__ prevB, real prevEps,
                                 real* __restrict__ meanOut, real* __restrict__ rstdOut,
-                                real* __restrict__ pair, int Cz, bool multimer, bool useSmem) {
+                                real* __restrict__ pair, int Cz, bool multimer, bool useSmem, void* centered) {
   extern __shared__ real sm[];
   if (useSmem) {
     for (int c = threadIdx.x; c < Cz; c += blockDim.x) {
@@ -414,6 +420,9 @@ __global__ void embedPairLnFwdK(EmbedInputs in, const real* __restrict__ left, c
   const real *pg = useSmem ? sm + 4 * Cz : prevG, *po = useSmem ? sm + 5 * Cz : prevB;
   real* out = pair + ij * Cz;
   for (int c = lane; c < Cz; c += 32) {
+#ifndef GRAD_F64
+    if (centered) static_cast<bf*>(centered)[ij * Cz + c] = __float2bfloat16(px[c] - mu);
+#endif
     const real pln = (px[c] - mu) * rs * (pg ? pg[c] : (real)1) + (po ? po[c] : (real)0);
     real v = left[ai * Cz + c] + lb[c] + right[aj * Cz + c] + rb[c];
     v += (bin >= 0 ? dg[bin * Cz + c] : (real)0) + db[c];
@@ -432,7 +441,7 @@ __global__ void embedPairLn128Fwd4K(EmbedInputs in, const float4* __restrict__ l
                                     const float4* __restrict__ relW, const float* __restrict__ relB,
                                     const float* __restrict__ prevG, const float* __restrict__ prevB, float prevEps,
                                     float* __restrict__ meanOut, float* __restrict__ rstdOut,
-                                    float4* __restrict__ pair, bool multimer) {
+                                    float4* __restrict__ pair, bool multimer, bf* centered) {
   __shared__ float4 sLeft[21 * 32], sRight[21 * 32], sDg[15 * 32], sBSum[32], sPrevG[32];
   for (int i = threadIdx.x; i < 21 * 32; i += blockDim.x) { sLeft[i] = left[i]; sRight[i] = right[i]; }
   for (int i = threadIdx.x; i < 15 * 32; i += blockDim.x) sDg[i] = dg[i];
@@ -472,6 +481,11 @@ __global__ void embedPairLn128Fwd4K(EmbedInputs in, const float4* __restrict__ l
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   const float mu = s * (1.f / 128.f);
   const float dx0 = px.x - mu, dx1 = px.y - mu, dx2 = px.z - mu, dx3 = px.w - mu;
+  if (centered) {
+    bf* save = centered + ij * 128 + lane * 4;
+    save[0] = __float2bfloat16(dx0); save[1] = __float2bfloat16(dx1);
+    save[2] = __float2bfloat16(dx2); save[3] = __float2bfloat16(dx3);
+  }
   float vv = (dx0 * dx0 + dx1 * dx1) + (dx2 * dx2 + dx3 * dx3);
   for (int o = 16; o > 0; o >>= 1) vv += __shfl_xor_sync(~0u, vv, o);
   const float rs = rsqrtf(vv * (1.f / 128.f) + prevEps);
@@ -495,19 +509,13 @@ __global__ void embedPairLn128Fwd4K(EmbedInputs in, const float4* __restrict__ l
 // (replaces single-CTA embedPairBwdK<<<1, 128>>> + 72 MiB dead-dx lnBackward(e.prevPair))
 struct PairBwdOut {
   real *gLeft, *gLeftB, *gRight, *gRightB, *gDg, *gDgB, *gRel, *gRelB, *gPrevG, *gPrevB;
-  unsigned long long *fLeft, *fLeftB, *fRight, *fRightB, *fDg, *fDgB, *fRel, *fRelB, *fPrevG, *fPrevB;
 };
 template <bool DET>
-__global__ void embedPairBwdPartK(EmbedInputs in, const real* __restrict__ d, const real* __restrict__ prevMean,
-                                  const real* __restrict__ prevRstd, PairBwdOut o, int Cz, bool multimer, int rel) {
-  extern __shared__ __align__(8) unsigned char shRaw[];
-  real* sh = reinterpret_cast<real*>(shRaw);
-  unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
+__global__ void embedPairBwdPartK(EmbedInputs in, const real* __restrict__ d, LnSave prev,
+                                  PairBwdOut o, int Cz, bool multimer, int rel) {
+  extern __shared__ real sh[];
   const int T = 57 + rel;   // [0..20]=left, [21..41]=right, [42..56]=dg, [57..56+rel]=relW
-  for (int i = threadIdx.x; i < T * 32; i += blockDim.x) {
-    if constexpr (DET) { shF[i] = 0ull; }
-    else { sh[i] = 0; }
-  }
+  for (int i = threadIdx.x; i < T * 32; i += blockDim.x) sh[i] = 0;
   __syncthreads();
 
   const int L = in.L, lane = threadIdx.x & 31, warp = threadIdx.x / 32, warps = blockDim.x / 32;
@@ -538,28 +546,16 @@ __global__ void embedPairBwdPartK(EmbedInputs in, const real* __restrict__ d, co
     }
     if (!validC) continue;
     const real g = d[ij * Cz + c];
+    if (needPrevG) sPg += g * (af2Centered(prev, ij, ij * Cz + c) * prev.rstd[ij]);
     if (g == 0) continue;
     sAll += g;
-    if (needPrevG) sPg += g * (in.prevPair[ij * Cz + c] - prevMean[ij]) * prevRstd[ij];
-    if constexpr (DET) {
-      const unsigned long long gf = (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD);
-      if (o.gLeft) atomicAdd(&shF[ai * 32 + lane], gf);
-      if (o.gRight) atomicAdd(&shF[(21 + aj) * 32 + lane], gf);
-      if (o.gDg && bin >= 0) atomicAdd(&shF[(42 + bin) * 32 + lane], gf);
-      if (o.gRel) {
-        atomicAdd(&shF[(57 + r0) * 32 + lane], gf);
-        if (r1 >= 0) atomicAdd(&shF[(57 + r1) * 32 + lane], gf);
-        if (r2 >= 0) atomicAdd(&shF[(57 + r2) * 32 + lane], gf);
-      }
-    } else {
-      if (o.gLeft) atomicAdd(&sh[ai * 32 + lane], g);
-      if (o.gRight) atomicAdd(&sh[(21 + aj) * 32 + lane], g);
-      if (o.gDg && bin >= 0) atomicAdd(&sh[(42 + bin) * 32 + lane], g);
-      if (o.gRel) {
-        atomicAdd(&sh[(57 + r0) * 32 + lane], g);
-        if (r1 >= 0) atomicAdd(&sh[(57 + r1) * 32 + lane], g);
-        if (r2 >= 0) atomicAdd(&sh[(57 + r2) * 32 + lane], g);
-      }
+    if (o.gLeft) af2IoBin<DET>(&sh[ai * 32 + lane], g);
+    if (o.gRight) af2IoBin<DET>(&sh[(21 + aj) * 32 + lane], g);
+    if (o.gDg && bin >= 0) af2IoBin<DET>(&sh[(42 + bin) * 32 + lane], g);
+    if (o.gRel) {
+      af2IoBin<DET>(&sh[(57 + r0) * 32 + lane], g);
+      if (r1 >= 0) af2IoBin<DET>(&sh[(57 + r1) * 32 + lane], g);
+      if (r2 >= 0) af2IoBin<DET>(&sh[(57 + r2) * 32 + lane], g);
     }
   }
   __syncthreads();
@@ -567,21 +563,11 @@ __global__ void embedPairBwdPartK(EmbedInputs in, const real* __restrict__ d, co
   if (validC) {
     for (int row = warp; row < T; row += warps) {
       const size_t idx = (size_t)(row < 21 ? row : row < 42 ? row - 21 : row < 57 ? row - 42 : row - 57) * Cz + c;
-      if constexpr (DET) {
-        const unsigned long long v = shF[row * 32 + lane];
-        if (!v) continue;
-        if (row < 21) { if (o.fLeft) atomicAdd(o.fLeft + idx, v); }
-        else if (row < 42) { if (o.fRight) atomicAdd(o.fRight + idx, v); }
-        else if (row < 57) { if (o.fDg) atomicAdd(o.fDg + idx, v); }
-        else { if (o.fRel) atomicAdd(o.fRel + idx, v); }
-      } else {
-        const real v = sh[row * 32 + lane];
-        if (v == 0) continue;
-        if (row < 21) { if (o.gLeft) atomicAdd(o.gLeft + idx, v); }
-        else if (row < 42) { if (o.gRight) atomicAdd(o.gRight + idx, v); }
-        else if (row < 57) { if (o.gDg) atomicAdd(o.gDg + idx, v); }
-        else { if (o.gRel) atomicAdd(o.gRel + idx, v); }
-      }
+      const real v = sh[row * 32 + lane];
+      if (row < 21) af2IoEmit<DET>(o.gLeft, idx, 21 * Cz, v);
+      else if (row < 42) af2IoEmit<DET>(o.gRight, idx, 21 * Cz, v);
+      else if (row < 57) af2IoEmit<DET>(o.gDg, idx, 15 * Cz, v);
+      else af2IoEmit<DET>(o.gRel, idx, (size_t)rel * Cz, v);
     }
   }
   __syncthreads();
@@ -596,12 +582,12 @@ __global__ void embedPairBwdPartK(EmbedInputs in, const real* __restrict__ d, co
       totAll += sh[w * 32 + lane];
       totPg += sh[(8 + w) * 32 + lane];
     }
-    if (o.gLeftB) addFx(o.gLeftB + c, o.fLeftB ? o.fLeftB + c : nullptr, totAll);
-    if (o.gRightB) addFx(o.gRightB + c, o.fRightB ? o.fRightB + c : nullptr, totAll);
-    if (o.gDgB) addFx(o.gDgB + c, o.fDgB ? o.fDgB + c : nullptr, totAll);
-    if (o.gRelB) addFx(o.gRelB + c, o.fRelB ? o.fRelB + c : nullptr, totAll);
-    if (o.gPrevB) addFx(o.gPrevB + c, o.fPrevB ? o.fPrevB + c : nullptr, totAll);
-    if (o.gPrevG) addFx(o.gPrevG + c, o.fPrevG ? o.fPrevG + c : nullptr, totPg);
+    af2IoEmit<DET>(o.gLeftB, c, Cz, totAll);
+    af2IoEmit<DET>(o.gRightB, c, Cz, totAll);
+    af2IoEmit<DET>(o.gDgB, c, Cz, totAll);
+    af2IoEmit<DET>(o.gRelB, c, Cz, totAll);
+    af2IoEmit<DET>(o.gPrevB, c, Cz, totAll);
+    af2IoEmit<DET>(o.gPrevG, c, Cz, totPg);
   }
 }
 // Channel-parallel fallback for oversized custom rel (> 96)
@@ -676,16 +662,10 @@ __global__ void msaAddBias4K(float4* __restrict__ msa, const float4* __restrict_
 // Multi-CTA coalesced shared-memory slab reduction for oneD (replaces single-CTA msaAddBwdK<<<1, 256>>>)
 template <bool DET>
 __global__ void msaAddBwdPartK(const int* __restrict__ aatype, const real* __restrict__ d, real* __restrict__ gW,
-                               real* __restrict__ gB, unsigned long long* __restrict__ fW,
-                               unsigned long long* __restrict__ fB, size_t rows, int L, int C) {
-  __shared__ __align__(8) unsigned char shRaw[21 * 32 * 8];
+                               real* __restrict__ gB, size_t rows, int L, int C) {
+  __shared__ real sh[21 * 32];
   __shared__ unsigned char aaS[2048];
-  real* sh = reinterpret_cast<real*>(shRaw);
-  unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
-  for (int i = threadIdx.x; i < 21 * 32; i += blockDim.x) {
-    if constexpr (DET) { shF[i] = 0ull; }
-    else { sh[i] = 0; }
-  }
+  for (int i = threadIdx.x; i < 21 * 32; i += blockDim.x) sh[i] = 0;
   const bool cacheAa = (L <= 2048);
   if (cacheAa) {
     for (int i = threadIdx.x; i < L; i += blockDim.x) aaS[i] = (unsigned char)clipAa(aatype[i]);
@@ -707,24 +687,14 @@ __global__ void msaAddBwdPartK(const int* __restrict__ aatype, const real* __res
     if (gW) {
       const int i = (int)(r % (size_t)L);
       const int aa = cacheAa ? (int)aaS[i] : clipAa(aatype[i]);
-      if constexpr (DET) {
-        atomicAdd(&shF[aa * 32 + lane], (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
-      } else {
-        atomicAdd(&sh[aa * 32 + lane], v);
-      }
+      af2IoBin<DET>(&sh[aa * 32 + lane], v);
     }
   }
   __syncthreads();
 
   if (validC && gW) {
     for (int aa = warp; aa < 21; aa += warps) {
-      if constexpr (DET) {
-        const unsigned long long v = shF[aa * 32 + lane];
-        if (v) atomicAdd(fW + (size_t)aa * C + c, v);
-      } else {
-        const real v = sh[aa * 32 + lane];
-        if (v != 0) atomicAdd(gW + (size_t)aa * C + c, v);
-      }
+      af2IoEmit<DET>(gW, (size_t)aa * C + c, 21 * C, sh[aa * 32 + lane]);
     }
   }
   __syncthreads();
@@ -734,7 +704,7 @@ __global__ void msaAddBwdPartK(const int* __restrict__ aatype, const real* __res
   if (warp == 0 && validC && gB) {
     real tot = sh[lane];
     for (int w = 1; w < warps; ++w) tot += sh[w * 32 + lane];
-    addFx(gB + c, fB ? fB + c : nullptr, tot);
+    af2IoEmit<DET>(gB, c, C, tot);
   }
 }
 
@@ -778,18 +748,12 @@ __global__ void extraEmbedFwd64K(const int* __restrict__ codes, const float* __r
   v.w += hd * w23.w + dv * w24.w + bv.w;
   out[t4] = v;
 }
-template <bool DET>
+// Vectorized atomic path only. Its two row workers per warp share a channel.
 __global__ void extraEmbedBwd64K(const int* __restrict__ codes, const float* __restrict__ hasDel,
                                  const float* __restrict__ delVal, const float4* __restrict__ dextra,
-                                 float* __restrict__ gW, float* __restrict__ gB,
-                                 unsigned long long* __restrict__ fW, unsigned long long* __restrict__ fB, size_t rows) {
-  __shared__ __align__(8) unsigned char shRaw[23 * 64 * 8];
-  float* sh = reinterpret_cast<float*>(shRaw);
-  unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
-  for (int i = threadIdx.x; i < 23 * 64; i += blockDim.x) {
-    if constexpr (DET) { shF[i] = 0ull; }
-    else { sh[i] = 0.f; }
-  }
+                                 float* __restrict__ gW, float* __restrict__ gB, size_t rows) {
+  __shared__ __align__(16) float sh[23 * 64];
+  for (int i = threadIdx.x; i < 23 * 64; i += blockDim.x) sh[i] = 0.f;
   __syncthreads();
 
   const int tx = threadIdx.x & 15, gy = threadIdx.x >> 4;   // 16 row workers x 16 float4s
@@ -807,17 +771,10 @@ __global__ void extraEmbedBwd64K(const int* __restrict__ codes, const float* __r
       s23.x += hd * g.x; s23.y += hd * g.y; s23.z += hd * g.z; s23.w += hd * g.w;
       s24.x += dv * g.x; s24.y += dv * g.y; s24.z += dv * g.z; s24.w += dv * g.w;
       if (code >= 0 && code < 23) {
-        if constexpr (DET) {
-          atomicAdd(&shF[code * 64 + c0 + 0], (unsigned long long)__double2ll_rn((double)g.x * FIXED_GRAD));
-          atomicAdd(&shF[code * 64 + c0 + 1], (unsigned long long)__double2ll_rn((double)g.y * FIXED_GRAD));
-          atomicAdd(&shF[code * 64 + c0 + 2], (unsigned long long)__double2ll_rn((double)g.z * FIXED_GRAD));
-          atomicAdd(&shF[code * 64 + c0 + 3], (unsigned long long)__double2ll_rn((double)g.w * FIXED_GRAD));
-        } else {
-          atomicAdd(&sh[code * 64 + c0 + 0], g.x);
-          atomicAdd(&sh[code * 64 + c0 + 1], g.y);
-          atomicAdd(&sh[code * 64 + c0 + 2], g.z);
-          atomicAdd(&sh[code * 64 + c0 + 3], g.w);
-        }
+        atomicAdd(&sh[code * 64 + c0 + 0], g.x);
+        atomicAdd(&sh[code * 64 + c0 + 1], g.y);
+        atomicAdd(&sh[code * 64 + c0 + 2], g.z);
+        atomicAdd(&sh[code * 64 + c0 + 3], g.w);
       }
     }
   }
@@ -825,29 +782,24 @@ __global__ void extraEmbedBwd64K(const int* __restrict__ codes, const float* __r
 
   if (gW) {
     for (int i = threadIdx.x; i < 23 * 64; i += blockDim.x) {
-      if constexpr (DET) {
-        const unsigned long long v = shF[i];
-        if (v) atomicAdd(fW + i, v);
-      } else {
-        const float v = sh[i];
-        if (v != 0.f) atomicAdd(gW + i, v);
-      }
+      const float v = sh[i];
+      if (v != 0.f) atomicAdd(gW + i, v);
     }
   }
   __syncthreads();
 
-  // Reduce 16 row workers' s23, s24, sb deterministically using 3 * 16 * 64 floats (12 KiB) inside shRaw (11.5 KiB -> 3 sections)
-  float4* red = reinterpret_cast<float4*>(shRaw);   // 23 * 64 * 8 = 11,776 B >= 16 * 16 * 16 = 4,096 B per pass
+  // Each reduction pass borrows the first 16 rows of the shared histogram.
+  float4* red = reinterpret_cast<float4*>(sh);
   if (gW) {
     red[gy * 16 + tx] = s23;
     __syncthreads();
     if (gy == 0) {
       float4 tot = red[tx];
       for (int y = 1; y < 16; ++y) { const float4 t = red[y * 16 + tx]; tot.x += t.x; tot.y += t.y; tot.z += t.z; tot.w += t.w; }
-      addFx(gW + 23 * 64 + c0 + 0, fW ? fW + 23 * 64 + c0 + 0 : nullptr, tot.x);
-      addFx(gW + 23 * 64 + c0 + 1, fW ? fW + 23 * 64 + c0 + 1 : nullptr, tot.y);
-      addFx(gW + 23 * 64 + c0 + 2, fW ? fW + 23 * 64 + c0 + 2 : nullptr, tot.z);
-      addFx(gW + 23 * 64 + c0 + 3, fW ? fW + 23 * 64 + c0 + 3 : nullptr, tot.w);
+      atomicAdd(gW + 23 * 64 + c0 + 0, tot.x);
+      atomicAdd(gW + 23 * 64 + c0 + 1, tot.y);
+      atomicAdd(gW + 23 * 64 + c0 + 2, tot.z);
+      atomicAdd(gW + 23 * 64 + c0 + 3, tot.w);
     }
     __syncthreads();
     red[gy * 16 + tx] = s24;
@@ -855,10 +807,10 @@ __global__ void extraEmbedBwd64K(const int* __restrict__ codes, const float* __r
     if (gy == 0) {
       float4 tot = red[tx];
       for (int y = 1; y < 16; ++y) { const float4 t = red[y * 16 + tx]; tot.x += t.x; tot.y += t.y; tot.z += t.z; tot.w += t.w; }
-      addFx(gW + 24 * 64 + c0 + 0, fW ? fW + 24 * 64 + c0 + 0 : nullptr, tot.x);
-      addFx(gW + 24 * 64 + c0 + 1, fW ? fW + 24 * 64 + c0 + 1 : nullptr, tot.y);
-      addFx(gW + 24 * 64 + c0 + 2, fW ? fW + 24 * 64 + c0 + 2 : nullptr, tot.z);
-      addFx(gW + 24 * 64 + c0 + 3, fW ? fW + 24 * 64 + c0 + 3 : nullptr, tot.w);
+      atomicAdd(gW + 24 * 64 + c0 + 0, tot.x);
+      atomicAdd(gW + 24 * 64 + c0 + 1, tot.y);
+      atomicAdd(gW + 24 * 64 + c0 + 2, tot.z);
+      atomicAdd(gW + 24 * 64 + c0 + 3, tot.w);
     }
     __syncthreads();
   }
@@ -868,10 +820,10 @@ __global__ void extraEmbedBwd64K(const int* __restrict__ codes, const float* __r
     if (gy == 0) {
       float4 tot = red[tx];
       for (int y = 1; y < 16; ++y) { const float4 t = red[y * 16 + tx]; tot.x += t.x; tot.y += t.y; tot.z += t.z; tot.w += t.w; }
-      addFx(gB + c0 + 0, fB ? fB + c0 + 0 : nullptr, tot.x);
-      addFx(gB + c0 + 1, fB ? fB + c0 + 1 : nullptr, tot.y);
-      addFx(gB + c0 + 2, fB ? fB + c0 + 2 : nullptr, tot.z);
-      addFx(gB + c0 + 3, fB ? fB + c0 + 3 : nullptr, tot.w);
+      atomicAdd(gB + c0 + 0, tot.x);
+      atomicAdd(gB + c0 + 1, tot.y);
+      atomicAdd(gB + c0 + 2, tot.z);
+      atomicAdd(gB + c0 + 3, tot.w);
     }
   }
 }
@@ -881,15 +833,9 @@ template <bool DET>
 __global__ void extraEmbedBwdGenK(const int* __restrict__ codes, const real* __restrict__ hasDel,
                                   const real* __restrict__ delVal, const real* __restrict__ dextra,
                                   real* __restrict__ gW, real* __restrict__ gB,
-                                  unsigned long long* __restrict__ fW, unsigned long long* __restrict__ fB,
                                   size_t rows, int Ce) {
-  __shared__ __align__(8) unsigned char shRaw[24 * 32 * 8];
-  real* sh = reinterpret_cast<real*>(shRaw);
-  unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
-  for (int i = threadIdx.x; i < 23 * 32; i += blockDim.x) {
-    if constexpr (DET) { shF[i] = 0ull; }
-    else { sh[i] = 0; }
-  }
+  __shared__ real sh[24 * 32];
+  for (int i = threadIdx.x; i < 23 * 32; i += blockDim.x) sh[i] = 0;
   __syncthreads();
 
   const int lane = threadIdx.x & 31, warp = threadIdx.x / 32, warps = blockDim.x / 32;
@@ -908,11 +854,7 @@ __global__ void extraEmbedBwdGenK(const int* __restrict__ codes, const real* __r
       s23 += hasDel[r] * g;
       s24 += delVal[r] * g;
       if (code >= 0 && code < 23) {
-        if constexpr (DET) {
-          atomicAdd(&shF[code * 32 + lane], (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD));
-        } else {
-          atomicAdd(&sh[code * 32 + lane], g);
-        }
+        af2IoBin<DET>(&sh[code * 32 + lane], g);
       }
     }
   }
@@ -920,13 +862,7 @@ __global__ void extraEmbedBwdGenK(const int* __restrict__ codes, const real* __r
 
   if (validC && gW) {
     for (int k = warp; k < 23; k += warps) {
-      if constexpr (DET) {
-        const unsigned long long v = shF[k * 32 + lane];
-        if (v) atomicAdd(fW + (size_t)k * Ce + c, v);
-      } else {
-        const real v = sh[k * 32 + lane];
-        if (v != 0) atomicAdd(gW + (size_t)k * Ce + c, v);
-      }
+      af2IoEmit<DET>(gW, (size_t)k * Ce + c, 25 * Ce, sh[k * 32 + lane]);
     }
   }
   __syncthreads();
@@ -943,11 +879,21 @@ __global__ void extraEmbedBwdGenK(const int* __restrict__ codes, const real* __r
       tb += sh[(16 + w) * 32 + lane];
     }
     if (gW) {
-      addFx(gW + (size_t)23 * Ce + c, fW ? fW + (size_t)23 * Ce + c : nullptr, t23);
-      addFx(gW + (size_t)24 * Ce + c, fW ? fW + (size_t)24 * Ce + c : nullptr, t24);
+      af2IoEmit<DET>(gW, (size_t)23 * Ce + c, 25 * Ce, t23);
+      af2IoEmit<DET>(gW, (size_t)24 * Ce + c, 25 * Ce, t24);
     }
-    if (gB) addFx(gB + c, fB ? fB + c : nullptr, tb);
+    af2IoEmit<DET>(gB, c, Ce, tb);
   }
+}
+// Gather kernels use [feature, channel]. Convert only the small table when stored transposed.
+inline const real* af2TableWeights(const Linear& l) {
+  if (!l.trans) return l.w.w;
+  real* w = ARENA.get((size_t)l.K * l.N);
+  transpose(l.w.w, w, l.N, l.K);
+  return w;
+}
+inline real* af2TableGrad(const Linear& l) {
+  return l.trans && l.w.g ? ARENA.zeros((size_t)l.K * l.N) : l.w.g;
 }
 
 struct EmbedSave {
@@ -961,8 +907,20 @@ inline EmbedSave embedForward(Embedder& e, const EmbedInputs& in, real* msa, rea
   const size_t rows = (size_t)in.N * L, pairs = (size_t)L * L;
   s.lr = {in.prevRow, ARENA.get(L), ARENA.get(L)};
   s.lp = {in.prevPair, ARENA.get(pairs), ARENA.get(pairs)};
+  void* pairSave = nullptr;
 #ifndef GRAD_F64
   s.bf = BF16;
+  bf* rowSave = nullptr;
+  if (s.bf && rows && e.prevRow.saveBf) {
+    rowSave = bfGet((size_t)L * e.C);
+    s.lr.xb = rowSave;
+    s.lr.x = nullptr;
+  }
+  if (s.bf && pairs && e.prevPair.saveBf) {
+    pairSave = bfGet(pairs * e.Cz);
+    s.lp.xb = pairSave;
+    s.lp.x = nullptr;
+  }
 #endif
   if (rows > 0) {
     Scratch sc;
@@ -976,21 +934,31 @@ inline EmbedSave embedForward(Embedder& e, const EmbedInputs& in, real* msa, rea
       else mm(in.msaFeat, e.msa.w.w, msa, (int)rows, e.F, e.C, 0);
     }
     real* prevRowLn = ARENA.get((size_t)L * e.C);
-    lnFwdK<<<blocks(L, 8), 256, 0, STREAM>>>(in.prevRow, e.prevRow.g.w, e.prevRow.b.w, prevRowLn, s.lr.mean, s.lr.rstd,
-                                             L, e.C, e.prevRow.eps);
+#ifndef GRAD_F64
+    if (rowSave) {
+      lnFwdK<real, bf><<<blocks(L, 8), 256, 0, STREAM>>>(in.prevRow, e.prevRow.g.w, e.prevRow.b.w, prevRowLn,
+          s.lr.mean, s.lr.rstd, L, e.C, e.prevRow.eps, rowSave);
+    } else
+#endif
+    {
+      lnFwdK<<<blocks(L, 8), 256, 0, STREAM>>>(in.prevRow, e.prevRow.g.w, e.prevRow.b.w, prevRowLn, s.lr.mean, s.lr.rstd,
+                                               L, e.C, e.prevRow.eps);
+    }
     const real* msaB = e.msa.hasBias ? e.msa.b.w : nullptr;
+    const real* oneW = af2TableWeights(e.oneD);
+    const real* oneB = e.oneD.hasBias ? e.oneD.b.w : ARENA.zeros(e.C);
 #ifndef GRAD_F64
     if (e.C % 4 == 0 && e.C <= 1024 &&
-        !(((uintptr_t)msa | (uintptr_t)e.oneD.w.w | (uintptr_t)e.oneD.b.w | (uintptr_t)prevRowLn | (uintptr_t)msaB) & 15)) {
+        !(((uintptr_t)msa | (uintptr_t)oneW | (uintptr_t)oneB | (uintptr_t)prevRowLn | (uintptr_t)msaB) & 15)) {
       const int C4 = e.C / 4;
       msaAddBias4K<<<blocks(rows * C4), 256, 2 * (size_t)e.C * sizeof(float), STREAM>>>(
           reinterpret_cast<float4*>(msa), reinterpret_cast<const float4*>(msaB), in.aatype,
-          reinterpret_cast<const float4*>(e.oneD.w.w), reinterpret_cast<const float4*>(e.oneD.b.w),
+          reinterpret_cast<const float4*>(oneW), reinterpret_cast<const float4*>(oneB),
           reinterpret_cast<const float4*>(prevRowLn), rows, L, C4);
     } else
 #endif
     {
-      msaAddBiasK<<<blocks(rows * e.C), 256, 0, STREAM>>>(msa, msaB, in.aatype, e.oneD.w.w, e.oneD.b.w, prevRowLn,
+      msaAddBiasK<<<blocks(rows * e.C), 256, 0, STREAM>>>(msa, msaB, in.aatype, oneW, oneB, prevRowLn,
                                                           rows, L, e.C);
     }
   }
@@ -1005,7 +973,7 @@ inline EmbedSave embedForward(Embedder& e, const EmbedInputs& in, real* msa, rea
           reinterpret_cast<const float4*>(e.dg.w), e.dgB.w,
           reinterpret_cast<const float4*>(e.relW.w), e.relB.w,
           e.prevPair.g.w, e.prevPair.b.w, e.prevPair.eps, s.lp.mean, s.lp.rstd,
-          reinterpret_cast<float4*>(pair), e.multimer);
+          reinterpret_cast<float4*>(pair), e.multimer, static_cast<bf*>(pairSave));
     } else
 #endif
     {
@@ -1013,23 +981,26 @@ inline EmbedSave embedForward(Embedder& e, const EmbedInputs& in, real* msa, rea
       const size_t sh = useSmem ? 6 * (size_t)e.Cz * sizeof(real) : 0;
       embedPairLnFwdK<<<blocks(pairs, 8), 256, sh, STREAM>>>(
           in, e.left.w, e.leftB.w, e.right.w, e.rightB.w, e.dg.w, e.dgB.w, e.relW.w, e.relB.w,
-          e.prevPair.g.w, e.prevPair.b.w, e.prevPair.eps, s.lp.mean, s.lp.rstd, pair, e.Cz, e.multimer, useSmem);
+          e.prevPair.g.w, e.prevPair.b.w, e.prevPair.eps, s.lp.mean, s.lp.rstd, pair, e.Cz, e.multimer, useSmem, pairSave);
     }
   }
   if (extra && in.E > 0 && L > 0) {
+    Scratch sc;
     const size_t er = (size_t)in.E * L;
+    const real* extraW = af2TableWeights(e.extra);
+    const real* extraB = e.extra.hasBias ? e.extra.b.w : ARENA.zeros(e.Ce);
 #ifndef GRAD_F64
-    if (e.Ce == 64 && !(((uintptr_t)extra | (uintptr_t)e.extra.w.w | (uintptr_t)e.extra.b.w) & 15)) {
+    if (e.Ce == 64 && !(((uintptr_t)extra | (uintptr_t)extraW | (uintptr_t)extraB) & 15)) {
       extraEmbedFwd64K<<<blocks(er * 16), 256, 0, STREAM>>>(
-          in.extraMsa, in.hasDel, in.delVal, reinterpret_cast<const float4*>(e.extra.w.w),
-          reinterpret_cast<const float4*>(e.extra.b.w), reinterpret_cast<float4*>(extra), er);
+          in.extraMsa, in.hasDel, in.delVal, reinterpret_cast<const float4*>(extraW),
+          reinterpret_cast<const float4*>(extraB), reinterpret_cast<float4*>(extra), er);
     } else
 #endif
     {
       const size_t shNeed = 26 * (size_t)e.Ce * sizeof(real);
       const bool useSmem = (shNeed <= 47 * 1024);
       extraEmbedFwdGenK<<<blocks(er * e.Ce), 256, useSmem ? shNeed : 0, STREAM>>>(
-          in.extraMsa, in.hasDel, in.delVal, e.extra.w.w, e.extra.b.w, extra, er, e.Ce, useSmem);
+          in.extraMsa, in.hasDel, in.delVal, extraW, extraB, extra, er, e.Ce, useSmem);
     }
   }
   return s;
@@ -1047,15 +1018,19 @@ inline void embedBackward(Embedder& e, const EmbedInputs& in, const EmbedSave& s
 #endif
       e.msa.backward(in.msaFeat, dmsa, nullptr, rows);
     if (e.oneD.w.g || e.oneD.b.g) {
+      Scratch sc;
+      real* w = af2TableGrad(e.oneD);
+      real* b = e.oneD.hasBias ? e.oneD.b.g : nullptr;
       const unsigned nParts = (unsigned)std::min<size_t>(256, std::max<size_t>(1, (rows + 31) / 32));
       const dim3 gr(nParts, (unsigned)((e.C + 31) / 32));
-      const FixedSum fW(e.oneD.w.g, (size_t)21 * e.C), fB(e.oneD.b.g, e.C);
+      const Af2IoParts fW(w, 21 * e.C, nParts), fB(b, e.C, nParts);
       if (DETERMINISTIC) {
-        msaAddBwdPartK<true><<<gr, 256, 0, STREAM>>>(in.aatype, dmsa, e.oneD.w.g, e.oneD.b.g, fW.fx(), fB.fx(), rows, L, e.C);
+        msaAddBwdPartK<true><<<gr, 32, 0, STREAM>>>(in.aatype, dmsa, fW.out, fB.out, rows, L, e.C);
       } else {
-        msaAddBwdPartK<false><<<gr, 256, 0, STREAM>>>(in.aatype, dmsa, e.oneD.w.g, e.oneD.b.g, nullptr, nullptr, rows, L, e.C);
+        msaAddBwdPartK<false><<<gr, 256, 0, STREAM>>>(in.aatype, dmsa, w, b, rows, L, e.C);
       }
       fW.finish(); fB.finish();
+      if (e.oneD.trans && w) transpose(w, e.oneD.w.g, 21, e.C, true);
     }
     af2LnParamOnlyBwd(e.prevRow, s.lr, dmsa, L);
   }
@@ -1063,27 +1038,21 @@ inline void embedBackward(Embedder& e, const EmbedInputs& in, const EmbedSave& s
     const bool anyPair = e.left.g || e.leftB.g || e.right.g || e.rightB.g || e.dg.g || e.dgB.g ||
                          e.relW.g || e.relB.g || e.prevPair.g.g || e.prevPair.b.g;
     if (anyPair) {
-      const size_t elemSz = DETERMINISTIC ? sizeof(unsigned long long) : sizeof(real);
-      const size_t sh = (size_t)(57 + e.rel) * 32 * elemSz;
-      if (sh <= 64 * 1024) {
+      Scratch sc;
+      const size_t sh = (size_t)(57 + e.rel) * 32 * sizeof(real);
+      if (sh <= 47 * 1024) {
         const unsigned nParts = (unsigned)std::min<size_t>(128, std::max<size_t>(1, (pairs + 63) / 64));
         const dim3 gr(nParts, (unsigned)((e.Cz + 31) / 32));
-        const FixedSum fL(e.left.g, (size_t)21 * e.Cz), fLB(e.leftB.g, e.Cz);
-        const FixedSum fR(e.right.g, (size_t)21 * e.Cz), fRB(e.rightB.g, e.Cz);
-        const FixedSum fD(e.dg.g, (size_t)15 * e.Cz), fDB(e.dgB.g, e.Cz);
-        const FixedSum fW(e.relW.g, (size_t)e.rel * e.Cz), fWB(e.relB.g, e.Cz);
-        const FixedSum fPG(e.prevPair.g.g, e.Cz), fPB(e.prevPair.b.g, e.Cz);
-        PairBwdOut o{e.left.g, e.leftB.g, e.right.g, e.rightB.g, e.dg.g, e.dgB.g, e.relW.g, e.relB.g,
-                     e.prevPair.g.g, e.prevPair.b.g,
-                     fL.fx(), fLB.fx(), fR.fx(), fRB.fx(), fD.fx(), fDB.fx(), fW.fx(), fWB.fx(), fPG.fx(), fPB.fx()};
+        const Af2IoParts fL(e.left.g, 21 * e.Cz, nParts), fLB(e.leftB.g, e.Cz, nParts);
+        const Af2IoParts fR(e.right.g, 21 * e.Cz, nParts), fRB(e.rightB.g, e.Cz, nParts);
+        const Af2IoParts fD(e.dg.g, 15 * e.Cz, nParts), fDB(e.dgB.g, e.Cz, nParts);
+        const Af2IoParts fW(e.relW.g, e.rel * e.Cz, nParts), fWB(e.relB.g, e.Cz, nParts);
+        const Af2IoParts fPG(e.prevPair.g.g, e.Cz, nParts), fPB(e.prevPair.b.g, e.Cz, nParts);
+        PairBwdOut o{fL.out, fLB.out, fR.out, fRB.out, fD.out, fDB.out, fW.out, fWB.out, fPG.out, fPB.out};
         if (DETERMINISTIC) {
-          if (sh > 47 * 1024)
-            GK(cudaFuncSetAttribute(embedPairBwdPartK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh));
-          embedPairBwdPartK<true><<<gr, 256, sh, STREAM>>>(in, dpair, s.lp.mean, s.lp.rstd, o, e.Cz, e.multimer, e.rel);
+          embedPairBwdPartK<true><<<gr, 32, sh, STREAM>>>(in, dpair, s.lp, o, e.Cz, e.multimer, e.rel);
         } else {
-          if (sh > 47 * 1024)
-            GK(cudaFuncSetAttribute(embedPairBwdPartK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh));
-          embedPairBwdPartK<false><<<gr, 256, sh, STREAM>>>(in, dpair, s.lp.mean, s.lp.rstd, o, e.Cz, e.multimer, e.rel);
+          embedPairBwdPartK<false><<<gr, 256, sh, STREAM>>>(in, dpair, s.lp, o, e.Cz, e.multimer, e.rel);
         }
         fL.finish(); fLB.finish(); fR.finish(); fRB.finish();
         fD.finish(); fDB.finish(); fW.finish(); fWB.finish();
@@ -1096,35 +1065,31 @@ inline void embedBackward(Embedder& e, const EmbedInputs& in, const EmbedSave& s
     }
   }
   if (dextra && in.E > 0 && L > 0 && (e.extra.w.g || e.extra.b.g)) {
+    Scratch sc;
+    real* w = af2TableGrad(e.extra);
+    real* b = e.extra.hasBias ? e.extra.b.g : nullptr;
     const size_t er = (size_t)in.E * L;
-    const FixedSum fW(e.extra.w.g, (size_t)25 * e.Ce), fB(e.extra.b.g, e.Ce);
 #ifndef GRAD_F64
-    if (e.Ce == 64 && !((uintptr_t)dextra & 15)) {
+    if (!DETERMINISTIC && e.Ce == 64 && !((uintptr_t)dextra & 15)) {
       const unsigned nParts = (unsigned)std::min<size_t>(256, std::max<size_t>(1, (er + 63) / 64));
-      if (DETERMINISTIC) {
-        extraEmbedBwd64K<true><<<nParts, 256, 0, STREAM>>>(
-            in.extraMsa, in.hasDel, in.delVal, reinterpret_cast<const float4*>(dextra), e.extra.w.g, e.extra.b.g,
-            fW.fx(), fB.fx(), er);
-      } else {
-        extraEmbedBwd64K<false><<<nParts, 256, 0, STREAM>>>(
-            in.extraMsa, in.hasDel, in.delVal, reinterpret_cast<const float4*>(dextra), e.extra.w.g, e.extra.b.g,
-            nullptr, nullptr, er);
-      }
-      fW.finish(); fB.finish();
+      extraEmbedBwd64K<<<nParts, 256, 0, STREAM>>>(
+          in.extraMsa, in.hasDel, in.delVal, reinterpret_cast<const float4*>(dextra), w, b, er);
     } else
 #endif
     {
       const unsigned nParts = (unsigned)std::min<size_t>(256, std::max<size_t>(1, (er + 31) / 32));
       const dim3 gr(nParts, (unsigned)((e.Ce + 31) / 32));
+      const Af2IoParts fW(w, 25 * e.Ce, nParts), fB(b, e.Ce, nParts);
       if (DETERMINISTIC) {
-        extraEmbedBwdGenK<true><<<gr, 256, 0, STREAM>>>(in.extraMsa, in.hasDel, in.delVal, dextra, e.extra.w.g,
-                                                        e.extra.b.g, fW.fx(), fB.fx(), er, e.Ce);
+        extraEmbedBwdGenK<true><<<gr, 32, 0, STREAM>>>(
+            in.extraMsa, in.hasDel, in.delVal, dextra, fW.out, fB.out, er, e.Ce);
       } else {
-        extraEmbedBwdGenK<false><<<gr, 256, 0, STREAM>>>(in.extraMsa, in.hasDel, in.delVal, dextra, e.extra.w.g,
-                                                         e.extra.b.g, nullptr, nullptr, er, e.Ce);
+        extraEmbedBwdGenK<false><<<gr, 256, 0, STREAM>>>(
+            in.extraMsa, in.hasDel, in.delVal, dextra, w, b, er, e.Ce);
       }
       fW.finish(); fB.finish();
     }
+    if (e.extra.trans && w) transpose(w, e.extra.w.g, 25, e.Ce, true);
   }
 }
 
@@ -1239,6 +1204,8 @@ struct HeadOut { real *single, *plddt, *pae, *distogram, *maskedMsa, *resolved; 
 // single is the structure module's input (and the resolved head's)
 inline HeadSave headsForward(Heads& h, const real* msa, const real* pair, const real* act, int L, int N, HeadOut& o) {
   HeadSave s{};
+  // The single and resolved heads need MSA row zero. An empty batch has no outputs.
+  if (L <= 0 || N <= 0) { o = {}; return s; }
   const size_t pairs = (size_t)L * L;
   o.single = ARENA.get((size_t)L * h.Cs);
   o.plddt = ARENA.get((size_t)L * h.plddtBins);
@@ -1249,7 +1216,7 @@ inline HeadSave headsForward(Heads& h, const real* msa, const real* pair, const 
   s.singleOut = o.single;
 
 #ifndef GRAD_F64
-  if (BF16 && L > 0 && N > 0) {
+  if (BF16) {
     s.bf = true;
     bf *lnABf = bfGet((size_t)L * h.Cs), *r0Bf = bfGet((size_t)L * h.plddtHidden);
     bf *r1Bf = bfGet((size_t)L * h.plddtHidden), *singleBf = bfGet((size_t)L * h.Cs);
@@ -1258,6 +1225,7 @@ inline HeadSave headsForward(Heads& h, const real* msa, const real* pair, const 
 
     Scratch sc;
     if (h.Cm % 8 == 0) {
+      Scratch msaSc;
       bf* msaBf = af2IoToBf(msa, (size_t)N * L * h.Cm);
       af2IoLinFwdBf(h.single, nullptr, msaBf, o.single, L);
       af2IoLinFwdBf(h.maskedMsa, nullptr, msaBf, o.maskedMsa, (size_t)N * L);
@@ -1275,11 +1243,12 @@ inline HeadSave headsForward(Heads& h, const real* msa, const real* pair, const 
       linearFwdBf(h.plddt0, lnABf, r0Bf, L, 0.f, true);
       linearFwdBf(h.plddt1, r0Bf, r1Bf, L, 0.f, true);
     } else {
-      float *h0F = ARENA.get((size_t)L * h.plddtHidden), *h1F = ARENA.get((size_t)L * h.plddtHidden);
-      af2IoLinFwdBf(h.plddt0, nullptr, lnABf, h0F, L);
-      af2IoReluToBfK<<<blocks((size_t)L * h.plddtHidden), 256, 0, STREAM>>>(h0F, r0Bf, (size_t)L * h.plddtHidden);
-      af2IoLinFwdBf(h.plddt1, nullptr, r0Bf, h1F, L);
-      af2IoReluToBfK<<<blocks((size_t)L * h.plddtHidden), 256, 0, STREAM>>>(h1F, r1Bf, (size_t)L * h.plddtHidden);
+      Scratch actSc;
+      float* tmp = ARENA.get((size_t)L * h.plddtHidden);
+      af2IoLinFwdBf(h.plddt0, nullptr, lnABf, tmp, L);
+      af2IoReluToBfK<<<blocks((size_t)L * h.plddtHidden), 256, 0, STREAM>>>(tmp, r0Bf, (size_t)L * h.plddtHidden);
+      af2IoLinFwdBf(h.plddt1, nullptr, r0Bf, tmp, L);
+      af2IoReluToBfK<<<blocks((size_t)L * h.plddtHidden), 256, 0, STREAM>>>(tmp, r1Bf, (size_t)L * h.plddtHidden);
     }
     af2IoLinFwdBf(h.plddtOut, nullptr, r1Bf, o.plddt, L);
 
@@ -1317,6 +1286,7 @@ inline HeadSave headsForward(Heads& h, const real* msa, const real* pair, const 
 // every parameter; dmsa, dpair, dact (added)
 inline void headsBackward(Heads& h, const HeadSave& s, const real* msa, const real* pair, const real* act, int L, int N,
                           const HeadOut& d, const real* dsingleIn, real* dmsa, real* dpair, real* dact) {
+  if (L <= 0 || N <= 0) return;
   Scratch scratch;
   const size_t pairs = (size_t)L * L;
 #ifndef GRAD_F64
@@ -1339,25 +1309,26 @@ inline void headsBackward(Heads& h, const HeadSave& s, const real* msa, const re
     if (doPae && doDg && h.Cz % 8 == 0 && h.paeBins % 8 == 0 && h.dgBins % 8 == 0) {
       Scratch sc;
       const int tot = h.paeBins + h.dgBins;
-      bf* pairBf = af2IoToBf(pair, pairs * h.Cz);
       bf* dBothBf = bfGet(pairs * tot);
       packPaeSymDgBfK<<<blocks(pairs * tot), 256, 0, STREAM>>>(d.pae, d.distogram, dBothBf, L, h.paeBins, h.dgBins);
       if (h.pae.hasBias && h.pae.b.g) colSumBf(h.pae.b.g, dBothBf, pairs, h.paeBins, tot);
       if (h.dgHalf.hasBias && h.dgHalf.b.g) colSumBf(h.dgHalf.b.g, dBothBf + h.paeBins, pairs, h.dgBins, tot);
       const Linear* roles[2] = {&h.pae, &h.dgHalf};
       if (h.pae.w.g || h.dgHalf.w.g) {
+        Scratch dwSc;
+        const bf* pairBf = af2IoToBf(pair, pairs * h.Cz);
         float* dW = ARENA.get((size_t)h.Cz * tot);
         mmATBf(pairBf, dBothBf, dW, (int)pairs, h.Cz, tot, 0.f);
         unpackLinearGrads(roles, 2, dW);
       }
       if (dpair) {
-        bf* dummyB = nullptr;
-        bf* Wboth = packLinears(roles, 2, &dummyB);
+        bf* Wboth = packLinears(roles, 2, nullptr);
         mmBTBf(dBothBf, Wboth, dpair, (int)pairs, h.Cz, tot, 1.f);
       }
     } else if (doPae || doDg) {
       Scratch sc;
-      const bf* pairBf = (h.Cz % 8 == 0) ? af2IoToBf(pair, pairs * h.Cz) : nullptr;
+      const bool needW = (doPae && h.pae.w.g) || (doDg && h.dgHalf.w.g);
+      const bf* pairBf = (needW && h.Cz % 8 == 0) ? af2IoToBf(pair, pairs * h.Cz) : nullptr;
       if (doPae) af2IoLinBwdBf(h.pae, pairBf ? nullptr : pair, pairBf, d.pae, nullptr, dpair, pairs, true);
       if (doDg) {
         if (h.dgBins % 8 == 0) {
@@ -1373,9 +1344,9 @@ inline void headsBackward(Heads& h, const HeadSave& s, const real* msa, const re
     }
     const bool needSingle = (dsingleIn != nullptr) || (d.resolved != nullptr);
     const bf* msaBf = nullptr;
-    if ((d.maskedMsa || needSingle) && h.Cm % 8 == 0) {
-      msaBf = af2IoToBf(msa, (d.maskedMsa ? (size_t)N * L : (size_t)L) * h.Cm);
-    }
+    const bool fullMsa = d.maskedMsa && h.maskedMsa.w.g;
+    if ((fullMsa || (needSingle && h.single.w.g)) && h.Cm % 8 == 0)
+      msaBf = af2IoToBf(msa, (fullMsa ? (size_t)N * L : (size_t)L) * h.Cm);
     if (d.maskedMsa) {
       af2IoLinBwdBf(h.maskedMsa, msaBf ? nullptr : msa, msaBf, d.maskedMsa, nullptr, dmsa, (size_t)N * L, true);
     }
@@ -1393,6 +1364,7 @@ inline void headsBackward(Heads& h, const HeadSave& s, const real* msa, const re
 #endif
 
   if (d.plddt) {
+    Scratch actSc;
     real* dr1 = ARENA.get((size_t)L * h.plddtHidden); h.plddtOut.backward(s.r1, d.plddt, dr1, L);
     reluBwdK<<<blocks((size_t)L * h.plddtHidden), 256, 0, STREAM>>>(dr1, s.h1, (size_t)L * h.plddtHidden);
     real* dr0 = ARENA.get((size_t)L * h.plddtHidden); h.plddt1.backward(s.r0, dr1, dr0, L);
@@ -1403,6 +1375,7 @@ inline void headsBackward(Heads& h, const HeadSave& s, const real* msa, const re
   }
   if (d.pae && h.hasPae) h.pae.backward(pair, d.pae, dpair, pairs, true);
   if (d.distogram) {
+    Scratch pairSc;
     real* dh = ARENA.get(pairs * h.dgBins);
     af2SymBias(d.distogram, nullptr, dh, L, h.dgBins);
     h.dgHalf.backward(pair, dh, dpair, pairs, true);

@@ -430,6 +430,93 @@ static int checkArenaReduction() {
   for (auto* p : ps.all) { GK(cudaFree(p->w)); if (p->g) GK(cudaFree(p->g)); }
   return bad;
 }
+
+// Check gradient values too. Fixed-point overflow and underflow both repeat bit-for-bit.
+static int checkEmbedEdgeCases() {
+  int bad = 0;
+  auto check = [&](const char* name, const float* p, float want, float tol = 0.f) {
+    const float got = hostF(p, 1)[0];
+    if (!(std::fabs(got - want) <= tol)) {
+      printf("FAIL %s got %.9g expected %.9g\n", name, got, want);
+      ++bad;
+    }
+  };
+  g::af2::Embedder e;
+  e.C = e.Cz = 128; e.Ce = 64; e.F = 8;
+  g::Params ps;
+  g::af2::forEachParam(e, [&](const std::string& name, g::Param& p, size_t n) {
+    g::allocParam(p, name, n);
+    GK(cudaMemset(p.w, 0, n * sizeof(float)));
+    ps.add(p);
+  });
+  e.oneD.trans = e.extra.trans = true;
+  e.prevRow.saveBf = e.prevPair.saveBf = true;
+  const float one = 1.f, sentinel = 26.f;
+  GK(cudaMemcpy(e.extra.w.w + 26, &sentinel, sizeof(float), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(e.oneD.w.w + 22, &sentinel, sizeof(float), cudaMemcpyHostToDevice));
+  constexpr int E = 7680;
+  int* codes = devInt(std::vector<int>(E, 1));
+  std::vector<float> grad((size_t)E * e.Ce, 0.f);
+  for (int r = 0; r < E; ++r) {
+    grad[r * e.Ce] = 1280.f;
+    grad[r * e.Ce + 1] = -0x1p-42f;
+  }
+  g::ARENA.reset();
+  g::setBf16(true);
+  g::setDeterministic(true);
+  g::af2::EmbedInputs in{};
+  in.L = in.N = 1; in.E = E;
+  in.aatype = in.ri = in.asym = in.entity = in.sym = in.extraMsa = codes;
+  in.prevPos = g::ARENA.zeros(111);
+  in.msaFeat = g::ARENA.zeros(e.F);
+  in.hasDel = g::ARENA.zeros(E);
+  in.delVal = g::ARENA.zeros(E);
+  float *prevRow = g::ARENA.get(128), *prevPair = g::ARENA.get(128);
+  in.prevRow = prevRow; in.prevPair = prevPair;
+  float *msa = g::ARENA.get(128), *pair = g::ARENA.get(128);
+  float *extra = g::ARENA.get(grad.size()), *dextra = g::ARENA.get(grad.size());
+  float *dmsa = g::ARENA.zeros(128), *dpair = g::ARENA.zeros(128);
+  std::vector<float> input(128);
+  for (int i = 0; i < 128; ++i) input[i] = i % 2 ? -1.f : 1.f;
+  auto copy = [](float* d, const float* h, size_t n) {
+    GK(cudaMemcpyAsync(d, h, n * sizeof(float), cudaMemcpyHostToDevice, g::STREAM));
+  };
+  copy(prevPair, input.data(), 128); copy(prevRow, input.data(), 128);
+  copy(dmsa, &one, 1); copy(dpair, &one, 1); copy(dextra, grad.data(), grad.size());
+  auto s = g::af2::embedForward(e, in, msa, pair, extra);
+  GK(cudaMemsetAsync(prevRow, 0, 128 * sizeof(float), g::STREAM));
+  GK(cudaMemsetAsync(prevPair, 0, 128 * sizeof(float), g::STREAM));
+  g::af2::embedBackward(e, in, s, dmsa, dpair, dextra);
+  GK(cudaStreamSynchronize(g::STREAM));
+  check("saved row dscale", e.prevRow.g.g, 0.999995f, 2e-6f);
+  check("saved pair dscale", e.prevPair.g.g, 0.999995f, 2e-6f);
+  check("oneD transposed forward", msa + 1, sentinel);
+  check("oneD transposed dW", e.oneD.w.g + 1, 1.f);
+  check("extra transposed forward", extra + 1, sentinel);
+  check("extra transposed dW large", e.extra.w.g + 1, 9830400.f);
+  check("extra transposed dW tiny", e.extra.w.g + 26, -0x1p-42f * E);
+  check("extra db large", e.extra.b.g, 9830400.f);
+  check("extra db tiny", e.extra.b.g + 1, -0x1p-42f * E);
+
+  // Normalize first. Multiplying 2^72 by 2^58 before applying rstd overflows float.
+  g::setBf16(false);
+  g::setDeterministic(false);
+  ps.zeroGrad();
+  for (float& x : input) x *= 0x1p58f;
+  const float large = 0x1p72f;
+  copy(prevPair, input.data(), 128);
+  copy(dpair, &large, 1);
+  in.E = 0;
+  auto f = g::af2::embedForward(e, in, msa, pair, nullptr);
+  g::af2::embedBackward(e, in, f, nullptr, dpair, nullptr);
+  GK(cudaStreamSynchronize(g::STREAM));
+  check("finite normalized dscale", e.prevPair.g.g, large, 2e-6f * large);
+  GK(cudaGetLastError());
+  for (auto* p : ps.all) { GK(cudaFree(p->w)); GK(cudaFree(p->g)); }
+  GK(cudaFree(codes));
+  g::ARENA.reset();
+  return bad;
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -503,7 +590,7 @@ int main(int argc, char** argv) {
     cmp("distogram logits", o.distogram, W("o/full/distogram_logits"), pairs * 64);
     cmp("masked MSA logits", o.maskedMsa, W("o/full/masked_msa_logits"), (size_t)N * L * 22);
   } else if (requireOracle) {
-    fprintf(stderr, "Missing oracle dumps: %s / %s\n", weights.c_str(), input.c_str());
+    fprintf(stderr, "FAIL missing oracle dumps: %s / %s\n", weights.c_str(), input.c_str());
     return 1;
   } else {
     printf("(Optional JAX oracle dump %s not on disk; running self-contained FP32/BF16/Determinism/Frozen/Arena suite)\n",
@@ -514,6 +601,7 @@ int main(int argc, char** argv) {
   failed += runSyntheticCase("AF2 Embedder + Heads Multimer (L=64, N=64, E=256, C=256, Cz=128, Ce=64)", 64, 64, 256, true, true);
   failed += runSyntheticCase("AF2 Embedder + Heads No-PAE Odd/Unaligned (L=37, N=19, E=53, C=44, Cz=28, Ce=20)",
                              37, 19, 53, false, false, 44, 28, 20, 49, 52, 28, 17, 16, 18, 13);
+  failed += checkEmbedEdgeCases();
   failed += checkArenaReduction();
 #else
   for (bool multimer : {false, true}) {
