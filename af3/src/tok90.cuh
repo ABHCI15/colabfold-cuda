@@ -348,6 +348,19 @@ FL90_DEVI void tokCheckApproxOvf(__half2 peaks, float l0, float l1, int i0, int 
     if ((bad0 || bad1) && pvOvf) atomicExch(pvOvf, 1u);
   }
 }
+template <bool CHECK>
+FL90_DEVI void tokCheckOutH2(uint32_t h0, uint32_t h1, int i0, int i1, int n, uint32_t& outBad) {
+  if constexpr (CHECK) {
+    if (i0 < n) outBad |= tokExpCarry2(h0);
+    if (i1 < n) outBad |= tokExpCarry2(h1);
+  }
+}
+template <bool CHECK>
+FL90_DEVI void tokFlushOutH2(uint32_t outBad, unsigned* pvOvf) {
+  if constexpr (CHECK) {
+    if ((outBad & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
+  }
+}
 template <int KEYS, bool APPROX, class SArr>
 FL90_DEVI void tokRowMax(const SArr& S, __half2& x0, __half2& x1) {
   if constexpr (KEYS == 64) {
@@ -2820,13 +2833,15 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   }
   wgWait0();
   acc.fence();
-  acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
+  const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   if constexpr (MAT_L) acc.extractL(l0, l1);
-  tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
+  tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
   const float inv0 = outSc / l0, inv1 = outSc / l1;
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + L::GGS + wg * KV_B) + (size_t)warp * 16 * D;
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -2838,10 +2853,14 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
     } else {
       const int ex = e ^ ((g & 4) << 1);
-      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + ex) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = h1;
     }
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -3181,13 +3200,15 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
   }
   wgWait0();
   acc.fence();
-  acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
+  const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
+  acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   if constexpr (MAT_L) acc.extractL(l0, l1);
-  tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
+  tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
   const float inv0 = outSc / l0, inv1 = outSc / l1;
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + L::GGS + wg * KV_B) + (size_t)warp * 16 * D;
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -3199,10 +3220,14 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b2.x), op3 * inv1 * sg(b2.y));
     } else {
       const int ex = e ^ ((g & 4) << 1);
-      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op2 * inv1 * sg(b2.x), op3 * inv1 * sg(b2.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b2.x), op3 * inv1 * sg(b2.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + ex) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = h1;
     }
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -3951,14 +3976,15 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
     }
 
-    acc.template checkOvf<APPROX>(p.pvOvf, q0 + warp * 16 + g, n);
+    const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
+    acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
       l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
-    tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
+    tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
     const float inv0 = outSc / l0, inv1 = outSc / l1;
     barWait(gFull, k & 1);
@@ -3970,6 +3996,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       gb[et] = *reinterpret_cast<const uint32_t*>(Qs + (ql + 8) * D + e);
     }
     asm volatile("barrier.cta.sync 1, 512;\n" ::: "memory");
+    uint32_t outBad = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -3981,9 +4008,13 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
 #pragma unroll
@@ -4255,16 +4286,18 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
     for (int t = 1; t < tiles - 1; ++t) doStep(t, std::integral_constant<int, BK>{}, F0, L0);
     doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, F0, L1);
 
-    acc.template checkOvf<APPROX>(p.pvOvf, q0 + ql, n);
+    const int i0 = q0 + ql, i1 = i0 + 8;
+    acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
     if constexpr (MAT_L) {
       acc.extractL(l0, l1);
     } else {
       l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
-    tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + ql, q0 + ql + 8, n, p.pvOvf);
+    tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
     const float inv0 = outSc / l0, inv1 = outSc / l1;
+    uint32_t outBad = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -4277,9 +4310,13 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
 #pragma unroll
@@ -4747,6 +4784,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     const half* gRow0 = reinterpret_cast<const half*>(smem + cStOff + L::V_OFF + wg * KV_B) + ql * D;
     const half* gRow1 = gRow0 + 8 * D;
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    uint32_t outBad = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -4759,9 +4797,13 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
 #pragma unroll
@@ -5171,6 +5213,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   const half* gRow1 = p.qkvg + ((size_t)rl.row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
   half* Ys = qp32 + (size_t)warp * 16 * D;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -5183,9 +5226,13 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       continue;
     }
-    *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+    const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+    *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -5583,6 +5630,7 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
   const half* gRow1 = gRow0 + 8 * D;
   half* Ys = reinterpret_cast<half*>(smem + L::QGS + wg * KV_B) + (size_t)warp * 16 * D;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -5595,9 +5643,13 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       continue;
     }
-    *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+    const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+    *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -5896,6 +5948,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
   const float invNum = E8 ? p.e8 : 1.f;
   const float inv0 = invNum / l0, inv1 = invNum / l1;
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -5908,9 +5961,13 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       continue;
     }
-    *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+    const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+    *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -6268,6 +6325,7 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
   const float invNum = E8 ? p.e8 : 1.f;
   const float inv0 = invNum / l0, inv1 = invNum / l1;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  uint32_t outBad = 0u;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -6280,9 +6338,13 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       continue;
     }
-    *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+    const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+    tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+    *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
+  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -6678,6 +6740,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
+    uint32_t outBad = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -6690,9 +6753,13 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
 #pragma unroll
@@ -7136,6 +7203,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float invNum = E8 ? p.e8 : 1.f;
     const float inv0 = invNum / l0, inv1 = invNum / l1;
+    uint32_t outBad = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -7148,9 +7216,13 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      const half2 h0 = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      const half2 h1 = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      tokCheckOutH2<PV_HACC || APPROX>(asU32(h0), asU32(h1), i0, i1, n, outBad);
+      *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
+    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
     __syncwarp();
     if constexpr (E8) {
 #pragma unroll

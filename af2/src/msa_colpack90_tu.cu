@@ -588,10 +588,14 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
   const uint32_t myOstgU = su(myOstg);
   const int qTile0 = 2 * cw, qTile1 = 2 * cw + 1;
   const bool hasQ0 = (qTile0 < p.KT), hasQ1 = (qTile1 < p.KT);
+  const int r0_0 = qTile0 * 64 + wiw * 16 + g, r0_1 = qTile1 * 64 + wiw * 16 + g;
+  const bool v0_0 = (r0_0 < p.N), v1_0 = (r0_0 + 8 < p.N);
+  const bool v0_1 = hasQ1 && (r0_1 < p.N), v1_1 = hasQ1 && (r0_1 + 8 < p.N);
   uint32_t ovfH = 0u, ovfBad = 0u;
   int oPending = 0;
 
   auto doSoftmaxE8 = [&](uint32_t (&S)[16], uint32_t (&w)[8], int kt, bool isLast, bool isFirst,
+                         bool v0, bool v1,
                          __half2& peaks, __half2& thresh, uint32_t& bFold,
                          uint32_t (&o)[8], uint32_t (&l)[2], uint64_t vd0) __attribute__((always_inline)) {
     if (isLast) {
@@ -620,8 +624,8 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
         const __half2 cOld = peaks;
         both = __hmax2_nan(both, cOld);
         const float2 nf = __half22float2(both);
-        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfBad = 1u;
-        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfBad = 1u;
+        if (v0 && (nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfBad = 1u;
+        if (v1 && (nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfBad = 1u;
         const __half2 cNew = __floats2half2_rn(
             (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
             (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
@@ -673,7 +677,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
       const __half2 cOld = peaks;
       both = __hmax2_nan(both, cOld);
       const float2 nf = __half22float2(both);
-      if (!isfinite(nf.x) || !isfinite(nf.y)) ovfBad = 1u;
+      if ((v0 && !isfinite(nf.x)) || (v1 && !isfinite(nf.y))) ovfBad = 1u;
       if (!isFirst) {
         const float2 of = __half22float2(cOld);
         const uint32_t c0h = packH(ex2f(of.x - nf.x), ex2f(of.x - nf.x));
@@ -746,7 +750,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
         wgFence(); mmaS_E8_SS_h(sc1, dq1, desc32(kBaseA + (uint32_t)kt * 2048u)); wgCommit();
         if (kt == 0) wgWait1(); else wgWait2();                      // (Q0*K(kt), and P0*V(kt-1) before it)
         fenceR(sc0); if (kt) { fenceR(w0); fenceR(o0); fenceR(l0); }
-        doSoftmaxE8(sc0, w0, kt, isLast, kt == 0, peaks0, thresh0, bFold0, o0, l0, vd0);
+        doSoftmaxE8(sc0, w0, kt, isLast, kt == 0, v0_0, v1_0, peaks0, thresh0, bFold0, o0, l0, vd0);
         if (!isLast) {
           wgFence(); mmaS_E8_SS_h(sc0, dq0, desc32(kBaseA + (uint32_t)(kt + 1) * 2048u)); wgCommit();
           wgWait2();                                                 // (Q1*K(kt), and P1*V(kt-1) before it)
@@ -754,7 +758,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
           wgWait1();
         }
         fenceR(sc1); if (kt) { fenceR(w1); fenceR(o1); fenceR(l1); }
-        doSoftmaxE8(sc1, w1, kt, isLast, kt == 0, peaks1, thresh1, bFold1, o1, l1, vd0);
+        doSoftmaxE8(sc1, w1, kt, isLast, kt == 0, v0_1, v1_1, peaks1, thresh1, bFold1, o1, l1, vd0);
       }
       wgWait0();
       fenceR(w0); fenceR(o0); fenceR(l0); fenceR(w1); fenceR(o1); fenceR(l1);
@@ -774,7 +778,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
       const uint64_t vd0 = desc64(vtBaseA + (uint32_t)kt * 2560u);
 
       // Softmax(Q0) + launch P0*V(kt) overlapped with Q1*K(kt)
-      doSoftmaxE8(sc0, w0, kt, isLast, kt == 0, peaks0, thresh0, bFold0, o0, l0, vd0);
+      doSoftmaxE8(sc0, w0, kt, isLast, kt == 0, v0_0, v1_0, peaks0, thresh0, bFold0, o0, l0, vd0);
 
       if (hasQ1) {
         const uint64_t dkCur = desc32(kBaseA + (uint32_t)kt * 2048u);
@@ -783,7 +787,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
         fenceR(w0); fenceR(o0); fenceR(l0); fenceR(sc1);
 
         // Softmax(Q1) + launch P1*V(kt) overlapped with Q0*K(kt+1)
-        doSoftmaxE8(sc1, w0, kt, isLast, kt == 0, peaks1, thresh1, bFold1, o1, l1, vd0);
+        doSoftmaxE8(sc1, w0, kt, isLast, kt == 0, v0_1, v1_1, peaks1, thresh1, bFold1, o1, l1, vd0);
         if (!isLast) {
           const uint64_t dkN = desc32(kBaseA + (uint32_t)(kt + 1) * 2048u);
           wgFence(); mmaS_E8_SS_h(sc0, dq0, dkN); wgCommit();
@@ -809,18 +813,25 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
     }
     }
 
-    // Epilogue: check overflow, apply SMEM gate G, write to myOstg -> 3D TMA store into out8[N, L, 256]!
+    // Epilogue: check overflow on live rows only, apply SMEM gate G, write to myOstg -> 3D TMA store into out8[N, L, 256]!
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { ovfH = habsMax2(ovfH, o0[i]); if (hasQ1) ovfH = habsMax2(ovfH, o1[i]); }
-    ovfH = habsMax2(ovfH, l0[0]); ovfH = habsMax2(ovfH, l0[1]);
-    if (hasQ1) { ovfH = habsMax2(ovfH, l1[0]); ovfH = habsMax2(ovfH, l1[1]); }
+    for (int i = 0; i < 4; ++i) {
+      if (v0_0) ovfH = habsMax2(ovfH, o0[2 * i]);
+      if (v1_0) ovfH = habsMax2(ovfH, o0[2 * i + 1]);
+      if (v0_1) ovfH = habsMax2(ovfH, o1[2 * i]);
+      if (v1_1) ovfH = habsMax2(ovfH, o1[2 * i + 1]);
+    }
+    if (v0_0) ovfH = habsMax2(ovfH, l0[0]);
+    if (v1_0) ovfH = habsMax2(ovfH, l0[1]);
+    if (v0_1) ovfH = habsMax2(ovfH, l1[0]);
+    if (v1_1) ovfH = habsMax2(ovfH, l1[1]);
 
     if (oPending > 0) {
       if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     }
 
-    auto stageOutE8 = [&](int qt, uint8_t* dstTile, const uint32_t (&o)[8], const uint32_t (&l)[2]) __attribute__((always_inline)) {
+    auto stageOutE8 = [&](int qt, bool v0, bool v1, uint8_t* dstTile, const uint32_t (&o)[8], const uint32_t (&l)[2]) __attribute__((always_inline)) {
       const uint8_t* gTile = gBase + (size_t)qt * 2048u;
 #if LF_AF2_COLPACK_G8
       const float sc0 = (p.outScale * (1.f / 255.f)) / __low2float(asH2(l[0]));
@@ -829,7 +840,7 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
       const float sc0 = p.outScale / __low2float(asH2(l[0]));
       const float sc1 = p.outScale / __low2float(asH2(l[1]));
 #endif
-      if (!isfinite(sc0) || !isfinite(sc1)) ovfBad = 1u;
+      if ((v0 && !isfinite(sc0)) || (v1 && !isfinite(sc1))) ovfBad = 1u;
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int lr = wiw * 16 + side * 8 + g;
@@ -854,8 +865,8 @@ msaColFlash90E8PackK(const __grid_constant__ ColFlashE8PackParams p) {
       }
     };
 
-    stageOutE8(qTile0, myOstg, o0, l0);
-    if (hasQ1) stageOutE8(qTile1, myOstg + 2048, o1, l1);
+    stageOutE8(qTile0, v0_0, v1_0, myOstg, o0, l0);
+    if (hasQ1) stageOutE8(qTile1, v0_1, v1_1, myOstg + 2048, o1, l1);
 
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1209,10 +1220,14 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
   const bool elect = (wiw == 0) && (lane == 0);
   const int qTile0 = 2 * cw, qTile1 = 2 * cw + 1;
   const bool hasQ0 = (qTile0 < p.KT), hasQ1 = (qTile1 < p.KT);
+  const int r0_0 = qTile0 * 64 + wiw * 16 + g, r0_1 = qTile1 * 64 + wiw * 16 + g;
+  const bool v0_0 = (r0_0 < p.N), v1_0 = (r0_0 + 8 < p.N);
+  const bool v0_1 = hasQ1 && (r0_1 < p.N), v1_1 = hasQ1 && (r0_1 + 8 < p.N);
   const uint32_t onesU = su(smem + L::ONES_O);
   uint32_t ovfH = 0u, ovfBad = 0u;
 
   auto doSoftmaxF16 = [&](uint32_t (&S)[16], int kt, bool isLast, bool isFirst,
+                          bool v0, bool v1,
                           __half2& peaks, __half2& thresh, uint32_t& bFold,
                           uint32_t (&o)[8], uint32_t (&l)[2], uint32_t vAddr) __attribute__((always_inline)) {
     if (isLast) {
@@ -1240,7 +1255,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
       const __half2 pOld = peaks;
       both = __hmax2_nan(both, pOld);
       const float2 nf = __half22float2(both);
-      if (!(nf.x <= 65472.f && nf.y <= 65472.f)) ovfBad = 1u;
+      if ((v0 && !(nf.x <= 65472.f)) || (v1 && !(nf.y <= 65472.f))) ovfBad = 1u;
       if (!isFirst) {
         const float2 of = __half22float2(pOld);
         const uint32_t c0h = packH(ex2f(of.x - nf.x), ex2f(of.x - nf.x));
@@ -1328,8 +1343,8 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         if (t == 0 || t == 15) wgWait1(); else wgWait2();            // (step t's scores)
         fenceR(sb[t % 3]);
         const uint32_t vAddr = vBaseA + (uint32_t)kt * 4096u;
-        if (t & 1) doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, peaks1, thresh1, bFold1, o1, l1, vAddr);
-        else       doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, peaks0, thresh0, bFold0, o0, l0, vAddr);
+        if (t & 1) doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, v0_1, v1_1, peaks1, thresh1, bFold1, o1, l1, vAddr);
+        else       doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, v0_0, v1_0, peaks0, thresh0, bFold0, o0, l0, vAddr);
       }
       // Wait for previous item's 3D TMA store to finish and prefetch G tiles via cp.async while final P1*V runs!
       if (it > 0) {
@@ -1368,7 +1383,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     for (int kt = 0; kt < p.KT; ++kt) {
       const bool isLast = (kt == p.KT - 1);
       const uint32_t vAddr = vBaseA + (uint32_t)kt * 4096u;
-      doSoftmaxF16(sc0, kt, isLast, kt == 0, peaks0, thresh0, bFold0, o0, l0, vAddr);
+      doSoftmaxF16(sc0, kt, isLast, kt == 0, v0_0, v1_0, peaks0, thresh0, bFold0, o0, l0, vAddr);
 
       if (hasQ1) {
         const uint64_t dkCur = desc64(kBaseA + (uint32_t)kt * 4096u);
@@ -1376,7 +1391,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         wgWait0();
         fenceR(sc0); fenceR(o0); fenceR(l0); fenceR(sc1);
 
-        doSoftmaxF16(sc1, kt, isLast, kt == 0, peaks1, thresh1, bFold1, o1, l1, vAddr);
+        doSoftmaxF16(sc1, kt, isLast, kt == 0, v0_1, v1_1, peaks1, thresh1, bFold1, o1, l1, vAddr);
         if (!isLast) {
           const uint64_t dkN = desc64(kBaseA + (uint32_t)(kt + 1) * 4096u);
           wgFence(); mmaS_F16_SS_h<0>(sc0, dq0, dkN); mmaS_F16_SS_h<1>(sc0, dq0 + 2ull, dkN + 2ull); wgCommit();
@@ -1444,9 +1459,16 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     if (elect) barArrive(slotEmpty + s);
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { ovfH = habsMax2(ovfH, o0[i]); if (hasQ1) ovfH = habsMax2(ovfH, o1[i]); }
-    ovfH = habsMax2(ovfH, l0[0]); ovfH = habsMax2(ovfH, l0[1]);
-    if (hasQ1) { ovfH = habsMax2(ovfH, l1[0]); ovfH = habsMax2(ovfH, l1[1]); }
+    for (int i = 0; i < 4; ++i) {
+      if (v0_0) ovfH = habsMax2(ovfH, o0[2 * i]);
+      if (v1_0) ovfH = habsMax2(ovfH, o0[2 * i + 1]);
+      if (v0_1) ovfH = habsMax2(ovfH, o1[2 * i]);
+      if (v1_1) ovfH = habsMax2(ovfH, o1[2 * i + 1]);
+    }
+    if (v0_0) ovfH = habsMax2(ovfH, l0[0]);
+    if (v1_0) ovfH = habsMax2(ovfH, l0[1]);
+    if (v0_1) ovfH = habsMax2(ovfH, l1[0]);
+    if (v1_1) ovfH = habsMax2(ovfH, l1[1]);
 
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1454,11 +1476,11 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     uint8_t* myOstg = smem + L::OSTG_O + cw * L::O_STG_WG;
     const uint32_t myOstgU = su(myOstg);
     const uint32_t hHalf = 0x38003800u;  // half2(0.5, 0.5)
-    auto stageOutF16 = [&](uint8_t* tileBuf, const uint32_t (&o)[8], const uint32_t (&l)[2]) __attribute__((always_inline)) {
+    auto stageOutF16 = [&](bool v0, bool v1, uint8_t* tileBuf, const uint32_t (&o)[8], const uint32_t (&l)[2]) __attribute__((always_inline)) {
 #if LF_AF2_COLPACK_G8
       const float inv0 = (1.f / 255.f) / __low2float(asH2(l[0]));
       const float inv1 = (1.f / 255.f) / __low2float(asH2(l[1]));
-      if (!isfinite(inv0) || !isfinite(inv1)) ovfBad = 1u;
+      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) ovfBad = 1u;
       const uint2 gwS0 = *reinterpret_cast<const uint2*>(tileBuf + (size_t)(wiw * 16 + g)     * 32u + (size_t)tig * 8u);
       const uint2 gwS1 = *reinterpret_cast<const uint2*>(tileBuf + (size_t)(wiw * 16 + 8 + g) * 32u + (size_t)tig * 8u);
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1469,13 +1491,15 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         uint32_t g4[4] = { gw.x & 0xffffu, gw.x >> 16, gw.y & 0xffffu, gw.y >> 16 };
         lanes4x4w(tig, g4);
         const float inv = side ? inv1 : inv0;
+        const bool live = side ? v1 : v0;
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) {
           const float g0 = (float)(g4[et] & 0xffu), g1 = (float)((g4[et] >> 8) & 0xffu);
           const float2 o2 = __half22float2(asH2(o[2 * et + side]));
-          const float v0 = o2.x * inv * g0, v1 = o2.y * inv * g1;
-          r[et] = p.outHalf ? packH(v0, v1) : packB(v0, v1);
+          const float v0f = o2.x * inv * g0, v1f = o2.y * inv * g1;
+          r[et] = p.outHalf ? packH(v0f, v1f) : packB(v0f, v1f);
+          if (p.outHalf && live) ovfH = habsMax2(ovfH, r[et]);
         }
         lanes4x4w(tig, r);
         *reinterpret_cast<uint4*>(tileBuf + (size_t)lr * 64u + (size_t)tig * 16u) = make_uint4(r[0], r[1], r[2], r[3]);
@@ -1483,7 +1507,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 #else
       const float inv0 = 1.f / __low2float(asH2(l[0]));
       const float inv1 = 1.f / __low2float(asH2(l[1]));
-      if (!isfinite(inv0) || !isfinite(inv1)) ovfBad = 1u;
+      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) ovfBad = 1u;
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int lr = wiw * 16 + side * 8 + g;
@@ -1492,6 +1516,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         uint32_t gw[4] = { gv.x, gv.y, gv.z, gv.w };
         lanes4x4w(tig, gw);
         const float inv = side ? inv1 : inv0;
+        const bool live = side ? v1 : v0;
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) {
@@ -1501,16 +1526,17 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
           asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(sgH) : "r"(hHalf), "r"(th), "r"(hHalf));
           const float2 sg2 = __half22float2(asH2(sgH));
           const float2 o2  = __half22float2(asH2(o[2 * et + side]));
-          const float v0 = o2.x * inv * sg2.x, v1 = o2.y * inv * sg2.y;
-          r[et] = p.outHalf ? packH(v0, v1) : packB(v0, v1);
+          const float v0f = o2.x * inv * sg2.x, v1f = o2.y * inv * sg2.y;
+          r[et] = p.outHalf ? packH(v0f, v1f) : packB(v0f, v1f);
+          if (p.outHalf && live) ovfH = habsMax2(ovfH, r[et]);
         }
         lanes4x4w(tig, r);
         *slotPtr = make_uint4(r[0], r[1], r[2], r[3]);
       }
 #endif
     };
-    stageOutF16(myOstg, o0, l0);
-    if (hasQ1) stageOutF16(myOstg + 4096, o1, l1);
+    stageOutF16(v0_0, v1_0, myOstg, o0, l0);
+    if (hasQ1) stageOutF16(v0_1, v1_1, myOstg + 4096, o1, l1);
 
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");

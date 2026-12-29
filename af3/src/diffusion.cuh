@@ -3194,7 +3194,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
 #endif
-  __shared__ float redMean[3], redVar[3], redVar2[3];
+  __shared__ float redMean[3], redMean2[3], redVar[3], redVar2[3];
   __shared__ float redMx[B][3];
   if (!lane) redMean[warp] = s;
   __syncthreads();
@@ -3213,13 +3213,25 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
   if (!lane) redVar[warp] = ss;
   __syncthreads();
   const float varSum = redVar[0] + redVar[1] + redVar[2];
-  float inv;
-  if (isfinite(varSum)) {
+  float mu = mean, inv;
+  if (isfinite(mean) && isfinite(varSum)) {
     inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
   } else {
     constexpr float S = 0x1p-72f;
-    auto sqS4 = [mean](float4 x) {
-      const float d0 = (x.x - mean) * S, d1 = (x.y - mean) * S, d2 = (x.z - mean) * S, d3 = (x.w - mean) * S;
+    v[0] = make_float4(v[0].x * S, v[0].y * S, v[0].z * S, v[0].w * S);
+    v[1] = make_float4(v[1].x * S, v[1].y * S, v[1].z * S, v[1].w * S);
+#if LF_DIFF_I8_HAD256
+    const float s2 = diffi8::sumSamples4x2(sum4(v[0]), sum4(v[1]));
+#else
+    float s2 = sum4(v[0]) + sum4(v[1]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+#endif
+    if (!lane) redMean2[warp] = s2;
+    __syncthreads();
+    mu = __fdiv_rn(redMean2[0] + redMean2[1] + redMean2[2], 768.f);
+    auto sqS4 = [mu](float4 x) {
+      const float d0 = x.x - mu, d1 = x.y - mu, d2 = x.z - mu, d3 = x.w - mu;
       return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
     };
 #if LF_DIFF_I8_HAD256
@@ -3231,7 +3243,8 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #endif
     if (!lane) redVar2[warp] = ss2;           // (its own slots: another warp may still be reading redVar to choose this branch)
     __syncthreads();
-    inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
+    const float vS = __fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f);
+    inv = (vS == 0.f && isfinite(mu)) ? 0.f : rsqrtf(vS);
   }
   float o[B][2][4];
 #pragma unroll
@@ -3240,7 +3253,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     for (int h = 0; h < 2; ++h) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        float norm = (reinterpret_cast<float*>(&v[h])[j] - mu) * inv;
         float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
         float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
         float val = (RAW ? sc : sigmH(sc)) * norm + sh;
@@ -3298,7 +3311,7 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
       scale += oN; shift += oN; if (gate) gate += oR;
       if constexpr (Dual) { scale2 += oN; shift2 += oN; if (gate2) gate2 += oR; }
     } }
-  __shared__ float redMean[3], redVar[3], redVar2[3];
+  __shared__ float redMean[3], redMean2[3], redVar[3], redVar2[3];
   __shared__ float rmx3[Dual ? 2 : 1][3];
   const unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
   const int c = threadIdx.x * 8, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -3361,8 +3374,8 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
   sc2_ = make_float2(adaH(sc2_.x), adaH(sc2_.y)); sc3 = make_float2(adaH(sc3.x), adaH(sc3.y));
   __syncthreads();
   const float mean = __fdiv_rn(redMean[0] + redMean[1] + redMean[2], 768.f);
-  const float d0 = x0.x - mean, d1 = x0.y - mean, d2 = x0.z - mean, d3 = x0.w - mean;
-  const float d4 = x1.x - mean, d5 = x1.y - mean, d6 = x1.z - mean, d7 = x1.w - mean;
+  float d0 = x0.x - mean, d1 = x0.y - mean, d2 = x0.z - mean, d3 = x0.w - mean;
+  float d4 = x1.x - mean, d5 = x1.y - mean, d6 = x1.z - mean, d7 = x1.w - mean;
   float ss = ((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) + ((d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7));
 #pragma unroll
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
@@ -3370,18 +3383,27 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
   __syncthreads();
   const float varSum = redVar[0] + redVar[1] + redVar[2];
   float inv;
-  if (isfinite(varSum)) {
+  if (isfinite(mean) && isfinite(varSum)) {
     inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
   } else {
     constexpr float S = 0x1p-72f;
-    const float e0 = d0 * S, e1 = d1 * S, e2 = d2 * S, e3 = d3 * S;
-    const float e4 = d4 * S, e5 = d5 * S, e6 = d6 * S, e7 = d7 * S;
-    float ss2 = ((e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3)) + ((e4 * e4 + e5 * e5) + (e6 * e6 + e7 * e7));
+    const float sx0 = x0.x * S, sx1 = x0.y * S, sx2 = x0.z * S, sx3 = x0.w * S;
+    const float sx4 = x1.x * S, sx5 = x1.y * S, sx6 = x1.z * S, sx7 = x1.w * S;
+    float s2 = ((sx0 + sx1) + (sx2 + sx3)) + ((sx4 + sx5) + (sx6 + sx7));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+    if (!lane) redMean2[warp] = s2;
+    __syncthreads();
+    const float m2 = __fdiv_rn(redMean2[0] + redMean2[1] + redMean2[2], 768.f);
+    d0 = sx0 - m2; d1 = sx1 - m2; d2 = sx2 - m2; d3 = sx3 - m2;
+    d4 = sx4 - m2; d5 = sx5 - m2; d6 = sx6 - m2; d7 = sx7 - m2;
+    float ss2 = ((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) + ((d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7));
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
     if (!lane) redVar2[warp] = ss2;           // (its own slots: another warp may still be reading redVar to choose this branch)
     __syncthreads();
-    inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
+    const float vS = __fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f);
+    inv = (vS == 0.f && isfinite(m2)) ? 0.f : rsqrtf(vS);
   }
   const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
   const float n4 = d4 * inv, n5 = d5 * inv, n6 = d6 * inv, n7 = d7 * inv;
