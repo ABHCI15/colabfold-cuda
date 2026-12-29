@@ -27,7 +27,7 @@
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0   // opt-in B200 (sm_100a, tcgen05) port of #1190 (0: off, 1: OpenBind-0/Boltz-2/RF3)
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL8_SP_SEER_SM100 != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>

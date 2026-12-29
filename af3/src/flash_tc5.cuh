@@ -1157,17 +1157,29 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   const unsigned nqt = (n + TQ - 1) / TQ, nrg = (unsigned)((rows + R - 1) / R), items = nqt * nrg * heads;
   static LF_TLS int sms = 0;
   if (!sms) { int dev; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)); }
+#if LF_FL8_SP_SEER_SM100 != 0
+  static LF_TLS bool attrSet[2] = { false, false };
+#endif
   auto launch = [&](auto emuTag, auto spTag) {
     constexpr bool EMU = decltype(emuTag)::value;
     constexpr bool SP = decltype(spTag)::value;
 #if LF_FL8_SP_SEER_SM100 != 0
+    // Pre-set dynamic SMEM on both dense and sparse variants together outside capture (shared across SP={false,true})
+    // so a sparse->dense pass transition inside CUDA Graph capture never calls cudaFuncSetAttribute lazily.
+    if (!attrSet[EMU ? 1 : 0]) {
+      CK(cudaFuncSetAttribute(flashTc<R, EMU, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES));
+      if constexpr (ALLOW_SPARSE) {
+        CK(cudaFuncSetAttribute(flashTc<R, EMU, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES));
+      }
+      attrSet[EMU ? 1 : 0] = true;
+    }
     auto kernel = flashTc<R, EMU, SP>;
 #else
     (void)SP;
     auto kernel = flashTc<R, EMU>;
-#endif
     static LF_TLS bool attr = false;
     if (!attr) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES)); attr = true; }
+#endif
     kernel<<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP
 #if LF_VSMOOTH_SM100
                                                                                          , vCorr

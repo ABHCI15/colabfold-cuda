@@ -4131,7 +4131,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_VSMOOTH_SM100
                       , const float* vCorr100 = nullptr
 #endif
-#if LF_FL8_SP_SEER_SM100 != 0
+#if (defined(LF_FL8_SP_SEER_SM12) && LF_FL8_SP_SEER_SM12 != 0) || (defined(LF_FL8_SP_SEER_SM100) && LF_FL8_SP_SEER_SM100 != 0)
                       , int spRowBase = -1
 #endif
                       ) {

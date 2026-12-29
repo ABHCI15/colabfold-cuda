@@ -4079,7 +4079,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % spGroupRows;
 #endif
 #if LF_FL8_SP_SEER_SM100 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
-      // Align chunk height to 4-row rg4 groups so chunked B200 sparse masks match unchunked #1190.
+      // Align chunk height to 12-row lcm(3, 4) groups so chunked B200 sparse masks match unchunked #1190.
       if (f8 && ccOf() == 100 && fl90::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) &&
           seer::metaDev16().spBuf64 && !mg::splitting(pair) && R < (size_t)n && R >= 12) R -= R % 12;
 #endif
