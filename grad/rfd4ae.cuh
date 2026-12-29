@@ -970,7 +970,7 @@ inline void aeStackBackward(AeStack& a, const AeRun& r, const real* feats, const
       Scratch sc;
       real* dn = ARENA.get(nD);
       linBwdPadBf(a.heads[k].w, nullptr, static_cast<const bf*>(r.hnBf[k]), dheads[k], nullptr, dn, n, false);
-      lnBackward(a.heads[k].ln, r.hl[k], dn, ds, n, true);
+      rfd4LnBwd(a.heads[k].ln, r.hl[k], dn, ds, n, true);
     }
     for (int i = a.nlayers; i-- > 0;) {
       Scratch sc;
