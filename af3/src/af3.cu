@@ -2325,8 +2325,8 @@ static int foldMain(int argc, char** argv) {
     std::vector<matrixjson::Task<StructureScores>> scoring;
     if (!structural)                 // (OpenDDE's read the residues' atoms, gathered below)
       for (size_t k = 0; k < cn; ++k)
-        scoring.push_back(matrixjson::spawn([&xs, &inputAtoms, k, cn, atoms3] {
-          return scoresfast::structureScoresFast(std::vector<float>(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3), inputAtoms, (int)cn);
+        scoring.push_back(matrixjson::spawn([&xs, &inputAtoms, k, cn, atoms3, samples] {
+          return scoresfast::structureScoresFast(std::vector<float>(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3), inputAtoms, samples, (int)cn);
         }));
     // (the files' atom order, every sample's the same: the first structure written gives it, and a later sample's two files then
     // need not wait for each other)
@@ -2492,7 +2492,7 @@ static int foldMain(int argc, char** argv) {
             confidenceFinishPairs(*slot, dp->ck);
           } else if (many) writeFiles();
           // AF3's clash and disorder terms, this sample's
-          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
+          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, samples, (int)cn);
           dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
           if (!many) return;
           if (files)

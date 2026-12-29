@@ -406,12 +406,16 @@ inline double fractionDisorderedFast(const std::vector<ScoreAtom>& atoms, const 
   return (double)over / all.size();
 }
 
-inline StructureScores structureScoresFast(const std::vector<float>& x, const FoldAtoms& fa, int parallelSamples = 1) {
+// (samples: what a seed draws together, RoseTTAFold3's clash rule reads it; parallelSamples: how many are scored at once)
+inline StructureScores structureScoresFast(const std::vector<float>& x, const FoldAtoms& fa, int samples, int parallelSamples) {
   const int hw = std::max(1, (int)std::thread::hardware_concurrency());
   static const int perSmpCap = 6;
   const int nt = std::max(1, std::min(parallelSamples > 1 ? perSmpCap : hw, hw / std::max(1, parallelSamples)));
-  return { protenixScores() || hf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClashFast(fa.atoms, fa.chains, x.data()),
-           fractionDisorderedFast(fa.atoms, fa.chains, x.data(), nt) };
+  const bool clash = rf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data(), false, std::max(1, samples))
+                   : chaiScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data(), true)
+                   : protenixScores() || hf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data())
+                   : hasClashFast(fa.atoms, fa.chains, x.data());
+  return { clash, fractionDisorderedFast(fa.atoms, fa.chains, x.data(), nt) };
 }
 
 }  // namespace scoresfast
