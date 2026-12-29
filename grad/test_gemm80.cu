@@ -504,6 +504,178 @@ static void checkCaptureAndLtAlign() {
   checkBias(y1, 1, "replay");
 }
 
+// 8. gemmEx / mmBf / ltLinear zero-dimension (M=0, N=0, K=0) and misaligned operand (y+1, x+1, w+1) regression checks.
+static void checkGemmExAndLtZeroDimAndAlign() {
+  printf("gemmEx / mmBf / ltLinear zero-dim & misaligned operand checks\n");
+  Scratch sc;
+  setBf16(true);
+  setDeterministic(false);
+
+  auto bfFromF32 = [](float v) {
+    bf b = __float2bfloat16(v);
+    uint16_t u = 0;
+    memcpy(&u, &b, sizeof(u));
+    return u;
+  };
+  auto f32FromBf = [](uint16_t u) {
+    uint32_t w = (uint32_t)u << 16;
+    float v = 0.f;
+    memcpy(&v, &w, sizeof(v));
+    return v;
+  };
+
+  const int M = 32, K = 32, N = 32;
+  const size_t mn = (size_t)M * N;
+  bf* x = bfZeros((size_t)M * K + 8);
+  bf* w = bfZeros((size_t)K * N + 8);
+  bf* yBf = bfZeros(mn + 8);
+  float* yF32 = ARENA.zeros(mn + 8);
+
+  // mmBf with M=0, N=0 must be silent no-ops (no SIGFPE, no cublas 7, must not touch sentinel).
+  std::vector<float> sentinelF(mn, 3.25f);
+  std::vector<uint16_t> sentinelB(mn, bfFromF32(3.25f));
+  GK(cudaMemcpy(yF32, sentinelF.data(), mn * sizeof(float), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(yBf, sentinelB.data(), mn * sizeof(bf), cudaMemcpyHostToDevice));
+  mmBf(x, w, yF32, 0, K, N, 0.f);
+  mmBf(x, w, yF32, M, K, 0, 0.f);
+  mmBf(x, w, yBf, 0, K, N, 0.f);
+  mmBf(x, w, yBf, M, K, 0, 1.f);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  if (hostv(yF32, mn) != sentinelF || hostbf(yBf, mn) != sentinelB) {
+    fprintf(stderr, "  FAIL: mmBf with M=0 or N=0 modified output buffer\n"); ++fails;
+  }
+
+  // mmBf with K=0: beta=0 zeroes even NaN output; beta=1 preserves C; beta=2.5 scales C.
+  std::vector<float> nanF(mn, NAN);
+  std::vector<uint16_t> nanB(mn, 0x7fc0u);
+  GK(cudaMemcpy(yF32, nanF.data(), mn * sizeof(float), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(yBf, nanB.data(), mn * sizeof(bf), cudaMemcpyHostToDevice));
+  mmBf(x, w, yF32, M, 0, N, 0.f);
+  mmBf(x, w, yBf, M, 0, N, 0.f);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  for (float v : hostv(yF32, mn)) if (v != 0.f) { fprintf(stderr, "  FAIL: mmBf K=0 beta=0 f32 got %g\n", v); ++fails; break; }
+  for (uint16_t u : hostbf(yBf, mn)) if (u != 0u) { fprintf(stderr, "  FAIL: mmBf K=0 beta=0 bf16 got 0x%04x\n", (unsigned)u); ++fails; break; }
+
+  GK(cudaMemcpy(yF32, sentinelF.data(), mn * sizeof(float), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(yBf, sentinelB.data(), mn * sizeof(bf), cudaMemcpyHostToDevice));
+  mmBf(x, w, yF32, M, 0, N, 1.f);
+  mmBf(x, w, yBf, M, 0, N, 1.f);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  if (hostv(yF32, mn) != sentinelF || hostbf(yBf, mn) != sentinelB) {
+    fprintf(stderr, "  FAIL: mmBf K=0 beta=1 modified output buffer\n"); ++fails;
+  }
+
+  mmBf(x, w, yF32, M, 0, N, 2.f);
+  mmBf(x, w, yBf, M, 0, N, 2.f);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  for (float v : hostv(yF32, mn)) if (v != 6.5f) { fprintf(stderr, "  FAIL: mmBf K=0 beta=2 f32 got %g\n", v); ++fails; break; }
+  for (uint16_t u : hostbf(yBf, mn)) if (f32FromBf(u) != 6.5f) { fprintf(stderr, "  FAIL: mmBf K=0 beta=2 bf16 got %g\n", f32FromBf(u)); ++fails; break; }
+
+  // Strided gemmEx (lc > m) with k=0 must only touch [0..m-1] of each column and preserve padding slots.
+  {
+    const int sm = 4, sn = 3, slc = 6;
+    std::vector<float> hStr(slc * sn, 9.f);
+    float* dStr = ARENA.get(slc * sn);
+    GK(cudaMemcpy(dStr, hStr.data(), hStr.size() * sizeof(float), cudaMemcpyHostToDevice));
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16BF, sm, x, CUDA_R_16BF, 1, 0.f, dStr, CUDA_R_32F, slc);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto got = hostv(dStr, slc * sn);
+    for (int col = 0; col < sn; ++col)
+      for (int row = 0; row < slc; ++row) {
+        const float exp = row < sm ? 0.f : 9.f;
+        if (got[col * slc + row] != exp) {
+          fprintf(stderr, "  FAIL: strided gemmEx k=0 beta=0 [%d,%d]=%g expected %g\n", row, col, got[col * slc + row], exp);
+          ++fails;
+        }
+      }
+  }
+
+  // ltLinear with M=0, N=0, and K=0 (bias + optional relu + optional beta*y)
+  std::vector<float> hBiasF(N);
+  std::vector<uint16_t> hBiasB(N);
+  for (int i = 0; i < N; ++i) {
+    hBiasF[i] = (float)(i - N / 2);
+    hBiasB[i] = bfFromF32(hBiasF[i]);
+  }
+  float* dBiasF = ARENA.get(N);
+  bf* dBiasB = bfGet(N);
+  GK(cudaMemcpy(dBiasF, hBiasF.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(dBiasB, hBiasB.data(), N * sizeof(bf), cudaMemcpyHostToDevice));
+
+  GK(cudaMemcpy(yBf, sentinelB.data(), mn * sizeof(bf), cudaMemcpyHostToDevice));
+  ltLinear(x, w, false, dBiasB, true, yBf, 0, K, N, 0.f);
+  ltLinear(x, w, false, dBiasB, true, yBf, M, K, 0, 0.f);
+  GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  if (hostbf(yBf, mn) != sentinelB) {
+    fprintf(stderr, "  FAIL: ltLinear M=0 or N=0 modified output\n"); ++fails;
+  }
+
+  for (bool relu : {false, true}) {
+    GK(cudaMemcpy(yBf, nanB.data(), mn * sizeof(bf), cudaMemcpyHostToDevice));
+    ltLinear(x, w, false, dBiasB, relu, yBf, M, 0, N, 0.f);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto gotB = hostbf(yBf, mn);
+    for (size_t i = 0; i < mn; ++i) {
+      const float exp = (relu && hBiasF[i % N] < 0.f) ? 0.f : hBiasF[i % N];
+      if (f32FromBf(gotB[i]) != exp) {
+        fprintf(stderr, "  FAIL: ltLinear K=0 bf16 relu=%d at %zu got %g expected %g\n", (int)relu, i, f32FromBf(gotB[i]), exp);
+        ++fails; break;
+      }
+    }
+
+    GK(cudaMemcpy(yF32, sentinelF.data(), mn * sizeof(float), cudaMemcpyHostToDevice));
+    ltLinear(x, w, false, dBiasF, relu, yF32, M, 0, N, 1.f);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto gotF = hostv(yF32, mn);
+    for (size_t i = 0; i < mn; ++i) {
+      float exp = 3.25f + hBiasF[i % N];
+      if (relu && exp < 0.f) exp = 0.f;
+      if (gotF[i] != exp) {
+        fprintf(stderr, "  FAIL: ltLinear K=0 f32 beta=1 relu=%d at %zu got %g expected %g\n", (int)relu, i, gotF[i], exp);
+        ++fails; break;
+      }
+    }
+  }
+
+  // ltLinear misaligned y+1 (2-byte aligned bf*) after warming the aligned plan for the same shape!
+  {
+    const int LM = 64, LK = 64, LN = 64;
+    std::vector<uint16_t> hX((size_t)LM * LK + 2, bfFromF32(0.25f));
+    std::vector<uint16_t> hW((size_t)LK * LN + 2, bfFromF32(0.5f));
+    std::vector<uint16_t> hB(LN, 0);
+    for (int i = 0; i < LN; ++i) hB[i] = bfFromF32((float)(i % 5));
+    bf* dx = bfGet((size_t)LM * LK + 2);
+    bf* dw = bfGet((size_t)LK * LN + 2);
+    bf* db = bfGet(LN);
+    bf* dy = bfZeros((size_t)LM * LN + 2);
+    GK(cudaMemcpy(dx, hX.data(), hX.size() * sizeof(bf), cudaMemcpyHostToDevice));
+    GK(cudaMemcpy(dw, hW.data(), hW.size() * sizeof(bf), cudaMemcpyHostToDevice));
+    GK(cudaMemcpy(db, hB.data(), hB.size() * sizeof(bf), cudaMemcpyHostToDevice));
+    // Warm aligned plan first, then call with 2-byte-aligned y+1 (and x+1, w+1).
+    ltLinear(dx, dw, false, db, false, dy, LM, LK, LN, 0.f);
+    ltLinear(dx, dw, false, db, false, dy + 1, LM, LK, LN, 0.f);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto gotY1 = hostbf(dy + 1, (size_t)LM * LN);
+    for (size_t i = 0; i < gotY1.size(); ++i) {
+      const float exp = LK * 0.25f * 0.5f + (float)(i % LN % 5);
+      if (f32FromBf(gotY1[i]) != exp) {
+        fprintf(stderr, "  FAIL: ltLinear misaligned y+1 at %zu got %g expected %g\n", i, f32FromBf(gotY1[i]), exp);
+        ++fails; break;
+      }
+    }
+    ltLinear(dx + 1, dw + 1, false, db, false, dy + 1, LM, LK, LN, 0.f);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto gotAll1 = hostbf(dy + 1, (size_t)LM * LN);
+    for (size_t i = 0; i < gotAll1.size(); ++i) {
+      const float exp = LK * 0.25f * 0.5f + (float)(i % LN % 5);
+      if (f32FromBf(gotAll1[i]) != exp) {
+        fprintf(stderr, "  FAIL: ltLinear misaligned x+1,w+1,y+1 at %zu got %g expected %g\n", i, f32FromBf(gotAll1[i]), exp);
+        ++fails; break;
+      }
+    }
+  }
+}
+
 int main() {
   checkLnInnerRefusal();
   init();
@@ -517,6 +689,7 @@ int main() {
   checkPackQkvgAliased();
   checkAf3DropGridBiasAndNoSingle(gen);
   checkCaptureAndLtAlign();
+  checkGemmExAndLtZeroDimAndAlign();
 
   curandDestroyGenerator(gen);
   printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
