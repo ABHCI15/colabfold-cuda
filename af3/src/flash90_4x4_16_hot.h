@@ -1,0 +1,17 @@
+// flash90_4x4_16_hot.h - the 16-bit 4x4 triangle attention forms that folds launch by default, held by
+// flash90_4x4_16_hot_tu.cu (explicit instantiation) and declared for the four 16-bit units (extern template), so a fold
+// loads their code without the rest of those units' modules. A form left out only stays where it was.
+#pragma once
+#define FL16_4X4_HOT_LIST(X) \
+  X(32, true, false, false, true, true, false, 2, false, false) \
+  X(32, true, true, false, true, true, false, 2, false, true) \
+  X(32, true, true, false, true, true, true, 2, false, true) \
+  X(48, true, false, false, true, true, false, 0, false, false) \
+  X(48, true, false, true, true, true, false, 0, false, false) \
+  X(48, true, true, false, true, true, false, 0, false, true) \
+  X(48, true, true, false, true, true, true, 0, false, true) \
+  X(48, true, true, true, true, true, false, 0, false, true) \
+  X(48, true, true, true, true, true, true, 0, false, true) \
+  X(64, false, true, false, true, true, false, 1, false, true) \
+  X(64, false, true, false, true, true, true, 1, false, true) \
+  X(64, true, false, false, true, true, false, 1, false, false)
