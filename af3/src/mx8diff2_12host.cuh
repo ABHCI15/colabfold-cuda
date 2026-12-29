@@ -146,6 +146,32 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   const half* wPtr = Wh(wqName);
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
+#if LF_MX8DF2_SHORT_SM12
+  // Inside CUDA Graph capture, when Q+K (FP16) and V+G (MXFP8) leave idle SM slots that pack
+  // cleanly together (wantQkvFork), run V+G concurrently on sideStream() alongside Q+K on STREAM.
+  // Excludes noResidual models (FORKS / bfork already owns sideStream().ev[2..3]) and side-stream calls.
+  if (capturingNow() && DT_FORK && !FORKS && !::M.flag("diffusion.transformer.noResidual") &&
+      SCRATCH_NS == nullptr && STREAM != sideStream().s && wantQkvFork(M, nHalf, C)) {
+    if (!quantized) quantF16(X, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
+    CK(cudaEventRecord(sideStream().ev[2], STREAM));
+    CK(cudaStreamWaitEvent(sideStream().s, sideStream().ev[2], 0));
+    const bool vgOk = launchGemm(p.x8, p.sfX, p.weVG->w8, p.weVG->sf, qkvg + nHalf,
+                                 M, nHalf, C, Mp, p.weVG->Np, ldy, 1.f, p.ovf, sideStream().s, true);
+    bool qkDone = false;
+#if LF_DT_F16_SM12
+    qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);
+#endif
+    if (!qkDone) {
+      const float one = 1.f, zero = 0.f;
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, M, C, &one, wPtr, CUDA_R_16F, ldy,
+                      X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    CK(cudaEventRecord(sideStream().ev[3], sideStream().s));
+    CK(cudaStreamWaitEvent(STREAM, sideStream().ev[3], 0));
+    fl90::PV_HACC_USED = true;
+    return vgOk;
+  }
+#endif
   bool qkDone = false;
 #if LF_DT_F16_SM12
   qkDone = dtf16_12::runSlice(X, wPtr, qkvg, rows, C, nHalf, ldy, 0, ldy, 1.f);

@@ -739,10 +739,10 @@ static constexpr size_t SM_64x128  = gemmSmem<64, 128, 64, 3>();   // 37,424 B (
 static_assert(SM_128x128 <= 50176u && SM_64x128 <= 50176u, "2-CTA sm_120/121 SMEM budget");
 
 #if LF_MX8DF2_UP160_SM12
-// 2-CTA/SM 37.4 KB BM=160 ST=2 Fused 2-way Up+SwiGLU+MXFP8-Quant for sms >= 170 wave-tail elimination.
-// 0-ULP bit-exact to mx8UpSwiglu2K<4>, zero weight-packing changes, 0 B stack/spills (verified to 224 regs).
+// Multi-CTA BM-parameterized Fused 2-way Up+SwiGLU+MXFP8-Quant for sms >= 170 wave-tail elimination.
+// 0-ULP bit-exact to mx8UpSwiglu2K<4>, zero weight-packing changes, 0 B stack/spills.
 template <int BM, int ST, int GRP>
-static __global__ void __launch_bounds__(128, 2)
+static __global__ void __launch_bounds__(128, (BM <= 96 && ST <= 2) ? 3 : 2)
 mx8UpSwiglu2BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CUtensorMap tmB,
                 const uint32_t* sfA, const uint32_t* sfB,
                 uint8_t* G8, uint32_t* sfG,
@@ -945,6 +945,191 @@ mx8UpSwiglu2BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__
 
 static constexpr size_t SM_160x128 = gemmSmem<160, 128, 64, 2>();  // 37,408 B (2 CTAs/SM)
 static_assert(SM_160x128 <= 50176u, "2-CTA sm_120/121 SMEM budget");
+#if LF_MX8DF2_SHORT_SM12
+static constexpr size_t SM_96x128_ST2 = gemmSmem<96, 128, 64, 2>();  // 29,216 B (3 CTAs/SM)
+static_assert(SM_96x128_ST2 <= 33792u, "3-CTA sm_120/121 SMEM budget");
+#endif
+#endif
+
+#if LF_MX8DF2_SHORT_SM12
+// Multi-CTA BK=128 (SWIZZLE_128B) MXFP8 GEMM for narrow-N / short-M grids (e.g. 80x64 at M<=1000, N=768).
+// 0-ULP bit-exact to mx8DiffGemm2K (identical k=0..31,32..63,64..95,96..127 MMA order and FP32 accumulation).
+template <int BM, int BN, int WM_W, int WN_W, int ST, int MINB, int GRP>
+static __global__ void __launch_bounds__(WM_W * WN_W * 32, MINB)
+mx8DiffGemmK128K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CUtensorMap tmB,
+                 const uint32_t* sfA, const uint32_t* sfB,
+                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf) {
+#if MX8DF2_DEV
+  constexpr int BK = 128, NW = WM_W * WN_W, WM = BM / WM_W, WN = BN / WN_W, MT = WM / 16, NT = WN / 8;
+  constexpr int A_BYTES = BM * BK, B_BYTES = BN * BK, STG = A_BYTES + B_BYTES;
+  constexpr int PITCH = WN * 2 + 16;
+  constexpr uint32_t ALIGN = 1024u;
+  static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * WM * PITCH <= ST * STG, "tile/epilogue layout");
+  static_assert(gemmSmem<BM, BN, BK, ST>() <= 50176u, "2-CTA sm_120/121 SMEM budget");
+  extern __shared__ __align__(1024) uint8_t smraw[];
+  const uint32_t s0 = su(smraw);
+  const uint32_t pad = (ALIGN - (s0 & (ALIGN - 1u))) & (ALIGN - 1u);
+  const uint32_t sbase = s0 + pad;
+  uint8_t* sg = smraw + pad;
+  const uint32_t bars = sbase + (uint32_t)(ST * STG);
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2;
+  const int wm = warp / WN_W, wn = warp % WN_W;
+  const int gridM = (M + BM - 1) / BM, gridN = (N + BN - 1) / BN;
+  const int lin = (int)blockIdx.x;
+  const int grpTiles = GRP * gridN;
+  const int grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
+  const int mStart = grpId * GRP, mSpan = min(GRP, gridM - mStart);
+  const int bm = mStart + (grpRem % mSpan), bn = grpRem / mSpan;
+  const int m0 = bm * BM, n0 = bn * BN;
+  const int nk128 = K >> 7;
+  if (tid == 0) {
+    for (int s = 0; s < ST; ++s) { mb_init(bars + 8 * s, 1); mb_init(bars + 8 * (ST + s), NW); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  auto issue = [&](int kb) {
+    const int s = kb % ST;
+    const uint32_t st = sbase + (uint32_t)(s * STG), fb = bars + (uint32_t)(8 * s);
+    mb_expect(fb, STG);
+    tma2(st, &tmA, fb, kb << 7, m0);
+    tma2(st + A_BYTES, &tmB, fb, kb << 7, n0);
+  };
+  if (tid == 0) {
+#pragma unroll
+    for (int kb = 0; kb < ST; ++kb) if (kb < nk128) issue(kb);
+  }
+  uint32_t sA[MT], sB[NT], sA_next[MT], sB_next[NT];
+  const int rA_base = m0 + wm * WM + g + ((lane & 1) << 3);
+  const int rB_base = n0 + wn * WN + g;
+  auto loadSF = [&](int kb, uint32_t* dstA, uint32_t* dstB) {
+    const uint32_t* pA = sfA + (size_t)kb * Mp;
+    const uint32_t* pB = sfB + (size_t)kb * Np;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int row = rA_base + mt * 16;
+      dstA[mt] = __ldg(pA + min(row, Mp - 1));
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      const int col = rB_base + nt * 8;
+      dstB[nt] = __ldg(pB + min(col, Np - 1));
+    }
+  };
+  loadSF(0, sA, sB);
+  if (1 < nk128) loadSF(1, sA_next, sB_next);
+  float af[MT][NT][4];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < NT; ++j) af[i][j][0] = af[i][j][1] = af[i][j][2] = af[i][j][3] = 0.f;
+  auto offA = [&](int mt, int kk) -> uint32_t {
+    const int row = wm * WM + mt * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int ch = kk * 2 + (lane >> 4);
+    return (uint32_t)(row * 128 + ((ch ^ (row & 7)) << 4));
+  };
+  auto offB = [&](int np, int kk) -> uint32_t {
+    const int row = wn * WN + np * 8 + (lane >> 4) * 8 + (lane & 7);
+    const int ch = kk * 2 + ((lane >> 3) & 1);
+    return (uint32_t)(row * 128 + ((ch ^ (row & 7)) << 4));
+  };
+
+  for (int kb = 0; kb < nk128; ++kb) {
+    const int s = kb % ST;
+    if (tid == 0 && kb >= 1 && kb - 1 + ST < nk128) {
+      const int prev = kb - 1;
+      mb_wait(bars + 8 * (ST + prev % ST), (uint32_t)((prev / ST) & 1));
+      issue(prev + ST);
+    }
+    __syncwarp();
+    mb_wait(bars + 8 * s, (uint32_t)((kb / ST) & 1));
+    const uint32_t aT = sbase + (uint32_t)(s * STG), bT = aT + A_BYTES;
+    uint32_t aReg[2][MT][4], bReg[2][NT][2];
+    auto loadSlice = [&](int kk, int slot) {
+#pragma unroll
+      for (int np = 0; np < NT; np += 2) {
+        uint32_t r[4]; ldsm4(r, bT + offB(np, kk));
+        bReg[slot][np][0] = r[0]; bReg[slot][np][1] = r[1]; bReg[slot][np + 1][0] = r[2]; bReg[slot][np + 1][1] = r[3];
+      }
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[slot][mt], aT + offA(mt, kk));
+    };
+    loadSlice(0, 0);
+    loadSlice(1, 1);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) mx8<0>(af[mt][nt], aReg[0][mt], bReg[0][nt][0], bReg[0][nt][1], sA[mt], sB[nt]);
+    loadSlice(2, 0);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) mx8<1>(af[mt][nt], aReg[1][mt], bReg[1][nt][0], bReg[1][nt][1], sA[mt], sB[nt]);
+    loadSlice(3, 1);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) mx8<2>(af[mt][nt], aReg[0][mt], bReg[0][nt][0], bReg[0][nt][1], sA[mt], sB[nt]);
+    fence_async_smem();
+    __syncwarp();
+    if (lane == 0) mb_arrive(bars + 8 * (ST + s));
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) mx8<3>(af[mt][nt], aReg[1][mt], bReg[1][nt][0], bReg[1][nt][1], sA[mt], sB[nt]);
+    if (kb + 1 < nk128) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) sA[mt] = sA_next[mt];
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) sB[nt] = sB_next[nt];
+      if (kb + 2 < nk128) loadSF(kb + 2, sA_next, sB_next);
+    }
+  }
+
+  uint32_t pk[MT][NT][2];
+  bool bad = false;
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    const int r0 = m0 + wm * WM + mt * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      const int c0 = n0 + wn * WN + nt * 8;
+      const bool ok0 = (r0 < M && c0 < N), ok1 = (r1 < M && c0 < N);
+      const float x0 = af[mt][nt][0] * alpha, y0 = af[mt][nt][1] * alpha;
+      const float x1 = af[mt][nt][2] * alpha, y1 = af[mt][nt][3] * alpha;
+      const __half2 h0 = __floats2half2_rn(x0, y0), h1 = __floats2half2_rn(x1, y1);
+      uint32_t u0, u1; memcpy(&u0, &h0, 4); memcpy(&u1, &h1, 4);
+      if (ok0) bad |= ((u0 & 0x7C00u) == 0x7C00u) || ((u0 & 0x7C000000u) == 0x7C000000u);
+      if (ok1) bad |= ((u1 & 0x7C00u) == 0x7C00u) || ((u1 & 0x7C000000u) == 0x7C000000u);
+      pk[mt][nt][0] = u0; pk[mt][nt][1] = u1;
+    }
+  }
+  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
+  __syncthreads();
+  const uint32_t sw = sbase + (uint32_t)(warp * WM * PITCH);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int np = 0; np < NT; np += 2) {
+      const int mi = lane >> 3, row = mt * 16 + (mi & 1) * 8 + (lane & 7), cb = (np * 8 + (mi >> 1) * 8) * 2;
+      stsm4(sw + (uint32_t)(row * PITCH + cb), pk[mt][np][0], pk[mt][np][1], pk[mt][np + 1][0], pk[mt][np + 1][1]);
+    }
+  __syncwarp();
+  constexpr int CPR = WN / 8;
+  for (int i = lane; i < WM * CPR; i += 32) {
+    const int r = i / CPR, c = i % CPR, m = m0 + wm * WM + r, n = n0 + wn * WN + c * 8;
+    if (m < M && n < N) {
+      const uint4 v = *reinterpret_cast<const uint4*>(sg + warp * WM * PITCH + r * PITCH + c * 16);
+      *reinterpret_cast<uint4*>(Y + (size_t)m * ldy + n) = v;
+    }
+  }
+#else
+  (void)tmA; (void)tmB; (void)sfA; (void)sfB; (void)Y; (void)M; (void)N; (void)K; (void)Mp; (void)Np; (void)ldy; (void)alpha; (void)ovf;
+#endif
+}
+
+static constexpr size_t SM_64x128_ST2 = gemmSmem<64, 128, 64, 2>();   // 25,120 B (3 CTAs/SM)
+static constexpr size_t SM_80x64_K128 = gemmSmem<80, 64, 128, 2>();   // 37,920 B (2 CTAs/SM)
+static_assert(SM_64x128_ST2 <= 33792u && SM_80x64_K128 <= 50176u, "2/3-CTA sm_120/121 SMEM budget");
 #endif
 
 #if LF_MX8DF2_1P_SM12
@@ -1208,8 +1393,13 @@ static bool encode2D(CUtensorMap* m, const void* p, int K, int rows, uint32_t bo
   if (!fn || !p || (((uintptr_t)p) & 15u) != 0 || K <= 0 || (K & 15) != 0 || rows <= 0) return false;
   const cuuint64_t dim[2] = {(cuuint64_t)K, (cuuint64_t)rows}, st[1] = {(cuuint64_t)K};
   const cuuint32_t box[2] = {boxK, boxR}, es[2] = {1u, 1u};
+#if LF_MX8DF2_SHORT_SM12
+  const CUtensorMapSwizzle swz = (boxK == 128u) ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
+#else
+  const CUtensorMapSwizzle swz = CU_TENSOR_MAP_SWIZZLE_64B;
+#endif
   return fn(m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p), dim, st, box, es,
-            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
             l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
@@ -1256,6 +1446,25 @@ bool ready() {
   auto u160 = mx8UpSwiglu2BMK<160, 2, 4>;
   if (cudaFuncGetAttributes(&a, u160) != cudaSuccess ||
       cudaFuncSetAttribute(u160, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_160x128) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#if LF_MX8DF2_SHORT_SM12
+  auto u96 = mx8UpSwiglu2BMK<96, 2, 4>;
+  if (cudaFuncGetAttributes(&a, u96) != cudaSuccess ||
+      cudaFuncSetAttribute(u96, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_96x128_ST2) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#endif
+#endif
+#if LF_MX8DF2_SHORT_SM12
+  auto g64s2 = mx8DiffGemm2K<64, 128, 2, 2, 2, 3, 4>;
+  auto g80k  = mx8DiffGemmK128K<80, 64, 1, 4, 2, 2, 4>;
+  if (cudaFuncGetAttributes(&a, g64s2) != cudaSuccess ||
+      cudaFuncGetAttributes(&a, g80k)  != cudaSuccess ||
+      cudaFuncSetAttribute(g64s2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_64x128_ST2) != cudaSuccess ||
+      cudaFuncSetAttribute(g80k,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_80x64_K128) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
@@ -1343,6 +1552,88 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
     }
   }
 #if LF_MX8DF2_WAVES_SM12
+#if LF_MX8DF2_SHORT_SM12
+  // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs), diffusion Out (768->768), V+G (768->1536),
+  // and Down (1536->768): general (M, N, K, sms, maxB) wave-cost selector across 0-ULP bit-exact tiles
+  // {80x64 K128 ST2 (2C), 64x96 ST3 (2C), 64x128 ST2 (3C), 96x96 ST3 (2C), 128x96 ST3 (2C), 128x128 ST3 (2C)}.
+  // When side==true on a concurrent QKVg graph fork, prefer 2-CTA tiles (96x96 / 128x96 / 128x128) so
+  // Q+K and V+G pack into complementary SM slots without oversubscription.
+  if (sms >= 170 && ((K == 768 && (N == 768 || N == 1536)) || (K == 1536 && N == 768))) {
+    auto wc2 = [&](int tiles, int w1, int w2) -> int {
+      const int slots = sms * 2, full = tiles / slots, rem = tiles - full * slots;
+      return full * w2 + (rem == 0 ? 0 : (rem <= sms ? w1 : w2));
+    };
+    auto wc3 = [&](int tiles, int w1, int w2, int w3) -> int {
+      const int slots = sms * 3, full = tiles / slots, rem = tiles - full * slots;
+      return full * w3 + (rem == 0 ? 0 : (rem <= sms ? w1 : (rem <= 2 * sms ? w2 : w3)));
+    };
+    const int t80x64  = ((M + 79) / 80) * (N / 64);
+    const int t64x96  = ((M + 63) / 64) * (N / 96);
+    const int t64x128 = ((M + 63) / 64) * (N / 128);
+    const int t96x96  = ((M + 95) / 96) * (N / 96);
+    const int t128x96 = ((M + 127) / 128) * (N / 96);
+    const int c128x128 = (K == 768) ? wc2(tiles128, 109, 163) : wc2(tiles128, 185, 282);
+    const int c96x96   = (K == 768) ? wc2(t96x96, 79, 113)    : wc2(t96x96, 134, 198);
+    const int c128x96  = (K == 768) ? wc2(t128x96, 93, 139)   : wc2(t128x96, 155, 228);
+    const int c64x96   = (K == 768) ? wc2(t64x96, 68, 105)    : wc2(t64x96, 115, 167);
+    const int c64x128  = (K == 768) ? wc3(t64x128, 71, 106, 152) : wc3(t64x128, 121, 168, 244);
+    const int c80x64   = (K == 768) ? wc2(t80x64, 61, 92)     : wc2(t80x64, 94, 139);
+    // 0: 64x128 ST2 (3C), 1: 128x128 ST3 (2C), 2: 96x96 ST3 (2C), 3: 128x96 ST3 (2C), 4: 80x64 K128 ST2 (2C), 5: 64x96 ST3 (2C)
+    int best = 1, bestC = c128x128;
+    if (c96x96 < bestC)  { bestC = c96x96;  best = 2; }
+    if (c128x96 < bestC) { bestC = c128x96; best = 3; }
+    if (!side) {
+      if (c64x128 < bestC) { bestC = c64x128; best = 0; }
+      if (c64x96 < bestC)  { bestC = c64x96;  best = 5; }
+      if (c80x64 < bestC)  { bestC = c80x64;  best = 4; }
+    }
+    if (best == 4) {
+      if (!encode2D(&tmA, x8, K, M, 128u, 80u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 128u, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      mx8DiffGemmK128K<80, 64, 1, 4, 2, 2, 4><<<(unsigned)t80x64, 128, SM_80x64_K128, stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      return true;
+    }
+    if (best == 5) {
+      if (!encode2D(&tmA, x8, K, M, 64u, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 64u, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      mx8DiffGemm2K<64, 96, 2, 2, 3, 2, 4><<<(unsigned)t64x96, 128, SM_128x128, stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      return true;
+    }
+    if (best == 0) {
+      if (!encode2D(&tmA, x8, K, M, 64u, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      mx8DiffGemm2K<64, 128, 2, 2, 2, 3, 4><<<(unsigned)t64x128, 128, SM_64x128_ST2, stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      return true;
+    }
+    if (best >= 2) {
+      const int bm = (best == 2) ? 96 : 128;
+      if (!encode2D(&tmA, x8, K, M, 64u, (uint32_t)bm, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 64u, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      const unsigned tiles96 = (unsigned)(((M + bm - 1) / bm) * (N / 96));
+      if (best == 2) {
+        mx8DiffGemm2K<96, 96, 2, 2, 3, 2, 4><<<tiles96, 128, SM_128x128, stream>>>(
+            tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      } else {
+        mx8DiffGemm2K<128, 96, 2, 2, 3, 2, 4><<<tiles96, 128, SM_128x128, stream>>>(
+            tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      }
+      return true;
+    }
+    if (!encode2D(&tmA, x8, K, M, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+        !encode2D(&tmB, w8, K, N, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+      return false;
+    mx8DiffGemm2K<128, 128, 2, 2, 3, 2, 4><<<(unsigned)tiles128, 128, SM_128x128, stream>>>(
+        tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+    return true;
+  }
+#else
   // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs), diffusion Out (768->768), V+G (768->1536),
   // and Down (1536->768): pick the lowest wave-cost tile among the already-compiled 2-CTA kernels
   // {64x128, 128x128, 96x96, 128x96} (0-ulp bit-exact, zero new kernels).
@@ -1393,6 +1684,7 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
     }
     return true;
   }
+#endif
 #elif LF_MX8DF2_DOWN96_SM12
   // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs), FFW Down (1536 -> 768):
   // when 128x128 spills into wave 2 (tiles128 > sms) while 128x96 stays strictly inside two waves
@@ -1436,9 +1728,43 @@ bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
   const unsigned tiles = (unsigned)((Mp / 128) * gridN);
   CUtensorMap tmA, tmB;
 #if LF_MX8DF2_UP160_SM12
-  // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs): when BM=160 ST=2 strictly reduces
-  // 2-CTA/SM full waves (ceil(tiles160 / (2*sms)) < ceil(tiles128 / (2*sms))), trim wave-tail cost.
+  // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs):
   const int sms = deviceSmCount();
+#if LF_MX8DF2_SHORT_SM12
+  // General (M, I, sms, maxB) wave-cost selector across 0-ULP bit-exact UpSwiglu2 tiles:
+  //   BM=128 ST=3 (2C), BM=160 ST=2 (2C), BM=96 ST=2 (3C).
+  if (sms >= 170) {
+    auto wc2 = [&](int t, int w1, int w2) -> int {
+      const int slots = sms * 2, full = t / slots, rem = t - full * slots;
+      return full * w2 + (rem == 0 ? 0 : (rem <= sms ? w1 : w2));
+    };
+    auto wc3 = [&](int t, int w1, int w2, int w3) -> int {
+      const int slots = sms * 3, full = t / slots, rem = t - full * slots;
+      return full * w3 + (rem == 0 ? 0 : (rem <= sms ? w1 : (rem <= 2 * sms ? w2 : w3)));
+    };
+    const int tiles160 = mx8upgrid::rows<2, 160>(M, Mp) * gridN;
+    const int tiles96  = mx8upgrid::rows<2, 96>(M, Mp) * gridN;
+    const int c128 = wc2((int)tiles, 110, 148);
+    const int c160 = wc2(tiles160, 117, 178);
+    const int c96  = wc3(tiles96, 85, 120, 176);
+    if (c96 < c128 && c96 < c160) {
+      if (!encode2D(&tmA, x8, K, M, 64u, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, 2 * I, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      mx8UpSwiglu2BMK<96, 2, 4><<<(unsigned)tiles96, 128, SM_96x128_ST2, stream>>>(
+          tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
+      return true;
+    }
+    if (c160 < c128) {
+      if (!encode2D(&tmA, x8, K, M, 64u, 160u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, 2 * I, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      mx8UpSwiglu2BMK<160, 2, 4><<<(unsigned)tiles160, 128, SM_160x128, stream>>>(
+          tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
+      return true;
+    }
+  }
+#else
   if (sms >= 170) {
     const int tiles160 = mx8upgrid::rows<2, 160>(M, Mp) * gridN;
     const int w2 = 2 * sms;
@@ -1452,6 +1778,7 @@ bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
     }
   }
 #endif
+#endif
   if (!encode2D(&tmA, x8, K, M, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
       !encode2D(&tmB, w8, K, 2 * I, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
     return false;
@@ -1459,6 +1786,48 @@ bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
       tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
   return true;
 }
+
+#if LF_MX8DF2_SHORT_SM12
+bool wantQkvFork(int M, int N, int K) {
+  const int sms = deviceSmCount();
+  if (sms < 170 || K != 768 || N != 1536 || M < 256) return false;
+  // Estimate exact dtf16_12 Q+K CTA count & occupancy (mirrors dtf16_12_tu.cu:325-360 wave12 rule)
+  // and mx8df2 2-CTA V+G CTA count (side=true picks among 2-CTA tiles 96x96/128x96/128x128).
+  auto wc2 = [&](int tiles, int w1, int w2) -> int {
+    const int slots = sms * 2, full = tiles / slots, rem = tiles - full * slots;
+    return full * w2 + (rem == 0 ? 0 : (rem <= sms ? w1 : w2));
+  };
+  auto wc3 = [&](int tiles, int w1, int w2, int w3) -> int {
+    const int slots = sms * 3, full = tiles / slots, rem = tiles - full * slots;
+    return full * w3 + (rem == 0 ? 0 : (rem <= sms ? w1 : (rem <= 2 * sms ? w2 : w3)));
+  };
+  const int q0 = ((M + 95) / 96) * ((N + 95) / 96);
+  const int q1 = ((M + 95) / 96) * ((N + 127) / 128);
+  const int q2 = ((M + 63) / 64) * ((N + 127) / 128);
+  const int q3 = ((M + 127) / 128) * ((N + 127) / 128);
+  if (q2 < (sms * 2) / 3) return false;
+  const int cq0 = wc3(q0, 155, 240, 340), cq1 = wc2(q1, 150, 260);
+  const int cq2 = wc3(q2, 145, 215, 335), cq3 = wc2(q3, 185, 315);
+  int tQK = q0, bestQ = cq0, qMaxB = 3;
+  if (cq1 < bestQ) { bestQ = cq1; tQK = q1; qMaxB = 2; }
+  if (cq2 < bestQ) { bestQ = cq2; tQK = q2; qMaxB = 3; }
+  if (cq3 < bestQ) { tQK = q3; qMaxB = 2; }
+
+  const int v128 = ((M + 127) / 128) * (N / 128);
+  const int v96  = ((M + 95) / 96) * (N / 96);
+  const int v128x96 = ((M + 127) / 128) * (N / 96);
+  int tVG = v128, bestV = wc2(v128, 109, 163);
+  if (const int c = wc2(v96, 79, 113); c < bestV) { bestV = c; tVG = v96; }
+  if (const int c = wc2(v128x96, 93, 139); c < bestV) { tVG = v128x96; }
+
+  // General wave-tail packing rule: fork Q+K (FP16) concurrently with V+G (MXFP8) when BOTH
+  // leave >= 20% idle SM slots in their tail wave (avoiding full-wave SM/L2 contention).
+  const int sQ = qMaxB * sms, sV = 2 * sms;
+  const int remQ = (tQK % sQ == 0) ? sQ : (tQK % sQ);
+  const int remV = (tVG % sV == 0) ? sV : (tVG % sV);
+  return remQ <= (sQ * 4) / 5 && remV <= (sV * 4) / 5;
+}
+#endif
 
 #if LF_MX8DF2_1P_SM12
 bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
