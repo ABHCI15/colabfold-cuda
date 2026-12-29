@@ -96,5 +96,45 @@ class FastccKernelsTests(unittest.TestCase):
             self.assertFalse(seen_cwds[0].exists(), "extracted cubin temp dir leaked")
 
 
+    def test_constants_only_and_empty_text_cubins_fail_closed_while_constants_still_diff(self):
+        mod = load_mod()
+        const_only = make_elf64([(".nv.constant3", 1, b"data")])
+        empty_text = make_elf64([(".text.empty", 1, b""), (".nv.constant3", 1, b"data")])
+        k_same = make_elf64([(".text.kernelA", 1, b"\x01\x02\x03\x04"), (".nv.constant3", 1, b"data1")])
+        k_diff_const = make_elf64([(".text.kernelA", 1, b"\x01\x02\x03\x04"), (".nv.constant3", 1, b"data2")])
+
+        def run_pair(elf_a, elf_b):
+            with tempfile.TemporaryDirectory() as td:
+                a, b = Path(td) / "a.bin", Path(td) / "b.bin"
+                a.write_bytes(b"a")
+                b.write_bytes(b"b")
+                payloads = iter([elf_a, elf_b])
+
+                def fake_cuobjdump(cmd, cwd=None, **kw):
+                    (Path(cwd) / "1.cubin").write_bytes(next(payloads))
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_cuobjdump), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = mod.main([str(a), str(b)])
+                return rc, out.getvalue(), err.getvalue()
+
+        rc, _, err = run_pair(const_only, const_only)
+        self.assertEqual(rc, 1)
+        self.assertIn("nonempty .text.*", err)
+
+        rc, _, err = run_pair(empty_text, empty_text)
+        self.assertEqual(rc, 1)
+        self.assertIn("nonempty .text.*", err)
+
+        rc, _, _ = run_pair(k_same, k_same)
+        self.assertEqual(rc, 0)
+
+        rc, out, _ = run_pair(k_same, k_diff_const)
+        self.assertEqual(rc, 1)
+        self.assertIn("differs: .nv.constant3", out)
+
+
 if __name__ == "__main__":
     unittest.main()

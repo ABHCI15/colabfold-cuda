@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """kernels.py <cf-a> <cf-b>: every kernel's machine code in one program against the other's (sections of the embedded cubins)."""
 import collections, hashlib, os, re, struct, subprocess, sys, tempfile
+
+EMPTY_SHA256 = hashlib.sha256(b'').hexdigest()
+
+
 def parse_cubin(b):
     off, = struct.unpack_from('<Q', b, 40)
     size, num, strx = struct.unpack_from('<HHH', b, 58)
@@ -48,8 +52,10 @@ def main(argv=None):
     print(f'kernels: cubins {fa} / {fb}, sections {sum(a.values())} / {sum(b.values())}, only in the first {sum(x.values())}, only in the second {sum(y.values())}')
     for k in sorted(set(n for n, _ in x) | set(n for n, _ in y))[:12]:
         print('  differs:', k[:160])
-    if fa == 0 or fb == 0 or not a or not b:
-        print('  error: no kernel sections compared', file=sys.stderr)
+    has_text_a = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, h in a)
+    has_text_b = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, h in b)
+    if fa == 0 or fb == 0 or not has_text_a or not has_text_b:
+        print('  error: no nonempty .text.* kernel sections compared', file=sys.stderr)
         return 1
     return 1 if x or y else 0
 
