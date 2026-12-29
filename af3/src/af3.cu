@@ -1242,7 +1242,7 @@ static int foldMain(int argc, char** argv) {
   FrameStreamer frames;
   // 🔴 A SEED GROUP WHOSE ATTENTION OVERFLOWED IS RUN AGAIN (Hopper). flash90's P V in half accumulators (fl90::PV_HACC) can
   // overflow on a row no bound of ours excludes, and what it then writes may be finite and wrong, so nothing downstream can
-  // tell: the kernels raise a device flag instead, read here after a batch's host work (fl90::pvOverflowed). Raised, nothing of
+  // tell: the kernels raise a device flag instead, read here after the trunk and after a batch's host work (fl90::pvOverflowed). Raised, nothing of
   // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
@@ -1509,6 +1509,25 @@ static int foldMain(int argc, char** argv) {
     if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
     }
+    auto retryGroup = [&]() {
+      if (!fl90::pvOverflowed()) return false;
+      if (mg::WORLD > 1) { fprintf(stderr, "attention accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
+      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
+              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
+      fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
+      return true;
+    };
+    if (retryGroup()) {
+      trunkMs += ms(f0, clock());
+      if (frameTapGuard.active) { frameTapGuard.active = false; TAP().shrink(); }
+      pvRedo = true;
+      --gi;
+      releaseConcatCopies();
+      releaseScratch();
+      CHIRALITY = Chirality{};
+      continue;
+    }
     // 🔴 THE PAIR STAYS bf16 PAST THE TRUNK on a card short of room, where every reader after it takes bf16 rows
     // (the distogram's contacts, the streamed diffusion preparation, the confidence head): the f32 pair it was widened
     // into was the fold's largest tensor past the trunk - 18.4 GB at 6,000 tokens, 51 at 10,000 - and the widening
@@ -1613,8 +1632,30 @@ static int foldMain(int argc, char** argv) {
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
-    std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
-    auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
+    struct PendingNpy { std::string part, finalPath; };
+    std::vector<PendingNpy> pending;      // (written to <name>.part and committed only once this group finishes without overflow and wins)
+    bool pendingHandled = false;
+    struct PendingNpyGuard {
+      std::vector<PendingNpy>& files;
+      bool& handled;
+      ~PendingNpyGuard() noexcept {
+        if (!handled) for (const auto& p : files) unlink(p.part.c_str());
+      }
+    } pendingGuard{ pending, pendingHandled };
+    auto npyPath = [&](const std::string& name) {
+      std::string part = name + ".part";
+      pending.push_back({ part, name });
+      return part;
+    };
+    auto commitPendingNpy = [&](bool keep) {
+      pendingHandled = true;
+      for (const auto& p : pending) {
+        if (!keep) unlink(p.part.c_str());
+        else if (rename(p.part.c_str(), p.finalPath.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
+          lfFailJob("Error: cannot write " + p.finalPath + ": " + strerror(errno));
+        }
+      }
+    };
     if ((!noConfidence || !gi) && (saveEmbeddings || saveDistogram) && outStem(out) != "/dev/null") {
       const std::string base = outStem(out);
       size_t n = t.n;
@@ -1642,6 +1683,7 @@ static int foldMain(int argc, char** argv) {
     }
     // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
     if (embeddingsOnly) {
+      commitPendingNpy(true);
       if (profiling) trace.stop(40);
       releaseScratch();
       return 0;
@@ -2026,14 +2068,6 @@ static int foldMain(int argc, char** argv) {
       }
       xk = std::move(xr);
     };
-    auto retryGroup = [&]() {
-      if (!fl90::pvOverflowed()) return false;
-      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
-      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
-              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
-      fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
-      return true;
-    };
     if (noConfidence) {
       if (retryGroup()) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.
@@ -2325,12 +2359,7 @@ static int foldMain(int argc, char** argv) {
       if (contactText.valid()) contactText.wait();
       bestContact = std::move(contact);
     }
-    for (auto& name : pending) {
-      if (pvOverflow || bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
-      else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
-        lfFailJob("Error: cannot write " + name + ": " + strerror(errno));
-      }
-    }
+    commitPendingNpy(!pvOverflow && (noConfidence ? gi == 0 : bestHere));
     trunkMs += ms(f0, f1);
     if (frameTapGuard.active) { frameTapGuard.active = false; TAP().shrink(); }   // (a failed write belongs to this job)
     if (lastGroup && !pvOverflow && !framesDir.empty()) {
