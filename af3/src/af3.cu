@@ -642,7 +642,7 @@ static int foldMain(int argc, char** argv) {
     startedAfresh = true;
   };
   auto runInput = [&](size_t which) -> int {
-    LEVER_FLOOR = 0;      // (the confidence head of the input before this one leaves its own: KITE)
+    LEVER_FLOOR = 0; DEEP_MSA_FLOOR = 0;      // (the confidence head or deep MSA of the input before this one leaves its own: KITE)
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
@@ -1043,7 +1043,11 @@ static int foldMain(int argc, char** argv) {
                            ((embeddingsOnly && !pairFp32 && fast && pair16Eligible(pairProbe)) ||
                             (!saveEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
   if (mg::WORLD == 1 && !foldFits(tokens, pairCh, pairKeeps16)) return 1;
-  if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
+  // Keep foldFits() ahead of deepMsaFits() so token-count refusals take precedence; under keep16==false
+  // pre-clamp pairKeeps16 is conservatively stricter and TRUNK_PAIR16 re-evaluates after clamping.
+  const int deepLastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
+  const bool deepPair16 = fast && !pairFp32 && pair16Eligible(pairProbe);
+  if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null" || inputs.size() != 1 ||
                   !M.flag("trunk.dialect.chaiTokenEmbedding") || M.has("batch.esmEmbeddings") || !M.len("esm.chainLengths"))) {
