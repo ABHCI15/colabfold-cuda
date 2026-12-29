@@ -1,3 +1,6 @@
+#ifndef LF_TRI8_WIDE_SM89
+#define LF_TRI8_WIDE_SM89 0
+#endif
 // The triangle's input kernel on an Ampere card's INT8 tensor cores: triIn256K's work at 256 channels (LN, the projection
 // and its gate, the gating linear; a and b masked into their padded channel-major planes, t2 the gating linear's raw rows)
 // with the LayerNormed rows s8 at a scale a row and the weight tiles s8 at a scale an output column, as transi8.cuh's.
@@ -43,8 +46,17 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   auto pairOf = [&](unsigned q) -> size_t {
     if (q >= pp) return SIZE_MAX;
     unsigned iq = q / Jr, i = rm.i0 + iq, j = rm.j0 + (q - iq * Jr);
+#if LF_TRI8_WIDE_SM89
+    if (rm.T) { unsigned x = i; i = j; j = x; }
+#endif
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
   };
+#if LF_TRI8_WIDE_SM89
+  auto t2Row = [&](unsigned q) -> size_t {
+    if (!rm.T) return q;
+    unsigned iq = q / Jr; return (size_t)(q - iq * Jr) * (pp / Jr) + iq;
+  };
+#endif
   constexpr int abSteps = ONE ? C / NC : C / CH;
   TA* const one = a ? a : b;
   const int steps = t2 ? abSteps + C / NC / 2 : (LIVE ? (ONE ? (K >> 4) : (K >> 3)) : abSteps);   // (no t2: the gating linear's steps are not run)
@@ -164,7 +176,11 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         for (int i = 0; i < 2; ++i) {
           int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
           unsigned qa = row0 + (warp * MT + mt) * 16 + r;
+#if LF_TRI8_WIDE_SM89
+          if (qa < pp) *reinterpret_cast<uint4*>(t2 + t2Row(qa) * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+#else
           if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+#endif
         }
         __syncwarp();
       }
@@ -189,11 +205,31 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         if (row < cs) {
           size_t at = (size_t)(j * CH + ch) * cs + row;
           if constexpr (ONE) {
+#if LF_TRI8_WIDE_SM89
+            if constexpr (sizeof(TA) == 1) {
+              *reinterpret_cast<uint2*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint2*>(Ta + ch * LDT + r8);
+              *reinterpret_cast<uint2*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint2*>(Tb + ch * LDT + r8);
+            } else {
+              *reinterpret_cast<uint4*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+              *reinterpret_cast<uint4*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            }
+#else
             *reinterpret_cast<uint4*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
             *reinterpret_cast<uint4*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+#endif
           } else {
+#if LF_TRI8_WIDE_SM89
+            if constexpr (sizeof(TA) == 1) {
+              if (a) *reinterpret_cast<uint2*>(a + at) = *reinterpret_cast<const uint2*>(Ta + ch * LDT + r8);
+              if (b) *reinterpret_cast<uint2*>(b + at) = *reinterpret_cast<const uint2*>(Tb + ch * LDT + r8);
+            } else {
+              if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+              if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            }
+#else
             if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
             if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+#endif
           }
         }
       }

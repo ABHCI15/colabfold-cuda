@@ -2399,7 +2399,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inMx12 = false;
 #endif
-#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#ifndef LF_TRIWA_OUT_ONLY_SM89
+#define LF_TRIWA_OUT_ONLY_SM89 0
+#endif
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU) && !LF_TRIWA_OUT_ONLY_SM89
           const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
             triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
@@ -2419,7 +2422,27 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
-          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+#if LF_TRI8_WIDE_SM89
+          bool inTri8Sm89 = false;
+          if constexpr (CC == 256 || CC == 320 || CC == 448) {
+            if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && C == CC && ccOf() == 89 && PAIR16 && t2 && !outG8 && !rm.J &&
+                proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD &&
+                (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
+              const half* wt8 = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+              RectMap rm8 = rm; if (K < C) rm8.ab1 = K / 8;
+              const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt8, d); });
+              tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm8, nullptr, K);
+              inTri8Sm89 = true;
+            }
+          }
+#else
+          constexpr bool inTri8Sm89 = false;
+#endif
+          if (
+#if LF_TRI8_WIDE_SM89
+              !inTri8Sm89 &&
+#endif
+              !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
