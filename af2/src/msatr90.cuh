@@ -23,6 +23,9 @@
 #ifndef LF_AF2_MSATR_PIPE
 #define LF_AF2_MSATR_PIPE 1
 #endif
+#ifndef LF_AF2_EXACT_HALVELAST
+#define LF_AF2_EXACT_HALVELAST 0
+#endif
 
 namespace msatr90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -52,6 +55,9 @@ struct Params {
   __nv_bfloat16* msa;        // [rows][C], the residual, updated in place
   const float* b1; const float* b2;
   long long rows; int tiles;
+#if LF_AF2_EXACT_HALVELAST
+  int half0;
+#endif
 };
 
 #if LF_MSATR90_DEV
@@ -224,7 +230,14 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
         tma3(sWu + s * SLOT, &p.tm_w2, wFull + s, BH * hc, 0);
       };
       for (int t = 0; t < nIter; ++t) {
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+            : tile * BM;
+#else
         const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * BM;
+#endif
         if (t > 0) barWait(xEmpty, (t - 1) & 1);          // both consumers' last up-projection of the tile before retired
         barExpect(xFull, X_BYTES);
 #pragma unroll
@@ -239,7 +252,14 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
       }
 #else
       for (int t = 0; t < nIter; ++t) {
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+            : tile * BM;
+#else
         const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * BM;
+#endif
         if (t > 0) barWait(xEmpty, (t - 1) & 1);          // both consumers' last up-projection of the tile before retired
         barExpect(xFull, X_BYTES);
 #pragma unroll
@@ -303,8 +323,18 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
     wgCommit();
     slotOut = s;
   };
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && nIter > 0 && ((int)blockIdx.x + (nIter - 1) * (int)gridDim.x) >= p.half0;
+  const int mine = nIter - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+    const long long row0 = (p.half0 && tile >= p.half0)
+        ? (long long)(p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+        : (long long)tile * BM;
+#else
   for (int t = 0; t < nIter; ++t) {
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * BM;
+#endif
     float out[128], a0[32], a1[32];
     uint32_t hf0[4][4], hf1[4][4];
 #pragma unroll
@@ -404,11 +434,32 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
       if (pass < 3) asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
   }
+#if LF_AF2_EXACT_HALVELAST
+  if (idle) {
+#pragma unroll 1
+    for (int k = 0; k < 2 * NHC; ++k, ++w) {
+      const int s = w % NSLOT;
+      barWait(wFull + s, (w / NSLOT) & 1);
+      __syncwarp();
+      if (lane == 0) barArrive(wEmpty + s);
+    }
+  }
+#endif
 #else
   float* stg = sStg + (cw * 4 + wiw) * (STG_WARP / 4);
   uint32_t w = 0;
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && nIter > 0 && ((int)blockIdx.x + (nIter - 1) * (int)gridDim.x) >= p.half0;
+  const int mine = nIter - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+    const long long row0 = (p.half0 && tile >= p.half0)
+        ? (long long)(p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+        : (long long)tile * BM;
+#else
   for (int t = 0; t < nIter; ++t) {
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * BM;
+#endif
     float out[128], a[32];
 #pragma unroll
     for (int e = 0; e < 128; ++e) out[e] = 0.f;            // (every accumulator defined before the pipeline, never inside it: ptxas
@@ -487,6 +538,17 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
       __syncwarp();
     }
   }
+#if LF_AF2_EXACT_HALVELAST
+  if (idle) {
+#pragma unroll 1
+    for (int k = 0; k < 2 * NHC; ++k, ++w) {
+      const int s = w % NSLOT;
+      barWait(wFull + s, (w / NSLOT) & 1);
+      __syncwarp();
+      if (lane == 0) barArrive(wEmpty + s);
+    }
+  }
+#endif
 #endif
 #else
   if (threadIdx.x == 0) __trap();
@@ -511,8 +573,24 @@ inline bool run(__nv_bfloat16* msa, const __nv_bfloat16* xn, size_t rows, const 
                        { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, xn, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 128, 1 },
                       CU_TENSOR_MAP_SWIZZLE_128B);
-  p.msa = msa; p.b1 = b1; p.b2 = b2; p.rows = (long long)rows; p.tiles = (int)((rows + BM - 1) / BM);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  p.msa = msa; p.b1 = b1; p.b2 = b2; p.rows = (long long)rows;
+#if LF_AF2_EXACT_HALVELAST
+  {
+    const int orig = (int)((rows + BM - 1) / BM);
+    const int full = (sms > 0) ? (orig / sms) * sms : 0;
+    const int rest = orig - full;
+    if (full > 0 && rest > 0 && 2 * rest <= sms) {
+      p.half0 = full;
+      p.tiles = full + 2 * rest;
+    } else {
+      p.half0 = 0;
+      p.tiles = orig;
+    }
+  }
+#else
+  p.tiles = (int)((rows + BM - 1) / BM);
+#endif
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(msaTrans90K, (size_t)SMEM, "msatr90::msaTrans90K"); attr = true; }
   msaTrans90K<<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);

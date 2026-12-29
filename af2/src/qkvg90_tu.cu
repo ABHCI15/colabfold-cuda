@@ -12,6 +12,9 @@
 #ifndef LF_AF2_QKVG90_DIRECT
 #define LF_AF2_QKVG90_DIRECT 1
 #endif
+#ifndef LF_AF2_EXACT_HALVELAST
+#define LF_AF2_EXACT_HALVELAST 0
+#endif
 
 namespace qkvg90 {
 #if LF_AF2_QKVG90
@@ -42,6 +45,9 @@ struct Params {
   const half* bias;
   half* y;
   int rows, tiles, ctasPerGrp;
+#if LF_AF2_EXACT_HALVELAST
+  int half0;
+#endif
   float alpha;
 };
 
@@ -225,7 +231,14 @@ __global__ void __launch_bounds__(384, 1) qkvg90WResK(const __grid_constant__ Pa
         // Full and empty start in phase 0. The first two stages need no
         // empty wait; reuse waits for the preceding epoch's two arrivals.
         if (i >= 2) barWait(empty + slot, (epoch - 1) & 1);
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = cta + (i / L::STAGES) * p.ctasPerGrp;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+            : tile * BM;
+#else
         const int row0 = (cta + (i / L::STAGES) * p.ctasPerGrp) * BM;
+#endif
         const int k0 = (i % L::STAGES) * 2 * L::SLAB_K;
         barExpect(full + slot, X_SLOT);
 #pragma unroll
@@ -241,13 +254,28 @@ __global__ void __launch_bounds__(384, 1) qkvg90WResK(const __grid_constant__ Pa
   const int cw = wg - 1, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const uint64_t dw = desc(su(smem));
   barWait(wReady, 0);
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && iters > 0 && (cta + (iters - 1) * p.ctasPerGrp) >= p.half0;
+  const int mine = iters - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+#else
   for (int t = 0; t < iters; ++t) {
+#endif
     float acc[128];
     consume<FP8, 0>(acc, su(smem + L::O_X), dw, full, empty,
                    FP8 ? t & 1 : 0, FP8 ? (t >> 1) & 1 : t & 1, cw, tid);
-    if constexpr (!FP8)
+    if constexpr (!FP8) {
       consume<false, 1>(acc, su(smem + L::O_X), dw, full, empty, 1, t & 1, cw, tid);
+    }
+#if LF_AF2_EXACT_HALVELAST
+    const int tile = cta + t * p.ctasPerGrp;
+    const int row0 = (p.half0 && tile >= p.half0)
+        ? (p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+        : tile * BM;
+    const int rowBase = row0 + cw * 64 + warp * 16 + g;
+#else
     const int rowBase = (cta + t * p.ctasPerGrp) * BM + cw * 64 + warp * 16 + g;
+#endif
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const int row = rowBase + side * 8;
@@ -365,8 +393,26 @@ bool run(const void* x, const void* wk, const half* bias, half* y,
   Params p{};
   // TMA zero-fills out-of-bounds input rows; stores independently check row < M.
   if (!makeMap<false>(&p.mx, x, rows, fp8, s) || !makeMap<true>(&p.mw, wk, N, fp8, s)) return false;
-  p.bias = bias; p.y = y; p.rows = (int)rows; p.tiles = (int)((rows + BM - 1) / BM); p.alpha = alpha;
+  p.bias = bias; p.y = y; p.rows = (int)rows; p.alpha = alpha;
+#if LF_AF2_EXACT_HALVELAST
+  {
+    const int orig = (int)((rows + BM - 1) / BM);
+    const int cap = s.sms / 4;
+    const int full = (cap > 0) ? (orig / cap) * cap : 0;
+    const int rest = orig - full;
+    if (full > 0 && rest > 0 && 2 * rest <= cap) {
+      p.half0 = full;
+      p.tiles = full + 2 * rest;
+    } else {
+      p.half0 = 0;
+      p.tiles = orig;
+    }
+    p.ctasPerGrp = std::min(p.tiles, cap);
+  }
+#else
+  p.tiles = (int)((rows + BM - 1) / BM);
   p.ctasPerGrp = std::min(p.tiles, s.sms / 4);
+#endif
   const unsigned grid = 4 * p.ctasPerGrp;
   if (fp8) qkvg90WResK<true><<<grid, NTHR, Layout<true>::SMEM, stream>>>(p);
   else qkvg90WResK<false><<<grid, NTHR, Layout<false>::SMEM, stream>>>(p);

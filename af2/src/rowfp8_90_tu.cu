@@ -178,7 +178,14 @@ __global__ void __launch_bounds__(LayQkvg::NTHR, 1) rowQkvgE8F32K(const __grid_c
       for (int t = 0; t < iters; ++t) {
         const int slot = t & 1, epoch = t >> 1;
         if (t >= 2) barWait(empty + slot, (epoch - 1) & 1);
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = cta + t * p.ctasPerGrp;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * L::BM + ((tile - p.half0) & 1) * 64
+            : tile * L::BM;
+#else
         const int row0 = (cta + t * p.ctasPerGrp) * L::BM;
+#endif
         barExpect(full + slot, L::X_SLOT);
         tma3(sXu + slot * L::X_SLOT,         &p.mx, full + slot, 0,   row0);
         tma3(sXu + slot * L::X_SLOT + 16384, &p.mx, full + slot, 128, row0);
@@ -197,7 +204,13 @@ __global__ void __launch_bounds__(LayQkvg::NTHR, 1) rowQkvgE8F32K(const __grid_c
   const size_t dstOff = (colGrp == 0) ? 0u : (colGrp == 1) ? 512u : (colGrp == 2) ? 1024u : 1536u;
 
   barWait(wReady, 0);
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && iters > 0 && (cta + (iters - 1) * p.ctasPerGrp) >= p.half0;
+  const int mine = iters - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+#else
   for (int t = 0; t < iters; ++t) {
+#endif
     const int slot = t & 1, ph = (t >> 1) & 1;
     float acc[128];
     barWait(full + slot, ph);
@@ -210,7 +223,15 @@ __global__ void __launch_bounds__(LayQkvg::NTHR, 1) rowQkvgE8F32K(const __grid_c
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(cw + 1) : "memory");
     if ((tid & 127) == 0) barArrive(empty + slot);
 
+#if LF_AF2_EXACT_HALVELAST
+    const int tile = cta + t * p.ctasPerGrp;
+    const long long row0 = (p.half0 && tile >= p.half0)
+        ? (long long)(p.half0 + ((tile - p.half0) >> 1)) * L::BM + ((tile - p.half0) & 1) * 64
+        : (long long)tile * L::BM;
+    const long long rowBase = row0 + cw * 64 + wiw * 16;
+#else
     const long long rowBase = (long long)(cta + t * p.ctasPerGrp) * L::BM + cw * 64 + wiw * 16;
+#endif
     if (colGrp == 2) {
       // V16: 16-bit half [16 rows x 256 cols] in 2 passes of 8 rows, 512B coalesced STG.E.128!
       const int c16 = lane * 16;
@@ -318,7 +339,14 @@ __global__ void __launch_bounds__(LayOutLn::NTHR, 1) outLn90E8F32K(const __grid_
       for (int t = 0; t < nIter; ++t) {
         const int slot = t & 1, epoch = t >> 1;
         if (t >= 2) barWait(oEmpty + slot, (epoch - 1) & 1);
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * L::BM + ((tile - p.half0) & 1) * 64
+            : tile * L::BM;
+#else
         const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * L::BM;
+#endif
         barExpect(oFull + slot, L::O_SLOT);
         tma3(sOu + slot * L::O_SLOT,         &p.tm_o, oFull + slot, 0,   row0);
         tma3(sOu + slot * L::O_SLOT + 16384, &p.tm_o, oFull + slot, 128, row0);
@@ -343,9 +371,21 @@ __global__ void __launch_bounds__(LayOutLn::NTHR, 1) outLn90E8F32K(const __grid_
   *reinterpret_cast<float4*>(of + 4) = __ldg(reinterpret_cast<const float4*>(p.lnO + c0 + 4));
 
   barWait(wRes, 0);
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && nIter > 0 && ((int)blockIdx.x + (nIter - 1) * (int)gridDim.x) >= p.half0;
+  const int mine = nIter - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+    const int slot = t & 1, ph = (t >> 1) & 1;
+    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+    const long long row0 = (p.half0 && tile >= p.half0)
+        ? (long long)(p.half0 + ((tile - p.half0) >> 1)) * L::BM + ((tile - p.half0) & 1) * 64
+        : (long long)tile * L::BM;
+    const long long rowBase = row0 + 64 * cw + 16 * wiw;
+#else
   for (int t = 0; t < nIter; ++t) {
     const int slot = t & 1, ph = (t >> 1) & 1;
     const long long rowBase = ((long long)blockIdx.x + (long long)t * gridDim.x) * L::BM + 64 * cw + 16 * wiw;
+#endif
     float out[128];
     barWait(oFull + slot, ph);
     const uint64_t doa = desc128(sOu + slot * L::O_SLOT + (uint32_t)(cw * 8192));
