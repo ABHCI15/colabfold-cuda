@@ -43,6 +43,7 @@
 #endif
 #if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDOUT80_STANDALONE)
 #include "tc5gridout.h"
+#include "tc5optional.cuh"
 #endif
 
 #ifndef LF_GRIDOUT80_I8
@@ -951,12 +952,12 @@ inline bool runTypedWidth(const std::string& pre, const void* O, const float* ou
 }
 #endif  // LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
 
-#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDOUT80_STANDALONE)
 inline bool wideMap(CUtensorMap& map, bool isHalf, const void* ptr, unsigned C, unsigned rows, unsigned tile) {
   const cuuint64_t shape[] = {C, rows}, pitch[] = {2u * C};
   const cuuint32_t box[] = {64, tile}, step[] = {1, 1};
   const auto type = isHalf ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
-  return tc5a::encoder()(&map, type, 2, const_cast<void*>(ptr), shape, pitch, box, step,
+  return tc5opt::encoder()(&map, type, 2, const_cast<void*>(ptr), shape, pitch, box, step,
                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
                          CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -973,11 +974,12 @@ inline const WideWeight* wideWeight(const std::string& pre, int C) {
   static LF_TLS std::map<std::string, WideWeight> cache;
   static LF_TLS bool hooked = false;
   int dev;
-  CK(cudaGetDevice(&dev));
+  if (cudaPeekAtLastError() != cudaSuccess || !tc5opt::probe(cudaGetDevice(&dev))) return nullptr;
   auto it = cache.find(pre);
   if (it != cache.end() && it->second.device == dev && it->second.width == C) return &it->second;
   cudaStreamCaptureStatus status;
-  if (cudaStreamIsCapturing(STREAM, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) return nullptr;
+  if (!tc5opt::probe(cudaStreamIsCapturing(STREAM, &status)) ||
+      status != cudaStreamCaptureStatusNone || !tc5opt::encoder()) return nullptr;
   const std::string name = pre + ".outputProjection";
   if (hasW(pre + ".outputProjectionTransposed") || !hasW(name) || lenW(name) != (size_t)C * C) return nullptr;
   const int clusters = tc5gridout::configure(C, O_IS_HALF);
@@ -1016,7 +1018,7 @@ inline bool wideRun(int layout, const std::string& pre, const void* O, const flo
   p.rows = (unsigned)chunkRows;
   p.count = (unsigned)prs;
   p.layout = layout;
-  CK(tc5gridout::launch(p, C, O_IS_HALF, w->clusters, STREAM));
+  tc5opt::check(tc5gridout::launch(p, C, O_IS_HALF, w->clusters, STREAM), "tc5gridout launch");
   return true;
 }
 #endif
@@ -1024,7 +1026,7 @@ inline bool wideRun(int layout, const std::string& pre, const void* O, const flo
 template <int LAYOUT, bool O_IS_HALF>
 inline bool tryRun(const std::string& pre, const void* O, const float* outBias, float* pairRaw,
                    int Wd, int C, int n, size_t r0, size_t chunkRows, size_t prs) {
-#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDOUT80_STANDALONE)
   static_assert(LAYOUT_CONTIG == 0 && LAYOUT_TR_CHUNK == 1 && LAYOUT_TR_SCATTER == 2);
   static_assert(LAYOUT >= LAYOUT_CONTIG && LAYOUT <= LAYOUT_TR_SCATTER);
   if (ccOf() == 100)

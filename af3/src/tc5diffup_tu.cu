@@ -197,15 +197,10 @@ upK(const __grid_constant__ CUtensorMap x, const __grid_constant__ CUtensorMap w
 bool configure() {
   int device = 0, clusters = 0;
   cudaFuncAttributes up{}, packAttr{};
-  // Preflight the entry point before using tc5a::encoder(), whose lookup is fatal on failure.
-  void* fn = nullptr;
-  cudaDriverEntryPointQueryResult query{};
   const bool ok = cudaGetDevice(&device) == cudaSuccess &&
       cudaDeviceGetAttribute(&clusters, cudaDevAttrClusterLaunch, device) == cudaSuccess && clusters &&
       cudaFuncGetAttributes(&up, upK) == cudaSuccess && up.binaryVersion == 100 && up.maxThreadsPerBlock == Threads &&
       cudaFuncGetAttributes(&packAttr, packK) == cudaSuccess && packAttr.maxThreadsPerBlock == 256 &&
-      cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &query) == cudaSuccess &&
-      query == cudaDriverEntryPointSuccess && fn &&
       cudaFuncSetAttribute(upK, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes) == cudaSuccess;
   if (!ok) (void)cudaGetLastError();
   return ok;

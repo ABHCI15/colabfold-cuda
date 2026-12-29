@@ -11,6 +11,9 @@
 #include <climits>
 #include <cstdint>
 #include <map>
+#if defined(LF_AF3_MAIN_TU)
+#include "tc5optional.cuh"
+#endif
 
 namespace tc5diffup {
 constexpr int K = 768, Hidden = 1536, Pairs = 128, Groups = Hidden / Pairs;
@@ -33,13 +36,14 @@ inline bool encode(CUtensorMap& map, const half* p, int width, int height) {
   const cuuint64_t dims[] = {(cuuint64_t)width, (cuuint64_t)height, 1};
   const cuuint64_t strides[] = {dims[0] * 2, dims[0] * dims[1] * 2};
   const cuuint32_t box[] = {TileK, 128, 1}, step[] = {1, 1, 1};
-  return tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(p),
+  return tc5opt::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(p),
                          dims, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
                          CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE,
                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
 inline bool run(const half* x, const half* w, half* y, int rows, int C, int I) {
+  if (cudaPeekAtLastError() != cudaSuccess || ptc::f16WeightDropBits(3) != 0) return false;
   if (!DIFF_HALF || proc().f32 || C != K || I != Hidden || rows < 512 || rows > INT_MAX - 255 ||
       !x || !w || !y || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)y) & 15u)) return false;
   // Twelve clusters per 256 rows. Require at least one wave of useful rows, excluding tail padding.
@@ -49,7 +53,7 @@ inline bool run(const half* x, const half* w, half* y, int rows, int C, int I) {
   auto it = cache.find(w);
   if (it == cache.end() && (capturingNow() || !validW1(w, (size_t)C * 2 * (size_t)I))) return false;
   // A warm entry implies attributes and the thread's encoder have already been initialized.
-  static LF_TLS const bool ready = configure();
+  static LF_TLS const bool ready = tc5opt::encoder() && configure();
   if (!ready) return false;
   CUtensorMap mx{}, my{};
   if (!encode(mx, x, K, rows) || !encode(my, y, Hidden, rows)) return false;
@@ -73,11 +77,15 @@ inline bool run(const half* x, const half* w, half* y, int rows, int C, int I) {
       CK(cudaFreeAsync(entry.data, STREAM));
       return false;
     }
-    CK(pack(w, entry.data, STREAM));
+    const auto packed = pack(w, entry.data, STREAM);
+    if (packed != cudaSuccess) {
+      (void)cudaFreeAsync(entry.data, STREAM);
+      tc5opt::check(packed, "tc5diffup pack");
+    }
     pdlMarkPack();
     it = cache.emplace(w, entry).first;
   }
-  CK(launch(mx, it->second.map, my, rows, STREAM));
+  tc5opt::check(launch(mx, it->second.map, my, rows, STREAM), "tc5diffup launch");
   return true;
 }
 #endif

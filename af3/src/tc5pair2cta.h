@@ -15,6 +15,9 @@
 #include <array>
 #include <map>
 #include <tuple>
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+#include "tc5optional.cuh"
+#endif
 
 namespace tc5pair2cta {
 enum Op { Transition = 1, Triangle = 2, Grid = 4 };
@@ -43,7 +46,7 @@ inline bool encode(CUtensorMap& m, const void* p, CUtensorMapDataType type,
   if (!aligned(p)) return false;
   const cuuint32_t box[3] = {product ? 128u : 64u, product ? 1u : 128u, product ? 128u : 1u};
   const cuuint32_t step[3] = {1, 1, 1};
-  auto enc = tc5a::encoder();
+  auto enc = tc5opt::encoder();
   return enc && enc(&m, type, 3, const_cast<void*>(p), dims.data(), strides.data(), box, step,
                     CU_TENSOR_MAP_INTERLEAVE_NONE, product ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_128B,
                     CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
@@ -59,20 +62,22 @@ inline const Plan* prepare(Op op, const void* a, const void* w, const void* aux,
                            int n, int first, int head, int rows, bool tr, int drop, size_t tiles, Build build) {
   cudaStreamCaptureStatus cap;
   int dev;
-  if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+  if (cudaPeekAtLastError() != cudaSuccess || !tc5opt::probe(cudaStreamIsCapturing(STREAM, &cap)) ||
+      !tc5opt::probe(cudaGetDevice(&dev))) return nullptr;
   static LF_TLS std::map<Key, Plan> plans;
   const Key key{dev, STREAM, op, a, w, aux, pair, n, first, head, rows, tr, drop};
   auto it = plans.find(key);
   if (cap == cudaStreamCaptureStatusInvalidated) return nullptr;
   if (it != plans.end()) return &it->second;
-  if (cap != cudaStreamCaptureStatusNone) return nullptr;
+  // Once this operation is configured the remaining descriptor work is on
+  // the host. Scratch addresses and row windows can change during capture.
   static LF_TLS int preparedDevice = -1, sms = 0;
   if (preparedDevice != dev) {
-    const int available = configure(op, dev);
-    if (available < 2) return nullptr;
+    if (cap != cudaStreamCaptureStatusNone || !tc5opt::encoder()) return nullptr;
+    sms = configure(op, dev);
     preparedDevice = dev;
-    sms = available;
   }
+  if (sms < 2) return nullptr;
   Plan plan{};
   plan.blocks = 2u * (unsigned)std::min<size_t>((tiles + 1) / 2, sms / 2);
   if (!plan.blocks || !build(plan.maps)) return nullptr;
@@ -81,6 +86,9 @@ inline const Plan* prepare(Op op, const void* a, const void* w, const void* aux,
     FORGET_HOOKS.push_back([] { plans.clear(); });
     hooked = true;
   }
+  // Submitted kernel arguments are copied by value, including graph nodes.
+  // Keep bounded host storage even when serving many distinct lengths.
+  if (plans.size() >= 1024) plans.clear();
   return &plans.emplace(key, plan).first->second;
 }
 #endif

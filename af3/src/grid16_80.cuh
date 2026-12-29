@@ -69,6 +69,7 @@
 #endif
 #if LF_TC5_GRID_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDIN16_80_STANDALONE)
 #define LF_GRIDIN16_TC5 1
+#include "tc5optional.cuh"
 #else
 #define LF_GRIDIN16_TC5 0
 #endif
@@ -909,10 +910,10 @@ inline bool cardCanLaunchC(int C) {
     if (C != 256 && C != 320 && C != 384) return false;
     if (capturingNow()) return false;  // load/warm only, never probe in prepareGrid16
     int device;
-    CK(cudaGetDevice(&device));
+    if (cudaPeekAtLastError() != cudaSuccess || !tc5opt::probe(cudaGetDevice(&device))) return false;
     static LF_TLS std::map<std::pair<int, int>, bool> checked;
     auto [it, fresh] = checked.emplace(std::make_pair(device, C), false);
-    if (fresh) it->second = tc5gridwide::probe(C);
+    if (fresh) it->second = tc5opt::encoder() && tc5gridwide::probe(C);
     return it->second;
   }
 #endif
@@ -971,7 +972,7 @@ inline bool makeWideMap(CUtensorMap& map, half* w, int C, int cols, int boxCols)
   if ((uintptr_t)w & 15u) return false;
   const cuuint64_t dims[] = {(cuuint64_t)C, (cuuint64_t)cols}, strides[] = {(cuuint64_t)C * 2};
   const cuuint32_t box[] = {64u, (cuuint32_t)boxCols}, step[] = {1u, 1u};
-  return tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, w, dims, strides, box, step,
+  return tc5opt::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, w, dims, strides, box, step,
                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
                          CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -1126,7 +1127,7 @@ inline void prepareModel() {
     byteOff += gridPackedBytes(s.C, s.Wd);
 #if LF_GRIDIN16_TC5
     if (wide) {
-      CK(tc5gridwide::pack(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, d, s.C, STREAM));
+      tc5opt::check(tc5gridwide::pack(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, d, s.C, STREAM), "tc5gridwide pack");
       *s.slot = d;
       continue;
     }

@@ -660,15 +660,22 @@ __global__ void coldChunksK(const half* w, half* d, bool up) {
 }
 inline half* coldChunks(const half* w, bool up) {
   CaptureRelaxed scope;
-  cudaStream_t side;
-  CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  struct Pending {
+    cudaStream_t side = nullptr;
+    half* data = nullptr;
+    ~Pending() {
+      if (side) (void)cudaStreamDestroy(side);
+      if (data) (void)lfFree(data);
+    }
+  } pending;
+  tc5opt::check(cudaStreamCreateWithFlags(&pending.side, cudaStreamNonBlocking), "tc5pair chunk stream");
   const int elements = NCH * C * (up ? C : HC);
-  half* d;
-  CK(keptMalloc(&d, elements * sizeof(half)));
-  coldChunksK<<<elements / 256, 256, 0, side>>>(w, d, up);
-  CK(cudaGetLastError());
-  CK(cudaStreamSynchronize(side));
-  CK(cudaStreamDestroy(side));
+  tc5opt::check(keptMalloc(&pending.data, elements * sizeof(half)), "tc5pair chunk allocation");
+  coldChunksK<<<elements / 256, 256, 0, pending.side>>>(w, pending.data, up);
+  tc5opt::check(cudaGetLastError(), "tc5pair chunk pack");
+  tc5opt::check(cudaStreamSynchronize(pending.side), "tc5pair chunk completion");
+  half* d = pending.data;
+  pending.data = nullptr;
   return d;
 }
 #endif
@@ -944,7 +951,7 @@ inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const
                weight(m.w, w1, 128, 8) && weight(m.aux, w2, 64, 8);
       });
       if (plan) {
-        CK(launch(Transition, *plan, x, lnScale, lnOffset, nullptr, 0, 0, 0, (int)rows, STREAM));
+        tc5opt::check(launch(Transition, *plan, x, lnScale, lnOffset, nullptr, 0, 0, 0, (int)rows, STREAM), "tc5pair transition");
         return true;
       }
     }
@@ -1116,7 +1123,7 @@ inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, co
         return weight(m.w, kMajor(Wout, C, C));
       });
       if (plan) {
-        CK(launch(Grid, *plan, nullptr, nullptr, nullptr, ob, n, first, head, count, STREAM, partial));
+        tc5opt::check(launch(Grid, *plan, nullptr, nullptr, nullptr, ob, n, first, head, count, STREAM, partial), "tc5pair grid");
         return true;
       }
     }
@@ -1326,7 +1333,7 @@ inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnS
                weight(m.w, kMajor(Wout, C, C));
       });
       if (plan) {
-        CK(launch(Triangle, *plan, nullptr, cnScale, cnOffset, ob, L, 0, 0, L, STREAM));
+        tc5opt::check(launch(Triangle, *plan, nullptr, cnScale, cnOffset, ob, L, 0, 0, L, STREAM), "tc5pair triangle");
         return true;
       }
     }

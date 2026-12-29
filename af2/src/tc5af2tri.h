@@ -44,6 +44,11 @@ cudaError_t launch(bool output, const Params& p, int sms, cudaStream_t stream);
 
 #if defined(LF_FLASH90_LINKED)
 inline bool aligned(const void* p) { return p && !(reinterpret_cast<uintptr_t>(p) & 15u); }
+inline void checkLaunch(cudaError_t e, const char* step) {
+  if (e == cudaSuccess) return;
+  if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+  lfFailJob(std::string("tc5af2tri ") + step + " failed: " + cudaGetErrorString(e));
+}
 
 // P and PH index stacked Haiku tensors by len / dim0. Validate each slice
 // before using any of the fixed extents below, including the fused pg/bias.
@@ -94,9 +99,15 @@ inline bool run(const std::string& T, int blk, const TriFused& w, float* pair,
   if (di == devices.end()) {
     if (capture) return false;
     Device d{};
-    if (!probe(dev, d)) return false;
+    // Cache unsupported devices as well. Leave transient runtime failures
+    // visible and retry them only on a later eager pass.
+    if (!probe(dev, d)) {
+      if (cudaPeekAtLastError() == cudaSuccess) devices.emplace(dev, Device{});
+      return false;
+    }
     di = devices.emplace(dev, d).first;
   }
+  if (!di->second.encode) return false;
   if (it == cache.end()) {
     if (!validSlices(T, blk)) return false;
     const half* wl = PH(T + "/gating_linear/weights", blk);
@@ -116,7 +127,11 @@ inline bool run(const std::string& T, int blk, const TriFused& w, float* pair,
     }
     if (!probeOk(keptMalloc(&e.packed, 6 * 128 * 128 * sizeof(half)))) return false;
     if (!aligned(e.packed)) { CK(lfFree(e.packed)); return false; }
-    CK(pack(w.wpg, wl, wo, e.packed, STREAM));
+    const auto rc = pack(w.wpg, wl, wo, e.packed, STREAM);
+    if (rc != cudaSuccess) {
+      (void)cudaFreeAsync(e.packed, STREAM);
+      checkLaunch(rc, "weight pack");
+    }
     pdlMarkPack();
     it = cache.emplace(key, e).first;
   }
@@ -129,9 +144,9 @@ inline bool run(const std::string& T, int blk, const TriFused& w, float* pair,
   in.scale = e.ls; in.offset = e.lo; in.bias = w.bias;
   out.scale = e.cs; out.offset = e.co; out.bias = e.ob;
   // No fallback beyond this point. The contraction owns the direction.
-  CK(launch(false, in, di->second.sms, STREAM));
+  checkLaunch(launch(false, in, di->second.sms, STREAM), "input");
   triContractBf16(outgoing, Lp, plane, 128, 1.f, a, b, prod);
-  CK(launch(true, out, di->second.sms, STREAM));
+  checkLaunch(launch(true, out, di->second.sms, STREAM), "output");
   if (!capture) e.warmL = L;
   return true;
 }
