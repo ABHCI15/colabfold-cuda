@@ -561,8 +561,11 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
     DIFF_E8_ADA_MODEL = m == "protenix2";
-    DIFF_I8_ADA_APPROX = m == "boltz2";
-    DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
+#ifndef LF_DIFF_I8_ADA_APPROX_OB0
+#define LF_DIFF_I8_ADA_APPROX_OB0 0
+#endif
+    DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && m == "openbind0");
+    DIFF_E8LT_ADA_OFF = (!LF_DIFF_E8_OB0_SM89 || LF_DIFF_I8_ADA_APPROX_OB0) && m == "openbind0";
 #if LF_DIFFGLU80_SLAB_SM80
     diffglu80::setSlabModel(m);
 #endif
