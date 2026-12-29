@@ -125,6 +125,21 @@ inline bool can1P256(size_t prs) {
   return sms > 0 && ((prs + 127u) >> 7) >= (size_t)sms * 3u && fitsSmem(SMEM_1P256);
 }
 #endif
+#if LF_MXFP8_GRID_1PBIG_SM12
+// 1-CTA/SM BN=128 single-pass wide gridIn for sm_120 (C in {320, 384, 512}):
+//   C=320 (BM=192): require >= 3 full 1-CTA/SM waves (n >= 330 on 188 SMs; stays on 2-pass at n <= 300).
+//   C=384 (BM=192): require >= 2 full 1-CTA/SM waves (n >= 269 on 188 SMs).
+//   C=512 (BM=128): require >= 2 full 1-CTA/SM waves (n >= 220 on 188 SMs).
+inline bool can1PBig(size_t prs, int C) {
+  if (ccOf() != 120) return false;
+  if (C != 320 && C != 384 && C != 512) return false;
+  const int sms = gemm16Sms();
+  if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
+  const size_t bm = (C == 512) ? 128u : 192u;
+  const size_t minWaves = (C == 320) ? 3u : 2u;
+  return ((prs + bm - 1u) / bm) >= (size_t)sms * minWaves;
+}
+#endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
 // Require >= 2.5 full 2-CTA/SM waves (N <= 512, n >= 301 on 188 SMs) or >= 3.5 full waves (N > 512, n >= 356 on 188 SMs)
 // so short grids stay on 2-pass (which splits across nT weight tiles) while medium/long grids take 0-scratch 1-pass.
@@ -171,6 +186,15 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 #if LF_MXFP8_GRID_1P256_SM12
   if (C == 256 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                              n, r0, rows, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
+#if LF_MXFP8_GRID_1PBIG_SM12
+  if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
+    if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
@@ -335,6 +359,16 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 #if LF_MXFP8_GRID_1P256_SM12
   if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                                  pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                  n, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
+#if LF_MXFP8_GRID_1PBIG_SM12
+  if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
+    if (launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
