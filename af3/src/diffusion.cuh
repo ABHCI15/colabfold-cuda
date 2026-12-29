@@ -3340,6 +3340,9 @@ inline bool adaTokGrid(bool a16) {
 #ifndef LF_DIFF_E8
 #define LF_DIFF_E8 1
 #endif
+#ifndef LF_DIFF_I8_ADA_APPROX_OB0
+#define LF_DIFF_I8_ADA_APPROX_OB0 0
+#endif
 inline bool diffE8Lt() { return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox(); }
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
@@ -4917,7 +4920,8 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
         ((I == 1536) ? (size_t)I * C : 0);
     // The permuted output and down packs are Hopper-only. Ada uses the plain layout for all four.
-    const size_t stepW8Total = diffE8Lt() ? denW8Bytes((size_t)tc.nblocks * w8PerBlk, directDenW8(false)) : 0;
+    const bool diffI8PreemptE8Prep = LF_DIFF_I8_ADA_APPROX_OB0 && ccOf() == 89 && lfmath::allowApprox() && !anyUp && diffi8::active();
+    const size_t stepW8Total = (diffE8Lt() && !diffI8PreemptE8Prep) ? denW8Bytes((size_t)tc.nblocks * w8PerBlk, directDenW8(false)) : 0;
     const size_t stepW8Res = diffE8ResidentBytes();
     const size_t stepW8 = stepW8Total > stepW8Res ? stepW8Total - stepW8Res : 0;
     const size_t stepAfter = (size_t)n * (ldnS + ldrS) * 2 + (size_t)n * 360000 + stepW8;
@@ -5708,6 +5712,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
   const bool actF16 = actF16Ovf != nullptr;
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
+  const bool diffI8PreemptE8 = LF_DIFF_I8_ADA_APPROX_OB0 && useDiffI8 && ccOf() == 89 && lfmath::allowApprox() && !anyUp;
   const bool useDiffI8Qkv = useDiffI8 && diffi8::qkvEnabled();
   int8_t* i8Q   = useDiffI8Qkv ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8Qkv ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
@@ -5825,10 +5830,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
-      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && !diffI8PreemptE8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
                 (!tc.biasIsE8 || ccOf() == 89) && !tok && !shardedQ && MASK_ALL_ONES &&
 #else
-      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && !diffI8PreemptE8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
 #endif
                 D == 48 && C == 768 && Wd == 768 && tc.stride % 8 == 0 && !FLASH_QHI && (n < 1280 || flashGrid2ROut8For(n, NS)) &&
                 krows >= 64 && NS <= (size_t)(65535 / heads) && fitsSmem(2 * faStage<48, 4, 48>()) &&
@@ -5840,7 +5845,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
-      qkv8 = (q8m == 1 || (diffE8Lt() && !anyUp)) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+      qkv8 = (q8m == 1 || (diffE8Lt() && !diffI8PreemptE8 && !anyUp)) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
       // Hybrid FP16 Q/K + per-row/col E4M3 V/G via 144x192 warp-specialized persistent kernel (M > 1344)
       // and token-grid 8-channel dual AdaLN writer beats full-FP16 persistent QKV across L=400..1400.
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
@@ -6596,7 +6601,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       const bool on = fp8Denoiser();
       const bool dOn = fp8Denoiser();
       static const bool fuseOn = true;
-      if ((on || diffE8Lt()) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+      if ((on || (diffE8Lt() && !diffI8PreemptE8)) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
         ADALN_E8 = adaln8Scale();
@@ -6875,7 +6880,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool down8 = sp24Done;
       if constexpr (std::is_same_v<T, half>) {
         const bool on = fp8Denoiser();
-        if ((on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+        if ((on || (diffE8Lt() && !diffI8PreemptE8)) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           const bool zy8 = dgemm90::zy8Takes((int)grows, I, C, proj);
           const auto w8 = denW8(Wh(B + ".ffwTransition2"), I, C, zy8);
           if (!upSw90Done) {
