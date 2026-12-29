@@ -160,8 +160,7 @@ struct Prolate {
         // Chebyshev interpolation of psi(sqrt(u)) on u in [0,1] at degree+1 nodes, then to monomials in u
         const int D = degree, K = D + 1;
         const prolate_detail::ChebBasis* cb = prolate_detail::cachedChebBasis(K);
-        prolate_detail::ChebBasis cbOwned;
-        if (!cb) { cbOwned = prolate_detail::buildChebBasis(K); cb = &cbOwned; }
+        // For uncached degrees each cosine is consumed once. Keep workspace linear in K.
         double kStack[5 * 32];
         std::vector<double> kHeap;
         double* kb = K <= 32 ? kStack : (kHeap.resize(5 * (size_t)K), kHeap.data());
@@ -170,11 +169,18 @@ struct Prolate {
         double* t0 = kb + 2 * K;
         double* t1 = kb + 3 * K;
         double* t2 = kb + 4 * K;
-        for (int j = 0; j < K; j++) f[j] = prolate_detail::evalSeriesScaled(bs, M, cb->xNode[j]);
+        for (int j = 0; j < K; j++) {
+            const double x = cb ? cb->xNode[j] : std::sqrt(0.5 * (std::cos(M_PI * (j + 0.5) / K) + 1));
+            f[j] = prolate_detail::evalSeriesScaled(bs, M, x);
+        }
         for (int m = 0; m < K; m++) {
-            const double* row = cb->cosMat.data() + (size_t)m * K;
             double s = 0;
-            for (int j = 0; j < K; j++) s += f[j] * row[j];
+            if (cb) {
+                const double* row = cb->cosMat.data() + (size_t)m * K;
+                for (int j = 0; j < K; j++) s += f[j] * row[j];
+            } else {
+                for (int j = 0; j < K; j++) s += f[j] * std::cos(M_PI * m * (j + 0.5) / K);
+            }
             ch[m] = s * (m == 0 ? 1.0 : 2.0) / K;
         }
         // sum_m ch[m] T_m(2u-1) -> monomials in u: build T_m(2u-1) coefficient vectors by the recurrence

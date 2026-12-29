@@ -1,5 +1,6 @@
 // An exported system (omm/tools/export_system.py's flat binary): parameters, exceptions, OpenMM's reference forces.
 #pragma once
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -64,7 +65,11 @@ struct HostSystem {
         uint8_t chunk[65536];
         for (;;) {
             const ssize_t got = ::read(fg.fd, chunk, sizeof(chunk));
-            if (got <= 0) break;
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("read failed: " + path);
+            }
+            if (got == 0) break;
             raw.insert(raw.end(), chunk, chunk + got);
         }
         return loadFromBytes(raw.data(), raw.size(), path);
@@ -77,6 +82,7 @@ struct HostSystem {
         uint8_t chunk[65536];
         for (;;) {
             const size_t got = fread(chunk, 1, sizeof(chunk), f);
+            if (std::ferror(f)) throw std::runtime_error("read failed: " + path);
             if (got == 0) break;
             raw.insert(raw.end(), chunk, chunk + got);
         }
