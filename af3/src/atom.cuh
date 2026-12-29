@@ -1946,7 +1946,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
 #ifndef LF_ATOM_BYSAMPLE
 #define LF_ATOM_BYSAMPLE 1
 #endif
-  const bool bySample = LF_ATOM_BYSAMPLE && NS == 5 && !part && ccOf() == 120 && tri90::smCount() < 114;
+  const bool bySample = LF_ATOM_BYSAMPLE && NS == 5 && !part && (ccOf() == 120 || ccOf() == 121) && tri90::smCount() < 114;
   const bool canFuseFfn80 =
 #if LF_ATOM80
       std::is_same_v<T, half> && !canFuseFfn && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 &&

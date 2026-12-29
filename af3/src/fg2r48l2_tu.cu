@@ -124,7 +124,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 #if !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89)
   constexpr bool BIAS_E8 = false;
 #endif
-  if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_89 only)
+  if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_121 / sm_89 only)
   if constexpr (BIAS_E8 && !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890)) return;
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
