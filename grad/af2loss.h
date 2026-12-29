@@ -1659,7 +1659,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     }
     for (int l = 0; l < NL; ++l) {
       const double* F = P.traj + (size_t)l * L * 12;
-      double* px = &packedPred[(size_t)l * M * 3];
+      double* px = packedPred.data() + (size_t)l * M * 3;
       double* py = px + M;
       double* pz = py + M;
       for (size_t k = 0; k < M; ++k) {
@@ -1679,7 +1679,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
       for (int l = 0; l < NL; ++l) {
         const double* F = P.traj + (size_t)l * L * 12;
         double* dF = &G.traj[(size_t)l * L * 12];
-        const double* px = &packedPred[(size_t)l * M * 3];
+        const double* px = packedPred.data() + (size_t)l * M * 3;
         const double* py = px + M;
         const double* pz = py + M;
         if (doBoth) {
