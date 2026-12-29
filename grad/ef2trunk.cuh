@@ -773,7 +773,7 @@ struct TrunkRun {
   int n = 0, loops = 0;
   real p = 0;
   uint64_t seed = 0;
-  bool bf = false;
+  bool bf = false, forwardBf = false;
 };
 // ef2's dropout draw (trunk.cuh's uniform01), so a seed drops what the port's drops
 __device__ __forceinline__ uint64_t dropMix64(uint64_t z) {
@@ -799,10 +799,39 @@ __global__ void fillR(real* x, real v, size_t n) {
   if (t < n) x[t] = v;
 }
 // a stack of pair-only blocks over z in place
+// The compression decision and the nested modules' arithmetic can differ for
+// unsupported widths. Replay the mode from forward even across a caller's mode switch.
+struct ReplayBf {
+  bool prev = BF16;
+  explicit ReplayBf(bool mode) { BF16 = mode; }
+  ~ReplayBf() { BF16 = prev; }
+};
+
+#ifndef GRAD_F64
+// Round once at each compact checkpoint. A block and its replay must see the
+// same residual and the same input to LayerNorm. All compact widths are even.
+__global__ void checkpointBfK(float2* __restrict__ live, __nv_bfloat162* __restrict__ save, size_t pairs) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= pairs) return;
+  const float2 x = live[i];
+  const __nv_bfloat162 v = __floats2bfloat162_rn(x.x, x.y);
+  if (save) save[i] = v;
+  live[i] = __bfloat1622float2(v);
+}
+inline void checkpointBf(real* live, bf* save, size_t count) {
+  if (count) checkpointBfK<<<blocks(count / 2), 256, 0, STREAM>>>(
+      reinterpret_cast<float2*>(live), reinterpret_cast<__nv_bfloat162*>(save), count / 2);
+}
+#endif
+
 inline void stackForward(std::vector<af3::Pairformer>& s, real* z, const real* mask, int n) {
   for (auto& b : s) {
     Scratch sc;
     af3::pairformerForward(b, {}, z, nullptr, mask, mask, nullptr, nullptr, z, nullptr, n);
+#ifndef GRAD_F64
+    if (BF16 && b.triOut.C % 2 == 0 && &b != &s.back())
+      checkpointBf(z, nullptr, (size_t)n * n * b.triOut.C);
+#endif
   }
 }
 // in: the stack's input; dz: its output's gradient, replaced by its input's
@@ -824,7 +853,8 @@ inline void stackBackwardBf(std::vector<af3::Pairformer>& s, const real* inF, co
         Scratch b;
         af3::pairformerForward(s[k - 1], {}, cur, nullptr, mask, mask, nullptr, nullptr, nxt, nullptr, n);
       }
-      toBf(nxt, ins[k], P);
+      if (k + 1 < nb) checkpointBf(nxt, ins[k], P);
+      else toBf(nxt, ins[k], P);
       std::swap(cur, nxt);
     }
   }
@@ -889,7 +919,7 @@ inline void injection(Trunk& t, const TrunkRun& r, const real* zi, const real* l
 inline void trunkForward(Trunk& t, TrunkRun& r, const real* zi, const real* lmZ, const real* z0, int n, int loops,
                          real p, uint64_t seed, real* out) {
   const int C = t.C; size_t rows = (size_t)n * n, P = rows * C;
-  r.n = n; r.loops = loops; r.p = p; r.seed = seed; r.bf = false;
+  r.n = n; r.loops = loops; r.p = p; r.seed = seed; r.bf = false; r.forwardBf = BF16;
   if (t.parcae && !lmZ) { fprintf(stderr, "the parcae recycle needs the language model's pair\n"); exit(1); }
   r.mask = ARENA.get(rows); fillR<<<blocks(rows), 256, 0, STREAM>>>(r.mask, 1, rows);
   r.zPrev.assign(loops, nullptr); r.zIn.assign(loops, nullptr);
@@ -907,7 +937,7 @@ inline void trunkForward(Trunk& t, TrunkRun& r, const real* zi, const real* lmZ,
     Scratch runSc;
     real *zCur = z0 ? cloneR(z0, P) : ARENA.zeros(P), *zNext = ARENA.get(P);
     for (int l = 0; l < loops; ++l) {
-      toBf(zCur, zpAll + (size_t)l * P, P);
+      checkpointBf(zCur, zpAll + (size_t)l * P, P);
       {
         Scratch sc;
         bf* xn = bfGet(P);
@@ -924,14 +954,17 @@ inline void trunkForward(Trunk& t, TrunkRun& r, const real* zi, const real* lmZ,
           linearFwdBf(t.recProj, xn, zNext, rows, 1.f);
         }
       }
-      toBf(zNext, ziAll + (size_t)l * P, P);
+      if (t.blocks.empty()) toBf(zNext, ziAll + (size_t)l * P, P);
+      else checkpointBf(zNext, ziAll + (size_t)l * P, P);
       stackForward(t.blocks, zNext, r.mask, n);
       std::swap(zCur, zNext);
     }
     if (!t.parcae) { GK(cudaMemcpyAsync(out, zCur, P * sizeof(real), cudaMemcpyDeviceToDevice, STREAM)); return; }
     toBf(zCur, zLastBf, P); r.zLastBf = zLastBf;
     linearFwdBf(t.readout, zLastBf, out, rows);
-    toBf(out, zReadBf, P); r.zReadBf = zReadBf;
+    if (t.coda.empty()) toBf(out, zReadBf, P);
+    else checkpointBf(out, zReadBf, P);
+    r.zReadBf = zReadBf;
     stackForward(t.coda, out, r.mask, n);
     return;
   }
@@ -979,6 +1012,7 @@ __global__ void scaleRowsK(real* x, const real* a, size_t rows, int C) {   // x[
 // dout -> every parameter; dzi added; dlmZ and dz0 added when not null
 inline void trunkBackward(Trunk& t, const TrunkRun& r, const real* zi, const real* lmZ, const real* dout, real* dzi,
                           real* dlmZ, real* dz0) {
+  ReplayBf mode(r.forwardBf);
   Scratch scratch;
   const int n = r.n, C = t.C; size_t rows = (size_t)n * n, P = rows * C;
   real* dz = cloneR(dout, P);
@@ -1244,7 +1278,7 @@ inline void forEachParam(MsaEncoder& e, int Si, int Cm, int C, int H, int D, int
   }
 }
 struct MsaBatch { const int* rows; const real* del; const real* mask; int S, T; };   // [S, T] each
-struct MsaEncRun { std::vector<real*> ms, pairs; std::vector<void*> msBf, pairsBf; real* ones = nullptr; bool bf = false; };
+struct MsaEncRun { std::vector<real*> ms, pairs; std::vector<void*> msBf, pairsBf; real* ones = nullptr; bool bf = false, forwardBf = false; };
 #ifndef GRAD_F64
 // Conflict-free shared fixed-point accumulation of dE [35, Cm] in one streaming pass over dm (deterministic)
 __global__ void msaEmbedBwd2DK(const int* __restrict__ rows, const float* __restrict__ del, const float* __restrict__ mask,
@@ -1338,7 +1372,7 @@ inline MsaBlockSave msaBlockForward(MsaEncoder::Block& k, const MsaBatch& b, con
 inline void msaEncForward(MsaEncoder& e, const MsaBatch& b, MsaEncRun& r, const real* sIn, real* z) {
   const size_t R = (size_t)b.S * b.T, P = (size_t)b.T * b.T;
   const int Cm = e.Cm, C = e.C, nb = (int)e.blocks.size();
-  r.bf = false;
+  r.bf = false; r.forwardBf = BF16;
   r.ones = ARENA.get(P); fillR<<<blocks(P), 256, 0, STREAM>>>(r.ones, 1, P);
   r.ms.assign(nb + 1, nullptr); r.pairs.assign(nb, nullptr);
   r.msBf.clear(); r.pairsBf.clear();
@@ -1364,10 +1398,10 @@ inline void msaEncForward(MsaEncoder& e, const MsaBatch& b, MsaEncRun& r, const 
       linearFwdBf(e.project, toBf(sIn, (size_t)b.T * e.project.K), fi, b.T);
       msaEmbedK<<<blocks(R * Cm), 256, 0, STREAM>>>(b.rows, b.del, b.mask, e.embed.w, fi, mCur, R, b.T, Cm);
     }
-    toBf(mCur, static_cast<bf*>(r.msBf[0]), R * Cm);
+    checkpointBf(mCur, static_cast<bf*>(r.msBf[0]), R * Cm);
     for (int k = 0; k < nb; ++k) {
       MsaEncoder::Block& bk = e.blocks[k];
-      toBf(z, static_cast<bf*>(r.pairsBf[k]), P * C);
+      checkpointBf(z, static_cast<bf*>(r.pairsBf[k]), P * C);
       {
         Scratch sc;
         opmForward(bk.opm, mCur, b.mask, z, b.S, b.T);
@@ -1381,7 +1415,7 @@ inline void msaEncForward(MsaEncoder& e, const MsaBatch& b, MsaEncRun& r, const 
       }
       if (bk.hasPwa) {
         std::swap(mCur, mNext);
-        toBf(mCur, static_cast<bf*>(r.msBf[k + 1]), R * Cm);
+        checkpointBf(mCur, static_cast<bf*>(r.msBf[k + 1]), R * Cm);
       }
     }
     return;
@@ -1402,6 +1436,7 @@ inline void msaEncForward(MsaEncoder& e, const MsaBatch& b, MsaEncRun& r, const 
 }
 // dz: the encoder's pair's gradient, replaced by z_init's; dsIn added
 inline void msaEncBackward(MsaEncoder& e, const MsaBatch& b, const MsaEncRun& r, const real* sIn, real* dz, real* dsIn) {
+  ReplayBf mode(r.forwardBf);
   Scratch scratch;
   const size_t R = (size_t)b.S * b.T, P = (size_t)b.T * b.T;
   const int Cm = e.Cm, C = e.C, nb = (int)e.blocks.size();
