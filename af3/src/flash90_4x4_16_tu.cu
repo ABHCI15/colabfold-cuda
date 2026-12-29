@@ -271,11 +271,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
       if (row0 < p.rows) {
         const uint64_t* base = m64 + (((g * (uint32_t)heads + (uint32_t)h) << 6) + (uint32_t)qt0);
+        #pragma unroll 1
         for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[i];
       }
       if constexpr (PAIR8 != 0) {
         if (isPair && row0 + 4 < p.rows) {
           const uint64_t* base2 = m64 + ((((g + 1u) * (uint32_t)heads + (uint32_t)h) << 6) + (uint32_t)qt0);
+          #pragma unroll 1
           for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base2[i];
         }
       }
@@ -283,11 +285,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t g = (uint32_t)(row0 >> 2);
       if (row0 < p.rows) {
         const uint32_t* base = buf + 16 + (((g * (uint32_t)heads + (uint32_t)h) << 5) + (uint32_t)qt0);
+        #pragma unroll 1
         for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (uint64_t)base[i];
       }
       if constexpr (PAIR8 != 0) {
         if (isPair && row0 + 4 < p.rows) {
           const uint32_t* base2 = buf + 16 + ((((g + 1u) * (uint32_t)heads + (uint32_t)h) << 5) + (uint32_t)qt0);
+          #pragma unroll 1
           for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (uint64_t)base2[i];
         }
       }
@@ -295,6 +299,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #endif
     {
       const uint32_t* base = buf + 16 + h * 32;
+      #pragma unroll 1
       for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (uint64_t)base[qt0 + i];
     }
     if (spDiag & 2u) {
