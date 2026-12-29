@@ -365,21 +365,33 @@ OMM_HD inline void lbfgsCompactCoefs(int bound, const double (&SY)[M][M], const 
     double al[M], c[M];
     OMM_UNROLL
     for (int t = 0; t < M; t++) {
-        double v = -sg[t];
-        OMM_UNROLL
-        for (int u = 0; u < t; u++) v -= al[u] * SY[t][u];
-        al[t] = t < bound ? (ys[t] == 0.0 ? 0.0 : v / ys[t]) : 0.0;
+        if (t < bound) {
+            double v = -sg[t];
+            OMM_UNROLL
+            for (int u = 0; u < t; u++) v -= al[u] * SY[t][u];
+            al[t] = (ys[t] == 0.0) ? 0.0 : v / ys[t];
+        } else {
+            al[t] = 0.0;
+        }
     }
-    const double gamma = (YY[0][0] == 0.0 || SY[0][0] == 0.0) ? 1.0 : SY[0][0] / YY[0][0];
+    const double gamma = (bound <= 0 || YY[0][0] == 0.0 || SY[0][0] == 0.0) ? 1.0 : SY[0][0] / YY[0][0];
     OMM_UNROLL
     for (int t = M - 1; t >= 0; t--) {
-        double v = -yg[t];
-        OMM_UNROLL
-        for (int u = 0; u < M; u++) v -= al[u] * YY[t][u];
-        v *= gamma;
-        OMM_UNROLL
-        for (int u = t + 1; u < M; u++) v += c[u] * SY[u][t];
-        c[t] = t < bound ? (ys[t] == 0.0 ? 0.0 : al[t] - v / ys[t]) : 0.0;
+        if (t < bound) {
+            double v = -yg[t];
+            OMM_UNROLL
+            for (int u = 0; u < M; u++) {
+                if (u < bound) v -= al[u] * YY[t][u];
+            }
+            v *= gamma;
+            OMM_UNROLL
+            for (int u = t + 1; u < M; u++) {
+                if (u < bound) v += c[u] * SY[u][t];
+            }
+            c[t] = (ys[t] == 0.0) ? 0.0 : al[t] - v / ys[t];
+        } else {
+            c[t] = 0.0;
+        }
     }
     OMM_UNROLL
     for (int t = 0; t < M; t++) { coef[t] = c[t]; coef[M + t] = -gamma * al[t]; }

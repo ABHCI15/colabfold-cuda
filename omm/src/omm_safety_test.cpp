@@ -280,7 +280,22 @@ void testLbfgsCompactCoefs() {
     }
     for (int k = 0; k < 3; k++) check(std::fabs(dCompact[k] - q[k]) < 1e-13, "compact L-BFGS matches 2-loop reference");
 
-    // 4. NaN input propagates NaN.
+    // 4. bound == 0 ignores stale SY[0][0]/YY[0][0] (gamma=1) and bound < M ignores NaN in unused slots u >= bound.
+    {
+        double SYu[M][M] = {}, YYu[M][M] = {}, sgu[M] = {}, ygu[M] = {}, ysu[M] = {};
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        SYu[0][0] = 6.0; YYu[0][0] = 2.0; ysu[0] = 6.0; sgu[0] = 1.0; ygu[0] = 1.0;
+        omm::lbfgsCompactCoefs<M>(0, SYu, YYu, sgu, ygu, ysu, coef);
+        check(coef[2 * M] == 1.0, "bound=0 forces gamma=1");
+        for (int t = 0; t < 2 * M; t++) check(coef[t] == 0.0, "bound=0 zeroes all pair coefs");
+
+        YYu[0][1] = qnan; SYu[1][0] = qnan;
+        omm::lbfgsCompactCoefs<M>(1, SYu, YYu, sgu, ygu, ysu, coef);
+        check(std::isfinite(coef[0]) && std::isfinite(coef[M]) && coef[2 * M] == 3.0,
+              "bound=1 ignores NaN in unused slot u >= bound");
+    }
+
+    // 5. NaN input in active slot propagates NaN.
     SY2[0][0] = std::numeric_limits<double>::quiet_NaN();
     omm::lbfgsCompactCoefs<M>(2, SY2, YY2, sg2, yg2, ys2, coef);
     check(std::isnan(coef[2 * M]), "L-BFGS propagates NaN");
