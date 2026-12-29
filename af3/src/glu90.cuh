@@ -20,6 +20,10 @@
 // Opt in until H100 scoring checks the change in W2 reduction order.
 #define LF_GLU90_FUSED8 0
 #endif
+#ifndef LF_MSA_OUT_GLU90
+// Mol-1 MSA output, FP32 residual and E4M3 normalization in one kernel.
+#define LF_MSA_OUT_GLU90 0
+#endif
 #ifndef LF_GOUTW_GLU90
 // Whole column attention output + residual + FP8 pair transition on Hopper.
 #define LF_GOUTW_GLU90 0
@@ -1497,15 +1501,17 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
 }
 
 inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
-                         uint8_t* x8, uint8_t* gated8) {
+                         uint8_t* x8, uint8_t* gated8, bool normalized = false) {
   static const float hsc = 1.f;
   const Packed8 w = packed8(pre, C, I, true);
-  const float* gamma = W(pre + ".inputLayerNormScale");
-  const float* beta = W(pre + ".inputLayerNormOffset");
-  const unsigned nb = (unsigned)((rows + 7) / 8);
-  if (C == 192)      lnFloatE4K<192><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
-  else if (C == 384) lnFloatE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
-  else               lnFloatE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  if (!normalized) {
+    const float* gamma = W(pre + ".inputLayerNormScale");
+    const float* beta = W(pre + ".inputLayerNormOffset");
+    const unsigned nb = (unsigned)((rows + 7) / 8);
+    if (C == 192)      lnFloatE4K<192><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+    else if (C == 384) lnFloatE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+    else               lnFloatE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  }
   Params8 p{};
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
                       {F8_KC, BM, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1523,6 +1529,42 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
   if (!launchHeld(RES8OUT8, x8, w.w1, gated8, rows, C, I, r, sms)) launchFp8Up<true>(p, C, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_32F, 1.f);
 }
+
+#if LF_MSA_OUT_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* dst,
+                      int n, int S, int base, int rows, const float* gamma, const float* beta,
+                      uint8_t* x8, cudaStream_t stream);
+
+// Called only for the full 8 x 8 PWA, before the bias-free MSA transition.
+inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float* dst,
+                         int n, int S, const std::string& pre) {
+  constexpr int C = 192, I = 768;
+  const size_t rows = (size_t)n * S;
+  if (pre.empty() || !hopperKernels() || !fp8TriHopper() || !use8Float(C, I, rows) ||
+      rows > 0x7fffffff || PAIR16 || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED ||
+      lastTrunkTransition(pre) || isDeadTransition(pre) || !hasW(pre + ".transition1") ||
+      !hasW(pre + ".transition2") || hasW(pre + ".transition1a") ||
+      hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias") ||
+      lenW(pre + ".transition1") != 2 * I * C || lenW(pre + ".transition2") != I * C) return false;
+  const float* gamma = W(pre + ".inputLayerNormScale");
+  const float* beta = W(pre + ".inputLayerNormOffset");
+  const Packed8 w = packed8(pre, C, I, true, capturingNow());
+  if (!w.w1 || !w.w2 || !oh || !gate || !wo || !gamma || !beta || !dst ||
+      (((uintptr_t)oh | (uintptr_t)gate | (uintptr_t)wo | (uintptr_t)dst | (uintptr_t)gamma |
+        (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15)) return false;
+  // Preserve transition()'s exact chunk sizes and cuBLAS down projection.
+  const size_t chunk = std::min<size_t>(65536, rows);
+  uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
+  uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
+  for (size_t offset = 0; offset < rows; offset += chunk) {
+    const size_t count = std::min(chunk, rows - offset);
+    float* out = dst + offset * C;
+    tu_launchMsaNorm(oh, gate + offset * 64, wo, out, n, S, (int)offset, (int)count, gamma, beta, x8, STREAM);
+    upDown8Float(out, out, count, C, I, pre, x8, gated8, true);
+  }
+  return true;
+}
+#endif
 #endif
 
 // ============================================================================================================================

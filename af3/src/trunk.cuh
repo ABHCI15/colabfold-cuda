@@ -3541,7 +3541,14 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       if constexpr (std::is_same_v<T, half>) {
         // (one chunk and the transition next: both in one kernel, the f32 rows between them kept on chip - msaBlock skips its call)
         const std::string tp = MSA_OT_PRE;
-        if (hopperKernels() && !tp.empty() && sc == S && hasW(tp + ".transition1") &&
+#if LF_MSA_OUT_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+        if (Cm == 192 && !tp.empty() && sc == S && !hasW(pre + ".outputProjectionBias") &&
+            glu90::tryMsaOut192(oh, gate, Wh(pre + ".outputProjection"), t.msa, n, S, tp)) {
+          MSA_OT_DONE = true;
+          continue;
+        }
+#endif
+        if (Cm == 64 && hopperKernels() && !tp.empty() && sc == S && hasW(tp + ".transition1") &&
             tr90::runMsaOutTrans64(oh, gate, Wh(pre + ".outputProjection"), t.msa, S, n, W(tp + ".inputLayerNormScale"),
                                    W(tp + ".inputLayerNormOffset"), Wh(tp + ".transition1"), Wh(tp + ".transition2")))
           MSA_OT_DONE = true;
@@ -3738,7 +3745,7 @@ void msaBlock(Trunk& t, int k, bool last) {
   // update-first models the last outer product still reads the update.
   bool msaLnFree = false;
   if (!last || updateFirst) {
-    MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
+    MSA_OT_PRE = ((t.Cm == 64 || (LF_MSA_OUT_GLU90 && t.Cm == 192)) && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
     msaLnFree = msaAttention<T>(t, B + ".msaAttention1", "", lnAtt, projected.lr8 ? &projected : nullptr); stage("msa.attention");
     MSA_OT_PRE.clear();
     if (!MSA_OT_DONE)
