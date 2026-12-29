@@ -21,7 +21,7 @@
 #define LF_MXFP8_TRIIN_1PBIG_SM12 1   // 1-CTA/SM BN=128 single-pass C in {384, 512} (BM=192/128, ST=3, 0 B spills)
 #endif
 #ifndef LF_MXFP8_TRIIN_1P448_SM12
-#define LF_MXFP8_TRIIN_1P448_SM12 0   // 1-CTA/SM BN=128 WN=64 single-pass C=448 (BM=128 8w / BM=160 10w, ST=3, 0 B spills; default OFF pending Linux ABBA)
+#define LF_MXFP8_TRIIN_1P448_SM12 1   // one block an SM, one pass at 448 channels (BM=128 8w / BM=160 10w, three stages, no spills)
 #endif
 #ifndef LF_MXFP8_TRIIN_1P448_MIN_N
 #ifdef LF_MXFP8_TRIIN_1PWIDE_MIN_N

@@ -14,7 +14,7 @@
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
 #ifndef LF_SKIP_TRIIN_GEMM448_SM89
-#define LF_SKIP_TRIIN_GEMM448_SM89 0
+#define LF_SKIP_TRIIN_GEMM448_SM89 1
 #endif
 #include "fused256.cuh"
 #include "liveplanes.cuh"
