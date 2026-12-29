@@ -22,6 +22,23 @@
 //     rows >= 768, >= 85% wave fill on A100/A30), a single load-time pre-primed contiguous heldPool() slab
 //     with evict()-before-alloc + FORGET_HOOKS + clean OOM decline (0 lfFailJob/lfExit), and ptxVersion in [80, 89).
 #pragma once
+#include "tc5diffup.h"
+
+#if LF_TC5_DIFF_UP && defined(LF_AF3_MAIN_TU)
+namespace tc5diffup {
+// Wh() gave us only the address. Check linear()'s element count on a pack
+// miss and decline if any name for that address has inconsistent metadata.
+inline bool validW1(const half* w, size_t elements) {
+  bool found = false;
+  for (const auto& [name, ptr] : WH) {
+    if (ptr != w) continue;
+    if (!hasW(name) || lenW(name) != elements) return false;
+    found = true;
+  }
+  return found;
+}
+}  // namespace tc5diffup
+#endif
 
 #ifndef LF_DIFFGLU80_SM80
 #define LF_DIFFGLU80_SM80 1
@@ -1119,6 +1136,10 @@ inline void ensurePrepared() {
 #endif  // LF_DIFFGLU80_SLAB_SM80
 
 inline bool runUpSwiglu(const half* X, const half* W1, half* out, int rows, int C, int I) {
+#if LF_TC5_DIFF_UP && defined(LF_AF3_MAIN_TU)
+  // CC 100 is intentionally outside active(). A miss leaves both GEMMs to the caller.
+  if (ccOf() == 100) return tc5diffup::run(X, W1, out, rows, C, I);
+#endif
 #if LF_DIFF16_OPENDDE_SM80
   if (slabModel == SlabModel::OpenDDE && sm80SlabOk()) {
     // On a short tail or a declined pack let the caller try its usual upPlainW.
