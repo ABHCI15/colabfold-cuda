@@ -2708,6 +2708,7 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
 #pragma unroll
         for (int w = 0; w < NW; ++w) {
           int j, i0; tileJI(w, j, i0);
+          if (baseTile + w >= p.tiles) j = p.L;   // (no tile for this group: zeros from outside the plane, not the last tile, which its owner is storing)
           mbar_expect(bPairFull + w, (uint32_t)L::PAIR_WG);
 #pragma unroll
           for (int sl = 0; sl < NSL; ++sl) {
