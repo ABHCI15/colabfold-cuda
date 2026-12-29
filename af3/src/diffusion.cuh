@@ -23,62 +23,101 @@ struct DiffQkvMcPackedW {
   int8_t* w8 = nullptr;
   float*  sW = nullptr;
 };
-inline const DiffQkvMcPackedW* diffQkvMcPrepare(const half* wPtr, int C, int N_out, int ldW,
-                                                int ns, int nTok, unsigned char*& work) {
-  static LF_TLS int readyState = -1;
-  static LF_TLS int readyDev = -1;
+inline const DiffQkvMcPackedW* diffQkvMcPrepareSlab(
+    const std::string& Tn, int nblocks, int perSuper, int C, int Wd, int N_out,
+    int ns, int nTok, unsigned char*& work) {
+  if (nblocks <= 0 || perSuper <= 0) return nullptr;
+  const int ldW = 4 * Wd;
+  const bool capture = capturingNow();
+  static LF_TLS int readyState = -1, readyDev = -1;
   int curDev = 0;
   CK(cudaGetDevice(&curDev));
   if (curDev != readyDev) { readyDev = curDev; readyState = -1; }
   if (readyState < 0) {
-    if (capturingNow()) return nullptr;
-    // ccOf() is cached process-wide. Do not use stale stage counts after
-    // a switch to a device of another compute capability.
+    if (capture) return nullptr;
     int ma = 0, mi = 0;
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, curDev));
     CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, curDev));
     readyState = (10 * ma + mi == ccOf() && diff_qkv_mc_i8::ready(ccOf())) ? 1 : 0;
   }
-  if (readyState == 0) return nullptr;
-  using Key = std::tuple<int, const half*, int, int, int>;
-  static LF_TLS std::map<Key, DiffQkvMcPackedW> cache;
+  if (!readyState) return nullptr;
+
+  struct Cache {
+    wide_ada_slab::HeldSlab slab{};
+    std::vector<DiffQkvMcPackedW> entries;
+    std::vector<const half*> weights;
+    int dev = -1, c = 0, width = 0, stride = 0;
+  };
+  static LF_TLS Cache cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
-      for (auto& kv : cache) {
-        if (kv.second.w8) CK(lfFree(kv.second.w8));
-        if (kv.second.sW) CK(lfFree(kv.second.sW));
-      }
-      cache.clear();
+      wide_ada_slab::freeHeldSlabOne(cache.slab, true);
+      cache = {};
     });
     hooked = true;
   }
-  const Key key(curDev, wPtr, C, N_out, ldW);
-  auto it = cache.find(key);
-  const bool cold = it == cache.end();
+  // Never hand out or retire another device's cached allocation here.
+  if (cache.slab.ptr && cache.dev != curDev) return nullptr;
   const size_t scB = diff_qkv_mc_i8::scratchBytes(ns, nTok, C, N_out);
-  // A cached matrix can outlive the scratch of a previous job. Capture
-  // may only reuse already-sized storage, including the retry flag.
   const std::string name = SCRATCH_NS ? std::string(SCRATCH_NS) + "dt.qkvmc" : "dt.qkvmc";
-  const auto buf = SCRATCH.find(name);
+  const auto buf = SCRATCH.find(heldAs(name));
   const bool grow = buf == SCRATCH.end() || !buf->second.first || buf->second.second < scB;
-  if ((cold || grow || !fl90::pvOvfSlot()) && capturingNow()) return nullptr;
+  if (capture && (grow || !cache.slab.ptr || !fl90::pvOvfSlot())) return nullptr;
+
+  // Wh can materialize both a concatenation and its source matrices. Look
+  // up the full set before allocating any of them or entering a cold pack.
+  std::vector<const half*> weights(nblocks);
+  std::vector<std::pair<int, std::string>> missing;
+  size_t sourceB = 0;
+  for (int b = 0; b < nblocks; ++b) {
+    const std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
+    const std::string key = qkvgWeight(B, C, Wd, false);
+    auto it = WH.find(key);
+    if (it != WH.end()) { weights[b] = it->second; continue; }
+    if (capture) return nullptr;
+    missing.emplace_back(b, key);
+    sourceB += (size_t)C * ldW * sizeof(half);
+    for (const auto& part : CONCAT.at(key).second)
+      if (!WH.count(part.name)) sourceB += (size_t)C * part.width * sizeof(half);
+  }
+  const bool cold = !cache.slab.ptr || cache.c != C || cache.width != N_out || cache.stride != ldW ||
+                    !missing.empty() || cache.weights != weights;
+  if (capture && cold) return nullptr;
   const size_t wB = diff_qkv_mc_i8::packedWeightBytes(C, N_out);
-  const size_t sB = diff_qkv_mc_i8::packedScaleBytes(N_out);
-  if ((cold || grow) && !roomFor((cold ? wB + sB : 0) + scB, {{name.c_str(), scB}})) return nullptr;
+  const size_t perBlk = wB + diff_qkv_mc_i8::packedScaleBytes(N_out);
+  const size_t totalB = perBlk * (size_t)nblocks;
+#if LF_FL8_LONG_DIAG
+  constexpr size_t flagB = fl90::LONG_PV_WORDS * sizeof(unsigned);
+#else
+  constexpr size_t flagB = sizeof(unsigned);
+#endif
+  const size_t need = (cold ? totalB + sourceB : 0) + scB + (fl90::pvOvfSlot() ? 0 : flagB);
+  if ((cold || grow || !fl90::pvOvfSlot()) && !roomFor(need, {{name.c_str(), scB}})) return nullptr;
+  for (const auto& item : missing) weights[item.first] = Wh(item.second);
   if (!fl90::pvOvfSlot()) (void)fl90::pvOvfDev();
+
+  wide_ada_slab::HeldSlabGuard next;
+  if (cold && !wide_ada_slab::allocHeldSlab(next.slab, totalB)) return nullptr;
   work = scratch<unsigned char>("dt.qkvmc", scB, false);
   if (!work) return nullptr;
-  if (!cold) return &it->second;
-  DiffQkvMcPackedW e;
-  if (keptMalloc(&e.w8, wB) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-  if (keptMalloc(&e.sW, sB) != cudaSuccess) {
-    cudaGetLastError();
-    CK(lfFree(e.w8)); ++MEM_GEN;
-    return nullptr;
+  if (!cold) return cache.entries.data();
+
+  std::vector<DiffQkvMcPackedW> entries(nblocks);
+  for (int b = 0; b < nblocks; ++b) {
+    uint8_t* base = next.slab.ptr + b * perBlk;
+    auto& e = entries[b];
+    e.w8 = reinterpret_cast<int8_t*>(base);
+    e.sW = reinterpret_cast<float*>(base + wB);
+    diff_qkv_mc_i8::packWeight(weights[b], ldW, C, N_out, e.w8, e.sW, STREAM);
+    CK(cudaGetLastError());
   }
-  diff_qkv_mc_i8::packWeight(wPtr, ldW, C, N_out, e.w8, e.sW, STREAM);
-  return &(cache[key] = e);
+  wide_ada_slab::freeHeldSlabOne(cache.slab, true);
+  cache.entries.swap(entries);
+  cache.weights.swap(weights);
+  cache.dev = curDev; cache.c = C; cache.width = N_out; cache.stride = ldW;
+  cache.slab = next.release();
+  return cache.entries.data();
 }
 #endif
 
@@ -6082,6 +6121,30 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
   }
 #endif
+#if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
+  const DiffQkvMcPackedW* mcQkvSlab = nullptr;
+  unsigned char* mcWork = nullptr;
+  int mcQkvSlabNOut = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    const int mcMode = diff_qkv_mc_i8::activeMode();
+    const bool mcModelOk = (ccOf() == 89) ? (DIFF_I8_ADA_MODEL && fp8Tensor())
+                                          : (DIFF_I8_MODEL && int8Asked());
+    const bool mcDiffI8Hyb = (anyUp || DIFF_I8_HYB_QK) && !(LF_DIFF_I8_HAD256 && ((C & 255) == 0));
+    const bool mcBlk16 = (C == 768) && diffBlk16Active();
+    const bool mcQkv8 = (diffE8Lt() && !anyUp) && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+    const bool mcWant2Wd = (mcMode == 1) && LF_DIFF_I8_V2 && useDiffI8Qkv && mcDiffI8Hyb && krows >= 512 && (Wd & 63) == 0;
+    const bool mcWant4Wd = (mcMode == 2 && (mcDiffI8Hyb || !useDiffI8Qkv)) || (mcMode == 1 && !useDiffI8Qkv);
+    const int mcNOut = mcWant2Wd ? 2 * Wd : (mcWant4Wd ? 4 * Wd : 0);
+    if (mcNOut > 0 && lfmath::allowApprox() && mcModelOk && !DENOISER16 && !mcBlk16 &&
+        !fp8Denoiser() && !mcQkv8 && !tok && !shardedQ &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        grows && (size_t)krows == (size_t)NS * n &&
+        diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, mcNOut, 4 * Wd, 4 * Wd)) {
+      mcQkvSlab = diffQkvMcPrepareSlab(Tn, tc.nblocks, perSuper, C, Wd, mcNOut, (int)NS, n, mcWork);
+      if (mcQkvSlab) mcQkvSlabNOut = mcNOut;
+    }
+  }
+#endif
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
@@ -6169,20 +6232,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
     const DiffQkvMcPackedW* mcQkvW = nullptr;
     int mcQkvNOut = 0;
-    unsigned char* mcWork = nullptr;
 #endif
     if constexpr (std::is_same_v<T, half>) {
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
-      const bool mcAsk = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                         lfmath::allowApprox() && (int8Asked() || (ccOf() == 89 && fp8Tensor())) &&
-                         !DENOISER16 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !tok && !shardedQ &&
-                         grows && (size_t)krows == (size_t)NS * n;
-      const int mcMode = diff_qkv_mc_i8::activeMode();
-      if (mcAsk && mcMode == 2 && (diffI8Hyb || !useDiffI8Qkv) &&
-          diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 4 * Wd, 4 * Wd, 4 * Wd)) {
-        std::string wqMc = qkvgWeight(B, C, Wd, false);
-        mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 4 * Wd, 4 * Wd, (int)NS, n, mcWork);
-        if (mcQkvW) { mcQkvNOut = 4 * Wd; }
+      const bool mcBlkOk = mcQkvSlab && !blk16 && !qkv8 && !qkvHyb && !qkvOnly;
+      if (mcBlkOk && mcQkvSlabNOut == 4 * Wd) {
+        mcQkvW = &mcQkvSlab[b];
+        mcQkvNOut = 4 * Wd;
       }
       if (!mcQkvW && useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
@@ -6193,17 +6249,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvVgI8 = diffi8::prepareLinearSlice(Wh(wqI8), krows, C, 4 * Wd, 2 * Wd, 2 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd) + 2 * Wd);
       }
-      if (!mcQkvW && mcAsk && mcMode == 1) {
-        if (wQkvVgI8 && diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 2 * Wd, 4 * Wd, 4 * Wd)) {
-          std::string wqMc = qkvgWeight(B, C, Wd, false);
-          mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 2 * Wd, 4 * Wd, (int)NS, n, mcWork);
-          if (mcQkvW) { mcQkvNOut = 2 * Wd; }
-        } else if (!wQkvI8 && !wQkvVgI8 &&
-                   diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 4 * Wd, 4 * Wd, 4 * Wd)) {
-          std::string wqMc = qkvgWeight(B, C, Wd, false);
-          mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 4 * Wd, 4 * Wd, (int)NS, n, mcWork);
-          if (mcQkvW) { mcQkvNOut = 4 * Wd; }
-        }
+      if (!mcQkvW && mcBlkOk && mcQkvSlabNOut == 2 * Wd && wQkvVgI8) {
+        mcQkvW = &mcQkvSlab[b];
+        mcQkvNOut = 2 * Wd;
       }
 #else
       if (useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
