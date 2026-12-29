@@ -2179,18 +2179,22 @@ static int foldMain(int argc, char** argv) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
     if (NS && xs.empty()) return 1;
-    if (dealt) {
 #if LF_PV_PHASE_TRACE
-    // The scored path normally checks again only after confidence.
-    // Peek at the sticky bit without consuming it or resetting the bins.
-    if (NS && !noConfidence && fl90::PV_HACC_USED && !fl90::PV_HACC_OFF) {
+    // Sample the sticky flag before any confidence work, including the
+    // single-GPU path. Only retryGroup consumes it and the diagnostic bins.
+    auto tracePhase = [&](const char* phase, size_t first, size_t count) {
+      const bool read = fl90::PV_HACC_USED && !fl90::PV_HACC_OFF;
       unsigned flag = 0;
-      CK(cudaMemcpyAsync(&flag, fl90::pvOvfDev(), sizeof flag, cudaMemcpyDeviceToHost, STREAM));
-      CK(cudaStreamSynchronize(STREAM));
-      fprintf(stderr, "pv-phase seed=%llu n=%d after=sampler overflow=%u\n",
-              (unsigned long long)seedGroups[gi][0], t.n, flag);
-    }
+      if (read) {
+        CK(cudaMemcpyAsync(&flag, fl90::pvOvfDev(), sizeof flag, cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+      }
+      fprintf(stderr, "pv-phase seed=%llu n=%d after=%s first=%zu count=%zu rank=%d read=%d overflow=%d\n",
+              (unsigned long long)seedGroups[gi][0], t.n, phase, first, count, mg::RANK, (int)read, read ? (int)flag : -1);
+    };
+    if (NS && !noConfidence) tracePhase("sampler", c0, cn);
 #endif
+    if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
       for (size_t k = 0, j = 0; k < cn; ++k)
@@ -2239,6 +2243,9 @@ static int foldMain(int argc, char** argv) {
         ConfidenceOut ck = confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
                                           false, {}, /*needPde=*/false);
         HF3_CONF_POSITIONS = nullptr;
+#if LF_PV_PHASE_TRACE
+        tracePhase("scored", c0 + k, 1);
+#endif
         if (ck.plddt.size() != nd || ck.pae.size() != nn || ck.tmTerm.size() != nn) {
           fprintf(stderr, "dealt confidence: sample %zu's outputs are not %zu / %zu long\n", k, nd, nn); lfExit(1);
         }
@@ -2540,6 +2547,9 @@ static int foldMain(int argc, char** argv) {
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
                             }), /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
         CONF_DEFER = nullptr;
+#if LF_PV_PHASE_TRACE
+        tracePhase("scored", c0 + k, 1);
+#endif
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
