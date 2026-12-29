@@ -3793,6 +3793,7 @@ wide_adapt_agg_bias_k(
   const int q0 = qb * WIDE_QB;
   const int q1 = min(N, q0 + WIDE_QB);
   const int qCnt = q1 - q0;
+  if (qCnt <= 0) return;
   const half* bHead = bias_log2 + (size_t)h * N * stride;
   const size_t outBase = ((size_t)h * NQ_BLK + qb) * NK_BLK;
 
@@ -3807,7 +3808,8 @@ wide_adapt_agg_bias_k(
     const int sub = tid & 3;
     const bool liveQ = (qIdx < qCnt);
     const half* qRow = bHead + (size_t)(liveQ ? (q0 + qIdx) : 0) * stride;
-    float mx = -1e30f;
+    const float ninf = __int_as_float(0xff800000);
+    float mx = ninf;
     int bad = 0;
     if (liveQ) {
       for (int kb = sub; kb < NK_BLK; kb += 4) {
@@ -3860,7 +3862,7 @@ wide_adapt_agg_bias_k(
     esum += __shfl_xor_sync(0xffffffffu, esum, 2);
 
     if (sub == 0) {
-      s_row_lse[qIdx] = (liveQ && !bad) ? (mx + logf(fmaxf(esum, 1e-30f))) : 0.0f;
+      s_row_lse[qIdx] = (liveQ && !bad) ? (mx + logf(fmaxf(esum, 1.0f))) : 0.0f;
       if (liveQ && bad) atomicOr(&s_any_bad, 1);
     }
   }
@@ -3875,42 +3877,57 @@ wide_adapt_agg_bias_k(
     return;
   }
 
-  // Pass 2: warp stripes across kb, 32 lanes = 32 queries in qb -> exact b_qavg & b_qmax.
+  // Pass 2: warp stripes across kb, 32 lanes = 32 queries in qb -> exact log-space b_qavg & b_qmax (no probability floor).
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const bool liveLane = (lane < qCnt);
   const float rlse = liveLane ? s_row_lse[lane] : 0.0f;
   const half* qRow = bHead + (size_t)(liveLane ? (q0 + lane) : 0) * stride;
-  const float invQ = 1.0f / (float)max(qCnt, 1);
+  const float invQ = 1.0f / (float)qCnt;
 
+  const float ninf = __int_as_float(0xff800000);
   for (int kb = warp; kb < NK_BLK; kb += 4) {
-    float p = 0.0f;
+    float lp = ninf;
     if (liveLane) {
       const int k0 = kb * BK;
+      float bmx = ninf;
+      float bsum = 0.0f;
       if (k0 + BK <= N) {
         const uint4 v4 = *reinterpret_cast<const uint4*>(qRow + k0);
         const half2* h2 = reinterpret_cast<const half2*>(&v4);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float2 f = __half22float2(h2[j]);
-          p += __expf(f.x * INV_LOG2E - rlse) + __expf(f.y * INV_LOG2E - rlse);
+          bmx = fmaxf(bmx, fmaxf(f.x * INV_LOG2E, f.y * INV_LOG2E));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2[j]);
+          bsum += __expf(f.x * INV_LOG2E - bmx) + __expf(f.y * INV_LOG2E - bmx);
         }
       } else {
         for (int k = k0; k < N; ++k) {
-          p += __expf(__half2float(qRow[k]) * INV_LOG2E - rlse);
+          bmx = fmaxf(bmx, __half2float(qRow[k]) * INV_LOG2E);
+        }
+        for (int k = k0; k < N; ++k) {
+          bsum += __expf(__half2float(qRow[k]) * INV_LOG2E - bmx);
         }
       }
+      lp = (bmx + logf(fmaxf(bsum, 1.0f))) - rlse;
     }
-    float sumP = p;
-    float maxP = p;
+    float m_lp = lp;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      sumP += __shfl_down_sync(0xffffffffu, sumP, off);
-      maxP = fmaxf(maxP, __shfl_down_sync(0xffffffffu, maxP, off));
+      m_lp = fmaxf(m_lp, __shfl_xor_sync(0xffffffffu, m_lp, off));
+    }
+    float sumE = liveLane ? __expf(lp - m_lp) : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sumE += __shfl_down_sync(0xffffffffu, sumE, off);
     }
     if (lane == 0) {
-      b_qavg_out[outBase + kb] = logf(fmaxf(sumP * invQ, 1e-30f));
-      b_qmax_out[outBase + kb] = logf(fmaxf(maxP, 1e-30f));
+      b_qavg_out[outBase + kb] = m_lp + logf(sumE * invQ);
+      b_qmax_out[outBase + kb] = m_lp;
     }
   }
 #else
@@ -3954,9 +3971,9 @@ inline void armAdaptHist() {
 //     inflation on unselected tiles, zero max-over-32-queries sum explosion!):
 //       L_cov(kb)  = dot_c * scale + b_qavg(kb)
 //   - Single-query buried-peak guard checks max_{kb unselected} exp(b_qmax(kb)) (a MAX, not a
-//     sum!), bumping K=128->192->256 without falsely triggering DENSE.
-//   - Promotes to DENSE (BlkCnt=0) ONLY on non-finite inputs or truly flat/diffuse tiles where
-//     even K=256 covers < TAU_DENSE (default 0.45) of uninflated Z_cov.
+//     sum!), bumping K=128->192->256->DENSE so outlier queries never lose their peak block.
+//   - Promotes to DENSE (BlkCnt=0) on non-finite inputs, unselected single-query peak > ADAPT_PEAK_GAP,
+//     or truly flat/diffuse tiles where even K=256 covers < TAU_DENSE (default 0.45) of uninflated Z_cov.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 4)
 wide_adapt_topk_k(
@@ -3998,7 +4015,7 @@ wide_adapt_topk_k(
   __shared__ float s_scores[MAX_NK_BLK];
   __shared__ float s_qm[32];
   __shared__ float s_qs[32];
-  __shared__ float s_wred[6][4];
+  __shared__ float s_wred[7][4];
   __shared__ unsigned s_wins[16];
   __shared__ int s_force_dense;
   __shared__ int s_chosen;
@@ -4031,7 +4048,8 @@ wide_adapt_topk_k(
   const uint4* k_base4 = reinterpret_cast<const uint4*>(K_env + (size_t)gh * NK_BLK * 64);
   const uint8_t* k_bad_base = k_bad + (size_t)gh * NK_BLK;
 
-  float locMaxC = -1e30f;
+  const float ninf = __int_as_float(0xff800000);
+  float locMaxC = ninf;
   int locBad = 0;
 
   for (int kb = tid; kb < NK_BLK; kb += 128) {
@@ -4132,8 +4150,8 @@ wide_adapt_topk_k(
     }
   } else if (NK_BLK <= 256) {
     const int i0 = tid, i1 = tid + 128;
-    const float s0 = (i0 < NK_BLK) ? s_scores[i0] : -1e30f;
-    const float s1 = (i1 < NK_BLK) ? s_scores[i1] : -1e30f;
+    const float s0 = (i0 < NK_BLK) ? s_scores[i0] : ninf;
+    const float s1 = (i1 < NK_BLK) ? s_scores[i1] : ninf;
     int r0 = 0, r1 = 0;
 #pragma unroll 8
     for (int j = 0; j < NK_BLK; ++j) {
@@ -4145,10 +4163,10 @@ wide_adapt_topk_k(
     if (i1 < NK_BLK) rk[1] = r1;
   } else {
     const int i0 = tid, i1 = tid + 128, i2 = tid + 256, i3 = tid + 384;
-    const float s0 = (i0 < NK_BLK) ? s_scores[i0] : -1e30f;
-    const float s1 = (i1 < NK_BLK) ? s_scores[i1] : -1e30f;
-    const float s2 = (i2 < NK_BLK) ? s_scores[i2] : -1e30f;
-    const float s3 = (i3 < NK_BLK) ? s_scores[i3] : -1e30f;
+    const float s0 = (i0 < NK_BLK) ? s_scores[i0] : ninf;
+    const float s1 = (i1 < NK_BLK) ? s_scores[i1] : ninf;
+    const float s2 = (i2 < NK_BLK) ? s_scores[i2] : ninf;
+    const float s3 = (i3 < NK_BLK) ? s_scores[i3] : ninf;
     int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
 #pragma unroll 8
     for (int j = 0; j < NK_BLK; ++j) {
@@ -4165,7 +4183,7 @@ wide_adapt_topk_k(
   }
 
   float g16 = 0.0f, g24 = 0.0f, g32 = 0.0f;
-  float maxU16 = -1e30f, maxU24 = -1e30f;
+  float maxU16 = ninf, maxU24 = ninf, maxU32 = ninf;
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     const int idx = tid + c * 128;
@@ -4181,6 +4199,7 @@ wide_adapt_topk_k(
         const float bp = b_qmax[b_off + idx];
         maxU16 = fmaxf(maxU16, bp);
         if (r >= 24) maxU24 = fmaxf(maxU24, bp);
+        if (r >= 32) maxU32 = fmaxf(maxU32, bp);
       }
     }
   }
@@ -4191,6 +4210,7 @@ wide_adapt_topk_k(
     g32 += __shfl_down_sync(0xffffffffu, g32, off);
     maxU16 = fmaxf(maxU16, __shfl_down_sync(0xffffffffu, maxU16, off));
     maxU24 = fmaxf(maxU24, __shfl_down_sync(0xffffffffu, maxU24, off));
+    maxU32 = fmaxf(maxU32, __shfl_down_sync(0xffffffffu, maxU32, off));
   }
   if (lane == 0) {
     s_wred[1][warp] = g16;
@@ -4198,6 +4218,7 @@ wide_adapt_topk_k(
     s_wred[3][warp] = g32;
     s_wred[4][warp] = maxU16;
     s_wred[5][warp] = maxU24;
+    s_wred[6][warp] = maxU32;
   }
   __syncthreads();
 
@@ -4207,6 +4228,7 @@ wide_adapt_topk_k(
     const float cov32 = (s_wred[3][0] + s_wred[3][1] + s_wred[3][2] + s_wred[3][3]) * invZC;
     const float u16 = fmaxf(fmaxf(s_wred[4][0], s_wred[4][1]), fmaxf(s_wred[4][2], s_wred[4][3]));
     const float u24 = fmaxf(fmaxf(s_wred[5][0], s_wred[5][1]), fmaxf(s_wred[5][2], s_wred[5][3]));
+    const float u32 = fmaxf(fmaxf(s_wred[6][0], s_wred[6][1]), fmaxf(s_wred[6][2], s_wred[6][3]));
     const float logGap = (LF_SPARSE_GRID80_ADAPT_PEAK_GAP == 350)
         ? LOG_PEAK_GAP
         : ((LF_SPARSE_GRID80_ADAPT_PEAK_GAP >= 1000) ? 1e30f : logf((float)LF_SPARSE_GRID80_ADAPT_PEAK_GAP * 0.001f));
@@ -4215,7 +4237,7 @@ wide_adapt_topk_k(
       chosen = 16;
     } else if (24 < NK_BLK && cov24 >= TAU192 && u24 <= logGap) {
       chosen = 24;
-    } else if (32 < NK_BLK && cov32 >= TAU_DENSE) {
+    } else if (32 < NK_BLK && cov32 >= TAU_DENSE && u32 <= logGap) {
       chosen = 32;
     }
     s_chosen = chosen;
@@ -4266,7 +4288,8 @@ wide_adapt_topk_k(
 // ---------------------------------------------------------------------------
 // Adaptive-K Wide Kernel 4: Dynamic-Slab Pure-16-bit Tensor Core Attention
 //   - Consumes per-(g, h, qb) real-key budget BlkCnt in {16, 24, 32, 0=dense}.
-//   - Single computeSlab body -> minimal register/I-cache pressure, 40 KB SMEM -> 4 CTAs/SM on sm_80.
+//   - Single computeSlab body -> minimal register/I-cache pressure, 40 KB dyn + 128 B static SMEM ->
+//     3 CTAs/SM on 164 KB sm_80 (accounting for 1 KB/CTA runtime reservation).
 //   - Reverses row-pair launch order so tail ligand/short-chain rows execute in Wave 0 (zero tail-wave drag).
 //   - Exact out-of-range key masking for both odd N and dense final partial slab (n & 63 != 0).
 // ---------------------------------------------------------------------------
@@ -4288,7 +4311,7 @@ sparseFlash80AdaptK(
   constexpr size_t KV_BYTES = (size_t)RR * 2 * BK_SLAB * D * 2;  // 16,384 B
   constexpr size_t B_BYTES  = (size_t)BQ * BK_SLAB * 2;          //  4,096 B
   constexpr size_t STAGE    = KV_BYTES + B_BYTES;                // 20,480 B
-  static_assert(2 * STAGE == WIDE_SMEM_BYTES, "exact 40 KB (4 CTAs/SM on 164 KB sm_80)");
+  static_assert(2 * STAGE == WIDE_SMEM_BYTES, "exact 40 KB dynamic SMEM (3 CTAs/SM on 164 KB sm_80 with 1 KB/CTA runtime reservation)");
 
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ int sBlk[WIDE_ADAPT_MAX_NK];
@@ -4392,7 +4415,7 @@ sparseFlash80AdaptK(
 
   uint32_t o[4][2] = {};
   uint32_t lsH0 = 0u, lsH1 = 0u;
-  __half2 mxh = sgAsH2(0xFBFFFBFFu);
+  __half2 mxh = sgAsH2(0xFC00FC00u);  // (-Inf, -Inf) so all-(-Inf) initial slabs never produce (-Inf)-(-Inf)=NaN
   const __half2 h8 = __float2half2_rn(8.0f);
 
   auto computeSlab = [&](int slab, int st, bool isFirst) {
@@ -4451,9 +4474,15 @@ sparseFlash80AdaptK(
     uint32_t vb[2][4];
     sgLdsm4t(vb[0], V + (uint32_t)(sgKvSwizzle(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
 
-    const __half2 nm = isFirst ? sgAsH2(m) : __hmax2_nan(mxh, sgAsH2(m));
+    const __half2 nm = __hmax2_nan(mxh, sgAsH2(m));
+    // Replace -Inf (0xFC00) lanes with 0.0 when subtracting so all-(-Inf) initial slabs yield
+    // exp2(-Inf) = 0 without (-Inf)-(-Inf) = NaN, while keeping +Inf and NaN propagation intact.
+    const uint32_t nmRaw = sgAsU32(nm);
+    const uint32_t nmSafeU =
+        (((nmRaw & 0xFFFFu) == 0xFC00u) ? 0u : (nmRaw & 0xFFFFu)) |
+        (((nmRaw & 0xFFFF0000u) == 0xFC000000u) ? 0u : (nmRaw & 0xFFFF0000u));
     if (!isFirst && __any_sync(0xffffffffu, sgAsU32(__hgt2(nm, mxh)) != 0u)) {
-      const uint32_t sc2 = sgEx2h2(sgAsU32(__hsub2(mxh, nm)));
+      const uint32_t sc2 = sgEx2h2(sgAsU32(__hsub2(mxh, sgAsH2(nmSafeU))));
       const __half2 hc0 = sgAsH2(__byte_perm(sc2, sc2, 0x1010u));
       const __half2 hc1 = sgAsH2(__byte_perm(sc2, sc2, 0x3232u));
 #pragma unroll
@@ -4466,9 +4495,8 @@ sparseFlash80AdaptK(
     }
     mxh = nm;
 
-    const uint32_t nmU = sgAsU32(mxh);
-    const __half2 hm0 = sgAsH2(__byte_perm(nmU, nmU, 0x1010u));
-    const __half2 hm1 = sgAsH2(__byte_perm(nmU, nmU, 0x3232u));
+    const __half2 hm0 = sgAsH2(__byte_perm(nmSafeU, nmSafeU, 0x1010u));
+    const __half2 hm1 = sgAsH2(__byte_perm(nmSafeU, nmSafeU, 0x3232u));
 
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
@@ -4584,7 +4612,7 @@ template <class OT>
 inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, OT* out,
                                 int n, int heads, size_t rows, float scale, bool trOut,
                                 void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
-  if (!bias || !metaBuf || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
+  if (!bias || !metaBuf || n <= 0 || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out | (uintptr_t)metaBuf) & 15) != 0) return false;
   const int nqBlk = (n + WIDE_QB - 1) / WIDE_QB;
   const int nkBlk = (n + BK - 1) / BK;
@@ -4680,7 +4708,7 @@ bool wideReady() {
     return false;
   }
   const int cc = major * 10 + minor;
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86) : (cc == 80);
+  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80);
   if (!ccOk || (size_t)maxSmemOptIn < WIDE_SMEM_BYTES || (size_t)perSm < 2 * WIDE_SMEM_BYTES) {
     state = 0;
     return false;

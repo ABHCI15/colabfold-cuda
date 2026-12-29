@@ -920,14 +920,15 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_SPARSE_GRID80_WIDE_OPENDDE
 #define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (the same: too few seeds)
 #endif
+    // Keep the fixed-K model choices above, including the eight-seed RF3 result.
     const bool wideFixedModel =
         m == "openbind0" || m == "boltz2" || (LF_SPARSE_GRID80_WIDE_RF3 && m == "rosettafold3") ||
         (LF_SPARSE_GRID80_WIDE_PROTENIX2 && m == "protenix2") || (LF_SPARSE_GRID80_WIDE_OPENDDE && m == "opendde");
 #if LF_SPARSE_GRID80_ADAPTIVE
     // Keep already-ON fixed K=128 models (OpenBind-0, Boltz-2, RoseTTAFold-3) on their fast fixed-K path;
-    // apply Adaptive-K (K in {128, 192, 256, dense}) to the remaining dense AF3 models under --approx.
+    // apply Adaptive-K (K in {128, 192, 256, dense}) to the remaining D=32 dense AF3 models under --approx.
     const bool wideAdaptModel = !wideFixedModel &&
-        (m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2" || m == "chai1");
+        (m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2");
     sparsegrid80::WIDE_ADAPT_ON = lfmath::allowApprox() && wideAdaptModel && sparsegrid80::wideAdaptReady();
     sparsegrid80::WIDE_ON = (lfmath::allowApprox() && wideFixedModel && sparsegrid80::wideReady()) ||
                             sparsegrid80::WIDE_ADAPT_ON;
