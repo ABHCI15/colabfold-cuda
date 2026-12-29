@@ -558,7 +558,7 @@ static int foldMain(int argc, char** argv) {
   cublasWarm.join();
   {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
-    DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
+    DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1");
     DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
     DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
     DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
@@ -977,7 +977,8 @@ static int foldMain(int argc, char** argv) {
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
     const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
-    const bool i8Mol1 = (LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1";
+    const bool i8Mol1Ada = LF_DIFF_I8_MOL1_ADA && m == "mol1" && ccOf() == 89;
+    const bool i8Mol1 = ((LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1") || i8Mol1Ada;
     const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
@@ -991,7 +992,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
                      (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
-                     (LF_DIFF_I8_MOL1_HYB && m == "mol1") ||
+                     (LF_DIFF_I8_MOL1_HYB && m == "mol1") || i8Mol1Ada ||
                      (LF_DIFF_I8_OPENDDE_V2_HYB && m == "opendde_v2") ||
                      (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12

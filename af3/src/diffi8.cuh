@@ -1004,6 +1004,9 @@ inline int smCount() {
   return sms;
 }
 
+#ifndef LF_DIFF_I8_MOL1_ADA
+#define LF_DIFF_I8_MOL1_ADA 1       // (Mol-1 in #803's form on an RTX 40 or L40S; LF_DIFF_I8_MOL1 is every card's switch and not scored)
+#endif
 #ifndef LF_DIFF_I8_ROOM
 #define LF_DIFF_I8_ROOM 1
 #endif
