@@ -515,9 +515,14 @@ __global__ void aeScaleAddOutBfK(const float* __restrict__ base, const float* __
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)rows * D) return;
   const size_t r = t / D; const int c = (int)(t % D);
+  if (mask[r] == 0.f) {
+    out[t] = base[t];
+    if (xBf) xBf[t] = __float2bfloat16(0.f);
+    return;
+  }
   const float xv = x[t];
   if (xBf) xBf[t] = __float2bfloat16(xv);
-  out[t] = mask[r] == 0.f ? base[t] : (base[t] + xv / (1.f + expf(-g[c])));
+  out[t] = base[t] + xv / (1.f + expf(-g[c]));
 }
 // 2D coalesced non-atomic reduction + dx write for aeScaleAdd backward
 __global__ void aeScaleAddBwd2DBfK(const bf* __restrict__ xBf, const float* __restrict__ g,
@@ -531,7 +536,13 @@ __global__ void aeScaleAddBwd2DBfK(const bf* __restrict__ xBf, const float* __re
     const float s = 1.f / (1.f + expf(-g[c])), ds = s * (1.f - s);
     for (int r = (int)blockIdx.y * 8 + ty; r < rows; r += (int)gridDim.y * 8) {
       const size_t t = (size_t)r * D + c;
-      const float dv = mask[r] == 0.f ? 0.f : d[t];
+      // Match aeScaleAddBwdK: masked rows must not multiply zero by non-finite saves.
+      if (mask[r] == 0.f) {
+        if (dx) dx[t] = 0.f;
+        if (dxBf) dxBf[t] = __float2bfloat16(0.f);
+        continue;
+      }
+      const float dv = d[t];
       const float dxv = dv * s;
       if (dx) dx[t] = dxv;
       if (dxBf) dxBf[t] = __float2bfloat16(dxv);
