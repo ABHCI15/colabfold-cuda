@@ -10,6 +10,9 @@
 #ifndef LF_FL8_BIAS_FIRST
 #define LF_FL8_BIAS_FIRST 0   // bit 0 LAST=16, bit 1 LAST=32
 #endif
+#ifndef LF_FL8_3W
+#define LF_FL8_3W 0
+#endif
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
@@ -888,12 +891,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int qFullP8 = p8Rem1 ? ((qt1 - 5) >> 2) : ((qt1 - 2) >> 2);
   const int perRowP8 = qFullP8 + (p8Rem1 ? 1 : 0);
   const int perSgP8 = 2 * perRowP8 + 1, rg8 = rg4 >> 1;
+#if !LF_FL8_EPILOGUE_OPT
   const int totalItemsP8 = rg8 * heads * perSgP8;
+#endif
   // At LAST=32 the regular dispatcher passes PAIR8=2. Its PAIR8=1
   // specialization below checks the producer settings on the host.
   constexpr bool fixedP8 = LF_FL8_P8_TEN >= 2 && LAST == 32 && ROW_HEADS && PAIR8 == 1 &&
                            APPROX && V8T == 2 && GATHER_E8 && ONE_FENCE && QWG && !GATED && !SPARSE;
+#if LF_FL8_3W
   const bool use3w = !fixedP8 && (bal.kvFirst == 3);
+#else
+  constexpr bool COMPILE_3W = !ROW_HEADS && ((SPLIT && SPARSE) || (LAST == 16 && GATED));
+  const bool use3w = COMPILE_3W && !fixedP8 && (bal.kvFirst == 3);
+#endif
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, use3w ? 2 : 1); barInit(empty + s, 16); }
     for (int qs = 0; qs < QSLOTS; ++qs) { barInit(qFull + qs, 1); barInit(qEmpty + qs, 16); }
@@ -958,6 +968,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const bool dynOn = DYN_T && !use3w && (bal.ticket != nullptr);
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
+#if LF_FL8_EPILOGUE_OPT
+      const int totalItemsP8 = rg8 * heads * perSgP8;
+#endif
       int item;
 #if LF_FL8_4X4_OPT
       if constexpr (V8T == 2) {
@@ -1333,6 +1346,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     uint64_t polQ = 0, polB = 0;
     if (hintQ) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ));
     if (hintB) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polB));
+#if LF_FL8_3W
     if (use3w) {
       if (pTid == 0) {
         uint32_t u = 0;
@@ -1489,6 +1503,119 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         if constexpr (SPARSE) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if constexpr (LAST < 64) {
+            spRem |= (1u << (tiles - 1));
+            spMeta[qs] = (uint32_t)__popc(spRem);
+          } else {
+            spMeta[qs] = ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u);
+          }
+        }
+        const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
+        const int qHp = fixedP8 ? 0 : p.qHp;
+        const int qC0 = qHp ? 0 : (h * D), qR0 = row0 + h * qHp;
+        barExpect(qFull + qs, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, qC0, q0,          qR0);
+        tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, qC0, q0 + BQ,     qR0);
+        if constexpr (PAIR8) {
+          if (isPair) {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0,      qR0 + 4);
+            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + BQ, qR0 + 4);
+          } else {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+            if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+          }
+        } else {
+          tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+          if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+        }
+        if constexpr (SPARSE) {
+#pragma unroll 1
+          for (uint32_t rem = spRem; rem != 0u; rem &= (rem - 1u)) {
+            issueKV(__ffs(rem) - 1);
+          }
+        } else {
+#pragma unroll 1
+          for (int t = tStart; t < tiles; ++t) {
+            issueKV(t);
+          }
+        }
+      }
+    }
+#else
+    auto runProd1w = [&]() __attribute__((always_inline)) {
+      uint32_t u = 0;
+      int q0, row0, h; bool isTrip, isPair;
+      auto prodNext = [&](int k) -> bool {
+        if constexpr (DYN_T) {
+          if (dynOn) {
+            dynItem = (int)atomicAdd(bal.ticket, 1u);
+            if (itemAt(k, q0, row0, h, isTrip, isPair)) return true;
+            const int qs = (QSLOTS == 2) ? (k & 1) : 0;
+            const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
+            if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
+            spMeta[2 + qs] = 0x7fffffffu;   // sentinel: no item; completes qFull with no bytes
+            barExpect(qFull + qs, 0u);
+            return false;
+          }
+        }
+        return itemAt(k, q0, row0, h, isTrip, isPair);
+      };
+      for (int k = 0; prodNext(k); ++k) {
+        const uint32_t stgBytes = IS_P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 2 * (K_BLK + V_TX)) : (uint32_t)((isTrip ? 3 : 4) * BIAS_B + K_BLK + V_TX))
+                                        : ((isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX);
+        auto issueKV = [&](int t) {
+          const int s = (int)(u % NST);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+          const uint32_t st = su(smem) + (uint32_t)s * STG;
+          barExpect(full + s, stgBytes);
+          auto tmaB = [&](uint32_t d, int qc) { if constexpr (BIAS_T) tma3H(hintB, polB, d, &p.mb, full + s, qc, t * BK, h); else tma3H(hintB, polB, d, &p.mb, full + s, t * BK, qc, h); };
+          auto issueB = [&]() {
+            tmaB(st,              q0);
+            tmaB(st + BIAS_B,     q0 + BQ);
+            if (!isPair) {
+              tmaB(st + 2 * BIAS_B, q0 + 2 * BQ);
+              if (!isTrip) tmaB(st + 3 * BIAS_B, q0 + 3 * BQ);
+            }
+          };
+          if constexpr (V8T == 2) {
+            constexpr bool biasFirst = ROW_HEADS && GATHER_E8 && QWG && !GATED && !SPARSE &&
+                ((LAST == 16 && (LF_FL8_BIAS_FIRST & 1)) || (LAST == 32 && (LF_FL8_BIAS_FIRST & 2)));
+            if constexpr (biasFirst) issueB();
+            tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, row0 >> 2);
+            if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, (row0 >> 2) + 1); }
+            if constexpr (!biasFirst) issueB();
+          } else {
+            issueB();
+            if (V8T == 0 && p.pv8tPack) {
+              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, row0 >> 2);
+              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, (row0 >> 2) + 1); }
+            } else {
+              tma3(st + KV0_OFF, &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0);
+              if constexpr (V8T == 1) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) tma3(st + KV0_OFF + K_BLK + r * V_ROW, &p.mg, full + s, 0, t * 128 + h * D, row0 + r);
+              } else {
+                tma3(st + KV0_OFF + K_BLK, &p.mq, full + s, 2 * Wd + h*D, t * BK, row0);
+                if constexpr (PAIR8) {
+                  if (isPair) {
+                    tma3(st + KV1_OFF,         &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                    tma3(st + KV1_OFF + K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                  }
+                }
+              }
+            }
+          }
+          ++u;
+        };
+        const int tStart = (!fixedP8 && !SPARSE && k > 0 && bal.kvFirst) ? (bal.kvFirst >= 2 ? 2 : 1) : 0;
+        for (int t = 0; t < tStart; ++t) issueKV(t);
+        const int qs = (QSLOTS == 2) ? (k & 1) : 0;
+        const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
+        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
+        uint32_t spRem = 0u;
+        if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
+        if constexpr (SPARSE) {
+          spRem = getItemMask(q0, row0, h, isTrip, isPair);
+          if constexpr (LAST < 64) {
             // Pinning the partial physical last tile keeps LAST < 64 on one dense-shaped consumer loop (eliminates
             // branch duplication & stack spills while beating the old two-path consumer even with the extra tail tile).
             spRem |= (1u << (tiles - 1));
@@ -1527,7 +1654,96 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           }
         }
       }
+    };
+    if constexpr (COMPILE_3W) {
+    if (use3w) {
+      if (pTid == 0) {
+        uint32_t u = 0;
+        int q0, row0, h; bool isTrip, isPair;
+        for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
+          const uint32_t bBytes = isPair ? (uint32_t)(2 * BIAS_B) : (isTrip ? (uint32_t)(3 * BIAS_B) : (uint32_t)(4 * BIAS_B));
+#pragma unroll 1
+          for (int t = 0; t < tiles; ++t, ++u) {
+            const int s = (int)(u % NST);
+            if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+            const uint32_t st = su(smem) + (uint32_t)s * STG;
+            barExpect(full + s, bBytes);
+            auto tmaB = [&](uint32_t d, int qc) { if constexpr (BIAS_T) tma3H(hintB, polB, d, &p.mb, full + s, qc, t * BK, h); else tma3H(hintB, polB, d, &p.mb, full + s, t * BK, qc, h); };
+            tmaB(st,              q0);
+            tmaB(st + BIAS_B,     q0 + BQ);
+            if (!isPair) {
+              tmaB(st + 2 * BIAS_B, q0 + 2 * BQ);
+              if (!isTrip) tmaB(st + 3 * BIAS_B, q0 + 3 * BQ);
+            }
+          }
+        }
+      } else if (pTid == 32) {
+        uint32_t u = 0;
+        int q0, row0, h; bool isTrip, isPair;
+        constexpr uint32_t kv1Bytes = (uint32_t)K_BLK + V_TX;
+        for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
+          const uint32_t kvBytes = isPair ? (2u * kv1Bytes) : kv1Bytes;
+#pragma unroll 1
+          for (int t = 0; t < tiles; ++t, ++u) {
+            const int s = (int)(u % NST);
+            if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+            const uint32_t st = su(smem) + (uint32_t)s * STG;
+            barExpect(full + s, kvBytes);
+            if constexpr (V8T == 2) {
+              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, row0 >> 2);
+              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, (row0 >> 2) + 1); }
+            } else if (V8T == 0 && p.pv8tPack) {
+              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, row0 >> 2);
+              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, (row0 >> 2) + 1); }
+            } else {
+              tma3(st + KV0_OFF, &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0);
+              if constexpr (V8T == 1) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) tma3(st + KV0_OFF + K_BLK + r * V_ROW, &p.mg, full + s, 0, t * 128 + h * D, row0 + r);
+              } else {
+                tma3(st + KV0_OFF + K_BLK, &p.mq, full + s, 2 * Wd + h*D, t * BK, row0);
+                if constexpr (PAIR8) {
+                  if (isPair) {
+                    tma3(st + KV1_OFF,         &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                    tma3(st + KV1_OFF + K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (pTid == 64) {
+        int q0, row0, h; bool isTrip, isPair;
+        for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
+          const int qs = (QSLOTS == 2) ? (k & 1) : 0;
+          const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
+          if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
+          const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
+          const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
+          barExpect(qFull + qs, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+          tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, qC0, q0,          qR0);
+          tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, qC0, q0 + BQ,     qR0);
+          if constexpr (PAIR8) {
+            if (isPair) {
+              tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0,      qR0 + 4);
+              tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + BQ, qR0 + 4);
+            } else {
+              tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+              if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+            }
+          } else {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+            if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+          }
+        }
+      }
+    } else if (pTid == 0) {
+      runProd1w();
     }
+    } else if (pTid == 0) {
+      runProd1w();
+    }
+#endif
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory");
@@ -1677,9 +1893,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const GPre4x4 gpre0_1 = gatePre4x4<true, GATED>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
         const GPre4x4 gpre0_2 = gatePre4x4<true, GATED>(p, row0, wgU, h, q0 + BQ, warp, g, tig);
         const VCorr4x4 vcPre0 = vcorrPre4x4<true>(p, h, tig);
+#if LF_FL8_EPILOGUE_OPT
+        uint32_t bad0 = 0u;
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre0_0, &vcPre0, &bad0);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre0_1, &vcPre0, &bad0);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre0_2, &vcPre0, &bad0);
+        if ((bad0 & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre0_0, &vcPre0);
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre0_1, &vcPre0);
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre0_2, &vcPre0);
+#endif
       } else if constexpr (QWG && V8T == 2 && !ONE_FENCE) {
         const int wgU = __shfl_sync(~0u, wg, 0);
         const int tqA = (wgU < 2) ? 0 : 2, rA0 = (wgU & 1) * 2;
@@ -1740,9 +1964,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const GPre4x4 gpre1_1 = gatePre4x4<true, GATED>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
         const GPre4x4 gpre1_2 = gatePre4x4<true, GATED>(p, row0, wgU, h, q0 + BQ, warp, g, tig);
         const VCorr4x4 vcPre1 = vcorrPre4x4<true>(p, h, tig);
+#if LF_FL8_EPILOGUE_OPT
+        uint32_t bad1 = 0u;
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre1_0, &vcPre1, &bad1);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre1_1, &vcPre1, &bad1);
+        writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre1_2, &vcPre1, &bad1);
+        if ((bad1 & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre1_0, &vcPre1);
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre1_1, &vcPre1);
         writeOut4x4<true, true, GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre1_2, &vcPre1);
+#endif
       } else if constexpr (BS3_8D) {
         const int wgU = __shfl_sync(~0u, wg, 0);
         const int tqA = (wgU < 2) ? 0 : 2, rA0 = (wgU & 1) * 2;
@@ -1852,9 +2084,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const GPre4x4 gpre3_1 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0 + BQ, warp, g, tig);
       const GPre4x4 gpre3_2 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig);
       const VCorr4x4 vcPre3 = vcorrPre4x4<(V8T == 2)>(p, h, tig);
+#if LF_FL8_EPILOGUE_OPT
+      uint32_t bad3 = 0u;
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre3_0, &vcPre3, &bad3);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre3_1, &vcPre3, &bad3);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre3_2, &vcPre3, &bad3);
+      if ((bad3 & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre3_0, &vcPre3);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre3_1, &vcPre3);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre3_2, &vcPre3);
+#endif
       }
     } else if constexpr (QWG && V8T > 0) {
       const int bSlot = LF_FL8_4X4_OPT ? __shfl_sync(~0u, (PAIR8 && isPair) ? (wg & 1) : wg, 0) : ((PAIR8 && isPair) ? (wg & 1) : wg);
@@ -1961,10 +2201,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const GPre4x4 gpre4_2 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 2, h, qOut, warp, g, tig);
       const GPre4x4 gpre4_3 = gatePre4x4<(V8T == 2), GATED>(p, outRow0, 3, h, qOut, warp, g, tig);
       const VCorr4x4 vcPre4 = vcorrPre4x4<(V8T == 2)>(p, h, tig);
+#if LF_FL8_EPILOGUE_OPT
+      uint32_t bad4 = 0u;
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre4_0, &vcPre4, &bad4);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre4_1, &vcPre4, &bad4);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre4_2, &vcPre4, &bad4);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre4_3, &vcPre4, &bad4);
+      if ((bad4 & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+#else
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre4_0, &vcPre4);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre4_1, &vcPre4);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre4_2, &vcPre4);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8, GATED, false, HAS_GATE_LUT>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre4_3, &vcPre4);
+#endif
     } else if constexpr (QWG && V8T == 0 && !APPROX) {
       const int wgU = __shfl_sync(~0u, wg, 0);
       const int bSlot = (PAIR8 && isPair) ? (wgU & 1) : wgU;
@@ -2192,6 +2441,9 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   const int kvFirstVal = flKvFirst >= 0 ? flKvFirst : (useV8tPack ? 0 : 1);
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
+#if !LF_FL8_3W
+  if (bal.kvFirst == 3) { fprintf(stderr, "flash90_4x4: bal.kvFirst==3 requires LF_FL8_3W=1\n"); exit(1); }
+#endif
   const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132);
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = 1;
@@ -2299,53 +2551,67 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
         constexpr bool BT = decltype(btTag)::value;
         if constexpr (!decltype(spTag)::value) {
           if (usePair8) {
-            constexpr int P8_M = (LAST == 32) ? 2 : 1;
-            if (gatherE8) {
-              if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
+            auto launchP8 = [&](auto p8Tag) {
+              constexpr int P8_M = decltype(p8Tag)::value;
+              if (gatherE8) {
+                if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
 #if LF_FL_SP_PASSES != 0
-              if (spRun) {
-                static thread_local bool sReady = false;
-                launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
-                return;
-              }
-#endif
-#if LF_FL8_P8_TEN
-              // Ten Q tiles take four quads and one paired item per eight rows.
-              // Reserve PAIR8=2 (with the triple body) for the regular route.
-              if constexpr (LAST == 32 && decltype(rhTag)::value && CAN_1F_QWG) {
-                if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
-                  auto k10 = fl8HotK<F8x4<32, E5, true, true, false, 2, true, true, BT, true, 1>>();
-                  static thread_local bool ready10 = false;
-                  setSmemOnce4(k10, ready10, SMEM8T_P8);
-                  launchPdl4Bal(k10, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                if (spRun) {
+                  static thread_local bool sReady = false;
+                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
                   return;
                 }
-              }
 #endif
-              auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
-              static thread_local bool ready = false;
-              setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
-              return;
-            }
-            if (CAN_1F_QWG && fl8_1f) {
-#if LF_FL_SP_PASSES != 0
-              if (spRun) {
-                static thread_local bool sReady = false;
-                launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+#if LF_FL8_P8_TEN && !LF_FL8_EPILOGUE_OPT
+                // Ten Q tiles take four quads and one paired item per eight rows.
+                // Reserve PAIR8=2 (with the triple body) for the regular route.
+                if constexpr (LAST == 32 && decltype(rhTag)::value && CAN_1F_QWG) {
+                  if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
+                    auto k10 = fl8HotK<F8x4<32, E5, true, true, false, 2, true, true, BT, true, 1>>();
+                    static thread_local bool ready10 = false;
+                    setSmemOnce4(k10, ready10, SMEM8T_P8);
+                    launchPdl4Bal(k10, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                    return;
+                  }
+                }
+#endif
+                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
+                static thread_local bool ready = false;
+                setSmemOnce4(k, ready, SMEM8T_P8);
+                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
                 return;
               }
+              if (CAN_1F_QWG && fl8_1f) {
+#if LF_FL_SP_PASSES != 0
+                if (spRun) {
+                  static thread_local bool sReady = false;
+                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+                  return;
+                }
 #endif
-              auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>>();
-              static thread_local bool ready = false;
-              setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>>();
+                static thread_local bool ready = false;
+                setSmemOnce4(k, ready, SMEM8T_P8);
+                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              } else {
+                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, false, true, BT, false, P8_M>>();
+                static thread_local bool ready = false;
+                setSmemOnce4(k, ready, SMEM8T_P8);
+                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              }
+            };
+#if LF_FL8_EPILOGUE_OPT
+            // The remainder-one tail needs a triple. fixedP8 also assumes no Q hints or early KV.
+            if constexpr (LAST == 32) {
+              const bool p8Need2 = p8Rem1 || (LF_FL8_P8_TEN >= 2 && (p.qHp || p.qHint || bal.kvFirst));
+              if (p8Need2) launchP8(std::integral_constant<int, 2>{});
+              else         launchP8(std::integral_constant<int, 1>{});
             } else {
-              auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, false, true, BT, false, P8_M>>();
-              static thread_local bool ready = false;
-              setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              launchP8(std::integral_constant<int, 1>{});
             }
+#else
+            launchP8(std::integral_constant<int, (LAST == 32) ? 2 : 1>{});
+#endif
             return;
           }
         }

@@ -35,6 +35,16 @@
 #define FL8_4X4_HOT_E5(X)
 #endif
 
+// The remainder-two path can omit the triple body. Remainder one still needs PAIR8=2.
+#if LF_FL8_PV8_E5 != 0 && LF_FL8_EPILOGUE_OPT && LF_FL8_4X4_OPT
+#define FL8_4X4_HOT_PAIR(X) \
+  X(32, true, true, true, false, 2, true, true, false, true, 1, false, false) \
+  X(32, true, true, true, false, 2, true, true, true, false, 1, false, false) \
+  X(32, true, true, true, false, 2, true, true, true, true, 1, false, false)
+#else
+#define FL8_4X4_HOT_PAIR(X)
+#endif
+
 #if LF_FL8_PV8_E5 != 0 && LF_FL_SP_PASSES != 0
 #define FL8_4X4_HOT_SPARSE(X) \
   X(48, true, false, true, false, 2, true, true, false, true, 0, false, true) \
@@ -50,4 +60,5 @@
 #define FL8_4X4_HOT_LIST(X) \
   FL8_4X4_HOT_GATED(X) \
   FL8_4X4_HOT_E5(X) \
+  FL8_4X4_HOT_PAIR(X) \
   FL8_4X4_HOT_SPARSE(X)
