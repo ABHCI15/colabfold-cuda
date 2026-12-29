@@ -163,7 +163,9 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     return;
   }
 
-  setmaxnreg_inc<NW == 4 ? 112 : 160>();     // (640 threads start with 96 each: 61,440 in all)
+  // JOIN has two consumers. Match ginw90K256's 384-thread split.
+  // (24 + 2 * 240) * 128 = 64,512 registers, averaging 168 per lane.
+  setmaxnreg_inc<JOIN ? 240 : (NW == 4 ? 112 : 160)>();
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const int sg = lane >> 3, slane = lane & 7;
   const unsigned sgMask = 0xffu << (sg * 8);
