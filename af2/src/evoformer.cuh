@@ -1,6 +1,17 @@
 // The input embedder and the Evoformer block - af3-any-model's AF2 multimer graph
 // (alphafold3/af2/model/modules.py: EmbeddingsAndEvoformer, EvoformerIteration), float32.
 #pragma once
+// Hopper pair-stack fusion switches (af2.cu sets these to 1 when linking tout90_tu.cu/gout90_tu.cu;
+// standalone includers default them to 0 so expressions outside #if compile cleanly).
+#ifndef LF_AF2_PAIR_FUSE
+#define LF_AF2_PAIR_FUSE 0
+#endif
+#ifndef LF_AF2_TOUT_TIN
+#define LF_AF2_TOUT_TIN 0
+#endif
+#ifndef LF_AF2_TOUT_TIN8
+#define LF_AF2_TOUT_TIN8 0
+#endif
 #include "fast.cuh"
 #include "flash2.cuh"
 #include "globalattn.cuh"
