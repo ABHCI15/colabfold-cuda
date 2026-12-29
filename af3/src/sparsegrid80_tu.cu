@@ -3799,7 +3799,13 @@ __device__ float d_sprs[MAXQB * 128];     // over the four heads: the projected 
 __device__ float d_before[MAXQB * 128];   // the destination as it stands before this attention adds
 __device__ int d_pos[MAXQB][2];           // each query block's sampled (row, query)
 __device__ double d_resid[3];             // 0 projected delta^2, 1 pre-add destination^2, 2 samples
-__device__ double d_check[4];
+__device__ double d_check[7];
+// 0 ||after-(before+pred)||^2, 1 ||after-before||^2, 2 checked positions, 3 ||pred||^2,
+// 4 ||after - bf16(before+pred)||^2, 5 pure rounding ||bf16(before+pred)-(before+pred)||^2,
+// 6 the same as 4 but predicted from the SAVED attention output rather than my reconstruction
+__device__ float d_recon[MAXQB * 128];  // my gated reconstruction, the four heads concatenated
+__device__ float d_act[MAXQB * 128];    // what the kernel actually wrote to gathered
+__device__ double d_gath[3];            // 0 ||act-recon||^2, 1 ||act||^2, 2 positions
 __device__ int d_gsel[3];              // 0 min group, 1 max group, 2 the G in force             // the end-to-end check: 0 error^2, 1 actual^2, 2 samples
 __device__ unsigned long long d_hist[HIST];
 
@@ -3905,6 +3911,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
       atomicAdd(&d_proj[(size_t)qb * 128 + c], dacc);
       atomicAdd(&d_sprs[(size_t)qb * 128 + c], sacc);
     }
+    if (tid < 32) d_recon[(size_t)qb * 128 + h * 32 + tid] = s_g[tid] * s_os[tid];
     if (tid == 0 && h == 0) { d_pos[qb][0] = b; d_pos[qb][1] = q; }
   }
 
@@ -3964,6 +3971,43 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
 #endif
 }
 
+// KITE: every head atomically ADDS into these, and the only clears used to sit in the check that
+// outFused80 skips - so in a fused build they summed across calls and the ratio grew without bound.
+// Clearing on-stream before each projected launch is replay-safe; the aggregate counters stay.
+__global__ void recall_clear_k(int nqBlk) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nqBlk * 128) return;
+  d_proj[i] = 0.f;
+  d_sprs[i] = 0.f;
+  d_recon[i] = 0.f;
+  d_act[i] = 0.f;
+}
+
+// WARP: save what the kernel ACTUALLY wrote, before any projection touches it, and hold it against
+// the gated reconstruction. That separates attention reconstruction from projection and from
+// residual rounding, instead of charging all three to whichever one is being blamed.
+__global__ void recall_gathered_k(const half* __restrict__ gathered, int n, int nqBlk) {
+  const int qb = blockIdx.x;
+  if (qb >= nqBlk || qb >= MAXQB) return;
+  const int b = d_pos[qb][0], q = d_pos[qb][1];
+  const size_t base = ((size_t)b * n + q) * 128;
+  double e2 = 0.0, a2 = 0.0;
+  for (int c = threadIdx.x; c < 128; c += blockDim.x) {
+    const float a = __half2float(gathered[base + c]);
+    d_act[(size_t)qb * 128 + c] = a;
+    const double d = (double)a - (double)d_recon[(size_t)qb * 128 + c];
+    e2 += d * d;
+    a2 += (double)a * (double)a;
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) {
+    e2 += __shfl_xor_sync(~0u, e2, m);
+    a2 += __shfl_xor_sync(~0u, a2, m);
+  }
+  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_gath[0], e2); atomicAdd(&d_gath[1], a2); }
+  if (threadIdx.x == 0) atomicAdd(&d_gath[2], 1.0);
+}
+
 // Runs after recall_k in the same stream, so d_proj already holds all four heads. It reads the
 // destination BEFORE the output projection writes to it - the pre-add residual WARP named - and
 // keeps a copy so recall_check_k can see what the projection actually added.
@@ -3998,32 +4042,54 @@ __global__ void recall_resid_k(const float* __restrict__ dest, int pair16, int n
 // weight layout, the pair index, the gate and the sparse recomputation together - the whole chain
 // the ratio rests on. Without it the ratio would be inferred rather than verified.
 __global__ void recall_check_k(const float* __restrict__ dest, int pair16, int n, int C,
-                               int r0, int tr, int nqBlk, const float* __restrict__ outBias) {
+                               int r0, int tr, int nqBlk, const float* __restrict__ outBias,
+                               const half* __restrict__ Wout) {
   const int qb = blockIdx.x;
   if (qb >= nqBlk || qb >= MAXQB) return;
   const int b = d_pos[qb][0], q = d_pos[qb][1];
   const size_t r = (size_t)(r0 + b);
   const size_t pe = tr ? (size_t)q * (size_t)n + r : r * (size_t)n + (size_t)q;
-  double e2 = 0.0, a2 = 0.0, p2 = 0.0;
+  double e2 = 0.0, a2 = 0.0, p2 = 0.0, b2 = 0.0, rnd = 0.0, g2 = 0.0;
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     const float after = pair16
         ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(dest)[pe * (size_t)C + c])
         : dest[pe * (size_t)C + c];
-    const double actual = (double)after - (double)d_before[(size_t)qb * C + c];
-    const double pred = (double)d_sprs[(size_t)qb * C + c] + (outBias ? (double)outBias[c] : 0.0);
+    const double before = (double)d_before[(size_t)qb * C + c];
+    const double bias = outBias ? (double)outBias[c] : 0.0;
+    const double actual = (double)after - before;
+    const double pred = (double)d_sprs[(size_t)qb * C + c] + bias;
+
+    // the SAME prediction, but projected from what the kernel actually wrote (WARP), so attention
+    // reconstruction is separated from the projection and from the residual rounding
+    double accA = 0.0;
+    for (int k = 0; k < 128; ++k)
+      accA += (double)d_act[(size_t)qb * 128 + k] * (double)__half2float(Wout[(size_t)k * C + c]);
+    const double predA = accA + bias;
+
+    // KITE: the stored 'before' enters the add and this subtraction alike, so it cancels and only
+    // the final store rounds. Compare like with like by rounding the prediction the same way.
+    const double sum = before + pred;
+    const double sumR = pair16 ? (double)__bfloat162float(__float2bfloat16((float)sum)) : sum;
+    const double sumA = before + predA;
+    const double sumAR = pair16 ? (double)__bfloat162float(__float2bfloat16((float)sumA)) : sumA;
+
     e2 += (actual - pred) * (actual - pred);
     a2 += actual * actual;
     p2 += pred * pred;
-    d_proj[(size_t)qb * C + c] = 0.f;      // ready for the next call
-    d_sprs[(size_t)qb * C + c] = 0.f;
+    b2 += ((double)after - sumR) * ((double)after - sumR);     // rounded, my reconstruction
+    rnd += (sumR - sum) * (sumR - sum);                        // the rounding term on its own
+    g2 += ((double)after - sumAR) * ((double)after - sumAR);   // rounded, the saved output
   }
 #pragma unroll
   for (int m = 16; m; m >>= 1) {
-    e2 += __shfl_xor_sync(~0u, e2, m);
-    a2 += __shfl_xor_sync(~0u, a2, m);
-    p2 += __shfl_xor_sync(~0u, p2, m);
+    e2 += __shfl_xor_sync(~0u, e2, m);   a2 += __shfl_xor_sync(~0u, a2, m);
+    p2 += __shfl_xor_sync(~0u, p2, m);   b2 += __shfl_xor_sync(~0u, b2, m);
+    rnd += __shfl_xor_sync(~0u, rnd, m); g2 += __shfl_xor_sync(~0u, g2, m);
   }
-  if ((threadIdx.x & 31) == 0) { atomicAdd(&d_check[0], e2); atomicAdd(&d_check[1], a2); atomicAdd(&d_check[3], p2); }
+  if ((threadIdx.x & 31) == 0) {
+    atomicAdd(&d_check[0], e2);  atomicAdd(&d_check[1], a2);  atomicAdd(&d_check[3], p2);
+    atomicAdd(&d_check[4], b2);  atomicAdd(&d_check[5], rnd); atomicAdd(&d_check[6], g2);
+  }
   if (threadIdx.x == 0) atomicAdd(&d_check[2], 1.0);
 }
 
@@ -4103,45 +4169,45 @@ inline void report() {
               (gt[0][2] + gt[1][2]) / n2, sqrt((gt[0][0] + gt[1][0]) / (32.0 * n2)));
   }
   {
-    double rs[3] = {}, ck[4] = {};
     int gs[3] = {};
     cudaMemcpyFromSymbol(gs, d_gsel, sizeof(gs));
     if (gs[1] >= 0)
       fprintf(stderr, "\n  sampled row groups %d-%d of %d (rows %d-%d)",
               gs[0], gs[1], gs[2] - 1, gs[0] * RB, (gs[1] + 1) * RB - 1);
+    double rs[3] = {}, ck[7] = {}, gh[3] = {};
     cudaMemcpyFromSymbol(rs, d_resid, sizeof(rs));
     cudaMemcpyFromSymbol(ck, d_check, sizeof(ck));
-    if (rs[2] > 0) {
+    cudaMemcpyFromSymbol(gh, d_gath, sizeof(gh));
+    if (rs[2] > 0 && rs[1] > 0) {
       const double cells = rs[2] * 128.0;
       fprintf(stderr,
-              "\n  magnitudes (RMS a channel): destination %.6g | projected delta %.6g"
-              " | ratio of the two %.1f",
-              sqrt(rs[1] / cells), sqrt(rs[0] / cells),
-              rs[0] > 0 ? sqrt(rs[1] / rs[0]) : 0.0);
-      if (ck[2] > 0)
-        fprintf(stderr, "\n  the projection actually added %.6g | predicted %.6g",
-                sqrt(ck[1] / cells), sqrt(ck[3] / cells));
-    }
-    if (rs[2] > 0 && rs[1] > 0)
+              "\n  magnitudes (RMS a channel): destination %.6g | projected delta %.6g",
+              sqrt(rs[1] / cells), sqrt(rs[0] / cells));
       fprintf(stderr,
               "\n  projected gated delta over the pre-add destination: %.4f  (%.0f positions)",
               sqrt(rs[0] / rs[1]), rs[2]);
-    if (ck[2] > 0 && ck[1] > 0) {
-      // The destination is bf16 (8 mantissa bits), so "after - before" rounds twice and the
-      // difference carries a floor of sqrt(2) * destRMS * 2^-8 / sqrt(12). When the residual
-      // dwarfs what this attention adds, that floor is percent-level and the check cannot see
-      // below it - a smaller threshold would only be measuring bf16, not the projection.
-      const double cells = rs[2] * 128.0;
-      const double got = sqrt(ck[0] / ck[1]);
-      const double floorRel =
-          sqrt(2.0) * (sqrt(rs[1] / cells) * (1.0 / 256.0) / sqrt(12.0)) / sqrt(ck[1] / cells);
+    }
+    if (gh[2] > 0 && gh[1] > 0)
       fprintf(stderr,
-              "\n  end-to-end check: predicted vs what the projection added, %.4f relative"
-              " against a bf16 floor of %.4f (%.2fx) - %s  (%.0f positions)",
-              got, floorRel, floorRel > 0 ? got / floorRel : 0.0,
-              got <= 2.0 * floorRel ? "at the floor, the projection agrees"
-                                    : "ABOVE the floor, the projection does NOT agree",
-              ck[2]);
+              "\n  attention reconstruction vs what the kernel wrote: %.4f relative  (%.0f positions)",
+              sqrt(gh[0] / gh[1]), gh[2]);
+    // KITE: divide the checked energies by the CHECKED positions, and say nothing when none were
+    // checked. The floor is one rounding, not two - the stored 'before' enters the add and the
+    // subtraction alike, so it cancels and only the final store rounds.
+    if (ck[2] > 0 && ck[1] > 0) {
+      const double cells = ck[2] * 128.0;
+      const double got = sqrt(ck[0] / ck[1]);
+      const double rounded = sqrt(ck[4] / ck[1]);
+      const double roundOnly = sqrt(ck[5] / ck[1]);
+      const double fromSaved = sqrt(ck[6] / ck[1]);
+      fprintf(stderr,
+              "\n  what the projection added %.6g | predicted %.6g  (%.0f of %.0f positions checked%s)",
+              sqrt(ck[1] / cells), sqrt(ck[3] / cells), ck[2], rs[2],
+              ck[2] < rs[2] ? ", PARTIAL" : "");
+      fprintf(stderr,
+              "\n  end-to-end, unrounded %.4f | against bf16(before+pred) %.4f"
+              " | rounding alone %.4f | from the saved output %.4f",
+              got, rounded, roundOnly, fromSaved);
     }
   }
   fprintf(stderr, "\n");
@@ -4158,8 +4224,9 @@ inline void arm() {
 void recallCheck(float* dest, bool pair16, int n, int C, int r0, bool tr, int nqBlk,
                  const float* outBias, cudaStream_t stream) {
   if (!dest || nqBlk <= 0 || C != 128) return;
+  if (!RECALL_DEST.Wout) return;
   recall::recall_check_k<<<(unsigned)nqBlk, 128, 0, stream>>>(
-      dest, pair16 ? 1 : 0, n, C, r0, tr ? 1 : 0, nqBlk, outBias);
+      dest, pair16 ? 1 : 0, n, C, r0, tr ? 1 : 0, nqBlk, outBias, RECALL_DEST.Wout);
 }
 #endif
 
@@ -4249,6 +4316,10 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     const bool projOn = RECALL_DEST.on && RECALL_DEST.C == 128 && RECALL_DEST.pair &&
                         RECALL_DEST.Wout && LF_SPARSE_GRID80_RECALL != 2;
     recall::noteGroup(gSel, G, stream);
+    // KITE: clear before each projected launch, not after - the trailing clear lived in a check
+    // that the fused path skips, so nothing reset these and they summed across calls.
+    if (projOn)
+      recall::recall_clear_k<<<(unsigned)((nqBlk * 128 + 255) / 256), 256, 0, stream>>>(nqBlk);
     recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
         qkvg, bias, BlkIdx, gSel, B, n, stride, nqBlk, nkBlk,
         scale * 1.4426950408889634f, (int)(c & 1u), callBin, tail,
@@ -4268,6 +4339,10 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     return;
   }
 #endif
+#if LF_SPARSE_GRID80_RECALL
+  // WARP: hold what the kernel actually wrote against the gated reconstruction, before any
+  // projection runs. Launched after the attention below via recallGathered().
+#endif
   bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8<<<beanGrid, 64, SMEM_BYTES, stream>>>(
       reinterpret_cast<const unsigned short*>(qkvg),
       reinterpret_cast<const unsigned short*>(biasSelBuf),
@@ -4275,6 +4350,12 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
       scale,
       reinterpret_cast<unsigned short*>(out),
       B, n, 16, D_HEAD, G, HEADS, K_KEEP, nqBlk, NK_KEEP);
+#endif
+#if LF_SPARSE_GRID80_RECALL
+  // WARP: now that the attention has written, save those 128 halves and hold them against the
+  // gated reconstruction - before anything projects them.
+  if (RECALL_DEST.on && RECALL_DEST.C == 128 && RECALL_DEST.Wout && LF_SPARSE_GRID80_RECALL != 2)
+    recall::recall_gathered_k<<<(unsigned)nqBlk, 128, 0, stream>>>(out, n, nqBlk);
 #endif
 }
 
