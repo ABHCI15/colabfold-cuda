@@ -4579,7 +4579,7 @@ inline int diffusionBiasStrideE8(int n) { return ((n + 63) / 64) * 64; }
 // H100A 8775d0ed: align cached diffusion bias rows to 64 bytes (32 halfs) so TMA 64-half rows never split 32B sectors.
 inline int diffusionBiasStride(int n, int heads) {
   static const int mode = 1;
-  const bool aligned = hopperKernels() && heads == 16 && (mode == 1 ? (n <= 1400) : (mode == 2 ? (n > 576 && n <= 1400) : false));
+  const bool aligned = hopperKernels() && heads == 16 && (mode == 1 ? (n <= 4096) : (mode == 2 ? (n > 576 && n <= 4096) : false));
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 

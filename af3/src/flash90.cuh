@@ -133,6 +133,14 @@ static inline bool longChain8(int n) {
   return LF_FL8_LONG_CHAIN > 0 && n > 2048 && n <= 4096 && pv8ApproxOn() &&
          !PV_HACC_OFF && !PV_HACC_HOLD && pvHaccVScaleK(n) >= 6;
 }
+// Hopper, --no-fp8 --approx, 2049..4096: 16-bit twin of longChain8.
+#ifndef LF_FL16_LONG_CHAIN
+#define LF_FL16_LONG_CHAIN 1
+#endif
+static inline bool longChain16(int n) {
+  return LF_FL16_LONG_CHAIN > 0 && n > 2048 && n <= 4096 && pv8ApproxOn() &&
+         !PV_HACC_OFF && !PV_HACC_HOLD && pvHaccVScaleK(n) >= 6;
+}
 inline int pv8Level() {
   static const int v = 6;
   return v;
@@ -279,7 +287,7 @@ inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #endif
 static inline bool qPackedOn(int n) {
   const int lo = (LF_FL8_QPACKED_961 && pv8ApproxOn()) ? 961 : 1152;
-  if (!(lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0)) return false;
+  if (!(lo > 0 && n >= lo && n <= 4096 && (n & 7) == 0)) return false;
   if (LF_FL8_QPACKED_961 && n < 1152) {
     const int qt1 = (n + 63) / 64;
     if ((qt1 & 3) == 1) return false;
@@ -293,7 +301,7 @@ static inline bool qPackedOn(int n) {
 #endif
 static inline bool q16PackedOn(int n) {
   const int lo = (LF_FL16_QPACKED_576 && pv8ApproxOn()) ? 576 : 1345;
-  return lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0;
+  return lo > 0 && n >= lo && n <= 4096 && (n & 7) == 0;
 }
 inline int qHintMode() { static const int v = 1; return v; }
 inline int qOrderMode() { static const int v = 1; return v; }
@@ -302,7 +310,7 @@ inline int bHintMode() { static const int v = 1; return v; }
 static inline bool kv16PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
+  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || (n > 2048 && !longChain16(n))) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
