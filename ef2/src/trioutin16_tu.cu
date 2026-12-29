@@ -19,6 +19,9 @@
 
 namespace tri90 {
 #if LF_EF2_OUTIN16
+#ifndef LF_EF2_HOPPER_WAVE_GEN
+#define LF_EF2_HOPPER_WAVE_GEN 0
+#endif
 
 #if LF_TRI90
 T90_DEVI void oi16_ldsm_x4_t(uint32_t (&r)[4], uint32_t a) {
@@ -126,6 +129,9 @@ struct OI16Params {
   const float *gi, *bi, *go, *bo, *gin, *bin;
   int n, tiles_i, num_tiles;
   float eps;
+#if LF_EF2_HOPPER_WAVE_GEN
+  int half0;
+#endif
 };
 struct OI16EParams : OI16Params {
   CUtensorMap tm_xe, tm_ze, tm_zoe, tm_abe;
@@ -169,6 +175,24 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   __syncthreads();
 
   auto decodeTile = [&](int tile, int& j0, int& i0) -> bool {
+#if LF_EF2_HOPPER_WAVE_GEN
+    int side = 0;
+    if (p.half0 && tile >= p.half0) {
+      const int h = tile - p.half0;
+      tile = p.half0 + (h >> 1);
+      side = h & 1;
+    }
+    if constexpr (EDGE) {
+      if (tile >= p.body_tiles) {
+        j0 = (tile - p.body_tiles) * 8 + side * 4;
+        i0 = p.tiles_i * BJ;
+        return true;
+      }
+    }
+    j0 = (tile / p.tiles_i) * BI + side;
+    i0 = (tile % p.tiles_i) * BJ;
+    return false;
+#else
     if constexpr (EDGE) {
       if (tile >= p.body_tiles) {
         j0 = (tile - p.body_tiles) * 8;
@@ -179,6 +203,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
     j0 = (tile / p.tiles_i) * BI;
     i0 = (tile % p.tiles_i) * BJ;
     return false;
+#endif
   };
 
   if (wg == 0) {
@@ -256,10 +281,24 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   const int rho0 = 64 * cw + 16 * wiw, bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
 
+#if LF_EF2_HOPPER_WAVE_GEN
+  const bool idle = cw && p.half0 && nIter > 0 && (int)blockIdx.x + (nIter - 1) * (int)gridDim.x >= p.half0;
+  const int mine = nIter - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+    const bool isEdge = [&] {
+      if constexpr (EDGE) {
+        int tile = (int)blockIdx.x + t * (int)gridDim.x;
+        if (p.half0 && tile >= p.half0) tile = p.half0 + ((tile - p.half0) >> 1);
+        return tile >= p.body_tiles;
+      }
+      return false;
+    }();
+#else
   for (int t = 0; t < nIter; ++t) {
     int j0, i0;
     const bool isEdge = decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0, i0);
     const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
+#endif
 
     // ---- Phase 1: 16-bit RS-WGMMA outgoing triOutG<0> (8 x m64n32k16, fx in regs -> frees sX before b=0)
     float sa_in = 0.f, sb_in = 0.f;
@@ -345,19 +384,31 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       for (int b = 0; b < 8; ++b) runP1(b);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) { fence_regs(fz[ks]); fence_regs(fx[ks]); }
+#if LF_EF2_HOPPER_WAVE_GEN
+      int j0_p1, i0_p1;
+      decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0_p1, i0_p1);
+      const int jw_p1 = isEdge ? (j0_p1 + 4 * cw) : (j0_p1 + cw);
+#else
+      const int i0_p1 = i0, jw_p1 = jw;
+#endif
       fence_proxy_async();
       named_bar_sync(bar, 128);
       if (elect) {
         const CUtensorMap* zom = &p.tm_zo;
         if constexpr (EDGE) { if (isEdge) zom = &p.tm_zoe; }
 #pragma unroll
-        for (int sl = 0; sl < 4; ++sl) tma_store_3d(zom, sZ + sl * 16384 + cw * 8192, 64 * sl, i0, jw);
+        for (int sl = 0; sl < 4; ++sl) tma_store_3d(zom, sZ + sl * 16384 + cw * 8192, 64 * sl, i0_p1, jw_p1);
         tma_commit();
       }
     }
 
     // ---- Phase 2: 16-bit WIDE128 incoming triIn (8 x m64n128k16 chain128f, unrolled 4x -> 0 C7517)
     {
+#if LF_EF2_HOPPER_WAVE_GEN
+      int j0, i0;
+      decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0, i0);
+      const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
+#endif
       uint32_t fa[KS][4];
       oi16_ln_frag_with_sum(fa, sZ_u, rho0, p.gin, p.bin, lane, p.eps, sa_in, sb_in);
 
@@ -443,6 +494,43 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
     }
   }
+#if LF_EF2_HOPPER_WAVE_GEN
+  if (idle) {
+    const int t = mine;
+    if (t > 0) {
+      if (elect) tma_wait_read0();
+      named_bar_sync(bar, 128);
+      if (lane == 0) mbar_arrive(stageDone);
+    }
+    mbar_wait(xFull, t & 1);
+    __syncwarp();
+    if (lane == 0) mbar_arrive(xReadDone);
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+      const int s = b % 3;
+      mbar_wait(p1Full + s, ((s == 2 ? 0 : t) + b / 3) & 1);
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(p1Empty + s);
+        if (b == 7) mbar_arrive(p1Done);
+      }
+    }
+    mbar_wait(zFull, t & 1);
+    __syncwarp();
+    if (lane == 0) mbar_arrive(zEmpty);
+#pragma unroll 1
+    for (int h = 0; h < 8; ++h) {
+      const int s = (h + 1) % 3;
+      mbar_wait(w2Full + s, ((s ? t : 0) + h / 3) & 1);
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(w2Empty + s);
+        if (h == 5) mbar_arrive(zFree);
+        if (h == 6) mbar_arrive(xFree);
+      }
+    }
+  }
+#endif
   if (elect) tma_wait_all();
 #endif
 }
@@ -508,7 +596,11 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gin = gin; p.bin = bin;
     p.n = (int)nr;
     p.tiles_i = 1;
+#if LF_EF2_HOPPER_WAVE_GEN
+    p.num_tiles = halveLast((int)((nr + BI - 1) / BI), sms, p.half0);
+#else
     p.num_tiles = (int)((nr + BI - 1) / BI);
+#endif
     p.eps = 1e-5f;
     static thread_local bool rF = false;
     launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
@@ -542,7 +634,11 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     fillBase(p);
     p.tiles_i = L / BJ;
     p.body_tiles = edge_body;
+#if LF_EF2_HOPPER_WAVE_GEN
+    p.num_tiles = halveLast(edge_tiles, sms, p.half0);
+#else
     p.num_tiles = edge_tiles;
+#endif
     p.tm_xe  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, (uint64_t)CZ}, {np * 2, np * np * 2},
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_ze  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow},
@@ -558,7 +654,11 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
   OI16Params p{};
   fillBase(p);
   p.tiles_i = (int)((n + BJ - 1) / BJ);
+#if LF_EF2_HOPPER_WAVE_GEN
+  p.num_tiles = halveLast(full_tiles, sms, p.half0);
+#else
   p.num_tiles = full_tiles;
+#endif
   static thread_local bool rB = false;
   launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 }
