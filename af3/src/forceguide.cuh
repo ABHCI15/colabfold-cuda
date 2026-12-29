@@ -36,8 +36,10 @@
 //   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
-#if LF_PHYS_GUIDE
+// pxproject.cuh is host-only and carries the dihedral both the guided and the forced-contact
+// builds measure, so it comes in whichever switches are set; symcom.cuh is the guidance term's own.
 #include "pxproject.cuh"
+#if LF_PHYS_GUIDE
 #include "symcom.cuh"
 #include <algorithm>
 #include <memory>
@@ -558,30 +560,10 @@ inline double dihedral(const double* xi, const double* xj, const double* xk, con
 #else
   (void)stereoAtan2;
 #endif
-  double rij[3], rkj[3], rkl[3];
-  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
-  auto cross = [](const double* a, const double* b, double* o) {
-    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
-  };
-  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
-  double nijk[3], njkl[3], cr[3];
-  cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
-  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
-  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; return 0.0; }
-  double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
-  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
-  const double phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
-
-  const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
-  double gi[3], gl[3];
-  for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
-  for (int c = 0; c < 3; ++c) {
-    g[c] = gi[c];                                   // i
-    g[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
-    g[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
-    g[9 + c] = gl[c];                               // l
-  }
-  return phi;
+  // the plain convention, in pxproject.cuh so that a host test can reach it
+  const lf::pxproject::DihedralG d = lf::pxproject::dihedralBoltz(xi, xj, xk, xl);
+  for (int c = 0; c < 12; ++c) g[c] = d.g[c];
+  return d.phi;
 }
 
 inline bool connActive() { return LF_PHYS_GUIDE && M.has("batch.connectedPairs") && M.len("batch.connectedPairs") >= 2; }
@@ -671,7 +653,7 @@ inline const SymChains& symChains() {
 // impropers from them by index - [1,2,3,0] and [4,5,0,3] - and holds each |dihedral| under the
 // buffer (0.26180 rad, 15 degrees). The order of the six is part of the constraint: see
 // planarGuidance in cpp/featurise/af3_export.h for how it is reproduced without a SMARTS engine.
-struct Planars { std::vector<int> q; bool any = false; };   // four atoms an improper, two a bond
+struct Planars { std::vector<int> six; bool any = false; };   // six atoms a bond, the match's own order
 
 inline bool planarActive() {
   return LF_PHYS_GUIDE && guide().planarWeight > 0 && M.has("batch.planarIndex") &&
@@ -690,22 +672,17 @@ inline const Planars& planars() {
   const size_t count = M.len("batch.planarIndex");
   if (count % 6) lfFailJob("planar bonds require a [6, N] index");
   const float* idx = M.f("batch.planarIndex");
-  // the two impropers Boltz takes from each match, by position within the six
-  static constexpr int IMPROPER[2][4] = {{1, 2, 3, 0}, {4, 5, 0, 3}};
-  for (size_t k = 0; k < count; k += 6) {
-    int six[6];
-    for (int p = 0; p < 6; ++p) {
-      const float v = idx[k + (size_t)p];
-      if (v < 0 || v != std::floor(v)) lfFailJob("planar bonds name a slot that is not an atom");
-      six[p] = (int)v;
-    }
-    for (const auto& imp : IMPROPER)
-      for (int v = 0; v < 4; ++v) held.q.push_back(six[imp[v]]);
+  // The six go through as they are: pxproject::planarGradient takes the two impropers from them by
+  // position, which is where Boltz's [1,2,3,0] and [4,5,0,3] live, and where a test can reach them.
+  for (size_t k = 0; k < count; ++k) {
+    const float v = idx[k];
+    if (v < 0 || v != std::floor(v)) lfFailJob("planar bonds name a slot that is not an atom");
+    held.six.push_back((int)v);
   }
-  held.any = !held.q.empty();
+  held.any = !held.six.empty();
   if (held.any)
     printf("planar bonds: %zu bond(s), %zu improper(s), buffer %.5f rad, weight %.3f, every %d iterations\n",
-           count / 6, held.q.size() / 4, guide().planarBuffer, guide().planarWeight, guide().planarInterval);
+           count / 6, count / 3, guide().planarBuffer, guide().planarWeight, guide().planarInterval);
   seen = id;
   return held;
 }
@@ -817,6 +794,10 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
     if ((size_t)st.q[k] >= atoms) lfFailJob("stereo bonds: a bond lies outside the sampler's atoms");
+#if LF_PHYS_GUIDE
+  for (size_t k = 0; k < pl.six.size(); ++k)
+    if ((size_t)pl.six[k] >= atoms) lfFailJob("planar bonds: a bond lies outside the sampler's atoms");
+#endif
   for (size_t k = 0; k < p.a.size(); ++k)
     if ((size_t)p.a[k] >= atoms || (size_t)p.b[k] >= atoms) lfFailJob("boltz2 force: a pair lies outside the sampler's atoms");
   for (size_t k = 0; k < c.a.size(); ++k)
@@ -879,6 +860,11 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           lfFailJob("non-finite centroid distance during refinement");
         lf::symcom::scatter(vd.live, vd.chain, gcom, vd.chains, grad.data());
       }
+      // the planar double bonds: a flat bottom on |phi| with no lower bound, two impropers a bond
+      if (planarIt)
+        for (size_t k = 0; k + 5 < pl.six.size(); k += 6)
+          lf::pxproject::planarGradient(&pl.six[k], x, upd.data(), G.planarBuffer, G.planarWeight,
+                                        grad.data());
 #endif
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
