@@ -2644,7 +2644,13 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
 #if !LF_FL8_3W
   if (bal.kvFirst == 3) { fprintf(stderr, "flash90_4x4: bal.kvFirst==3 requires LF_FL8_3W=1\n"); exit(1); }
 #endif
-  const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132);
+#if LF_FL8_SEER_WIDE
+  // (the gated kernel's sparse form has no split tail: with a tile choice made, the whole items win)
+  const bool spWide = p.gate8 != nullptr && p.spBuf != nullptr && p.spPrebuilt && useV8tPack;
+#else
+  constexpr bool spWide = false;
+#endif
+  const bool doSplit8 = !spWide && ((flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132));
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = 1;
   static const int fl8Qwg = -1;

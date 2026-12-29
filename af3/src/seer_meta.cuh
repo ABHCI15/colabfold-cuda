@@ -35,6 +35,9 @@
 #ifndef LF_FL8_SEER_WIDE_K
 #define LF_FL8_SEER_WIDE_K 6
 #endif
+#if LF_FL8_SEER_WIDE && LF_FL8_SEER_WIDE_MIN_N < 700
+#error "LF_FL8_SEER_WIDE_MIN_N: the gated kernel's sparse form starts at 700 tokens"
+#endif
 #if LF_FL8_SEER_WIDE && !LF_FL8_SP_SEER_4K
 #error "LF_FL8_SEER_WIDE needs LF_FL8_SP_SEER_4K (the 64-bit tile masks)"
 #endif
