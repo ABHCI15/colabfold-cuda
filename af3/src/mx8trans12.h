@@ -53,7 +53,7 @@ bool ready();
 
 // Packs W1 f16 [C][2*I] (a's cols then b's) and W2 f16 [I][C] into (I/NC) * STG bytes of pre-swizzled, pre-permuted
 // MXFP8 chunk images (e4m3 + per-32 UE8M0 scales). Executed once per weight.
-void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream);
+void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream, unsigned* ovf = nullptr);
 
 // Launches mx8Trans12K<PT>: x += SwiGLU(LN(x) W1) W2 (rows, C=128, I%32==0). Traps any non-finite LN/SwiGLU/acc to *ovf.
 // heads (a bf16 pair only): the rows' pair logits as well, lnHeadsK's bytes.

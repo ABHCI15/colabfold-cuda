@@ -239,7 +239,7 @@ opmPackLRH16K(const half* __restrict__ L, const half* __restrict__ R,
 
 // One-time W_out [1024][128] f16 -> w8 [128][1024] e4m3 (permuted e-order within each 32-block) + sfW [8][128] uint32.
 __global__ void __launch_bounds__(256)
-quantOpmOutWMx8K(const half* __restrict__ wOut, uint8_t* __restrict__ w8, uint32_t* __restrict__ sfW) {
+quantOpmOutWMx8K(const half* __restrict__ wOut, uint8_t* __restrict__ w8, uint32_t* __restrict__ sfW, unsigned* __restrict__ ovf) {
 #if OPM12_MX8_DEV
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= 128 * 8) return;
@@ -247,10 +247,14 @@ quantOpmOutWMx8K(const half* __restrict__ wOut, uint8_t* __restrict__ w8, uint32
   uint32_t word = 0u;
   for (int sub = 0; sub < 4; ++sub) {
     const int c = kb * 4 + sub;
-    float am = 0.f;
-    for (int e = 0; e < 32; ++e) am = fmaxf(am, fabsf(__half2float(wOut[(size_t)(c * 32 + e) * 128 + col])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+    // Unsigned half magnitudes sort Inf/NaN above every finite value, even in cached packs.
+    uint32_t peak = 0;
+    for (int e = 0; e < 32; ++e)
+      peak = max(peak, (uint32_t)__half_as_ushort(wOut[(size_t)(c * 32 + e) * 128 + col]) & 0x7fffu);
+    const bool nf = peak >= 0x7c00u;
+    if (nf && ovf) atomicExch(ovf, 1u);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(__half2float(__ushort_as_half((unsigned short)peak)));
+    const float inv = nf ? __uint_as_float(0x7fc00000u) : ue8m0Inv(code);
     for (int kp = 0; kp < 32; ++kp) {
       const int e = permE(kp);
       w8[(size_t)col * 1024 + c * 32 + kp] =
@@ -261,7 +265,7 @@ quantOpmOutWMx8K(const half* __restrict__ wOut, uint8_t* __restrict__ w8, uint32
   }
   sfW[(size_t)kb * 128 + col] = word;
 #else
-  (void)wOut; (void)w8; (void)sfW;
+  (void)wOut; (void)w8; (void)sfW; (void)ovf;
 #endif
 }
 
@@ -644,6 +648,7 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
       const float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * YLD + clSw);
       const size_t ij = (size_t)pi * n + pj;
       const float nv = __ldg(norm + ij);
+      bad |= !isfinite(nv);
       float4 v;
       if constexpr (AFTER) {
         const float d = fmaxf(nv, 1.f);
@@ -659,6 +664,7 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
         float4 p4 = *reinterpret_cast<const float4*>(pair + at);
         p4.x += v.x; p4.y += v.y; p4.z += v.z; p4.w += v.w;
         *reinterpret_cast<float4*>(pair + at) = p4;
+        bad |= !(isfinite(p4.x) && isfinite(p4.y) && isfinite(p4.z) && isfinite(p4.w));
       } else {
         uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const P16*>(pair) + at);
         const float2 lo = p2f(*reinterpret_cast<const P162*>(&w.x));
@@ -945,6 +951,7 @@ opmFusedH16K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
       const float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * YLD + clSw);
       const size_t ij = (size_t)pi * n + pj;
       const float nv = __ldg(norm + ij);
+      bad |= !isfinite(nv);
       float4 v;
       if constexpr (AFTER) {
         const float d = fmaxf(nv, 1.f);
@@ -960,6 +967,7 @@ opmFusedH16K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
         float4 p4 = *reinterpret_cast<const float4*>(pair + at);
         p4.x += v.x; p4.y += v.y; p4.z += v.z; p4.w += v.w;
         *reinterpret_cast<float4*>(pair + at) = p4;
+        bad |= !(isfinite(p4.x) && isfinite(p4.y) && isfinite(p4.z) && isfinite(p4.w));
       } else {
         uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const P16*>(pair) + at);
         const float2 lo = p2f(*reinterpret_cast<const P162*>(&w.x));
@@ -1038,8 +1046,8 @@ bool readyH16() {
          setDynSmem(opmFusedH16K<float, true>, H16_SMEM);
 }
 
-void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream) {
-  quantOpmOutWMx8K<<<(128 * 8 + 255) / 256, 256, 0, stream>>>(wOut, w8, sfW);
+void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream, unsigned* ovf) {
+  quantOpmOutWMx8K<<<(128 * 8 + 255) / 256, 256, 0, stream>>>(wOut, w8, sfW, ovf);
 }
 
 void packWOutH16(const half* wOut, half* w16, cudaStream_t stream) {

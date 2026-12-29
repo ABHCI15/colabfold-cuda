@@ -127,7 +127,7 @@ quantF16K(const half* __restrict__ src, uint8_t* __restrict__ q8, uint32_t* __re
 
 __global__ void __launch_bounds__(256)
 quantWeightKMK(const half* __restrict__ wInOut, uint8_t* __restrict__ w8, uint32_t* __restrict__ sfW,
-               int inK, int outN, int Np, int ldw, int colOff) {
+               int inK, int outN, int Np, int ldw, int colOff, unsigned* __restrict__ ovf) {
 #if MX8DF12_DEV
 #if LF_MX8DF12_OPT_SM12
   const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -146,10 +146,14 @@ quantWeightKMK(const half* __restrict__ wInOut, uint8_t* __restrict__ w8, uint32
   uint32_t word = 0u;
   for (int sub = 0; sub < 4; ++sub) {
     const int k0 = kb * 128 + sub * 32;
-    float am = 0.f;
-    for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf(__half2float(wInOut[(size_t)(k0 + i) * ldw + colOff + n])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+    // Unsigned half magnitudes sort Inf/NaN above every finite value, even in cached packs.
+    uint32_t peak = 0;
+    for (int i = 0; i < 32; ++i)
+      peak = max(peak, (uint32_t)__half_as_ushort(wInOut[(size_t)(k0 + i) * ldw + colOff + n]) & 0x7fffu);
+    const bool nf = peak >= 0x7c00u;
+    if (nf && ovf) atomicExch(ovf, 1u);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(__half2float(__ushort_as_half((unsigned short)peak)));
+    const float inv = nf ? __uint_as_float(0x7fc00000u) : ue8m0Inv(code);
     for (int i = 0; i < 32; ++i)
       w8[(size_t)n * inK + k0 + i] =
           (uint8_t)__nv_cvt_float_to_fp8(__half2float(wInOut[(size_t)(k0 + i) * ldw + colOff + n]) * inv, __NV_SATFINITE, __NV_E4M3);
@@ -157,13 +161,13 @@ quantWeightKMK(const half* __restrict__ wInOut, uint8_t* __restrict__ w8, uint32
   }
   sfW[(size_t)kb * Np + n] = word;
 #else
-  (void)wInOut; (void)w8; (void)sfW; (void)inK; (void)outN; (void)Np; (void)ldw; (void)colOff;
+  (void)wInOut; (void)w8; (void)sfW; (void)inK; (void)outN; (void)Np; (void)ldw; (void)colOff; (void)ovf;
 #endif
 }
 
 __global__ void __launch_bounds__(256)
 quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t* __restrict__ sfW,
-                int inK, int I, int Np) {
+                int inK, int I, int Np, unsigned* __restrict__ ovf) {
 #if MX8DF12_DEV
   const int outN = 2 * I;
 #if LF_MX8DF12_OPT_SM12
@@ -185,10 +189,14 @@ quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t*
   uint32_t word = 0u;
   for (int sub = 0; sub < 4; ++sub) {
     const int k0 = kb * 128 + sub * 32;
-    float am = 0.f;
-    for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf(__half2float(w1[(size_t)(k0 + i) * outN + srcCol])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+    // Unsigned half magnitudes sort Inf/NaN above every finite value, even in cached packs.
+    uint32_t peak = 0;
+    for (int i = 0; i < 32; ++i)
+      peak = max(peak, (uint32_t)__half_as_ushort(w1[(size_t)(k0 + i) * outN + srcCol]) & 0x7fffu);
+    const bool nf = peak >= 0x7c00u;
+    if (nf && ovf) atomicExch(ovf, 1u);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(__half2float(__ushort_as_half((unsigned short)peak)));
+    const float inv = nf ? __uint_as_float(0x7fc00000u) : ue8m0Inv(code);
     for (int i = 0; i < 32; ++i)
       w8[(size_t)n * inK + k0 + i] =
           (uint8_t)__nv_cvt_float_to_fp8(__half2float(w1[(size_t)(k0 + i) * outN + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
@@ -196,7 +204,7 @@ quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t*
   }
   sfW[(size_t)kb * Np + n] = word;
 #else
-  (void)w1; (void)w8; (void)sfW; (void)inK; (void)I; (void)Np;
+  (void)w1; (void)w8; (void)sfW; (void)inK; (void)I; (void)Np; (void)ovf;
 #endif
 }
 
@@ -794,27 +802,27 @@ void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad
 #endif
 }
 
-void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream) {
+void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream, unsigned* ovf) {
 #if LF_MX8DF12_OPT_SM12
   const int nk128 = inK >> 7;
   if (Np <= 0 || nk128 <= 0) return;
-  quantWeightKMK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff);
+  quantWeightKMK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff, ovf);
 #else
   const int total = Np * (inK >> 7);
   if (total <= 0) return;
-  quantWeightKMK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff);
+  quantWeightKMK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff, ovf);
 #endif
 }
 
-void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream) {
+void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream, unsigned* ovf) {
 #if LF_MX8DF12_OPT_SM12
   const int nk128 = inK >> 7;
   if (Np <= 0 || nk128 <= 0) return;
-  quantUpSwigluWK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np);
+  quantUpSwigluWK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np, ovf);
 #else
   const int total = Np * (inK >> 7);
   if (total <= 0) return;
-  quantUpSwigluWK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np);
+  quantUpSwigluWK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np, ovf);
 #endif
 }
 

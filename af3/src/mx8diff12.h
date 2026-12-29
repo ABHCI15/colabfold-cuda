@@ -43,10 +43,10 @@ bool ready();
 void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K, unsigned* ovf, cudaStream_t stream);
 
 // One-time strided weight packer: W [inK][ldw] f16 cols [colOff .. colOff+outN) -> w8 [outN][inK] e4m3 + sfW [inK/128][Np].
-void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream);
+void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream, unsigned* ovf = nullptr);
 
 // One-time paired Up weight packer for mx8UpSwigluK: W1 [inK][2*I] -> 64-row paired blocks [32 Wa, 32 Wb] + sfW [inK/128][Np].
-void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream);
+void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream, unsigned* ovf = nullptr);
 
 // Launches MXFP8 2D-TMA GEMM: Y[M, N] (stride ldy, f16) = alpha * X8[M, K] @ W8[N, K]^T (K%128==0, N%16==0, M>=1).
 // Traps any non-finite f32 or f16 output (0x7C00) into *ovf.

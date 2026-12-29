@@ -46,8 +46,8 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int ldw, 
   WEntry e; e.K = inK; e.N = outN; e.Np = Np;
   e.w8 = poolAllocT<uint8_t>((size_t)outN * inK);
   e.sf = poolAllocT<uint32_t>((size_t)(inK >> 7) * Np);
-  if (tag == 1) quantUpSwigluW(wPtr, e.w8, e.sf, inK, outN >> 1, Np, STREAM);
-  else          quantWeightKM(wPtr, e.w8, e.sf, inK, outN, Np, ldw, colOff, STREAM);
+  if (tag == 1) quantUpSwigluW(wPtr, e.w8, e.sf, inK, outN >> 1, Np, STREAM, fl90::pvOvfSlot());
+  else          quantWeightKM(wPtr, e.w8, e.sf, inK, outN, Np, ldw, colOff, STREAM, fl90::pvOvfSlot());
   pdlMarkPack();
   return &(cache[key] = e);
 }

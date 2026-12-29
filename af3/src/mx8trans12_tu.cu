@@ -114,9 +114,10 @@ __device__ __forceinline__ float absMax(float a, float b) {
 }
 // Add one exponent unit in each halfword. Only an all-ones exponent
 // reaches the sign bit, and neither sum can carry into the other half.
+template <bool F16 = (LF_PAIR_FP16 != 0)>
 __device__ __forceinline__ bool packedBad(uint2 v) {
-  constexpr uint32_t expMask = LF_PAIR_FP16 ? 0x7c007c00u : 0x7f807f80u;
-  constexpr uint32_t step = LF_PAIR_FP16 ? 0x04000400u : 0x00800080u;
+  constexpr uint32_t expMask = F16 ? 0x7c007c00u : 0x7f807f80u;
+  constexpr uint32_t step = F16 ? 0x04000400u : 0x00800080u;
   return ((((v.x & expMask) + step) | ((v.y & expMask) + step)) & 0x80008000u) != 0;
 }
 #endif
@@ -330,6 +331,7 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
       sc[q] = *reinterpret_cast<const float4*>(hd.scale + q * 32 + (lane & 7) * 4);
       of[q] = *reinterpret_cast<const float4*>(hd.offset + q * 32 + (lane & 7) * 4);
     }
+    bool badHead = false;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       float4 v[4], sum = {}, sq = {};
@@ -347,14 +349,20 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
         sq.x = fmaf(v[q].x, v[q].x, sq.x); sq.y = fmaf(v[q].y, v[q].y, sq.y);
         sq.z = fmaf(v[q].z, v[q].z, sq.z); sq.w = fmaf(v[q].w, v[q].w, sq.w);
       }
-      const float inv = rsqrtf(tree(sq) / C + 1e-5f);
+      const float var = tree(sq) / C;
+      const float inv = rsqrtf(var + 1e-5f);
+      const bool live = row0 + i * 4 + (lane >> 3) < rows;
+      badHead |= live && !(isfinite(mean) && isfinite(var));
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const half2 h[2] = {__floats2half2_rn(v[q].x * inv * sc[q].x + of[q].x, v[q].y * inv * sc[q].y + of[q].y),
                             __floats2half2_rn(v[q].z * inv * sc[q].z + of[q].z, v[q].w * inv * sc[q].w + of[q].w)};
-        *reinterpret_cast<uint2*>(Xh + (i * 4 + (lane >> 3)) * LDX + q * 32 + (lane & 7) * 4) = *reinterpret_cast<const uint2*>(h);
+        uint2 bits; memcpy(&bits, h, sizeof(bits));
+        *reinterpret_cast<uint2*>(Xh + (i * 4 + (lane >> 3)) * LDX + q * 32 + (lane & 7) * 4) = bits;
+        badHead |= live && packedBad<true>(bits);  // Xh is always FP16, including a BF16 pair track.
       }
     }
+    if (__any_sync(~0u, badHead) && lane == 0 && ovf) atomicExch(ovf, 1u);
     __syncwarp();
     float ho[NH / 8][4] = {};
 #pragma unroll
@@ -389,7 +397,7 @@ mx8Trans12K(float* __restrict__ xf, const float* __restrict__ lnScale, const flo
 #endif
 }
 
-__global__ void mx8TransPackWK(const half* __restrict__ W1, const half* __restrict__ W2, uint8_t* __restrict__ img, int I) {
+__global__ void mx8TransPackWK(const half* __restrict__ W1, const half* __restrict__ W2, uint8_t* __restrict__ img, int I, unsigned* __restrict__ ovf) {
 #if MX8TR12_DEV
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x), nch = I / NC;
   if (idx >= nch * 192) return;
@@ -399,9 +407,14 @@ __global__ void mx8TransPackWK(const half* __restrict__ W1, const half* __restri
     const int b = e >> 5, nl = e & 31, col = b * I + j * NC + nl;
     uint32_t word = 0;
     for (int kb = 0; kb < 4; ++kb) {
-      float am = 0.f;
-      for (int k = kb * 32; k < kb * 32 + 32; ++k) am = fmaxf(am, fabsf(__half2float(W1[(size_t)k * 2 * I + col])));
-      const uint32_t code = ue8m0Of(am); const float inv = ue8m0Inv(code);
+      // Unsigned half magnitudes sort Inf/NaN above every finite value, even in cached packs.
+      uint32_t peak = 0;
+      for (int k = kb * 32; k < kb * 32 + 32; ++k)
+        peak = max(peak, (uint32_t)__half_as_ushort(W1[(size_t)k * 2 * I + col]) & 0x7fffu);
+      const bool nf = peak >= 0x7c00u;
+      if (nf && ovf) atomicExch(ovf, 1u);
+      const uint32_t code = nf ? 0xffu : ue8m0Of(__half2float(__ushort_as_half((unsigned short)peak)));
+      const float inv = nf ? __uint_as_float(0x7fc00000u) : ue8m0Inv(code);
       for (int k = kb * 32; k < kb * 32 + 32; ++k)
         S[(b ? OFF_W1B : OFF_W1A) + sw64(nl, k)] =
             (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)k * 2 * I + col]) * inv, __NV_SATFINITE, __NV_E4M3);
@@ -410,16 +423,21 @@ __global__ void mx8TransPackWK(const half* __restrict__ W1, const half* __restri
     reinterpret_cast<uint32_t*>(S + (b ? OFF_S1B : OFF_S1A))[(nl & 7) * 4 + (nl >> 3)] = word;
   } else {
     const int n = e - 64;
-    float am = 0.f;
-    for (int k = 0; k < 32; ++k) am = fmaxf(am, fabsf(__half2float(W2[(size_t)(j * NC + permK(k)) * C + n])));
-    const uint32_t code = ue8m0Of(am); const float inv = ue8m0Inv(code);
+    // Unsigned half magnitudes sort Inf/NaN above every finite value, even in cached packs.
+    uint32_t peak = 0;
+    for (int k = 0; k < 32; ++k)
+      peak = max(peak, (uint32_t)__half_as_ushort(W2[(size_t)(j * NC + permK(k)) * C + n]) & 0x7fffu);
+    const bool nf = peak >= 0x7c00u;
+    if (nf && ovf) atomicExch(ovf, 1u);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(__half2float(__ushort_as_half((unsigned short)peak)));
+    const float inv = nf ? __uint_as_float(0x7fc00000u) : ue8m0Inv(code);
     for (int k = 0; k < 32; ++k)
       S[OFF_W2 + sw32(n, k)] =
           (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(j * NC + permK(k)) * C + n]) * inv, __NV_SATFINITE, __NV_E4M3);
     S[OFF_S2 + (n & 7) * 16 + (n >> 3)] = (uint8_t)code;
   }
 #else
-  (void)W1; (void)W2; (void)img; (void)I;
+  (void)W1; (void)W2; (void)img; (void)I; (void)ovf;
 #endif
 }
 
@@ -469,9 +487,9 @@ static Wave waveForm(size_t rows, int sms) {
   return {(unsigned)((tiles + warps - 1) / warps), warps};
 }
 
-void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream) {
+void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream, unsigned* ovf) {
   const int n = (I / NC) * 192;
-  mx8TransPackWK<<<(unsigned)((n + 127) / 128), 128, 0, stream>>>(W1, W2, img, I);
+  mx8TransPackWK<<<(unsigned)((n + 127) / 128), 128, 0, stream>>>(W1, W2, img, I, ovf);
 }
 
 void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const uint8_t* wimg,

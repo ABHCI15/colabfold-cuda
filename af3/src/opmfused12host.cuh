@@ -25,7 +25,7 @@ inline const WOutMx8* packedWOutMx8(const half* wOut) {
   WOutMx8 e;
   e.w8 = poolAllocT<uint8_t>((size_t)128 * 1024);
   e.sfW = poolAllocT<uint32_t>((size_t)8 * 128);
-  packWOutMx8(wOut, e.w8, e.sfW, STREAM);
+  packWOutMx8(wOut, e.w8, e.sfW, STREAM, fl90::pvOvfSlot());
   pdlMarkPack();
   return &(cache[wOut] = e);
 }

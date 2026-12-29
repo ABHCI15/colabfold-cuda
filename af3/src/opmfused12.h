@@ -36,7 +36,7 @@ bool readyMx8();
 bool readyH16();
 
 // One-time W_out [1024][128] f16 packers (pre-baking the 32-element e-block permutation bijection for zero-shuffle sP).
-void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream);
+void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream, unsigned* ovf = nullptr);
 void packWOutH16(const half* wOut, half* w16, cudaStream_t stream);
 
 // Single-kernel fused MXFP8 OPM (`opmPackLRMx8K` + `opmFusedMx8K`):

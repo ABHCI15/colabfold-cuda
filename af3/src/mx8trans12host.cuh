@@ -21,7 +21,7 @@ inline const uint8_t* weights(const std::string& key, const half* W1, const half
   if (it != cache.end()) { if (it->second.img) CK(cudaFreeAsync(it->second.img, STREAM)); cache.erase(it); }
   const size_t bytes = (size_t)(I / NC) * STG;
   uint8_t* img = poolAllocT<uint8_t>(bytes);
-  packWeights(W1, W2, img, I, STREAM);
+  packWeights(W1, W2, img, I, STREAM, fl90::pvOvfSlot());
   pdlMarkPack();
   Packed p; p.img = img; p.w1 = W1; p.w2 = W2; p.I = I;
   cache[key] = p;
