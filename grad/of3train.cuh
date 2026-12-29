@@ -21,6 +21,7 @@
 #include <fstream>
 #include <set>
 #include "adam.cuh"
+#include "checkpoint_steps.h"
 #include "of3dist.cuh"
 
 namespace grad {
@@ -174,6 +175,7 @@ struct Of3Optimizer {
   }
   // the optimiser step over the accumulated examples, then the EMA; the accumulator cleared
   void apply(Params& ps, Comm* comm = nullptr) {
+    if (step == LONG_MAX) { fprintf(stderr, "optimizer step limit reached\n"); exit(1); }
     // (data-parallel: every rank's accumulators and participation counts summed first - the same global average, the
     // same step, on every rank; the slab's alignment padding is zero on every rank, so it sums to zero)
     if (comm && comm->world > 1) {
@@ -274,11 +276,11 @@ struct Of3Optimizer {
         exit(1);
       }
       int64_t step64 = 0; f.read((char*)&step64, 8);
-      if (!f || step64 < 0) { fprintf(stderr, "%s: invalid checkpoint step\n", path.c_str()); exit(1); }
+      if (!f || !validCheckpointSteps(step64, 0)) { fprintf(stderr, "%s: invalid checkpoint step\n", path.c_str()); exit(1); }
       step = (long)step64;
     } else {
       f.read((char*)&step, sizeof(step));
-      if (!f || step < 0) { fprintf(stderr, "%s: invalid checkpoint step\n", path.c_str()); exit(1); }
+      if (!f || !validCheckpointSteps(step, 0)) { fprintf(stderr, "%s: invalid checkpoint step\n", path.c_str()); exit(1); }
     }
     uint64_t count = 0; f.read((char*)&count, 8);
     if (!f) { fprintf(stderr, "%s is truncated\n", path.c_str()); exit(1); }
@@ -302,7 +304,7 @@ struct Of3Optimizer {
       uint64_t n = 0; f.read((char*)&n, 8);
       int64_t ps64 = (int64_t)step;
       if (v2) f.read((char*)&ps64, 8);
-      if (!f || ps64 < 0) { fprintf(stderr, "%s is truncated\n", path.c_str()); exit(1); }
+      if (!f || !validCheckpointSteps(step, ps64)) { fprintf(stderr, "%s: invalid checkpoint parameter step\n", path.c_str()); exit(1); }
       auto it = at.find(name);
       if (it == at.end() || ps.all[it->second]->n != n) { fprintf(stderr, "%s: %s does not match this model\n", path.c_str(), name.c_str()); exit(1); }
       const size_t i = it->second;

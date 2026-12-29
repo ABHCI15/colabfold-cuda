@@ -1684,6 +1684,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     ++localSrcStamp;
     bool anyMovRes = false;
     for (size_t j = 0; j < M; ++j) {
+      if (g[j].size() != K) continue;
       for (size_t u = 0; u < K; ++u) {
         if (j > 0 && u < bg.firstMov) {
           exactSrcByJM[j * K + u] = exactSrcByJM[u];
@@ -1756,6 +1757,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     size_t bestJ = 0;
     double bestRms = 0;
     for (size_t j = 0; j < M; ++j) {
+      if (g[j].size() != K) continue;
       double s = sPrefix;
       for (size_t u = bg.firstMov; u < K; ++u) {
         const int vIdx = exactSrcByJM[j * K + u];
@@ -1820,6 +1822,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
           const int s0 = g[0][firstMov];
           bool same = true;
           for (size_t j = 1; j < M; ++j) {
+            if (g[j].size() != K) continue;
             if (g[j][firstMov] != s0) { same = false; break; }
           }
           if (!same) break;
@@ -1856,11 +1859,13 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
             const int s0 = g[0][u];
             bool same = true;
             for (size_t j = 1; j < M; ++j) {
+              if (g[j].size() != K) continue;
               if (g[j][u] != s0) { same = false; break; }
             }
             if (same) continue;
             bool anyColRes = false;
             for (size_t j = 0; j < M; ++j) {
+              if (g[j].size() != K) continue;
               if (gm[(size_t)g[j][u]] > 0) { anyColRes = true; break; }
             }
             if (anyColRes) movCols.push_back(u);
@@ -1882,6 +1887,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
               for (size_t u = 0; u < K && bgSafe; ++u) {
                 checkGroupPt(&x[(size_t)id[u] * 3]);
                 for (size_t j = 0; j < M && bgSafe; ++j) {
+                  if (g[j].size() != K) continue;
                   const size_t src = (size_t)g[j][u];
                   if (gm[src] > 0) checkGroupPt(&xt[src * 3]);
                 }
@@ -1905,7 +1911,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
               if (pos < R) bg.validSegs.push_back({pos, R});
 
               // Check whether M == 2 decomposes completely into resolved disjoint 2-cycles (ASP, GLU, VAL, LEU, PHE, TYR...).
-              if (M == 2 && (K_mov & 1u) == 0) {
+              if (M == 2 && g[1].size() == K && (K_mov & 1u) == 0) {
                 std::vector<uint8_t> paired(K_mov, 0);
                 bool allPaired = true;
                 for (size_t a = 0; a < K_mov; ++a) {
@@ -1940,6 +1946,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
                 }
                 std::vector<int> srcIdxByJM(M * K_mov, -1);
                 for (size_t j = 0; j < M; ++j) {
+                  if (g[j].size() != K) continue;
                   for (size_t um = 0; um < K_mov; ++um) {
                     const size_t src = (size_t)g[j][movCols[um]];
                     if (!(gm[src] > 0)) continue;
@@ -2150,6 +2157,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
         double secondVal = std::numeric_limits<double>::infinity();
         bestJ = 0;
         for (size_t j = 1; j < bg.M; ++j) {
+          if (gs[bg.gi][j].size() != bg.K) continue;
           const double v = bg.sMov[j];
           if (!std::isfinite(v)) { allFinite = false; break; }
           if (v < bestVal) {
