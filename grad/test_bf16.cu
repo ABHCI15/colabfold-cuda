@@ -6,6 +6,7 @@
 //   grad/test-bf16
 #include <cstring>
 #include <curand.h>
+#define LF_TEST_TRI_CM 1
 #include "af2.cuh"
 #include "af3.cuh"
 using namespace grad;
@@ -56,6 +57,73 @@ static void compare(const char* name, Run& f, Run& b, const std::vector<Param*>&
   }
   char what[160]; snprintf(what, sizeof what, "worst tensor (%s)", wn.c_str());
   report(what, worst, tensorBar);
+}
+
+// Exercise the channel-major centre against the actual two-pass BF16 implementation.
+// The legacy gradient partials span eight rows, the fused ones 32. Only dg and db may regroup sums.
+static void checkTriCenter(int C, size_t rows, bool fixed) {
+  Scratch scratch;
+  const size_t n = rows * C;
+  auto input = [&](size_t count, unsigned seed, bool cancel = false) {
+    std::vector<float> a(count);
+    for (float& v : a) {
+      seed = 1664525u * seed + 1013904223u;
+      v = ((int)(seed >> 24) - 128) * (1.f / 64);
+    }
+    // Two legacy blocks retain 2^-25 in db[0]. In one block it can round away before cancellation.
+    if (cancel && rows == 9) {
+      for (size_t r = 0; r < rows; ++r) a[r * C] = 0.f;
+      a[0] = 1.f; a[C] = -1.f; a[8 * C] = 0x1p-25f;
+    }
+    float* p = ARENA.get(count);
+    GK(cudaMemcpyAsync(p, a.data(), count * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    GK(cudaStreamSynchronize(STREAM));
+    return p;
+  };
+  setBf16(true);
+  setDeterministic(fixed);
+  LayerNorm ref;
+  ref.C = C;
+  ref.g.w = input(C, 17); ref.b.w = input(C, 33);
+  ref.g.g = ARENA.zeros(C); ref.b.g = ARENA.zeros(C);
+  LayerNorm got = ref;
+  got.g.g = ARENA.zeros(C); got.b.g = ARENA.zeros(C);
+  const bf* x = toBf(input(n, 57), n);
+  const bf* dy = toBf(input(n, 73, true), n);
+  const dim3 grid((unsigned)((rows + 31) / 32), C / 32), block(32, 8);
+  float* row = ARENA.get(n);
+  bf* y0 = bfGet(n); bf* dx0 = bfGet(n);
+  channelsTBf<<<grid, block, 0, STREAM>>>(x, nullptr, row, rows, C, false, 1);
+  LnSave s0 = lnForward(ref, row, y0, rows, true);
+  float* dr = ARENA.get(n);
+  lnBackward(ref, s0, dy, dr, rows, false);
+  channelsTBf<<<grid, block, 0, STREAM>>>(dr, nullptr, dx0, rows, C, false, 0);
+
+  bf* y = bfGet(n); bf* dx = bfGet(n);
+  LnSave s{nullptr, ARENA.get(rows), ARENA.get(rows), bfGet(n)};
+  const unsigned f = triCenterFwdRuns, b = triCenterBwdRuns;
+  lnCenterFwdCmBf(got, x, y, s, rows);
+  lnCenterBwdCmBf(got, s, dy, dx, rows);
+  GK(cudaGetLastError()); GK(cudaStreamSynchronize(STREAM));
+  printf("TriMul centre C=%d rows=%zu fixed=%d\n", C, rows, (int)fixed);
+  if (triCenterFwdRuns != f + 1 || triCenterBwdRuns != b + 1) {
+    fprintf(stderr, "Missing fused centre launch\n"); ++fails;
+  }
+  auto bytes = [&](const char* what, const void* a, const void* b0, size_t len) {
+    std::vector<unsigned char> ha(len), hb(len);
+    GK(cudaMemcpy(ha.data(), a, len, cudaMemcpyDeviceToHost));
+    GK(cudaMemcpy(hb.data(), b0, len, cudaMemcpyDeviceToHost));
+    if (ha != hb) { fprintf(stderr, "  %s differs from two-pass BF16\n", what); ++fails; }
+  };
+  bytes("mean", s.mean, s0.mean, rows * sizeof(float));
+  bytes("rstd", s.rstd, s0.rstd, rows * sizeof(float));
+  bytes("centred input", s.xb, s0.xb, n * sizeof(bf));
+  bytes("output", y, y0, n * sizeof(bf));
+  bytes("channel-major dx", dx, dx0, n * sizeof(bf));
+  report("centre dg vs two-pass BF16", rms(hostv(got.g.g, C), hostv(ref.g.g, C)), 5e-5);
+  const auto db = hostv(got.b.g, C), db0 = hostv(ref.b.g, C);
+  report("centre db vs two-pass BF16", rms(db, db0), 5e-5);
+  if (rows == 9) printf("  cancellation db[0] reference %.9g fused %.9g\n", db0[0], db[0]);
 }
 
 int main(int argc, char** argv) {
@@ -207,6 +275,21 @@ int main(int argc, char** argv) {
       const double t = sqrt(a.e / std::max(a.y, 1e-30)); if (t > worst) { worst = t; wn = ps.all[i]->name; } }
     printf("  %-60s %.2e\n  worst tensor (%s) %.2e\n", "every parameter gradient", sqrt(all.e / all.y), wn.c_str(), worst);
   }
+  // Count only launches from the existing AF2/AF3 blocks here, before invoking the helpers directly.
+  if (!triCenterFwdRuns || !triCenterBwdRuns) {
+    fprintf(stderr, "BF16 blocks missed fused centre (forward %u, backward %u)\n", triCenterFwdRuns, triCenterBwdRuns);
+    ++fails;
+  }
+  const bool oldBf = BF16, oldFixed = DETERMINISTIC;
+  ARENA.reset();
+  for (bool fixed : {false, true}) {
+    checkTriCenter(32, 32769, fixed);   // one CTA reuses the tile
+    checkTriCenter(64, 1, fixed);
+    checkTriCenter(96, 9, fixed);
+    checkTriCenter(128, 33, fixed);
+    checkTriCenter(256, 31, fixed);
+  }
+  setDeterministic(oldFixed); setBf16(oldBf);
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;
 }

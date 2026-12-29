@@ -88,6 +88,10 @@ __global__ void mergeGateBwdT(const real* __restrict__ dab, const real* __restri
 }
 
 #ifndef GRAD_F64
+#ifdef LF_TEST_TRI_CM
+// Count actual fused launches in the BF16 block gate, before any direct kernel comparisons.
+inline unsigned triCenterFwdRuns = 0, triCenterBwdRuns = 0;
+#endif
 // Fused channel-major [C, rows] -> row-major [rows, C] centre LayerNorm forward & backward for TriMul BF16:
 // eliminates the float [rows, C] temporary (cudaMallocAsync / ARENA) and both channelsTBf transpose passes.
 template <int N>
@@ -95,7 +99,8 @@ __global__ void lnCenterFwdCmBfK(const bf* __restrict__ ccm, const float* __rest
                                  bf* __restrict__ cn, float* __restrict__ mean, float* __restrict__ rstd,
                                  bf* __restrict__ xb, size_t rows, float eps) {
   constexpr int C = 32 * N;
-  __shared__ bf tile[32][C + 8];
+  // A column advances by (C + 2) / 2 words, odd for every supported width, so 32 lanes use 32 banks.
+  __shared__ bf tile[32][C + 2];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const size_t r0 = (size_t)blockIdx.x * 32;
   if (r0 + lane < rows) {
@@ -140,8 +145,11 @@ inline void lnCenterFwdCmBf(const LayerNorm& ln, const bf* ccm, bf* cn, LnSave& 
     case 3: lnCenterFwdCmBfK<3><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
     case 4: lnCenterFwdCmBfK<4><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
     case 8: lnCenterFwdCmBfK<8><<<gr, 256, 0, STREAM>>>(ccm, ln.g.w, ln.b.w, cn, s.mean, s.rstd, xb, rows, ln.eps); break;
-    default: break;
+    default: return;
   }
+#ifdef LF_TEST_TRI_CM
+  ++triCenterFwdRuns;
+#endif
 }
 template <int N>
 __global__ void lnCenterBwdCmBfK(const bf* __restrict__ xb, const bf* __restrict__ dcn, const float* __restrict__ g,
@@ -150,7 +158,7 @@ __global__ void lnCenterBwdCmBfK(const bf* __restrict__ xb, const bf* __restrict
                                  unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   constexpr int C = 32 * N;
   __shared__ union {
-    bf tile[32][C + 8];
+    bf tile[32][C + 2];       // same odd word stride for the channel-major stores
     float sh[8][2 * C];
   } sm;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -211,8 +219,11 @@ inline void lnCenterBwdCmBf(LayerNorm& ln, const LnSave& s, const bf* dcn, bf* d
     case 3: lnCenterBwdCmBfK<3><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
     case 4: lnCenterBwdCmBfK<4><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
     case 8: lnCenterBwdCmBfK<8><<<gr, 256, 0, STREAM>>>(xb, dcn, ln.g.w, s.rstd, dccm, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); break;
-    default: break;
+    default: return;
   }
+#ifdef LF_TEST_TRI_CM
+  ++triCenterBwdRuns;
+#endif
   fg.finish(); fb.finish();
 }
 
