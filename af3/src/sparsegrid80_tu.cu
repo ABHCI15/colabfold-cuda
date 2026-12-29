@@ -4749,8 +4749,9 @@ bool wideReady() {
     return false;
   }
   auto attrArchOk = [](const cudaFuncAttributes& a) {
-    const int ver = (a.binaryVersion > 0) ? a.binaryVersion : a.ptxVersion;
-    return ver >= 80 && ver < 89;
+    if (a.ptxVersion < 80 || a.numRegs <= 4) return false;
+    if (a.binaryVersion > 0) return a.binaryVersion >= 80 && a.binaryVersion < 89;
+    return a.ptxVersion < 89;
   };
   cudaFuncAttributes aA{};
   bool ok = cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
