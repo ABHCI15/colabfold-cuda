@@ -217,7 +217,9 @@ __device__ __forceinline__ void ffnInput(const FfnArgs& p, half* x, const half* 
     const int pr = (unsigned)row % (unsigned)p.period;
     const size_t i = (size_t)row * 128 + c, j = (size_t)pr * 128 + c;
     float4 v = *reinterpret_cast<float4*>(p.act + i);
-    uint2 y = load4h(p.tr2 ? att + sw<64>(r, c) : p.y + i);
+    uint2 y{};
+    if (p.tr2 || p.attOut || !p.noRes || !p.out)
+      y = load4h(p.tr2 ? att + sw<64>(r, c) : p.y + i);
     if (p.attOut) *reinterpret_cast<uint2*>(p.attOut + i) = y;
     // NO_RES normalizes the block input. For deferred NO_RES leave act
     // untouched, returning both terms for the next block or decoder.
