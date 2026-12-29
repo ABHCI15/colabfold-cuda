@@ -812,7 +812,7 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
-    tk90::TOK90_LONG_MAX = m == "rosettafold3" && !fp8Asked90() ? LF_TOK_RF3_HACC_MAX : 4096;
+    tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
     tokw8::MODEL_ON = m == "protenix2" || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
 #if LF_QKV_HAD256 == 2
     QKV_HAD256_MODEL = m == "openbind0";
@@ -888,8 +888,6 @@ static int foldMain(int argc, char** argv) {
 #endif
     fl90::PV8T_REFUSED = !LF_PV8T_OB0 && m == "openbind0";
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3") && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
-    fl90::PV16_RF3_ROOM = LF_FL16_RF3_ROOM && m == "rosettafold3" && hopperKernels() &&
-                            !fp8Asked90() && !proc().f32 && lfmath::allowApprox();
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)

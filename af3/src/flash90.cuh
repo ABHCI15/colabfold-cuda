@@ -19,10 +19,6 @@ inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
 inline LF_TLS bool PV8_E5_MODEL = false;     // Set for each model, including changes in a long-lived process.
-#ifndef LF_FL16_RF3_ROOM
-#define LF_FL16_RF3_ROOM 1
-#endif
-inline LF_TLS bool PV16_RF3_ROOM = false;
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
 inline unsigned*& pvOvfSlot() {
@@ -276,10 +272,6 @@ static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
       pl.vScaleK = pvHaccVScaleK(n);
-      // The four-head 16-bit path writes V and its column of ones at the same
-      // scale. Give the running numerator one more bit before either is read.
-      if (LF_FL16_RF3_ROOM && LF_FL_LONG_VSCALE && (LF_FL_LONG_HEADROOM & 1) &&
-          pl.vScaleK == 7 && longPvRoom(n) && PV16_RF3_ROOM) pl.vScaleK = 8;
       pl.use4x4 = want4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
