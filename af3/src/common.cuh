@@ -1967,6 +1967,8 @@ inline LF_TLS double SHORT_PAIR_TIMES = 0;
 #define LF_SHORT_PAIR_FAST 8
 #endif
 inline LF_TLS size_t SHORT_PAIR_KEEP = 0;
+// (a buffer the caller has still to allocate, held back while it asks: AF2's extra alignment - af2.cu)
+inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
 // (atoms past protein's ~8 a token: ~67 KB each that no lever gives back. The alignment's 64 channels a row: msaRows.
 // Templates: their stack holds 2 to 2.5 pairs)
 inline double shortPairTimesFor(bool qualifies, size_t n, size_t atoms, size_t msaRows, bool templates) {
@@ -2137,7 +2139,7 @@ inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   f += LASTING_BYTES;
-  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_KEEP;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_KEEP + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // A shared slot can be larger than the operand that will reuse it. A sized
