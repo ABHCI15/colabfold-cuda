@@ -70,8 +70,13 @@ cw_stop() {
 cw_count() { local x=${1//"$2"/}; echo $(( (${#1} - ${#x}) / ${#2} )); }          # how often $2 stands in $1
 cw_lineinfo() { case " $1 $2 " in *" -g "*|*" -G"*|*debug_mode*|*device-debug*|*lineinfo*|*line-info*|*line_info*) return 0 ;; esac; return 1; }
 cw_frontend() {
-  local c=$1 arch
-  arch=$(grep -o -E -- ' -arch compute_[0-9a-z]+' <<< "$c" | awk '{print $2}'); [ -n "$arch" ] || return 1
+  local c=$1 arch="" n_arch=0 w
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    arch=$w
+    n_arch=$((n_arch + 1))
+  done < <(grep -o -E -- ' -arch compute_[0-9a-z]+' <<< "$c" | awk '{print $2}')
+  [ "$n_arch" = 1 ] || return 1
   c=$(sed -E 's# -arch compute_[0-9a-z]+##; s# -m64# --m64#; s# --no-version-ident##; s# -ftz=[01]##; s# -prec_div=[01]##; s# -prec_sqrt=[01]##; s# -fmad=[01]##; s# -fast-math##; s# --gen_div_approx_ftz##; s# -split-compile(-extended)?[ =][0-9]+##g; s# -o "[^"]*" *$##' <<< "$c")
   printf '%s\n' "${c%% *} -lgenfe --emit-llvm-bc $CFW_FE_OPTS --nv_arch $arch ${c#* } -o \"$2\""          # (the first word is cicc)
 }

@@ -37,4 +37,20 @@ do
   fi
 done
 
-echo "PASS test_cw_frontend.sh (cw_backend)"
+# 5. Valid cicc line succeeds in cw_frontend and produces a single-line command.
+fe_cmd=$(cw_frontend "$valid" "out.bc") || fail "cw_frontend rejected valid line"
+[ "$(printf '%s\n' "$fe_cmd" | wc -l | tr -d ' ')" = "1" ] || fail "cw_frontend produced multiple lines: $fe_cmd"
+[[ "$fe_cmd" == *'--nv_arch compute_89'* && "$fe_cmd" == *'-o "out.bc"'* ]] || fail "unexpected cw_frontend output: $fe_cmd"
+
+# 6. Duplicate -arch must fail closed in cw_frontend (previously emitted a 2-line eval command).
+if cw_frontend "$dup_arch" "out.bc" >/dev/null 2>&1; then
+  fail "cw_frontend accepted duplicate -arch"
+fi
+
+# 7. Missing -arch must fail closed in cw_frontend.
+no_arch='"$CICC_PATH/cicc" --c++17 -m64 -ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 a.cpp1.ii -o "out.ptx"'
+if cw_frontend "$no_arch" "out.bc" >/dev/null 2>&1; then
+  fail "cw_frontend accepted missing -arch"
+fi
+
+echo "PASS test_cw_frontend.sh (cw_backend + cw_frontend)"
