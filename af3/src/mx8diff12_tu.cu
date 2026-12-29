@@ -641,6 +641,21 @@ static bool sms70() {
   static const bool on = [] { int d = 0, n = 0; return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 70; }();
   return on;
 }
+#if LF_DT_QKV12 && LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
+static bool sms188() {
+  static thread_local int cachedDev = -1;
+  static thread_local bool cachedOn = false;
+  int d = 0;
+  if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (d != cachedDev) {
+    int n = 0;
+    cachedOn = (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 188);
+    if (!cachedOn) (void)cudaGetLastError();
+    cachedDev = d;
+  }
+  return cachedOn;
+}
+#endif
 // a product's cost on 70 SMs: `one` a wave of a block an SM; with two blocks an SM `two` a full wave of 140 and `half` a last one of 70 or fewer
 static int waveCost(int tiles, int one) { return (tiles + 69) / 70 * one; }
 static int pairCost(int tiles, int two, int half) { const int w = (tiles + 69) / 70; return w / 2 * two + w % 2 * half; }
@@ -794,6 +809,14 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
 // 0: cuBLASLt's tile. Tiles of 128 x 192 (costs of a wave: 147 for cuBLASLt's 100 at 128 x 128 and 180 at 256 x 128) or, from 2,800 rows, 128 x 256
 static int qkv16Cols(int M, int N, int K, bool side, int& bm) {
   bm = 128;
+#if LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
+  // 188-SM RTX PRO 6000: 192 x 192 fills 1 / 2 / 3 waves (<= 176 / 368 / 560 CTAs) where cuBLAS spills a tail wave.
+  if (!side && N == 3072 && K == 768 && sms188() &&
+      ((M >= 1950 && M <= 2112) || (M >= 4000 && M <= 4416) || (M >= 6200 && M <= 6720))) {
+    bm = 192;
+    return 192;
+  }
+#endif
   if (N != 3072 || K != 768 || M < 256 || M > 7100 || !sms70()) return 0;
   const int m = (M + 127) / 128, own = std::min(waveCost(m * 24, 100), waveCost(m * 12, 180));
   const int bn = M > 2800 ? (waveCost(m * 12, 177) <= waveCost(m * 24, 100) ? 256 : 0) : waveCost(m * 16, 147) < own ? 192 : 0;
@@ -823,16 +846,24 @@ Qkv16 takesQkv16(int M, int N, int K, bool side) {
 #endif
   const bool today = out16(M, N, K) || qkv16Cols(M, N, K, true, bm);
   if (!few && !today && !qkv16Cols(M, N, K, side, bm)) return Qkv16::no;
-  static const bool ok = ready() &&
+  static thread_local int okDev = -1;
+  static thread_local bool ok = false;
+  int d = 0;
+  if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return Qkv16::no; }
+  if (d != okDev) {
+    ok = ready() &&
 #if LF_DT_OUT12
-      cudaFuncSetAttribute(mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 128, 3>()) == cudaSuccess &&
+        cudaFuncSetAttribute(mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 128, 3>()) == cudaSuccess &&
 #endif
 #if LF_DT_TILES12
-      cudaFuncSetAttribute(mx8DiffGemmK<144, 192, 128, 3, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<144, 192, 128, 2>()) == cudaSuccess &&
-      cudaFuncSetAttribute(mx8DiffGemmK<192, 192, 128, 4, 2, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<192, 192, 128, 2>()) == cudaSuccess &&
+        cudaFuncSetAttribute(mx8DiffGemmK<144, 192, 128, 3, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<144, 192, 128, 2>()) == cudaSuccess &&
+        cudaFuncSetAttribute(mx8DiffGemmK<192, 192, 128, 4, 2, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<192, 192, 128, 2>()) == cudaSuccess &&
 #endif
-      cudaFuncSetAttribute(mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 192, 128, 2>()) == cudaSuccess &&
-      cudaFuncSetAttribute(mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 256, 128, 2>()) == cudaSuccess;
+        cudaFuncSetAttribute(mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 192, 128, 2>()) == cudaSuccess &&
+        cudaFuncSetAttribute(mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 256, 128, 2>()) == cudaSuccess;
+    if (!ok) (void)cudaGetLastError();
+    okDev = d;
+  }
   return !ok ? Qkv16::no : today ? Qkv16::yes : Qkv16::roomy;
 }
 bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream) {

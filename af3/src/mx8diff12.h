@@ -62,6 +62,12 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
 #ifndef LF_DT_QKV12
 #define LF_DT_QKV12 1        // 0: linear()
 #endif
+// Extend LF_DT_QKV12's already-compiled 192 x 192 TMA f16 QKVg tile (exact f32 accum, cuBLAS's bytes) to 188-SM RTX PRO 6000
+// in its three full-wave bands: [1950..2112] (1w, incl. 400t S5), [4000..4416] (2w, incl. 800t S5), [6200..6720] (3w).
+// 0: stock sms70() only.
+#ifndef LF_DT_QKV12_SM12_BIG
+#define LF_DT_QKV12_SM12_BIG 1
+#endif
 // ...and its output product, 768 -> 768: 705 to 1,056 rows in one wave of 96 x 128 tiles, 7 to 11% less than cuBLAS's (141 to 211 tokens,
 // five samples). Under those rows cuBLAS's smaller tiles are ahead. 0: cuBLAS's
 #ifndef LF_DT_OUT12
