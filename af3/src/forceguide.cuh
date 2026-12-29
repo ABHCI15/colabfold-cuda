@@ -36,6 +36,7 @@
 //   guidance_weight  PiecewiseStepFunction([0.25, 0.75], [0, 0.5, 1.0])  - 1.0, then 0.5, then 0 over the last quarter
 //   union_lambda     ExponentialInterpolation(8 -> 0, alpha -2)          - 0 at the first step, 8 at the last
 #pragma once
+#include <limits>
 // pxproject.cuh is host-only and carries the dihedral both the guided and the forced-contact
 // builds measure, so it comes in whichever switches are set; symcom.cuh is the guidance term's own.
 #include "pxproject.cuh"
@@ -117,8 +118,8 @@ inline double unionLambda(double t) {
   const double a = -2.0;
   return 8.0 + (0.0 - 8.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
 }
-// ExponentialInterpolation(start=1, end=5, alpha=-2): SymmetricChainCOMPotential's buffer, which is
-// a schedule rather than a constant - 1 A apart will do at the first step, 5 A by the last.
+// The sampler starts at t=1 and decreases toward t=0. With start=1, end=5 and alpha=-2,
+// the first step therefore uses 5 A and later steps approach 1 A.
 inline double comBuffer(double t) {
   const double a = -2.0;
   return 1.0 + (5.0 - 1.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
@@ -297,6 +298,8 @@ inline const Vdw& vdw() {
   const size_t slots = M.len("batch.vdwRadius");
   const int dense = (int)M.meta("batch.dense"), tokens = (int)M.meta("batch.tokens");
   if (dense <= 0 || tokens <= 0 || slots != (size_t)tokens * (size_t)dense) lfFailJob("steric overlap: the radii do not match the batch's atom slots");
+  if (!M.has("batch.asymId") || M.len("batch.asymId") != (size_t)tokens)
+    lfFailJob("physical guidance requires a chain assignment for every token");
   const int* asym = M.i("batch.asymId");
 
   held.radius.assign(r, r + slots);
@@ -305,6 +308,8 @@ inline const Vdw& vdw() {
   for (size_t sl = 0; sl < slots; ++sl) {
     if (!(held.radius[sl] > 0)) continue;
     held.chain[sl] = asym[sl / (size_t)dense];
+    if (held.chain[sl] < 0 || held.chain[sl] == std::numeric_limits<int>::max())
+      lfFailJob("physical guidance: a live atom has an invalid chain assignment");
     held.chains = std::max(held.chains, held.chain[sl] + 1);
     held.live.push_back((int)sl);
     biggest = std::max(biggest, (double)held.radius[sl]);
@@ -612,7 +617,7 @@ struct SymChains { std::vector<int> a, b; bool any = false; };
 
 inline bool comActive() {
   return LF_PHYS_GUIDE && guide().comWeight > 0 && M.has("batch.symmetricChains") &&
-         M.len("batch.symmetricChains") >= 2;
+         M.len("batch.symmetricChains") > 0;
 }
 
 inline const SymChains& symChains() {
@@ -631,7 +636,7 @@ inline const SymChains& symChains() {
   for (size_t k = 0; k < n; ++k) {
     const float fa = idx[k], fb = idx[n + k];
     if (fa != std::floor(fa) || fb != std::floor(fb) || fa < 0 || fb < 0 ||
-        (int)fa >= vd.chains || (int)fb >= vd.chains || fa == fb)
+        (double)fa >= vd.chains || (double)fb >= vd.chains || fa == fb)
       lfFailJob("symmetric chains name a chain the batch does not hold");
     const int a = (int)fa, b = (int)fb;
     // Boltz drops a chain of a single atom; chainBig already carries that test for the steric term
@@ -642,7 +647,7 @@ inline const SymChains& symChains() {
   }
   held.any = !held.a.empty();
   if (held.any)
-    printf("symmetric chains: %zu pair(s) of copies, buffer 1.0 to 5.0 A, weight %.3f, every %d iterations\n",
+    printf("symmetric chains: %zu pair(s) of copies, buffer 5.0 toward 1.0 A, weight %.3f, every %d iterations\n",
            held.a.size(), guide().comWeight, guide().comInterval);
   seen = id;
   return held;
@@ -789,6 +794,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const bool doContacts = p.any && w > 0;
   const double wVdw = vdwWeight(t);
   const bool doVdw = vd.any && wVdw > 0;
+  if ((doCom || doVdw) && !vd.live.empty() && (size_t)vd.live.back() >= atoms)
+    lfFailJob("physical guidance: an active slot lies outside the sampler's atoms");
   if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs && !doCom && !doPlanar) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
