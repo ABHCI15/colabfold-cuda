@@ -53,4 +53,32 @@ if cw_frontend "$no_arch" "out.bc" >/dev/null 2>&1; then
   fail "cw_frontend accepted missing -arch"
 fi
 
+# 8. Quoted duplicate -arch, extra-space duplicate -arch, -arch inside filename, and option-like filename operands.
+tail='-ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 "a.cpp1.ii" -o "out.ptx"'
+for spec in \
+  '-arch compute_80 -arch "compute_89"' \
+  '-arch compute_80 -arch  compute_89' \
+  '--orig_src_file_name "unit -arch compute_89.cu"' \
+  '-arch compute_80 --orig_src_file_name -ftz=0' \
+  '-arch compute_80 --orig_src_file_name ""' \
+  '-arch compute_80 -o'
+do
+  c="cicc $spec $tail"
+  if cw_frontend "$c" "out.bc" >/dev/null 2>&1; then
+    fail "cw_frontend accepted ambiguous/malformed spec: $spec"
+  fi
+  if cw_backend "$c" >/dev/null 2>&1; then
+    fail "cw_backend accepted ambiguous/malformed spec: $spec"
+  fi
+done
+
+# 9. Valid -arch alongside a filename containing "-arch compute_89" preserves the filename intact.
+with_tricky_name='cicc -arch compute_80 --orig_src_file_name "unit -arch compute_89.cu" -m64 -ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 "a.cpp1.ii" -o "out.ptx"'
+cw_safe "$with_tricky_name" || fail "cw_safe rejected tricky filename"
+fe_tricky=$(cw_frontend "$with_tricky_name" "out.bc") || fail "cw_frontend rejected valid tricky filename"
+[[ "$fe_tricky" == *'--nv_arch compute_80'* && "$fe_tricky" == *'--orig_src_file_name "unit -arch compute_89.cu"'* ]] || \
+  fail "cw_frontend mangled filename: $fe_tricky"
+be_tricky=$(cw_backend "$with_tricky_name") || fail "cw_backend rejected valid tricky filename"
+[[ "$be_tricky" == *$'\n-arch=compute_80 '* ]] || fail "unexpected cw_backend output: $be_tricky"
+
 echo "PASS test_cw_frontend.sh (cw_backend + cw_frontend)"
