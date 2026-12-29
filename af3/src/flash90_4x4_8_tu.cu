@@ -2416,8 +2416,9 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
               }
             };
             if constexpr (LAST == 32) {
-              if (p8Rem1) launchP8(std::integral_constant<int, 2>{});
-              else        launchP8(std::integral_constant<int, 1>{});
+              const bool p8Need2 = p8Rem1 || (LF_FL8_P8_TEN >= 2 && (p.qHp || p.qHint || bal.kvFirst));
+              if (p8Need2) launchP8(std::integral_constant<int, 2>{});
+              else         launchP8(std::integral_constant<int, 1>{});
             } else {
               launchP8(std::integral_constant<int, 1>{});
             }
