@@ -41,7 +41,7 @@ __device__ __forceinline__ uint32_t e4m3x4(uint32_t a, uint32_t b) {
 #endif
 }
 // MODE 0: f16 out. 1: e4m3 at e8. 2: e4m3 at a scale a row (and the f16 row if out is given). ADROP: gatedAddAdaLnW8K's rounding of the f16 row
-template <int MODE, int ADROP = 0>
+template <int MODE, int ADROP = 0, bool HAD = (LF_QKV_HAD256 == 1)>
 __global__ void __launch_bounds__(160, 8)
 gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
                   half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
@@ -119,21 +119,23 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
   }
   if constexpr (MODE == 2) {
 #if LF_QKV_HAD256
-    mx = 0u;
+    if constexpr (HAD) {
+      mx = 0u;
 #pragma unroll
-    for (int h = 0; h < 3; ++h) {
-      float fv[8];
+      for (int h = 0; h < 3; ++h) {
+        float fv[8];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float2 f = __half22float2(h2(a[h][j]));
-        fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
-      }
-      qkvWht256Lane8(fv, lane);
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2(a[h][j]));
+          fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
+        }
+        qkvWht256Lane8(fv, lane);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        a[h][j] = u2(__floats2half2_rn(fv[2 * j], fv[2 * j + 1]));
-        const uint32_t m = a[h][j] & 0x7fff7fffu;
-        asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
+        for (int j = 0; j < 4; ++j) {
+          a[h][j] = u2(__floats2half2_rn(fv[2 * j], fv[2 * j + 1]));
+          const uint32_t m = a[h][j] & 0x7fff7fffu;
+          asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
+        }
       }
     }
 #endif
@@ -160,6 +162,7 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
 // gatedAddAdaLnTokK<false,false,true,true,true> for a byte-only QKV input. Keep
 // the BF16 residual, A2 arithmetic and per-row scales. One warp now owns a sample's
 // entire row, so neither the moments nor the peak need a block-wide exchange.
+template <bool HAD>
 __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg,
                      const half* scale, const half* shift, int lds, int period, uint64_t aProp,
@@ -240,19 +243,21 @@ gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half*
     mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
   }
 #if LF_QKV_HAD256
-  mx = 0u;
+  if constexpr (HAD) {
+    mx = 0u;
 #pragma unroll
-  for (int h = 0; h < 3; ++h) {
-    const float2 f0 = __half22float2(h2(v[h].x)), f1 = __half22float2(h2(v[h].y));
-    const float2 f2 = __half22float2(h2(v[h].z)), f3 = __half22float2(h2(v[h].w));
-    float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
-    qkvWht256Lane8(fv, lane);
-    v[h].x = u2(__floats2half2_rn(fv[0], fv[1]));
-    v[h].y = u2(__floats2half2_rn(fv[2], fv[3]));
-    v[h].z = u2(__floats2half2_rn(fv[4], fv[5]));
-    v[h].w = u2(__floats2half2_rn(fv[6], fv[7]));
-    const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
-    mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+    for (int h = 0; h < 3; ++h) {
+      const float2 f0 = __half22float2(h2(v[h].x)), f1 = __half22float2(h2(v[h].y));
+      const float2 f2 = __half22float2(h2(v[h].z)), f3 = __half22float2(h2(v[h].w));
+      float fv[8] = { f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y };
+      qkvWht256Lane8(fv, lane);
+      v[h].x = u2(__floats2half2_rn(fv[0], fv[1]));
+      v[h].y = u2(__floats2half2_rn(fv[2], fv[3]));
+      v[h].z = u2(__floats2half2_rn(fv[4], fv[5]));
+      v[h].w = u2(__floats2half2_rn(fv[6], fv[7]));
+      const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
+      mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+    }
   }
 #endif
   const uint32_t peak = __reduce_max_sync(~0u, max(mx >> 16, mx & 0xffffu));

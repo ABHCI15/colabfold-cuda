@@ -1091,7 +1091,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // keep the window off for the whole job, including later samples.
   int qkFirst = steps + 1, qkAfter = steps + 1;
 #if CUDART_VERSION >= 12040
-  if (dfOpt && diffqk::model && LF_QKV_ALLE8 && !LF_TOKW8 && !LF_QKV_HAD256 && !LF_QKV_X16 &&
+  if (dfOpt && diffqk::model && LF_QKV_ALLE8 && !LF_TOKW8 && !qkvHad256On() && !LF_QKV_X16 &&
       DIFF_HALF && fp8Denoiser() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       sh::DLO < 0 && (size_t)dfOpt->n * ns >= 192 && TCACHE.nblocks >= 12 &&
       !hasW("diffusion.transformer.superBlocks.0.blocks.0.ffwAToB")) {
