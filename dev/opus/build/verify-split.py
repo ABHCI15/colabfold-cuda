@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 import argparse
+import io
 import json
 import shutil
 import runpy
@@ -186,6 +187,37 @@ def check_header_order(tmp):
         early.unlink()
         check(False)
         check(reusable)
+
+
+def check_indexed_pairs():
+    """A bank marker does not exempt the rest of that section from validation."""
+    parse = runpy.run_path(str(here / "warp-indexed.py"))["parse"]
+    expected = {"_ZA": (1, 48), "_ZB": (2, 16)}
+    target = b".target sm_90a"
+    a = b'.section .text._ZA,"ax",@progbits'
+    b = b'.section .text._ZB,"ax",@progbits'
+    word = b"/* 0x0000000000000000 */"
+    hit = b"/*0000*/ MOV R1, c[0x3][0x0]; " + word
+    middle = b"/*0010*/ NOP; " + word
+    last = b"/*0020*/ NOP; " + word
+    plain = [b, b"/*0000*/ NOP; " + word, word]
+    head = [a, hit, word]
+    full = head + [middle, word, last, word]
+    for valid in (full + plain, plain + full):
+        if parse(iter([target] + valid), expected) != {"_ZA"}:
+            raise RuntimeError("Wrong indexed reader result")
+    for label, broken in (
+        ("middle pair skipped", head + [last, word] + plain),
+        ("pair missing before section", full[:-2] + plain),
+        ("pair missing at EOF", plain + full[:-2]),
+        ("second word interrupted", head + [middle, b"// break", word, last, word] + plain),
+        ("second word missing at EOF", plain + full[:-1]),
+    ):
+        try:
+            parse(iter([target] + broken), expected)
+        except ValueError:
+            continue
+        raise RuntimeError("Incomplete indexed listing accepted. " + label)
 
 
 def check_scan(folder):
@@ -423,14 +455,14 @@ int main() { return 0; }
     return "Ordinary kernel rename and include-only change checks passed."
 
 
-def finish_check(future, log):
+def finish_check(future, log, *, stream=None):
     """Only publish worker diagnostics when we reach its check in the serial order."""
     try:
         return future.result()
     finally:
         if future.done():
             log.seek(0)
-            shutil.copyfileobj(log, sys.stderr)
+            shutil.copyfileobj(log, sys.stderr if stream is None else stream)
             log.seek(0)
             log.truncate()
 
@@ -445,6 +477,7 @@ def test(*, parallel=False):
         tmp = Path(tmp)
         check_header_order(tmp.resolve())
         check_scan(tmp)
+        check_indexed_pairs()
         src = tmp / "input"
         p = src / "af3/src"
         for name in ("af3/src", "cpp/featurise", "ef2/src", "af2/src", "plm"):
@@ -496,7 +529,8 @@ void launch(Param a) {
             raise RuntimeError("The kernel writing the device global was not pinned on this toolkit")
         call(*opts, "--slot", base, expected=False)
         new = tmp / "next"
-        (p / "af3.cu").write_text(code.replace("a.p[threadIdx.x]=C;", "a.p[threadIdx.x]=C+1;"))
+        edited = code.replace("a.p[threadIdx.x]=C;", "a.p[threadIdx.x]=C+1;")
+        (p / "af3.cu").write_text(edited)
         print(call(*opts, "--slot", new, "--previous", base))
         print(call("--replay", new))
         mark = tools["FULL_IR"]
@@ -509,6 +543,10 @@ void launch(Param a) {
 
         def overlap(source):
             return ["--src", source, "--parts", "2", "--previous", base, "--overlap-front-end"]
+
+        def build_control(source, args, output):
+            (fixtures / "af3/src/af3.cu").write_text(source)
+            return call(*overlap(fixtures), *args, log=output)
 
         fast = overlap(src)
         same = tmp / "same"
@@ -575,6 +613,15 @@ void launch(Param a) {
         if invalid.exists():
             raise RuntimeError("Discovery accepted with a previous assignment")
 
+        # Reuse the private input if the rename check has finished. Keep its
+        # diagnostics separate until after the one-job check and its replay.
+        serial = tmp / "serial"
+        budget = ("--slot", serial, "--jobs", "1", "--nvcc-threads", "1", "--split-compile", "1")
+        early = parallel and rename.done()
+        if early:
+            control_log = io.StringIO()
+            single = worker.submit(build_control, edited, budget, control_log)
+
         hints = tmp / "pins.txt"
         exported = sp.check_output(
             [sys.executable, "-B", str(here / "warp-pins.py"), base, "--stub", base / ".sp/stub.c", "--include-existing"]
@@ -602,8 +649,7 @@ void launch(Param a) {
         candidate = instructions(same)
         if candidate != instructions(new) or candidate == instructions(base):
             raise RuntimeError("Edited code did not match across the two build methods")
-        serial = tmp / "serial"
-        out = call(*fast, "--slot", serial, "--jobs", "1", "--nvcc-threads", "1", "--split-compile", "1")
+        out = finish_check(single, control_log, stream=sys.stdout) if early else call(*fast, *budget)
         if "Overlapped inventory verified" not in out or (serial / ".sp/discarded").exists():
             raise RuntimeError("Serial validation failed")
         call("--replay", serial)
@@ -734,9 +780,15 @@ void update(int s, const int* t) {
     if constexpr(C==10) v += table[threadIdx.x & 63];
     a.p[threadIdx.x] = v;""")
         (p / "af3.cu").write_text(constants)
+        # Warm uses the original base, independent of the cold build.
+        if parallel:
+            warm = worker.submit(build_control, constants, ("--slot", tmp / "constants-warm", "--jobs", "2"), log)
         for label, args in [("cold", opts), ("warm", fast)]:
             slot = tmp / ("constants-" + label)
-            print(call(*args, "--slot", slot, "--jobs", "2"))
+            if parallel and label == "warm":
+                print(finish_check(warm, log, stream=sys.stdout))
+            else:
+                print(call(*args, "--slot", slot, "--jobs", "2"))
             print(call("--replay", slot))
             main = (slot / ".sp/part0.syms").read_text()
             if set(re.findall(r"demoILi(\d+)E", main)) != {"3", "8", "10"}:
