@@ -157,7 +157,37 @@ class OfoldBatchParityTests(unittest.TestCase):
     def test_main_genuine_empty_dump_exits_nonzero(self):
         code, out = self._run_main_with_genuine({"unrelated_key": np.array([[1]], dtype=np.int32)})
         self.assertEqual(code, 1, out)
-        self.assertIn("no matching fields", out)
+        self.assertIn("no non-empty matching fields", out)
+
+    def test_main_genuine_zero_element_only_dump_exits_nonzero(self):
+        orig_read = self.mod.read_bin
+        with mock.patch.object(
+            self.mod,
+            "read_bin",
+            side_effect=lambda d: {**orig_read(d), "ofold.msa_tokens": np.empty(0, dtype=np.int32)},
+        ):
+            code, out = self._run_main_with_genuine({"msa_tokens": np.empty((1, 0, 2), dtype=np.int32)})
+            self.assertEqual(code, 1, out)
+            self.assertIn("no non-empty matching fields", out)
+            # Empty optional field alongside a populated matching field still passes.
+            code2, out2 = self._run_main_with_genuine({
+                "msa_tokens": np.empty((1, 0, 2), dtype=np.int32),
+                "token_mask": np.array([[1, 1]], dtype=np.int32),
+            })
+            self.assertEqual(code2, 0, out2)
+
+    def test_main_rejects_bare_genuine_flag_and_unknown_options(self):
+        for bad_argv in (
+            ["ofold_batch_parity.py", str(self.root), "job.json", "--genuine", "dump.npz"],
+            ["ofold_batch_parity.py", str(self.root), "job.json", "--unknown=1"],
+            ["ofold_batch_parity.py", str(self.root)],
+        ):
+            buf = io.StringIO()
+            with self.subTest(argv=bad_argv), contextlib.redirect_stdout(buf), \
+                    mock.patch.object(sys, "argv", bad_argv):
+                with self.assertRaises(SystemExit) as exc:
+                    self.mod.main()
+            self.assertEqual(exc.exception.code, 1, buf.getvalue())
 
     def test_main_genuine_exact_match_exits_zero(self):
         code, out = self._run_main_with_genuine({

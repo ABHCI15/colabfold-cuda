@@ -79,8 +79,22 @@ def compare(native, reference, tol):
 
 def main():
   args = sys.argv[1:]
-  opt = {a.split('=')[0][2:]: a.split('=', 1)[1] for a in args if a.startswith('--') and '=' in a}
-  pos = [a for a in args if not a.startswith('--')]
+  opt, pos = {}, []
+  for a in args:
+    if a.startswith('--'):
+      if '=' not in a:
+        print(f'usage: expected --flag=value, got {a}')
+        sys.exit(1)
+      k, v = a[2:].split('=', 1)
+      if k not in ('tol', 'genuine'):
+        print(f'unknown option --{k}')
+        sys.exit(1)
+      opt[k] = v
+    else:
+      pos.append(a)
+  if len(pos) != 2:
+    print('usage: ofold_batch_parity.py <native out dir> <job.json> [--genuine=<dump.npz>] [--tol=<float>]')
+    sys.exit(1)
   tol = float(opt.get('tol', '1e-5'))
   if not math.isfinite(tol) or tol < 0:
     print(f'--tol must be finite and non-negative, got {tol}')
@@ -101,11 +115,12 @@ def main():
   if 'genuine' in opt:
     with np.load(opt['genuine']) as g:
       grows, gbad = compare(native, lambda k: g[k][0] if k in g else None, tol)
+      g_elems = sum(int(np.asarray(g[k][0]).size) for k, _ in grows if k in g)
     print('-- against the genuine OFold processor')
     for k, v in grows:
       print(f'  {k:34s} {v}')
-    if not grows:
-      print('  ERROR: no matching fields found in --genuine dump')
+    if not grows or g_elems == 0:
+      print('  ERROR: no non-empty matching fields found in --genuine dump')
       gbad = True
     bad = bad or gbad
   sys.exit(1 if bad else 0)
