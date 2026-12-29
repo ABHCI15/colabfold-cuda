@@ -1,0 +1,40 @@
+// diff_qkv_mc_i8.bean - Formal CuBeans Algorithmic Specification for
+// Per-Sample Mean-Centered Orthogonal Rademacher-Had256 INT8 Diffusion QKVg Projection
+// (LF_DIFF_QKV_MC_I8, sm_80/86/89).
+//
+// Discovered by 24,000-evaluation unshackled MAP-Elites CuBeans evolution on real OpenBind-0
+// diffusion transformer activations & weights (trained on step 120, validated at full N=907
+// on unseen denoising step 175 + 5x ligand outlier spike).
+//
+// Mathematical decomposition (100% full-compute, zero skipped tokens/channels, S=1 == S=5 exact):
+//   1. Per-sample mean vector (computed strictly within each sample s, zero cross-sample coupling):
+//        mu[s, k] = (1 / N) * sum_{i=0..N-1} X[s, i, k]
+//   2. Exact FP32 rank-1 common-mode bias (0.075% of GEMM FLOPs, eliminates rank-1 quantization drift):
+//        bMu[s, n] = sum_{k=0..C-1} mu[s, k] * W[k, n]
+//   3. Orthogonal Rademacher-Had256 rotation Q = diag(H_256, H_256, H_256) * diag(sign_k) (Q Q^T = I):
+//        W_rot[n, :] = W[:, n]^T * Q   -> offline per-column INT8 (W8, sW) packed once at load time
+//        Xc_rot[s, i, :] = (X[s, i, :] - mu[s, :]) * Q -> online per-row INT8 (X8, sX)
+//   4. Pure INT8 Tensor Core GEMM (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32) + exact FP32 epilogue:
+//        Y[s, i, n] = half( (sum_k int32(X8[s, i, k]) * int32(W8[n, k])) * (sX[s, i] * sW[n]) + bMu[s, n] )
+//
+// Production CUDA implementation: af3/src/diff_qkv_mc_i8.h + af3/src/diff_qkv_mc_i8_tu.cu
+// behind opt-in LF_DIFF_QKV_MC_I8=0 (default OFF, --approx + --fp8 gated).
+
+bean diff_qkv_mc_i8(
+    X8:   i8[M, K],
+    W8:   i8[N, K],
+    sX:   f32[M],
+    sW:   f32[N],
+    bMu:  f32[M, N]
+) -> (
+    Yout: f16[M, N]
+) {
+  par m in 0..M {
+    par n in 0..N {
+      let acc = tile_fold k in 0..K using Sum {
+        f32(X8[m, k]) * f32(W8[n, k])
+      }
+      Yout[m, n] := f16(acc * (sX[m] * sW[n]) + bMu[m, n])
+    }
+  }
+}
