@@ -127,8 +127,7 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
   auto vOff = [](int r, int c) { return r * VROW + ((c ^ ((r >> 1) & 3)) << 4); };
   auto bSwz = [](int r, int c8) { return (c8 ^ (r & 7)) * 8; };
 
-  const uint8_t *kSrc, *vSrc;
-  const half *bSrc;
+  size_t kOffElem, vOffElem, bOffElem;
   uint32_t kDst0, vDst0, bDst0;
   int bLiveRows;
   bool allRowsIn;
@@ -144,12 +143,12 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
     const int vr = tr >> 2, vc = tr & 3;
     kDst0 = kStage0 + (uint32_t)kOff(kr, kc);
     vDst0 = vStage0 + (uint32_t)vOff(vr, vc);
-    kSrc = K8 + (rl * n) * (size_t)W + h * D + (size_t)kr * W + kc * 16;
-    vSrc = Vt8 + ((rl * heads + h) * (size_t)D + vr) * NK + vc * 16;
+    kOffElem = (rl * n) * (size_t)W + (size_t)(h * D) + (size_t)kr * (size_t)W + (size_t)(kc * 16);
+    vOffElem = ((rl * heads + h) * (size_t)D + (size_t)vr) * (size_t)NK + (size_t)(vc * 16);
     const int bc8 = tid & 7, bqi0 = tid >> 3;
     bDst0 = bStage0 + (uint32_t)(bqi0 * BK + bSwz(bqi0, bc8)) * 2u;
     bLiveRows = n - (q0 + bqi0);
-    bSrc = bias + ((size_t)h * n + (q0 + bqi0)) * biasStride + bc8 * 8;
+    bOffElem = ((size_t)h * (size_t)n + (size_t)(q0 + bqi0)) * (size_t)biasStride + (size_t)(bc8 * 8);
     allRowsIn = (q0 + BQ <= n);
 
     const float qScale = scale * LOG2E;
@@ -177,34 +176,34 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
 
   auto issueFull = [&](int st) {
     const uint32_t soff = (uint32_t)st * (uint32_t)STAGE;
-    const size_t bRowStep = (size_t)32 * biasStride;
-    cpAsync16UAlways(kDst0 + soff, kSrc);
-    cpAsync16UAlways(vDst0 + soff, vSrc);
+    const size_t bRowStep = (size_t)32 * (size_t)biasStride;
+    cpAsync16UAlways(kDst0 + soff, K8 + kOffElem);
+    cpAsync16UAlways(vDst0 + soff, Vt8 + vOffElem);
     if (allRowsIn) {
 #pragma unroll
       for (int q = 0; q < 4; ++q)
-        cpAsync16UAlways(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), bSrc + (size_t)q * bRowStep);
+        cpAsync16UAlways(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), bias + (bOffElem + (size_t)q * bRowStep));
     } else {
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const bool ok = (q * 32) < bLiveRows;
-        cpAsync16U(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), ok ? (bSrc + (size_t)q * bRowStep) : bias, ok);
+        cpAsync16U(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), ok ? (bias + (bOffElem + (size_t)q * bRowStep)) : bias, ok);
       }
     }
     cpCommit();
-    kSrc += (size_t)BK * (size_t)(heads * D); vSrc += BK; bSrc += BK;
+    kOffElem += (size_t)BK * (size_t)(heads * D); vOffElem += BK; bOffElem += BK;
   };
   auto issueLast = [&](int j0, int st) {
     const uint32_t soff = (uint32_t)st * (uint32_t)STAGE;
-    const size_t bRowStep = (size_t)32 * biasStride;
+    const size_t bRowStep = (size_t)32 * (size_t)biasStride;
     const bool kOk = (j0 + (tr >> 1)) < n;
-    cpAsync16U(kDst0 + soff, kOk ? kSrc : K8, kOk);
-    cpAsync16UAlways(vDst0 + soff, vSrc);
+    cpAsync16U(kDst0 + soff, kOk ? (K8 + kOffElem) : K8, kOk);
+    cpAsync16UAlways(vDst0 + soff, Vt8 + vOffElem);
     const bool jOk = (j0 + (tid & 7) * 8) < n;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
       const bool ok = ((q * 32) < bLiveRows) && jOk;
-      cpAsync16U(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), ok ? (bSrc + (size_t)q * bRowStep) : bias, ok);
+      cpAsync16U(bDst0 + soff + (uint32_t)(q * 32 * BK * 2), ok ? (bias + (bOffElem + (size_t)q * bRowStep)) : bias, ok);
     }
     cpCommit();
   };
