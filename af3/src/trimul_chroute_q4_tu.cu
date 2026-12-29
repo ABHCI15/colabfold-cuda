@@ -353,7 +353,7 @@ quant_rhad64_s4_in_k(const __nv_bfloat16* __restrict__ A,
                      float* __restrict__ Ats,
                      uint32_t* __restrict__ Btq,
                      float* __restrict__ Bts,
-                     int np, size_t csA, int KB128) {
+                     int np, int ldA, size_t csA, int KB128) {
   const int cq    = (int)blockIdx.z;
   const int j0    = (int)blockIdx.y * 64;
   const int kb    = (int)blockIdx.x;
@@ -368,7 +368,7 @@ quant_rhad64_s4_in_k(const __nv_bfloat16* __restrict__ A,
   // 128 x 65 bf16 = 16,640 B SMEM (padded stride 65 -> zero bank conflicts on transposed read)
   __shared__ __nv_bfloat16 smTile[128][65];
 
-  const bool vecOk = ((np & 7) == 0) && ((csA & 7) == 0) && (j0 + 64 <= np) &&
+  const bool vecOk = ((ldA & 7) == 0) && ((csA & 7) == 0) && (j0 + 64 <= np) &&
                      ((((uintptr_t)A | (uintptr_t)B) & 15u) == 0u);
 
   const int k0 = kBase + sub16 * 8;
@@ -388,7 +388,7 @@ quant_rhad64_s4_in_k(const __nv_bfloat16* __restrict__ A,
         const int jGrp = (idx & 7) * 8;
         const int gk   = kBase + kLoc;
         const uint4 v4 = (gk < np)
-            ? *reinterpret_cast<const uint4*>(xCh + (size_t)gk * (size_t)np + (size_t)(j0 + jGrp))
+            ? *reinterpret_cast<const uint4*>(xCh + (size_t)gk * (size_t)ldA + (size_t)(j0 + jGrp))
             : make_uint4(0u, 0u, 0u, 0u);
         const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&v4);
         #pragma unroll
@@ -403,7 +403,7 @@ quant_rhad64_s4_in_k(const __nv_bfloat16* __restrict__ A,
       for (int r = 0; r < 32; ++r) {
         const int kLoc = r * 4 + (tx >> 6);
         const int gk   = kBase + kLoc;
-        smTile[kLoc][jLoc] = (gk < np && gj < np) ? xCh[(size_t)gk * (size_t)np + (size_t)gj]
+        smTile[kLoc][jLoc] = (gk < np && gj < np) ? xCh[(size_t)gk * (size_t)ldA + (size_t)gj]
                                                   : __float2bfloat16(0.0f);
       }
     }
@@ -741,9 +741,9 @@ cublasStatus_t run(cublasHandle_t H, cudaStream_t stream,
     } else {
       st = cublasGemmBatchedEx(
           H, CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, &alpha,
-          (const void* const*)aExPtrs, CUDA_R_16BF, np,
-          (const void* const*)bExPtrs, CUDA_R_16BF, np,
-          &zero, pExPtrs, CUDA_R_16BF, np,
+          (const void* const*)aExPtrs, CUDA_R_16BF, ldA,
+          (const void* const*)bExPtrs, CUDA_R_16BF, ldA,
+          &zero, pExPtrs, CUDA_R_16BF, ldC,
           cEx, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
@@ -760,7 +760,7 @@ cublasStatus_t run(cublasHandle_t H, cudaStream_t stream,
     } else {
       const dim3 qGrid((unsigned)KB128, (unsigned)((np + 63) / 64), (unsigned)cQ4);
       quant_rhad64_s4_in_k<<<qGrid, 256, 0, stream>>>(
-          a, b, qIdxArg, aQ4, sA, bQ4, sB, np, csA, KB128);
+          a, b, qIdxArg, aQ4, sA, bQ4, sB, np, ldA, csA, KB128);
       // Incoming: P[i,j] = sum_k B[k,i]*A[k,j] = sum_k Bt[i,k]*At[j,k] -> LHS=bQ4, RHS=aQ4!
       const dim3 gGrid((unsigned)((np + 127) / 128), (unsigned)((np + 127) / 128), (unsigned)cQ4);
       gemm_s4_bk128_micro_k<<<gGrid, 256, 0, stream>>>(
