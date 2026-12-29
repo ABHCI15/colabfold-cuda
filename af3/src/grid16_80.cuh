@@ -1,8 +1,8 @@
 // Wide-pair 16-bit Register/SMEM-Fused Grid Attention Input + Pair Bias
 //   - Ada Lovelace (sm_89, C == 256, STAGES=4, 40 KB SMEM -> 2 CTAs/SM): default ON via
 //     -DLF_GRIDIN16_80_SM89=1 (opt-out =0 compiles out with 0 SASS diff).
-//   - Ampere mma.sync (sm_80..sm_88, C in {256, 320, 384, 448, 512}, --no-fp8): opt-in default OFF
-//     (-DLF_GRIDIN16_80=0) until FoldBench-scored.
+//   - Ampere mma.sync (sm_80..sm_88, C in {320, 384, 448, 512}, 16-bit mode): on (LF_GRIDIN16_80). A100-SXM4-80GB, Mol-1, --no-fp8, whole
+//     fold at 400 / 1,000 tokens: -1.5 / -1.7%, 0.8 GB less at 1,000 (rdk). C == 256 stays off there: +0.7 / +0.5% (LF_GRIDIN16_80_C256).
 // Gated off on Turing (sm_75), Hopper (sm_90), and Blackwell (sm_100/sm_120).
 //
 // Pure 16-bit FP16-weight / FP32-accum HMMA.16816.F32 compute ONLY — zero 8-bit math.
@@ -52,7 +52,10 @@
 #endif
 
 #ifndef LF_GRIDIN16_80
-#define LF_GRIDIN16_80 0
+#define LF_GRIDIN16_80 1
+#endif
+#ifndef LF_GRIDIN16_80_C256
+#define LF_GRIDIN16_80_C256 0
 #endif
 #ifndef LF_GRIDIN16_80_SM89
 #define LF_GRIDIN16_80_SM89 1
@@ -882,6 +885,7 @@ inline bool ensureGridAttr() {
 // Shared by warm(), prepareModel() pack filtering, and prepareGrid16() launch gating.
 inline bool cardCanLaunchC(int C) {
   if (ccOf() == 89 && C != 256) return false;
+  if (ccOf() != 89 && C == 256 && !LF_GRIDIN16_80_C256) return false;
   switch (C) {
     case 256:
 #if LF_GRIDIN16_80
