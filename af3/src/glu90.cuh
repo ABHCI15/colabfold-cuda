@@ -417,19 +417,26 @@ __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __res
   }
 }
 
-// the rows' LayerNorm statistics: a warp a row, (mean, rstd), cached in regs for C <= 512 (zero local-memory spills)
+// A warp computes (mean, rstd) for one row. Cache both vectors per lane through C=512.
 __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int l = threadIdx.x & 31;
   if (row >= rows) return;
   const uint4* xr = reinterpret_cast<const uint4*>(x + row * C);
-  auto sum8 = [](uint4 u, float m, bool sq) {
+  auto sum8 = [](float s, uint4 u, float m, bool sq) {
     const uint32_t w[4] = {u.x, u.y, u.z, u.w};
-    float s = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const float lo = __uint_as_float(w[i] << 16) - m, hi = __uint_as_float(w[i] & 0xffff0000u) - m;
-      s += sq ? lo * lo + hi * hi : lo + hi;
+      const float lo = __uint_as_float(w[i] << 16), hi = __uint_as_float(w[i] & 0xffff0000u);
+      // Match the original BF16 kernel: pair the mean terms and accumulate
+      // squared deviations one at a time, carrying s across uint4 vectors.
+      if (sq) {
+        const float d0 = lo - m, d1 = hi - m;
+        s += d0 * d0;
+        s += d1 * d1;
+      } else {
+        s += lo + hi;
+      }
     }
     return s;
   };
@@ -438,26 +445,26 @@ __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restric
     const uint4 v0 = (l < n8) ? xr[l] : make_uint4(0u, 0u, 0u, 0u);
     const uint4 v1 = (l + 32 < n8) ? xr[l + 32] : make_uint4(0u, 0u, 0u, 0u);
     float s = 0.f;
-    if (l < n8) s += sum8(v0, 0.f, false);
-    if (l + 32 < n8) s += sum8(v1, 0.f, false);
+    if (l < n8) s = sum8(s, v0, 0.f, false);
+    if (l + 32 < n8) s = sum8(s, v1, 0.f, false);
 #pragma unroll
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     const float mean = s / C;
     float q = 0.f;
-    if (l < n8) q += sum8(v0, mean, true);
-    if (l + 32 < n8) q += sum8(v1, mean, true);
+    if (l < n8) q = sum8(q, v0, mean, true);
+    if (l + 32 < n8) q = sum8(q, v1, mean, true);
 #pragma unroll
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
     if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
     return;
   }
   float s = 0.f;
-  for (int c = l; c < n8; c += 32) s += sum8(xr[c], 0.f, false);
+  for (int c = l; c < n8; c += 32) s = sum8(s, xr[c], 0.f, false);
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   const float mean = s / C;
   float q = 0.f;
-  for (int c = l; c < n8; c += 32) q += sum8(xr[c], mean, true);
+  for (int c = l; c < n8; c += 32) q = sum8(q, xr[c], mean, true);
 #pragma unroll
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
