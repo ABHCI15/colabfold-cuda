@@ -237,6 +237,9 @@ __global__ void ipaOutputsK(const float* attn, const float* vs, const float* vp,
 // ipaOutputsK's pair term, a block a QUERY for every head at once: each act2d element is read once and feeds all Hh
 // heads' sums (a block a (query, head) read the query's pair row once per head - 12 times, ~1.5 GB a call at 494
 // residues). Each sum runs over k in the same order with the same arithmetic, so the outputs are the same bytes.
+#ifndef LF_AF2_IPA_PAIR_NOSPILL
+#define LF_AF2_IPA_PAIR_NOSPILL 1
+#endif
 constexpr int IPA_MAX_HEADS = 16, IPA_KT = 256;
 __global__ void ipaPairTermK(const float* __restrict__ attn, const float* __restrict__ act2d, float* __restrict__ final_,
                              int L, int Hh, int Cs, int Pv, int C2) {
@@ -290,7 +293,12 @@ __global__ void ipaPairTermK(const float* __restrict__ attn, const float* __rest
   }
   if (c < C2) {
     float* f = final_ + (size_t)q * Fw;
+#if LF_AF2_IPA_PAIR_NOSPILL
+#pragma unroll
+    for (int h = 0; h < IPA_MAX_HEADS; ++h) if (h < Hh) f[Hh * Cs + 4 * Hh * Pv + h * C2 + c] = acc[h];
+#else
     for (int h = 0; h < Hh; ++h) f[Hh * Cs + 4 * Hh * Pv + h * C2 + c] = acc[h];
+#endif
   }
 }
 // a pair position's LayerNorm statistics, by layerNormK's own arithmetic (two passes, a warp a row)
