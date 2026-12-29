@@ -71,14 +71,21 @@ __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, 
 }
 // the largest power of two that keeps the weights inside e4m3 (448), from their largest magnitude
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
-  const float mx = __uint_as_float(__ldg(mxBits));
-  return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+  const unsigned b = __ldg(mxBits);
+  if (b >= 0x7F800000u) return __uint_as_float(0x7FC00000u);
+  return b != 0u ? exp2f(floorf(log2f(448.f / __uint_as_float(b)))) : 1.f;
 }
 __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(mxBits, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(mxBits, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 // triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
 __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false) {

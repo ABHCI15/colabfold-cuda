@@ -109,8 +109,9 @@ GW90_DEVI float bflo(uint32_t u) { return __uint_as_float(u << 16); }
 GW90_DEVI float bfhi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 GW90_DEVI uint32_t pack_h2(float a, float b) { __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h); }
 GW90_DEVI float scaleOf(const unsigned* bits) {
-  float mx = __uint_as_float(__ldg(bits));
-  return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+  const unsigned b = __ldg(bits);
+  if (b >= 0x7F800000u) return __uint_as_float(0x7FC00000u);
+  return b != 0u ? exp2f(floorf(log2f(448.f / __uint_as_float(b)))) : 1.f;
 }
 GW90_DEVI float2 lds64f(uint32_t a) {
   float2 v;
@@ -1936,11 +1937,16 @@ __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict
 }
 
 __global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
-    m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  if ((threadIdx.x & 31) == 0 && m > 0.f) atomicMax(out, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(0xffffffffu, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 
 __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits, bool bytes = false, int secPad = 0) {
