@@ -459,7 +459,7 @@ using OI16EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t,
 static CUtensorMap oi16Map3(CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 3> dims,
                             std::array<uint64_t, 2> strides, std::array<uint32_t, 3> box,
                             CUtensorMapSwizzle sw, CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
-  static OI16EncodeFn fn = nullptr;
+  static thread_local OI16EncodeFn fn = nullptr;
   if (!fn) {
     cudaDriverEntryPointQueryResult q;
     void* fp = nullptr;
@@ -510,7 +510,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.tiles_i = 1;
     p.num_tiles = (int)((nr + BI - 1) / BI);
     p.eps = 1e-5f;
-    static bool rF = false;
+    static thread_local bool rF = false;
     launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
     return;
   }
@@ -551,7 +551,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                         {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_abe = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {np, np, (uint64_t)2 * CZ}, {np * 2, np * np * 2},
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    static bool rE = false;
+    static thread_local bool rE = false;
     launchOI16(triOutIn90F16K<OI16EParams>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
     return;
   }
@@ -559,7 +559,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
   fillBase(p);
   p.tiles_i = (int)((n + BJ - 1) / BJ);
   p.num_tiles = full_tiles;
-  static bool rB = false;
+  static thread_local bool rB = false;
   launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 }
 #endif
