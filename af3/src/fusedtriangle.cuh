@@ -653,11 +653,23 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
   }
 }
 
-// pair += (LN_center(prod) Wout) * sigmoid(t2); prod channel-major [C][pairs] f32
+// The optional unbiased half product needs an overflow flag. Reuse the unused argument slot
+// for that pointer. The biased AF2 path and all wide products keep their float bias parameter.
+template <class TP, bool BIAS>
+using TriOutAux = std::conditional_t<std::is_same_v<TP, half> && !BIAS, unsigned*, const float*>;
+
+// The norm already sums every product entry. A nonfinite addend makes its row sum Inf or NaN.
+// Every partial sum of 128 finite half values fits in float (128 * 65504 = 8384512).
+// Check the raw exponent before normalization, even in an unscaled overflow probe.
+__device__ __forceinline__ void triOutReport(float sum, unsigned* ovf, bool leader) {
+  if (leader && (__float_as_uint(sum) & 0x7f800000u) == 0x7f800000u) atomicExch(ovf, 1u);
+}
+
+// pair += (LN_center(prod) Wout) * sigmoid(t2); prod channel-major [C][pairs]
 template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias = nullptr) {
+    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux) {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);                               // product elements in 16 bytes
   // SCL is the log2 of the divisor the product was scaled by before it was written here (0 where it was
@@ -689,6 +701,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
     float v[C / 32]; float s = 0.f;
     for (int k = 0; k < C / 32; ++k) { v[k] = (float)Ps[(lane + 32 * k) * LDP + r]; s += v[k]; }
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    if constexpr (std::is_same_v<TP, half> && !BIAS) triOutReport(s, aux, lane == 0);
     float mean = s / C, q = 0.f;
     for (int k = 0; k < C / 32; ++k) { float d = v[k] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
@@ -725,7 +738,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
   for (int et = 0; et < NT; ++et) {
     int c = et * 8 + tig * 2;
     float ob0 = 0.f, ob1 = 0.f;      // (the output projection's bias, where the model has one)
-    if constexpr (BIAS) { ob0 = bias[c]; ob1 = bias[c + 1]; }
+    if constexpr (BIAS) { ob0 = aux[c]; ob1 = aux[c + 1]; }
     if (p0 != SIZE_MAX) {
       float2 gt = __half22float2(*reinterpret_cast<const half2*>(t2 + r0 * C + c));
       float2 v = pairLd2<PT>(pair, p0 * C + c);
@@ -745,7 +758,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
 template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias = nullptr) {
+    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux) {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
   constexpr float divisor = (float)(1u << SCL);
@@ -836,6 +849,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
 #pragma unroll 8
       for (int c = cb; c < cb + C / 2; ++c) s += (float)Ps[c * LDP + r];
       s += __shfl_xor_sync(~0u, s, 1);
+      if constexpr (std::is_same_v<TP, half> && !BIAS) triOutReport(s, aux, !(lane & 1));
       float mean = s / C, q = 0.f;
 #pragma unroll 8
       for (int c = cb; c < cb + C / 2; ++c) { float d = (float)Ps[c * LDP + r] - mean; q += d * d; }
@@ -931,7 +945,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
         float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gv[hh][i].x));
         float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gv[hh][i].y));
         if constexpr (BIAS) {
-          float4 b4 = *reinterpret_cast<const float4*>(bias + c);
+          float4 b4 = *reinterpret_cast<const float4*>(aux + c);
           a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
         }
         v.x += a4.x * sigmH(g01.x); v.y += a4.y * sigmH(g01.y);
@@ -1135,7 +1149,7 @@ template <class TP> bool triFusedFits() {
   return fitsSmem(triInSmem(4)) && fitsSmem(std::min(triOutPSmem<TP>(4), triOutSmem<TP>(4)));
 }
 template <class TP, int WARPS, bool BIAS, int SCL = 0>
-void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, const float* bias,
+void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, TriOutAux<TP, BIAS> aux,
                   const half* t2, float* pair, int n, int np, size_t cs) {
   constexpr int C = 128, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
@@ -1155,7 +1169,7 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
         grid = std::max(1, perSm) * sms;
       }
       triOutPK<C, WARPS, TP, BIAS, PT, SCL><<<(unsigned)std::min<size_t>(grid, tiles), 32 * WARPS, smem, STREAM>>>(
-        prod, cnScale, cnOffset, WoutT, t2, pair, n, np, cs, bias));
+        prod, cnScale, cnOffset, WoutT, t2, pair, n, np, cs, aux));
     return;
   }
   size_t smem = (size_t)C * (C + 8) * 2 + (size_t)R * (C + 8) * 2 + (size_t)C * (R + 16 / sizeof(TP)) * sizeof(TP);
@@ -1163,46 +1177,21 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triOutK<C, WARPS, TP, BIAS, PT, SCL>), (int)smem); attr = true; }
     triOutK<C, WARPS, TP, BIAS, PT, SCL><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      prod, cnScale, cnOffset, Wout, t2, pair, n, np, cs, bias));
+      prod, cnScale, cnOffset, Wout, t2, pair, n, np, cs, aux));
 }
 template <class TP, bool BIAS = false, int SCL = 0>
-void triOutRaw(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, const float* bias,
+void triOutRaw(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, TriOutAux<TP, BIAS> aux,
                const half* t2, float* pair, int n, int np, size_t cs) {
   if (warpsFor((size_t)np * np, {TO_WARPS, 4}) == TO_WARPS &&
       fitsSmem(std::min(triOutPSmem<TP>(TO_WARPS), triOutSmem<TP>(TO_WARPS))))
-    triOutLaunch<TP, TO_WARPS, BIAS, SCL>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
-  else triOutLaunch<TP, 4, BIAS, SCL>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
+    triOutLaunch<TP, TO_WARPS, BIAS, SCL>(prod, cnScale, cnOffset, Wout, aux, t2, pair, n, np, cs);
+  else triOutLaunch<TP, 4, BIAS, SCL>(prod, cnScale, cnOffset, Wout, aux, t2, pair, n, np, cs);
 }
 template <class TP, int SCL = 0>
-void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pair, int n, int np, size_t cs) {
-  triOutRaw<TP, false, SCL>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr,
+void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pair, int n, int np, size_t cs,
+               TriOutAux<TP, false> aux) {
+  triOutRaw<TP, false, SCL>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), aux,
                 t2, pair, n, np, cs);
-}
-
-// Overflow guard for the f16 triangle arm's product.  The f16 arm scales its product by 2^-S (see
-// triangleFused128 in pairtrack.cuh) and still tops out at 65,504; on a long fold a product can leave
-// that range.  What it writes is then not finite, and the centre norm that reads it next may turn an
-// Inf into a finite-looking wrong number, so nothing downstream can tell.  This kernel ticks the shared
-// flag (fl90::pvOvfDev(), the slot fl90::pvOverflowed() reads in af3.cu after the trunk) as soon as a
-// product contains a non-finite element; the seed group is then re-run with PV_HACC_OFF set and the
-// triangle takes the bf16 arm.  Launched after the contraction has written the product and before the
-// out kernel consumes it; skipped when ovf is null (the caller holds the flag).
-template <class TP>
-__global__ void triProdOvfK(const TP* __restrict__ prod, size_t elems, unsigned* __restrict__ ovf) {
-  unsigned bad = 0u;
-  constexpr bool wide = sizeof(TP) != 2;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += (size_t)gridDim.x * blockDim.x) {
-    const unsigned u = wide ? __float_as_uint(((const float*)prod)[i]) : (unsigned)((const unsigned short*)prod)[i];
-    bad |= wide ? (((u & 0x7f800000u) == 0x7f800000u) ? 1u : 0u) : (((u & 0x7c00u) == 0x7c00u) ? 1u : 0u);
-  }
-  if (__syncthreads_or(bad != 0) && threadIdx.x == 0) atomicExch(ovf, 1u);
-}
-inline void triProdOvfCheck(const void* prod, size_t elems, int bytes, unsigned* ovf) {
-  if (!ovf) return;
-  if (bytes == 2)
-    triProdOvfK<unsigned short><<<256, 256, 0, STREAM>>>((const unsigned short*)prod, elems, ovf);
-  else
-    triProdOvfK<float><<<256, 256, 0, STREAM>>>((const float*)prod, elems, ovf);
 }
 
 // out[h][row] = (LN(x[row]) W)[h] for a projection to few heads (N a multiple of 16, W (C, N)):

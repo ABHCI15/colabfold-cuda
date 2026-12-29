@@ -1335,8 +1335,8 @@ static int foldMain(int argc, char** argv) {
   // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
-  // On Volta the triangle's f16 arm reports its product through the same slot (triProdOvfK, after the contraction, before the
-  // out kernel reads it), and with PV_HACC_OFF set the rerun takes the bf16 arm - which has bf16's range.
+  // On Volta the half triangle reports nonfinite row sums during the centre norm. It uses the
+  // same overflow slot, so PV_HACC_OFF routes the repeat through the bf16 arm.
   fl90::resetJobPvHacc();
 #if LF_DIFF_BG80
   TCACHE.diffBg80Used = false;

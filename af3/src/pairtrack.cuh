@@ -2095,19 +2095,16 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
   if (!routed)
 #endif
     triContractBf16(outgoing, np, cs, C, alpha * abScale, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
+  TriOutAux<PB, false> aux = nullptr;
   if constexpr (!bf16ab) {
-    // The f16 product's overflow guard: the contraction has written the product, the out kernel has
-    // not read it yet.  Same slot and flags the attention's half accumulators report through
-    // (fl90::pvOverflowed in af3.cu): a non-finite product ticks the flag, the seed group is re-run
-    // with PV_HACC_OFF. The caller excludes jobs that cannot retry and ensures the slot
-    // exists before capture.
+    // The caller excludes held jobs and ensures this slot exists before capture.
+    aux = fl90::pvOvfDev();
     fl90::PV_HACC_USED = true;
-    triProdOvfCheck(pb, cs * C, (int)sizeof(PB), fl90::pvOvfDev());
   }
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
-  triOut128<PB, SCL>(pb, pre, t2, into(pair), n, np, cs);
+  triOut128<PB, SCL>(pb, pre, t2, into(pair), n, np, cs, aux);
 }
 
 template <class T>
