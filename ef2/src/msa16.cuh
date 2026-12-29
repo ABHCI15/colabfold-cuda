@@ -155,9 +155,39 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
 // pair += outer product mean of m: sum over the alignment of a[s i c] b[s j e], projected. Hopper reads the product where the GEMM left it
 // and projects, corrects and adds in one kernel (opm90); under --fp8 there (and where the depth is a multiple of 16) a and b are e4m3
 // (base: the pair read, where it is not the one written)
+#ifndef LF_EF2_OPM_IN_FUSE
+#define LF_EF2_OPM_IN_FUSE 0
+#endif
+#if LF_EF2_OPM_IN_FUSE != 0 && LF_EF2_OPM_IN_FUSE != 1
+#error "LF_EF2_OPM_IN_FUSE must be 0 or 1"
+#elif LF_EF2_OPM_IN_FUSE && defined(LF_EF2_MAIN_TU)
+#include "opm_in_fuse.cuh"
+#endif
+// Preserve source locations in disabled builds, including __LINE__ in CK and CB below.
+#line 158
 inline void outerProductMean(B16* pair, const B16* base, const B16* m, const float* mask, const float* count, int S, int T, int Cm, int C, const std::string& Bn) {
   const int Hh = (int)M.meta("meta/opmHidden");
   const size_t rows = (size_t)S * T;
+#if LF_EF2_OPM_IN_FUSE && defined(LF_EF2_MAIN_TU)
+  const bool e8 = (fp8TriHopper() || fp8Tensor()) && (S & 15) == 0;
+  half *a = nullptr, *b = nullptr; uint8_t *a8 = nullptr, *b8 = nullptr;
+  if (e8) {
+    a8 = scratch<uint8_t>("msa.opma8", rows * Hh); b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
+  } else {
+    a = scratch<half>("msa.opmah", rows * Hh); b = scratch<half>("msa.opmbh", rows * Hh);
+  }
+  const bool fused = e8 ? opm_in_fuse::run<true>(m, mask, a8, b8, S, T, Cm, Hh, Bn)
+                        : opm_in_fuse::run<false>(m, mask, a, b, S, T, Cm, Hh, Bn);
+  if (!fused) {
+    half* lnh = scratch<half>("msa.lnh", rows * Cm);
+    layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
+    half* xh = scratch<half>("msa.opmxh", rows * 2 * Hh);
+    ltGemm(lnh, Fh(Bn + "projection"), xh, true, rows, Cm, 2 * Hh, nullptr, false, 0.f);
+    if (e8) opmSplitE4TK<<<dim3((unsigned)((S + 31) / 32), (unsigned)((T * Hh + 31) / 32)), dim3(32, 8), 0, STREAM>>>(xh, mask, a8, b8, S, T, Hh);
+    else opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
+  }
+#else
+#line 161
   half* lnh = scratch<half>("msa.lnh", rows * Cm);
   layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
   half* xh = scratch<half>("msa.opmxh", rows * 2 * Hh);
@@ -171,6 +201,8 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
     a = scratch<half>("msa.opmah", rows * Hh); b = scratch<half>("msa.opmbh", rows * Hh);
     opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
   }
+#endif
+#line 174
   const bool direct = T >= 128 && hopperKernels();
   const size_t per = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;        // a query row's products (and update)
   const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
