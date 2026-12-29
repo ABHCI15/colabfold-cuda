@@ -60,9 +60,17 @@ def ideal_bonds(conformer, cache, code):
 
 
 def parse_pdb_residues(text):
-    """ATOM/HETATM records, in file order, grouped into residues."""
+    """ATOM/HETATM records from the first model, in file order, grouped into residues (first altLoc wins)."""
     residues, previous = [], None
+    seen_model = False
     for line in text.split("\n"):
+        if line.startswith("ENDMDL"):
+            break
+        if line.startswith("MODEL") and (len(line) == 5 or line[5].isspace()):
+            if seen_model:
+                break
+            seen_model = True
+            continue
         if not (line.startswith("ATOM") or line.startswith("HETATM")):
             continue
         name, code, chain = line[12:16].strip(), line[17:20].strip(), line[21:22]
@@ -73,7 +81,8 @@ def parse_pdb_residues(text):
             previous = key
             current = {"code": code, "chain": chain, "number": num, "atoms": {}}
             residues.append(current)
-        current["atoms"][name] = pos
+        if name not in current["atoms"]:
+            current["atoms"][name] = pos       # an alternate location: the first one counts (matches af3/score.py)
     return residues
 
 
@@ -89,38 +98,92 @@ def unquote_cif(v):
     return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"') else v
 
 
+def _cif_tokenize(line):
+    """STAR/mmCIF line tokenizer: a closing quote ends a token only before whitespace or EOL, and '#' starts a comment."""
+    toks, i, n = [], 0, len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        if line[i] in ("'", '"'):
+            q = line[i]
+            start = i + 1
+            j = start
+            while j < n:
+                if line[j] == q and (j + 1 == n or line[j + 1].isspace()):
+                    break
+                j += 1
+            if j < n:
+                toks.append(line[start:j])
+                i = j + 1
+            else:
+                # Unterminated quote: fall back to a whitespace token rather than dropping the rest of the line.
+                end = i
+                while end < n and not line[end].isspace():
+                    end += 1
+                toks.append(unquote_cif(line[i:end]))
+                i = end
+        else:
+            start = i
+            while i < n and not line[i].isspace():
+                i += 1
+            toks.append(line[start:i])
+    return toks
+
+
 def loop_of(text, prefix):
     """The column names of an mmCIF category and its rows - a one-row category is written unlooped (an ion's)."""
-    columns, rows, single = [], [], {}
-    in_header = in_body = False
-    for line in re.split(r"\r?\n", text):
-        t = line.strip()
+    columns, rows, single, pending = [], [], {}, []
+    in_header = in_body = in_semi = False
+    semi_buf = []
+    for raw in re.split(r"\r?\n", text):
+        if in_semi:
+            if raw.startswith(";"):
+                in_semi = False
+                if in_header and not single:
+                    in_body = True
+                    pending.append("\n".join(semi_buf))
+                    while len(pending) >= len(columns):
+                        rows.append(pending[:len(columns)])
+                        pending = pending[len(columns):]
+                semi_buf = []
+            else:
+                semi_buf.append(raw)
+            continue
+        if raw.startswith(";"):
+            in_semi = True
+            semi_buf = [raw[1:]]
+            continue
+        t = raw.strip()
+        low = t.lower()
         if t.startswith(prefix + "."):
             if in_body:
                 break
-            parts = re.split(r"\s+", t[len(prefix) + 1:])
-            columns.append(parts[0])
-            if len(parts) > 1:
-                single[parts[0]] = " ".join(parts[1:])
+            toks = _cif_tokenize(t[len(prefix) + 1:])
+            if not toks:
+                continue
+            columns.append(toks[0])
+            if len(toks) > 1:
+                single[toks[0]] = " ".join(toks[1:])
             in_header = True
             continue
         if not in_header:
             continue
-        if t == "" or t == "loop_" or re.fullmatch(r"[#\s]+", t):   # "# #" is a comment too (files.rcsb.org's ATP)
-            if in_body:
-                break
+        if not t or t.startswith("#"):
             continue
-        if t.startswith("_"):
+        if low == "loop_" or low == "stop_" or low.startswith(("data_", "save_")) or t.startswith("_") or single:
             break
-        fields = [unquote_cif(v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
-        if len(fields) != len(columns):         # a row is one line with every column
-            if in_body:
-                break
+        toks = _cif_tokenize(t)
+        if not toks:
             continue
         in_body = True
-        rows.append(fields)
+        pending.extend(toks)
+        while len(pending) >= len(columns):
+            rows.append(pending[:len(columns)])
+            pending = pending[len(columns):]
     if not rows and single:
-        rows.append([unquote_cif(single.get(c, "")) for c in columns])
+        rows.append([single.get(c, "") for c in columns])
     return columns, rows
 
 

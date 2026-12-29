@@ -67,6 +67,58 @@ class CoordinatesTests(Files):
         self.assertEqual(n, 2)
         self.assertAlmostEqual(rms, 0.1)
 
+    def test_bonds_keeps_first_altloc_and_stops_at_endmdl(self):
+        b = load("af3/bonds.py")
+        # Partial altLoc: CA has A (at 0) and B (at 5), CB has A only (at 1.520). Keeping first altLoc gives 0.000 error.
+        pdb_alt = (atom(1, 0.0, "CA", "ALA", alt="A") + atom(1, 5.0, "CA", "ALA", alt="B") +
+                   atom(1, 1.520, "CB", "ALA", alt="A"))
+        res = b.parse_pdb_residues(pdb_alt)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["atoms"]["CA"], (0.0, 0.0, 0.0))
+
+        # Two models separated by ENDMDL must only parse model 1 (no doubled residues or inter-model peptide bonds).
+        pdb_multi = (
+            "MODEL        1\n" +
+            atom(1, 0.0, "C", "ALA") + atom(2, 1.329, "N", "ALA") +
+            "ENDMDL\nMODEL        2\n" +
+            atom(1, 2.5, "C", "ALA") + atom(2, 3.829, "N", "ALA") +
+            "ENDMDL\n"
+        )
+        res_m = b.parse_pdb_residues(pdb_multi)
+        self.assertEqual(len(res_m), 2)
+        rms, n = b.bond_geometry(pdb_multi, {"A": {}}, {})["peptide"]
+        self.assertEqual(n, 1)
+        self.assertAlmostEqual(rms, 0.0, places=6)
+
+    def test_bonds_cif_primed_quotes_wrapped_rows_and_comments(self):
+        b = load("af3/bonds.py")
+        cif = (
+            "data_TST\n"
+            "_chem_comp.id TST\n"
+            "loop_\n"
+            "_chem_comp_atom.atom_id\n"
+            "_chem_comp_atom.type_symbol\n"
+            "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n"
+            "_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
+            "_chem_comp_atom.pdbx_model_Cartn_z_ideal\n"
+            "N9 N 0.0 0.0 0.0\n"
+            "# sugar atoms\n"
+            "'C1'' C 1.45 0.0 0.0\n"
+            "'C2'' C\n"
+            "  2.97 0.0 0.0\n"
+            "'O2'' O 2.97 1.42 0.0\n"
+            "#\n"
+            "loop_\n"
+            "_chem_comp_bond.atom_id_1\n"
+            "_chem_comp_bond.atom_id_2\n"
+            "N9 'C1''\n"
+            "'C1'' 'C2''\n"
+            "'C2'' 'O2''\n"
+        )
+        atoms, bonds = b.component_atoms_and_bonds(cif)
+        self.assertEqual([a[0] for a in atoms], ["N9", "C1'", "C2'", "O2'"])
+        self.assertEqual(bonds, [(0, 1), (1, 2), (2, 3)])
+
     def test_component_lookup_uses_requested_code(self):
         b = load("af3/bonds.py")
         b.HERE = str(self.tmp)
