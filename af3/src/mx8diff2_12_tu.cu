@@ -375,10 +375,15 @@ mx8DiffGemm2K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ C
   const int rA_base = m0 + wm * WM + g + ((lane & 1) << 3);
   const int rB_base = n0 + wn * WN + g;
   auto loadSF = [&](int kb, uint32_t* dstA, uint32_t* dstB) {
-    const uint32_t* pA = sfA + (size_t)kb * Mp + rA_base;
+    // With BM=96 even the first row of the last warp tile can exceed Mp.
+    // Clamp the row before forming the pointer, as in mx8diff12_tu.cu.
+    const uint32_t* pA = sfA + (size_t)kb * Mp;
     const uint32_t* pB = sfB + (size_t)kb * Np + rB_base;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) dstA[mt] = __ldg(pA + (128 % BM ? min(mt * 16, Mp - 1 - rA_base) : mt * 16));      // (a last tile of 96 rows may end past Mp)
+    for (int mt = 0; mt < MT; ++mt) {
+      const int row = rA_base + mt * 16;
+      dstA[mt] = __ldg(pA + (128 % BM ? min(row, Mp - 1) : row));
+    }
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) dstB[nt] = __ldg(pB + nt * 8);
   };
