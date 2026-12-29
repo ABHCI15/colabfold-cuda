@@ -3840,7 +3840,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 #endif
           if constexpr (!R)
             if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) &&
-                (ccOf() == 120 || (LF_ADA_GB10 && ccOf() == 121)) && tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
+                // (a GB10's five samples from 195 tokens have their own form below: not timed against this one yet)
+                (ccOf() == 120 || (LF_ADA_GB10 && ccOf() == 121 && !(rows == 5 * period && period >= 195))) &&
+                tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
               const int nsv = adaTokNs(rows, period);
               auto kernel = ADALN_E8 > 0.f ? (nsv == 3 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 3>
                                             : nsv == 2 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 2>
