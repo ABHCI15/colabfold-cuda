@@ -91,18 +91,30 @@ static int rangeChecks() {
         flash::backwardBf<D>(b, q, D, k, D, v, D, dout, D, lse, di, dq, D, dk, D, dv, D, false, false);
         GK(cudaStreamSynchronize(STREAM));
         GK(cudaGetLastError());
-        if (c.bwdMode == 1) {
-          std::vector<float> gradV(count);
-          GK(cudaMemcpy(gradV.data(), dv, count * sizeof(float), cudaMemcpyDeviceToHost));
-          for (float x : gradV) ebwd = std::isfinite(x) ? std::max(ebwd, std::fabs(double(x) - 1.)) : INFINITY;
-        } else {
+        // Constant V makes dBias zero even when the reconstructed probabilities
+        // have the wrong mass. With unit dO, dV is n copies of the BF16 probability.
+        auto expectedDv = [&](float bias) {
+          float p = (float)(std::exp(double(bias) - c.bias0) / (a0 + a1));
+          uint32_t bits; memcpy(&bits, &p, 4);
+          bits += 0x7fffu + ((bits >> 16) & 1u);   // round to nearest, ties to even
+          return n * double(fromBf((uint16_t)(bits >> 16)));
+        };
+        const double dv0 = expectedDv(c.bias0), dv1 = expectedDv(c.bias1);
+        std::vector<float> gradV(count);
+        GK(cudaMemcpy(gradV.data(), dv, count * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < count; ++i) {
+          const double ref = (i / D) % n < c.split ? dv0 : dv1;
+          const double error = std::fabs(double(gradV[i]) - ref);
+          ebwd = std::isfinite(error) ? std::max(ebwd, error) : INFINITY;
+        }
+        if (c.bwdMode == 2) {
           std::vector<float> gradB((size_t)n * n);
           GK(cudaMemcpy(gradB.data(), dnb, gradB.size() * sizeof(float), cudaMemcpyDeviceToHost));
           for (float x : gradB) ebwd = std::isfinite(x) ? std::max(ebwd, std::fabs(double(x))) : INFINITY;
         }
       }
       const double eoBar = (c.bwdMode == 2 && tc) ? 0. : 1. / 128;
-      const double elBar = tc ? 5e-3 : 1e-3;   // (tc sums BF16-rounded weights into lse: <= 2^-8 vs unrounded closed form)
+      const double elBar = 1e-3;
       const double bwdBar = (c.bwdMode == 2 && tc) ? 1e-6 : (c.bwdMode == 2 ? 3e-3 : 1e-3);
       const bool pass = eo <= eoBar && el < elBar && ebwd < bwdBar;
       std::printf("  %-12s tc=%d out=%10.5g rel=%.3e lse_err=%.3e bwd_err=%.3e  %s\n",

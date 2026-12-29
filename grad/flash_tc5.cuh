@@ -275,8 +275,9 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       for (int j = 0; j < 8; ++j) bw[j] = brow ? __ldg(reinterpret_cast<const uint4*>(brow + k0) + j) : make_uint4(0, 0, 0, 0);
     };
     biasLoad(0);
-    // Sum the BF16-rounded weights fed to tcgen05.mma so any constant V is exact in every key order.
-    float mx = -INFINITY, sum = 0.f;
+    // Backward reconstructs exp(score - lse) from unrounded scores.
+    // Use the BF16 weights consumed by PV only for the output denominator.
+    float mx = -INFINITY, sum = 0.f, sumPV = 0.f;
     for (int j = 0; j < nk; ++j) {
       const int s = j % TS, i = g * 2 + (j & 1);
       tc5::barWait(kvFull + s, (j / TS) & 1);   // (the key terms)
@@ -306,14 +307,13 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
         mx = nmx;
       }
       const float nm = mx == -INFINITY ? 0.f : mx;
-      uint4 pw[TK / 8];
+      float rs = 0.f;
 #pragma unroll
-      for (int c = 0; c < TK / 8; ++c) {
-        pw[c].x = bf2(ex2(x[c * 8 + 0] - nm), ex2(x[c * 8 + 1] - nm));
-        pw[c].y = bf2(ex2(x[c * 8 + 2] - nm), ex2(x[c * 8 + 3] - nm));
-        pw[c].z = bf2(ex2(x[c * 8 + 4] - nm), ex2(x[c * 8 + 5] - nm));
-        pw[c].w = bf2(ex2(x[c * 8 + 6] - nm), ex2(x[c * 8 + 7] - nm));
-      }
+      for (int u = 0; u < TK; ++u) { x[u] = ex2(x[u] - nm); rs += x[u]; }
+      sum = sum * alpha + rs;
+      uint32_t pw[TK / 2];
+#pragma unroll
+      for (int c = 0; c < TK / 2; ++c) pw[c] = bf2(x[2 * c], x[2 * c + 1]);
       if (j > 0 && __any_sync(~0u, alpha != 1.f)) {   // O current first: every O += P V of this tile so far
         const int pi = g * 2 + ((j - 1) & 1);
         tc5::barWait(pFree + pi, ((j - 1) >> 1) & 1);
@@ -328,7 +328,8 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       uint16_t* P = Ps + i * TQ * TK;
 #pragma unroll
       for (int c = 0; c < TK / 8; ++c)
-        *reinterpret_cast<uint4*>(P + ((r >> 3) * (TK / 8) + c) * 64 + (r & 7) * 8) = pw[c];
+        *reinterpret_cast<uint4*>(P + ((r >> 3) * (TK / 8) + c) * 64 + (r & 7) * 8) =
+            make_uint4(pw[4 * c], pw[4 * c + 1], pw[4 * c + 2], pw[4 * c + 3]);
       tc5::fenceProxy();
       tc5::fenceBefore();
       __syncwarp();
@@ -336,11 +337,11 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
       float rs0 = 0.f, rs1 = 0.f;
 #pragma unroll
       for (int c = 0; c < TK / 2; ++c) {
-        const uint32_t w = (&pw[c >> 2].x)[c & 3];
+        const uint32_t w = pw[c];
         rs0 += __uint_as_float(w << 16);
         rs1 += __uint_as_float(w & 0xffff0000u);
       }
-      sum = fmaf(sum, alpha, rs0 + rs1);
+      sumPV = fmaf(sumPV, alpha, rs0 + rs1);
     }
     const int li = g * 2 + ((nk - 1) & 1);
     tc5::barWait(pFree + li, ((nk - 1) >> 1) & 1);
@@ -349,7 +350,7 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
     tc5::ld32(tmO + lane0, ov);
     if (q < a.Q) {
       const size_t bh = (size_t)b * a.H + h, N = (size_t)a.B * a.H * a.Q, row = (size_t)b * a.Q + q;
-      const float inv = sum > 0.f ? 1.f / sum : 0.f;
+      const float inv = sumPV > 0.f ? 1.f / sumPV : 0.f;
 #pragma unroll
       for (int n = 0; n < D; n += 2) {
         const int c = h * D + n;
@@ -669,7 +670,8 @@ gridFwdTcTma(Sdpa a,
     for (int k = 0; k < mine; ++k) {
       int h, q0, rg; decode(k, h, q0, rg);
       const int q = q0 + ql, row = rg * R + rr;
-      float mx = -INFINITY, sum = 0.f;
+      // Keep the FP32 log-sum for backward separate from the rounded PV mass.
+      float mx = -INFINITY, sum = 0.f, sumPV = 0.f;
       for (int j = 0; j < nk; ++j) {
         const int t = k * nk + j, s = t % TS_, is = (t % SB) * R + rr, ip = rr * 2 + (t & 1);
         tc5::barWaitS(sFull + is, (t / SB) & 1);
@@ -716,12 +718,18 @@ gridFwdTcTma(Sdpa a,
         }
         const float nm = mx == -INFINITY ? 0.f : mx;
         const float2 negNm = make_float2(-nm, -nm);
+        float2 raw0 = make_float2(0.f, 0.f), raw1 = make_float2(0.f, 0.f);
         uint32_t pw[32];
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
           const float2 d = tc5::add2(make_float2(x[2 * c], x[2 * c + 1]), negNm);
-          pw[c] = bf2(ex2(d.x), ex2(d.y));
+          const float e0 = ex2(d.x), e1 = ex2(d.y);
+          if (c & 1) raw1 = tc5::add2(raw1, make_float2(e0, e1));
+          else       raw0 = tc5::add2(raw0, make_float2(e0, e1));
+          pw[c] = bf2(e0, e1);
         }
+        const float2 raw = tc5::add2(raw0, raw1);
+        sum = fmaf(sum, alpha, raw.x + raw.y);
         if (j > 0 && __any_sync(~0u, alpha != 1.f)) {
           tc5::barWaitS(pFree + rr * 2 + ((t - 1) & 1), ((t - 1) >> 1) & 1);
           tc5::fenceAfter();
@@ -750,7 +758,7 @@ gridFwdTcTma(Sdpa a,
           rs0 += __uint_as_float(pw[c] << 16);
           rs1 += __uint_as_float(pw[c] & 0xffff0000u);
         }
-        sum = fmaf(sum, alpha, rs0 + rs1);
+        sumPV = fmaf(sumPV, alpha, rs0 + rs1);
       }
 
       const int tl = k * nk + nk - 1;
@@ -763,7 +771,7 @@ gridFwdTcTma(Sdpa a,
 
       if (row < a.B) {
         const size_t bh = (size_t)row * a.H + h, N = (size_t)a.B * a.H * a.Q;
-        const float inv = sum > 0.f ? 1.f / sum : 0.f;
+        const float inv = sumPV > 0.f ? 1.f / sumPV : 0.f;
         if (q < a.Q) {
           lse[bh * a.Q + q] = sum > 0.f ? mx / LOG2E : -INFINITY;
           lse[N + bh * a.Q + q] = sum > 0.f ? logf(sum) : 0.f;
