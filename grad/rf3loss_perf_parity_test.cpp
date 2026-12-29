@@ -496,6 +496,43 @@ int main(int argc, char** argv) {
     assert(td(std::numeric_limits<double>::quiet_NaN()) == rf3::binOf(std::numeric_limits<double>::quiet_NaN(), 32.0, 64));
   }
 
+  // Adversarial crossEntropyFast 0-ULP checks (float + double, g + nullptr, NaN/Inf/-0.0/underflow across K).
+  {
+    std::mt19937_64 rng(4242);
+    std::uniform_real_distribution<double> UD(-8.0, 8.0);
+    const double NaN = std::numeric_limits<double>::quiet_NaN();
+    const double Inf = std::numeric_limits<double>::infinity();
+    for (int K : {1, 2, 3, 7, 8, 15, 16, 50, 64, 65, 128, 129}) {
+      std::vector<double> ld(K);
+      std::vector<float> lf(K);
+      for (int mode = 0; mode < 8; ++mode) {
+        for (int k = 0; k < K; ++k) {
+          double v = UD(rng);
+          if (mode == 1) v = -800.0 + k;
+          else if (mode == 2) v = 0.0;
+          else if (mode == 3) v = (k == 0) ? -0.0 : +0.0;
+          else if (mode == 4) v = (k == 0) ? NaN : v;
+          else if (mode == 5) v = (k == K / 2) ? NaN : v;
+          else if (mode == 6) v = (k == 0) ? Inf : ((k == K - 1) ? -Inf : v);
+          else if (mode == 7) v = -708.3964185322641 + (k - K / 2) * 0.5;
+          ld[k] = v; lf[k] = (float)v;
+        }
+        const int bin = K / 2;
+        std::vector<double> gRefD(K, 0.125), gOptD = gRefD, gRefF(K, 0.125), gOptF = gRefF;
+        assertBitDouble(rf3::detail::crossEntropyFast(ld.data(), K, bin, 0.42, gOptD.data()),
+                        of3::crossEntropy(ld.data(), K, bin, 0.42, gRefD.data()), "ceFastD");
+        assertBitVec(gOptD, gRefD, "ceFastD_grad");
+        assertBitDouble(rf3::detail::crossEntropyFast(ld.data(), K, bin, 0.42, nullptr),
+                        of3::crossEntropy(ld.data(), K, bin, 0.42, nullptr), "ceFastD_nog");
+        assertBitDouble(rf3::detail::crossEntropyFast(lf.data(), K, bin, 0.42, gOptF.data()),
+                        of3::crossEntropy(lf.data(), K, bin, 0.42, gRefF.data()), "ceFastF");
+        assertBitVec(gOptF, gRefF, "ceFastF_grad");
+        assertBitDouble(rf3::detail::crossEntropyFast(lf.data(), K, bin, 0.42, nullptr),
+                        of3::crossEntropy(lf.data(), K, bin, 0.42, nullptr), "ceFastF_nog");
+      }
+    }
+  }
+
   // Nonfinite inputs in the full comparison.
   {
     auto C = buildRF3LossCase(99, 2, 18, 2, 10, 8);
