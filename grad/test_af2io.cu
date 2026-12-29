@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
 #ifndef GRAD_F64
   M.load(weights);
   M.load(input);
+  grad::requireLinearPositions(M, "test_af2io");
   M.load(input + "/oracle");
   const int L = (int)M.len("aatype"), N = (int)(M.len("f0/msa_mask") / L), E = (int)(M.len("f0/extra_msa_mask") / L);
   g::af2::Embedder e; e.multimer = M.flag("meta/multimer");

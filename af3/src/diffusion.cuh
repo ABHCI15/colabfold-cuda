@@ -461,7 +461,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
     if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); lfExit(1); }
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
-    const float* cyc = boltz2CyclicPeriod();
+    const float* cyc = tokenCyclicPeriod();
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
       if (fusedCond) {
@@ -8063,7 +8063,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
 #endif
   static const bool pairMegaOn = true;
   if (pairMegaOn && n >= LF_PAIR_MEGA_MIN && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
-      !boltz2CyclicPeriod() &&
+      !tokenCyclicPeriod() &&
       hasW(E + ".embedTrunkPairCond") && !hasW(Pc + ".zTrunkProjection") && !hasW(Pc + ".relpeProjection") &&
       !M.flag("trunk.dialect.chaiDiffusionConditioning") &&
       (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&

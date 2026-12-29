@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
   g::init();
   int seg = (int)M.segs.size();
   M.load(input);
+  grad::requireLinearPositions(M, "test_bioemu2den");
   for (int s = seg; s < (int)M.segs.size(); ++s) M.upload(s);
   if (M.flag("meta/is_dynamics_conditioned")) { fprintf(stderr, "a dynamics-conditioned input is not here\n"); return 1; }
   const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), Si = 455, Cs = 384, C = 256;

@@ -31,6 +31,8 @@ struct StructuralRoom {
   ~StructuralRoom() { if (clearWhole) LEVERS.erase("tri.whole"); }
 };
 inline void swapBatch() {
+  if (M.has("batch.features.cyclicPeriod") != M.has("sbatch.features.cyclicPeriod"))
+    lfFailJob("OpenDDE needs cyclicPeriod for both residue and structural tokens");
   std::vector<std::string> keys;
   for (auto& [name, e] : M.index) if (name.rfind("sbatch.", 0) == 0) keys.push_back(name.substr(7));
   for (auto& k : keys) {
@@ -39,6 +41,8 @@ inline void swapBatch() {
     else std::swap(M.index[a], M.index[b]);
     for (auto* key : {&a, &b}) { WF.erase(*key); WH.erase(*key); WLEN.erase(*key); IDEV.erase(*key); }
   }
+  resetTokenCyclicPeriod();     // The current period table belongs to the other batch.
+  if (M.has("batch.features.cyclicPeriod")) (void)tokenCyclicPeriod();
   // (the flag is the batch's own: a structure mask with a zero under a residue mask of all ones was passed over in the denoiser - CODEX)
   const float* sm = M.f("batch.seqMask"); const size_t k = M.len("batch.seqMask");
   MASK_ALL_ONES = true;

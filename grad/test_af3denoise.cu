@@ -85,6 +85,7 @@ int main(int argc, char** argv) {
   M.loadBundle(bundle, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     lf::weights::Shapes S; S.shape = shapes; return lf::weights::af3WeightLines(family, S); });
   M.load(input);
+  grad::requireLinearPositions(M, "test_af3denoise");
   const bool chai = M.flag("trunk.dialect.chaiAtomStack");
   setAdaMode(chai);
   // OpenDDE's diffusion runs on its structural tokens: the structural batch in place of the residue one (af3's)

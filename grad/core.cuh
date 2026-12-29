@@ -35,6 +35,17 @@
 #endif
 
 namespace grad {
+// grad's relative-position kernels take linear inputs. Refuse an explicit period before
+// building their inputs so a comparison against the wrapped forward pass cannot look valid.
+template<class ModelType>
+inline void requireLinearPositions(const ModelType& model, const char* name) {
+  if (model.has("batch.features.cyclicPeriod") || model.has("sbatch.features.cyclicPeriod") ||
+      model.has("cyclic_period") || model.has("ofold.cyclic_period")) {
+    std::fprintf(stderr, "grad/%s: cyclic chains are unsupported in the gradient relative-position kernels\n", name);
+    std::exit(1);
+  }
+}
+
 // an NVTX range for nsys (nsys stats -r nvtx_gpu_proj_sum): free when no profiler is attached
 struct Range { explicit Range(const char* n) { nvtxRangePushA(n); } ~Range() { nvtxRangePop(); } };
 

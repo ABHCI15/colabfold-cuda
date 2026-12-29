@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
   g::init();
   int seg = (int)M.segs.size();
   M.load(input);
+  grad::requireLinearPositions(M, "test_bioemu2trunk");
   for (int s = seg; s < (int)M.segs.size(); ++s) M.upload(s);
   const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), S = (int)M.meta("meta/msa_rows"), Si = 455, Cs = 384, C = 256;
   be2::D_ = {T, N, S, (int)M.meta("meta/n_valid_rows")};

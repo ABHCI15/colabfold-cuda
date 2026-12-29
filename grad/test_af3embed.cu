@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
   M.loadBundle(bundle, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     lf::weights::Shapes S; S.shape = shapes; return lf::weights::af3WeightLines(family, S); });
   M.load(input);
+  grad::requireLinearPositions(M, "test_af3embed");
   const bool chai = M.flag("trunk.dialect.chaiTokenEmbedding");
   if (chai) {     // its target_feat reads ESM2 3B's embeddings (af3.cu's --esm-bundle)
     const int seg = (int)M.segs.size();

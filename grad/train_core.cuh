@@ -256,6 +256,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
     else ++it;
   }
   M.load(e.input);
+  grad::requireLinearPositions(M, "train_core");
   e.n = (int)M.meta("batch.tokens"); e.dense = (int)M.meta("batch.dense");
   const int n = e.n; const size_t A = e.atoms(), nn = (size_t)n * n;
   e.profW = (int)(M.len("batch.profile") / n);

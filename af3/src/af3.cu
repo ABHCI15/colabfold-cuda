@@ -706,7 +706,7 @@ static int foldMain(int argc, char** argv) {
   if (!hadTemplate)      // (an older exporter's input, or an incomplete copy of one)
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
-  resetBoltz2CyclicPeriod();
+  resetTokenCyclicPeriod();
   foldsAlone();
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   if (fast) {
@@ -2875,7 +2875,7 @@ static int foldMain(int argc, char** argv) {
         ATOM12_FQ_ACTIVE = false;
 #endif
         HF3_CONF_POSITIONS = nullptr; HF3_CONF_AUGMENT = nullptr;
-        resetBoltz2CyclicPeriod();
+        resetTokenCyclicPeriod();
         DIFF_EXTRA_BIAS = nullptr;
         DIFF_BIAS_E8_ROWS5 = false;
         SWIGLU_E8 = 0.f;

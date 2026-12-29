@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
   M.loadBundle(bundle, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     lf::weights::Shapes S; S.shape = shapes; return lf::weights::af3WeightLines(family, S); });
   M.load(input);
+  grad::requireLinearPositions(M, "test_af3conf");
   if (M.flag("trunk.dialect.structuralTokens")) { fprintf(stderr, "%s: OpenDDE's own head is not af3conf.cuh's\n", family.c_str()); return 1; }
   const bool chai = M.flag("trunk.dialect.chaiConfidence");
   const int n = (int)M.meta("batch.tokens"), dense = chai ? 37 : (int)M.meta("batch.dense");   // (chai-1: its ATOM37 slots)

@@ -89,7 +89,7 @@ confZNorm256K(const float* __restrict__ zIn, float* __restrict__ zOut,
   int ai = __ldg(rel.asym + i), aj = __ldg(rel.asym + j);
   int ri = __ldg(rel.ri + i), rj = __ldg(rel.ri + j);
   bool sameChain = ai == aj, sameRes = ri == rj, sameEnt = __ldg(rel.ent + i) == __ldg(rel.ent + j);
-  int b0 = sameChain ? clip(ri - rj + rb, 2 * rb) : 2 * rb + 1;
+  int b0 = sameChain ? clip(relResOffset(rel, ri, rj, j) + rb, 2 * rb) : 2 * rb + 1;
   int b1 = sameChain && sameRes ? clip(__ldg(rel.ti + i) - __ldg(rel.ti + j) + rb, 2 * rb) : 2 * rb + 1;
   int b3 = sameChain ? 2 * cb + 1 : clip(__ldg(rel.sym + i) - __ldg(rel.sym + j) + cb, 2 * cb);
   const float* w0 = rel.Wt + (size_t)b0 * 256;

@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
   g::init();
   M.load(weights);
   M.load(input);
+  grad::requireLinearPositions(M, "test_af2model");
   M.load(input + "/oracle");
   const bool multimer = M.flag("meta/multimer");
   const int L = (int)M.len("aatype"), N = (int)(M.len("f0/msa_mask") / L);

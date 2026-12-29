@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
   if (confArm) {
     // ---------------------------------------------------------------- the confidence head, against the vendor's
     M.load(input);
+    grad::requireLinearPositions(M, "test_ef2trunk");
     const std::string oracle = access((input + "/oracle-f32att/model.idx").c_str(), R_OK) == 0 ? input + "/oracle-f32att" : input + "/oracle";
     M.load(oracle);
     ConfArm ca; confArmFor(ca, L, "o/loop3/out");
@@ -247,6 +248,7 @@ int main(int argc, char** argv) {
   if (msaArm) {
     // ---------------------------------------------------------------- the MSA encoder, against ef2's msaEncode
     M.load(input);
+    grad::requireLinearPositions(M, "test_ef2trunk");
     MsaArm ma; msaArmFor(ma, L, (int)M.meta("meta/msaMaxDepth"), 0, 0);
     const int T = ma.T; const size_t P = (size_t)T * T * C;
     printf("ESMFold2's MSA encoder (%s, %s): %d tokens, %d of %d rows, %d blocks\n", parcae.c_str(), input.c_str(), T, ma.S,
@@ -293,6 +295,7 @@ int main(int argc, char** argv) {
   }
   // ---------------------------------------------------------------- 1. the experimental tier, against the vendor
   M.load(input);
+  grad::requireLinearPositions(M, "test_ef2trunk");
   // the vendor's float32-attention dump where there is one: the default dump's atom attention is not float32, and
   // reads 2.1e-4 from s_inputs that the port and this agree on to 5.5e-8
   const std::string oracle = access((input + "/oracle-f32att/model.idx").c_str(), R_OK) == 0 ? input + "/oracle-f32att" : input + "/oracle";
@@ -438,6 +441,7 @@ int main(int argc, char** argv) {
   if (confArm) {
     // the confidence head on 6MRR's vendor inputs, every logit a cotangent
     M.load(input);
+    grad::requireLinearPositions(M, "test_ef2trunk");
     M.load(input + "/oracle");
     ConfArm ca; confArmFor(ca, L, "o/loop3/out");
     const int T = ca.T; const size_t P = (size_t)T * T;
@@ -470,6 +474,7 @@ int main(int argc, char** argv) {
   if (msaArm) {
     // the MSA encoder on the real alignment's first 16 rows, a column mask on, z_init and s_inputs random
     M.load(input);
+    grad::requireLinearPositions(M, "test_ef2trunk");
     MsaArm ma; msaArmFor(ma, L, 16, 0.3, 5);
     const int T = ma.T; const size_t P = (size_t)T * T * C;
     printf("ESMFold2's MSA encoder backward: %d tokens, %d rows, %d blocks\n", T, ma.S, (int)ma.e.blocks.size());
@@ -499,6 +504,7 @@ int main(int argc, char** argv) {
   if (inputsOnly) {
     // the inputs embedder on the real input (its atom layout is the windowed stack's), s_inputs a cotangent
     M.load(input);
+    grad::requireLinearPositions(M, "test_ef2trunk");
     InputsArm ia; inputsArm(ia, L);
     const size_t n = (size_t)ia.T * ia.Si;
     printf("ESMFold2's inputs embedder backward: %d tokens, %d atoms, %d blocks\n", ia.T, ia.A, (int)ia.e.stack.blocks.size());

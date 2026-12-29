@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
   M.loadBundle(bundle, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     lf::weights::Shapes S; S.shape = shapes; return lf::weights::af3WeightLines("opendde", S); });
   M.load(input);
+  grad::requireLinearPositions(M, "test_opendde");
   if (!M.flag("trunk.dialect.structuralTokens")) { fprintf(stderr, "%s is not OpenDDE's\n", bundle.c_str()); return 1; }
   const int nRes = (int)M.meta("batch.tokens"), n = (int)M.meta("sbatch.tokens");
   const size_t nn = (size_t)n * n, rr = (size_t)nRes * nRes;

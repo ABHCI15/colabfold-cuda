@@ -3,6 +3,7 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
+#include "cyclic_period.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
 #if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
@@ -3484,8 +3485,10 @@ inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   return out;
 }
 inline float* buildTargetFeat(const std::string& plmOut = {}) {
-  resetBoltz2CyclicPeriod();
+  resetTokenCyclicPeriod();
   int tokens = (int)M.meta("batch.tokens");
+  // Materialize explicit periods before a recycle or denoiser graph can capture a host upload.
+  if (M.has("batch.features.cyclicPeriod")) (void)tokenCyclicPeriod();
   if (M.flag("trunk.dialect.chaiTokenEmbedding")) {
     // s_cat = [pooled atoms (384) | token features (384)]; the trunk's target_feat = s_cat W_trunk and the
     // diffusion module's = s_cat W_structure (SEPARATE_STRUCTURE_TARGET_FEAT)
@@ -3528,7 +3531,7 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     int C = 384;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);
     CK(cudaMemcpyAsync(tf, e.tokenAct, (size_t)tokens * C * 4, cudaMemcpyDeviceToDevice, STREAM));
-    const float* cyc = boltz2CyclicPeriod();
+    const float* cyc = tokenCyclicPeriod();
     const float* wCyc = nullptr;
     if (cyc && hasW(S + "cyclic")) {
       if (lenW(S + "cyclic") != (size_t)C) {

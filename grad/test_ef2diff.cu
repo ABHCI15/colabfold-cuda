@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
   g::init();
   M.load(weights);
   M.load(input);
+  grad::requireLinearPositions(M, "test_ef2diff");
   ATOM_BF16 = false; FAST = false; GEMM16 = false;
   const int T = (int)M.meta("meta/tokens"), A = (int)M.len("atom_mask");
   g::ef2::Ef2Denoiser m;
