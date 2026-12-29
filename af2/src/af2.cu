@@ -1152,6 +1152,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // accumulators. An oracle, --frames and the embeddings, written as the passes run, take f32 accumulators from the start.)
   fl90::resetJobPvHacc();
   fl90::PV_HACC_HOLD = !oracle.empty() || writeFrames || saveEmbeddings;
+#if LF_TC5_AF2_OPM && defined(LF_FLASH90_LINKED)
+  tc5af2opm::prepareModel();
+#endif
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
@@ -1543,6 +1546,9 @@ static int foldMain(int argc, char** argv) {
   }
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
   M.upload(0);
+#if LF_TC5_AF2_OPM && defined(LF_FLASH90_LINKED)
+  tc5af2opm::prepareModel();
+#endif
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif

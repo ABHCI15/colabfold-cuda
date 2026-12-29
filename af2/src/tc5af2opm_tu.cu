@@ -1,7 +1,7 @@
 // One 8 x 8 residue tile. The 64 x 1024 half product stays in the CTA.
 #include "tc5af2opm.h"
 
-#if LF_TC5_AF2_OPM && (!defined(LF_AF2_OPM_ADA) || LF_AF2_OPM_ADA)
+#if LF_TC5_AF2_OPM
 #include <cstdint>
 #include <cmath>
 #include <cuda_bf16.h>
