@@ -45,7 +45,7 @@
 #define LF_MX8DF2_APPROX_SM12 1  // 1: >=114 SMs, 2: also projections on smaller SM120/121 cards (OpenBind-0: FoldBench on an RTX 5090, FASTER.md)
 #endif
 #ifndef LF_MX8DF2_APPROX_ALL_SM12
-#define LF_MX8DF2_APPROX_ALL_SM12 0  // the other models that take these projections in plain --fp8: not scored with --approx
+#define LF_MX8DF2_APPROX_ALL_SM12 1  // the other models that take these projections in plain --fp8 keep them under --approx
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
