@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -64,7 +65,11 @@ struct HostSystem {
         uint8_t chunk[65536];
         for (;;) {
             const ssize_t got = ::read(fg.fd, chunk, sizeof(chunk));
-            if (got <= 0) break;
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("short read: " + path);
+            }
+            if (got == 0) break;
             raw.insert(raw.end(), chunk, chunk + got);
         }
         return loadFromBytes(raw.data(), raw.size(), path);
