@@ -70,6 +70,8 @@ constexpr size_t SMEM_1PBIG_320 = 512u + (size_t)3 * (128u * 64u) + (size_t)5 * 
 constexpr size_t SMEM_1PBIG_384 = 512u + (size_t)3 * (128u * 64u) + (size_t)6 * (192u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1PBIG_512 = 512u + (size_t)3 * (128u * 64u) + (size_t)8 * (128u * 64u) + 6u * 8u;
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
+static_assert(LF_MXFP8_GRID_1PBIG_H12_MIN_N >= 0, "LF_MXFP8_GRID_1PBIG_H12_MIN_N must be non-negative");
+static_assert(LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N >= 0, "LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N must be non-negative");
 // C=448: BM=128 (4x4=16w, ST=3) -> 82,480 B SMEM; BM=160 (5x4=20w, ST=3) -> 96,816 B SMEM (both 0 B spills, <= 101,376 B)
 constexpr size_t SMEM_1PBIG_448_128 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (128u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1PBIG_448_160 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (160u * 64u) + 6u * 8u;
