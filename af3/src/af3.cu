@@ -653,6 +653,7 @@ static int foldMain(int argc, char** argv) {
     SHORT_PAIR_KEEP = 0;
     LEVERS.clear();
     ROOM_ANSWERED.clear();
+    diffi8::resetFold();
     MEM_PHASE = "setup";
     ST_EAGER_LOOP = false;
     DEEP_MSA_FLOOR = 0;
@@ -1445,6 +1446,7 @@ static int foldMain(int argc, char** argv) {
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
+      diffi8::resetFold();
     };
     if (loadEmbeddings) {
       trunkRoom();

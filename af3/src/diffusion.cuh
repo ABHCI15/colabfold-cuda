@@ -5887,7 +5887,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
   unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
   const bool actF16 = actF16Ovf != nullptr;
-  const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
+  const diffi8::AdaShape i8Shape{tc.nblocks, perSuper, C, Wd, I, prows,
+      SCRATCH_DIRECT && !noResidual && C == 768 && diffE8Lt()};
+  const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
   const bool useDiffI8Qkv = useDiffI8 && diffi8::qkvEnabled();
   int8_t* i8Q   = useDiffI8Qkv ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8Qkv ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;

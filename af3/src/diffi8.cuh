@@ -1012,7 +1012,13 @@ inline bool qkvEnabled() {
   return ccOf() != 89 || LF_DIFF_I8_SM89_QKV != 0;
 }
 
-inline bool active() {
+struct AdaShape { int blocks, perSuper, C, Wd, I; size_t rows; bool ffwE8; };
+enum class AdaRoom { Unset, No, Yes };
+inline LF_TLS AdaRoom ADA_ROOM = AdaRoom::Unset;
+inline void resetFold() { ADA_ROOM = AdaRoom::Unset; }
+inline bool prepareAda(const AdaShape& shape);
+
+inline bool active(const AdaShape* shape = nullptr) {
 #if LF_DIFF_I8_SM80
   const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
 #if defined(LF_FL90)
@@ -1023,10 +1029,16 @@ inline bool active() {
   const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
   if (!pvSafe || !(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
 #if LF_DIFF_I8_ROOM
-  // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for
-  // diffusion INT8 activation buffers + packed weights (~180-220 MB across 24 blocks), keeping a
-  // constant request size so ROOM_ANSWERED matches between eager step 1 and captured step 2.
-  return !SCRATCH_DIRECT || roomFor((size_t)256 << 20, { "dt.i8q", "dt.i8o", "dt.i8t", "dt.i8g" });
+  if (!SCRATCH_DIRECT) return true;
+  if (sm89Ok && !qkvEnabled()) {
+    // The first eligible transformer decides. Later steps repeat that
+    // decision even as the allocation generation changes. Overflow still
+    // overrides it above, including a retry with FP32 accumulation.
+    if (ADA_ROOM == AdaRoom::Unset && shape)
+      ADA_ROOM = prepareAda(*shape) ? AdaRoom::Yes : AdaRoom::No;
+    return ADA_ROOM == AdaRoom::Yes;
+  }
+  return roomFor((size_t)256 << 20, { "dt.i8q", "dt.i8o", "dt.i8t", "dt.i8g" });
 #else
   return !SCRATCH_DIRECT;
 #endif
@@ -1048,10 +1060,9 @@ struct PackedW {
   float* sc = nullptr;
 };
 
-// mode: 0 = linear, 1 = swiglu2 (arg=I), 2 = swiglu3 (arg=I), 3 = column slice [arg..arg+N) of W[K][ldW]
-inline const PackedW* packedWeightEx(const half* wPtr, int K, int N, int mode, int arg, int ldW = 0) {
-  using Key = std::tuple<const half*, int, int, int, int, int>;
-  static LF_TLS std::map<Key, PackedW> cache;
+using PackKey = std::tuple<const half*, int, int, int, int, int>;
+inline std::map<PackKey, PackedW>& weightCache() {
+  static LF_TLS std::map<PackKey, PackedW> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -1060,20 +1071,27 @@ inline const PackedW* packedWeightEx(const half* wPtr, int K, int N, int mode, i
         if (kv.second.sc) CK(lfFree(kv.second.sc));
       }
       cache.clear();
+      resetFold();
     });
     hooked = true;
   }
-  const Key key(wPtr, K, N, mode, arg, mode == 3 ? ldW : 0);
+  return cache;
+}
+
+// mode: 0 = linear, 1 = swiglu2 (arg=I), 2 = swiglu3 (arg=I), 3 = column slice [arg..arg+N) of W[K][ldW]
+inline const PackedW* packedWeightEx(const half* wPtr, int K, int N, int mode, int arg, int ldW = 0, bool budgeted = false) {
+  auto& cache = weightCache();
+  const PackKey key(wPtr, K, N, mode, arg, mode == 3 ? ldW : 0);
   auto it = cache.find(key);
   if (it != cache.end()) return &it->second;
-  if (capturingNow()) return nullptr;
+  if (capturingNow() || ADA_ROOM == AdaRoom::Yes) return nullptr;
   const size_t wBytes = (size_t)N * K, scBytes = (size_t)N * sizeof(float);
-  if (!roomFor(wBytes + scBytes)) return nullptr;
+  if (!budgeted && !roomFor(wBytes + scBytes)) return nullptr;
   PackedW e;
   if (keptMalloc(&e.w8, wBytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   if (keptMalloc(&e.sc, scBytes) != cudaSuccess) {
     cudaGetLastError();
-    CK(lfFree(e.w8));
+    CK(lfFree(e.w8)); ++MEM_GEN;
     return nullptr;
   }
   if (mode == 1)      packWeightI8K<true><<<(unsigned)N, 256, 0, STREAM>>>(wPtr, e.w8, e.sc, K, N, arg);
@@ -1083,6 +1101,55 @@ inline const PackedW* packedWeightEx(const half* wPtr, int K, int N, int mode, i
 #endif
   else                packWeightI8K<false><<<(unsigned)N, 256, 0, STREAM>>>(wPtr, e.w8, e.sc, K, N, 0);
   return &(cache[key] = e);
+}
+
+// Only the SM89 path with FP16 QKVg uses this plan. Resolve the ordinary FP16
+// sources before asking for room. A cold Boltz-2 may still need its up-gate
+// concatenations, whereas a resident worker may already have all the packs.
+inline bool prepareAda(const AdaShape& s) {
+  if (capturingNow() || s.blocks <= 0 || s.perSuper <= 0 || s.C <= 0 || s.Wd <= 0 || s.I <= 0 ||
+      (s.C & 127) || (s.Wd & 63) || (s.I & 63)) return false;
+  auto& cache = weightCache();
+  std::vector<PackKey> missing;
+  size_t bytes = 0;
+  auto need = [&](const std::string& name, int K, int N, int mode = 0) {
+    const PackKey key(Wh(name), K, N, mode, mode ? s.I : 0, 0);
+    if (cache.count(key)) return;
+    missing.push_back(key);
+    bytes += (size_t)N * (K + sizeof(float));
+  };
+  for (int b = 0; b < s.blocks; ++b) {
+    const std::string B = "diffusion.transformer.superBlocks." + std::to_string(b / s.perSuper) +
+                          ".blocks." + std::to_string(b % s.perSuper);
+    // Out can fall back to INT8 for a different sample count. An E4M3
+    // transition, in contrast, bypasses both INT8 transition weights.
+    need(B + ".Transition2", s.Wd, s.C);
+    if (s.ffwE8) continue;
+    bool up;
+    const auto w1 = upGatedTransition1(B, s.C, s.I, up);
+    need(w1, s.C, (up ? 3 : 2) * s.I, up ? (LF_DIFF_I8_V2 ? 2 : 0) : 1);
+    need(B + ".ffwTransition2", s.I, s.C);
+  }
+  const size_t o = s.rows * s.Wd, t = s.rows * s.C, g = s.rows * s.I;
+  const size_t scratch = std::max((size_t)256 << 20, o + t + g + 3 * (s.rows + 16) * sizeof(float));
+  // A larger shared scratch slot cannot pay for weights that stay resident.
+  if (!roomFor(bytes + scratch, { {"dt.i8o", o}, {"dt.i8t", t}, {"dt.i8g", g} })) return false;
+  // All or none before the first INT8 operation. A failed reservation can
+  // discard this attempt without touching a previous fold's cached weights.
+  for (const auto& key : missing) {
+    const auto& [w, K, N, mode, arg, ld] = key;
+    if (packedWeightEx(w, K, N, mode, arg, ld, true)) continue;
+    for (const auto& added : missing) {
+      auto it = cache.find(added);
+      if (it == cache.end()) continue;
+      CK(lfFree(it->second.w8));
+      CK(lfFree(it->second.sc));
+      cache.erase(it);
+      ++MEM_GEN;
+    }
+    return false;
+  }
+  return true;
 }
 
 inline const PackedW* packedWeight(const half* wPtr, int K, int N, bool swiglu, int I) {
