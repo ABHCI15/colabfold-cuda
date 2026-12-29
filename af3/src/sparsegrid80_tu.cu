@@ -3895,7 +3895,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
 #if LF_SPARSE_GRID80_RECALL == 2
     if (qb == 0 && h == 0)
       printf("control: N=%d  live selected keys %d  omitted mass %.0f/%.0f  sparse output 1/%.0f\n",
-             N, live, total - got, total, s_os[0] > 0.f ? 1.0 / s_os[0] : 0.0);
+             N, live, 2.0 * (total - got), 2.0 * total, s_os[0] > 0.f ? 1.0 / s_os[0] : 0.0);
 #else
     (void)live;
 #endif
