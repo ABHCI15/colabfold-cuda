@@ -4509,9 +4509,16 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 #ifndef LF_DIFF_QK16_WIN
 #define LF_DIFF_QK16_WIN 0
 #endif
-#if LF_DIFF_QK16_WIN
+// Unlock all-byte Hopper token attention (tokw8 + qkvw8 + H48) for OpenBind-0 --fp8 --approx by keeping
+// blocks 7..8 in 16-bit Q/K across the mid-sigma [8.2, 0.08] A window (WARP C341/C342: 24f9759d / f223b2ed).
+#ifndef LF_TOKW8_OB0_B78
+#define LF_TOKW8_OB0_B78 0
+#endif
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
 namespace diffqk {
-inline bool model = false;
+inline LF_TLS bool model = false;
+inline LF_TLS bool ob0Tokw8 = false;
+inline LF_TLS int blkLo = 6, blkHi = 12;
 inline LF_TLS bool active = false, prime = false;
 }
 #endif
@@ -6027,8 +6034,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       qkvAllE8 = LF_QKV_ALLE8 && qkvHyb && !anyUp;
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
     }
-#if LF_DIFF_QK16_WIN
-    const bool windowBlock = qkvAllE8 && b >= 6 && b < 12;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+    const bool windowBlock = qkvAllE8 && b >= diffqk::blkLo && b < diffqk::blkHi;
     const bool primeHybrid = windowBlock && diffqk::prime;
     if (windowBlock && diffqk::active) qkvAllE8 = false;  // AdaLN must also write the half rows for Q/K
 #endif
@@ -6262,7 +6269,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0, qk8Buf, useTokQk8 ? w8.qBiasSc : nullptr);
         qkvEarly = true;
       }
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     }
     // All-E8 is a subset of qkvHyb. On the first eager step prepare the
     // hybrid's unpermuted V/gate weights and scales alongside the usual
@@ -6296,8 +6303,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.w8 = tri90_wpool8((size_t)NVG * C);
           CK(keptMalloc(&w8.sc, (size_t)NVG * sizeof(float)));
           dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.w8, w8.sc, NVG, C, qkvHad);
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+          pdlMarkPack();
+#endif
         }
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+        // When priming beside tokW8, useTokPv8t is true only for tokW8; actual
+        // hybrid window steps run with qkvAllE8=false (tokW8=false), so prime scV512.
+        const bool hybUseVt = useTokPv8t && !primeHybrid;
+        if (hybUseVt) {
+#else
         if (useTokPv8t) {
+#endif
           if (!w8.scVt) {
             CK(keptMalloc(&w8.scVt, (size_t)NVG * sizeof(float)));
             scaleColScMulK<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scVt, NVG, Wd, exp2f((float)vt8K - 8.f));
@@ -6314,7 +6331,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
           pdlMarkPack();
         }
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
         if (!primeHybrid) {
 #endif
           if (!dualDone)
@@ -6323,7 +6340,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
           dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
           qkvEarly = true;
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
         }
 #endif
       }
@@ -8578,7 +8595,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   if (f.graphRefused && (positionsNoisy != f.refusedInput || NS != f.refusedNs)) {
     f.graphRefused = false; f.refusedInput = nullptr; f.refusedNs = 0;
   }
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
   if (diffqk::prime) {  // The first loop step must run the packers outside capture, also on a later batch of the same shape.
     ++f.calls; f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);

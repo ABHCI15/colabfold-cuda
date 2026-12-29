@@ -1084,16 +1084,21 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
 #endif
-#if LF_DIFF_QK16_WIN
-  // C340 selects by the level a step ends at (before churn), not the noisy
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+  // C340/C341 select by the level a step ends at (before churn), not the noisy
   // input tHat. Round the start forward to whole loop bodies even if the
   // host drives the steps. Frames set PV_HACC_HOLD before the trunk and
   // keep the window off for the whole job, including later samples.
   int qkFirst = steps + 1, qkAfter = steps + 1;
 #if CUDART_VERSION >= 12040
-  if (dfOpt && diffqk::model && LF_QKV_ALLE8 && !LF_TOKW8 && !qkvHad256On() && !LF_QKV_X16 &&
+  const bool qkModeOk = diffqk::ob0Tokw8
+      ? (dfOpt && LF_TOKW8 && lfmath::allowApprox() && hopperKernels() && tri90::smCount() >= 128 &&
+         ns == 5 && DIFF_BIAS_E8_ROWS5 && TCACHE.nblocks == 24 &&
+         tokw8::takesTokens(dfOpt->n, tri90::smCount()) && !TCACHE.biasW8.empty())
+      : (!LF_TOKW8 && !qkvHad256On() && TCACHE.nblocks >= 12);
+  if (dfOpt && diffqk::model && LF_QKV_ALLE8 && qkModeOk && !LF_QKV_X16 &&
       DIFF_HALF && fp8Denoiser() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      sh::DLO < 0 && (size_t)dfOpt->n * ns >= 192 && TCACHE.nblocks >= 12 &&
+      sh::DLO < 0 && (size_t)dfOpt->n * ns >= 192 &&
       !hasW("diffusion.transformer.superBlocks.0.blocks.0.ffwAToB")) {
     for (int step = steps; step >= 1; --step) {
       if (levels[step] < 8.2) qkFirst = step;
@@ -1148,11 +1153,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     // Step 1 eagerly (allocates every denoiser buffer).
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     diffqk::prime = qkEnabled;
 #endif
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     diffqk::prime = false;
 #endif
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
@@ -1276,7 +1281,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       CK(cudaGraphDestroy(outer));
       return exec;
       };
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
       if (qkEnabled) {
         // Three spans, each with at most one short head and one unrolled
         // loop. Leave the step counter and centroid bridge in place across
@@ -1303,6 +1308,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         span(2, qkFirst, false);
         span(qkFirst, qkAfter, true);
         span(qkAfter, steps + 1, false);
+        diffqk::active = false;
         return download(dX, all3);
       }
 #endif
@@ -1322,7 +1328,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
       qkGraphs.select(step >= qkFirst && step < qkAfter);
 #endif
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
@@ -1343,7 +1349,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
-#if LF_DIFF_QK16_WIN
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     qkGraphs.select(step >= qkFirst && step < qkAfter);
 #endif
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);

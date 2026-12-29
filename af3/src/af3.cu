@@ -808,9 +808,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_QKV_HAD256 == 2
     QKV_HAD256_MODEL = m == "openbind0";
 #endif
-#if LF_DIFF_QK16_WIN
-    diffqk::model = ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+    diffqk::ob0Tokw8 = LF_TOKW8_OB0_B78 && LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 &&
+                        CUDART_VERSION >= 12040 && m == "openbind0";
+    tokw8::MODEL_ON = tokw8::MODEL_ON || diffqk::ob0Tokw8;
+    diffqk::model = diffqk::ob0Tokw8 ||
+                    ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
                     ((LF_DIFF_QK16_WIN & 2) && m == "openbind0");
+    diffqk::blkLo = diffqk::ob0Tokw8 ? 7 : 6;
+    diffqk::blkHi = diffqk::ob0Tokw8 ? 9 : 12;
 #endif
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
