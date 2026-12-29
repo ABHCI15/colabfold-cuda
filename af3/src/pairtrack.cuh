@@ -1058,6 +1058,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8gout12host.cuh"
 #endif
+#include "triattn128_sm12.h"
+#if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
+#include "triattn128_sm12host.cuh"
+#endif
 
 #include "tricontract.cuh"
 #if LF_TRICONTRACT_H16_SM12
@@ -3694,6 +3698,29 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
+#if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
+    if (C == 128 && Wd == 128 && heads == 4 && D == 32 &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && !GRID_JOIN.want && !hopperKernels() &&
+        (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && !shortPair(pairs, C) &&
+        (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
+        !tout90::FUSE_GIN.done && !gout90::FUSE_GIN.done &&
+        !pairfuse80::FUSE_GIN.done && !pairfuse80::FUSE_GOUT_GIN.done && !f8a::FUSE_GIN_G8.done &&
+        lenW(pre + ".qProjection") == (size_t)C * (size_t)Wd &&
+        lenW(pre + ".kProjection") == (size_t)C * (size_t)Wd &&
+        lenW(pre + ".vProjection") == (size_t)C * (size_t)Wd &&
+        lenW(pre + ".gatingQuery") == (size_t)C * (size_t)Wd &&
+        lenW(pre + ".pairBiasProjection") == (size_t)C * (size_t)heads &&
+        lenW(pre + ".outputProjection") == (size_t)Wd * (size_t)C) {
+      const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
+      const float* outBias  = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
+      const bool outTr = tr && !RESIDUAL_UNTRANSPOSED;
+      if (triattn128sm12::runFused(pre, pair, into(pair), W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                   Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+                                   Wh(pre + ".gatingQuery"), gateBias, Wh(pre + ".pairBiasProjection"),
+                                   Wh(pre + ".outputProjection"), outBias, n, tr, outTr, swapBias))
+        return;
+    }
+#endif
     // three fused kernels (fusedtriangle.cuh): LN + the bias projection (head-major), then per
     // chunk LN + q/k/v/gate (reading the column direction's rows transposed in place, with gatingQueryBias
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
