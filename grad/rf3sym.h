@@ -2070,7 +2070,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
 
       size_t bestJ = 0;
       bool certified = false;
-      if (bg.useFast) {
+      if (bg.useFast && coordsSafe) {
         size_t nDirtyUsed = 0;
         if (!dirtyAtoms.empty()) {
           if (bg.use2Cycles) {
@@ -2190,6 +2190,12 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
           const double ox0 = allXt0[a], ox1 = allXt1[a], ox2 = allXt2[a];
           const double nx0 = nx[u * 3 + 0], nx1 = nx[u * 3 + 1], nx2 = nx[u * 3 + 2];
           if (prevG == newG && ox0 == nx0 && ox1 == nx1 && ox2 == nx2) continue;
+          // A resolved source outside exists[] can enter the live rest set.
+          // Cover dirty corrections now and carry its bound into later batches.
+          if (newG && coordsSafe) {
+            scanCoord3(&nx[u * 3]);
+            batchMaxCoord = std::max(batchMaxCoord, maxAbsCoord);
+          }
 
           totalResolvedAll = totalResolvedAll - prevG + newG;
           allGm[a] = newG;
