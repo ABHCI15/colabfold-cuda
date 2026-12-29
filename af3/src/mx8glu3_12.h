@@ -7,6 +7,9 @@
 #ifndef LF_MX8_GLU3_SM12
 #define LF_MX8_GLU3_SM12 1
 #endif
+#ifndef LF_MX8_GLU3_TILES_SM12
+#define LF_MX8_GLU3_TILES_SM12 1   // 1: 2-CTA BM=96/128 ST=2 wave-reducing tiles on sms >= 170 (0: stock BM=64 ST=3)
+#endif
 #if LF_MX8_GLU3_SM12
 #include <cstdint>
 #include <cuda_fp16.h>
