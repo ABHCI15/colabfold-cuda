@@ -416,6 +416,21 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
     };
     for (const auto& e : W) if (e[0] == m && e[1] == lda) { if (const int t = e[e8 ? 3 : 2]) return t; break; }
   }
+  // ...and few planes at once: the wide models' layers with few live channels (Mol-1: 8 to 128 of 320) and the 128-channel models. {m, tile for
+  // 17 to 48 planes, for 49 to 128; 0: the tables}, bf16 products on rows of m. m 208 to 1,408 in 16s at 8, 24, 72, 128 and 320 planes, every
+  // offer timed in both orders on an H100 SXM; a size is here when the best offer was 4% ahead at 24 planes, or 2.5% over 72 and 128 together.
+#ifndef LF_TRI_FEW_PLANES_TILES
+#define LF_TRI_FEW_PLANES_TILES 0
+#endif
+  if (LF_TRI_FEW_PLANES_TILES && sxm && !e8 && lda == m && batch > 16 && batch <= 128) {
+    static const short F[][3] = {
+        {336, 165, 0}, {400, 183, 0}, {432, 183, 0}, {496, 24, 0}, {528, 456, 0}, {544, 209, 0}, {560, 151, 0}, {576, 209, 0}, {592, 423, 0},
+        {624, 29, 0}, {656, 0, 197}, {672, 347, 0}, {688, 335, 0}, {720, 406, 24}, {752, 151, 0}, {768, 165, 20}, {800, 30, 0}, {816, 197, 0},
+        {848, 201, 0}, {928, 29, 458}, {944, 458, 0}, {992, 201, 197}, {1088, 165, 184}, {1168, 0, 227}, {1184, 0, 201}, {1248, 30, 29},
+        {1328, 166, 0}, {1344, 197, 197},
+    };
+    for (const auto& f : F) if (f[0] == m) { if (const int t = f[batch > 48 ? 2 : 1]) return t; break; }
+  }
   // H100 (CUDA 12.8) (m, lda)-keyed FP8 tiles for widened planes (lda != m, C=128..448): stock H16/H8 were timed at lda == m
   // and lose 2..17% on widened strides (C263 / wide-C LF_TRI8_STRIDE / m=1200 ld=1216). Off: --define=LF_TRI_LD_TILES=0
   if (LF_TRI_LD_TILES && cc == 90 && lda != m) {
