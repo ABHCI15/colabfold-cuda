@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <map>
 #include <utility>
+#include "pairbias80.cuh"
 
 #ifndef RFD4P_HOPPER_PAIRBIAS_MMA
 #define RFD4P_HOPPER_PAIRBIAS_MMA 1
@@ -177,8 +178,10 @@ inline bool pairBiasMma2(const half* z, const std::string& normW, const std::str
                          int heads, int C, float scale) {
   if (!pairBiasMmaOk(n, heads, C) || C != 384) return false;
   const half* wb = pairBiasFoldedN({{normW, biasW}, {normW2, biasW2}}, heads, C);
-  const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);
-  pairBiasMmaK<384, 24, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale, bias2);
+  if (!pairBias80Launch<384, 24, 12>(z, wb, pairMask, bias, n, stride, scale, bias2)) {
+    const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);
+    pairBiasMmaK<384, 24, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale, bias2);
+  }
   if (stride > n) {
     biasPadK<half><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias, n, stride, heads);
     biasPadK<half><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias2, n, stride, heads);
@@ -191,9 +194,14 @@ inline bool pairBiasMma(const half* z, const std::string& normW, const std::stri
                         half* bias, int n, int stride, int heads, int C, float scale) {
   if (!pairBiasMmaOk(n, heads, C)) return false;
   const half* wb = pairBiasFoldedN({{normW, biasW}}, heads, C);
-  const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);      // 8 warps x 16 pairs a block
-  if (C == 384) pairBiasMmaK<384, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);
-  else pairBiasMmaK<256, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);
+  bool launched = false;
+  if (C == 384) launched = pairBias80Launch<384, 12, 12>(z, wb, pairMask, bias, n, stride, scale, nullptr);
+  else launched = pairBias80Launch<256, 12, 12>(z, wb, pairMask, bias, n, stride, scale, nullptr);
+  if (!launched) {
+    const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);      // 8 warps x 16 pairs a block
+    if (C == 384) pairBiasMmaK<384, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);
+    else pairBiasMmaK<256, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);
+  }
   if (stride > n) biasPadK<half><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias, n, stride, heads);
   return true;
 }

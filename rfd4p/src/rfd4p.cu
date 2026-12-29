@@ -16,6 +16,7 @@
 // bundle "is not wired yet" while `gate.py`'s `int8 job` arm folded from it alone. A file's own
 // first paragraph is the one thing nobody re-reads; both claims are gone rather than softened.
 #include "trunk.cuh"
+#include "graph80.cuh"
 #include "decoder.cuh"
 #include "sampler.cuh"
 #include "encoder.cuh"
@@ -764,7 +765,15 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* x1Bb = scratch<float>("gen.x1bb", (size_t)n * 3);
   float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * latent);
+#if LF_RFD4P_GRAPH80
+  float* noiseDev = noise.empty() ? nullptr : scratch<float>("gen.noise", noise.size());
+  if (noiseDev) {
+    CK(cudaMemcpyAsync(noiseDev, Fdev("g/noise"), noise.size() * sizeof(float),
+                       cudaMemcpyDeviceToDevice, STREAM));
+  }
+#else
   float* epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
+#endif
   // The features are the exporter's, with the two state blocks overwritten each step.
   float* seqF = scratch<float>("gen.seq", (size_t)n * d.seqF);
   const bool hasPair = d.P > 0 && pairDim > 0;
@@ -1199,7 +1208,33 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     CK(cudaStreamSynchronize(STREAM));
   };
 
-  for (int design = 0; design < std::max(1, o.designs); ++design) {
+  const int totalDesigns = std::max(1, o.designs);
+#if LF_RFD4P_GRAPH80
+  rfd4p::graph80::TrunkGraphCache graphCache;
+  {
+    std::vector<uint8_t> hasBucket((size_t)std::max(0, d.recycleCondDim), 0);
+    for (int b = 0; b < d.recycleCondDim; ++b) {
+      if (M.has("g/condRem" + std::to_string(b))) hasBucket[(size_t)b] = 1;
+    }
+    graphCache.init(n, condDim, d.pairCondF, d.recycleCondDim, hasPair, hasBucket);
+  }
+  auto countRemainingCalls = [&](int curDesign, int curStep, int depth, bool wantIns) -> int {
+    int rem = 0;
+    for (int st = curStep; st < steps; ++st) {
+      if (depths[st] == depth && (st == steps - 1) == wantIns) ++rem;
+    }
+    if (curDesign + 1 < totalDesigns) {
+      int perDesign = 0;
+      for (int st = 0; st < steps; ++st) {
+        if (depths[st] == depth && (st == steps - 1) == wantIns) ++perDesign;
+      }
+      rem += (totalDesigns - 1 - curDesign) * perDesign;
+    }
+    return rem;
+  };
+#endif
+
+  for (int design = 0; design < totalDesigns; ++design) {
   at = noiseStart;
   passes = 0;
   if (design) {
@@ -1252,6 +1287,12 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       CK(cudaMemcpyAsync(pairF, Fdev("g/pairNoDist"), (size_t)n * n * pairDim * sizeof(float),
                          cudaMemcpyDeviceToDevice, STREAM));
     }
+#if LF_RFD4P_GRAPH80
+    if (noiseDev && !noise.empty()) {
+      CK(cudaMemcpyAsync(noiseDev, noise.data(), noise.size() * sizeof(float),
+                         cudaMemcpyHostToDevice, STREAM));
+    }
+#endif
   }
   CK(cudaStreamSynchronize(STREAM));
   const auto t0 = std::chrono::steady_clock::now();
@@ -1364,10 +1405,27 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       stepCondBuckets[(size_t)b] = Fdev(key) + (size_t)s * n * condDim;
       hasStepBucket = true;
     }
+#if LF_RFD4P_GRAPH80
+    {
+      const bool wantIns = (s == steps - 1);
+      const float* cond0Src = Fdev("g/cond") + (size_t)s * n * condDim;
+      const float* cond1Src = Fdev("g/cond1") + (size_t)s * n * condDim;
+      graphCache.stageInputs(cond0Src, cond1Src, pairCondStep,
+                             hasStepBucket ? &stepCondBuckets : nullptr);
+      const bool allowGraph = !STAGES;
+      const int remCalls = countRemainingCalls(design, s, depths[s], wantIns);
+      graphCache.run(depths[s], wantIns, remCalls, allowGraph, [&] {
+        rfd4p::forward(t, seqF, graphCache.cond0Buf, graphCache.cond1Buf, pairF,
+                       graphCache.pairCondBuf, depths[s], wantIns, nullptr,
+                       hasStepBucket ? &graphCache.bucketPtrs : nullptr);
+      });
+    }
+#else
     rfd4p::forward(t, seqF, Fdev("g/cond") + (size_t)s * n * condDim,
                    Fdev("g/cond1") + (size_t)s * n * condDim, pairF, pairCondStep,
                    depths[s], s == steps - 1, nullptr,
                    hasStepBucket ? &stepCondBuckets : nullptr);
+#endif
     passes += depths[s];
     rfd4p::maskEmitK<<<blocks((size_t)n * 3), 256, 0, STREAM>>>(t.bbCa, emitBbDev, n, 3);
     rfd4p::maskEmitK<<<blocks((size_t)n * latent), 256, 0, STREAM>>>(t.localLatents, emitLlDev, n, latent);
@@ -1381,15 +1439,21 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       const float* eps = nullptr;
       if (stochastic[s * 2 + dm]) {
         rfd4p::requireNoise(at, count, noise.size(), "stochastic simulation step");
+#if LF_RFD4P_GRAPH80
+        eps = noiseDev + at;
+#else
         CK(cudaMemcpyAsync(epsBuf, noise.data() + at, count * sizeof(float),
                            cudaMemcpyHostToDevice, STREAM));
-        at += count;
         eps = epsBuf;
+#endif
+        at += count;
       }
       rfd4p::simulationStep(dm == 0 ? xBb : xLl, dm == 0 ? t.bbCa : t.localLatents,
                             dm == 0 ? x1Bb : x1Ll, eps, dm == 0 ? emitBbDev : emitLlDev, count, dim,
                             tt, dt, sc.gt[s], sc.step, outParam[dm]);
+#if !LF_RFD4P_GRAPH80
       CK(cudaStreamSynchronize(STREAM));   // epsBuf is reused by the next modality
+#endif
     }
     // The resampled target comes after BOTH modalities have stepped, and the last step takes the
     // clean target as it is rather than a noised draw of it.
