@@ -41,6 +41,11 @@ inline uint32_t* spBufDev() {
 #if LF_FL_SP_SEER != 0
   // Deterministic pre-capture scratch: [16 u32 header][itemMask[rg4 * heads * 32]] (1,048,640 B for N <= 2048, H <= 16).
   if (!d) CK(cudaMalloc(&d, seer::SP_BUF_BYTES));
+#if LF_FL_SP_QK
+  static_assert(seer::SP_BUF_BYTES >= SP_QK_WORDS * sizeof(uint32_t), "QK selector scratch");
+#endif
+#elif LF_FL_SP_QK
+  if (!d) CK(cudaMalloc(&d, SP_QK_WORDS * sizeof(uint32_t)));
 #else
   // Deterministic pre-capture scratch: [16 u32 header][qtMaskG[H * 32]] (2,112 B at H=16; 64 KiB fixed).
   if (!d) CK(cudaMalloc(&d, (size_t)65536));
@@ -91,6 +96,9 @@ inline void resetJobPvHacc() {
   PV_HACC_OFF = PV_HACC_REFUSED;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
+#if LF_FL_SP_QK
+  SPARSE_QK_PASS = false;
+#endif
 #if LF_FL_SP_SEER != 0
   SEER_READY = false;
 #endif
@@ -2147,6 +2155,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
 #if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_QK
+                  if (SPARSE_QK_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      at == 0 && p.rows == p.n && p.n >= 769 && p.n <= 2048 && p.heads == 4 && !qBias &&
+                      v8tBuf && v8tT == (p.n + BK - 1) / BK) {
+                    p.spQ = reinterpret_cast<const uint8_t*>(qkvg);
+                    p.spK = v8tBuf;
+                    p.spBuf = spBufDev();
+                  }
+#endif
 #if LF_FL_SP_SEER != 0
                   if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.n <= seer::MAX_N && p.heads == 4 &&

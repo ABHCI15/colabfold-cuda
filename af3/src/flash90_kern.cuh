@@ -88,6 +88,16 @@ inline LF_TLS GateOut GATE_OUT;
 //   LF_FL_SP_ROW_TILE_PCT : per-row bias-only tile rescue threshold in percent (default 20 => rescue any tile
 //                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
 //                           max before exp2f; falls back dense on non-finite values or empty live rows).
+#ifndef LF_FL_SP_QK
+#define LF_FL_SP_QK 0  // #1091 sampled Q*K + bias, 8-bit packed 4x4 at --approx=2 only
+#endif
+#if LF_FL_SP_QK
+// One mask per (group of 4 rows, head, query tile), then [4][32][32] LSE and [4][32] bad flags.
+constexpr int SP_QK_BIAS = 16 + 512 * 4 * 32;
+constexpr int SP_QK_BAD = SP_QK_BIAS + 4 * 32 * 32;
+constexpr int SP_QK_WORDS = SP_QK_BAD + 4 * 32;
+inline LF_TLS bool SPARSE_QK_PASS = false;
+#endif
 #ifndef LF_FL_SP_SEER
 #define LF_FL_SP_SEER 1
 #endif
@@ -98,7 +108,7 @@ inline LF_TLS GateOut GATE_OUT;
 #define LF_FL_SP_SEER_FB_TAU 12
 #endif
 #ifndef LF_FL_SP_PASSES
-#if LF_FL_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 || LF_FL_SP_QK
 #define LF_FL_SP_PASSES -1
 #else
 #define LF_FL_SP_PASSES 0
@@ -171,6 +181,10 @@ struct Params {
   const float* vCorr = nullptr; // (V-Smooth: [heads*32] slice-invariant static b_V - vShift restored in writeOut4x4)
 #if LF_FL_SP_SEER != 0
   bool spPrebuilt = false;   // (true when seer::launchSelector already populated spBuf with buf[0]==2)
+#endif
+#if LF_FL_SP_QK
+  const uint8_t* spQ = nullptr;  // full 8-bit pass, [head][row][position][32] or [row][position][128]
+  const uint8_t* spK = nullptr;  // packed [rg4][tile][head][16384]
 #endif
 };
 

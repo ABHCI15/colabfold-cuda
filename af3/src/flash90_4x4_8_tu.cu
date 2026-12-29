@@ -415,6 +415,9 @@ namespace fl90 {
 FL90_DEVI uint32_t pinRow(uint32_t code, uint32_t bit) { return (code >> 31) ? bit : 0u; }
 
 #if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_QK
+#include "flash90_sp_qk.cuh"
+#endif
 // Bias-only Hopper block-sparse tile selector (per-QT adaptive smooth b_lse + per-row rescue, H <= 16, tiles in [4, 32], N <= 2048).
 // Buffer layout (shared with wide-model consumers):
 //   buf[0..15] : header {mode=1, spDiag, tiles, heads}
@@ -583,6 +586,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
     }
   }
   __syncthreads();
+#if LF_FL_SP_QK
+  if (p.spQ) {
+    // Stage 1. Keep the fixed pitch even below 2048. No bias-only rescue or mask in QK mode.
+    if (tid < tiles) reinterpret_cast<float*>(buf + SP_QK_BIAS)[(h * 32 + qt) * 32 + tid] = sLse[tid];
+    if (tid == 0) buf[SP_QK_BAD + h * 32 + qt] = (sMeta[0] != 0u);
+    return;
+  }
+#endif
 
   // Initial tile-level mask (warp 0)
   if (warp == 0) {
@@ -1105,7 +1116,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const int qt0 = q0 >> 6;
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
     uint32_t m = 0u;
-#if LF_FL_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 || LF_FL_SP_QK
     if (buf[0] == 2u) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       if (row0 < p.rows) {
@@ -2046,6 +2057,9 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
     } else {
       sk<<<dim3((unsigned)(p.heads * spTiles)), dim3(640), SEL_SMEM, stream>>>(p);
     }
+#if LF_FL_SP_QK
+    if (p.spQ) launchSpQk(p, usePair8, p8Rem1, stream);
+#endif
   };
   auto launchSp = [&](auto btTag, auto k, int g, size_t sm, bool& ready) {
 #if LF_FL_SP_SEER != 0
