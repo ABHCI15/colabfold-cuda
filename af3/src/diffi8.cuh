@@ -32,7 +32,7 @@
 // #1139. Ada OpenBind-0 under --approx, with QKVg still in FP16 by default.
 // An explicit LF_DIFF_E8_OB0_SM89=1 selects the E4M3 experiment instead.
 #ifndef LF_DIFF_I8_ADA_APPROX_OB0
-#define LF_DIFF_I8_ADA_APPROX_OB0 0
+#define LF_DIFF_I8_ADA_APPROX_OB0 1   // FoldBench on an L40S, six seeds, against 16 bits: DockQ x100 +0.21 [-0.51, +1.00], ligand success +5.4 [+1.6, +9.7]
 #endif
 // On Ada (sm_89), keep QKVg in exact FP16 by default when LF_DIFF_I8_SM89=1 (running Out,
 // SwiGLU Up, and Down in INT8 IMMA). Ablation across 6 complexes x 2 seeds showed V/G INT8 was the
