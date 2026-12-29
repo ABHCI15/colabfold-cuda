@@ -79,8 +79,6 @@ __device__ __forceinline__ int bSwz48(int row, int c8) {
 }
 #endif
 
-__global__ void af2Flash16_12ProbeK() {}
-
 template <bool NB, class OT, bool NOGATE>
 __global__ void __launch_bounds__(WARPS * (NB ? RR_NOBIAS : RR_BIAS) * 32, NB ? 4 : 2)
 af2Flash16_12K(const half* qkvg, const half* bias, int biasStride, OT* out,
@@ -450,15 +448,15 @@ bool ready(int cc) {
   // Check the switch in this TU too. An older PTX image can JIT to the right
   // binary version with an empty body, or a lower minor's cubin can load directly.
   if (!sm12 && !AF2FL16_8X_ARCH(cc * 10)) return false;
-  const auto err = sm12 ? cudaFuncGetAttributes(&attr, af2Flash16_12ProbeK)
-                        : cudaFuncGetAttributes(&attr, af2Flash16_12K<false, half, false>);
+  const auto err = cudaFuncGetAttributes(&attr, af2Flash16_12K<false, half, false>);
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.numRegs <= 4) return false;
   if (sm12) {
-    if (attr.ptxVersion != 120 && attr.ptxVersion != 121) return false;
-  } else if (attr.binaryVersion != cc || attr.ptxVersion < cc || attr.numRegs <= 4) return false;
+    if (attr.ptxVersion < 120) return false;
+  } else if (attr.binaryVersion != cc || attr.ptxVersion < cc) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, false>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BIAS) != cudaSuccess) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, true>,

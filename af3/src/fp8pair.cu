@@ -77,7 +77,8 @@ cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, co
 bool triOutG8Compiled() {
 #if LF_TRIOUT_G8
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))) && a.numRegs > 4 &&
+  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && a.numRegs > 4 &&
+         (a.ptxVersion >= 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion >= 89)) &&
          cudaFuncSetAttribute(triOutG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triOutG8Smem()) == cudaSuccess;
 #else
   return false;
@@ -94,7 +95,8 @@ void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float
 bool toutTinG8Compiled() {
 #if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, toutTinG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))) && a.numRegs > 4 &&
+  return cudaFuncGetAttributes(&a, toutTinG8K) == cudaSuccess && a.numRegs > 4 &&
+         (a.ptxVersion >= 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion >= 89)) &&
          cudaFuncSetAttribute(toutTinG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutTinG8Smem()) == cudaSuccess;
 #else
   return false;
@@ -220,11 +222,12 @@ cudaError_t launchTransition8(bool pairBf16, int wm, float* x, const float* lnSc
   return status;
 }
 bool transition8hReady() {
-#if LF_PTRANS8H_SM12 && !LF_PAIR_FP16
+#if LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
   static_assert(f8a::XN_SCALE_H == f8k::XN_SCALE_H, "XN_SCALE_H mismatch between host and device");
   static thread_local const bool ready = [] {
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && (((a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208) || a.ptxVersion >= 120) && a.numRegs > 4;
+    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess &&
+           a.ptxVersion >= 89 && a.numRegs > 4;
   }();
   return ready;
 #else

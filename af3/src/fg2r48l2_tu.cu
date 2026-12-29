@@ -596,10 +596,13 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 #endif
 }
 
+static bool readyArch(int cc, const cudaFuncAttributes& a) {
+  if (a.numRegs <= 4) return false;
+  if (cc == 89) return LF_FG2R48_L2_SM89 && a.binaryVersion == 89 && a.ptxVersion >= 89;
+  return (cc == 120 || cc == 121) && a.ptxVersion >= 120;
+}
 bool ready(int cc) {
-  auto okArch = [&](const cudaFuncAttributes& x) {
-    return (cc == 89 ? (LF_FG2R48_L2_SM89 && x.binaryVersion == 89 && x.ptxVersion >= 89) : (x.ptxVersion >= 120)) && x.numRegs > 4;
-  };
+  auto okArch = [cc](const cudaFuncAttributes& a) { return readyArch(cc, a); };
   cudaFuncAttributes a{}, b{}, c{}, d{};
   if (cudaFuncGetAttributes(&a, fg2r48K<uint8_t, false>) != cudaSuccess || !okArch(a) ||
       cudaFuncGetAttributes(&b, fg2r48K<uint8_t, true>) != cudaSuccess || !okArch(b) ||
@@ -620,11 +623,11 @@ bool ready(int cc) {
 
 #if LF_TOK_PACK12
 bool readyPack(int cc) {
+  if (cc == 89 && !LF_TOK_PACK_SM89) return false;
   bool ok = true;
   auto one = [&](auto* f) {
     cudaFuncAttributes a{};
-    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess &&
-         (cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120) &&
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && readyArch(cc, a) &&
          cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
   };
   one(fg2r48K<uint8_t, false, true>); one(fg2r48K<uint8_t, true, true>); one(fg2r48K<half, false, true>); one(fg2r48K<half, true, true>);

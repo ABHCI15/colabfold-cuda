@@ -2679,14 +2679,30 @@ inline bool bf16Kernels() {
 #else
 #define LF_GRID_Q8_DEVICE 0
 #endif
-// (an sm_120 card may be running sm_89's code; gate sm_89 behind LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89)
+// A later GPU can JIT an older PTX image. Record which Q8 path was compiled
+// in that image, including the distinction needed by LF_GRID_Q8H_SM89.
+// Empty probes have no useful register count. The launch bound is the tag.
+#if LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 890
+static __global__ void __launch_bounds__(32) gridQ8ProbeK() {}
+#elif LF_GRID_Q8_DEVICE
+static __global__ void __launch_bounds__(64) gridQ8ProbeK() {}
+#else
+static __global__ void __launch_bounds__(128) gridQ8ProbeK() {}
+#endif
+inline int gridQ8Image() {
+  static LF_TLS const int tag = [] {
+    cudaFuncAttributes a{};
+    CK(cudaFuncGetAttributes(&a, gridQ8ProbeK));
+    return a.maxThreadsPerBlock;
+  }();
+  return tag;
+}
 inline bool gridQ8hBuilt() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))); }();
-  return on;
+  return LF_GRID_Q8 && LF_GRID_Q8H && (gridQ8Image() == 64 ||
+         (LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89 && gridQ8Image() == 32));
 }
 inline bool gridQ8Built() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))); }();
-  return on;
+  return LF_GRID_Q8 && (gridQ8Image() == 64 || (LF_GRID_Q8_SM89 && gridQ8Image() == 32));
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)

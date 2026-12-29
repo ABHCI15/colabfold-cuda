@@ -4367,14 +4367,18 @@ inline constexpr int F8_LINES_SMEM = 2 * (2 * 4096 + 96 * 72 * 2);      // (flas
 // can flash8LinesRun take a projection's output in that order (asked by gp12::run before it writes one)
 inline bool flash8LinesReady(int n, int heads) {
   if (heads != 4 || n < 64 || !fitsSmem(F8_LINES_SMEM)) return false;
-  static LF_TLS int ptx = -1;
-  if (ptx < 0) {
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
     if (capturingNow()) return false;
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, flash8Tail96<false>)); ptx = a.ptxVersion;
-    if (ptx == 120) { smemAttr(flash8Tail96<false>, F8_LINES_SMEM); smemAttr(flash8Tail96<true>, F8_LINES_SMEM);
-                      smemAttr((flash8<4, 64, 1, 3, false, true, true>), F8_LINES_SMEM); smemAttr((flash8<4, 64, 1, 3, true, true, true>), F8_LINES_SMEM); }
+    cudaFuncAttributes a{};
+    CK(cudaFuncGetAttributes(&a, flash8Tail96<false>));
+    ready = a.ptxVersion >= 120 && a.numRegs > 4;
+    if (ready) {
+      smemAttr(flash8Tail96<false>, F8_LINES_SMEM); smemAttr(flash8Tail96<true>, F8_LINES_SMEM);
+      smemAttr((flash8<4, 64, 1, 3, false, true, true>), F8_LINES_SMEM); smemAttr((flash8<4, 64, 1, 3, true, true, true>), F8_LINES_SMEM);
+    }
   }
-  return ptx == 120;
+  return ready != 0;
 }
 inline void flash8LinesRun(const half* q, const uint8_t* k, const uint8_t* v, const half* bias, int stride, half* out, int n, int heads, size_t rows) {
   const int nq = (n + 63) / 64, NK = nq * 64, last = n - (nq - 1) * 64, sw = n >= 3500 ? 4 : 0;   // (sw: flash8Run's block order)
@@ -4421,15 +4425,18 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   if (ccOf() == 89 && gemm16Sms() <= 70 && n < 1024) return false;
   constexpr int W12 = 2, MT12 = 2, RR12 = 4, BQ12 = 16 * MT12 * W12;
   constexpr int B12 = 2 * (BQ12 * 64 * 2 + 2 * RR12 * 64 * 32);        // 48 KB -> 2 blk/SM (16 warps/SM)
-  static LF_TLS int ptx12 = -1;
+  static LF_TLS int ready12 = -1;
   static LF_TLS bool attr12 = false;
   static LF_TLS unsigned* ovf12 = nullptr;
-  if (ptx12 < 0) {
+  if (ready12 < 0) {
     if (capturingNow()) return false;
     cudaFuncAttributes a{};
-    ptx12 = cudaFuncGetAttributes(&a, flash8hSm12K<W12, MT12, RR12>) == cudaSuccess ? a.ptxVersion : 0;
+    // The body is compiled for 89, 120 and 121 alone. Keep a live Ada
+    // image JITed on Blackwell even if its reported PTX version is higher.
+    ready12 = cudaFuncGetAttributes(&a, flash8hSm12K<W12, MT12, RR12>) == cudaSuccess &&
+              a.ptxVersion >= 89 && a.numRegs > 4;
   }
-  if ((ptx12 != 89 && ptx12 < 120) || !fitsSmem(B12)) return false;
+  if (!ready12 || !fitsSmem(B12)) return false;
   if (!attr12) {
     if (capturingNow()) return false;
     smemAttr((flash8hSm12K<W12, MT12, RR12, 2, false>), B12);
