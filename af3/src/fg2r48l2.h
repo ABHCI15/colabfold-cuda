@@ -21,6 +21,9 @@
 #ifndef LF_DIFF_BIAS_E8_SM89
 #define LF_DIFF_BIAS_E8_SM89 0
 #endif
+#ifndef LF_CHAI_DIFF_SM12
+#define LF_CHAI_DIFF_SM12 0
+#endif
 #if LF_FG2R48_L2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +71,18 @@ bool readyPack(int cc); // as ready(): sm_120 (or sm_89 if LF_TOK_PACK_SM89) cod
 template <class OT>
 void launchPack(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out, int n, int heads, float scale, const float* qBias,
                 size_t rows, unsigned* pvOvf, cudaStream_t stream);
+#endif
+#if LF_CHAI_DIFF_SM12
+bool readyQkvOnly(int cc);
+void launchHalfQkvOnly(bool useA16, const half* qkv, const half* bias, int biasStride, half* out,
+                       int n, int heads, float scale, const float* qBias, size_t rows,
+                       unsigned* pvOvf, cudaStream_t stream);
+#if LF_TOK_PACK12
+bool readyPackQkvOnly(int cc);
+void launchPackHalfQkvOnly(bool useA16, const half* qkv, const half* bias, int biasStride, half* out,
+                           int n, int heads, float scale, const float* qBias, size_t rows,
+                           unsigned* pvOvf, cudaStream_t stream);
+#endif
 #endif
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
 // Returns true iff native sm_89 device code for both FP16 (ready(89)) and E4M3 bias paths is configured.

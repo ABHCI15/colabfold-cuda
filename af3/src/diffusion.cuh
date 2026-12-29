@@ -17,6 +17,9 @@
 #include "diffcluster80.h"
 #include "diff_qkv_mc_i8.h"
 #endif
+#ifndef LF_CHAI_DIFF_SM12
+#define LF_CHAI_DIFF_SM12 0
+#endif
 
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
 struct DiffQkvMcPackedW {
@@ -6264,6 +6267,32 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 && dgemm90::useF16QkvChai((int)grows, C, 3 * Wd)
 #endif
                 ;
+#if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if (!qkvOnly && ADA_RAW && (ccOf() == 120 || ccOf() == 121) && !tok && !shardedQ &&
+          MASK_ALL_ONES && !FLASH_QHI && !flashRegStaged() && !kqNorm && !rope &&
+          !blk16 && !fp8Denoiser() && !diffE8Lt() && !useO8 && !useO8Lt && !tc.biasIsE8 &&
+          b < (int)tc.biasHalf.size() &&
+#if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
+          !tc.optA12On &&
+#endif
+#if LF_DIFF_BG80_V4
+          !tc.diffBg80V4On && !tc.diffBg80V4Used &&
+#endif
+#if LF_DIFF_BG80
+          !tc.diffBg80On && !tc.diffBg80Used &&
+#endif
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+          !(lfmath::allowApprox() && DC_ROOM_OK && diffcluster80::eligible(ccOf(), n, heads, D)) &&
+#endif
+          D == 48 && C == 768 && Wd == 768 && (tc.stride & 7) == 0 && krows >= 64 && grows >= 256 &&
+          flashGrid2R48L2Sm12QkvOnlyReady(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, W(B + ".qBias"))) {
+        dtf16_12::ForkGuard fg(DT_FORK_PLAN && noResidual && !tok && krows && grows);
+        const std::string wq3 = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false},
+                                                               {B + ".kProjection", Wd, false},
+                                                               {B + ".vProjection", Wd, false}});
+        qkvOnly = dtf16_12::canRun(x, qkvg, grows, C, 3 * Wd, wq3);
+      }
+#endif
       nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
@@ -6876,11 +6905,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
         if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
       } else if (qkvOnly) {
-        tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
-        tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
-        tk90::run<true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
-        tk90::TOK90_BIASPRE = false; tk90::TOK90_BIAS_E8 = false;
-        if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
+#if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
+        if ((ccOf() == 120 || ccOf() == 121) &&
+            flashGrid2R48L2Sm12Try<half, true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"))) {
+        } else if (ccOf() == 120 || ccOf() == 121) {
+          lfFailJob("diffusion: fg2r48l2 did not take sm12 qkvOnly attention");
+        } else
+#endif
+        {
+          tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
+          tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
+          tk90::run<true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
+          tk90::TOK90_BIASPRE = false; tk90::TOK90_BIAS_E8 = false;
+          if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
+        }
       } else if (!shardedQ || sh::DROWS) {
         bool dcDone = false;
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
@@ -8122,6 +8160,10 @@ struct DiffusionFold {
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
   DiffLow16 low16 = DiffLow16::Off;
+#if LF_CHAI_DIFF_SM12
+  int preDevStride = 1;
+  size_t preCursor = 0;
+#endif
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -8268,7 +8310,19 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels);
 // of an A100 took 1.9 GB of it and the first step ran out at its 0.05 GB attention buffer. (The second step is the one
 // a graph captures, so the replayed steps all take the precomputed rows.)
 inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& levels) {
+#if LF_CHAI_DIFF_SM12
+  f.preCursor = 0;
+  if (f.calls == 0) { f.preDevStride = 1; f.preWanted = levels; f.preAsked = levels.size(); f.usePre = false; return; }
+  if (f.preDevStride == 2 && M.flag("trunk.dialect.chaiSampler") && (levels.size() & 1) == 0 && levels.size() >= 4) {
+    std::vector<float> halfLv(levels.size() >> 1);
+    for (size_t i = 0; i < halfLv.size(); ++i) halfLv[i] = levels[2 * i];
+    f.preAsked = halfLv.size();
+    precomputeNow(f, halfLv);
+    return;
+  }
+#else
   if (f.calls == 0) { f.preWanted = levels; f.preAsked = levels.size(); f.usePre = false; return; }
+#endif
   precomputeNow(f, levels);
 }
 struct PreGWBound { float l1 = 0.f, bMax = 0.f; bool bad = true; };
@@ -8399,7 +8453,7 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
   if (w < wordsH * levels) {
     size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
     const size_t src = level * wordsH + w % wordsH;
-    cnWin[w] = cn[src];
+    if (cn) cnWin[w] = cn[src];
     if (condT) condTWin[w] = condT[src];
   }
   if (cond8 && w < words8 * levels) {
@@ -8416,10 +8470,11 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   // On SM80 the host knows the window start. The compact tables already
   // contain consecutive Cc-wide rows. Keep staging for device indexing,
   // clamped final windows and byte inputs.
-  const bool direct = LF_PREG_WIN12_SM80 && ccOf() == 80 && !dStepIdx && !f.preCond8 &&
-                      f.preCc == 384 && s >= 0 && s <= f.preS - levels;
-  const half* cn = direct ? f.preCn + (size_t)s * perLevel : f.preCnWin;
+  const bool direct = ((LF_PREG_WIN12_SM80 && ccOf() == 80 && f.preCc == 384) ||
+                       (LF_CHAI_DIFF_SM12 && !f.preCn && (ccOf() == 120 || ccOf() == 121) && (f.preCc & 31) == 0)) &&
+                      !dStepIdx && !f.preCond8 && s >= 0 && s <= f.preS - levels;
   const half* raw = direct ? f.preCondT + (size_t)s * perLevel : f.preCondTWin;
+  const half* cn = f.preCn ? (direct ? f.preCn + (size_t)s * perLevel : f.preCnWin) : raw;
   if (!planOnly && !direct)
   preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
@@ -8530,6 +8585,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn", "pre.sn16", "pt.xn16", "pt.wide16", "pt.gated16" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
+#if LF_CHAI_DIFF_SM12
+  f.preCursor = 0;
+#endif
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
   if (diffBlk16Active() && !capturingNow()) (void)fl90::pvOvfDev();     // (its first call allocates: not inside a graph's capture)
@@ -8542,10 +8600,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   static const bool preGLtOn = true;
   TransformerCache& tc = TCACHE;
   const std::string Tn = "diffusion.transformer";
-  if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
+  const bool chaiPreG12 = LF_CHAI_DIFF_SM12 && ADA_RAW && (ccOf() == 120 || ccOf() == 121);
+  if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && (!ADA_RAW || chaiPreG12)) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
-    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
     // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows (the fold's bytes
@@ -8553,6 +8611,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // of the card holds it (its few wide GEMMs cost less than the window's two hundred narrow ones); a larger one filled the card
     // for that little (41 GB in use at 800 tokens on a 46 GB L40S - MAIZE; the byte count KITE's).
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
+    const bool noCn = chaiPreG12 && ltForm;
+    const size_t inBytes = rows * (noCn ? (size_t)Cc * 2 : (size_t)Ca * 4);
+    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + inBytes;
     const bool winForm = ltForm && Cc == Cs;
     int winLevels = std::min(S, std::max(1, f.preWinWant));
 #ifndef LF_PREG_CAP
@@ -8570,17 +8631,18 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // Bound the SM80 window to 256 MiB of outputs. At 384 conditioning
     // channels and 24 blocks this batches six levels at 200 tokens and two at 600.
     const bool win80 = LF_PREG_WIN12_SM80 && ccOf() == 80 && af3OrOb0Pre && Cc == 384 && C == 768 && tc.nblocks == 24;
-    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
+    const size_t winStageCols = noCn ? (size_t)Cc : (size_t)2 * Ca;
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || chaiPreG12 || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
       const size_t level = (size_t)n * (ldn + ldr) * 2;
       const size_t budget = (size_t)1 << (win80 ? 28 : 30);
       const int w = std::min<int>(S, (int)std::min<size_t>(16, budget / level));
       // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)
-      if (w > 1 && roomFor((size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4 + othersReserved("diff.preGWin"),
+      if (w > 1 && roomFor((size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes + othersReserved("diff.preGWin"),
                            { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) winLevels = w;
     }
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
-    auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
+    auto winBytes = [&](int w) { return (size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes; };
     bool take = false;
     if (Cc == Cs) {
       if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
@@ -8595,20 +8657,20 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         // A window can straddle the cutoff. Keep its raw conditioning in half
         // for every level so later steps never read an FP8-derived product.
         static const int raw8Env = -1;
-        const bool useRaw8 = f.low16 == DiffLow16::Off && fp8Denoiser() &&
+        const bool useRaw8 = !ADA_RAW && f.low16 == DiffLow16::Off && fp8Denoiser() &&
                              (raw8Env >= 0 ? raw8Env != 0 : af3OrOb0Pre);
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);
         const half* br = wr + (size_t)Cc * ldr;
-        half* cn = scratch<half>("pre.cn", rows * Cc);
+        half* cn = noCn ? nullptr : scratch<half>("pre.cn", rows * Cc);
         const size_t maxSafeN = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
         const size_t maxSafeR = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldr, 1)) / n * n);
         static const int preGChunkEnv = 16384;
         const size_t wantN = preGChunkEnv <= 0 ? maxSafeN : std::min(maxSafeN, (size_t)std::max(1, preGChunkEnv / n) * n);
         const size_t perN = std::max<size_t>(n, wantN);
         const size_t perR = std::max<size_t>(n, maxSafeR);
-        const bool wantF16Pre = preGF16Active();
+        const bool wantF16Pre = !ADA_RAW && preGF16Active();
         PreGWBound wnB{}, wrB{};
         if (wantF16Pre) {
           wnB = preGWeightBound(wn, bn, ldn, Cc);
@@ -8676,6 +8738,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             float nMx = 0.f, rMx = 0.f; memcpy(&nMx, &hB[0], sizeof(float)); memcpy(&rMx, &hB[1], sizeof(float));
             norm16Safe = !nBad && !wnB.bad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
             raw16Safe  = !rBad && !wrB.bad && ((double)rMx * (double)wrB.l1 + (double)wrB.bMax < 32768.0);
+          } else if (noCn) {
+            const size_t nCond = rows * Cc;
+            const size_t nhCond = ((nCond & 3) == 0 && (((uintptr_t)f.preSingle & 15) == 0) && (((uintptr_t)condT & 7) == 0)) ? (nCond >> 2) : nCond;
+            toHalfK<<<blocks(nhCond), 256, 0, STREAM>>>(f.preSingle, condT, nCond);
           } else {
             layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
           }
@@ -8683,9 +8749,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
             f.preCond8 = nullptr; f.preCond8Win = nullptr; f.preW8 = nullptr; f.preDInvSc = f.preDInvScX = nullptr;
           }
+          const half* inN = noCn ? condT : cn;
           for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
-            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
+            preGLtGemm(wn, inN + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
@@ -8696,7 +8763,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         if (win) {
           f.preWin = win; f.preWinAt = -1; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
-          f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
+          f.preCn = cn; f.preCnWin = noCn ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
           // count's first products of the process run eagerly once)
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
@@ -8717,7 +8784,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const size_t per = std::max<size_t>(n, wantPer);
         for (size_t r0 = 0; r0 < rows; r0 += per) {
           const size_t r = std::min(per, rows - r0);
-          linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
+          linear<half, half>((ADA_RAW ? condT : cn) + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
           linear<half, half>(condT + r0 * Ca, DT_PRE_GR + r0 * ldr, r, Ca, ldr, tc.wRaw);
         }
         releaseScratchStream({ "pre.cn", "pre.condT" });
@@ -8898,11 +8965,61 @@ __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restri
 // without waiting on the host.
 inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float noiseLevel,
                           const float* deviceLevel = nullptr) {
+#if LF_CHAI_DIFF_SM12
+  size_t rawLvIdx = SIZE_MAX;
+  if (deviceLevel && (!f.preWanted.empty() || f.usePre)) {
+    const auto itLv = SCRATCH.find(heldAs("sample.levels"));
+    if (itLv != SCRATCH.end() && itLv->second.first) {
+      const uintptr_t lvLo = reinterpret_cast<uintptr_t>(itLv->second.first);
+      const size_t lvCap = itLv->second.second / sizeof(float);
+      const uintptr_t devU = reinterpret_cast<uintptr_t>(deviceLevel);
+      if (devU >= lvLo && ((devU - lvLo) % sizeof(float)) == 0 && ((devU - lvLo) / sizeof(float)) < lvCap)
+        rawLvIdx = (size_t)((devU - lvLo) / sizeof(float));
+    }
+  }
+  if (!f.preWanted.empty() && f.calls >= 1) {
+    std::vector<float> l;
+    l.swap(f.preWanted);
+    if (M.flag("trunk.dialect.chaiSampler") && (l.size() & 1) == 0 && l.size() >= 4) {
+      if (rawLvIdx == 2 && l[2] == noiseLevel) f.preDevStride = 2;
+      else if (rawLvIdx == 1 && l[1] == noiseLevel) f.preDevStride = 1;
+      if (f.preDevStride == 2) {
+        std::vector<float> halfLv(l.size() >> 1);
+        for (size_t i = 0; i < halfLv.size(); ++i) halfLv[i] = l[2 * i];
+        l.swap(halfLv);
+        f.preAsked = l.size();
+      }
+    }
+    precomputeNow(f, l);
+  }
+#else
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
+#endif
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
+#if LF_CHAI_DIFF_SM12
+    size_t s = SIZE_MAX;
+    if (rawLvIdx != SIZE_MAX && (rawLvIdx % (size_t)f.preDevStride) == 0) {
+      const size_t cand = rawLvIdx / (size_t)f.preDevStride;
+      if (cand < f.preLevels.size() && f.preLevels[cand] == noiseLevel) s = cand;
+    }
+    if (s == SIZE_MAX) {
+      const size_t start = std::min(f.preCursor, f.preLevels.size());
+      auto at = std::find(f.preLevels.begin() + start, f.preLevels.end(), noiseLevel);
+      if (at == f.preLevels.end() && start > 0)
+      {
+        at = std::find(f.preLevels.begin(), f.preLevels.begin() + start, noiseLevel);
+        if (at == f.preLevels.begin() + start) at = f.preLevels.end();      // (not found there either: KITE's finding)
+      }
+      if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
+      s = (size_t)(at - f.preLevels.begin());
+    }
+    f.preCursor = s + 1;
+    size_t n = f.n;
+#else
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
+#endif
     // (a window: this step's level and, where the host drives the steps, the ones after it, made when the window lacks it)
     if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
       f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);

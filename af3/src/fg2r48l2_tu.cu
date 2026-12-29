@@ -33,6 +33,12 @@ __device__ __forceinline__ __half2 asH2(uint32_t u) { __half2 h; asm("mov.b32 %0
 __device__ __forceinline__ uint32_t asU32(__half2 h) { uint32_t u; asm("mov.b32 %0, %1;" : "=r"(u) : "r"(*(const uint32_t*)&h)); return u; }
 __device__ __forceinline__ uint32_t pack2(float a, float b) { return asU32(__floats2half2_rn(a, b)); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+#if LF_CHAI_DIFF_SM12
+__device__ __forceinline__ float halfGate(float v) {
+  asm volatile("" : "+f"(v));
+  return v * 0.5f;
+}
+#endif
 
 __device__ __forceinline__ void cpAsync16(uint32_t dst, const void* src, bool ok) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(ok ? 16 : 0) : "memory");
@@ -109,9 +115,9 @@ __device__ __forceinline__ uint32_t b8ByteOff(int row, int c16) {
 // (head, sample) pair, tokpack12.cuh's packing: a block that crosses from one pair into the next stages the keys and values of both,
 // and the bias has one stage, refilled behind a barrier once the scores hold it. The same arithmetic, the same bytes.
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
-template <class OT, bool A16, bool PACK = false, bool BIAS_E8 = false>
+template <class OT, bool A16, bool PACK = false, bool BIAS_E8 = false, bool QKV_ONLY = false>
 #else
-template <class OT, bool A16, bool PACK = false>
+template <class OT, bool A16, bool PACK = false, bool QKV_ONLY = false>
 #endif
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 __global__ void __launch_bounds__(WARPS * 32, (BIAS_E8 && !PACK ? 3 : MINB))
@@ -126,6 +132,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 #endif
   if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_121 / sm_89 only)
   if constexpr (BIAS_E8 && !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890)) return;
+  if constexpr (QKV_ONLY && !(__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) { return; }
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   constexpr int KV_CHUNKS = (PACK ? 2 : 1) * BK * 6;
@@ -146,7 +153,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const int h = (int)(b / (unsigned)rowsTotal);
   const size_t rl = (size_t)(b % (unsigned)rowsTotal);
 
-  const size_t Wd = (size_t)heads * D, W4 = 4 * Wd;
+  const size_t Wd = (size_t)heads * D, W4 = (QKV_ONLY ? 3 : 4) * Wd;
   const half* base = qkvg + rl * (size_t)n * W4 + (size_t)h * D;
   const int q0 = PACK ? (int)((at + warp - own * T2) * 32) - warp * 32 + (own < units ? 0 : 1 << 28) : (int)qt * BQ;
   constexpr uint32_t ST = PACK ? (uint32_t)(4 * KV_BYTES) : (uint32_t)(BIAS_E8 ? E8_STAGE : STAGE);
@@ -558,11 +565,20 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         if (i0 < n && (!isfinite(o0) || !isfinite(o1))) bad = 1u;
         if (i1 < n && (!isfinite(o2) || !isfinite(o3))) bad = 1u;
       }
-      const half2 ga = i0 < n ? *reinterpret_cast<const half2*>(base + (size_t)i0 * W4 + 3 * Wd + e) : half2{};
-      const half2 gb = i1 < n ? *reinterpret_cast<const half2*>(base + (size_t)i1 * W4 + 3 * Wd + e) : half2{};
-      const float2 a = __half22float2(ga), b2 = __half22float2(gb);
-      const half2 h0 = __floats2half2_rn(o0 * inv0 * sigm(a.x), o1 * inv0 * sigm(a.y));
-      const half2 h1 = __floats2half2_rn(o2 * inv1 * sigm(b2.x), o3 * inv1 * sigm(b2.y));
+      half2 h0, h1;
+#if LF_CHAI_DIFF_SM12
+      if constexpr (QKV_ONLY) {
+        h0 = __floats2half2_rn(halfGate(o0 * inv0), halfGate(o1 * inv0));
+        h1 = __floats2half2_rn(halfGate(o2 * inv1), halfGate(o3 * inv1));
+      } else
+#endif
+      {
+        const half2 ga = i0 < n ? *reinterpret_cast<const half2*>(base + (size_t)i0 * W4 + 3 * Wd + e) : half2{};
+        const half2 gb = i1 < n ? *reinterpret_cast<const half2*>(base + (size_t)i1 * W4 + 3 * Wd + e) : half2{};
+        const float2 a = __half22float2(ga), b2 = __half22float2(gb);
+        h0 = __floats2half2_rn(o0 * inv0 * sigm(a.x), o1 * inv0 * sigm(a.y));
+        h1 = __floats2half2_rn(o2 * inv1 * sigm(b2.x), o3 * inv1 * sigm(b2.y));
+      }
       const uint32_t hu0 = asU32(h0), hu1 = asU32(h1);
       if constexpr (OUT8) {
         // OUT8 saturates finite |2*o/lsum| > 448 (incl. FP16 +-Inf) to +-448 like stock flashGrid2R;
@@ -645,26 +661,39 @@ template void launchPack<uint8_t>(bool, const half*, const half*, int, uint8_t*,
 template void launchPack<half>(bool, const half*, const half*, int, half*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
 #endif
 
-template <class OT>
+template <class OT, bool QKV_ONLY = false>
 static void launchImpl(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out,
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        unsigned* pvOvf, cudaStream_t stream) {
   if (n <= 0 || heads <= 0 || rows == 0) return;
   const size_t Wd = (size_t)heads * D;
-  const size_t rowStride = (size_t)n * 4 * Wd;
+  const size_t rowStride = (size_t)n * (QKV_ONLY ? 3 : 4) * Wd;
   const size_t outRowStride = (size_t)n * Wd;
   const size_t per = std::max<size_t>(1, (size_t)(65535 / heads));
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(r * (size_t)heads));
-    if (useA16)
-      fg2r48K<OT, true><<<grid, 32 * WARPS, SMEM, stream>>>(
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    if (useA16) {
+      fg2r48K<OT, true, false, false, QKV_ONLY><<<grid, 32 * WARPS, SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
           n, heads, scale, qBias, r, pvOvf);
-    else
-      fg2r48K<OT, false><<<grid, 32 * WARPS, SMEM, stream>>>(
+    } else {
+      fg2r48K<OT, false, false, false, QKV_ONLY><<<grid, 32 * WARPS, SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
           n, heads, scale, qBias, r, pvOvf);
+    }
+#else
+    if (useA16) {
+      fg2r48K<OT, true, false, QKV_ONLY><<<grid, 32 * WARPS, SMEM, stream>>>(
+          qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
+          n, heads, scale, qBias, r, pvOvf);
+    } else {
+      fg2r48K<OT, false, false, QKV_ONLY><<<grid, 32 * WARPS, SMEM, stream>>>(
+          qkvg + at * rowStride, bias, biasStride, out + at * outRowStride,
+          n, heads, scale, qBias, r, pvOvf);
+    }
+#endif
   }
 }
 
@@ -679,6 +708,73 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
                 unsigned* pvOvf, cudaStream_t stream) {
   launchImpl<half>(useA16, qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf, stream);
 }
+
+#if LF_CHAI_DIFF_SM12
+bool readyQkvOnly(int cc) {
+  if (cc != 120 && cc != 121) return false;
+  bool ok = true;
+  auto one = [&](auto* f) {
+    cudaFuncAttributes a{};
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
+  };
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+  one(fg2r48K<half, false, false, false, true>);
+  one(fg2r48K<half, true, false, false, true>);
+#else
+  one(fg2r48K<half, false, false, true>);
+  one(fg2r48K<half, true, false, true>);
+#endif
+  if (!ok) (void)cudaGetLastError();
+  return ok;
+}
+
+void launchHalfQkvOnly(bool useA16, const half* qkv, const half* bias, int biasStride, half* out,
+                       int n, int heads, float scale, const float* qBias, size_t rows,
+                       unsigned* pvOvf, cudaStream_t stream) {
+  launchImpl<half, true>(useA16, qkv, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf, stream);
+}
+
+#if LF_TOK_PACK12
+bool readyPackQkvOnly(int cc) {
+  if (cc != 120 && cc != 121) return false;
+  bool ok = true;
+  auto one = [&](auto* f) {
+    cudaFuncAttributes a{};
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
+  };
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+  one(fg2r48K<half, false, true, false, true>);
+  one(fg2r48K<half, true, true, false, true>);
+#else
+  one(fg2r48K<half, false, true, true>);
+  one(fg2r48K<half, true, true, true>);
+#endif
+  if (!ok) (void)cudaGetLastError();
+  return ok;
+}
+
+void launchPackHalfQkvOnly(bool useA16, const half* qkv, const half* bias, int biasStride, half* out,
+                           int n, int heads, float scale, const float* qBias, size_t rows,
+                           unsigned* pvOvf, cudaStream_t stream) {
+  const unsigned grid = (unsigned)packBlocks(n, rows * (size_t)heads);
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+  if (useA16) {
+    fg2r48K<half, true, true, false, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkv, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  } else {
+    fg2r48K<half, false, true, false, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkv, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  }
+#else
+  if (useA16) {
+    fg2r48K<half, true, true, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkv, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  } else {
+    fg2r48K<half, false, true, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkv, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  }
+#endif
+}
+#endif
+#endif
 
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
 bool readyE8(int cc) {
