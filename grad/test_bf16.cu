@@ -229,6 +229,79 @@ static void checkGridBias(int n, int H, bool col, bool swap) {
   report("grid accumulated dw", rms(hostv(w.g, C * H), hostv(proj.w.g, C * H)), 5e-5);
 }
 
+// Verify lnBackward with BF16 saveBf=true (s.xb != nullptr, s.x == nullptr) on widths outside LNREGB
+// (e.g. 48, 288, 512, 768) for both float* and bf* dy, deterministic and non-deterministic, accumulate false/true.
+static void checkLnSaveBfFallback() {
+  const bool oldBf = BF16, oldFixed = DETERMINISTIC;
+  const size_t rows = 33;
+  for (int C : {48, 288, 512, 768}) {
+    for (bool fixed : {false, true}) {
+      for (bool accum : {false, true}) {
+        Scratch sc;
+        setDeterministic(fixed);
+        const size_t n = rows * (size_t)C;
+        std::vector<float> hX(n), hDy(n), hG(C), hB(C), hDx0(n);
+        unsigned seed = (unsigned)(C * 131 + (fixed ? 17 : 3) + (accum ? 59 : 11));
+        auto nextF = [&]() {
+          seed = 1664525u * seed + 1013904223u;
+          return ((int)(seed >> 24) - 128) * (1.f / 64.f);
+        };
+        // Add a non-zero row mean (+5.0) so double-subtracting mean would fail loudly.
+        for (size_t i = 0; i < n; ++i) {
+          hX[i] = 5.f + nextF();
+          hDy[i] = nextF();
+          hDx0[i] = accum ? (0.5f + 0.25f * nextF()) : 0.f;
+        }
+        for (int c = 0; c < C; ++c) { hG[c] = 1.f + 0.2f * nextF(); hB[c] = 0.3f * nextF(); }
+        float *x = ARENA.get(n), *dy = ARENA.get(n), *g = ARENA.get(C), *b = ARENA.get(C);
+        GK(cudaMemcpy(x, hX.data(), n * 4, cudaMemcpyHostToDevice));
+        GK(cudaMemcpy(dy, hDy.data(), n * 4, cudaMemcpyHostToDevice));
+        GK(cudaMemcpy(g, hG.data(), C * 4, cudaMemcpyHostToDevice));
+        GK(cudaMemcpy(b, hB.data(), C * 4, cudaMemcpyHostToDevice));
+        const bf* dyBf = toBf(dy, n);
+
+        // Float reference (saveBf = false)
+        setBf16(false);
+        LayerNorm ref; ref.C = C; ref.saveBf = false;
+        ref.g.w = g; ref.b.w = b;
+        ref.g.g = ARENA.zeros(C); ref.b.g = ARENA.zeros(C);
+        float *yRef = ARENA.get(n), *dxRef = ARENA.get(n);
+        GK(cudaMemcpy(dxRef, hDx0.data(), n * 4, cudaMemcpyHostToDevice));
+        LnSave sRef = lnForward(ref, x, yRef, rows);
+        lnBackward(ref, sRef, dy, dxRef, rows, accum);
+        GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+        const auto refDx = hostv(dxRef, n), refDg = hostv(ref.g.g, C), refDb = hostv(ref.b.g, C);
+
+        // BF16 saveBf = true -> s.xb != nullptr, s.x == nullptr; test both float* dy and bf* dy overloads.
+        setBf16(true);
+        for (bool bfDy : {false, true}) {
+          LayerNorm got; got.C = C; got.saveBf = true;
+          got.g.w = g; got.b.w = b;
+          got.g.g = ARENA.zeros(C); got.b.g = ARENA.zeros(C);
+          float *yGot = ARENA.get(n), *dxGot = ARENA.get(n);
+          GK(cudaMemcpy(dxGot, hDx0.data(), n * 4, cudaMemcpyHostToDevice));
+          LnSave sGot = lnForward(got, x, yGot, rows);
+          if (!sGot.xb || sGot.x) {
+            fprintf(stderr, "lnForward(saveBf=true) did not save centred xb (C=%d)\n", C);
+            ++fails;
+          }
+          if (bfDy) lnBackward(got, sGot, dyBf, dxGot, rows, accum);
+          else lnBackward(got, sGot, dy, dxGot, rows, accum);
+          GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+          char lbl[128];
+          snprintf(lbl, sizeof lbl, "lnSaveBf C=%d fixed=%d acc=%d bfDy=%d dx", C, (int)fixed, (int)accum, (int)bfDy);
+          report(lbl, rms(hostv(dxGot, n), refDx), 1.5e-2);
+          snprintf(lbl, sizeof lbl, "lnSaveBf C=%d fixed=%d acc=%d bfDy=%d dg", C, (int)fixed, (int)accum, (int)bfDy);
+          report(lbl, rms(hostv(got.g.g, C), refDg), 1.5e-2);
+          snprintf(lbl, sizeof lbl, "lnSaveBf C=%d fixed=%d acc=%d bfDy=%d db", C, (int)fixed, (int)accum, (int)bfDy);
+          report(lbl, rms(hostv(got.b.g, C), refDb), 1.5e-2);
+        }
+      }
+    }
+  }
+  setDeterministic(oldFixed); setBf16(oldBf);
+}
+
 int main(int argc, char** argv) {
   init();
   if (argc > 1 && !strcmp(argv[1], "--no-flash")) FLASH = false;   // (which half of BF16 a difference comes from)
@@ -445,6 +518,7 @@ int main(int argc, char** argv) {
     checkTriCenter(128, 33, fixed);
     checkTriCenter(256, 31, fixed);
   }
+  checkLnSaveBfFallback();
   setDeterministic(oldFixed); setBf16(oldBf);
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;

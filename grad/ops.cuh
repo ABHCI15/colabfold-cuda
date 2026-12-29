@@ -83,7 +83,7 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* __restrict__ dy, 
   int warps = blockDim.x / 32, lane = threadIdx.x & 31;
   for (size_t r = (size_t)blockIdx.x * warps + threadIdx.x / 32; r < rows; r += (size_t)gridDim.x * warps) {
     const real *xr = x + r * C, *dr = dy + r * C;
-    real mu = mean[r], rs = rstd[r], s1 = 0, s2 = 0;
+    real mu = mean ? mean[r] : (real)0, rs = rstd[r], s1 = 0, s2 = 0;
     for (int c = lane; c < C; c += 32) {
       real xh = (xr[c] - mu) * rs, dh = dr[c] * (g ? g[c] : (real)1);
       s1 += dh; s2 += dh * xh;
@@ -532,28 +532,37 @@ inline bool lnBackwardBf(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx, s
   return false;
 }
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const bf* dy, real* dx, size_t rows, bool accumulate) {
+  if (!rows) return;
   if (lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
   Scratch scratch;
   real* t = ARENA.get(rows * ln.C);
   bfToFK<<<blocks(rows * ln.C), 256, 0, STREAM>>>(dy, t, rows * ln.C);
-  LnSave f = s; f.xb = nullptr;
-  if (s.xb) {   // (centred: a zero mean)
-    real* xf = ARENA.get(rows * ln.C); bfToFK<<<blocks(rows * ln.C), 256, 0, STREAM>>>(static_cast<const bf*>(s.xb), xf, rows * ln.C);
-    f.x = xf; f.mean = ARENA.zeros(rows);
-  }
-  lnBackward(ln, f, t, dx, rows, accumulate);
+  lnBackward(ln, s, t, dx, rows, accumulate);
 }
 // into a bf16 running gradient (BF16 mode's pair track)
 template <class DY>
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, bf* dx, size_t rows, bool accumulate) {
+  if (!rows) return;
   if (lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
   fprintf(stderr, "lnBackward into bf16: C %d has no register kernel\n", ln.C);
   exit(1);
 }
 #endif
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx, size_t rows, bool accumulate) {
+  if (!rows) return;
 #ifndef GRAD_F64
-  if (s.xb && lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
+  if (s.xb) {
+    if (lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
+    Scratch scratch;
+    real* xf = ARENA.get(rows * ln.C);
+    bfToFK<<<blocks(rows * ln.C), 256, 0, STREAM>>>(static_cast<const bf*>(s.xb), xf, rows * ln.C);
+    LnSave f = s;
+    f.x = xf;
+    f.mean = nullptr;   // (s.xb holds centred x - mean)
+    f.xb = nullptr;
+    lnBackward(ln, f, dy, dx, rows, accumulate);
+    return;
+  }
 #endif
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
