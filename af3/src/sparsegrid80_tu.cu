@@ -3781,12 +3781,13 @@ __device__ double d_dir[2][2];             // per direction (the caller alternat
 // interleave across every depth and the row says nothing.
 constexpr int CALLB = 256;
 __device__ double d_call[CALLB][2];
+__device__ double d_tail[2][2];            // 0 the 96-call cycle, 1 the last ten pairs
 __device__ unsigned long long d_hist[HIST];
 
 // One block per (head, query block); one sampled row and query each. Exact softmax over every key.
 __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__ bias_log2,
                          const int32_t* __restrict__ BlkIdx, int gSel, int B, int N, int stride,
-                         int nqBlk, int nkBlk, float scaleLog2, int dir, int callBin) {
+                         int nqBlk, int nkBlk, float scaleLog2, int dir, int callBin, int tail) {
 #if SPARSEGRID80_DEV
   const int qb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const int b = min(B - 1, gSel * RB + (qb & (RB - 1)));
@@ -3892,6 +3893,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
     if (h < 8) { atomicAdd(&d_head[h][0], omitted); atomicAdd(&d_head[h][1], 1.0); }
     atomicAdd(&d_dir[dir & 1][0], omitted); atomicAdd(&d_dir[dir & 1][1], 1.0);
     atomicAdd(&d_call[callBin][0], omitted); atomicAdd(&d_call[callBin][1], 1.0);
+    atomicAdd(&d_tail[tail][0], omitted); atomicAdd(&d_tail[tail][1], 1.0);
 #if LF_SPARSE_GRID80_RECALL == 2
     if (qb == 0 && h == 0)
       printf("control: N=%d  live selected keys %d  omitted mass %.0f/%.0f  sparse output 1/%.0f\n",
@@ -3902,7 +3904,7 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
   }
 #else
   (void)qkvg; (void)bias_log2; (void)BlkIdx; (void)gSel; (void)B; (void)N; (void)stride;
-  (void)nqBlk; (void)nkBlk; (void)scaleLog2; (void)dir; (void)callBin;
+  (void)nqBlk; (void)nkBlk; (void)scaleLog2; (void)dir; (void)callBin; (void)tail;
 #endif
 }
 
@@ -3931,14 +3933,25 @@ inline void report() {
   for (int i = 0; i < 8; ++i) if (hd[i][1] > 0) fprintf(stderr, "h%d %.4f  ", i, hd[i][0] / hd[i][1]);
   fprintf(stderr, "\n  by direction:  ");
   for (int i = 0; i < 2; ++i) if (dr[i][1] > 0) fprintf(stderr, "d%d %.4f  ", i, dr[i][0] / dr[i][1]);
-  int last = -1;
-  for (int i = 0; i < CALLB; ++i) if (cb[i][1] > 0) last = i;
-  fprintf(stderr, "\n  by depth, thirds of %d blocks (early/mid/late):  ", last + 1);
-  for (int t = 0; t < 3; ++t) {
-    double o = 0, c = 0;
-    for (int i = t * (last + 1) / 3; i < (t + 1) * (last + 1) / 3; ++i) { o += cb[i][0]; c += cb[i][1]; }
-    if (c > 0) fprintf(stderr, "%.4f  ", o / c);
+  // pass 0 (buckets 0-47) against the thrice-replayed body (48-95), paired at matching offsets,
+  // with the last ten pairs kept apart. The bucket is a host launch index, so graph replay reuses
+  // captured values and these are NOT chronological thirds.
+  double p0o = 0, p0c = 0, pro = 0, prc = 0, paired = 0;
+  int offsets = 0;
+  for (int i = 0; i < 48 && i + 48 < CALLB; ++i) {
+    if (cb[i][1] <= 0 || cb[i + 48][1] <= 0) continue;
+    const double a0 = cb[i][0] / cb[i][1], a1 = cb[i + 48][0] / cb[i + 48][1];
+    p0o += cb[i][0]; p0c += cb[i][1];
+    pro += cb[i + 48][0]; prc += cb[i + 48][1];
+    paired += a1 - a0; ++offsets;
   }
+  double tl[2][2] = {};
+  cudaMemcpyFromSymbol(tl, d_tail, sizeof(tl));
+  fprintf(stderr, "\n  pass 0 (buckets 0-47) %.4f | replayed body (48-95) %.4f | paired mean change %+.4f over %d offsets",
+          p0c > 0 ? p0o / p0c : 0.0, prc > 0 ? pro / prc : 0.0,
+          offsets ? paired / offsets : 0.0, offsets);
+  if (tl[1][1] > 0)
+    fprintf(stderr, "\n  the last ten pairs, kept apart: %.4f over %.0f samples", tl[1][0] / tl[1][1], tl[1][1]);
   fprintf(stderr, "\n");
 }
 
@@ -4018,12 +4031,17 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     // and the call's own index for depth through the fold.
     static std::atomic<unsigned> calls{0};
     const unsigned c = calls.fetch_add(1u);
-    const int gSel = (int)(c % (unsigned)G);
+    // The sampled row group must not drift between a bucket and its partner, or buckets 0-47 and
+    // 48-95 compare different rows and the pairing is lost: those are host calls 96 apart, and
+    // c % G shifts the group by 96 % G - 21, 96, 96 at 600, 1000, 1400 tokens, which matches 0 of
+    // 96 offsets (KITE). Sampling on (c % 96) % G instead holds the row fixed across the pair.
+    const int gSel = (int)((c % 96u) % (unsigned)G);
     const int callBin = (int)((c / 2u) < (unsigned)recall::CALLB ? (c / 2u) : (unsigned)(recall::CALLB - 1));
+    const int tail = c >= 192u ? 1 : 0;     // the last ten pairs sit outside the 96-call cycle
     const size_t shm = ((size_t)n + 32) * sizeof(float) + (size_t)nkBlk * sizeof(int);
     recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
         qkvg, bias, BlkIdx, gSel, B, n, stride, nqBlk, nkBlk,
-        scale * 1.4426950408889634f, (int)(c & 1u), callBin);
+        scale * 1.4426950408889634f, (int)(c & 1u), callBin, tail);
     recall::arm();
   }
 #endif
