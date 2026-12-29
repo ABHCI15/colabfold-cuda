@@ -511,6 +511,9 @@ static int foldMain(int argc, char** argv) {
     return false;
   };
   Trunk t{};
+  // Pre-folded condition weights survive the tight-job reset even if replacing
+  // the float segment was skipped. Rebuild the same half mirror in that case.
+  std::function<bool(const std::string&)> skipWarmHalf;
   if (haveWeights) {
     M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0);
     // Drop the f32 device copies of weights read only through their f16 mirror under --fast.
@@ -522,7 +525,8 @@ static int foldMain(int argc, char** argv) {
       if (canCompact) {
         setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));
         const bool condFolded = foldTransformerCondHalf();
-        warmSegmentHalf(0, condFolded ? af3CondMatF32 : std::function<bool(const std::string&)>{});
+        if (condFolded) skipWarmHalf = af3CondMatF32;
+        warmSegmentHalf(0, skipWarmHalf);
         const bool singleTransF32 = M.flag("trunk.dialect.singleTransitionF32");
         // This startup path has no users of derived packs yet. Invalidate any
         // address-keyed entries here, before moving the f32 segment.
@@ -613,7 +617,7 @@ static int foldMain(int argc, char** argv) {
     forgetScratch();
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)
     pdlClearPack();                         // (a pack marked on the stream just given back: all of it has finished)
-    if (fast) warmSegmentHalf(0);           // (what the load makes, made again: above)
+    if (fast) warmSegmentHalf(0, skipWarmHalf);
 #if LF_GLU256_80
     if (fast) glu256_80::prepare();
 #endif
