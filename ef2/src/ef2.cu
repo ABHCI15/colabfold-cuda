@@ -1306,7 +1306,7 @@ static int foldMain(int argc, char** argv) {
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
       if (code) {
-        PAIR16 = false;
+        PAIR16 = false; SLOT_CAPTURED.clear();
         DN_PART = 0; SCRATCH_NS = nullptr; SCRATCH_TALLY = nullptr;
         releaseScratch();
       }

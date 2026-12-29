@@ -7251,7 +7251,8 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
 #endif
 inline LF_TLS int DT_SPLIT = LF_DT_SPLIT;
 struct DtParts { int cut; DtLastRes r[2]; };             // samples before the cut; each part's deferred last residual
-inline DtParts tokenTransformer(float* act, const float* cond, const float* mask, int n, bool dec16, bool sideOk, bool may, size_t levels) {
+inline DtParts tokenTransformer(float* act, const float* cond, const float* mask, int n, bool dec16, bool sideOk, bool may, size_t levels,
+                                int8_t* splitKeep = nullptr) {
   DtParts p{};
   const int all = NS;
   struct Back { int ns = NS; ~Back() { NS = ns; SCRATCH_NS = nullptr; DT_DEFER_LAST = false; } } back;       // (a throw's way out too: --serve goes on)
@@ -7261,15 +7262,16 @@ inline DtParts tokenTransformer(float* act, const float* cond, const float* mask
     else diffusionTransformer<float>(act, cond, mask, n);
     p.r[k] = DT_LAST_RES; DT_LAST_RES = {}; DT_DEFER_LAST = false; NS = all;
   };
-  const bool split = DT_SPLIT > 0 && DT_SPLIT < all && may && dec16 && all == 5 && n >= LF_DT_SPLIT_MIN && ccOf() == 120 && tri90::smCount() < 114 &&
-                     MASK_ALL_ONES && !M.flag("diffusion.transformer.noResidual") && !shortPair((size_t)n * n, 128) &&
-                     // the chains share only what neither writes: every block's bias held (pn16 set: some are rebuilt during the step)
-                     !TCACHE.pn16 && !(!fp8Tensor() && lfmath::allowApprox() && n >= 1000) &&
-                     // and room for both chains' scratch, each with gates of its own as the first step makes them, beside what the fold asks for
-                     // next (precomputeNow: every level's conditioning, pre.sn's rows counted twice as lever() does, one level's gates).
-                     // Declined those, both chains make their gates in every step, and one chain is faster. The answer is the first
-                     // step's for the whole fold (roomFor keeps it)
-                     roomFor(n * (768 * (size_t)(all * 48 + 2 * 24 * 6 * 2) + 24 * 6 * 768 * 2 + 392 * 4 + levels * (3 * 384 + 768 + 392) * 4));
+  const bool splitEligible = DT_SPLIT > 0 && DT_SPLIT < all && may && dec16 && all == 5 && n >= LF_DT_SPLIT_MIN && ccOf() == 120 && tri90::smCount() < 114 &&
+                             MASK_ALL_ONES && !M.flag("diffusion.transformer.noResidual") && !shortPair((size_t)n * n, 128) &&
+                             // the chains share only what neither writes: every block's bias held (pn16 set: some are rebuilt during the step)
+                             !TCACHE.pn16 && !(!fp8Tensor() && lfmath::allowApprox() && n >= 1000);
+  // Persist the first roomFor answer per fold so an eager fallback after precomputeNow allocs cannot flip 3+2 <-> 5.
+  const bool splitRoom = !splitEligible ? false
+    : (splitKeep && *splitKeep >= 0) ? (*splitKeep != 0)
+    : roomFor(n * (768 * (size_t)(all * 48 + 2 * 24 * 6 * 2) + 24 * 6 * 768 * 2 + 392 * 4 + levels * (3 * 384 + 768 + 392) * 4));
+  if (splitEligible && splitKeep && *splitKeep < 0) *splitKeep = splitRoom ? 1 : 0;
+  const bool split = splitEligible && splitRoom;
   if (!split) { p.cut = all; part(0, 0, all); return p; }
   p.cut = DT_SPLIT;
   DT_FORK = false;      // (a noResidual block's own fork, none here: set, mx8diff12's 8-bit transition would refuse the side stream)
@@ -7725,6 +7727,8 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  bool graphRefused = false; const float* refusedInput = nullptr; int refusedNs = 0;
+  int8_t dtSplitKeep = -1;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
 #endif
@@ -8464,7 +8468,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
   const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
-                                          f.preAsked);
+                                          f.preAsked, &f.dtSplitKeep);
   DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
@@ -8557,6 +8561,10 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
+  // Clear a mismatched refusal before any prime/newShape eager return so an A-B-A sequence retries capture on A.
+  if (f.graphRefused && (positionsNoisy != f.refusedInput || NS != f.refusedNs)) {
+    f.graphRefused = false; f.refusedInput = nullptr; f.refusedNs = 0;
+  }
 #if LF_DIFF_QK16_WIN
   if (diffqk::prime) {  // The first loop step must run the packers outside capture, also on a later batch of the same shape.
     ++f.calls; f.eagerInput = positionsNoisy; f.eagerNs = NS;
@@ -8592,11 +8600,25 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   }
 #endif
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
-    if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
+    if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; f.graphRefused = false; f.refusedInput = nullptr; f.refusedNs = 0; }
+    if (f.graphRefused && positionsNoisy == f.refusedInput && NS == f.refusedNs)
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    const char* const prevScribble = SCRIBBLE_LAST;
+#endif
     pdlClearPack();
     cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseCore(f, positionsNoisy, noiseLevel); });
-    CK(cudaGraphInstantiate(&f.graph, g, 0));
-    CK(cudaGraphDestroy(g));
+    if (!lfInstantiateGraphOrRefuse(&f.graph, g, STREAM, mg::WORLD == 1)) {
+      f.graphRefused = true; f.refusedInput = positionsNoisy; f.refusedNs = NS;
+      SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      SCRIBBLE_LAST = prevScribble;
+#endif
+      // Invalidates ZEROED and vtShape caches touched during the discarded capture; no memory moved so MEM_GEN is untouched.
+      ++SCRATCH_RELEASES;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
     f.graphInput = positionsNoisy; f.graphNs = NS;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
