@@ -786,6 +786,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+    if (!LF_ACC16 && !proc().f32 && flash2RA16()) fg2rl2Warm();
+#endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
@@ -896,6 +899,17 @@ static int foldMain(int argc, char** argv) {
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"), proc().f32 ? "32-bit" : eight ? "8-bit kernels" : "16-bit", level.c_str());
 
+  // Drain any sticky prior-job flag recorded with PV_HACC_USED active BEFORE resetJobPvHacc clears PV_HACC_USED
+  // (note: pvOverflowed() returns early if PV_HACC_OFF was set; stacked on Draft #8 v2, which clears PV_HACC_HOLD at :703).
+  (void)fl90::pvOverflowed();
+  fl90::resetJobPvHacc();
+  struct OraclePvHoldScope {
+    bool was;
+    OraclePvHoldScope() : was(fl90::PV_HACC_HOLD) { fl90::PV_HACC_HOLD = true; }
+    ~OraclePvHoldScope() { fl90::PV_HACC_HOLD = was; }
+  };
+  {
+  OraclePvHoldScope oraclePvHold;
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
     std::string O = std::string("oracle.") + which + ".";
@@ -1001,6 +1015,7 @@ static int foldMain(int argc, char** argv) {
     printf("structural stage on the oracle's inputs:\n");
     Structural s = expandStructural(single, pair, tf, nRes, false);
     for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask, single, pair, tf}) CK(cudaFree(p));
+  }
   }
 
   // Reject unsupported jobs on every rank before target features, memory probes or shared trunk allocation.
@@ -1246,6 +1261,8 @@ static int foldMain(int argc, char** argv) {
   // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
   // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
+  if (fl90::pvOverflowed())
+    fprintf(stderr, "warning: pre-trunk attention overflow detected before trunk (pre-trunk result kept, flag cleared)\n");
   fl90::resetJobPvHacc();
 #if LF_DIFF_BG80
   TCACHE.diffBg80Used = false;

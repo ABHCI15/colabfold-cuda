@@ -39,36 +39,6 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
   return true;
 }
 #endif
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
-template <class OT, bool NOGATE = false>
-inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
-                                 int n, int heads, size_t rows, float scale, const float* qBias,
-                                 size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
-  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
-  else {
-    const int cc = ccOf();
-    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89)) || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
-    // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
-    if (cc == 89 && n < 512) return false;
-    const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
-    if (blks < 256) return false;
-    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
-    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
-    if (!fitsSmem(fg2rl2::SMEM)) return false;
-    static LF_TLS int state = -1;
-    if (state < 0) {
-      if (capturingNow()) return false;
-      state = fg2rl2::ready(cc) ? 1 : 0;
-    }
-    if (!state) return false;
-    if constexpr (std::is_same_v<OT, half>)
-      fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    else
-      fg2rl2::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    return true;
-  }
-}
-#endif
 
 constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
@@ -2650,10 +2620,18 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 #include "flash80_v2.cuh"
 #include "flash80_64k.cuh"
 #include "certflash80_grid.cuh"
+// Allow stride == 0 broadcast bias rows (plm/esmc.cuh:1227, plm/esm2.cuh:807); reject negative strides and 0 < stride < n.
+static inline void checkFlashGridDims(const char* who, const half* bias, int n, int heads, int stride) {
+  if (heads <= 0 || heads > 65535 || (bias && n > 0 && (stride < 0 || (stride > 0 && stride < n)))) {
+    fprintf(stderr, "%s: invalid heads=%d or bias stride=%d for n=%d\n", who, heads, stride, n);
+    lfExit(1);
+  }
+}
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
                     size_t outPosStride = 0) {
+  checkFlashGridDims("flashGrid2RRun", NB ? nullptr : bias, n, heads, stride);
 #if LF_CERTFLASH80_GRID
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
@@ -4494,6 +4472,74 @@ inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
 // FLASH_QHI), its bias planes FLASH_BIAS_ROWS rows from query FLASH_QLO; 0 - every query, the whole bias
 inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
+// Option B minimal split: scope PV_HACC_OFF and decline-to-FP32 strictly to fg2rl2's eligible arch/length regime:
+//   cc == 120 with n >= fg2rl2::BQ (128 mode 1 / 192 mode 2; short folds stay untouched)
+//   cc == 89  with n >= 512        (Ada n < 512 stays untouched)
+// A100 (cc == 80), Hopper IntelliFold-2 (cc == 90, PV_HACC_REFUSED -> PV_HACC_OFF), B200 (cc == 100), and sm_121 are unchanged.
+// PV_HACC_HOLD is intentionally left unblocked so --save-embeddings == --embeddings-only stays byte-identical on every card
+// (when HOLD is true, fg2rl2 executes with pvOvf = nullptr and leaves PV_HACC_USED unchanged; --embeddings-only retry is deferred).
+static inline bool fg2rl2EligibleShape(int n) {
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+  const int cc = ccOf();
+  return (LF_FG2R_L2_SM12 && cc == 120 && n >= fg2rl2::BQ) ||
+         (LF_FG2R_L2_SM89 && cc == 89 && n >= 512);
+#else
+  (void)n; return false;
+#endif
+}
+static inline bool fg2rl2OffBlocked(int n) { return fg2rl2EligibleShape(n) && fl90::PV_HACC_OFF; }
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+inline LF_TLS int FG2RL2_STATE = -1;
+inline LF_TLS unsigned* FG2RL2_OVF = nullptr;
+inline void fg2rl2Warm() {
+  const int cc = ccOf();
+  if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89)) || capturingNow()) return;
+  if (!fitsSmem(fg2rl2::SMEM)) return;
+  if (FG2RL2_STATE < 0) FG2RL2_STATE = fg2rl2::ready(cc) ? 1 : 0;
+  if (FG2RL2_STATE > 0 && !FG2RL2_OVF) FG2RL2_OVF = fl90::pvOvfDev();
+}
+template <class OT, bool NOGATE = false>
+inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                 int n, int heads, size_t rows, float scale, const float* qBias,
+                                 size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
+  if constexpr ((!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) ||
+                (NOGATE && !std::is_same_v<OT, half>)) return false;
+  else {
+    const int cc = ccOf();
+    if (!fg2rl2EligibleShape(n) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
+    if (fl90::PV_HACC_OFF) return false;
+    const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
+    if (blks < 256) return false;
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+    if (qBias && ((uintptr_t)qBias & 3u)) return false;
+    if (!fitsSmem(fg2rl2::SMEM)) return false;
+    if (FG2RL2_STATE < 0) {
+      if (capturingNow()) return false;
+      FG2RL2_STATE = fg2rl2::ready(cc) ? 1 : 0;
+    }
+    if (!FG2RL2_STATE) return false;
+    // Under PV_HACC_HOLD (--embeddings-only / --frames / OraclePvHoldScope), launch the identical kernel unflagged so
+    // --save-embeddings and --embeddings-only match byte-for-byte without leaving an unpolled dirty device flag.
+    unsigned* ovfPtr = nullptr;
+    if (!fl90::PV_HACC_HOLD) {
+      if (!FG2RL2_OVF) {
+        if (capturingNow()) return false;
+        FG2RL2_OVF = fl90::pvOvfDev();
+      }
+      if (!FG2RL2_OVF) return false;
+      ovfPtr = FG2RL2_OVF;
+      fl90::PV_HACC_USED = true;
+    }
+    if constexpr (std::is_same_v<OT, half>)
+      fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovfPtr, STREAM);
+    else
+      fg2rl2::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovfPtr, STREAM);
+    CK(cudaGetLastError());
+    return true;
+  }
+}
+#endif
 #if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
 template <class OT>
 inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4524,6 +4570,7 @@ template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
+  checkFlashGridDims("flashGridHalfRun", bias, n, heads, stride);
   if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
     for (size_t at = 0; at < rows; at += per)
       flashGridHalfRun<D, WARPS, BK, REG, MINB>(qkvg + at * n * 4 * heads * D, bias, stride, mask, out + at * n * heads * D, n, heads,
@@ -4564,7 +4611,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
           return;
       }
 #endif
-      if (flash2RA16()) {
+      if (!fg2rl2OffBlocked(n) && flash2RA16()) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         {
           const size_t W = (size_t)heads * D;
@@ -4573,10 +4620,12 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
             return;
         }
 #endif
-        if constexpr (FA2_BK32) {
-          if (fa2Bk32()) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+        if (!fg2rl2EligibleShape(n)) {
+          if constexpr (FA2_BK32) {
+            if (fa2Bk32()) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+          }
+          flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
         }
-        flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
       }
     }
     if (flash2RWideKeysFor(n)) flashGrid2RRun<D, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
@@ -4822,6 +4871,7 @@ void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float
 template <int BK, bool SPEC, bool A16>
 void flashGrid2RNoGateRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                           const float* qBias) {
+  checkFlashGridDims("flashGrid2RNoGateRun", bias, n, heads, stride);
   constexpr int D = 32, WARPS = 2, MT = 2, RR = 2, BQ = 16 * MT * WARPS;
   const size_t W = (size_t)heads * D;
   const size_t rowStride = (size_t)n * 4 * W, posStride = 4 * W, outRowStride = (size_t)n * W, outPosStride = W;
@@ -4841,8 +4891,9 @@ template <int D>
 void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                        const float* qBias) {
   static_assert(D == 32, "go12's attention is the 32-wide heads'");
+  checkFlashGridDims("flashGrid2RNoGate", bias, n, heads, stride);
   if constexpr (!LF_ACC16) {
-    if (flash2RA16()) {
+    if (!fg2rl2OffBlocked(n) && flash2RA16()) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
       {
         const size_t W = (size_t)heads * D;
@@ -4851,10 +4902,12 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
           return;
       }
 #endif
-      if constexpr (FA2_BK32) {
-        if (fa2Bk32()) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+      if (!fg2rl2EligibleShape(n)) {
+        if constexpr (FA2_BK32) {
+          if (fa2Bk32()) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+        }
+        flashGrid2RNoGateRun<48, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
       }
-      flashGrid2RNoGateRun<48, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
     }
   }
   if (flash2RWideKeysFor(n)) flashGrid2RNoGateRun<64, true, (bool)LF_ACC16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
@@ -5221,6 +5274,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   if (D == 32 && !fl90::GATE_OUT.in && tc5attn2::flashTc32DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
 #endif
   if (D == 32 && fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>())) {
+    checkFlashGridDims("flashGrid2RDirect", bias, n, heads, stride);
     // AF3's family (no LF_ACC16): the 48-key form with f16 P V accumulators (A16), four blocks an SM where the 64-key f32 form held
     // three. On an A100 (n x n rows, the f32 form / this one, ms): 256 tokens 0.136 / 0.125, 512 0.692 / 0.621, 1,024 4.51 / 4.19,
     // 2,048 33.9 / 31.9, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 / 1.8e-3 at 256 to 3.7e-3 at 4,096
@@ -5231,20 +5285,22 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
                                                rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
         return true;
 #endif
-      if (flash2RA16()) {
+      if (!fg2rl2OffBlocked(n) && flash2RA16()) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
           return true;
 #endif
-        if constexpr (FA2_BK32) {
-          if (fa2Bk32()) {
-            flashGrid2RRun<32, 2, 32, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
-            return true;
+        if (!fg2rl2EligibleShape(n)) {
+          if constexpr (FA2_BK32) {
+            if (fa2Bk32()) {
+              flashGrid2RRun<32, 2, 32, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+              return true;
+            }
           }
+          flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+          return true;
         }
-        flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
-        return true;
       }
     }
     if (flash2RWideKeysFor(n))
