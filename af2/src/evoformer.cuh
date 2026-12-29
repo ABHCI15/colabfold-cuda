@@ -2150,6 +2150,7 @@ __global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict
 template <int WARPS, int JB> constexpr size_t opmUpdate1Smem() { return (size_t)32 * 136 * 2 + (size_t)16 * WARPS * 40 * 2 + (size_t)WARPS * 16 * 68 * 4; }
 constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 columns a block: level at 68, 261 and 522 residues)
 #include "af2opm12host.cuh"  // (Blackwell: single-kernel fused MXFP8 deep OPM, 128 < S <= 1024, LF_AF2_OPM12)
+#include "tc5af2opm_host.cuh"  // (B200 sm_100a: fused FP8 deep OPM, LF_TC5_AF2_OPM)
 #include "af2_opm_ada_host.cuh"  // (Ada sm_89: single-kernel fused FP8 deep OPM, S > 128, LF_AF2_OPM_ADA)
 
 inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
@@ -2430,6 +2431,11 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     if (af2opm12::runHost(Op + "#" + std::to_string(blk), lt, rt,
                           PH(Op + "/output_w", blk), P(Op + "/output_b", blk),
                           norm, t.pair, L, rowsN, O))
+      return;
+#endif
+#if LF_TC5_AF2_OPM && defined(LF_FLASH90_LINKED)
+    if (tc5af2opm::runHost(lt, rt, PH(Op + "/output_w", blk), P(Op + "/output_b", blk),
+                           norm, t.pair, L, rowsN, O))
       return;
 #endif
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
