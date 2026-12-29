@@ -71,10 +71,10 @@ cw_count() { local x=${1//"$2"/}; echo $(( (${#1} - ${#x}) / ${#2} )); }        
 cw_lineinfo() { case " $1 $2 " in *" -g "*|*" -G"*|*debug_mode*|*device-debug*|*lineinfo*|*line-info*|*line_info*) return 0 ;; esac; return 1; }
 cw_quote_arg() {
   local v=$1
-  if [[ $v == *[[:space:]\"]* ]]; then
-    printf '"%s"' "${v//\"/\\\"}"
-  else
+  if [[ $v =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
     printf '%s' "$v"
+  else
+    printf '"%s"' "${v//\"/\\\"}"
   fi
 }
 cw_frontend() {

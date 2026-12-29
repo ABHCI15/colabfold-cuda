@@ -81,4 +81,15 @@ fe_tricky=$(cw_frontend "$with_tricky_name" "out.bc") || fail "cw_frontend rejec
 be_tricky=$(cw_backend "$with_tricky_name") || fail "cw_backend rejected valid tricky filename"
 [[ "$be_tricky" == *$'\n-arch=compute_80 '* ]] || fail "unexpected cw_backend output: $be_tricky"
 
+# 10. Shell metacharacters inside quoted arguments (accepted by cw_safe) must stay double-quoted in cw_frontend output.
+for meta in '"a;id.cu"' '"/tmp/build(1)/af3.cu"' '"a&b.cu"' '"a[0].cu"'; do
+  c="cicc -arch compute_80 --orig_src_file_name $meta -m64 -ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 \"a.cpp1.ii\" -o \"out.ptx\""
+  cw_safe "$c" || fail "cw_safe rejected metachar filename: $meta"
+  fe_m=$(cw_frontend "$c" "out.bc") || fail "cw_frontend rejected metachar filename: $meta"
+  cw_safe "$fe_m" || fail "cw_frontend emitted unsafe unquoted metachar command: $fe_m"
+  [[ "$fe_m" == *"--orig_src_file_name $meta"* ]] || fail "cw_frontend dropped quotes on $meta: $fe_m"
+done
+# Empty quoted token stays quoted as "".
+[ "$(cw_quote_arg "")" = '""' ] || fail "cw_quote_arg dropped empty string"
+
 echo "PASS test_cw_frontend.sh (cw_backend + cw_frontend)"
