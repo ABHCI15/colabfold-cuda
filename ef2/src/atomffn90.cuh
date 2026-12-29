@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
   for (int r = 0; r < 8; ++r) {
     const int row = a0 + cwarp * 8 + r;
     if (row < p.A) {
-      xr8[r] = __ldg(reinterpret_cast<const float4*>(xs + (size_t)row * 128) + lane);
+      xr8[r] = reinterpret_cast<const float4*>(xs + (size_t)row * 128)[lane];
       const half* mr = p.mod + (size_t)row * 6 * 128;
       m28[r] = __ldg(reinterpret_cast<const uint2*>(mr + 2 * 128) + lane);
       m38[r] = __ldg(reinterpret_cast<const uint2*>(mr + 3 * 128) + lane);
