@@ -327,6 +327,7 @@ inline bool tryRunGout256(const std::string& attPre, const P16* g16, P16* pairDs
                                 g16, pairDst, sc, of, prs, I, ovf, STREAM,
                                 hSc, hOf, hW, hOut);
   if (ok) {
+    CK(cudaGetLastError());
     fl90::PV_HACC_USED = true;
     FUSE_GOUT256.done = true;
     if (hOut) TRANS_HEADS.made = true;
