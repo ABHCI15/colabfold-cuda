@@ -214,12 +214,14 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
 }
 // Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 64x128 (tile 17)
 // across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (128x128) and 24 (256x128).
+// An RTX 3090 (82 SMs) too, with the same table: OpenBind-0 --no-fp8 --approx, 1,000 tokens, 12 mirrored pairs,
+// trunk -0.9%, fold -0.6%; 600 within noise. The other cards above 72 SMs (3080 Ti 80, A40 and 3090 Ti 84) are untimed.
 // Off: --define=LF_BF16_TRI_SM86=0
 #ifndef LF_BF16_TRI_SM86
 #define LF_BF16_TRI_SM86 1
 #endif
 inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k) {
-  if (!LF_BF16_TRI_SM86 || m != n || n != k || ccOf() != 86 || gemm16Sms() > 72) return {0, 0, false};
+  if (!LF_BF16_TRI_SM86 || m != n || n != k || ccOf() != 86 || (gemm16Sms() > 72 && gemm16Sms() != 82)) return {0, 0, false};
   if (m >= 992 && m <= 1408) return {24, 20, true};
   if (m >= 640 && m < 992) return {20, 0, false};
   if (m >= 512 && m < 640) return {20, 0, true};
