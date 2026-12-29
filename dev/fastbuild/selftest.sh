@@ -29,6 +29,9 @@
 #        a second architecture from NVCC_APPEND_FLAGS, an options file (-optf) whose content changes, an option for
 #        the assembler (-Xcompiler -Xassembler,--defsym=...) with CFW_PARHOST=1: passed to the plain call, nothing
 #        stored
+#      nvcc's own lines in the dry run (said by an nvcc put before the real one): its warning that the target is
+#      deprecated, in the words of CUDA 12.8 and in others, does not hand a compile on - noted in the log, printed
+#      once, the plain build's objects -, and another warning does.
 #      And a header edited while its unit is compiled: the object stored is the one of the source that was hashed.
 #      And: nothing changed (both units from the object cache); a device edit in a header only a.cu includes (a.cu
 #      compiled, b.cu copied); CFW_PARHOST=1; the front end raced against cicc as in a real build (everywhere else
@@ -285,6 +288,21 @@ echo "-DSELFTEST_UNUSED=1" > "$D/opts"
 fb; check "  the file changed to a -D, the arguments the same: by the plain nvcc call [$(units PASS)], from the object cache [$(units HIT)], objects in the cache $e before, $(entries) now" [ "$(n PASS)" = 2 -a "$(n 'HIT|MISS')" = 0 -a "$(entries)" = "$e" ]
 check "  and its objects are the plain build's" asplain
 echo "--use_fast_math" > "$D/flags"
+# (nvcc's own lines in the dry run: its warning that the target is deprecated - CUDA 12.8 has it below sm_75 - does
+#  not hand a compile on, in today's words or in others; any other warning does. Said here by an nvcc that prints
+#  the line of $D/warnline before its dry run and is the real one otherwise: cw.sh takes nvcc from CFW_PATH.)
+mkdir -p "$D/warn"; printf '#!/bin/bash\n[[ " $* " != *" --dryrun "* ]] || cat %q >&2\nexec %q "$@"\n' "$D/warnline" "$(command -v nvcc)" > "$D/warn/nvcc"; chmod +x "$D/warn/nvcc"
+printf '#!/bin/bash\nexport CFW_PATH=%q:"$CFW_PATH"\nexec bash %q\n' "$D/warn" "$D/build.sh" > "$D/build-warn.sh"
+wfb() { CFW_CACHE="$cache" CFW_LOG="$log" CFW_BUILD="$D/build-warn.sh" CFW_FE_RACE=0 bash "$here/fastbuild.sh" > "$D/fb.out" 2>&1; }
+for w in "Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release" "The 'sm_NN' architecture is deprecated, in words nvcc does not have today"; do
+  echo "nvcc warning : $w (Use -Wno-deprecated-gpu-targets to suppress warning)." > "$D/warnline"
+  wfb; check "nvcc's warning that the target is deprecated (\"${w:0:44}...\"): compiled [$(units MISS)], by the plain call [$(units PASS)], noted for [$(units NVCC-WARNING | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')], printed $(grep -c -F "$w" "$D/fb.out") time with the build's last lines" \
+    [ "$(n MISS)" = 2 -a "$(n PASS)" = 0 -a "$(units NVCC-WARNING | tr ' ' '\n' | sort -u | tr '\n' ' ')" = "a.cu b.cu " -a "$(grep -c -F "$w" "$D/fb.out")" = 1 ]
+  check "  and its objects are the plain build's" asplain
+done
+echo "nvcc warning : something else" > "$D/warnline"; e=$(entries)
+wfb; check "another warning of nvcc's: by the plain nvcc call [$(units PASS)] (\"$(grep -m 1 '^PASS' "$log" | sed -E 's/^[^(]*\(//; s/\): the plain.*//')\"), compiled or from the cache [$(units 'MISS|HIT')], objects in the cache $e before, $(entries) now" [ "$(n PASS)" = 2 -a "$(grep -c '^PASS .*nvcc warning : something else' "$log")" = 2 -a "$(n 'MISS|HIT')" = 0 -a "$(entries)" = "$e" ]
+check "  and its objects are the plain build's" asplain
 # (a header edited while its unit is compiled: s1 is what the build starts from, s2 what a watcher puts there as soon
 #  as the unit's cudafe++ has started, which is after its two preprocess runs; what is stored must be the object of
 #  what was hashed, s1's)

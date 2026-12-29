@@ -90,7 +90,10 @@
 #   (KERNELS-REFUSED: its header lists what, e.g. a function's static variable that two kernels reach, assert in
 #   two kernels, a tool that failed) or when the mode does not take it (KERNELS-OFF: a word on the cicc line that
 #   cw_backend (cw_frontend.sh) does not know - debug or line information, another toolkit's new option -, or no
-#   IR from the front end within CFW_FE_TIMEOUT). None of cf-af3's 76 units is, at sm_89 or sm_90a.
+#   IR from the front end within CFW_FE_TIMEOUT). None of cf-af3's 76 units is, at sm_89 or sm_90a. At sm_70 one
+#   is (3c4cd5bc, CUDA 12.8.1), af3.cu: refused for ldsm4tEmu (af3/src/flash.cuh's stand-in for ldmatrix below sm_75, a helper that is not
+#   inlined and has other code in two parts) - after its kernels were compiled, so that the first build of this
+#   mode takes longer there than the exact mode's.
 #   With CFW_PARHOST=1 the host compile is then the longest part, and it does not wait for the front end's stub.c:
 #   cw_stages.sh starts it at once on the stub.c of the unit's last compile and keeps it only when the front end
 #   then writes the same bytes (PARHOST-RESTART when not). That is so in both modes: in the exact mode a host
@@ -202,11 +205,16 @@
 #     empty: INCLUDES, SYSTEM_INCLUDES, LIBRARIES, CUDAFE_FLAGS, PTXAS_FLAGS, NVVM_FLAGS, OCG_FLAGS,
 #     NV_NVVM_VERSION (nvcc adds their words to its stage commands), DEPENDENCIES_OUTPUT, SUNPRO_DEPENDENCIES;
 #     when its dry run is anything but the seven stage commands of one architecture; when nvcc has a warning for
-#     the call; when the host compiler is not called as gcc (NVCC_CCBIN), or the gcc on the PATH, its as or its
+#     the call (one excepted); when the host compiler is not called as gcc (NVCC_CCBIN), or the gcc on the PATH, its as or its
 #     cc1plus is a wrapper script; when a gcc line has a debug, dependency, profile or dump option; when a stage
 #     command has a $, a backquote, a single quote or a backslash in it, or a character that nvcc prints unquoted
 #     and a shell would not read as it is (a path with & # ; * ...); and when the output is a symbolic link or
 #     not a regular file (-o /dev/null).
+#   - The one warning that does not hand a compile on: nvcc's, that the target architecture is deprecated. CUDA 12.8
+#     has it for every compile below sm_75 ("... (Use -Wno-deprecated-gpu-targets to suppress warning)."), which
+#     made a build for a V100 the plain build, unit for unit. cw.sh knows it by that switch. Such a compile is
+#     cached as any other, and it does not print the warning as the plain call does: the log has a line for it
+#     (NVCC-WARNING) and the warning is printed once, with the build's last lines.
 #   - A compile that fails in a stage is made again by the plain nvcc call, for nvcc's own messages and exit status
 #     (FALLBACK): an error costs the time of both.
 #   - What a compile that succeeds prints (warnings) comes when it ends, stdout and stderr together ON STDOUT, and
@@ -386,5 +394,10 @@ else
   echo "fastbuild: rc=$rc in $(( $(date +%s) - t0 )) s: $(n HIT) units from the object cache, $(n MISS) compiled and stored ($(n DEV-HIT) of them with the device code from the cache, $(n DEV-MISS) device code compiled and stored, $(n 'DEV-NOKEY|DEV-NOSTORE') without a device key), $(n PASS) by the plain call (not this tool's shape), $(n 'FALLBACK|PARHOST-FALLBACK|BAD|DEV-BAD') fallbacks or failures"
   # (kernel mode: the kernels of the units whose device code was compiled, and the units it was not used for)
   [ "$kern" = 0 ] || echo "fastbuild: kernel mode: $(sed -n 's/^DEV-MISS .* BY KERNEL: kernels=\([0-9]*\) from_store=\([0-9]*\) compiled=\([0-9]*\) .*/\1 \2 \3/p' "$CFW_LOG" | awk '{k+=$1; s+=$2; c+=$3; u++} END {printf "%d kernels in %d units: %d from the kernel store, %d compiled", k, u, s, c}'); $(n 'KERNELS-OFF|KERNELS-REFUSED') units compiled as a whole instead$(sed -n 's/^DEV-MISS .* BY KERNEL: .* no_build_limit=\([0-9]*\).*/\1/p' "$CFW_LOG" | awk '{k+=$1} END {if (k) printf "; %d kernels were compiled outside the limit for all units together (CFW_KJOBS: a slot file could not be locked)", k}')"
+  # (the line at the start says what was asked for: when every unit went to the plain call, this is the plain build)
+  [ "$kern" = 0 ] || [ "$(n PASS)" = 0 ] || [ "$(n 'HIT|MISS')" != 0 ] || echo "fastbuild: kernel mode: NOT USED - all $(n PASS) units were compiled by the plain nvcc call (PASS in the log says why), so its objects are the plain build's"
 fi
+# (nvcc's warning that the target is deprecated, which a compile through this tool notes and does not print (cw.sh):
+#  once for the build)
+sed -n 's/^NVCC-WARNING .* (\(nvcc warning : .*\))$/\1/p' "$CFW_LOG" | sort | uniq -c | while read -r k w; do echo "fastbuild: nvcc says for $k compiles of this build (the compiles this tool made do not print it): $w"; done
 exit $rc
