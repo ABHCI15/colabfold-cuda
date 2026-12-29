@@ -16,9 +16,11 @@
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -854,6 +856,21 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
   return true;
 }
 #endif
+template <class T>
+__global__ void gemmScaleCK(const T* src, T* dst, int m, int n, int lc, float beta) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)m * (size_t)n;
+  if (idx >= total) return;
+  const size_t off = (idx / (size_t)m) * (size_t)lc + (idx % (size_t)m);
+  if constexpr (std::is_same_v<T, float>) {
+    dst[off] = src[off] * beta;
+  } else if constexpr (std::is_same_v<T, bf>) {
+    dst[off] = __float2bfloat16(__bfloat162float(src[off]) * beta);
+  } else {
+    dst[off] = __float2half(__half2float(src[off]) * beta);
+  }
+}
+
 // cublasGemmEx's contract (column-major, alpha 1, float compute) on cuBLASLt, the algorithm TIMED: the first call of
 // each shape runs cuBLASLt's 16 best-ranked candidates on a scratch output and keeps the fastest. cuBLAS's own pick
 // for a bf16 output is often an sm_75-style s1688 kernel with one pipeline stage - 186 us against 95 for the
@@ -861,6 +878,49 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
 inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const void* A, cudaDataType tA,
                    int la, const void* B, cudaDataType tB, int lb, float beta, void* C, cudaDataType tC, int lc,
                    const void* C_in = nullptr) {
+  if (m < 0 || n < 0 || k < 0) {
+    fprintf(stderr, "gemmEx: negative dimension (%d, %d, %d)\n", m, n, k);
+    exit(1);
+  }
+  if (m == 0 || n == 0) return;
+  if (k == 0) {
+    size_t es = 0;
+    if (tC == CUDA_R_32F) es = 4;
+    else if (tC == CUDA_R_16BF || tC == CUDA_R_16F) es = 2;
+    else {
+      fprintf(stderr, "gemmEx k=0: unsupported output dtype %d\n", (int)tC);
+      exit(1);
+    }
+    const void* srcC = (C_in && beta != 0.f) ? C_in : C;
+    if (beta == 0.f) {
+      if (lc == m) {
+        GK(cudaMemsetAsync(C, 0, (size_t)m * (size_t)n * es, STREAM));
+      } else {
+        GK(cudaMemset2DAsync(C, (size_t)lc * es, 0, (size_t)m * es, (size_t)n, STREAM));
+      }
+      return;
+    }
+    if (beta == 1.f) {
+      if (srcC != C) {
+        if (lc == m) {
+          GK(cudaMemcpyAsync(C, srcC, (size_t)m * (size_t)n * es, cudaMemcpyDeviceToDevice, STREAM));
+        } else {
+          GK(cudaMemcpy2DAsync(C, (size_t)lc * es, srcC, (size_t)lc * es, (size_t)m * es, (size_t)n,
+                               cudaMemcpyDeviceToDevice, STREAM));
+        }
+      }
+      return;
+    }
+    const unsigned gr = blocks((size_t)m * (size_t)n);
+    if (tC == CUDA_R_32F) {
+      gemmScaleCK<float><<<gr, 256, 0, STREAM>>>(static_cast<const float*>(srcC), static_cast<float*>(C), m, n, lc, beta);
+    } else if (tC == CUDA_R_16BF) {
+      gemmScaleCK<bf><<<gr, 256, 0, STREAM>>>(static_cast<const bf*>(srcC), static_cast<bf*>(C), m, n, lc, beta);
+    } else {
+      gemmScaleCK<__half><<<gr, 256, 0, STREAM>>>(static_cast<const __half*>(srcC), static_cast<__half*>(C), m, n, lc, beta);
+    }
+    return;
+  }
 #if LF_GRAD_GEMM80
   static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
   const void* srcC = (C_in && beta != 0.f) ? C_in : C;
@@ -930,7 +990,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     if (!nh) { fprintf(stderr, "gemmEx: no cuBLASLt algorithm for %d x %d x %d\n", m, n, k); exit(1); }
     p.algo = h[0].algo;
     if (nh > 1 && !DETERMINISTIC && !ltStreamCapturing()) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
-      const size_t es = tC == CUDA_R_32F ? 4 : 2, bytes = ((size_t)lc * (n - 1) + m) * es + 16;
+      const size_t es = tC == CUDA_R_32F ? 4 : 2, bytes = ((size_t)lc * (size_t)(n > 0 ? n - 1 : 0) + (size_t)m) * es + 16;
       char* sc; GK(cudaMallocAsync(&sc, bytes, STREAM));
       void* tc = sc + ((uintptr_t)C % 16);
       GK(cudaMemsetAsync(sc, 0, bytes, STREAM));
@@ -980,12 +1040,39 @@ inline void mmATBf(const bf* x, const bf* dy, float* dw, int M, int K, int N, fl
   if (!dw) return;   // (a frozen parameter: no gradient)
   gemmEx(CUBLAS_OP_N, CUBLAS_OP_T, N, K, M, dy, CUDA_R_16BF, N, x, CUDA_R_16BF, K, beta, dw, CUDA_R_32F, N);
 }
+template <class Y>
+__global__ void ltBiasEpiK(Y* y, const Y* bias, int M, int N, float beta, bool relu) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)M * (size_t)N;
+  if (idx >= total) return;
+  const int c = (int)(idx % (size_t)N);
+  float v = 0.f;
+  if (bias) {
+    if constexpr (std::is_same_v<Y, bf>) { v = __bfloat162float(bias[c]); } else { v = bias[c]; }
+  }
+  if (beta != 0.f) {
+    float prev = 0.f;
+    if constexpr (std::is_same_v<Y, bf>) { prev = __bfloat162float(y[idx]); } else { prev = y[idx]; }
+    v += beta * prev;
+  }
+  if (relu && v < 0.f) v = 0.f;
+  if constexpr (std::is_same_v<Y, bf>) { y[idx] = __float2bfloat16(v); } else { y[idx] = v; }
+}
 // y[M, N] = x[M, K] W + b, (relu), on cuBLASLt with the bias - and the relu - in the GEMM's epilogue (bindcraft2's
 // lt.cuh): W [K, N], or [N, K] with trans; bf16 operands, y bf16 (then the bias must be bf16: cuBLASLt has no
 // float bias for a bf16 output) or float. Plans are cached by shape; one workspace serves every call.
 template <class Y>
 inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, bool relu, Y* y, int M, int K, int N,
                      float beta) {
+  if (M < 0 || K < 0 || N < 0) {
+    fprintf(stderr, "ltLinear: negative dimension (%d, %d, %d)\n", M, K, N);
+    exit(1);
+  }
+  if (M == 0 || N == 0) return;
+  if (K == 0) {
+    ltBiasEpiK<Y><<<blocks((size_t)M * (size_t)N), 256, 0, STREAM>>>(y, static_cast<const Y*>(bias), M, N, beta, relu);
+    return;
+  }
   // Lt's alignment preferences describe A/B/C/D only. A plan key cannot
   // stop a candidate from loading the epilogue bias with a vector load.
   // Keep its aligned copy alive through both selection and the real matmul.
@@ -1037,10 +1124,15 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
   }
 #else
   struct Plan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
-  static std::map<std::tuple<int, int, int, bool, bool, int>, Plan> plans;
+  static std::map<std::tuple<int, int, int, bool, bool, int, bool, uint32_t, uint32_t, uint32_t>, Plan> plans;
   void* ws = ltWorkspace();
   constexpr size_t WS = LT_WS;
-  const auto key = std::make_tuple(M, K, N, trans, relu, (int)sizeof(Y));
+  auto align = [](const void* p) -> uint32_t {
+    const uintptr_t u = (uintptr_t)p;
+    return (u & 15) == 0 ? 16u : (u & 7) == 0 ? 8u : (u & 3) == 0 ? 4u : 2u;
+  };
+  const uint32_t alA = align(w), alB = align(x), alC = align(y);
+  const auto key = std::make_tuple(M, K, N, trans, relu, (int)sizeof(Y), beta != 0.f, alA, alB, alC);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;
@@ -1058,11 +1150,15 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
     cublasLtMatmulPreference_t pr;
     GB(cublasLtMatmulPreferenceCreate(&pr));
     GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &WS, sizeof WS));
+    GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alA, 4));
+    GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alB, 4));
+    GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alC, 4));
+    GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alC, 4));
     cublasLtMatmulHeuristicResult_t h; int n = 0;
     GB(cublasLtMatmulAlgoGetHeuristic(LT, p.d, p.a, p.b, p.c, p.c, pr, 1, &h, &n));
+    cublasLtMatmulPreferenceDestroy(pr);
     if (!n) { fprintf(stderr, "ltLinear: no algorithm for %d x %d x %d\n", M, K, N); exit(1); }
     p.algo = h.algo;
-    cublasLtMatmulPreferenceDestroy(pr);
     it = plans.emplace(key, p).first;
   }
   Plan& p = it->second;
