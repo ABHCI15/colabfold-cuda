@@ -3982,7 +3982,70 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       named_bar_sync(bar, 128);
       if (lane == 0) mbar_arrive(zEmpty);
 
+#ifndef LF_HOPPER_NO_SERIAL_WAITS
+#define LF_HOPPER_NO_SERIAL_WAITS 1
+#endif
       int stS = 0;
+#if LF_HOPPER_NO_SERIAL_WAITS
+      // Compile-time HAS_NEXT removes the runtime wait_group 1 vs 0 merge diamond (avoids ptxas C7517 injected wait 0).
+      auto emitH = [&](float (&cur)[64], float (&nxt)[64], int h, auto hasNextTag) {
+        constexpr bool HAS_NEXT = decltype(hasNextTag)::value;
+        int swNxt = sw;
+        if constexpr (HAS_NEXT) {
+          mbar_wait(wFull + swNxt, sph);
+          wgmma_fence();
+          chain128_8_16k(nxt, fe, smem_desc(sW_u + swNxt * 32768));
+          wgmma_commit();
+          if (++sw == 3) { sw = 0; sph ^= 1; }
+          wgmma_wait1();
+        } else {
+          wgmma_wait0();
+        }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(wEmpty + swCur);
+        swCur = swNxt;
+        fence_regs(cur);
+
+        const uint32_t offS = (uint32_t)(stS * 4096);
+        if (++stS == 3) stS = 0;
+        if (h >= 3) {
+          if (elect) tma_wait_read2();
+          named_bar_sync(bar, 128);
+        }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const int base = 32 * k;
+          uint32_t pk[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const float gA0 = fmaf(tanhf_(cur[base + 4 * q + 0] * hi), ha, ha);
+            const float gA1 = fmaf(tanhf_(cur[base + 4 * q + 1] * hi), ha, ha);
+            const float gB0 = fmaf(tanhf_(cur[base + 4 * q + 2] * hi), hb, hb);
+            const float gB1 = fmaf(tanhf_(cur[base + 4 * q + 3] * hi), hb, hb);
+            const float a0 = __fmul_rn(gA0, cur[base + 4 * (q + 4) + 0]);
+            const float a1 = __fmul_rn(gA1, cur[base + 4 * (q + 4) + 1]);
+            const float b0 = __fmul_rn(gB0, cur[base + 4 * (q + 4) + 2]);
+            const float b1 = __fmul_rn(gB1, cur[base + 4 * (q + 4) + 3]);
+            pk[q] = pack_e4m3x4(a0, b0, a1, b1);
+          }
+          stsm_x4_t(stage_u + offS + (uint32_t)(k * 2048) + stL, pk[0], pk[1], pk[2], pk[3]);
+        }
+        fence_regs(cur);
+        fence_proxy_async();
+        named_bar_sync(bar, 128);
+        if (elect) { tma_store_3d(abm, sStage + cw * 12288 + offS, i0, jw, 64 * h); tma_commit(); }
+      };
+      // Unroll the 8 fixed h-slices with compile-time HAS_NEXT so every h=0..6 epilogue overlaps h+1's
+      // wgmma chain via wgmma_wait1 without a wait1/wait0 merge (C7517) or loop-carried wgmma backedge (C7514).
+      emitH(acc0, acc1, 0, std::true_type{});
+      emitH(acc1, acc0, 1, std::true_type{});
+      emitH(acc0, acc1, 2, std::true_type{});
+      emitH(acc1, acc0, 3, std::true_type{});
+      emitH(acc0, acc1, 4, std::true_type{});
+      emitH(acc1, acc0, 5, std::true_type{});
+      emitH(acc0, acc1, 6, std::true_type{});
+      emitH(acc1, acc0, 7, std::false_type{});
+#else
       auto emitH = [&](float (&cur)[64], float (&nxt)[64], int h, bool hasNext) {
         int swNxt = sw;
         if (hasNext) {
@@ -4033,6 +4096,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         emitH(acc0, acc1, h, true);
         emitH(acc1, acc0, h + 1, h < 6);
       }
+#endif
 #pragma unroll
       for (int ks = 0; ks < KS / 2; ++ks) fence_regs(fe[ks]);
     }
