@@ -44,6 +44,19 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 
 namespace tk90 {
 
+#if defined(LF_TOK90_SPLIT_VT8)
+void tu_run2x2_vt8(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
+                   float scale, const float* qBias, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+}
+#elif defined(LF_TOK90_SPLIT_E8)
+void tu_run2x2_e8(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
+                  float scale, const float* qBias, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+}
+#else
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
@@ -67,5 +80,6 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
   if (ranOut) *ranOut = TOK90_RAN;
   if (vt8RanOut) *vt8RanOut = TOK90_VT8_RAN;
 }
+#endif
 
 }  // namespace tk90
