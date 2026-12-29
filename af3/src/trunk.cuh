@@ -2214,10 +2214,14 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 #define LF_OPM90_BIAS 1
 #endif
 
+#ifndef LF_OPM_REUSE_MSA_LN
+#define LF_OPM_REUSE_MSA_LN 1
+#endif
+
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
-                      bool keep0 = false) {
+                      bool keep0 = false, bool msaLnFree = false) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -2301,7 +2305,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   half* Lt16 = nullptr; half* Rt16 = nullptr;
   constexpr float opm8Sc = 4.f;
   const float opm8ScUse = (opm8Fused && opm8_3Wg) ? (S > 4096 ? 0.25f : 0.5f) : opm8Sc;
-  T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
+  // Boltz-2 finishes the attention and transition before this projection. Reacquire
+  // the same full-sized scratch by name. Keep msaatt./opm. nested for every other
+  // allocation, in particular for the OPM-first path with a live attention input.
+  const bool reuseLn = LF_OPM_REUSE_MSA_LN && msaLnFree && fusedIn && !lnAttOut && !keep0 &&
+                       S > 1024 && Cm == 2 * O && opmin::on8(Cm, O) && M.flag("trunk.dialect.msaDoubleAddPair");
+  T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>(reuseLn ? "msaatt.ln" : "opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8Fused) {
     if constexpr (std::is_same_v<T, half>) {
@@ -3282,11 +3291,12 @@ inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int
 // (msaBlock -> msaAttention: the block's MSA transition prefix where the attention's output kernel may take it too, and whether it did)
 inline LF_TLS std::string MSA_OT_PRE;
 inline LF_TLS bool MSA_OT_DONE = false;
+// True if this call allocated the full msaatt.ln and has finished reading it.
 template <class T>
-void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
+bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
   if (sharded(t)) {
     if (!parallelTransition.empty()) { fprintf(stderr, "a sharded pair: not chai-1's MSA update\n"); lfExit(1); }
-    msaAttentionSharded<T>(t, pre); return;
+    msaAttentionSharded<T>(t, pre); return false;
   }
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int heads = (int)M.meta(pre + ".heads"), d = (int)M.meta(pre + ".dimension"), Wd = heads * d;
@@ -3400,7 +3410,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
-      return;
+      return false;
     }
   }
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * pairs) : nullptr;
@@ -3517,7 +3527,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
   }
   // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)
-  if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
+  if (shortPair(pairs, C)) { releaseScratch({ "msaatt." }); return false; }
+  return !lnGiven && !lnBlocked && !defer;
 }
 
 // Precompute opm.ln on update-first wide-MSA blocks (Cm=128/192, e.g. OpenDDE) so outerProductMean
@@ -3672,9 +3683,10 @@ void msaBlock(Trunk& t, int k, bool last) {
   }
   // Preserve the outer product's input and normalization path. In
   // update-first models the last outer product still reads the update.
+  bool msaLnFree = false;
   if (!last || updateFirst) {
     MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
-    msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    msaLnFree = msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
     MSA_OT_PRE.clear();
     if (!MSA_OT_DONE)
     transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
@@ -3704,7 +3716,7 @@ void msaBlock(Trunk& t, int k, bool last) {
         }
       }
     }
-    outerProductMean<T>(t, B + ".outerProductMean", lnUpd);
+    outerProductMean<T>(t, B + ".outerProductMean", lnUpd, nullptr, "", "", false, msaLnFree);
     stage("msa.opm");
   }
   LEVER_FLOOR -= pairRoom;
