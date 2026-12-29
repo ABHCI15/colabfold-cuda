@@ -254,11 +254,23 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       run grad/train-of3 --bundle=$1 --family=$2 --examples=$b/example.txt --steps=0 --check-perm=0 --check-conformers=0
     else echo "== the truth's permutation: no ~/venv (gemmi, RDKit) here"; fi
     # data parallel (of3dist.cuh), two ranks sharing this GPU through the file transport: their weights must stay one set
-    rdv=$(mktemp -d /dev/shm/of3-rdv-XXXX)
-    for r in 0 1; do grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 --batch=1 \
-      --world=2 --rank=$r --dp=files --rendezvous=$rdv > /dev/null 2> $rdv.r$r & done
-    wait; grep -h "checksum" $rdv.r0 $rdv.r1; grep -q "OUT OF SYNC" $rdv.r0 $rdv.r1 && fail=1; grep -q "in sync" $rdv.r0 || fail=1
-    rm -rf $rdv $rdv.r0 $rdv.r1
+    rdv=$(mktemp -d /dev/shm/of3-rdv-XXXX) || exit 1
+    for r in 0 1; do
+      grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 --batch=1 \
+        --world=2 --rank=$r --dp=files --rendezvous=$rdv > /dev/null 2> "$rdv.r$r" &
+      pids[$r]=$!
+    done
+    for r in 0 1; do
+      status=0
+      wait "${pids[$r]}" || status=$?
+      log="$rdv.r$r"
+      if [ "$status" -ne 0 ] || grep -q "OUT OF SYNC" "$log" || ! grep "^rank $r: weights checksum .* in sync$" "$log"; then
+        echo "FAILED two-rank gate at rank $r (exit $status)" >&2
+        tail -n 5 "$log" >&2
+        fail=1
+      fi
+    done
+    rm -rf "$rdv" "$rdv.r0" "$rdv.r1"
   fi
   # the same training on AlphaFold 3's own parameters (the bundle is af3.bin's, nothing derived), and on Boltz-2's:
   # its bundle is af3-any-model's converter's work, so the parameters stepped are Boltz-2's own behind it (--source,
