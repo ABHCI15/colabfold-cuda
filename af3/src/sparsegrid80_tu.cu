@@ -23,6 +23,27 @@
 #define SPARSEGRID80_DEV 0
 #endif
 
+// ---------------------------------------------------------------- the recall diagnostic
+// What the block-sparse path drops: for a sampled (row, query), the exact softmax over EVERY key,
+// against the keys the selector kept. Compiled out at 0, which is the default.
+//
+//   =1  measure a real fold
+//   =2  KITE's control instead of the real logits: QK zero, stored bias +1 on the selected keys and
+//       0 elsewhere, V = 1 on the last key block alone. At N = 1000 and 1001 that must give 128 and
+//       121 live selected keys, omitted mass 872/1128 and 880/1122, and a normalised sparse output
+//       of 1/16 and 1/121. If those do not come back exactly, nothing this prints can be trusted.
+//
+// The logit is in LOG2, as the gathered bias is: Bean reads that bias and multiplies by ln 2
+// (PairBias * 0.69314718f) to work in natural log, so the dot term here must be scaled by log2(e)
+// to match it. Adding a natural-log dot term to a log2 bias silently flattens the distribution.
+#ifndef LF_SPARSE_GRID80_RECALL
+#define LF_SPARSE_GRID80_RECALL 0
+#endif
+#if LF_SPARSE_GRID80_RECALL
+#include <atomic>
+#include <cstdio>
+#endif
+
 namespace sparsegrid80 {
 namespace {
 
@@ -3748,6 +3769,188 @@ bool ready() {
 #endif
 }
 
+#if LF_SPARSE_GRID80_RECALL
+namespace recall {
+
+constexpr int HIST = 1024;                 // omitted-mass fraction, for the percentile
+__device__ double d_acc[6];                // 0 omitted, 1 samples, 2 over 1%, 3 relErr, 4 cosine, 5 retained
+__device__ double d_head[8][2];            // per head: summed omitted, count
+__device__ double d_dir[2][2];             // per direction (the caller alternates), the same
+// Per call index, so depth can be split into thirds at report time against the observed maximum.
+// Binning as (call % 3) would be cyclic, not positional: with 404 calls a fold the three bins
+// interleave across every depth and the row says nothing.
+constexpr int CALLB = 256;
+__device__ double d_call[CALLB][2];
+__device__ unsigned long long d_hist[HIST];
+
+// One block per (head, query block); one sampled row and query each. Exact softmax over every key.
+__global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__ bias_log2,
+                         const int32_t* __restrict__ BlkIdx, int gSel, int B, int N, int stride,
+                         int nqBlk, int nkBlk, float scaleLog2, int dir, int callBin) {
+#if SPARSEGRID80_DEV
+  const int qb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+  const int b = min(B - 1, gSel * RB + (qb & (RB - 1)));
+  const int q = min(N - 1, qb * QB + ((h * 7) & (QB - 1)));
+  const int lastBlk = (N - 1) / BK;
+
+  extern __shared__ float sh[];
+  float* s_w = sh;                           // [N]      each key's weight, unnormalised
+  float* s_q = s_w + N;                      // [32]     the query vector
+  int* s_sel = (int*)(s_q + 32);             // [nkBlk]  1 where the selector kept the block
+  __shared__ float s_mx[4];
+  __shared__ float s_od[32], s_os[32];
+
+  for (int kb = tid; kb < nkBlk; kb += blockDim.x) s_sel[kb] = 0;
+  if (tid < 32) { s_od[tid] = 0.f; s_os[tid] = 0.f; }
+  if (tid < 32) s_q[tid] = __half2float(qkvg[(((size_t)b * N + q) * 16 + h) * 32 + tid]);
+  __syncthreads();
+
+#if LF_SPARSE_GRID80_RECALL == 2
+  // KITE's control names its own blocks - 0 to 14 and the last - rather than taking the selector's,
+  // so the expected counts hold whatever the selector would have chosen.
+  for (int i = tid; i < 15; i += blockDim.x) if (i < nkBlk) s_sel[i] = 1;
+  if (tid == 0) s_sel[lastBlk] = 1;
+#else
+  const int32_t* sel = BlkIdx + (((size_t)gSel * HEADS + h) * nqBlk + qb) * NK_KEEP;
+  for (int i = tid; i < NK_KEEP; i += blockDim.x) {
+    const int kb = sel[i];
+    if (kb >= 0 && kb < nkBlk) s_sel[kb] = 1;
+  }
+#endif
+  __syncthreads();
+
+  const half* bq = bias_log2 + (size_t)h * N * stride + (size_t)q * stride;
+  float mx = -1e30f;
+  for (int k = tid; k < N; k += blockDim.x) {
+#if LF_SPARSE_GRID80_RECALL == 2
+    // KITE's control: no QK at all, the bias +1 (log2) on a selected key and 0 elsewhere
+    const float l = s_sel[k / BK] ? 1.f : 0.f;
+#else
+    const half* krow = qkvg + (((size_t)b * N + k) * 16 + (4 + h)) * 32;
+    float dot = 0.f;
+#pragma unroll
+    for (int d = 0; d < 32; ++d) dot += s_q[d] * __half2float(krow[d]);
+    const float l = fmaf(dot, scaleLog2, __half2float(bq[k]));   // log2 throughout
+#endif
+    s_w[k] = l;
+    mx = fmaxf(mx, l);
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, m));
+  if ((tid & 31) == 0) s_mx[tid >> 5] = mx;
+  __syncthreads();
+  if (!tid) { float a = s_mx[0]; for (int i = 1; i < 4; ++i) a = fmaxf(a, s_mx[i]); s_mx[0] = a; }
+  __syncthreads();
+  mx = s_mx[0];
+  for (int k = tid; k < N; k += blockDim.x) s_w[k] = exp2f(s_w[k] - mx);
+  __syncthreads();
+
+  // the two outputs, a channel a thread: dense over every key, sparse over the kept blocks alone,
+  // each normalised by ITS OWN weight sum, which is what the shipped kernel does
+  if (tid < 32) {
+    float od = 0.f, os = 0.f, zd = 0.f, zs = 0.f;
+    for (int k = 0; k < N; ++k) {
+      const float w = s_w[k];
+#if LF_SPARSE_GRID80_RECALL == 2
+      const float v = (k / BK == lastBlk) ? 1.f : 0.f;           // V = 1 on the last block alone
+#else
+      const float v = __half2float(qkvg[(((size_t)b * N + k) * 16 + (8 + h)) * 32 + tid]);
+#endif
+      od += w * v; zd += w;
+      if (s_sel[k / BK]) { os += w * v; zs += w; }
+    }
+    s_od[tid] = zd > 0.f ? od / zd : 0.f;
+    s_os[tid] = zs > 0.f ? os / zs : 0.f;
+  }
+  __syncthreads();
+
+  if (!tid) {
+    double total = 0.0, got = 0.0;
+    int live = 0;
+    for (int k = 0; k < N; ++k) {
+      total += s_w[k];
+      if (s_sel[k / BK]) { got += s_w[k]; ++live; }
+    }
+    const double omitted = total > 0.0 ? (total - got) / total : 0.0;
+    double dd = 0.0, ds = 0.0, dot = 0.0;
+    for (int d = 0; d < 32; ++d) {
+      const double a = s_od[d], c = s_os[d];
+      dd += a * a; ds += c * c; dot += a * c;
+    }
+    const double rel = dd > 0.0 ? sqrt(fmax(0.0, dd + ds - 2.0 * dot) / dd) : 0.0;
+    const double cosS = (dd > 0.0 && ds > 0.0) ? dot / sqrt(dd * ds) : 1.0;
+
+    atomicAdd(&d_acc[0], omitted);
+    atomicAdd(&d_acc[1], 1.0);
+    atomicAdd(&d_acc[2], omitted > 0.01 ? 1.0 : 0.0);
+    atomicAdd(&d_acc[3], rel);
+    atomicAdd(&d_acc[4], cosS);
+    atomicAdd(&d_acc[5], 1.0 - omitted);
+    int bin = (int)(omitted * (HIST - 1) + 0.5);
+    bin = bin < 0 ? 0 : (bin >= HIST ? HIST - 1 : bin);
+    atomicAdd(&d_hist[bin], 1ull);
+    if (h < 8) { atomicAdd(&d_head[h][0], omitted); atomicAdd(&d_head[h][1], 1.0); }
+    atomicAdd(&d_dir[dir & 1][0], omitted); atomicAdd(&d_dir[dir & 1][1], 1.0);
+    atomicAdd(&d_call[callBin][0], omitted); atomicAdd(&d_call[callBin][1], 1.0);
+#if LF_SPARSE_GRID80_RECALL == 2
+    if (qb == 0 && h == 0)
+      printf("control: N=%d  live selected keys %d  omitted mass %.0f/%.0f  sparse output 1/%.0f\n",
+             N, live, total - got, total, s_os[0] > 0.f ? 1.0 / s_os[0] : 0.0);
+#else
+    (void)live;
+#endif
+  }
+#else
+  (void)qkvg; (void)bias_log2; (void)BlkIdx; (void)gSel; (void)B; (void)N; (void)stride;
+  (void)nqBlk; (void)nkBlk; (void)scaleLog2; (void)dir; (void)callBin;
+#endif
+}
+
+inline void report() {
+  static std::atomic<bool> done{false};
+  bool e = false;
+  if (!done.compare_exchange_strong(e, true)) return;
+  double a[6] = {0, 0, 0, 0, 0, 0}, hd[8][2] = {}, dr[2][2] = {}, cb[CALLB][2] = {};
+  unsigned long long hist[HIST] = {0};
+  if (cudaMemcpyFromSymbol(a, d_acc, sizeof(a)) != cudaSuccess) return;
+  if (a[1] <= 0) return;
+  cudaMemcpyFromSymbol(hd, d_head, sizeof(hd));
+  cudaMemcpyFromSymbol(dr, d_dir, sizeof(dr));
+  cudaMemcpyFromSymbol(cb, d_call, sizeof(cb));
+  cudaMemcpyFromSymbol(hist, d_hist, sizeof(hist));
+  const double n = a[1];
+  unsigned long long seen = 0, want = (unsigned long long)(0.99 * n);
+  double p99 = 1.0;
+  for (int i = 0; i < HIST; ++i) { seen += hist[i]; if (seen >= want) { p99 = (double)i / (HIST - 1); break; } }
+  fprintf(stderr,
+          "sparse-grid omitted mass: %.0f samples | mean %.4f | p99 %.4f | %.1f%% of rows over 1%%\n",
+          n, a[0] / n, p99, 100.0 * a[2] / n);
+  fprintf(stderr, "sparse-grid output: mean relative change %.4f | cosine %.6f | retained %.4f\n",
+          a[3] / n, a[4] / n, a[5] / n);
+  fprintf(stderr, "  by head:  ");
+  for (int i = 0; i < 8; ++i) if (hd[i][1] > 0) fprintf(stderr, "h%d %.4f  ", i, hd[i][0] / hd[i][1]);
+  fprintf(stderr, "\n  by direction:  ");
+  for (int i = 0; i < 2; ++i) if (dr[i][1] > 0) fprintf(stderr, "d%d %.4f  ", i, dr[i][0] / dr[i][1]);
+  int last = -1;
+  for (int i = 0; i < CALLB; ++i) if (cb[i][1] > 0) last = i;
+  fprintf(stderr, "\n  by depth, thirds of %d blocks (early/mid/late):  ", last + 1);
+  for (int t = 0; t < 3; ++t) {
+    double o = 0, c = 0;
+    for (int i = t * (last + 1) / 3; i < (t + 1) * (last + 1) / 3; ++i) { o += cb[i][0]; c += cb[i][1]; }
+    if (c > 0) fprintf(stderr, "%.4f  ", o / c);
+  }
+  fprintf(stderr, "\n");
+}
+
+inline void arm() {
+  static std::atomic<bool> once{false};
+  bool e = false;
+  if (once.compare_exchange_strong(e, true)) std::atexit(report);
+}
+
+}  // namespace recall
+#endif
+
 void launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream) {
   (void)pvOvf;
@@ -3807,6 +4010,23 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
   evolved_topk_gather_bias_k<BK><<<dim3((unsigned)nqBlk, (unsigned)(G * HEADS)), 128, 0, stream>>>(
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, bias, BlkIdx, biasSelBuf,
       n, stride, nqBlk, nkBlk, scale);
+
+#if LF_SPARSE_GRID80_RECALL
+  {
+    // measurement only, one row group a call, so it stays off the critical path. The caller runs
+    // the two triangle directions as consecutive calls, so their parity stands in for direction,
+    // and the call's own index for depth through the fold.
+    static std::atomic<unsigned> calls{0};
+    const unsigned c = calls.fetch_add(1u);
+    const int gSel = (int)(c % (unsigned)G);
+    const int callBin = (int)((c / 2u) < (unsigned)recall::CALLB ? (c / 2u) : (unsigned)(recall::CALLB - 1));
+    const size_t shm = ((size_t)n + 32) * sizeof(float) + (size_t)nkBlk * sizeof(int);
+    recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
+        qkvg, bias, BlkIdx, gSel, B, n, stride, nqBlk, nkBlk,
+        scale * 1.4426950408889634f, (int)(c & 1u), callBin);
+    recall::arm();
+  }
+#endif
 
   const dim3 beanGrid((unsigned)((n + 31) / 32), (unsigned)(HEADS * B), 1u);
 #if LF_SPARSE_GRID80_FIXED && LF_SPARSE_GRID80_K == 128
