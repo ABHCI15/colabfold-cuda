@@ -72,10 +72,15 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int tag, 
   return &(cache[key] = e);
 }
 
-// 0-ULP bit-exact fused 3-way SwiGLU FFW for Boltz-2:
-//   tn[M, C] -> quantF16 -> mx8UpSwiglu3K -> mx8df2::launchGemm(Down) -> proj[M, C].
-inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
-                         const std::string& w1Name, const std::string& w2Name) {
+struct Ffw3Plan {
+  const WEntry *we1 = nullptr, *we2 = nullptr;
+  uint8_t* x8 = nullptr;
+  uint32_t* sfX = nullptr;
+  unsigned* ovf = nullptr;
+};
+
+inline bool planFfw3(Ffw3Plan& p, const half* tn, const half* proj, size_t rows, int C, int I,
+                     const std::string& w1Name, const std::string& w2Name) {
   const int upCols = 3 * I;
   if (!active() || (DT_FORK && STREAM == sideStream().s) || rows < 64 ||
       C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
@@ -83,23 +88,39 @@ inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
       rows > (size_t)INT_MAX / (size_t)upCols ||
       lenW(w1Name) != (size_t)C * (size_t)upCols || lenW(w2Name) != (size_t)I * (size_t)C)
     return false;
-  unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
+  if (!ensureReady(p.ovf)) return false;
   const half* w1Ptr = Wh(w1Name);
   const half* w2Ptr = Wh(w2Name);
-  const WEntry* we1 = packedWeight(w1Ptr, C, upCols, 1, ovf);
-  const WEntry* we2 = we1 ? packedWeight(w2Ptr, I, C, 0, ovf) : nullptr;     // (both or neither: a lone copy would only take room)
-  if (!we1 || !we2) return false;
+  p.we1 = packedWeight(w1Ptr, C, upCols, 1, p.ovf);
+  p.we2 = p.we1 ? packedWeight(w2Ptr, I, C, 0, p.ovf) : nullptr;     // (both or neither: a lone copy would only take room)
+  if (!p.we1 || !p.we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
-  uint8_t* x8 = scratch<uint8_t>("dt.mx8x3", (size_t)M * (size_t)C);
-  uint32_t* sfX = scratch<uint32_t>("dt.mx8sfx3", (size_t)(C >> 7) * (size_t)Mp);
+  p.x8 = scratch<uint8_t>("dt.mx8x3", (size_t)M * (size_t)C);
+  p.sfX = scratch<uint32_t>("dt.mx8sfx3", (size_t)(C >> 7) * (size_t)Mp);
+  return true;
+}
+
+// 0-ULP bit-exact fused 3-way SwiGLU FFW for Boltz-2:
+//   tn[M, C] -> (adamx2_12 or quantF16) -> mx8UpSwiglu3K -> mx8df2::launchGemm(Down) -> proj[M, C].
+inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
+                         const std::string& w1Name, const std::string& w2Name, bool quantized = false) {
+  Ffw3Plan p;
+  if (!planFfw3(p, tn, proj, rows, C, I, w1Name, w2Name)) {
+    if (quantized) lfFailJob("the denoiser's 3-way transition did not take its 8-bit input (mx8glu3_12)");
+    return false;
+  }
+  const int M = (int)rows;
+  const int Mp = (M + 127) & ~127;
   uint8_t* g8 = scratch<uint8_t>("dt.mx8g3", (size_t)M * (size_t)I);
   uint32_t* sfG = scratch<uint32_t>("dt.mx8sfg3", (size_t)(I >> 7) * (size_t)Mp);
   fl90::PV_HACC_USED = true;
-  mx8df2::quantF16(tn, x8, sfX, M, Mp, C, ovf, STREAM);
-  if (!launchUpSwiglu3(x8, sfX, we1->w8, we1->sf, g8, sfG, M, I, C, Mp, we1->Np, ovf, STREAM)) return false;
-  return mx8df2::launchGemm(g8, sfG, we2->w8, we2->sf, proj, M, C, I, Mp, we2->Np, C, 1.f, ovf, STREAM);
+  if (!quantized) mx8df2::quantF16(tn, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
+  const bool ok =
+      launchUpSwiglu3(p.x8, p.sfX, p.we1->w8, p.we1->sf, g8, sfG, M, I, C, Mp, p.we1->Np, p.ovf, STREAM) &&
+      mx8df2::launchGemm(g8, sfG, p.we2->w8, p.we2->sf, proj, M, C, I, Mp, p.we2->Np, C, 1.f, p.ovf, STREAM);
+  if (!ok && quantized) lfFailJob("the denoiser's 3-way transition could not start on its 8-bit input (mx8glu3_12)");
+  return ok;
 }
 
 }  // namespace mx8glu3_12

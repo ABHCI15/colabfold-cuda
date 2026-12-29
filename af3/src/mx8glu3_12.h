@@ -10,6 +10,9 @@
 #ifndef LF_MX8_GLU3_TILES_SM12
 #define LF_MX8_GLU3_TILES_SM12 1   // 1: 2-CTA BM=96/128 ST=2 wave-reducing tiles on sms >= 170 (0: stock BM=64 ST=3)
 #endif
+#ifndef LF_ADA_MX2_GLU3_SM12
+#define LF_ADA_MX2_GLU3_SM12 1     // 1: fuse gatedAddAdaLn -> MXFP8 quant via adamx2_12 for Boltz-2 3-way FFN (0: separate quantF16)
+#endif
 #if LF_MX8_GLU3_SM12
 #include <cstdint>
 #include <cuda_fp16.h>

@@ -6591,7 +6591,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const float downScale = down8Scale();
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
     bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
-    [[maybe_unused]] bool tnMx2 = false;
+    [[maybe_unused]] bool tnMx2 = false, tnMx3 = false;
     if constexpr (std::is_same_v<T, half>) {
       const bool on = fp8Denoiser();
       const bool dOn = fp8Denoiser();
@@ -6662,12 +6662,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       if (wUpI8 && (!useAct16 || LF_ACTBF_SM8X)) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false; }
       if (useAct16) { ADALN_ACT_BF = actBf; ADALN_ACT_F16 = actF16; }
+      [[maybe_unused]] bool planMx3 = false;
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         mx8df2::FfwPlan p2;
         if (!useAct16 && !blk16 && !tok && !shardedQ && !up && !wUpI8 && C == 768 && grows &&
             mx8df2::planFfw(p2, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2"))
           adamx2_12::ADALN_MX2 = {p2.x8, p2.sfX, p2.ovf, false, false};
+      }
+#endif
+#if LF_ADA_MX2_SM12 && LF_ADA_MX2_GLU3_SM12 && LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        mx8glu3_12::Ffw3Plan p3;
+        if (!adamx2_12::ADALN_MX2.q8 && !useAct16 && !blk16 && !tok && !shardedQ && up && !wUpI8 && C == 768 && grows &&
+            mx8glu3_12::planFfw3(p3, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+          adamx2_12::ADALN_MX2 = {p3.x8, p3.sfX, p3.ovf, false, false};
+          planMx3 = true;
+        }
       }
 #endif
 #if LF_ADA_MX12_ON && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -6685,8 +6696,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tnI8Ready = ADALN_I8_DONE;
       ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
       tnMx = ADALN_MX.done; ADALN_MX = {};
+#if LF_ADA_MX2_SM12 && LF_ADA_MX2_GLU3_SM12 && LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if (planMx3) { tnMx3 = adamx2_12::ADALN_MX2.done; adamx2_12::ADALN_MX2 = {}; }
+#endif
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-      tnMx2 = adamx2_12::ADALN_MX2.done; adamx2_12::ADALN_MX2 = {};
+      if (!planMx3) { tnMx2 = adamx2_12::ADALN_MX2.done; adamx2_12::ADALN_MX2 = {}; }
 #endif
       ADALN_ACT_BF = nullptr; ADALN_ACT_F16 = false;
     }
@@ -6726,9 +6740,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && up && !noResidual &&
-            mx8glu3_12::runFusedFfw3(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+            mx8glu3_12::runFusedFfw3(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx3)) {
           upSwF16Done = sp24Done = true;
         }
+#if LF_ADA_MX2_SM12 && LF_ADA_MX2_GLU3_SM12
+        if (tnMx3 && !upSwF16Done) lfFailJob("the denoiser's 3-way transition did not take its 8-bit input (mx8glu3_12)");
+#endif
       }
 #endif
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
