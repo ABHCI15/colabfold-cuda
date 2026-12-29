@@ -16,6 +16,7 @@
 // are the example's perms (RDKit's symmetry classes - RF3's are networkx's graph automorphisms, the same here).
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -291,10 +292,27 @@ inline int effectiveConcurrency() noexcept {
   CPU_ZERO(&cs);
   if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
     const int aff = CPU_COUNT(&cs);
-    if (aff > 0) return std::min(hw, aff);
+    return aff > 0 ? std::min(hw, aff) : 1;
+  }
+#if defined(CPU_ALLOC) && defined(CPU_COUNT_S)
+  // A large kernel CPU mask can overflow cpu_set_t even for a one-CPU job.
+  int err = errno;
+  for (int n = 2 * CPU_SETSIZE; err == EINVAL && n <= (1 << 20); n *= 2) {
+    const size_t bytes = CPU_ALLOC_SIZE(n);
+    cpu_set_t* set = CPU_ALLOC(n);
+    if (!set) break;
+    CPU_ZERO_S(bytes, set);
+    const int rc = sched_getaffinity(0, bytes, set);
+    err = errno;
+    const int aff = rc == 0 ? CPU_COUNT_S(bytes, set) : 0;
+    CPU_FREE(set);
+    if (rc == 0) return aff > 0 ? std::min(hw, aff) : 1;
   }
 #endif
+  return 1;
+#else
   return hw;
+#endif
 }
 
 // Reusable spin-first worker team capped to effective CPU affinity to avoid OS scheduler preemption stalls.
@@ -1609,15 +1627,18 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     R = wr;
   };
   rebuildResolvedSoA();
-
-  size_t totalWorkEst = 0;
-  for (const auto& g : gs) {
-    if (!g.empty() && !g[0].empty()) totalWorkEst += g[0].size() * A;
-  }
-  const int teamThreads = (totalWorkEst >= 32768 && gs.size() >= 2) ? of3::LOSS_THREADS : 1;
-  detail::ResidueWorkerTeam team(teamThreads);
-
   constexpr size_t MAX_BATCH = 64;
+  size_t totalWorkEst = 0, candidates = 0;
+  for (const auto& g : gs) {
+    if (g.size() < 2 || g[0].empty()) continue;
+    totalWorkEst += g[0].size() * A;
+    ++candidates;
+  }
+  // Inactive workers also participate in every generation barrier.
+  const int teamThreads = totalWorkEst >= 32768
+      ? std::min(of3::LOSS_THREADS, (int)std::min(candidates, MAX_BATCH)) : 1;
+  detail::ResidueWorkerTeam team(std::max(1, teamThreads));
+
   struct SwapCycle2 {
     double p0[3], p1[3], t0[3], t1[3];
   };
