@@ -491,7 +491,7 @@ template <class K> static bool checkKernel(K k, int cc, size_t dynSmem) {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   const bool cudaOk = (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208;
-  const bool archOk = cudaOk && (cc == 89 ? a.ptxVersion == 89 : ((cc == 120 || cc == 121) && a.ptxVersion >= 120));
+  const bool archOk = cudaOk && a.numRegs > 4 && (cc == 89 ? (a.binaryVersion == 89 && a.ptxVersion >= 89) : ((cc == 120 || cc == 121) && a.ptxVersion >= 120));
   if (!archOk) return false;
   if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dynSmem) != cudaSuccess) {
     (void)cudaGetLastError();

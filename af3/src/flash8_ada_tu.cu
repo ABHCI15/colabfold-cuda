@@ -981,7 +981,7 @@ bool readyFp32() {
   const auto one = [](auto k) {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if (a.ptxVersion == 89 &&
+    if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_FP32) == cudaSuccess)
       return true;
     (void)cudaGetLastError();
@@ -999,7 +999,7 @@ bool readyH16() {
   const auto one = [](auto k) {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if (a.ptxVersion == 89 &&
+    if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_H16) == cudaSuccess)
       return true;
     (void)cudaGetLastError();

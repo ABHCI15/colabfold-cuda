@@ -445,7 +445,7 @@ bool ready(int cc) {
   const auto one = [cc](auto k) {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    const bool okArch = cc == 89 ? (LF_GRIDIN8H_SM89 && ((__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208) && a.ptxVersion == 89) : (LF_GRIDIN8H_SM12 && a.ptxVersion >= 120);
+    const bool okArch = (cc == 89 ? (LF_GRIDIN8H_SM89 && ((__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208) && a.binaryVersion == 89 && a.ptxVersion >= 89) : (LF_GRIDIN8H_SM12 && a.ptxVersion >= 120)) && a.numRegs > 4;
     if (okArch &&
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess) return true;
     (void)cudaGetLastError();

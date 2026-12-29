@@ -856,8 +856,8 @@ inline bool ensureGridAttr() {
 #endif
     const bool sm89 = (ccOf() == 89);
     auto ptxOk = [sm89](cudaError_t e, const cudaFuncAttributes& a) {
-      return e == cudaSuccess && (sm89 ? (LF_GRIDIN16_80_SM89 && a.ptxVersion == 89)
-                                       : (LF_GRIDIN16_80 && a.ptxVersion >= 80 && a.ptxVersion < 89));
+      return e == cudaSuccess && a.numRegs > 4 && (sm89 ? (LF_GRIDIN16_80_SM89 && a.binaryVersion == 89 && a.ptxVersion >= 89)
+                                                        : (LF_GRIDIN16_80 && a.binaryVersion >= 80 && a.binaryVersion < 89 && a.ptxVersion >= 80));
     };
     const bool ok = ptxOk(e0, a0) && ptxOk(e1, a1) && ptxOk(e2, b0) && ptxOk(e3, b1);
     if (!ok) {

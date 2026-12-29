@@ -77,7 +77,7 @@ cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, co
 bool triOutG8Compiled() {
 #if LF_TRIOUT_G8
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion == 89)) &&
+  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))) && a.numRegs > 4 &&
          cudaFuncSetAttribute(triOutG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triOutG8Smem()) == cudaSuccess;
 #else
   return false;
@@ -94,7 +94,7 @@ void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float
 bool toutTinG8Compiled() {
 #if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, toutTinG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion == 89)) &&
+  return cudaFuncGetAttributes(&a, toutTinG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))) && a.numRegs > 4 &&
          cudaFuncSetAttribute(toutTinG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutTinG8Smem()) == cudaSuccess;
 #else
   return false;
@@ -123,14 +123,14 @@ bool toutGinP16Compiled(bool h16) {
 #if LF_TRIOUT_G8 && LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89
   cudaFuncAttributes a{};
   if (h16) {
-#if LF_GRID_QG_PACK && (!LF_PTRANS8H_SM12 || (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208))
+#if !LF_PTRANS8H_SM12 || (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208)
     return false;
 #else
-    return cudaFuncGetAttributes(&a, toutGinP16K<true>) == cudaSuccess && a.ptxVersion == 89 &&
+    return cudaFuncGetAttributes(&a, toutGinP16K<true>) == cudaSuccess && a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
            cudaFuncSetAttribute(toutGinP16K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;
 #endif
   }
-  return cudaFuncGetAttributes(&a, toutGinP16K<false>) == cudaSuccess && a.ptxVersion == 89 &&
+  return cudaFuncGetAttributes(&a, toutGinP16K<false>) == cudaSuccess && a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
          cudaFuncSetAttribute(toutGinP16K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)toutGinP16Smem()) == cudaSuccess;
 #else
   (void)h16;
@@ -224,7 +224,7 @@ bool transition8hReady() {
   static_assert(f8a::XN_SCALE_H == f8k::XN_SCALE_H, "XN_SCALE_H mismatch between host and device");
   static thread_local const bool ready = [] {
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && ((a.ptxVersion == 89 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208) || a.ptxVersion >= 120);
+    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && (((a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208) || a.ptxVersion >= 120) && a.numRegs > 4;
   }();
   return ready;
 #else

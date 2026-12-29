@@ -111,7 +111,7 @@ inline bool eligible(int S, int T, int C, int Hh, int Bi) {
   if (cc != 80 && cc != 86 && cc != 89 && cc != 100 && cc != 120) return false;
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, project) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (a.binaryVersion != cc || a.ptxVersion != cc) return false;
+  if (a.binaryVersion != cc || a.ptxVersion < cc || a.numRegs <= 4) return false;
   verified = device;
   return true;
 }

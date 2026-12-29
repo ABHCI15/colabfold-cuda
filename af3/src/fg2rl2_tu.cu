@@ -740,7 +740,7 @@ static size_t launchSmemNow() {
 bool ready(int cc) {
   cudaFuncAttributes a{}, b{}, c{};
   const auto okArch = [&](const cudaFuncAttributes& x) {
-    return cc == 89 ? (LF_FG2R_L2_SM89 && x.ptxVersion == 89) : (LF_FG2R_L2_SM12 && x.ptxVersion >= 120);
+    return (cc == 89 ? (LF_FG2R_L2_SM89 && x.binaryVersion == 89 && x.ptxVersion >= 89) : (LF_FG2R_L2_SM12 && x.ptxVersion >= 120)) && x.numRegs > 4;
   };
   if (cudaFuncGetAttributes(&a, flashGrid2RL2Sm12K<half, false>) != cudaSuccess || !okArch(a) ||
       cudaFuncGetAttributes(&b, flashGrid2RL2Sm12K<half, true>) != cudaSuccess || !okArch(b) ||
