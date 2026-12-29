@@ -1080,6 +1080,12 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
+  // (DANIAL: at 1,345 to 1,408 tokens the paired form is faster head by head than row by row: OpenBind-0 -1.1%, Boltz-2 -0.9% of the
+  // trunk at 1,400, same bytes; level or slower at 600 to 1,200, in the unpaired and the 8-bit form, and without --approx)
+#ifndef LF_FL16_HEADMAJOR_22
+#define LF_FL16_HEADMAJOR_22 1
+#endif
+  if (LF_FL16_HEADMAJOR_22 && usePair8 && qt1 == 22 && p.heads == 4 && p.approx) useRh = false;
   auto go = [&](auto rhTag, auto apTag, auto trimTag, auto spTag, auto btTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
