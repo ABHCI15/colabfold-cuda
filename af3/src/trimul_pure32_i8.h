@@ -1,0 +1,32 @@
+// trimul_pure32_i8.h - CuBeans-evolved Pure-INT32 Single-Scale Row-Mean-Centered
+// Strided-RHad256/128 Triangle Contraction (LF_TRI_PURE32_I8=0, default OFF, sm_80/86/89).
+//
+// Formal Bean spec: af3/src/bean/trimul_pure32_i8.bean
+// Standalone TU:    af3/src/trimul_pure32_i8_tu.cu
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+
+#ifndef LF_TRI_PURE32_I8
+#define LF_TRI_PURE32_I8 0
+#endif
+
+#ifndef LF_TRI_PURE32_MIN_NP
+#define LF_TRI_PURE32_MIN_NP 512
+#endif
+
+namespace trimul_pure32_i8 {
+
+inline constexpr const char* workKey = "tripure32.ws";
+inline bool modelOn = false;
+
+bool eligible(int cc, int np, size_t cs, int C);
+bool ready();
+size_t scratchBytes(int np, int C);
+void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+         const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+         unsigned char* workBuf);
+
+}  // namespace trimul_pure32_i8

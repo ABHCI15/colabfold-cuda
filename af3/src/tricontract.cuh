@@ -8,6 +8,7 @@
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
+#include "trimul_pure32_i8.h"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -810,6 +811,36 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   const bool bf16ab = (abd == CUDA_R_16BF);
   const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
   __nv_bfloat16* p16 = (__nv_bfloat16*)p;
+#if LF_TRI_PURE32_I8 && defined(LF_AF3_MAIN_TU)
+  if (bf16ab && (cd == CUDA_R_16BF) && lfmath::allowApprox() && int8Asked() &&
+      trimul_pure32_i8::modelOn && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      trimul_pure32_i8::eligible(ccOf(), np, cs, C)) {
+    static LF_TLS int p32Ready = -1;
+    static LF_TLS int p32Dev = -1;
+    int curDev = 0;
+    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
+    if (curDev != p32Dev) { p32Dev = curDev; p32Ready = -1; }
+    if (p32Ready < 0 && !capturingNow() && curDev >= 0) {
+      p32Ready = trimul_pure32_i8::ready() ? 1 : 0;
+    }
+    if (p32Ready > 0) {
+      const size_t p32Bytes = trimul_pure32_i8::scratchBytes(np, C);
+      const std::string p32Key = SCRATCH_NS ? (std::string(SCRATCH_NS) + trimul_pure32_i8::workKey)
+                                            : heldAs(trimul_pure32_i8::workKey);
+      const auto itWork = SCRATCH.find(p32Key);
+      const bool workOk = capturingNow()
+          ? (itWork != SCRATCH.end() && itWork->second.first != nullptr && itWork->second.second >= p32Bytes)
+          : leverForScratch(trimul_pure32_i8::workKey, { {trimul_pure32_i8::workKey, p32Bytes} });
+      if (workOk) {
+        unsigned char* p32Buf = scratch<unsigned char>(trimul_pure32_i8::workKey, p32Bytes, false);
+        if (p32Buf) {
+          trimul_pure32_i8::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, p32Buf);
+          return;
+        }
+      }
+    }
+  }
+#endif
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
   if (bf16ab && lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
     static LF_TLS int mxReady = -1;

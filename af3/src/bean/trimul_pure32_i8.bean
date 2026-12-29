@@ -1,0 +1,50 @@
+// trimul_pure32_i8.bean - Formal CuBeans Algorithmic Specification for
+// Pure-INT32 Single-Scale Row-Mean-Centered Strided-RHad Triangle Contraction
+// (LF_TRI_PURE32_I8, sm_80/86/89).
+//
+// Discovered by 6,000-evaluation unshackled MAP-Elites CuBeans evolution on real OpenBind-0
+// [128, 1008, 1008] BF16 TriMul activations (trained on r0, validated on 6 full unseen r2/r3 dumps):
+//   1. Exact per-(c, row) mean centering along contraction axis k (0..N-1):
+//        muA[c, i] = (1 / N) * sum_{k=0..N-1} A[c, i, k]
+//        muB[c, j] = (1 / N) * sum_{k=0..N-1} B[c, j, k]
+//        Ac[c, i, k] = A[c, i, k] - muA[c, i]   (zero-padded for k >= N)
+//        Bc[c, j, k] = B[c, j, k] - muB[c, j]   (zero-padded for k >= N)
+//      Because sum_k Ac == 0 and sum_k Bc == 0, both rank-1 cross terms vanish identically:
+//        sum_k A[c, i, k] * B[c, j, k] = sum_k Ac[c, i, k] * Bc[c, j, k] + N * muA[c, i] * muB[c, j]
+//   2. Zero-FLOP Full-Protein Strided Permutation P_S + Orthogonal Rademacher-Had256/128 Q (Q Q^T = I):
+//      Disperses contiguous diagonal contact spikes across all orthogonal blocks before single-scale INT8,
+//      cutting post-LayerNorm error 2.5x vs contiguous RHad64 without any inner-loop BK=128 FP32 rescaling:
+//        A8[c, i, :], sA[c, i] = quant_i8_per_row( (Ac[c, i, :] * P_S) * Q )
+//        B8[c, j, :], sB[c, j] = quant_i8_per_row( (Bc[c, j, :] * P_S) * Q )
+//   3. Pure INT8 Tensor Core GEMM (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32, 0 inner-loop FP32 rescale,
+//      64 int32 acc regs -> 2 CTAs/SM on sm_86) + single-FMA exact rank-1 epilogue:
+//        Y[c, i, j] = bf16( alpha * ( (sum_k int32(A8[c, i, k]) * int32(B8[c, j, k])) * (sA[c, i] * sB[c, j])
+//                                     + N * muA[c, i] * muB[c, j] ) )
+//
+// Production CUDA implementation: af3/src/trimul_pure32_i8.h + af3/src/trimul_pure32_i8_tu.cu
+// behind opt-in LF_TRI_PURE32_I8=0 (default OFF, --approx + --fp8 gated, 100% full-compute).
+
+bean trimul_pure32_i8(
+    A8:    i8[C, M, K],
+    B8:    i8[C, N, K],
+    sA:    f32[C, M],
+    sB:    f32[C, N],
+    muA:   f32[C, M],
+    muB:   f32[C, N],
+    alpha: f32,
+    fN:    f32
+) -> (
+    Yout:  bf16[C, M, N]
+) {
+  par c in 0..C {
+    par m in 0..M {
+      par n in 0..N {
+        let acc = tile_fold k in 0..K using Sum {
+          f32(A8[c, m, k]) * f32(B8[c, n, k])
+        }
+        let val = acc * (sA[c, m] * sB[c, n]) + fN * (muA[c, m] * muB[c, n])
+        Yout[c, m, n] := bf16(alpha * val)
+      }
+    }
+  }
+}
