@@ -3,7 +3,10 @@
 #endif
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
+// Only the device helpers and layout constants are needed in this unit.
+#define LF_SEER_KERNEL_TU 1
 #include "seer_meta.cuh"
+#undef LF_SEER_KERNEL_TU
 
 // Experimental dense LAST=64 schedule. Bit 0 selects 9 items per group,
 // bit 1 selects 15. Leave the existing 11-item schedule unchanged.
@@ -725,7 +728,9 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     for (int r = r0; r < rEnd; ++r) {
       const size_t rOffH = (size_t)r * rowStrideH;
       const size_t rOffB = (size_t)r * rowStrideB;
-      for (int j = jStart; j < jEnd; j += JSTRIDE) {
+      // Scan every input for nonfinite values. Only the original stride
+      // contributes to the means, in the same order.
+      for (int j = jStart; j < jEnd; ++j) {
         const float kv = __half2float(qkvg[rOffH + (size_t)j * jStrideH + W + (size_t)h * 32u + (size_t)lane]);
         float qv;
         if constexpr (QBYTES) {
@@ -734,6 +739,7 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
           qv = __half2float(qkvg[rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)lane]);
         }
         if (!isfinite(qv) || !isfinite(kv)) { badInput = true; }
+        if ((j - jStart) % JSTRIDE != 0) continue;
         sq += qv; sk += kv; ++cnt;
       }
     }
@@ -856,7 +862,8 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     for (int r = r0; r < rEnd; ++r) {
       const size_t rOffH = (size_t)r * rowStrideH;
       const size_t rOffB = (size_t)r * rowStrideB;
-      for (int j = jStart; j < jEnd; j += JSTRIDE) {
+      // Unselected K tiles still need to trigger the dense fallback.
+      for (int j = jStart; j < jEnd; ++j) {
         float q0v, q1v, k0v, k1v;
         if constexpr (F8) {
           const size_t bOff = rOffB + (size_t)j * jStrideB + (size_t)h * 64u + (size_t)lane;
@@ -872,6 +879,7 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
           k1v = __half2float(qkvg[hOff + W + 32u]);
         }
         if (!isfinite(q0v) || !isfinite(q1v) || !isfinite(k0v) || !isfinite(k1v)) { badInput = true; }
+        if ((j - jStart) % JSTRIDE != 0) continue;
         sq0 += q0v; sq1 += q1v; sk0 += k0v; sk1 += k1v; ++cnt;
       }
     }

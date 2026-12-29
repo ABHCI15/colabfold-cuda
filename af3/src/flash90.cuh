@@ -101,11 +101,13 @@ inline void releaseSeer16() {
   if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
 #if LF_FL16_SEER_WIDE != 0
   auto& mw = seer::metaDev16Wide();
-  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; mw = {}; }
+  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; }
+  mw = {};
 #endif
 #if LF_FL64_SEER != 0
   auto& md = seer::metaDevD64();
-  if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; md = {}; }
+  if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; }
+  md = {};
 #endif
 }
 #if LF_FL16_SEER_WIDE != 0
@@ -2822,6 +2824,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
           if (haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+              rowS == (size_t)n * 4 * W &&
               seer::launchD64MeanSelector(qkvg + at * rowS, bias, n, (int)r, GATE_OUT.row0 + (int)at,
                                           stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM)) {
             q.spBuf = seer::metaDevD64().spBuf64;

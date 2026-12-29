@@ -1658,8 +1658,8 @@ static int foldMain(int argc, char** argv) {
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C > 128 &&
         t.n >= LF_FL16_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        fl90::prepareSeer16Wide(t.n);
+        fl90::gated4x4VScale(t.n, t.C / 32, 32) != 1.f &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seer16WideJob = false;
 #endif
@@ -1668,8 +1668,8 @@ static int foldMain(int argc, char** argv) {
         hopperKernels() && flSpLimit > 0 && t.C == 256 &&
         t.n >= LF_FL64_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        fl90::prepareSeerD64(t.n);
+        LF_FL64_2X2 && LF_FLASH64_PVHACC && gemm16Sms() >= 114 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seerD64Job = false;
 #endif
@@ -1690,6 +1690,20 @@ static int foldMain(int argc, char** argv) {
         seer::FL16_CHAIN_FLOOR_MASK = 0;
       }
     } seerGuard{seerMeanJob, trunkGraph};
+#if LF_FL16_SEER_WIDE
+    if (seer16WideJob) {
+      auto& mw = seer::metaDev16Wide();
+      mw.pendingN = t.n;
+      mw.prepare = fl90::prepareSeer16Wide;
+    }
+#endif
+#if LF_FL64_SEER
+    if (seerD64Job) {
+      auto& md = seer::metaDevD64();
+      md.pendingN = t.n;
+      md.prepare = fl90::prepareSeerD64;
+    }
+#endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
@@ -1708,7 +1722,6 @@ static int foldMain(int argc, char** argv) {
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
     }
 #endif
-    const bool seerJob = seer8Job || seer16Job || seer16WideJob || seerD64Job;
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -1728,6 +1741,16 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL_SP_PASSES != 0
 #if LF_FL_SP_SEER != 0
+      // Pass zero runs eagerly. A whole Chai grid can use packed 4x2
+      // while a smaller chunk at the same n uses 2x2. Ask the actual
+      // consumer before splitting the graph for the final dense pass.
+      bool seerJob = seer8Job || seer16Job;
+#if LF_FL16_SEER_WIDE
+      if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
+#endif
+#if LF_FL64_SEER
+      if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
+#endif
       const bool wantFlSp = seerJob && pass < flSpLimit;
 #elif LF_FL_SP_QK
       const bool wantFlSp = false;

@@ -324,6 +324,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const int rt = (rBaseOff + row0) >> 6;
       if (rt < tiles) m |= (1ull << rt);
       if (spDiag & 8u) { if (rt > 0) m |= (1ull << (rt - 1)); if (rt + 1 < tiles) m |= (1ull << (rt + 1)); }
+#if LF_FL16_SEER_WIDE
+      if constexpr (GATED) {
+        // A chunk need not start on a tile boundary. At most two tiles
+        // cover the four rows (eight for a paired item), including tails.
+        const int lastRow = min(p.rows, row0 + ((PAIR8 && isPair) ? 8 : 4)) - 1;
+        const int rtLast = (rBaseOff + lastRow) >> 6;
+        if (rtLast < tiles) m |= (1ull << rtLast);
+        if ((spDiag & 8u) && rtLast + 1 < tiles) m |= (1ull << (rtLast + 1));
+      }
+#endif
       if constexpr (PAIR8 != 0) {
         if (isPair) {
           const int rt2 = (rBaseOff + row0 + 4) >> 6;

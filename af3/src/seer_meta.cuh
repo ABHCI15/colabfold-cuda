@@ -352,7 +352,7 @@ __device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, i
 }
 #endif
 
-#if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU)
+#if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && !defined(LF_SEER_KERNEL_TU)
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream);
@@ -438,12 +438,29 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL16_SEER_WIDE || LF_FL64_SEER
+// The host launchers live in the D32 and D16/64 units. Only AF3 owns
+// the allocator. Other programs leave the callback empty and run dense.
+template<class Meta>
+inline bool chunkReady(Meta& m, int n, int row0) {
+  if (row0 != 0) return m.biasReady;
+  if (m.bMax) return true;
+  if (!m.prepare || n != m.pendingN) return false;
+  auto prepare = m.prepare;
+  m.prepare = nullptr;  // never retry during capture
+  return prepare(n);
+}
+#endif
 #if LF_FL16_SEER_WIDE != 0
 struct MetaBuf16Wide {
   float*    bMax    = nullptr; // [MAX_H][MAX_TILES16][MAX_TILES16] FP32 (256 KiB at H=16)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][maxH][MAX_TILES16] u64
   int       maxRg4  = 0;
   int       maxH    = 0;
+  int       pendingN = 0;      // one allocation attempt, at the first eligible eager launch
+  bool      (*prepare)(int) = nullptr;
+  bool      biasReady = false; // chunk zero of this grid produced bMax
+  bool      used = false;      // at least one selector was issued in this group
 };
 inline MetaBuf16Wide& metaDev16Wide() {
   static LF_TLS MetaBuf16Wide m{};
@@ -454,11 +471,13 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
                                      int minN = LF_FL16_SEER_WIDE_MIN_N, int topK = LF_FL16_SEER_WIDE_K) {
   auto& m = metaDev16Wide();
   const int rg4 = (rows + 3) / 4;
-  if (!m.spBuf64 || !m.bMax || !qkvg || !bias || heads <= 4 || heads > m.maxH ||
-      rows < 1 || rg4 > m.maxRg4 || chunkRow0 < 0 || chunkRow0 + rows > n ||
+  if (!qkvg || !bias || heads <= 4 || heads > MAX_H ||
+      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
       n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4 || heads > m.maxH) return false;
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream);
+  m.biasReady = m.used = true;
   return true;
 }
 #endif
@@ -467,6 +486,10 @@ struct MetaBufD64 {
   float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4][MAX_TILES16] u64 (<= 2.1 MiB)
   int       maxRg4  = 0;
+  int       pendingN = 0;      // one allocation attempt, at the first eligible eager launch
+  bool      (*prepare)(int) = nullptr;
+  bool      biasReady = false; // chunk zero of this grid produced bMax
+  bool      used = false;      // at least one selector was issued in this group
 };
 inline MetaBufD64& metaDevD64() {
   static LF_TLS MetaBufD64 m{};
@@ -477,11 +500,13 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
                                   int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
   auto& m = metaDevD64();
   const int rg4 = (rows + 3) / 4;
-  if (!m.spBuf64 || !m.bMax || !qkvg || !bias || heads != SELECTOR_HEADS ||
-      rows < 1 || rg4 > m.maxRg4 || chunkRow0 < 0 || chunkRow0 + rows > n ||
+  if (!qkvg || !bias || heads != SELECTOR_HEADS ||
+      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
       n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
   launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                           f8, qScale, m.bMax, m.spBuf64, stream);
+  m.biasReady = m.used = true;
   return true;
 }
 #endif

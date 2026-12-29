@@ -274,6 +274,10 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       const int rt = ((int)buf[4] + row0) >> 6;
       if (rt < tiles) m |= (1ull << rt);
       if (spDiag & 8u) { if (rt > 0) m |= (1ull << (rt - 1)); if (rt + 1 < tiles) m |= (1ull << (rt + 1)); }
+      // Odd chunk starts can put the second row in the next tile.
+      const int rtLast = ((int)buf[4] + min(p.rows, row0 + 2) - 1) >> 6;
+      if (rtLast < tiles) m |= (1ull << rtLast);
+      if ((spDiag & 8u) && rtLast + 1 < tiles) m |= (1ull << (rtLast + 1));
     }
     m &= fullM;
     if ((n & 63) != 0) m |= (1ull << (tiles - 1));

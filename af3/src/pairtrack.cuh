@@ -3955,6 +3955,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    , glu90::ColumnTransition* column = nullptr
 #endif
                    ) {
+#if LF_FL_SP_PASSES && LF_FL_SP_SEER && defined(LF_AF3_MAIN_TU)
+  // A later chunk must never borrow a bias summary from another grid.
+#if LF_FL16_SEER_WIDE
+  seer::metaDev16Wide().biasReady = false;
+#endif
+#if LF_FL64_SEER
+  seer::metaDevD64().biasReady = false;
+#endif
+#endif
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
   //
@@ -4984,6 +4993,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
+  if (!gFused) fl90::GATE_OUT = fl90::GateOut{};
 #if LF_PAIR_ROW90
   if (tr && bridge && !gw90) bridge->finish(pair, C);
 #endif
@@ -5413,7 +5423,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     auto endG256K8 = [&]() {
       if (g256K8 && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: gin256 wrote K8/Q8 but flash90 did not consume it\n"); lfExit(1); }
       if (fl90::GATE_OUT.vScale != 1.f && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
-      if (g256K8 || fl90::GATE_OUT.vScale != 1.f) fl90::GATE_OUT = fl90::GateOut{};
+      fl90::GATE_OUT = fl90::GateOut{};
     };
     if (!made) {
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
