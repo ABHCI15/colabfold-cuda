@@ -186,7 +186,7 @@ inline size_t smemBM96For(int C, bool withHeads) {
 }
 
 inline bool canBM96(size_t rows, int C) {
-  if (ccOf() != 120 || rows < MIN_ROWS_BM96) return false;
+  if (ccOf() != 120 || rows < MIN_ROWS_BM96 || rows > (size_t)UINT32_MAX) return false;
   bool okC = false;
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) okC = true;
@@ -315,7 +315,10 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
   }
 #endif
 #if LF_MXFP8_WIDE320_1P_SM12
-  if (C == 320) okC = true;
+  if (C == 320) {
+    if (gemm16Sms() < MIN_SMS_1P_320) return false;
+    okC = true;
+  }
 #endif
   if (!okC || C < LF_MXFP8_GOUT_MIN_C || I <= 0 || (I % 64) != 0 || !pair) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
