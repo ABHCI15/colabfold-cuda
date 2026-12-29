@@ -8,6 +8,9 @@
 // or nine where the next block's RMS norm takes the final gated add.
 #pragma once
 #define LF_EF2_ATOMFFN90 1
+#ifndef LF_HOPPER_NO_SERIAL_WAITS
+#define LF_HOPPER_NO_SERIAL_WAITS 1
+#endif
 
 namespace affn90 {
 static constexpr int NST = 4;
@@ -402,11 +405,50 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
 
   // Step 1: WG 0 computes att = ctxh @ W_attnOut while both WGs prefetch x + mod from HBM
   float att_acc[64];
+  float4 xr8[8]; uint2 m28[8], m38[8], m48[8], m5_save[8];
+#if LF_HOPPER_NO_SERIAL_WAITS
+  auto prefetchX = [&]() __attribute__((always_inline)) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int row = a0 + cwarp * 8 + r;
+      if (row < p.A) {
+        xr8[r] = reinterpret_cast<const float4*>(xs + (size_t)row * 128)[lane];
+        const half* mr = p.mod + (size_t)row * 6 * 128;
+        m28[r] = __ldg(reinterpret_cast<const uint2*>(mr + 2 * 128) + lane);
+        m38[r] = __ldg(reinterpret_cast<const uint2*>(mr + 3 * 128) + lane);
+        m48[r] = __ldg(reinterpret_cast<const uint2*>(mr + 4 * 128) + lane);
+        m5_save[r] = __ldg(reinterpret_cast<const uint2*>(mr + 5 * 128) + lane);
+      } else {
+        xr8[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        m28[r] = m38[r] = m48[r] = m5_save[r] = make_uint2(0u, 0u);
+      }
+    }
+  };
+  // Keep issueUp..wait_group 0 inside a single WG-0 block (no divergent CFG merge across in-flight WGMMA: avoids C7518).
+  if (wg == 0) {
+    barWait(full, 0);
+    issueUp(att_acc, su(sStg));
+    prefetchX();
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceF(att_acc);
+    if (lane == 0) barArrive(empty);
+    const int wiw = cwarp & 3, g = lane >> 2, q = lane & 3;
+    const int rA = wiw * 16 + g, rB = rA + 8;
+    uint32_t* sX32 = reinterpret_cast<uint32_t*>(sX);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const int u2_idx = (c << 1) | (q >> 1);
+      sX32[rA * 64 + ((u2_idx ^ (rA & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 0], att_acc[4 * c + 1]);
+      sX32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 2], att_acc[4 * c + 3]);
+    }
+  } else {
+    prefetchX();
+  }
+#else
   if (wg == 0) {
     barWait(full, 0);
     issueUp(att_acc, su(sStg));
   }
-  float4 xr8[8]; uint2 m28[8], m38[8], m48[8], m5_save[8];
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     const int row = a0 + cwarp * 8 + r;
@@ -436,6 +478,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
       sX32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 2], att_acc[4 * c + 3]);
     }
   }
+#endif
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   float4 xv_save[8];
   uint2 xmh8[8];
@@ -483,6 +526,45 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
     barWait(full + s, (hi / NST) & 1);
     issueUp(gv, su(sStg + s * STG_B));
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+#if LF_HOPPER_NO_SERIAL_WAITS
+    auto issueDown = [&](int slot) __attribute__((always_inline)) {
+      fenceF(gv);
+      uint32_t ha[16];
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const int c0 = 2 * ks, c1 = 2 * ks + 1;
+        auto sw = [](float g, float v) { return g * sigm(g) * v; };
+        ha[4 * ks + 0] = pack2h(sw(gv[4 * c0 + 0], gv[32 + 4 * c0 + 0]), sw(gv[4 * c0 + 1], gv[32 + 4 * c0 + 1]));
+        ha[4 * ks + 1] = pack2h(sw(gv[4 * c0 + 2], gv[32 + 4 * c0 + 2]), sw(gv[4 * c0 + 3], gv[32 + 4 * c0 + 3]));
+        ha[4 * ks + 2] = pack2h(sw(gv[4 * c1 + 0], gv[32 + 4 * c1 + 0]), sw(gv[4 * c1 + 1], gv[32 + 4 * c1 + 1]));
+        ha[4 * ks + 3] = pack2h(sw(gv[4 * c1 + 2], gv[32 + 4 * c1 + 2]), sw(gv[4 * c1 + 3], gv[32 + 4 * c1 + 3]));
+      }
+      const uint32_t wdn = su(sStg + slot * STG_B) + WUP_B;
+      fenceR(ha); fenceF(o);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      mmaRS128<1>(o, ha + 0, desc128(wdn + 0u));
+      mmaRS128<1>(o, ha + 4, desc128(wdn + 32u));
+      mmaRS128<1>(o, ha + 8, desc128(wdn + 64u));
+      mmaRS128<1>(o, ha + 12, desc128(wdn + 96u));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    };
+    // Peel the final chunk so no runtime branch splits wait_group 1 vs wait_group 0.
+    for (; h + 2 < p.nChunks; h += 2) {
+      issueDown(s);
+      const int hni = h + 3, sn = hni % NST;
+      barWait(full + sn, (hni / NST) & 1);
+      issueUp(gv, su(sStg + sn * STG_B));
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      fenceF(o);
+      if (lane == 0) barArrive(empty + s);
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      s = sn;
+    }
+    issueDown(s);
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceF(o);
+    if (lane == 0) barArrive(empty + s);
+#else
     for (; h < p.nChunks; h += 2) {
       fenceF(gv);
       uint32_t ha[16];
@@ -519,6 +601,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
         if (lane == 0) barArrive(empty + s);
       }
     }
+#endif
   }
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   constexpr int OSTR = 132;

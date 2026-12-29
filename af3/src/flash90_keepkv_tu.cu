@@ -13,6 +13,9 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
+#ifndef LF_HOPPER_NO_SERIAL_WAITS
+#define LF_HOPPER_NO_SERIAL_WAITS 1
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -667,7 +670,11 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
             }
           }
         }
+#if LF_HOPPER_NO_SERIAL_WAITS
+        fenceR(reinterpret_cast<uint32_t (&)[N / 4]>(S)); wgFence();
+#else
         fenceR(S); wgFence();
+#endif
         const uint32_t kdLo = kd0Lo + (uint32_t)t * (KV_B >> 4);
         const uint64_t kd0 = KD_HI | (uint64_t)kdLo;
         if constexpr (E8) {
@@ -795,6 +802,37 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
       loadQK(1, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S1, std::integral_constant<int, 64>{}, std::false_type{});
       wgWait0(); fenceR(S0); fenceR(S1); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
       int t = 1;
+#if LF_HOPPER_NO_SERIAL_WAITS
+      // Peel the final-tile branch out of the hot 2-tile loop so loadQK inside the loop is unconditionally N=64, IS_LAST=false.
+#pragma unroll 1
+      for (; t + 3 < tiles; t += 2) {
+        softmaxPV(t, S1, std::integral_constant<int, 64>{}, std::false_type{});
+        loadQK(t + 1, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S0, std::integral_constant<int, 64>{}, std::false_type{});
+        wgWait0(); fenceR(S1); fenceR(S0); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
+        softmaxPV(t + 1, S0, std::integral_constant<int, 64>{}, std::false_type{});
+        loadQK(t + 2, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S1, std::integral_constant<int, 64>{}, std::false_type{});
+        wgWait0(); fenceR(S0); fenceR(S1); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
+      }
+      if (t == tiles - 3) {
+        softmaxPV(t, S1, std::integral_constant<int, 64>{}, std::false_type{});
+        loadQK(t + 1, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S0, std::integral_constant<int, 64>{}, std::false_type{});
+        wgWait0(); fenceR(S1); fenceR(S0); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
+        softmaxPV(t + 1, S0, std::integral_constant<int, 64>{}, std::false_type{});
+        loadQK(t + 2, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S1, std::integral_constant<int, LAST>{}, std::true_type{});
+        wgWait0(); fenceR(S0); fenceR(reinterpret_cast<uint32_t (&)[LAST / 4]>(S1)); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
+        softmaxPV(t + 2, S1, std::integral_constant<int, LAST>{}, std::false_type{});
+        wgWait0(); fenceR(reinterpret_cast<uint32_t (&)[LAST / 4]>(S1)); fenceR(o); fenceR(l);
+      } else if (t == tiles - 2) {
+        softmaxPV(t, S1, std::integral_constant<int, 64>{}, std::false_type{});
+        loadQK(t + 1, (int)(u & 3u), (uint32_t)((u >> 2) & 1u), S0, std::integral_constant<int, LAST>{}, std::true_type{});
+        wgWait0(); fenceR(S1); fenceR(reinterpret_cast<uint32_t (&)[LAST / 4]>(S0)); fenceR(o); fenceR(l); readsDone(); if (lane == 0) barArriveU(barBase + B_EMP + (u & 3u) * 8u); ++u;
+        softmaxPV(t + 1, S0, std::integral_constant<int, LAST>{}, std::false_type{});
+        wgWait0(); fenceR(reinterpret_cast<uint32_t (&)[LAST / 4]>(S0)); fenceR(o); fenceR(l);
+      } else {
+        softmaxPV(t, S1, std::integral_constant<int, LAST>{}, std::false_type{});
+        wgWait0(); fenceR(reinterpret_cast<uint32_t (&)[LAST / 4]>(S1)); fenceR(o); fenceR(l);
+      }
+#else
 #pragma unroll 1
       for (; t + 2 < tiles; t += 2) {
         softmaxPV(t, S1, std::integral_constant<int, 64>{}, std::false_type{});
@@ -815,6 +853,7 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
         softmaxPV(t, S1, std::integral_constant<int, LAST>{}, std::false_type{});
         wgWait0(); fenceR(S1); fenceR(o); fenceR(l);
       }
+#endif
 
       const float inv0 = 1.f / __low2float(asH2(l[0]));
       const float inv1 = 1.f / __low2float(asH2(l[1]));
