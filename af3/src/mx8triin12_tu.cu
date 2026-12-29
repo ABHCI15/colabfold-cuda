@@ -1328,28 +1328,30 @@ static bool launch1PWide(bool pairBf16, bool tr,
 }
 #endif
 
-bool ready() {
+int readyMask() {
   cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8ti12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
     (void)cudaGetLastError();
-    return false;
+    return 0;
   }
-  if (!lf_tu::tmaEncoder()) return false;
-  bool ok = true;
+  if (!lf_tu::tmaEncoder()) return 0;
+  int mask = 0;
 #if LF_MXFP8_TRIIN_1P256_SM12
-  ok = ok && prep1P256();
+  if (prep1P256()) mask |= widthBit(256);
 #else
-  ok = ok && prepWidth<256>();
+  if (prepWidth<256>()) mask |= widthBit(256);
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
-  ok = ok && prep1PWideOne<320, 96, 128, 2, 4, 2, SMEM_1P320>()
-          && prep1PWideOne<384, 96,  64, 3, 2, 3, SMEM_1P384>()
-          && prepWidth<448>()
-          && prep1PWideOne<512, 64, 128, 2, 4, 2, SMEM_1P512>();
+  if (prep1PWideOne<320, 96, 128, 2, 4, 2, SMEM_1P320>()) mask |= widthBit(320);
+  if (prep1PWideOne<384, 96,  64, 3, 2, 3, SMEM_1P384>()) mask |= widthBit(384);
+  if (prep1PWideOne<512, 64, 128, 2, 4, 2, SMEM_1P512>()) mask |= widthBit(512);
 #else
-  ok = ok && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
+  if (prepWidth<320>()) mask |= widthBit(320);
+  if (prepWidth<384>()) mask |= widthBit(384);
+  if (prepWidth<512>()) mask |= widthBit(512);
 #endif
-  return ok;
+  if (prepWidth<448>()) mask |= widthBit(448);
+  return mask;
 }
 
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C) {

@@ -12,15 +12,15 @@ struct Packed {
   int C = 0;
 };
 
-inline bool ensureReady(unsigned*& ovfOut) {
+inline bool ensureReady(int C, unsigned*& ovfOut) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (state < 0) {
     if (capturingNow()) return false;
-    state = ready() ? 1 : 0;
+    state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
-  if (!state || !ovf) return false;
+  if (!(state & widthBit(C)) || !ovf) return false;
   ovfOut = ovf;
   return true;
 }
@@ -96,7 +96,7 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
       lenW(pre + ".gatingLinear") != (size_t)C * C)
     return false;
   unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
+  if (!ensureReady(C, ovf)) return false;
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
 

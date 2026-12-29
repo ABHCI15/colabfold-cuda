@@ -44,9 +44,10 @@ constexpr size_t SMEM_1P512 = 512u + (size_t)2 * (128u * 64u) + (size_t)8 * (64u
 #endif
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot X8 chunk (<= 16% of RTX 5090 L2)
 
-// Returns true iff this binary carries sm_120a or sm_121a SASS (verified via runtime probe launch-bound == 32),
-// resolves cuTensorMapEncodeTiled, and raises dynamic SMEM for all wide mx8TriInGemm2PK instantiations.
-bool ready();
+// A width whose shared-memory setup fails falls back before its weights are packed.
+// The caller checks C in {256,320,384,448,512} before indexing this mask.
+constexpr int widthBit(int C) { return 1 << (C / 64); }
+int readyMask();
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [ntot*128, C].
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C);
