@@ -832,8 +832,9 @@ inline void dropout(const Block& b, DropMod m, T* x, int A, int Bd, int C, bool 
 }
 
 // Fused output bias + optional dropout + residual add: out = base + drop(u + bias) (u may alias out when Y == real)
+// With real residuals the row, triangle start and transition GEMMs can write u directly into out.
 template <class Y, class BaseT>
-__global__ void biasDropResK(Y* __restrict__ out, const real* __restrict__ u, const BaseT* __restrict__ base,
+__global__ void biasDropResK(Y* out, const real* u, const BaseT* __restrict__ base,
                              const real* __restrict__ bias, const unsigned char* __restrict__ keep,
                              int A, int B, int C, bool perRow, float rate) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -866,7 +867,7 @@ __global__ void af2DropCopyK(const real* __restrict__ x, real* __restrict__ y, c
 }
 
 #ifndef GRAD_F64
-__global__ void biasDropRes4K(float4* __restrict__ out, const float4* __restrict__ u, const float4* __restrict__ base,
+__global__ void biasDropRes4K(float4* out, const float4* u, const float4* __restrict__ base,
                               const float4* __restrict__ bias, const unsigned char* __restrict__ keep,
                               int A, int B, int C4, bool perRow, float rate) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
