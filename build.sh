@@ -367,7 +367,7 @@ for port in "${ports[@]}"; do
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"; linkpid="$spid"
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   # AF3 includes ESMFold2's Hopper pair kernels via pairtrack.cuh and its atom FFN via atomffn90ln.cuh.
-  [ "$port" != af3 ] || extra=("$here"/ef2/src/{triin90,pair90,atomffn90}.cuh)
+  [ "$port" != af3 ] || extra=("$here"/ef2/src/{triin90,pair90,atomffn90}.cuh "$here"/ef2/src/trioutin16{.h,_tu.cu})
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
