@@ -1011,7 +1011,23 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
     #pragma unroll
     for (int h = 0; h < HEADS; ++h) dot[h] += __shfl_xor_sync(groupMask, dot[h], o);
   }
+#ifndef LF_RFD4P_PAIR_BIAS_REG
+#define LF_RFD4P_PAIR_BIAS_REG 1
+#endif
   // Every lane of the group now holds every head's sum; the group's lanes share out the writes.
+#if LF_RFD4P_PAIR_BIAS_REG
+  #pragma unroll
+  for (int h = 0; h < HEADS; ++h) {
+    if (h % LANES != gl) continue;
+    const float out = dead ? -1e4f : dot[h] * scale;
+#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    tile[h][threadIdx.x / LANES] = out;
+#else
+    bias[(size_t)h * n * stride + (size_t)i * stride + j] =
+        std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
+#endif
+  }
+#else
   #pragma unroll
   for (int h = gl; h < HEADS; h += LANES) {
     const float out = dead ? -1e4f : dot[h] * scale;
@@ -1022,6 +1038,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
         std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
 #endif
   }
+#endif
 #if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
   __syncthreads();
   const size_t dstPair = (size_t)blockIdx.x * (blockDim.x / LANES) + lane;
