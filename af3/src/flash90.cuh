@@ -67,13 +67,13 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
-// Opt-in Hopper block-sparse pair attention (default OFF: AF3_FL_SP_MODE=0; 1=adaptive smooth b_lse + per-row rescue; 2=coarse QxK+bias per-rg4 item selector; 9=all-ones diagnostic control).
+// Hopper block-sparse pair attention (AF3_FL_SP_MODE=2 default ON for --approx=2 without --toma; 0=off; 1=adaptive smooth b_lse; 9=all-ones diagnostic control).
 inline bool spPassesSetEnv() { static const bool v = getenv("AF3_FL_SP_PASSES") != nullptr; return v; }
 inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? atoi(getenv("AF3_FL_SP_PASSES")) : -1; return v; }
 inline int spSkipBEnv() { static const int v = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : 2; return v; }
 inline int spKEnv() { static const int v = getenv("AF3_FL_SP_K") ? atoi(getenv("AF3_FL_SP_K")) : 3; return v; }
 inline float spTauEnv() { static const float v = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f; return v; }
-inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : 7; return v; }
+inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : (spModeEnv() == 2 ? 3 : 7); return v; }
 inline int spRowTilePctEnv() { static const int v = getenv("AF3_FL_SP_ROW_TILE_PCT") ? atoi(getenv("AF3_FL_SP_ROW_TILE_PCT")) : 20; return v; }
 inline int spMassPctEnv() { static const int v = getenv("AF3_FL_SP_MASS_PCT") ? atoi(getenv("AF3_FL_SP_MASS_PCT")) : 96; return v; }
 inline int spPStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_PSTEP") ? atoi(getenv("AF3_FL_SP_PSTEP")) : 8; return x < 1 ? 1 : (x > 64 ? 64 : x); }(); return v; }

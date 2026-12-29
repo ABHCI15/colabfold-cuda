@@ -982,7 +982,9 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
-    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels()) {
+    static const bool spModeExplicit = getenv("AF3_FL_SP_MODE") != nullptr;
+    const bool spAllowedByMode = !lfmath::allowToma() || spModeExplicit;
+    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
@@ -1300,14 +1302,15 @@ static int foldMain(int argc, char** argv) {
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
         const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
-                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() &&
+                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
                                 t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
-        const int spDefHi = (hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3));
+        const int spDefHi = (spMode == 2) ? std::min(8, std::max(0, lastPass + 1 - 3))
+                                          : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         const int spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
-        const bool wantSp = spEligible && !wantTK && (spPassesSet ? (spHi > 0 && pass < spHi)
-                                                                  : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
+        const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+                                                                                   : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
@@ -1402,7 +1405,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
+          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;

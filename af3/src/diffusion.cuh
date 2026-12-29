@@ -4656,9 +4656,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float o8Sc = ADA_RAW ? 2.f : exp2f(1.f - (float)diffO8Sh());
   bool prevFused = false;      // (the previous block's down projection already added its residual and made this block's x: ctln90)
   bool prevResFused = false;   // (the previous block's ZeroY down projection already added its gated residual into FP16 act)
-  int projY8Fmt = 0;           // (#1238, AF3_DIFF_Y8=1 e5m2 / 2 e4m3 x0.25, default off)
-  static const int diffY8Env = getenv("AF3_DIFF_Y8") ? atoi(getenv("AF3_DIFF_Y8")) : 0;
-  const int diffY8Fmt = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
+  int projY8Fmt = 0;           // (#1242, AF3_DIFF_Y8=1 e5m2 default ON for 8a2, 0 default OFF for 16a2; 0 forces both off, 2 e4m3 x0.25)
+  static const int diffY8Env = getenv("AF3_DIFF_Y8") ? atoi(getenv("AF3_DIFF_Y8")) : -1;
+  const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
+  const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Cfg8 : 0;
+  const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
   if (!dtOffPtr) { void* p = nullptr; CK(cudaGetSymbolAddress(&p, LF_DT_OFF)); dtOffPtr = (const unsigned long long*)p; }
   static const bool fuseZyRes = !(getenv("AF3_FUSE_ZY_RES") && !atoi(getenv("AF3_FUSE_ZY_RES")));
@@ -5381,11 +5383,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             attResFused = dgemm90::runFp8OutZyFuseRes(o8, w8.first, att, (int)grows, outAlpha, fr);
           }
           if (!attResFused) {
-            if (diffY8Fmt && up8OnChk && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW && C == 768 &&
+            if (diffY8Fmt8 && up8OnChk && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW && C == 768 &&
                 krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
                 (((uintptr_t)DT_ACT_BF16 | (uintptr_t)att | (uintptr_t)z | (uintptr_t)(g + 2 * C)) & 15u) == 0 &&
-                dgemm90::runFp8ZyY8<768>(o8, w8.first, att, (int)grows, outAlpha, (int)krows, diffY8Fmt))
-              attY8Fmt = diffY8Fmt;
+                dgemm90::runFp8ZyY8<768>(o8, w8.first, att, (int)grows, outAlpha, (int)krows, diffY8Fmt8))
+              attY8Fmt = diffY8Fmt8;
             else
               dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha, (int)krows);
           }
@@ -5439,11 +5441,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             attResFused = dgemm90::runF16OutZyFuseRes(at(o, Wd), wPerm, at(att, C), (int)grows, fr);
           }
           if (!attResFused) {
-            if (diffY8Fmt && !fp8TriHopper() && DT_ACT_F16 && DT_ACT_BF16 && !noResidual && C == 768 &&
+            if (diffY8Fmt16 && !fp8TriHopper() && DT_ACT_F16 && DT_ACT_BF16 && !noResidual && C == 768 &&
                 krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
                 (((uintptr_t)DT_ACT_BF16 | (uintptr_t)at(att, C) | (uintptr_t)at(z, ldr) | (uintptr_t)at(tn, C)) & 15u) == 0 &&
-                dgemm90::runF16ZyY8<768>(at(o, Wd), wPerm, at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows, diffY8Fmt))
-              attY8Fmt = diffY8Fmt;
+                dgemm90::runF16ZyY8<768>(at(o, Wd), wPerm, at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows, diffY8Fmt16))
+              attY8Fmt = diffY8Fmt16;
             else
               dgemm90::runF16OutZy(at(o, Wd), wPerm, at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
           }
@@ -5608,11 +5610,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               prevResFused = dgemm90::runFp8DownZyFuseRes(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, fr);
             }
             if (!prevResFused) {
-              if (diffY8Fmt && !qkWinBlkEdge(b) && b + 1 < tc.nblocks && qkvg8 && !vg8 && DT_ACT_F16 && DT_ACT_BF16 &&
+              if (diffY8Fmt8 && !qkWinBlkEdge(b) && b + 1 < tc.nblocks && qkvg8 && !vg8 && DT_ACT_F16 && DT_ACT_BF16 &&
                   !tok && !noResidual && !ADA_RAW && C == 768 && krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
                   (((uintptr_t)DT_ACT_BF16 | (uintptr_t)proj | (uintptr_t)(z + C)) & 15u) == 0 &&
-                  dgemm90::runFp8ZyY8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, (int)krows, diffY8Fmt))
-                projY8Fmt = diffY8Fmt;
+                  dgemm90::runFp8ZyY8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, (int)krows, diffY8Fmt8))
+                projY8Fmt = diffY8Fmt8;
               else
                 dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, (int)krows);
             }
@@ -5678,11 +5680,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               prevResFused = dgemm90::runF16DownZyFuseRes(at(gated, I), wPerm, at(proj, C), (int)grows, fr);
             }
             if (!prevResFused) {
-              if (diffY8Fmt && !fp8TriHopper() && b + 1 < tc.nblocks && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW &&
+              if (diffY8Fmt16 && !fp8TriHopper() && b + 1 < tc.nblocks && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW &&
                   C == 768 && krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
                   (((uintptr_t)DT_ACT_BF16 | (uintptr_t)at(proj, C) | (uintptr_t)at(z + C, ldr) | (uintptr_t)at(x, C)) & 15u) == 0 &&
-                  dgemm90::runF16ZyY8<1536>(at(gated, I), wPerm, at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows, diffY8Fmt))
-                projY8Fmt = diffY8Fmt;
+                  dgemm90::runF16ZyY8<1536>(at(gated, I), wPerm, at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows, diffY8Fmt16))
+                projY8Fmt = diffY8Fmt16;
               else
                 dgemm90::runF16DownZy(at(gated, I), wPerm, at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
             }
