@@ -185,6 +185,15 @@ inline bool buildConstraintClusters(int n, const std::vector<double>& mass,
             err = "non-positive or non-finite constraint distance on atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
             return false;
         }
+        const double mi = mass[ci[k]], mj = mass[cj[k]];
+        if (!std::isfinite(mi) || mi < 0.0 || !std::isfinite(mj) || mj < 0.0) {
+            err = "non-finite or negative mass on constrained atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
+            return false;
+        }
+        if (mi == 0.0 && mj == 0.0) {
+            err = "both constrained atoms have zero mass (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
+            return false;
+        }
     }
     std::vector<int> parent(n);
     std::iota(parent.begin(), parent.end(), 0);

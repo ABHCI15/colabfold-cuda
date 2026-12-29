@@ -162,6 +162,17 @@ void testConstraintValidation() {
           "accept valid CH3 star");
     check(hc.size() == 1 && hc[0].water == 0 && hc[0].na == 4 && hc[0].nc == 3 && hc[0].atom[0] == 1,
           "CH3 star centre at atom[0]");
+
+    // 8. Non-finite/negative masses and dual-zero-mass constrained pairs rejected; single pinned (0-mass) + positive-mass accepted.
+    const double infVal = std::numeric_limits<double>::infinity();
+    check(!omm::buildConstraintClusters(3, {infVal, 1.008, 1.008}, {0, 0, 1}, {1, 2, 2}, {0.09572, 0.09572, 0.15139}, hc, err),
+          "reject +inf oxygen mass in SETTLE water");
+    check(!omm::buildConstraintClusters(2, {-1.0, 1.008}, {0}, {1}, {0.1}, hc, err),
+          "reject negative mass on constrained atom");
+    check(!omm::buildConstraintClusters(2, {0.0, 0.0}, {0}, {1}, {0.1}, hc, err),
+          "reject dual-zero-mass star constraint");
+    check(omm::buildConstraintClusters(2, {12.011, 0.0}, {0}, {1}, {0.1}, hc, err),
+          "accept single pinned zero-mass atom paired with massive atom");
 }
 
 void testSharedRegistryLifecycle() {
