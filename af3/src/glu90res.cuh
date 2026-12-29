@@ -26,15 +26,25 @@
 namespace glu90 {
 // (ResForm and ParamsR: glu90.cuh)
 template <int C, int FORM> struct ResLay {
+#if LF_GLU90_RES_HACC
+  static constexpr bool F16 = (FORM == RES16 || FORM == RES16H), HAS_COEFF = (FORM == RES16);
+#else
   static constexpr bool F16 = FORM == RES16;
+#endif
   static constexpr int EB = F16 ? 2 : 1, KB = 128 / EB;               // bytes a value, channels a 128-byte box row
   static constexpr int N = !F16 || C <= 320 ? 256 : 128, M = 64 * (256 / N), KCH = (C + KB - 1) / KB;
   static constexpr int OPING = (LF_GLU90_RES8_FAST && FORM == RES8OUT8) ? 2 : 1;
 #if LF_GLU90_RES_FAST
   // Keep C=320's four bf16 stages (spare 1792 B hold ca/cb/ba, not bb); widen
   // C=384/448 rings to 6/5 stages for bf16 while leaving FP8 (NS=8) untouched.
+#if LF_GLU90_RES_HACC
+  static constexpr int NS = (FORM == RES16H) ? (C == 256 ? 8 : C == 384 ? 6 : C == 448 ? 5 : 4)
+                                             : (F16 ? (C == 384 ? 6 : C == 448 ? 5 : 4) : 8);
+  static constexpr int COEFFS = HAS_COEFF ? (C == 320 ? 3 : 4) : 0;
+#else
   static constexpr int NS = F16 ? (C == 384 ? 6 : C == 448 ? 5 : 4) : 8;
   static constexpr int COEFFS = F16 ? (C == 320 ? 3 : 4) : 0;
+#endif
   static constexpr int WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
   static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OPING * OB;
   static constexpr int P0 = B0 + 256, PB = COEFFS * (N / 2) * sizeof(float), BYTES = P0 + PB + 1024;
@@ -46,6 +56,11 @@ template <int C, int FORM> struct ResLay {
   static_assert(BYTES <= 232448, "glu90 resident shared memory, including alignment reserve");
 };
 static_assert(ResLay<320, RES16>::BYTES <= 232448 && ResLay<512, RES16>::BYTES <= 232448 && ResLay<512, RES8>::BYTES <= 232448, "glu90 resident shared memory");
+#if LF_GLU90_RES_HACC
+static_assert(ResLay<256, RES16H>::BYTES <= 232448 && ResLay<320, RES16H>::BYTES <= 232448 &&
+              ResLay<384, RES16H>::BYTES <= 232448 && ResLay<448, RES16H>::BYTES <= 232448 &&
+              ResLay<512, RES16H>::BYTES <= 232448, "glu90 resident HACC shared memory");
+#endif
 #if LF_GLU90
 #if LF_GLU90_RES_FAST
 // Explicit per-column shared loads keep the front end from hoisting all the
@@ -118,6 +133,63 @@ G90_DEVI void res512Chunks(float (&acc)[128], uint8_t* smem,
   // releases slot 3, just as in the unrolled path.
 }
 #endif
+#if LF_GLU90_RES_HACC
+template <int SD> G90_DEVI void mma128s16h(uint32_t* d, uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
+      : "l"(da), "l"(db));
+  }
+}
+template <class L, bool FIRST> G90_DEVI void resChunkH(uint32_t (&acc)[64], uint32_t xa, uint32_t wa) {
+  if constexpr (L::N == 256) {
+    chunkS16h<256, FIRST ? 1 : 0>(acc, desc128(xa), desc128(wa));
+  } else {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      mma128s16h<FIRST ? 0 : 1>(acc + 32 * h, desc(xa + h * 8192), desc(wa));
+#pragma unroll
+      for (int kk = 1; kk < 4; ++kk) mma128s16h<1>(acc + 32 * h, desc(xa + h * 8192 + kk * 32), desc(wa + kk * 32));
+    }
+  }
+}
+G90_DEVI void fence_regsH64(uint32_t (&a)[64]) {
+#pragma unroll
+  for (int i = 0; i < 64; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
+}
+G90_DEVI void res512ChunksH(uint32_t (&acc)[64], uint8_t* smem, uint64_t* full, uint64_t* empty, int t) {
+  using L = ResLay<512, RES16H>;
+  static_assert(L::KCH == 8 && L::NS == 4, "glu90 512 HACC ring phase");
+  mbar_wait(&full[0], 0);
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+  resChunkH<L, true>(acc, su32(smem + L::X0), su32(smem));
+  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+#pragma unroll 1
+  for (int k = 1; k < L::KCH; ++k) {
+    const int s = k % L::NS;
+    mbar_wait(&full[s], k / L::NS);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    resChunkH<L, false>(acc, su32(smem + L::X0 + s * L::XB), su32(smem + k * L::N * 128));
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+    if (t == 0) mbar_arrive(&empty[(k - 1) % L::NS]);
+  }
+}
+#endif
 #endif
 template <int C, int FORM>
 __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ ParamsR p) {
@@ -135,7 +207,11 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
 #if LF_GLU90_RES_FAST
     // All producer lanes publish their generic shared stores through wbar.
     // Lane 0's expect_tx is its arrival; the other 127 lanes arrive below.
+#if LF_GLU90_RES_HACC
+    mbar_init(wbar, L::HAS_COEFF ? 128 : 1);
+#else
     mbar_init(wbar, L::F16 ? 128 : 1);
+#endif
 #else
     mbar_init(wbar, 1);
 #endif
@@ -144,7 +220,11 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
   __syncthreads();
 #if LF_GLU90_RES_FAST
   // Same CTA register pool as 40/232: 128*24 + 256*240 == 384*168 (bf16 only).
+#if LF_GLU90_RES_HACC
+  if constexpr (L::HAS_COEFF) {
+#else
   if constexpr (L::F16) {
+#endif
     if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     else         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
   } else {
@@ -172,7 +252,11 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
     const int na = T * BN + sub, nb = na + HN, hcol = T * HN + sub;
     if (wg == 0) {
 #if LF_GLU90_RES_FAST
+#if LF_GLU90_RES_HACC
+      if constexpr (L::HAS_COEFF) {
+#else
       if constexpr (L::F16) {
+#endif
         float* coeff = reinterpret_cast<float*>(smem + L::P0);
 #pragma unroll
         for (int v = t; v < L::COEFFS * H; v += 128) {
@@ -218,6 +302,76 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
       for (int i = 0; i < cnt; ++i, ++tl) {
         if ((int)(tl & 1) != cw) continue;
         const int row = (m0 + i * step) * M;
+#if LF_GLU90_RES_HACC
+        if constexpr (FORM == RES16H) {
+          uint32_t accH[64];
+          mbar_wait(&order[cw], (mine & 1) ^ (cw == 0 ? 1u : 0u));
+          const uint32_t seq0 = tl * KCH;
+          int prev = -1;
+          if constexpr (C == 512) {
+            res512ChunksH(accH, smem, full, empty, t);
+            prev = NS - 1;
+          } else {
+            constexpr bool cursor = (NS & (NS - 1)) != 0;
+            uint32_t slot = seq0 % NS, phase = (seq0 / NS) & 1;
+#pragma unroll
+            for (int k = 0; k < KCH; ++k) {
+              const uint32_t seq = seq0 + k, s = cursor ? slot : seq % NS;
+              mbar_wait(&full[s], cursor ? phase : (seq / NS) & 1);
+              asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+              const uint32_t xa = su32(smem + L::X0 + s * L::XB), wa = su32(smem + k * N * 128);
+              if (k == 0) resChunkH<L, true>(accH, xa, wa);
+              else resChunkH<L, false>(accH, xa, wa);
+              asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+              if (prev >= 0) {
+                asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+                if (t == 0) mbar_arrive(&empty[prev]);
+              }
+              prev = (int)s;
+              if constexpr (cursor) { if (++slot == NS) { slot = 0; phase ^= 1; } }
+            }
+          }
+          if (t == 0) mbar_arrive(&order[1 - cw]);
+          asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+          if (t == 0) mbar_arrive(&empty[prev]);
+          ++mine;
+          fence_regsH64(accH);
+          __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + L::O0 + cw * L::OB);
+          if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+          uint32_t words[4];
+          const int sr = w * 16 + (l & 15);
+#pragma unroll
+          for (int j = 0; j < H / 8; ++j) {
+#pragma unroll
+            for (int h = 0; h < M / 64; ++h) {
+              const uint32_t* ac = accH + 32 * h;
+              const uint32_t r0 = siluMulH2(ac[2 * j + 0], ac[2 * (j + H / 8) + 0]);
+              const uint32_t r1 = siluMulH2(ac[2 * j + 1], ac[2 * (j + H / 8) + 1]);
+              const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+              const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+              const int second = M == 64 ? (j & 1) : h;
+              words[2 * second] = pack_bf16(f0.x, f0.y);
+              words[2 * second + 1] = pack_bf16(f1.x, f1.y);
+              if (second) {
+                const int box = M == 64 ? j / 8 : l >> 4;
+                const int group = M == 64 ? (j & 6) + (l >> 4) : j;
+                const uint32_t at = su32(outs + box * 4096 + sr * 64 + ((group ^ (sr & 7)) * 8));
+                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                             :: "r"(at), "r"(words[0]), "r"(words[1]), "r"(words[2]), "r"(words[3]) : "memory");
+              }
+            }
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+          if (t == 0) {
+            tma_store3(&p.tm_o, outs, hcol, row);
+            tma_store3(&p.tm_o, outs + 64 * 64, hcol + (N == 256 ? 64 : 0), row + (N == 256 ? 0 : 64));
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+          continue;
+        }
+#endif
         float acc[128];
         mbar_wait(&order[cw], (mine & 1) ^ (cw == 0 ? 1u : 0u));
         const uint32_t seq0 = tl * KCH;

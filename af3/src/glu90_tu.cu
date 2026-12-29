@@ -50,6 +50,9 @@ void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream) {
 
 bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream) {
   gStream = stream;
+#if LF_GLU90_RES_HACC
+  if (form == RES16H) return launchResAny<RES16H>(C, p, sms, stream);
+#endif
   return form == RES16 ? launchResAny<RES16>(C, p, sms, stream) : form == RES8 ? launchResAny<RES8>(C, p, sms, stream)
                                                                               : launchResAny<RES8OUT8>(C, p, sms, stream);
 }
