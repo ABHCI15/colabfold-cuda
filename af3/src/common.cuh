@@ -3414,14 +3414,17 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
-// fable #1222: the confidence head's pair blocks on merged tokens, active within --approx=2 --toma (2 below 577, 3 from 577;
-// AF3_CONF_TOMA=g overrides at all lengths, 0 off). A second pair length inside one process forgets zero-once padding caches.
+// fable #1222: the confidence head's pair blocks on merged tokens: opt-in by AF3_CONF_TOMA=g within --approx=2 --toma (default 0 = off
+// since 2026-12-29; g at all lengths). A second pair length inside one process forgets zero-once padding caches.
 inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
 inline int confTomaGroup() {
   if (!lfmath::allowToma()) return 0;
-  static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2;
+  // (fable 2026-12-29: OFF by default. The grouped blocks give every key the same weight, so in jobs that mix protein groups with
+  // 1:1 nucleotides / ligand atoms the reported pLDDT is wrong (8wt6: protein chains 15-17 points low against the full head; protein-only
+  // jobs +1..3), and in 8-bit it changed picks on small protein jobs. AF3_CONF_TOMA=2 / 3 still selects it under --toma for tests.)
+  static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 0;
   return v;
 }
 // (fable #1222, group by length: from 577 tokens the head runs on groups of three - the head's time falls by a further third to a half there,
