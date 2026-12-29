@@ -808,7 +808,58 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
       return true;
     }
   }
-#if LF_MX8DF2_DOWN96_SM12
+#if LF_MX8DF2_WAVES_SM12
+  // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs), diffusion Out (768->768), V+G (768->1536),
+  // and Down (1536->768): pick the lowest wave-cost tile among the already-compiled 2-CTA kernels
+  // {64x128, 128x128, 96x96, 128x96} (0-ulp bit-exact, zero new kernels).
+  if (!side && sms >= 170 && ((K == 768 && (N == 768 || N == 1536)) || (K == 1536 && N == 768))) {
+    auto wc = [&](int bm, int bn, int full, int half) {
+      const int w = (((M + bm - 1) / bm) * (N / bn) + sms - 1) / sms;
+      return (w / 2) * full + (w % 2) * half;
+    };
+    int best = 1;  // 0: 64x128, 1: 128x128, 2: 96x96, 3: 128x96
+    if (K == 768 && tiles128 > sms && tiles128 <= sms + sms / 16) {
+      best = 1;  // tiny 2nd-CTA spillover on short K=768 stays on 128x128
+    } else {
+      const int c0 = (K == 768) ? wc(64, 128, 126, 112)  : wc(64, 128, 200, 135);
+      const int c1 = (K == 768) ? wc(128, 128, 188, 134) : wc(128, 128, 305, 225);
+      const int c2 = (K == 768) ? wc(96, 96, 140, 118)   : wc(96, 96, 230, 150);
+      const int c3 = (K == 768) ? wc(128, 96, 160, 124)  : wc(128, 96, 275, 178);
+      int bestC = c1;
+      if (c0 < bestC) { bestC = c0; best = 0; }
+      if (c2 < bestC) { bestC = c2; best = 2; }
+      if (c3 < bestC) { best = 3; }
+    }
+    if (best >= 2) {
+      const int bm = (best == 2) ? 96 : 128;
+      if (!encode2D(&tmA, x8, K, M, 64u, (uint32_t)bm, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, w8, K, N, 64u, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      const unsigned tiles96 = (unsigned)(((M + bm - 1) / bm) * (N / 96));
+      if (best == 2) {
+        mx8DiffGemm2K<96, 96, 2, 2, 3, 2, 4><<<tiles96, 128, SM_128x128, stream>>>(
+            tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      } else {
+        mx8DiffGemm2K<128, 96, 2, 2, 3, 2, 4><<<tiles96, 128, SM_128x128, stream>>>(
+            tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      }
+      return true;
+    }
+    const uint32_t boxM = (best == 0) ? 64u : 128u;
+    if (!encode2D(&tmA, x8, K, M, 64u, boxM, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+        !encode2D(&tmB, w8, K, N, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+      return false;
+    if (best == 0) {
+      const unsigned tiles64 = (unsigned)(((M + 63) / 64) * ((N + 127) / 128));
+      mx8DiffGemm2K<64, 128, 2, 2, 3, 2, 4><<<tiles64, 128, SM_64x128, stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+    } else {
+      mx8DiffGemm2K<128, 128, 2, 2, 3, 2, 4><<<(unsigned)tiles128, 128, SM_128x128, stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+    }
+    return true;
+  }
+#elif LF_MX8DF2_DOWN96_SM12
   // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs), FFW Down (1536 -> 768):
   // when 128x128 spills into wave 2 (tiles128 > sms) while 128x96 stays strictly inside two waves
   // (tiles96 < 2 * sms), 128x96 trims wave-2 tail cost (0-ulp bit-exact to 128x128).
