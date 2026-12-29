@@ -5,7 +5,7 @@
 // Grid rows for the SM12 MXFP8 up projections. Bit 0 selects the two-way
 // kernel. Bit 1 selects the three-way kernels. Keep the packed strides.
 #ifndef LF_MX8_UP_LIVE_SM12
-#define LF_MX8_UP_LIVE_SM12 0
+#define LF_MX8_UP_LIVE_SM12 1
 #endif
 namespace mx8upgrid {
 template <int Ways, int BM>
