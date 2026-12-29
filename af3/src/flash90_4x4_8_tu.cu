@@ -530,9 +530,15 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
 #endif
 }
 #if LF_FL8_SEER_WIDE
+#ifndef LF_FL8_SEER_WIDE_8B
+#define LF_FL8_SEER_WIDE_8B 0
+#endif
+constexpr int WIDE_TILE_WARPS = LF_FL8_SEER_WIDE_8B ? 2 : 1;
+constexpr int WIDE_WARPS = 8 * WIDE_TILE_WARPS;
 // Reads the packed keys and queries of four rows themselves (ginw90ManyK writes both), so the wide input projection needs no change.
-// Half of the four rows' tokens, every second one, alternating from row to row. A warp a tile, a lane 16 channels.
-__global__ void __launch_bounds__(256, 1) seerWideMaskK(
+// One or two warps per tile. Split channels only, preserving the token
+// order within a channel and the block-wide nonfinite fallback.
+__global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
     int n, int tiles, int heads, int topK, uint64_t chainFloor, uint32_t* __restrict__ spBuf) {
 #if LF_FL90
@@ -541,27 +547,39 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   half* const sQ = wideS;
   half* const sK = wideS + tiles * W;
+  constexpr int V = 16 / WIDE_TILE_WARPS;
+  const int span = W / WIDE_TILE_WARPS;
+  const int col = (warp % WIDE_TILE_WARPS) * span + lane * V;
+  auto load = [](const uint8_t* p) {
+#if LF_FL8_SEER_WIDE_8B
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_uint4(u.x, u.y, 0u, 0u);
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+  };
   bool bad = false;
 #pragma unroll 1
-  for (int t = warp; t < tiles; t += 8) {
-    if (lane * 16 >= W) continue;
+  for (int t = warp / WIDE_TILE_WARPS; t < tiles; t += WIDE_WARPS / WIDE_TILE_WARPS) {
+    if (lane * V >= span) continue;
     const int len = min(64, n - t * 64);
-    float aq[16]{}, ak[16]{};
+    float aq[V]{}, ak[V]{};
     int cnt = 0;
 #pragma unroll 1
     for (int rr = 0; rr < 4; ++rr) {
       const int r = 4 * g + rr;
       if (r >= n) break;
-      const uint8_t* qr = q8 + ((size_t)r * n + t * 64) * (size_t)(2 * W) + lane * 16;
-      const uint8_t* kr = kv + (((size_t)g * tiles + t) * heads + (lane >> 1)) * 16384u + rr * 2048;
+      const uint8_t* qr = q8 + ((size_t)r * n + t * 64) * (size_t)(2 * W) + col;
+      const uint8_t* kr = kv + (((size_t)g * tiles + t) * heads + (col >> 5)) * 16384u + rr * 2048;
 #pragma unroll 1
       for (int tok = rr & 1; tok < len; tok += 2, ++cnt) {
-        const uint4 qv = *reinterpret_cast<const uint4*>(qr + (size_t)tok * (2 * W));
-        const uint4 kw = *reinterpret_cast<const uint4*>(kr + tok * 32 + (((lane ^ (tok >> 2)) & 1) << 4));
-        auto add = [](float (&a)[16], const uint4& v) {
+        const uint4 qv = load(qr + (size_t)tok * (2 * W));
+        // Each group of four tokens swaps the two 16-byte halves of K.
+        const uint4 kw = load(kr + tok * 32 + ((col & 31) ^ ((tok & 4) << 2)));
+        auto add = [](float (&a)[V], const uint4& v) {
           const uint32_t w[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
+          for (int i = 0; i < V / 4; ++i) {
             float f0, f1, f2, f3;
             unpackE4m3x4ToF(w[i], f0, f1, f2, f3);
             a[4 * i] += f0; a[4 * i + 1] += f1; a[4 * i + 2] += f2; a[4 * i + 3] += f3;
@@ -572,10 +590,10 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
     }
     const float inv = 1.f / (float)max(cnt, 1);
 #pragma unroll
-    for (int e = 0; e < 16; ++e) {
+    for (int e = 0; e < V; ++e) {
       if (!isfinite(aq[e]) || !isfinite(ak[e])) bad = true;
-      sQ[t * W + lane * 16 + e] = __float2half_rn(aq[e] * inv);
-      sK[t * KP + lane * 16 + e] = __float2half_rn(ak[e] * inv);
+      sQ[t * W + col + e] = __float2half_rn(aq[e] * inv);
+      sK[t * KP + col + e] = __float2half_rn(ak[e] * inv);
     }
   }
   const bool dense = __syncthreads_or(bad) != 0;
@@ -583,7 +601,7 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
   const uint64_t fullM = tiles >= 64 ? ~0ull : ((1ull << tiles) - 1ull);
   const int kWant = min(max(topK, 3), tiles);
 #pragma unroll 1
-  for (int it = warp; it < heads * tiles; it += 8) {
+  for (int it = warp; it < heads * tiles; it += WIDE_WARPS) {
     const int h = it / tiles, qt = it - h * tiles;
     uint64_t m = 0ull;
     if (dense || kWant >= tiles) {
@@ -664,7 +682,7 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
     attr = true;
   }
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
-  seerWideMaskK<<<(n + 3) / 4, 256, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
+  seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
       q8, kv, bMax, n, tiles, heads, topK, chainFloor, spBuf);
 }
 #endif
