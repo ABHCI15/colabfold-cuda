@@ -45,6 +45,6 @@ void packWeight(const half* wHalf, int ldW, int C, int N_out,
 void run(int cc, const half* X, const half* wHalf, int ldW,
          const int8_t* w8, const float* sW,
          half* Y, int ldY, int ns, int nTok, int C, int N_out,
-         unsigned char* work, cudaStream_t stream);
+         unsigned char* work, unsigned* ovf, cudaStream_t stream);
 
 }  // namespace diff_qkv_mc_i8

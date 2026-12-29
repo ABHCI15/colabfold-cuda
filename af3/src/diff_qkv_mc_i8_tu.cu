@@ -7,13 +7,14 @@
 //   - 100% full-compute (zero skipped tokens/channels), S=1 == S=5 exact (per-sample mu_s).
 //   - Row-isolated NaN/Inf propagation: non-finite elements excluded from mu_s while setting
 //     sX[r] = NAN so exact NaN propagates to row r without poisoning clean rows.
-//   - 0 B stack frame / 0 B spills across sm_75/80/86/89/90 under -O1 --use_fast_math and -O3.
+//   - Nonfinite half outputs flag a retry, including overflow on conversion.
 //   - ST=4 (64 KB SMEM, 2 CTAs/SM) on sm_80 (164 KB), ST=3 (48 KB SMEM, 2 CTAs/SM) on sm_86/89.
 
 #include "diff_qkv_mc_i8.h"
 
 #include <cmath>
 #include <cstdint>
+#include <climits>
 
 #ifndef LF_DIFF_QKV_MC_I8_MIN_N
 #define LF_DIFF_QKV_MC_I8_MIN_N 256
@@ -444,6 +445,19 @@ __device__ __forceinline__ void mma_s8_16832(int& d0, int& d1, int& d2, int& d3,
     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
   );
 }
+
+// Inspect the stored half, including overflow caused by the conversion itself.
+// As in diffi8, exponent 31 carries into that half's sign bit.
+__device__ __forceinline__ half2 watchHalf(half2 v, uint32_t& bad) {
+  const uint32_t bits = (uint32_t)__half_as_ushort(__low2half(v)) |
+                        ((uint32_t)__half_as_ushort(__high2half(v)) << 16);
+  bad |= (bits & 0x7c007c00u) + 0x04000400u;
+  return v;
+}
+__device__ __forceinline__ half watchHalf(half v, uint32_t& bad) {
+  bad |= (__half_as_ushort(v) & 0x7c00u) + 0x0400u;
+  return v;
+}
 #endif
 
 // Kernel 4: Multi-stage cp.async XOR-swizzled 128x128 INT8 IMMA GEMM + exact FP32 bMu epilogue.
@@ -457,7 +471,7 @@ gemm_mc_rhad256_128x128_k(const int8_t* __restrict__ X8,
                           const float* __restrict__ sW,
                           const float* __restrict__ bMu,
                           half* __restrict__ Y,
-                          int rows, int nTok, int N_out, int ldY) {
+                          int rows, int nTok, int N_out, int ldY, unsigned* ovf) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   // L2-friendly 8-tile M-swizzle across N tiles
   const int gridM = (int)gridDim.y;
@@ -576,6 +590,7 @@ gemm_mc_rhad256_128x128_k(const int8_t* __restrict__ X8,
     __syncthreads();
   }
 
+  uint32_t bad = 0;
   const bool vec2Ok = ((ldY & 1) == 0) && ((((uintptr_t)Y) & 3u) == 0u);
   #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
@@ -595,30 +610,31 @@ gemm_mc_rhad256_128x128_k(const int8_t* __restrict__ X8,
       const float w1 = (c0 + 1 < N_out) ? sW[c0 + 1] : 0.0f;
       if (vec2Ok && c0 + 1 < N_out) {
         if (r0 < rows) {
-          *reinterpret_cast<half2*>(y0 + c0) = __floats2half2_rn(
+          *reinterpret_cast<half2*>(y0 + c0) = watchHalf(__floats2half2_rn(
               (float)d[mi][ni][0] * (sx0 * w0) + bm0[c0],
-              (float)d[mi][ni][1] * (sx0 * w1) + bm0[c0 + 1]);
+              (float)d[mi][ni][1] * (sx0 * w1) + bm0[c0 + 1]), bad);
         }
         if (r1 < rows) {
-          *reinterpret_cast<half2*>(y1 + c0) = __floats2half2_rn(
+          *reinterpret_cast<half2*>(y1 + c0) = watchHalf(__floats2half2_rn(
               (float)d[mi][ni][2] * (sx1 * w0) + bm1[c0],
-              (float)d[mi][ni][3] * (sx1 * w1) + bm1[c0 + 1]);
+              (float)d[mi][ni][3] * (sx1 * w1) + bm1[c0 + 1]), bad);
         }
       } else {
         if (r0 < rows) {
-          if (c0 < N_out)     y0[c0]     = __float2half((float)d[mi][ni][0] * (sx0 * w0) + bm0[c0]);
-          if (c0 + 1 < N_out) y0[c0 + 1] = __float2half((float)d[mi][ni][1] * (sx0 * w1) + bm0[c0 + 1]);
+          if (c0 < N_out)     y0[c0]     = watchHalf(__float2half((float)d[mi][ni][0] * (sx0 * w0) + bm0[c0]), bad);
+          if (c0 + 1 < N_out) y0[c0 + 1] = watchHalf(__float2half((float)d[mi][ni][1] * (sx0 * w1) + bm0[c0 + 1]), bad);
         }
         if (r1 < rows) {
-          if (c0 < N_out)     y1[c0]     = __float2half((float)d[mi][ni][2] * (sx1 * w0) + bm1[c0]);
-          if (c0 + 1 < N_out) y1[c0 + 1] = __float2half((float)d[mi][ni][3] * (sx1 * w1) + bm1[c0 + 1]);
+          if (c0 < N_out)     y1[c0]     = watchHalf(__float2half((float)d[mi][ni][2] * (sx1 * w0) + bm1[c0]), bad);
+          if (c0 + 1 < N_out) y1[c0 + 1] = watchHalf(__float2half((float)d[mi][ni][3] * (sx1 * w1) + bm1[c0 + 1]), bad);
         }
       }
     }
   }
+  if (bad & 0x80008000u) atomicExch(ovf, 1u);
 #else
   (void)X8; (void)sX; (void)W8; (void)sW; (void)bMu; (void)Y;
-  (void)rows; (void)nTok; (void)N_out; (void)ldY;
+  (void)rows; (void)nTok; (void)N_out; (void)ldY; (void)ovf;
 #endif
 }
 
@@ -668,9 +684,14 @@ bool ready(int cc) {
 bool eligible(int cc, int ns, int nTok, int C, int N_out, int ldW, int ldY) {
 #if LF_DIFF_QKV_MC_I8
   if (cc != 80 && cc != 86 && cc != 87 && cc != 89) return false;
-  if (ns < 1 || nTok < LF_DIFF_QKV_MC_I8_MIN_N) return false;
+  if (ns < 1 || ns > 65535 || nTok < 1 || nTok < LF_DIFF_QKV_MC_I8_MIN_N) return false;
+  // Both the sample grid and the grouped tile grid must fit. The latter
+  // also flattens its CTAs into a signed int in the kernel.
+  const size_t rows = (size_t)ns * nTok;
+  if (rows > 65535u * 128u || N_out > INT_MAX - 127) return false;
   if (C != kCIn) return false;
   if (N_out < 64 || (N_out & 63) != 0) return false;
+  if (((rows + 127) / 128) * ((N_out + 127) / 128) > INT_MAX) return false;
   if (ldW < N_out || ldY < N_out) return false;
   return true;
 #else
@@ -709,7 +730,7 @@ void packWeight(const half* wHalf, int ldW, int C, int N_out,
 void run(int cc, const half* X, const half* wHalf, int ldW,
          const int8_t* w8, const float* sW,
          half* Y, int ldY, int ns, int nTok, int C, int N_out,
-         unsigned char* work, cudaStream_t stream) {
+         unsigned char* work, unsigned* ovf, cudaStream_t stream) {
 #if LF_DIFF_QKV_MC_I8
   const int rows = ns * nTok;
   const size_t x8B = align256((size_t)rows * (size_t)C);
@@ -730,13 +751,13 @@ void run(int cc, const half* X, const half* wHalf, int ldW,
 
   const dim3 gGrid((unsigned)((N_out + 127) / 128), (unsigned)((rows + 127) / 128));
   if (useSt4(cc)) {
-    gemm_mc_rhad256_128x128_k<4><<<gGrid, 256, 65536, stream>>>(x8, sX, w8, sW, bMu, Y, rows, nTok, N_out, ldY);
+    gemm_mc_rhad256_128x128_k<4><<<gGrid, 256, 65536, stream>>>(x8, sX, w8, sW, bMu, Y, rows, nTok, N_out, ldY, ovf);
   } else {
-    gemm_mc_rhad256_128x128_k<3><<<gGrid, 256, 49152, stream>>>(x8, sX, w8, sW, bMu, Y, rows, nTok, N_out, ldY);
+    gemm_mc_rhad256_128x128_k<3><<<gGrid, 256, 49152, stream>>>(x8, sX, w8, sW, bMu, Y, rows, nTok, N_out, ldY, ovf);
   }
 #else
   (void)cc; (void)X; (void)wHalf; (void)ldW; (void)w8; (void)sW;
-  (void)Y; (void)ldY; (void)ns; (void)nTok; (void)C; (void)N_out; (void)work; (void)stream;
+  (void)Y; (void)ldY; (void)ns; (void)nTok; (void)C; (void)N_out; (void)work; (void)ovf; (void)stream;
 #endif
 }
 
