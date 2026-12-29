@@ -865,6 +865,7 @@ static int foldMain(int argc, char** argv) {
     // (IntelliFold-2: 30 folds of 30 of FoldBench's overflowed them on an H100, in 8 and in 16 bits, and ran again with f32 sums; none of 10 did
     // on an A100, a B200, an L40S or an RTX PRO 6000.
     // --define=LF_IF2_HACC=1: tried first, as in the other models)
+    DIFF_LOW16_MODEL = LF_DIFF_LOW16_LEVEL < 0 && ccOf() == 90 ? diffLow16ModelLevel(m) : 0.f;
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif

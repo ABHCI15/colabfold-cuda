@@ -1093,12 +1093,12 @@ inline bool diffLow16Candidate() {
 }
 
 inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
-  if (!(LF_DIFF_LOW16_LEVEL > 0) || !DIFF_HALF || M.flag("trunk.dialect.chaiSampler") || !diffLow16Candidate())
+  if (!(diffLow16Level() > 0) || !DIFF_HALF || M.flag("trunk.dialect.chaiSampler") || !diffLow16Candidate())
     return DiffLow16::Off;
   double gamma0 = 0.8, gammaMin = 1., noiseScale = 1.003, stepScale = 1.5;
   std::vector<float> hats;
   samplerLevels(steps, opt, hats, gamma0, gammaMin, noiseScale, stepScale);
-  const size_t low = std::count_if(hats.begin(), hats.end(), [](float t) { return t < (float)LF_DIFF_LOW16_LEVEL; });
+  const size_t low = std::count_if(hats.begin(), hats.end(), [](float t) { return t < diffLow16Level(); });
   if (!low) return DiffLow16::Off;
   if (LF_DIFF_LOW16_PREP_ONLY) return DiffLow16::PrepOnly;
   if (low == hats.size()) return DiffLow16::Full;
@@ -1140,7 +1140,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   const auto low16 = dfOpt ? dfOpt->low16 : DiffLow16::Off;
   ScopedDenoiser16 precision(low16 == DiffLow16::Full);
   const bool mixed16 = low16 == DiffLow16::Mixed;
-  auto step16 = [&](int step) { return mixed16 && tHats[step - 1] < (float)LF_DIFF_LOW16_LEVEL; };
+  auto step16 = [&](int step) { return mixed16 && tHats[step - 1] < diffLow16Level(); };
   std::vector<float> rot((size_t)steps * ns * 12);
   for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);

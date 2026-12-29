@@ -3692,16 +3692,27 @@ inline bool adaTokGrid(bool a16) {
 // A mixed schedule also keeps native half attention bias and preG raw
 // conditioning at high noise. TOKW8 may still use its separate byte bias.
 // PREP_ONLY measures just the shared preparation without changing step precision.
+// Below 0: each model its own level (af3.cu, diffLow16ModelLevel). 0: off. Above: this level for every model.
 #ifndef LF_DIFF_LOW16_LEVEL
 #define LF_DIFF_LOW16_LEVEL 0.0f
 #endif
+inline LF_TLS float DIFF_LOW16_MODEL = 0.f;
+inline float diffLow16Level() { return LF_DIFF_LOW16_LEVEL < 0 ? DIFF_LOW16_MODEL : (float)LF_DIFF_LOW16_LEVEL; }
+// The lowest of 0.1, 1 and 4 A at which nine complexes (45 samples, H100, --fp8 --approx=2) had their backbone C-N bonds
+// within 0.005 A of --no-fp8 in the mean and within 1.1 times its spread. Models not measured take 4.
+inline float diffLow16ModelLevel(const std::string& m) {
+  if (m == "chai1") return 0.f;                                    // (its sampler has no 8-bit denoiser)
+  if (m == "openbind0" || m == "rosettafold3") return 0.1f;
+  if (m == "protenix2") return 1.f;
+  return 4.f;
+}
 #ifndef LF_DIFF_LOW16_PREP_ONLY
 #define LF_DIFF_LOW16_PREP_ONLY 0
 #endif
 // Some non-Hopper routes, including Lt, deliberately ignore DENOISER16.
 // Keep that policy for ordinary folds, including Chai-1.
 inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
-inline bool diffStep16() { return LF_DIFF_LOW16_LEVEL > 0 && DIFF_LOW16_ACTIVE; }
+inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
 
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
@@ -8150,11 +8161,11 @@ struct ScopedDenoiser16 {
   explicit ScopedDenoiser16(bool full) { if (full) use(true); }
   void use(bool low) {
     DENOISER16 = saved || low;
-    if (LF_DIFF_LOW16_LEVEL > 0) DIFF_LOW16_ACTIVE = wasLow || low;
+    if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
   }
   ~ScopedDenoiser16() {
     if (DENOISER16 != saved) DENOISER16 = saved;
-    if (LF_DIFF_LOW16_LEVEL > 0) DIFF_LOW16_ACTIVE = wasLow;
+    if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
   }
 };
 
