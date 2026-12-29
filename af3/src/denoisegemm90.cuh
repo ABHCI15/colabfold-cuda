@@ -2120,7 +2120,7 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
 #if LF_QKV_HAD256
   if (HAD && (K & 255) == 0) {
     const uint4* vp = reinterpret_cast<const uint4*>(x + (size_t)row * K);
-#if LF_QKV_HAD256_H2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if LF_QKV_HAD256_H2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900      // (max.u16x2 is sm_90 and later)
     if (K == 768) {
       uint32_t u[3][4];
       uint32_t mx = 0u;
