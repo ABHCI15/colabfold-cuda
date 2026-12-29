@@ -40,6 +40,8 @@ static constexpr int MAX_N     = 2048;
 static constexpr int MAX_TILES = 32;
 static constexpr int MAX_RG4   = 512;
 static constexpr int MAX_H     = 16;
+// The metadata selector only launches with four heads. Other paths share SP_BUF_BYTES.
+static constexpr int SELECTOR_HEADS = 4;
 static constexpr size_t SP_BUF_BYTES = (16u + (size_t)MAX_RG4 * MAX_H * MAX_TILES) * sizeof(uint32_t); // 1,048,640 B
 
 // Q/K E4M3 scale contract matching tout90.cuh & goutggin90.cuh (#949 LF_QK_BALANCE):
@@ -160,10 +162,10 @@ inline void ckCuda(cudaError_t e) {
 struct MetaBuf {
   half*     qMean   = nullptr; // [MAX_N][MAX_TILES][128] FP16 (16 MiB)
   uint16_t* kBox    = nullptr; // [MAX_N][MAX_TILES][128] u16 E4M3 {kMin, kMax} (16 MiB)
-  float*    rowLse  = nullptr; // [MAX_H][MAX_N][MAX_TILES] FP32 (4 MiB)
-  float*    bMax    = nullptr; // [MAX_H][MAX_TILES][MAX_TILES] FP32 (64 KiB)
-  uint8_t*  tileBad = nullptr; // [MAX_H][MAX_TILES][MAX_TILES] (16 KiB)
-  uint32_t* mask886 = nullptr; // [MAX_H][MAX_TILES] (2 KiB)
+  float*    rowLse  = nullptr; // [SELECTOR_HEADS][MAX_N][MAX_TILES] FP32 (1 MiB)
+  float*    bMax    = nullptr; // [SELECTOR_HEADS][MAX_TILES][MAX_TILES] FP32 (16 KiB)
+  uint8_t*  tileBad = nullptr; // [SELECTOR_HEADS][MAX_TILES][MAX_TILES] (4 KiB)
+  uint32_t* mask886 = nullptr; // [SELECTOR_HEADS][MAX_TILES] (512 B)
 };
 
 inline MetaBuf& metaDev() {
@@ -172,10 +174,10 @@ inline MetaBuf& metaDev() {
     const size_t elems = (size_t)MAX_N * MAX_TILES * 128u;
     ckCuda(cudaMalloc(&m.qMean,   elems * sizeof(half)));
     ckCuda(cudaMalloc(&m.kBox,    elems * sizeof(uint16_t)));
-    ckCuda(cudaMalloc(&m.rowLse,  (size_t)MAX_H * MAX_N * MAX_TILES * sizeof(float)));
-    ckCuda(cudaMalloc(&m.bMax,    (size_t)MAX_H * MAX_TILES * MAX_TILES * sizeof(float)));
-    ckCuda(cudaMalloc(&m.tileBad, (size_t)MAX_H * MAX_TILES * MAX_TILES * sizeof(uint8_t)));
-    ckCuda(cudaMalloc(&m.mask886, (size_t)MAX_H * MAX_TILES * sizeof(uint32_t)));
+    ckCuda(cudaMalloc(&m.rowLse,  (size_t)SELECTOR_HEADS * MAX_N * MAX_TILES * sizeof(float)));
+    ckCuda(cudaMalloc(&m.bMax,    (size_t)SELECTOR_HEADS * MAX_TILES * MAX_TILES * sizeof(float)));
+    ckCuda(cudaMalloc(&m.tileBad, (size_t)SELECTOR_HEADS * MAX_TILES * MAX_TILES * sizeof(uint8_t)));
+    ckCuda(cudaMalloc(&m.mask886, (size_t)SELECTOR_HEADS * MAX_TILES * sizeof(uint32_t)));
   }
   return m;
 }
