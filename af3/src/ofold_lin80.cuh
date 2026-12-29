@@ -122,10 +122,10 @@ OL80_DEV uint2 quantHalf8Perm(uint4 v, float qSc) {
 static constexpr uint64_t kRHad64MaskLin = 0x8777788878887888ULL;
 OL80_DEV void rhad64_16x4(float& v0, float& v1, float& v2, float& v3, int sl16, unsigned mask16) {
   const uint32_t m4 = (uint32_t)((kRHad64MaskLin >> (sl16 * 4)) & 0xfu);
-  v0 = __uint_as_float(__float_as_uint(v0) ^ ((m4 & 1u) << 31));
-  v1 = __uint_as_float(__float_as_uint(v1) ^ ((m4 & 2u) << 30));
-  v2 = __uint_as_float(__float_as_uint(v2) ^ ((m4 & 4u) << 29));
-  v3 = __uint_as_float(__float_as_uint(v3) ^ ((m4 & 8u) << 28));
+  v0 = __uint_as_float(__float_as_uint(v0) ^ ((m4 & 1u) << 31)) * 0.125f;
+  v1 = __uint_as_float(__float_as_uint(v1) ^ ((m4 & 2u) << 30)) * 0.125f;
+  v2 = __uint_as_float(__float_as_uint(v2) ^ ((m4 & 4u) << 29)) * 0.125f;
+  v3 = __uint_as_float(__float_as_uint(v3) ^ ((m4 & 8u) << 28)) * 0.125f;
   float t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
   v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
 #pragma unroll
@@ -140,13 +140,12 @@ OL80_DEV void rhad64_16x4(float& v0, float& v1, float& v2, float& v3, int sl16, 
     v2 = neg ? (p2 - v2) : (p2 + v2);
     v3 = neg ? (p3 - v3) : (p3 + v3);
   }
-  v0 *= 0.125f; v1 *= 0.125f; v2 *= 0.125f; v3 *= 0.125f;
 }
 OL80_DEV void rhad64_8x8(float (&v)[8], int sl8, unsigned mask8) {
   const uint32_t m8 = (uint32_t)((kRHad64MaskLin >> (sl8 * 8)) & 0xffu);
 #pragma unroll
   for (int i = 0; i < 8; ++i)
-    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31));
+    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31)) * 0.125f;
   const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
   const float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
   const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
@@ -162,8 +161,6 @@ OL80_DEV void rhad64_8x8(float (&v)[8], int sl8, unsigned mask8) {
       v[i] = neg ? (peer - v[i]) : (peer + v[i]);
     }
   }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] *= 0.125f;
 }
 #endif
 // Adaptive L2 tile mapping: keep bn inner (GM=1) for gridN <= 4 (N <= 512) so all N-tiles share X in L2;
@@ -1029,9 +1026,13 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
   int8_t* dstRow = out8 + (size_t)row * (size_t)K;
   if (row >= rows) {
     if (lane == 0) outSc[row] = 0.f;
-    uint2* dst8 = reinterpret_cast<uint2*>(dstRow);
-    const int n8 = K >> 3;
-    for (int i = lane; i < n8; i += 32) dst8[i] = make_uint2(0u, 0u);
+    if ((K & 7) == 0 && (((uintptr_t)dstRow & 7u) == 0)) {
+      uint2* dst8 = reinterpret_cast<uint2*>(dstRow);
+      const int n8 = K >> 3;
+      for (int i = lane; i < n8; i += 32) dst8[i] = make_uint2(0u, 0u);
+    } else {
+      for (int k = lane; k < K; k += 32) dstRow[k] = (int8_t)0;
+    }
     return;
   }
   const TX* srcRow = x + (size_t)row * (size_t)ldx;
@@ -1057,6 +1058,7 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
     const float mx = __uint_as_float(uMax);
     const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
     if (lane == 0) outSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
+    const bool alignedDst4 = ((((uintptr_t)dstRow) & 3u) == 0);
     for (int k0 = sub16 * 64; k0 < K; k0 += 128) {
       uint32_t q4 = 0u;
       if (ok) {
@@ -1067,13 +1069,21 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
         rhad64_16x4(v0, v1, v2, v3, sl16, mask16);
         q4 = q4s8Perm(v0, v1, v2, v3, qSc);
       }
-      *reinterpret_cast<uint32_t*>(dstRow + k0 + sl16 * 4) = q4;
+      int8_t* d4 = dstRow + k0 + sl16 * 4;
+      if (alignedDst4) {
+        *reinterpret_cast<uint32_t*>(d4) = q4;
+      } else {
+        d4[0] = (int8_t)(q4 & 0xffu);
+        d4[1] = (int8_t)((q4 >> 8) & 0xffu);
+        d4[2] = (int8_t)((q4 >> 16) & 0xffu);
+        d4[3] = (int8_t)((q4 >> 24) & 0xffu);
+      }
     }
     return;
   }
 #endif
   if constexpr (std::is_same_v<TX, half>) {
-    if ((K & 7) == 0 && (ldx & 7) == 0 && (((uintptr_t)srcRow & 15u) == 0)) {
+    if ((K & 7) == 0 && (ldx & 7) == 0 && (((uintptr_t)srcRow & 15u) == 0) && (((uintptr_t)dstRow & 7u) == 0)) {
       const uint4* s4 = reinterpret_cast<const uint4*>(srcRow);
       const int n8 = K >> 3;
       for (int i = lane; i < n8; i += 32) {
@@ -1115,7 +1125,7 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
       return;
     }
   } else if constexpr (std::is_same_v<TX, float>) {
-    if ((K & 3) == 0 && (ldx & 3) == 0 && (((uintptr_t)srcRow & 15u) == 0)) {
+    if ((K & 3) == 0 && (ldx & 3) == 0 && (((uintptr_t)srcRow & 15u) == 0) && (((uintptr_t)dstRow & 3u) == 0)) {
       const float4* s4 = reinterpret_cast<const float4*>(srcRow);
       const int n4 = K >> 2;
       for (int i = lane; i < n4; i += 32) {
@@ -1207,7 +1217,7 @@ quantRowI8HalfRegK(const half* __restrict__ x, int8_t* __restrict__ out8, float*
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool ok = (!nonFin) && (uMax > 0x0d800000u);
   const float mx = __uint_as_float(uMax);
-  const float qSc = ok ? (127.f * __frcp_rn(mx)) : 0.f;
+  const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (lane == 0) outSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
 #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -1349,7 +1359,7 @@ quantRowI8Half128K(const half* __restrict__ x, int8_t* __restrict__ out8, float*
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool ok = (!nonFin) && (uMax > 0x0d800000u);
   const float mx = __uint_as_float(uMax);
-  const float qSc = ok ? (127.f * __frcp_rn(mx)) : 0.f;
+  const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (hl == 0) outSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
   uint2 q = make_uint2(0u, 0u);
   if (ok) {
@@ -3141,25 +3151,12 @@ triTransposeLn128K(const TU* __restrict__ ag, int8_t* __restrict__ outI8, float*
   __syncthreads();
 
   float wk[4], bk[4];
-#if LF_OFOLD_RHAD64_I8 && OL80_HAS_I8
-  const int sub16 = lane >> 4;
-  const int sl16 = lane & 15;
-  const unsigned mask16 = 0xffffu << (sub16 * 16);
-  const int cBase = sub16 * 64 + sl16 * 4;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const int c = OUT_I8 ? (cBase + k) : (lane + 32 * k);
-    wk[k] = nw ? nw[c] : 1.f;
-    bk[k] = nb ? nb[c] : 0.f;
-  }
-#else
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int c = lane + 32 * k;
     wk[k] = nw ? nw[c] : 1.f;
     bk[k] = nb ? nb[c] : 0.f;
   }
-#endif
   const float invH = 1.f / 128.f;
   for (int r = 0; r < 4; ++r) {
     const int jl = warp * 4 + r;
@@ -3167,13 +3164,8 @@ triTransposeLn128K(const TU* __restrict__ ag, int8_t* __restrict__ outI8, float*
     if (jj >= T) continue;
     float v[4];
     float s = 0.f;
-#if LF_OFOLD_RHAD64_I8 && OL80_HAS_I8
-#pragma unroll
-    for (int k = 0; k < 4; ++k) { v[k] = smem[jl][OUT_I8 ? (cBase + k) : (lane + 32 * k)]; s += v[k]; }
-#else
 #pragma unroll
     for (int k = 0; k < 4; ++k) { v[k] = smem[jl][lane + 32 * k]; s += v[k]; }
-#endif
 #pragma unroll
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     const float mu = s * invH;
@@ -3191,14 +3183,10 @@ triTransposeLn128K(const TU* __restrict__ ag, int8_t* __restrict__ outI8, float*
       if (nw) t *= wk[k];
       if (nb) t += bk[k];
       yv[k] = t;
+      if constexpr (OUT_I8) uMax = max(uMax, __float_as_uint(t) & 0x7fffffffu);
     }
     const size_t rowIdx = (size_t)i * (size_t)T + (size_t)jj;
     if constexpr (OUT_I8) {
-#if LF_OFOLD_RHAD64_I8 && OL80_HAS_I8
-      rhad64_16x4(yv[0], yv[1], yv[2], yv[3], sl16, mask16);
-#endif
-#pragma unroll
-      for (int k = 0; k < 4; ++k) uMax = max(uMax, __float_as_uint(yv[k]) & 0x7fffffffu);
 #pragma unroll
       for (int o = 16; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, o));
       const bool nonFin = (uMax >= 0x7f800000u);
@@ -3206,16 +3194,11 @@ triTransposeLn128K(const TU* __restrict__ ag, int8_t* __restrict__ outI8, float*
       const float mx = __uint_as_float(uMax);
       const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
       if (lane == 0) outSc[rowIdx] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
-#if LF_OFOLD_RHAD64_I8 && OL80_HAS_I8
-      uint32_t* dst4 = reinterpret_cast<uint32_t*>(outI8 + rowIdx * 128u);
-      dst4[sub16 * 16 + sl16] = ok ? q4s8Perm(yv[0], yv[1], yv[2], yv[3], qSc) : 0u;
-#else
       int8_t* dst = outI8 + rowIdx * 128u;
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         dst[lane + 32 * k] = ok ? (int8_t)(__float_as_uint(yv[k] * qSc + 12582912.f) & 255u) : (int8_t)0;
       }
-#endif
     } else {
       half* dst = outH + rowIdx * 128u;
 #pragma unroll

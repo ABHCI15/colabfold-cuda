@@ -6408,9 +6408,9 @@ template <bool IN_HALF>
 inline bool moeSwiglu80I8W6Impl(const L& ff, const float* xF, const half* xH, float* out, size_t P, int C, int Hd,
                                 const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   const Wp wRouter = ff("router/weight");
-  const bool useTcRouter = (wRouter.h != nullptr) && (C % 32 == 0);
+  const bool useTcRouter = (wRouter.h != nullptr) && (C % 32 == 0) && ((((uintptr_t)wRouter.h) & 15u) == 0);
   if constexpr (IN_HALF) {
-    if (!useTcRouter) return false;
+    if (!useTcRouter || ((((uintptr_t)xH) & 15u) != 0)) return false;
   }
   const L se = ff.sub("shared_expert");
   const Wp sw1 = se("gate_projection/weight");
@@ -6855,7 +6855,7 @@ inline bool moeSwiglu80F16W6(const L& ff, const float* x, float* out, size_t P, 
 inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P, int C, int Hd,
                                const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   const Wp wRouter = ff("router/weight");
-  if (!wRouter.h || (C % 32 != 0)) return false;
+  if (!wRouter.h || (C % 32 != 0) || ((((uintptr_t)wRouter.h | (uintptr_t)xH) & 15u) != 0)) return false;
   const bool fusedSmall = (C == 64 && (Hd == 16 || Hd == 32));
   if (fusedSmall) return false;
 #if LF_OFOLD_MOE80_W6
@@ -7238,19 +7238,78 @@ inline void moeHalfToFloat(float* d, const half* s, size_t n) {
   if (n) moeHalfToFloatK<<<blocks(n), 256, 0, STREAM>>>(d, s, n);
 }
 
+// Preflight predicate: returns true iff moeSwigluHalf will execute a native half* sm_80+ kernel
+// without falling back to moeHalfToFloat + moeSwiglu (which would add FP16 rounding + peak scratch).
+// Outside capture this also primes any packed I8 MoE weights; inside capture it probes without allocating.
+inline bool canMoeSwigluHalfNative(const L& ff, int C) {
+#if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
+  if (EXACT || C <= 0 || (C % 32 != 0) || !useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE)) return false;
+  const Wp wRouter = ff("router/weight");
+  if (!wRouter.h || ((((uintptr_t)wRouter.h) & 15u) != 0)) return false;
+  const int Hd = ff.dim("gate_weight", 1);
+  if (C == 64 && (Hd == 16 || Hd == 32)) return false;
+  const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
+  if (!w1.h || !w2.h || !w3.h) return false;
+  const L se = ff.sub("shared_expert");
+  const Wp sw1 = se("gate_projection/weight"), sw2 = se("value_projection/weight"), sw3 = se("output_projection/weight");
+  if (!sw1.h || !sw2.h || !sw3.h) return false;
+  if (!moe80::canDispatch80(C, Hd)) return false;
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+#if LF_OFOLD_MOE80_W6
+  if (!useW6OnDevice(LF_OFOLD_MOE80_W6)) return false;
+  const int grp = (Hd % 64 == 0) ? 64 : 32;
+  const int numGroups = (Hd + grp - 1) / grp;
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
+                      + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
+                      + 2 * (size_t)TOPK * (size_t)C
+                      + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+  if (fixed >= cap || perRow > cap - fixed) return false;
+  if (!moe80::getPackedWeightI8(w1.h, (size_t)NE * (size_t)Hd, C) ||
+      !moe80::getPackedWeightI8(w2.h, (size_t)NE * (size_t)Hd, C) ||
+      !moe80::getPackedWeightI8(w3.h, (size_t)NE * (size_t)C, Hd) ||
+      !moe80::getPackedWeightI8(sw1.h, (size_t)Hd, C) ||
+      !moe80::getPackedWeightI8(sw2.h, (size_t)Hd, C) ||
+      !moe80::getPackedWeightI8(sw3.h, (size_t)C, Hd)) {
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+#else
+#if LF_OFOLD_MOE80_W6
+  const bool useS16 = useW6OnDevice(LF_OFOLD_MOE80_W6);
+#else
+  constexpr bool useS16 = false;
+#endif
+  const int maxNumN = (C + 63) / 64;
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = useS16
+      ? (8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)maxNumN + 2 * (size_t)Hd))
+      : (8192 + (size_t)(NE + 1) * 128 * (4 + 4 * (size_t)C + 2 * (size_t)Hd));
+  const size_t perRow = useS16
+      ? (4 * (2 * (size_t)TOPK + 1) + 4 * ((size_t)TOPK + (size_t)TOPK * (size_t)maxNumN)
+         + 2 * ((size_t)TOPK * ((size_t)Hd + (size_t)C)))
+      : (4 * (2 * (size_t)TOPK + 1) + 4 * ((size_t)TOPK + (size_t)TOPK * (size_t)C)
+         + 2 * ((size_t)TOPK * (size_t)Hd));
+  return fixed < cap && perRow <= cap - fixed;
+#endif
+#else
+  (void)ff; (void)C;
+  return false;
+#endif
+}
+
 // Direct half* MoE entrypoint (zero float* intermediate when LF_OFOLD_HALF_MOE_BRIDGE=1; clean float fallback otherwise).
 inline void moeSwigluHalf(const L& ff, const half* xH, float* out, size_t P, int C, const int* groups, const float* valid) {
   if (!P) return;
 #if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
-  if (useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE)) {
+  if ((((uintptr_t)xH) & 15u) == 0 && canMoeSwigluHalfNative(ff, C)) {
     const int Hd = ff.dim("gate_weight", 1);
     const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
-    if (!EXACT && w1.h && w2.h && w3.h && moe80::canDispatch80(C, Hd)) {
-      const L se = ff.sub("shared_expert");
-      if (se("gate_projection/weight").h && se("value_projection/weight").h && se("output_projection/weight").h) {
-        if (moe80::moeSwiglu80Half(ff, xH, out, P, C, Hd, w1, w2, w3, groups, valid)) return;
-      }
-    }
+    if (moe80::moeSwiglu80Half(ff, xH, out, P, C, Hd, w1, w2, w3, groups, valid)) return;
   }
 #endif
   float* xF = tmpf(P * (size_t)C);
