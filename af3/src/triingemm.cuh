@@ -646,7 +646,9 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // but on a Hopper card in 8-bit, whose tinw90 takes 320 and 448 of a bf16 pair below)
   const bool wide90 = (C == 320 || C == 448) && PAIR16 && tinw90::enabled();
 #if LF_WIDEGEMM80
-  const bool wide448 = (!(LF_SKIP_TRIIN_GEMM448_SM89 && ccOf() == 89) && C == 448) && PAIR16 && widegemm80::eligibleCard();
+  const bool skip448Sm89 = LF_SKIP_TRIIN_GEMM448_SM89 && ccOf() == 89 && sizeof(TA) == 1 &&
+                           !(LF_TG_H16_SM12 && LF_WIDE_H16_SM89 && lfmath::allowApprox() && haccAllowed());
+  const bool wide448 = (!skip448Sm89 && C == 448) && PAIR16 && widegemm80::eligibleCard();
   if (!wide90 && !wide448 && (C < 384 || C % 128 != 0)) return false;
 #else
   if (!wide90 && (C < 384 || C % 128 != 0)) return false;
