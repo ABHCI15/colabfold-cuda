@@ -216,6 +216,15 @@ void testBondedSingularities() {
     check(std::isnan(omm::safeTorsionCos(nanfVal, 1.f, 1.f)), "torsion cos propagates NaN");
     omm::safeTorsionCoefs(10.f, 0.04f, 0.2f, nanfVal, 0.01f, 0.02f, -0.01f, im, in_, p, r);
     check(std::isnan(im), "torsion coefs propagate NaN");
+
+    // 3. Large/small norms avoid m2*n2 float32 overflow/underflow in safeTorsionCos; numerator NaNs never swallowed on 0/0.
+    check(std::fabs(omm::safeTorsionCos(-1e20f, 1e20f, 1e20f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 overflow");
+    check(std::fabs(omm::safeTorsionCos(-1e-24f, 1e-24f, 1e-24f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 underflow");
+    check(std::isnan(omm::safeTorsionCos(nanfVal, 0.f, 1.f)), "safeTorsionCos propagates NaN dotMN when mn=0");
+    check(std::isnan(omm::safeBondScale(nanfVal, 0.f, 0.15f)), "safeBondScale propagates NaN k when r=0");
+    check(std::isnan(omm::safeBondScale(1000.f, 0.f, nanfVal)), "safeBondScale propagates NaN r0 when r=0");
+    omm::safeTorsionCoefs(nanfVal, 0.f, 0.f, 0.f, 0.f, nanfVal, nanfVal, im, in_, p, r);
+    check(std::isnan(im) && std::isnan(in_) && std::isnan(p) && std::isnan(r), "safeTorsionCoefs propagates numerator NaNs on 0/0");
 }
 
 void testLbfgsCompactCoefs() {
