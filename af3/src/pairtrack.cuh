@@ -4510,7 +4510,66 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
-#if LF_GOUT_TRANS8H_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair && tr && C == 128 && Wd == 128 && !g128I8 &&
+            mx8tr12::GOUT_FUSE.want
+#if LF_GATE_OUT_SM12
+            && (!go12::GATE_OUT12.in || go12::GATE_OUT12.att)
+#endif
+        ) {
+          const half* Wout = Wh(pre + ".outputProjection");
+#if LF_GATE_OUT_SM12
+          const bool makeGate = go12::GATE_OUT12.att;
+          const half* WqG = makeGate ? go12::GATE_OUT12.Wq : nullptr;
+          const float* gmG = makeGate ? go12::GATE_OUT12.gamma : nullptr;
+          const float* btG = makeGate ? go12::GATE_OUT12.beta : nullptr;
+          const float* qbG = makeGate ? go12::GATE_OUT12.qb : nullptr;
+          const bool gateOk = !makeGate || (WqG && gmG && btG &&
+              ((((uintptr_t)WqG | (uintptr_t)gmG | (uintptr_t)btG) & 15) == 0) &&
+              (!qbG || (((uintptr_t)qbG & 7) == 0)));
+#else
+          const bool makeGate = false;
+          const half* WqG = nullptr;
+          const float* gmG = nullptr;
+          const float* btG = nullptr;
+          const float* qbG = nullptr;
+          const bool gateOk = true;
+#endif
+          if (gateOk &&
+              ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)pair |
+                 (uintptr_t)mx8tr12::GOUT_FUSE.lnScale | (uintptr_t)mx8tr12::GOUT_FUSE.lnOffset |
+                 (uintptr_t)mx8tr12::GOUT_FUSE.wimg) & 15) == 0) &&
+              (!outBias || (((uintptr_t)outBias & 15) == 0))) {
+#if LF_GOUT_MX8TR_HEADS_SM12
+            if (LF_TRANS_HEADS && LF_MXFP8_TRANS_HEADS && mx8tr12::GOUT_FUSE.doneRows == 0 && !mx8tr12::GOUT_FUSE.hOut &&
+                TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made) {
+              TRANS_HEADS.arm();
+              if (TRANS_HEADS.scale && TRANS_HEADS.offset && TRANS_HEADS.w && TRANS_HEADS.out &&
+                  ((((uintptr_t)TRANS_HEADS.scale | (uintptr_t)TRANS_HEADS.offset | (uintptr_t)TRANS_HEADS.w) & 15) == 0)) {
+                mx8tr12::GOUT_FUSE.hScale = TRANS_HEADS.scale;
+                mx8tr12::GOUT_FUSE.hOffset = TRANS_HEADS.offset;
+                mx8tr12::GOUT_FUSE.Wh = TRANS_HEADS.w;
+                mx8tr12::GOUT_FUSE.hOut = TRANS_HEADS.out;
+              }
+            }
+#endif
+            fl90::PV_HACC_USED = true;
+            const mx8tr12::Heads hd{mx8tr12::GOUT_FUSE.hScale, mx8tr12::GOUT_FUSE.hOffset,
+                                    mx8tr12::GOUT_FUSE.Wh, mx8tr12::GOUT_FUSE.hOut};
+            mx8tr12::launchGout(makeGate, gathered, Wout, outBias, WqG, gmG, btG, qbG, pair,
+                                mx8tr12::GOUT_FUSE.lnScale, mx8tr12::GOUT_FUSE.lnOffset,
+                                mx8tr12::GOUT_FUSE.wimg,
+                                n, r0, rows, mx8tr12::GOUT_FUSE.I, mx8tr12::GOUT_FUSE.pvOvf,
+                                hd.out ? &hd : nullptr, STREAM);
+            mx8tr12::GOUT_FUSE.doneRows += rows * (size_t)n;
+            outFused80 = true;
+#if LF_GATE_OUT_SM12
+            if (makeGate) { go12::GATE_OUT12.out = true; }
+#endif
+          }
+        }
+#endif
+#if (LF_GOUT_TRANS8H_SM12 || (LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16)) && defined(LF_AF3_MAIN_TU)
         if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair
 #else
         if (!fl90::GATE_OUT.in && into(pair) == pair
@@ -6025,6 +6084,44 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
 #endif
+#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && !LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+      if (!pairfuse80::FUSE_TRANS.want
+#if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12)
+          && !gout_trans8h_ada::FUSE.want
+#endif
+          && fp8Tensor() && (ccOf() == 120 || ccOf() == 121) &&
+          gemm16Sms() >= LF_GOUT_MX8TR_SM12_SMS && n > 0 && n >= LF_GOUT_MX8TR_SM12_MIN &&
+          PAIR16 && C == 128 && heads * D == 128 &&
+#if LF_MXFP8_TRANS_SM12 == 1
+          MXFP8_TRANS_MODEL && !lfmath::allowApprox() &&
+#elif LF_MXFP8_TRANS_SM12 == 2
+          lfmath::allowApprox() &&
+#endif
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
+          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
+          fitsSmem(mx8tr12::GOUT_SMEM)) {
+        const size_t w1Len = lenW(trP + ".transition1");
+        const int I = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+        unsigned* ovf = nullptr;
+        if (I > 0 && (I % mx8tr12::NC) == 0 && mx8tr12::readyGoutDev(ovf)) {
+          const float* trScale = W(trP + ".inputLayerNormScale");
+          const float* trOffset = W(trP + ".inputLayerNormOffset");
+          if ((((uintptr_t)trScale | (uintptr_t)trOffset) & 15) == 0) {
+            const uint8_t* wimg = mx8tr12::weights(trP + ".mx8tr12", Wh(trP + ".transition1"), Wh(trP + ".transition2"), I);
+            if (wimg && (((uintptr_t)wimg & 15) == 0)) {
+              mx8tr12::GOUT_FUSE = {};
+              mx8tr12::GOUT_FUSE.want = true;
+              mx8tr12::GOUT_FUSE.lnScale = trScale;
+              mx8tr12::GOUT_FUSE.lnOffset = trOffset;
+              mx8tr12::GOUT_FUSE.wimg = wimg;
+              mx8tr12::GOUT_FUSE.I = I;
+              mx8tr12::GOUT_FUSE.pvOvf = ovf;
+            }
+          }
+        }
+      }
+#endif
     }
 #if LF_GT3_TIN8
     if constexpr (std::is_same_v<T, half>) {
@@ -6114,6 +6211,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
     transDone = transDone || transDoneAda8h;
     gout_trans8h_ada::FUSE = {};
+#endif
+#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    const bool transDoneMx8 = mx8tr12::GOUT_FUSE.doneRows == (size_t)n * n;
+    if (mx8tr12::GOUT_FUSE.doneRows && !transDoneMx8) { fprintf(stderr, "pairUpdates: partial goutMx8tr12 fusion\n"); lfExit(1); }
+#if LF_GOUT_MX8TR_HEADS_SM12
+    if (transDoneMx8 && mx8tr12::GOUT_FUSE.hOut) { TRANS_HEADS.made = true; }
+#endif
+    transDone = transDone || transDoneMx8;
+    mx8tr12::GOUT_FUSE = {};
 #endif
     if (releaseBetween) releaseScratch({ "grid." });
   }

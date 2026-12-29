@@ -21,6 +21,18 @@
 #ifndef LF_MX8TR_WAVES_SM12
 #define LF_MX8TR_WAVES_SM12 1       // 1: extend waveForm to high-SM sm_120 (sms >= 170: RTX 5090 / PRO 6000); 0: stock sms < 114 only
 #endif
+#ifndef LF_GOUT_MX8TR_SM12
+#define LF_GOUT_MX8TR_SM12 1        // 1: fuse pairAttention2 (col) gridOutGK/gridOutK + mx8Trans12K (+ NH=16 lnHeadsK) on sm_120a/sm_121a
+#endif
+#ifndef LF_GOUT_MX8TR_SM12_SMS
+#define LF_GOUT_MX8TR_SM12_SMS 0    // min SM count for fused goutMx8Trans12K (0: all sm_120a/sm_121a)
+#endif
+#ifndef LF_GOUT_MX8TR_SM12_MIN
+#define LF_GOUT_MX8TR_SM12_MIN 1    // min sequence length n for fused goutMx8Trans12K
+#endif
+#ifndef LF_GOUT_MX8TR_HEADS_SM12
+#define LF_GOUT_MX8TR_HEADS_SM12 1  // 1: also fuse NH=16 TRANS_HEADS (lnHeadsK<128,16>) epilogue off Z_new in SMEM
+#endif
 #if LF_MXFP8_TRANS_SM12
 #include <cstdint>
 #include <cstddef>
@@ -47,5 +59,22 @@ void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream
 // heads (a bf16 pair only): the rows' pair logits as well, lnHeadsK's bytes.
 void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const uint8_t* wimg,
             size_t rows, int I, unsigned* pvOvf, cudaStream_t stream, const Heads* heads = nullptr);
+
+#if LF_GOUT_MX8TR_SM12
+constexpr size_t GOUT_SMEM = 49152; // 32 KB Zmid + 16 KB staged weights -> 2 CTAs/SM (16 warps/SM) on sm_120a/sm_121a
+// Verifies native sm_120a/sm_121a SASS (probe launch-bound == 32 and ptxVersion in {120, 121}) and raises dynamic SMEM
+// on the current device for all fused goutMx8Trans12K forms. Must be called outside CUDA graph capture.
+bool readyGout();
+
+// Launches fused GridCol Out (+ optional go12::GATE_OUT12 gate recompute) + MXFP8 SwiGLU pairTransition (+ optional NH=16 lnHeadsK).
+// 0-ULP bit-exact to stock go12::gridOutGK/gridOutK(tr=true) + mx8Trans12K<P16, NH> on BF16 pairs (C=128, I%32==0).
+void launchGout(bool makeGate,
+                const half* gathered, const half* Wout, const float* ob,
+                const half* Wq, const float* goGamma, const float* goBeta, const float* qb,
+                float* pair, const float* lnScale, const float* lnOffset,
+                const uint8_t* wimg,
+                int n, size_t r0Chunk, size_t rowsChunk, int I, unsigned* pvOvf,
+                const Heads* heads, cudaStream_t stream);
+#endif
 }  // namespace mx8tr12
 #endif

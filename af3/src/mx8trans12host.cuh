@@ -61,5 +61,40 @@ inline bool run(float* x, size_t rows, int C_in, int I, const std::string& pre) 
   if (heads) TRANS_HEADS.made = true;
   return true;
 }
+
+#if LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16
+struct GoutFuse {
+  bool want = false;
+  size_t doneRows = 0;
+  const float* lnScale = nullptr;
+  const float* lnOffset = nullptr;
+  const uint8_t* wimg = nullptr;
+  int I = 0;
+  unsigned* pvOvf = nullptr;
+  const float* hScale = nullptr;
+  const float* hOffset = nullptr;
+  const half* Wh = nullptr;
+  float* hOut = nullptr;
+};
+inline LF_TLS GoutFuse GOUT_FUSE;
+
+// Per-device thread-local readiness + overflow flag for goutMx8Trans12K (never probes or allocates during graph capture).
+inline bool readyGoutDev(unsigned*& ovfOut) {
+  static LF_TLS int devCached = -1;
+  static LF_TLS int state = -1;
+  static LF_TLS unsigned* ovf = nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached || state < 0) {
+    if (capturingNow()) return false;
+    state = readyGout() ? 1 : 0;
+    ovf = state ? fl90::pvOvfDev() : nullptr;
+    if (!ovf) state = 0;
+    devCached = dev;
+  }
+  ovfOut = ovf;
+  return state == 1;
+}
+#endif
 }  // namespace mx8tr12
 #endif
