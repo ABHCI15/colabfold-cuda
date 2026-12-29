@@ -9,6 +9,10 @@ struct Packed {
   uint8_t* w8 = nullptr;
   uint16_t* sfW = nullptr;
   CUtensorMap tmW{};
+#if LF_MXFP8_GRID_1P256_SM12
+  CUtensorMap tmW64{};
+  bool hasTmW64 = false;
+#endif
   const half* wSrc = nullptr;
   int K = 0, N = 0;
 };
@@ -68,6 +72,9 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
     CK(cudaFree(p.sfW));
     return nullptr;
   }
+#if LF_MXFP8_GRID_1P256_SM12
+  if (K == 256) p.hasTmW64 = encodeWeightMap64(&p.tmW64, p.w8, K, N);
+#endif
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
@@ -103,6 +110,14 @@ inline int chunkRows(size_t prs, int K, int N, bool isOut) {
   return (int)std::min<size_t>(prs, ch);
 }
 
+#if LF_MXFP8_GRID_1P256_SM12
+// Require >= 1.5 full 2-CTA/SM waves so small grids (e.g. n=256 on 188 SMs) avoid a 2nd-wave tail vs 2-pass.
+inline bool can1P256(size_t prs) {
+  const int sms = gemm16Sms();
+  return sms > 0 && ((prs + 127u) >> 7) >= (size_t)sms * 3u && fitsSmem(SMEM_1P256);
+}
+#endif
+
 inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -136,6 +151,15 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if (!p) return false;
 
   const int N = 4 * Wd;
+#if LF_MXFP8_GRID_1P256_SM12
+  if (C == 256 && p->hasTmW64 && can1P256(prs)) {
+    if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                              n, r0, rows, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
   const int rChunk = chunkRows(prs, C, N, false);
   const int allocPad = (rChunk + 127) & ~127;
   uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
@@ -282,6 +306,16 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   if (!p || !pb) return false;
 
   const int N = 4 * Wd;
+#if LF_MXFP8_GRID_1P256_SM12
+  if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)) {
+    if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                                  pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                  n, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
   const int rChunk = chunkRows(prs, C, N, false);
   const int allocPad = (rChunk + 127) & ~127;
   uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
