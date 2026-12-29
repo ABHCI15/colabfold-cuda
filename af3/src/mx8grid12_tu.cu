@@ -2323,6 +2323,18 @@ static bool rangesOverlap(const void* a, size_t aBytes, const void* b, size_t bB
   const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bBytes;
   return a1 < a0 || b1 < b0 || (a0 < b1 && b0 < a1);
 }
+
+static bool check1PLaunch(cudaStream_t stream) {
+  const cudaError_t e = cudaPeekAtLastError();
+  if (e == cudaSuccess) return true;
+  if (e == cudaErrorLaunchOutOfResources || e == cudaErrorInvalidConfiguration) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+    }
+  }
+  return false;
+}
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
 bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
@@ -2361,7 +2373,7 @@ bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* ln
       mx8GridIn1PWideK<384, false, 0><<<grid, 192, SMEM_1P384, stream>>>(
           *tmW64, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf);
   }
-  return cudaGetLastError() == cudaSuccess;
+  return check1PLaunch(stream);
 }
 #endif
 
@@ -2403,7 +2415,7 @@ bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnS
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return cudaGetLastError() == cudaSuccess;
+  return check1PLaunch(stream);
 }
 #endif
 
@@ -2602,7 +2614,7 @@ bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float
   };
   if (C == 320) go(std::integral_constant<int, 320>{});
   else          go(std::integral_constant<int, 384>{});
-  return cudaGetLastError() == cudaSuccess;
+  return check1PLaunch(stream);
 }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
@@ -2659,7 +2671,7 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return cudaGetLastError() == cudaSuccess;
+  return check1PLaunch(stream);
 }
 #endif
 #endif
