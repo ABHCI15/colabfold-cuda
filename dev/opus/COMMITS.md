@@ -7669,3 +7669,45 @@ SHA-256 ebca1f2289556bad259c979b462410dd356b0ad5b448fbbbbf890c63c0320e65; note:
 10-side-part split layout vs C342 11-side-part):
 - Main (--approx=2, zero merging; 100% byte-identical to C342 across all 6 modes
   and L=200/600/1400; C342 main scores stand):
+
+### C344 (`1b956bb4`, 2026-12-29) — enable #1091 mode-2 sparse TriAttn + #1242 8a2 e5m2 diffusion y
+*8-bit: **3.372×** (+0.056) · 16-bit: **2.490×** (+0.050) · `--toma`: 3.383× / 2.506×* *(restored from git history)*
+
+C344: enables two non-token-merging optimizations by default on --approx=2:
+1. PR #1091 (Arthur Zalevsky / @aozalevsky, opt-in commit d5e68e48): Hopper mode=2 Q*K+bias per-rg4 sparse TriAttn selector (AF3_FL_SP_MODE=2, AF3_FL_LM64=0, MASS_PCT=96, PSTEP=8, RSTEP=4, DIAG=3, K=3, passes 0..7 sparse / last 3 passes dense, MINN=769) on both 8a2 and 16a2 when --toma is off (AF3_FL_SP_MODE=0 disables; --toma left untouched unless AF3_FL_SP_MODE is set explicitly).
+2. #1242 (opt-in commit 99d6a1d9): 1-byte E5M2 storage for diffusion residual GEMM output y (AF3_DIFF_Y8=1 default on for 8a2 in 564..1126 tokens, 0 default off for 16a2; AF3_DIFF_Y8=0 disables both).
+
+### C345 (`bd284ad6`, 2026-12-29) — #1245 short-chain guard + #1244 zero-launch selector reuse 0x03 + #1234 16a2 fine blocks 0-9
+*8-bit: **3.395×** (+0.023) · 16-bit: **2.501×** (+0.011) · `--toma`: 3.389× / 2.510×* *(restored from git history)*
+
+C345: three non-token-merging improvements on --approx=2:
+1. #1245 short-chain guard (AF3_FL_SP_SHORT=64 default, AF3_FL_SP_SHORT_LVL=2 default; 0 disables): tiles holding any chain shorter than 64 tokens (peptides, oligonucleotides, ligands, derived from actual batch.asymId) are always kept dense as keys and queries in mode=2 sparse TriAttn. Repairs both short-chain regressions from #1091 (16a2 seeds 50-55: 8wt6 0.442 -> 0.653, hits 20->28/30; 8bvf 0.736 -> 0.840) with zero cost on large chains / Bench7.
+2. #1244 host-only zero-launch selector reuse with keyed slots (AF3_FL_SP_SEL=0x03 default, 0 disables): runs both mode=2 selector kernels on sparse passes 0 and 1, then skips both selector launches completely on passes 2..7 via a dedicated reuse CUDA graph reading per-(block, direction) keyed slots (2*spBlk + dir via GATE_OUT.spKey, handling block-17 overflow safe-mode transitions such as 8gxb without slot drift; fixes AF3_FL_SP_TRACE>=2 to read spCurDev()).
+3. #1234 mild form (AF3_DTRIM16_FINE_BLK=0:10 default in 16a2, 0:24 disables): keeps late-step finer activation codes in token blocks 0-9 and early codes in 10-23 (storage rounding only; 88-target seeds 50-55 DockQ -0.0020 [-0.0122, +0.0073] vs stock, ligand lDDT -0.0008).
+
+### C346 (`d2681796`, 2026-12-29) — 8a2 sparse TriAttn 10 passes at 94% mass
+*8-bit: **3.437×** (+0.042) · 16-bit: **2.501×** · `--toma`: 3.386× / 2.511×* *(restored from git history)*
+
+C346: enables AF3_FL_SP_PASSES=10 (passes 0..9, final pass 10 stays dense) and AF3_FL_SP_MASS_PCT=94 by default in 8a2 (--approx=2 without --toma; 16a2 remains at 8 passes / 96% pending its separate screen). Also adds an eager guard for a 1-use last sparse reuse pass (pass + 1 >= spHi) so pass 9 avoids capturing a single-use CUDA graph after TRUNK_COARSE ends at pass 8.
+
+Rollback switch to C345 8a2 behavior (verified byte-exact at L=1000 and L=1400):
+  AF3_FL_SP_PASSES=8 AF3_FL_SP_MASS_PCT=96
+
+### C347 (`13738006`, 2026-12-29) — 16a2 sparse TriAttn 10 passes at 96% mass
+*8-bit: 3.435× (-0.003) · 16-bit: **2.516×** (+0.015) · `--toma`: 3.389× / 2.510×* *(restored from git history)*
+
+C347: extends mode=2 sparse TriAttn default to AF3_FL_SP_PASSES=10 (min(10, lastPass), final pass stays dense) in 16a2 as well, keeping 16a2 at 96% mass (8a2 remains 10 passes / 94% from C346). Both non-token-merging tracks now beat --toma across Bench7.
+
+Rollback switch for R=10 to C346 16a2 behavior (verified byte-exact at L=1000 and L=1400; for general recycle counts R, the prior 16a2 default was min(8, max(0, R-2))):
+  AF3_FL_SP_PASSES=8
+
+---
+
+## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
+
+| Commit | Feature / Switch | Speedup (H100 SXM OB0 R10 S5 T200) | Accuracy / Target Results (GH200 DockQ s50..55) | Status |
+|---|---|---|---|---|
+| `0c3ddfc8` + `93aaa3e7` | `#1034` Hopper `LM64` landmark-background sparse TriAttn (`AF3_FL_SP_MODE=1 AF3_FL_LM64=1`) + general 16-bit pooling (`AF3_FL_LM64_GEN16=1`) | Pooled-K/V landmark background; kept off main no-merge line | Mode 1 bias-only had regressions on `8wt6`/`8fxv` before guard/mode=2 | **Parked opt-in** (pooled K/V kept separate from main no-merge line) |
+| `99d6a1d9` | `#1242` 1-byte diffusion residual GEMM `y` storage (`AF3_DIFF_Y8=1` e5m2 / `2` e4m3) | `8a2` `-5.2 / -3.4 / -6.1 ms` at `600/800/1000` (`R0`); `16a2` `-1.1 / -4.8 ms` at `600/800` | `8a2` e5m2: 28-target DockQ `-0.0024` (median `0.0000`) — PASS | **Promoted (`8a2`) in `C344`** (`1b956bb4`); `16a2` opt-in |
+| `d5e68e48` | `#1091` (Arthur Zalevsky / `@aozalevsky`) Mode 2 `Q*K+bias` per-`rg4` sparse TriAttn (`AF3_FL_SP_MODE=2`) | **48/48 wins**, `8a2 +1.93%` GM, `16a2 +1.98%` GM, `0` redos | Initial `16a2` regressions on short-chain `8wt6` (`0.635->0.442`) & `8bvf` (`0.813->0.736`) repaired by `#1245` guard in `C345` (`8wt6 -> 0.653`, `8bvf -> 0.840`); full 88-target `C345` 3-seed DockQ: `8a2 +0.0014`, `16a2 +0.0004` | **Promoted in `C344`** (`1b956bb4`), refined in `C345` (`bd284ad6`), `C346` (`d2681796`), `C347` (`13738006`) |
+| `8b93de54` -> `f1c06b63` | `#1237` `16a2` same-copy Row+Col TriAttn `K1+K2` (`AF3_ROWCOL1=1`, fenced + `SH=true` any-size `n >= 769`) | **42/42 wins** (`16a2 +0.497%` GM; natural crops `812 -0.62%`, `1064 -0.93%`, `1209 -1.11%`; Bench7 `800 -0.68%`, `1000 -1.13%`, `1200 -0.79%`, `1400 -0.84%`; `48/48` repeatable) | `8b93de54` had K1 proxy-fence race (fixed in `f1c06b63`); 6-seed fenced screen (27 targets >= 769): `Δ -0.00288 [-0.0221, +0.0140]`, `168 vs 167` hits vs D (`8wt6` dipped s50-51 `.32/.13`, recovered s52-55 `.81/.81/.66/.68`; other 14 targets `+0.0031` vs `HP16`, `99/99` hits) | **Opt-in default OFF** (`f1c06b63`); awaiting formal verdict / possible nucleic-acid class gate (`batch.isDna \|\| batch.isRna`) |
