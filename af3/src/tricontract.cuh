@@ -245,6 +245,13 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
 #ifndef LF_TRI_F16_AB
 #define LF_TRI_F16_AB 0
 #endif
+// LF_TRI_AB_SCALE_LOG2: the power of two the f16 arm divides the product by before writing it, so that a
+// product of sums stays inside f16's range.  The centre norm's epsilon shrinks with the variance, i.e. by
+// the square of that divisor, which is why both come from this one number.  0 disables the divisor - only
+// for a forced-overflow test, not for running.
+#ifndef LF_TRI_AB_SCALE_LOG2
+#define LF_TRI_AB_SCALE_LOG2 3
+#endif
 inline bool triF16Ab() { return LF_TRI_F16_AB && ccMajor() < 8; }
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.

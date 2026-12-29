@@ -3413,11 +3413,14 @@ The operands were already a template parameter - `triIn128<TA>` writes its plane
 product as `TP` - so what moves is this block's declarations plus the contraction's two element types: `ccMajor() < 8`
 takes `half`, everything from Ampere on keeps `bf16`. The product follows the operands because bf16 beside f16
 operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
-`cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-3 before it is
-written: f16 tops out at 65,504 and this product runs well past that on the longer folds. Nothing scales it back - its
-only reader is the centre norm, and a LayerNorm is invariant under a uniform power-of-two scaling, so the eighth
-cancels exactly, bar a rounding-level effect on the `1e-5f` under its rsqrt. The divisor is sized by the longest fold
-measured, not by the shortest; sizing it on the shortest is how the first attempt at this died.
+`cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-S before it is
+written (`S = LF_TRI_AB_SCALE_LOG2`, default 3): f16 tops out at 65,504 and this product runs well past that on the
+longer folds. Nothing scales it back - its only reader is the centre norm - but the `1e-5f` under that norm's rsqrt
+must shrink with the variance, by 4^S, or the floor is 4^S times heavier relative to the data and the norm is a
+different function of the same input. So `S` travels to the out kernel as its `SCL` template parameter and the floor
+is `1e-5f / 4^SCL`; on every unscaled path (bf16 arm, f32 probe, ESMFold2, AF2) `SCL` is 0 and the code is what it
+was. The divisor is sized by the longest fold measured, not by the shortest; sizing it on the shortest is how the
+first attempt at this died.
 
 **Where these numbers were measured.** On `aacfe7fc`, with the tree that commit exports, on one V100. This section's
 commit is rebased onto the current tip, and upstream changed these same three files by +992/-110 in between, so every

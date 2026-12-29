@@ -654,12 +654,16 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
 }
 
 // pair += (LN_center(prod) Wout) * sigmoid(t2); prod channel-major [C][pairs] f32
-template <int C, int WARPS, class TP, bool BIAS = false, class PT = float>
+template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
     float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias = nullptr) {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);                               // product elements in 16 bytes
+  // SCL is the log2 of the divisor the product was scaled by before it was written here (0 where it was
+  // not scaled).  The scale takes the channel variance down by 2^-2SCL, so this floor has to come down
+  // with it; left as it was, the norm is a slightly different function of the same data.
+  constexpr float kNormEps = 1e-5f / (float)((1u << SCL) * (1u << SCL));
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = (half*)smem;                                           // [C][LDW], the whole output projection
@@ -687,7 +691,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
     float mean = s / C, q = 0.f;
     for (int k = 0; k < C / 32; ++k) { float d = v[k] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-    float inv = rsqrtf(q / C + 1e-5f);
+    float inv = rsqrtf(q / C + kNormEps);
     for (int k = 0; k < C / 32; ++k) {
       int c = lane + 32 * k;
       Xs[r * LDX + c] = __float2half((v[k] - mean) * inv * cnScale[c] + cnOffset[c]);
@@ -737,12 +741,13 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
 // triOutK as a PERSISTENT kernel: each block keeps the output projection in shared memory for
 // every tile it takes and prefetches its next product tile while it computes the current one
 // (the one-shot kernel loaded 32 KB of weights and its tile, then computed, at two blocks an SM)
-template <int C, int WARPS, class TP, bool BIAS = false, class PT = float>
+template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
     float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias = nullptr) {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
+  constexpr float kNormEps = 1e-5f / (float)((1u << SCL) * (1u << SCL));   // (see triOutK: scales with the divisor)
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
 #if LF_M8N8K4
@@ -833,7 +838,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
 #pragma unroll 8
       for (int c = cb; c < cb + C / 2; ++c) { float d = (float)Ps[c * LDP + r] - mean; q += d * d; }
       q += __shfl_xor_sync(~0u, q, 1);
-      float inv = rsqrtf(q / C + 1e-5f);
+      float inv = rsqrtf(q / C + kNormEps);
 #pragma unroll
       for (int c0 = cb; c0 < cb + C / 2; c0 += 8) {
         uint32_t w[4];
@@ -1127,7 +1132,7 @@ template <class TP> constexpr size_t triOutSmem(int warps = TO_WARPS) {
 template <class TP> bool triFusedFits() {
   return fitsSmem(triInSmem(4)) && fitsSmem(std::min(triOutPSmem<TP>(4), triOutSmem<TP>(4)));
 }
-template <class TP, int WARPS, bool BIAS>
+template <class TP, int WARPS, bool BIAS, int SCL = 0>
 void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, const float* bias,
                   const half* t2, float* pair, int n, int np, size_t cs) {
   constexpr int C = 128, R = 16 * WARPS;
@@ -1141,34 +1146,34 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
     WITH_PAIR_T(
       static LF_TLS int grid = 0;
       if (!grid) {
-        smemAttr((triOutPK<C, WARPS, TP, BIAS, PT>), (int)smem);
+        smemAttr((triOutPK<C, WARPS, TP, BIAS, PT, SCL>), (int)smem);
         int perSm = 0, sms = 0;
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, triOutPK<C, WARPS, TP, BIAS, PT>, 32 * WARPS, smem));
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, triOutPK<C, WARPS, TP, BIAS, PT, SCL>, 32 * WARPS, smem));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         grid = std::max(1, perSm) * sms;
       }
-      triOutPK<C, WARPS, TP, BIAS, PT><<<(unsigned)std::min<size_t>(grid, tiles), 32 * WARPS, smem, STREAM>>>(
+      triOutPK<C, WARPS, TP, BIAS, PT, SCL><<<(unsigned)std::min<size_t>(grid, tiles), 32 * WARPS, smem, STREAM>>>(
         prod, cnScale, cnOffset, WoutT, t2, pair, n, np, cs, bias));
     return;
   }
   size_t smem = (size_t)C * (C + 8) * 2 + (size_t)R * (C + 8) * 2 + (size_t)C * (R + 16 / sizeof(TP)) * sizeof(TP);
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((triOutK<C, WARPS, TP, BIAS, PT>), (int)smem); attr = true; }
-    triOutK<C, WARPS, TP, BIAS, PT><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+    if (!attr) { smemAttr((triOutK<C, WARPS, TP, BIAS, PT, SCL>), (int)smem); attr = true; }
+    triOutK<C, WARPS, TP, BIAS, PT, SCL><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       prod, cnScale, cnOffset, Wout, t2, pair, n, np, cs, bias));
 }
-template <class TP, bool BIAS = false>
+template <class TP, bool BIAS = false, int SCL = 0>
 void triOutRaw(const TP* prod, const float* cnScale, const float* cnOffset, const half* Wout, const float* bias,
                const half* t2, float* pair, int n, int np, size_t cs) {
   if (warpsFor((size_t)np * np, {TO_WARPS, 4}) == TO_WARPS &&
       fitsSmem(std::min(triOutPSmem<TP>(TO_WARPS), triOutSmem<TP>(TO_WARPS))))
-    triOutLaunch<TP, TO_WARPS, BIAS>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
-  else triOutLaunch<TP, 4, BIAS>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
+    triOutLaunch<TP, TO_WARPS, BIAS, SCL>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
+  else triOutLaunch<TP, 4, BIAS, SCL>(prod, cnScale, cnOffset, Wout, bias, t2, pair, n, np, cs);
 }
-template <class TP>
+template <class TP, int SCL = 0>
 void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pair, int n, int np, size_t cs) {
-  triOutRaw<TP>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr,
+  triOutRaw<TP, false, SCL>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr,
                 t2, pair, n, np, cs);
 }
 
