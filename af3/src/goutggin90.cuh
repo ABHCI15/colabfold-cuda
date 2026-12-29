@@ -1518,7 +1518,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               issueP(k + NST_BUF);
             }
           }
-#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
           if constexpr (SEER) {
             seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, true);
             barSync(1 + cw);
@@ -1583,7 +1583,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             }
 #if LF_FL_SP_SEER != 0
             if constexpr (SEER) {
+#if LF_FL8_SP_SEER_4K != 0
+              seer::emitK8Mean(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+              barSync(1 + cw);
+#else
               seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+#endif
             }
 #endif
             return;
@@ -2485,6 +2490,19 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool gg3wg = goE8 && !qkvE8 && ggHacc && (gg3wgEnv > 0);
 #if LF_FL_SP_SEER != 0
   // Folded sparse columns take K136. A biased column may also pack explicit LN.
+#if LF_FL8_SP_SEER_4K != 0
+  if (!gg3wg && (ggK136_2 || (!ggFold && biased)) &&
+      fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && p.tt && p.kvPack != nullptr &&
+      k8 && q8 && p.v8t) {
+    auto& sm = seer::metaDev16();
+    p.seerQ = sm.qMean;
+    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+    p.seerT = (n + 63) / 64;
+    fl90::SEER_READY = sm.qMean != nullptr;
+  }
+#else
   if (!gg3wg && (ggK136_2 || (!ggFold && biased)) &&
       fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -2496,6 +2514,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.seerT = (n + 63) / 64;
     fl90::SEER_READY = true;
   }
+#endif
 #if LF_FL16_SP_SEER != 0
   else if (!gg3wg && ggK136_2 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 &&
            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && p.tt && p.kvPack && approxAllowed(2) && !fp8Asked90() &&

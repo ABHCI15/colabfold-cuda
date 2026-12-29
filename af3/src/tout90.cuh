@@ -1739,7 +1739,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                          :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
-#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
           if constexpr (SEER) {
             seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, true);
             barSync(1 + wg);
@@ -1803,7 +1803,14 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
 #if LF_FL_SP_SEER != 0
-            if constexpr (SEER) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+            if constexpr (SEER) {
+#if LF_FL8_SP_SEER_4K != 0
+              seer::emitK8Mean(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+              barSync(1 + wg);
+#else
+              seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+#endif
+            }
 #endif
             return;
           }
@@ -2572,6 +2579,18 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   fl90::SEER_READY = false;
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   // Only the packed TU launches write both pieces of metadata.
+#if LF_FL8_SP_SEER_4K != 0
+  if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      FUSE_GIN.heads == 4 && L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16 && !useEdge &&
+      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
+    auto& sm = seer::metaDev16();
+    p.seerQ = sm.qMean;
+    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+    p.seerT = (L + 63) / 64;
+    fl90::SEER_READY = sm.qMean != nullptr;
+  }
+#else
   if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
@@ -2582,6 +2601,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.seerT = (L + 63) / 64;
     fl90::SEER_READY = true;
   }
+#endif
 #if LF_FL16_SP_SEER != 0
   else if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
            FUSE_GIN.heads == 4 && !useEdge && p.kvPack && approxAllowed(2) && !fp8Asked90() &&

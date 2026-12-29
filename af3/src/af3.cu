@@ -668,7 +668,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL_SP_SEER != 0
     fl90::SEER_READY = false;
-#if LF_FL16_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
 #endif
@@ -801,7 +801,11 @@ static int foldMain(int argc, char** argv) {
         !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
+#if LF_FL8_SP_SEER_4K != 0
+    seerOpenBind = (m == "openbind0" || m == "boltz2" || m == "rosettafold3");
+#else
     seerOpenBind = m == "openbind0";
+#endif
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
@@ -1491,7 +1495,20 @@ static int foldMain(int argc, char** argv) {
     if (qkJob) (void)fl90::spBufDev();
 #endif
 #if LF_FL_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
+    seer::FL16_CHAIN_FLOOR_MASK = 0;
+#endif
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
+#if LF_FL8_SP_SEER_4K != 0
+    const bool seer8Job = seerOpenBind && fast && fp8Asked90() && approxAllowed(2) && lfmath::allowApprox() && flSpLimit > 0 &&
+#if LF_FL_SP_QK
+        !qkJob &&
+#endif
+        t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        fl90::pv8tWillConsume(t.n, 4, 32) && M.has("batch.asymId") &&
+        M.len("batch.asymId") == (size_t)t.n && fl90::prepareSeer16(t.n);
+#else
     const bool seer8Job = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
 #if LF_FL_SP_QK
         !qkJob &&
@@ -1502,15 +1519,20 @@ static int foldMain(int argc, char** argv) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
     }
+#endif
 #if LF_FL16_SP_SEER != 0
-    seer::FL16_CHAIN_FLOOR_MASK = 0;
     const bool seer16Job = seerOpenBind && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C == 128 &&
         t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         fl90::kv16PackWillConsume(t.n, 4, 32) && M.has("batch.asymId") &&
         M.len("batch.asymId") == (size_t)t.n && fl90::prepareSeer16(t.n);
-    if (seer16Job) {
+#else
+    const bool seer16Job = false;
+#endif
+#if LF_FL_SEER_MEAN64
+    const bool seerMeanJob = seer16Job || (LF_FL8_SP_SEER_4K != 0 && seer8Job);
+    if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
       const int* asym = M.i("batch.asymId");
@@ -1527,10 +1549,8 @@ static int foldMain(int argc, char** argv) {
       }
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
     }
-    const bool seerJob = seer8Job || seer16Job;
-#else
-    const bool seerJob = seer8Job;
 #endif
+    const bool seerJob = seer8Job || seer16Job;
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -1626,7 +1646,7 @@ static int foldMain(int argc, char** argv) {
     }
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
-#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
 #if LF_FL_SP_QK
@@ -1636,8 +1656,8 @@ static int foldMain(int argc, char** argv) {
     TRI_PROD8.end();
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
-#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
-    if (seer16Job) fl90::releaseSeer16();
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+    if (seerMeanJob) fl90::releaseSeer16();
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
