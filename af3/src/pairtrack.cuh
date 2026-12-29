@@ -3806,9 +3806,34 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
 #define LF_GRID_REUSE_TG80 1
 #endif
 
+#if LF_GOUTW_GIN90 && LF_GOUTW90 && LF_GINW3 && defined(LF_AF3_MAIN_TU) && !LF_GIN_MOMENTS_DEBUG && !LF_PAIR_FP16 && !LF_E8_SAT
+#define LF_PAIR_ROW90 1
+// Stack-local handoff across just these two gridAttention calls. A different
+// column chunking decision must finish the row projection before reading pair.
+struct PairRow90 {
+  ginw90::RowInput source{};
+  goutw90::Params fallback{};
+  int sms = 0;
+  void finish(float* pair, int C) {
+    if (!source.x) return;
+    const size_t rows = (size_t)fallback.n * fallback.n;
+    if (ginmoments::at(C)) fallback.stats = scratch<float2>("gout.moments", rows);
+    if (!goutw90::tu_launchGoutwE8(fallback, C, C, sms, STREAM))
+      fp8GemmTN(C, (int)rows, C, source.alpha, source.w, C, 0, source.x, C, 0,
+                pairRow(pair, 0, C), C, 0, 1, CUDA_R_16BF, 1.f);
+    source = {};
+  }
+};
+#else
+#define LF_PAIR_ROW90 0
+#endif
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false
+#if LF_PAIR_ROW90
+                   , PairRow90* bridge = nullptr
+#endif
 #if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
                    , glu90::ColumnTransition* column = nullptr
 #endif
@@ -4840,6 +4865,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
+#if LF_PAIR_ROW90
+  if (tr && bridge && !gw90) bridge->finish(pair, C);
+#endif
   // (--fp8 on an A100, a bf16 pair of 256 to 512 channels: the LayerNorm, q, k, v, gate and the bias heads on the INT8 tensor cores -
   // gridi8.cuh - read from the pair in the attention's own order: no normed copy written, none gathered for the column direction.
   // Each chunk reads its own rows or columns of the live pair, which only that chunk writes)
@@ -5235,9 +5263,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             vBias16 = vc.second;
             fl90::V_CORR = vc.first;
           }
+#if LF_PAIR_ROW90
+          if (tr && bridge && !ginPacked) bridge->finish(pair, C);
+#endif
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
-                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16);
+                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
+#if LF_PAIR_ROW90
+                             , tr && bridge && bridge->source.x ? &bridge->source : nullptr
+#endif
+                             );
+#if LF_PAIR_ROW90
+          if (tr && made && bridge) bridge->source = {};
+#endif
           if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
         }
@@ -5466,9 +5504,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // at the reader as well; this keeps the plane from being reserved at all.
             const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
             // ...and only where the column pass will be read by the packing form of ginw90ManyK, the one that takes them (CODEX's finding)
+            gp.alpha = 1.f / (gridOut8Sc * w8.second);
+#if LF_PAIR_ROW90
+            // Join only a pass that would run goutw90K. Its default K and
+            // N walks are the same as the joined projection's. Both halves
+            // must have the packed, whole-plane layout.
+            if (bridge && !tr && gpWhole && ginPacked && n >= 256 && D == 32 &&
+                (C == 448 || (C == 320 && (LF_GOUTW_RING320 || !LF_GOUTW_WALK))) &&
+                !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !GRID_JOIN.want) {
+              bridge->source = {g8, w8.first, gp.alpha};
+              bridge->fallback = gp;
+              bridge->sms = gsms;
+              continue;
+            }
+#endif
             if (ginmoments::at(C) && gpWhole && ginPacked && !RESIDUAL_INTO && (LF_GIN_MOMENTS_BOTH || gp.rowPass))
               gp.stats = scratch<float2>("gout.moments", (size_t)n * (size_t)n);
-            gp.alpha = 1.f / (gridOut8Sc * w8.second);
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
           }
 #endif
@@ -6125,7 +6176,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
 #endif
     }
+#if LF_PAIR_ROW90
+    PairRow90 row90{};
+    PairRow90* bridge = !releaseBetween && !mg::splitting(pair) && (C == 320 || C == 448) &&
+                        !isDeadGridAttention(pre + ".pairAttention2") ? &row90 : nullptr;
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge);
+    stage("grid.row");
+#else
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg); stage("grid.row");
+#endif
     if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
     tout90::FUSE_GIN = {};
     pairfuse80::FUSE_GIN = {};
@@ -6340,12 +6399,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
 #if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
     glu90::ColumnTransition column{pre};
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg,
-                     releaseBetween ? nullptr : &column);
-    stage("grid.col");
-#else
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg); stage("grid.col");
 #endif
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg
+#if LF_PAIR_ROW90
+                     , bridge
+#endif
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+                     , releaseBetween ? nullptr : &column
+#endif
+                     );
+    stage("grid.col");
 #if LF_GT3_TIN8
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (!gout90::FUSE_TIN8.done) gout90::FUSE_TIN8 = {};

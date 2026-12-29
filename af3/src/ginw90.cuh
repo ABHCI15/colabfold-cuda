@@ -4,6 +4,9 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#ifndef LF_GOUTW_GIN90
+#define LF_GOUTW_GIN90 0
+#endif
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -71,7 +74,17 @@ static_assert(smemBytes<320>() <= 232448 && smemBytes<384>() <= 232448 &&
               smemBytes<448>() <= 232448 && smemBytes<512>() <= 232448, "ginw90 shared memory");
 
 #include "q16bytes.h"
+#if LF_GOUTW_GIN90
+struct RowInput {
+  const uint8_t *x = nullptr, *w = nullptr;
+  float alpha = 0.f;
+};
+#endif
 struct Params {
+#if LF_GOUTW_GIN90
+  CUtensorMap rowX, rowW;
+  float rowAlpha;
+#endif
   CUtensorMap tm_w;
   CUtensorMap tm_o;
   CUtensorMap tm_o8;
@@ -2094,6 +2107,9 @@ void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStrea
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
+#if LF_GOUTW_GIN90
+void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
+#endif
 void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
 void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
@@ -2135,7 +2151,11 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
-                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr) {
+                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr
+#if LF_GOUTW_GIN90
+                , const RowInput* fromRow = nullptr
+#endif
+                ) {
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
@@ -2280,6 +2300,21 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     if (k8q8 && (wave384 || rows >= (C <= 320 ? (size_t)0 : C == 384 ? (size_t)400 * 400 : (size_t)700 * 700))) {
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
                           {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_GOUTW_GIN90
+      if (fromRow) {
+        // PACK writes Q/G through tm_o8, so the unused tm_o can address
+        // the BF16 pair. Its second coordinate is fixed along a column.
+        const uint64_t z = (uint64_t)C, m = (uint64_t)n;
+        constexpr auto sw = CU_TENSOR_MAP_SWIZZLE_128B;
+        p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {z, m, m}, {2*z, 2*z*m}, {64, 1, 64}, sw);
+        p.rowX = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->x, {z, m, m}, {z, z*m}, {128, 1, 64}, sw);
+        p.rowW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->w, {z, z, 1}, {z, z*z}, {128, 128, 1}, sw);
+        p.rowAlpha = fromRow->alpha;
+        lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+        launchE4_RowTU(C, grid, p, STREAM);
+        return true;
+      }
+#endif
       // Only the COLUMN direction has a producer ahead of it: pairtrack runs pairAttention1 (row,
       // tr=false) and then pairAttention2 (column, tr=true), so the row gout's output is exactly
       // what the column gin normalises. The row gin is fed by the triangle update and has no

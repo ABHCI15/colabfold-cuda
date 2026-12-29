@@ -14,21 +14,26 @@
 #endif
 
 namespace ginw90 {
-template <int C, int NW, bool PACK_E8 = false> struct LayMany {
+template <int C, int NW, bool PACK_E8 = false, bool JOIN = false> struct LayMany {
   static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1), X = ROWS * CP;
   static constexpr int STG_HALF = (LF_GINW90_FAST && PACK_E8) ? 4096 : STG_BUF;
   static constexpr int STG_PING = (LF_GINW90_FAST && PACK_E8 && C <= 384) ? 2 : 1;
-  static constexpr int STG = NW * STG_PING * 2 * STG_HALF;
-  static constexpr int NSL = (232448 - 256 - X - STG) / 16384 < 6 ? (232448 - 256 - X - STG) / 16384 : 6;
+  // Joined blocks hold the BF16 pair until LayerNorm has consumed it.
+  // Reuse each group's own space for its Q/K/V/G staging buffers.
+  static constexpr int GROUP = JOIN ? C * 128 : STG_PING * 2 * STG_HALF;
+  static constexpr int STG = NW * GROUP, AUX = 256 + (JOIN ? ROWS * sizeof(float2) : 0);
+  static constexpr int room = (232448 - AUX - X - STG) / 16384;
+  static constexpr int NSL = room < 6 ? room : 6;
+  static_assert(!JOIN || (NSL >= 2 && STG_PING * 2 * STG_HALF <= GROUP));
 #if LF_GINW90_COEFF_SMEM
   // Cache the target widths without shrinking the weight ring; compact 4 KB e4m3 staging frees 24 KiB at 448/512.
   static constexpr bool CACHE_COEFF = NW == 3 && (C == 320 || C == 384 || (LF_GINW90_FAST && PACK_E8 && (C == 448 || C == 512)));
-  static constexpr int COEFF_O = X + NSL * 16384 + STG + 256;
+  static constexpr int COEFF_O = X + NSL * 16384 + STG + AUX;
   static constexpr int SMEM = COEFF_O + (CACHE_COEFF ? 3 * C * 4 : 0);
   static_assert(!CACHE_COEFF || (COEFF_O > 232448 / 2 && SMEM <= 232448), "ginw90 coefficient cache: one CTA/SM");
   static_assert(!CACHE_COEFF || (COEFF_O % 16 == 0 && (C % 4) == 0), "ginw90 coefficient cache: 16B alignment");
 #else
-  static constexpr int SMEM = X + NSL * 16384 + STG + 256;
+  static constexpr int SMEM = X + NSL * 16384 + STG + AUX;
 #endif
 };
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -66,10 +71,10 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false>
-__global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
+template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false, bool JOIN = false>
+__global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  using LY = LayMany<C, NW, K8Q8 && PACK>;
+  using LY = LayMany<C, NW, K8Q8 && PACK, JOIN>;
   constexpr bool PACK_E8 = K8Q8 && PACK;
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
@@ -104,6 +109,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
 #endif
   if (tid == 0) {
     for (int s = 0; s < NSL; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NW); }
+    if constexpr (JOIN) for (int i = 0; i < NW; ++i) mbar_init(bars + 2 * NSL + i, 1);
     fence_barrier_init();
     prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
     if constexpr (K8Q8) { prefetch_map(&p.tm_o8); }
@@ -130,7 +136,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
-        const int b0 = row0 < p.wRows ? 0 : NB, b1 = p.bias ? NB + 1 : NB;
+        const int b0 = JOIN ? -KC : (row0 < p.wRows ? 0 : NB), b1 = p.bias ? NB + 1 : NB;
         for (int b = b0; b < b1; ++b) {
           const bool isB = (b == NB);
 #pragma unroll
@@ -142,7 +148,12 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
               tmaLoadW(sW + s * SLOT, &p.tm_wb, wFull + s, 128 * kc, 0);
             } else {
               mbar_expect(wFull + s, SLOT);
-              tmaLoadW(sW + s * SLOT, &p.tm_w, wFull + s, 128 * kc, 128 * b);
+#if LF_GOUTW_GIN90
+              if (JOIN && b < 0)
+                tmaLoadW(sW + s * SLOT, &p.rowW, wFull + s, 128 * kc, 128 * (b + KC));
+              else
+#endif
+                tmaLoadW(sW + s * SLOT, &p.tm_w, wFull + s, 128 * kc, 128 * b);
             }
           }
         }
@@ -173,11 +184,108 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
     if (t > 0) {
       // A padded group still writes both stages but skips every store commit.
       // With no new commit, wait_group.read 1 can leave the last live store reading stage 1.
-      if constexpr (STG_PING == 2) {
-        if (elect && prow >= n) tma_wait_all();
+      if constexpr (STG_PING == 2 || JOIN) {
+        if (elect && (JOIN || prow >= n)) tma_wait_all();
       }
       named_bar_sync(bar, 128);
     }
+
+    uint8_t* const residual = sStage + cw * LY::GROUP;
+    auto* const moments = JOIN ? reinterpret_cast<float2*>(bars + 32) + 64 * cw : nullptr;
+    auto products = [&](auto&& one) {
+#pragma unroll
+      for (int kc = 0; kc < KC; ++kc, ++w) {
+        const int s = w % NSL;
+        mbar_wait(wFull + s, (w / NSL) & 1);
+        wgmma_fence();
+        one(kc, smem_desc128(sX_u + (uint32_t)kc * SLAB + (uint32_t)(cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT)));
+        wgmma_commit();
+        if (kc) {
+          wgmma_wait1();
+          __syncwarp();
+          if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
+        }
+      }
+      wgmma_wait0();
+      __syncwarp();
+      if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
+    };
+
+#if LF_GOUTW_GIN90
+    // Column order is [prow][kt * 64 + y]. The row output and original
+    // pair live in physical order [kt * 64 + y][prow]. TMA gathers that
+    // strided column, masking each ragged tile independently.
+    if constexpr (JOIN) {
+      static_assert(PACK_E8 && NW == 2 && !VERIFY && (C == 320 || C == 448));
+      auto* ready = bars + 2 * NSL + cw;
+      if (elect) {
+        mbar_expect(ready, (KC + NSL64) * 8192);
+#pragma unroll
+        for (int kc = 0; kc < KC; ++kc)
+          tma_load_3d(sX + kc * SLAB + cw * 8192, &p.rowX, ready, kc * 128, prow, kt * 64);
+#pragma unroll
+        for (int sl = 0; sl < NSL64; ++sl)
+          tma_load_3d(residual + sl * 8192, &p.tm_o, ready, sl * 64, prow, kt * 64);
+      }
+      mbar_wait(ready, t & 1);
+      const int y = 16 * wiw + g;
+      float s0 = 0.f, ss0 = 0.f, s1 = 0.f, ss1 = 0.f;
+#pragma unroll 1
+      for (int b = 0; b < KC; ++b) {
+        float acc[64];
+        products([&](int kc, uint64_t dx, uint64_t dw) {
+          if (!kc) chunk128s8z(acc, dx, dw);
+          else if (kc == KC - 1) chunk128s8Half(acc, dx, dw);
+          else chunk128s8<0>(acc, dx, dw);
+        });
+        fence_regs(acc);
+        // Match goutw90K's increasing block order, BF16 rounding and
+        // four-lane reduction. Only the 64 live columns of the tail exist.
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          if (b == KC - 1 && j >= 8) break;
+          auto* lo = reinterpret_cast<uint32_t*>(residual + (2 * b + j / 8) * 8192 +
+                                                  swz128(y, (j & 7) * 16) + 4 * q);
+          auto write = [&](uint32_t* dst, int elem, float& s, float& ss) {
+            const uint32_t old = *dst;
+            const float a = bflo(old) + (acc[elem] * p.rowAlpha + 0.f);
+            const float d = bfhi(old) + (acc[elem + 1] * p.rowAlpha + 0.f);
+            uint32_t out;
+            asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(d), "f"(a));
+            *dst = out;
+            if constexpr (STATSIN) {
+              const float x = bflo(out), z = bfhi(out);
+              s += x + z;
+              ss = fmaf(x, x, fmaf(z, z, ss));
+            }
+          };
+          write(lo, 4 * j, s0, ss0);
+          write(lo + 8 * 128 / 4, 4 * j + 2, s1, ss1);
+        }
+      }
+      if constexpr (STATSIN) {
+#pragma unroll
+        for (int o = 1; o <= 2; o <<= 1) {
+          s0 += __shfl_xor_sync(~0u, s0, o); ss0 += __shfl_xor_sync(~0u, ss0, o);
+          s1 += __shfl_xor_sync(~0u, s1, o); ss1 += __shfl_xor_sync(~0u, ss1, o);
+        }
+        if (!q) {
+          moments[y] = make_float2(s0, ss0);
+          moments[y + 8] = make_float2(s1, ss1);
+        }
+      }
+      fence_proxy_async();
+      named_bar_sync(bar, 128);
+      // The column residual will need the rounded pair in global memory.
+      // Overlap this store with the read-only normalization below.
+      if (elect && prow < n) {
+#pragma unroll
+        for (int sl = 0; sl < NSL64; ++sl)
+          tma_store_3d(&p.tm_o, residual + sl * 8192, sl * 64, prow, kt * 64);
+        tma_commit();
+      }
+    }
+#endif
 
     // ---- 8-lane/row LDG.128 -> STS.64 fused bf16->e4m3 LayerNorm (4 rows/warp in parallel, zero STS.16!)
     {
@@ -221,7 +329,13 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
           const __nv_bfloat16* rp = p.pair + src * C;
 #pragma unroll
           for (int sl = 0; sl < NSL64; ++sl) {
-            rawB[br][sl] = ok ? loadPair16(rp + sl * 64 + (slane << 3)) : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (JOIN) {
+              const int y = 16 * wiw + (V_STM ? key : u4 + sg);
+              const uint8_t* tile = residual + sl * 8192;
+              rawB[br][sl] = *reinterpret_cast<const uint4*>(tile + swz128(y, 16 * slane));
+            } else {
+              rawB[br][sl] = ok ? loadPair16(rp + sl * 64 + (slane << 3)) : make_uint4(0u, 0u, 0u, 0u);
+            }
           }
         }
 #pragma unroll
@@ -252,7 +366,13 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
           // eight, and it replaces the whole eight-lane butterfly below. Loaded after the transpose
           // that produced src, and guarded by ok, so it indexes the row being normalised (KITE,
           // issue 5 #8107967882).
-          if (ok) { const float2 st = __ldg(p.statsIn + src); s = st.x; ss = st.y; }
+          if constexpr (JOIN) {
+            const int y = 16 * wiw + (V_STM ? key : u4 + sg);
+            const float2 st = moments[y];
+            s = st.x; ss = st.y;
+          } else {
+            if (ok) { const float2 st = __ldg(p.statsIn + src); s = st.x; ss = st.y; }
+          }
         } else {
 #pragma unroll
           for (int o = 4; o; o >>= 1) {
@@ -356,27 +476,11 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
         }
       }
     }
+    // Every lane has loaded the residual. Drain its async store before
+    // any warp reuses the same bytes for a packed output.
+    if constexpr (JOIN) if (elect) tma_wait_all();
     fence_proxy_async();
     named_bar_sync(bar, 128);
-
-    auto products = [&](auto&& one) {
-#pragma unroll
-      for (int kc = 0; kc < KC; ++kc, ++w) {
-        const int s = w % NSL;
-        mbar_wait(wFull + s, (w / NSL) & 1);
-        wgmma_fence();
-        one(kc, smem_desc128(sX_u + (uint32_t)kc * SLAB + (uint32_t)(cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT)));
-        wgmma_commit();
-        if (kc) {
-          wgmma_wait1();
-          __syncwarp();
-          if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
-        }
-      }
-      wgmma_wait0();
-      __syncwarp();
-      if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
-    };
 
     auto epilogue128 = [&](float (&acc)[64], int b, auto&& mid, auto&& post) {
       fence_regs(acc);
@@ -385,7 +489,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
       const int ping = (STG_PING == 2) ? (b & 1) : 0;
       const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
       [[maybe_unused]] const uint32_t sw128 = (uint32_t)(srow & 7);
-      const uint32_t sb_u = smem_u32(sStage) + (uint32_t)((cw * STG_PING + ping) * 2 * STG_HALF);
+      const uint32_t sb_u = smem_u32(sStage) + (uint32_t)(cw * LY::GROUP + ping * 2 * STG_HALF);
       const bool wide = prow < n;
       auto secOf = [&](int h) { return (128 * b + 64 * h) / C; };
       uint32_t o[2][PACK_E8 ? 8 : 16];
@@ -592,6 +696,25 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
   if (threadIdx.x == 0) __trap();
 #endif
 }
+
+#if LF_GOUTW_GIN90
+void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) {
+  auto launch = [&](auto c) {
+    constexpr int CC = decltype(c)::value;
+    using L = LayMany<CC, 2, true, true>;
+    static_assert(L::SMEM <= 232448);
+    dispatchPackV(p, [&](auto tag) {
+      constexpr bool VB = decltype(tag)::value, stats = ginmoments::at(CC);
+      static LF_TLS bool attr = false;
+      lf_tu::setSmemOnce((ginw90ManyK<CC, 2, true, true, stats, false, VB, true>), attr,
+                         (size_t)L::SMEM, "ginw90::ginw90ManyK<row>");
+      ginw90ManyK<CC, 2, true, true, stats, false, VB, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
+    });
+  };
+  if (C == 320) launch(std::integral_constant<int, 320>{});
+  else          launch(std::integral_constant<int, 448>{});
+}
+#endif
 
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream) {
   auto go = [&](auto c) {
