@@ -197,6 +197,51 @@ static int checkMsa(const char* what, g::af3::Dialect d, bool updateFirst, bool 
   printf("%s:\n", what);
   return gc.run([&] { g::ARENA.reset(); g::af3::msaForward(b, d, msa, pair, dMm, dPm, dPt, dSeq, mo, po, S, n); });
 }
+
+// Central-difference check for Cz = 128 fused lnForwardPairBias / lnBackwardPairBias across H in {4, 8, 16},
+// covering y != null + swapN (GridAttn) and y == null + extra (SingleAttn).
+static int checkPairBias128(const char* what, int H, bool withY, bool withExtra, bool swap, unsigned seed) {
+  const int n = 5, C = 128;
+  const size_t rows = (size_t)n * n;
+  g::LayerNorm ln; ln.C = C;
+  g::Param w;
+  g::Params ps;
+  g::allocParam(ln.g, "lnScale", C); ps.add(ln.g);
+  g::allocParam(ln.b, "lnOffset", C); ps.add(ln.b);
+  g::allocParam(w, "biasW", (size_t)C * H); ps.add(w);
+  unsigned k = seed;
+  for (auto* p : ps.all) {
+    const bool sc = p->name.find("Scale") != std::string::npos;
+    auto v = gauss(p->n, ++k, sc ? 0.1 : 0.3);
+    if (sc) for (auto& x : v) x += 1;
+    std::vector<g::real> r(v.begin(), v.end());
+    GK(cudaMemcpy(p->w, r.data(), p->n * sizeof(g::real), cudaMemcpyHostToDevice));
+  }
+  g::real *x = devReal(gauss(rows * C, 301 + seed, 1)), *dx;
+  g::real *ctNb = devReal(gauss(rows * H, 302 + seed, 1));
+  g::real *ctY = withY ? devReal(gauss(rows * C, 303 + seed, 1)) : nullptr;
+  g::real *ex = withExtra ? devReal(gauss(rows, 304 + seed, 0.5)) : nullptr, *dex = nullptr;
+  g::real *y = nullptr, *nb = nullptr;
+  GK(cudaMalloc(&dx, rows * C * sizeof(g::real)));
+  GK(cudaMalloc(&nb, rows * H * sizeof(g::real)));
+  if (withY) GK(cudaMalloc(&y, rows * C * sizeof(g::real)));
+  if (withExtra) { GK(cudaMalloc(&dex, rows * sizeof(g::real))); GK(cudaMemset(dex, 0, rows * sizeof(g::real))); }
+  ps.zeroGrad();
+  g::ARENA.reset();
+  const int swapN = swap ? n : 0;
+  const int swapY = (withY && swap) ? n : 0;
+  g::LnSave s = g::lnForwardPairBias(ln, x, y, rows, w, nb, H, ex, swapN, swapY);
+  if (withExtra) for (int h = 0; h < H; ++h) g::add(dex, ctNb + (size_t)h * rows, rows);
+  g::lnBackwardPairBias(ln, s, ctY, dx, rows, false, ctNb, w, H, swapN, swapY);
+  g::GradCheck gc;
+  gc.add("in/x", x, dx, rows * C);
+  if (withExtra) gc.add("in/extra", ex, dex, rows);
+  for (auto* p : ps.all) gc.add(*p);
+  gc.output(nb, ctNb, rows * H);
+  if (withY) gc.output(y, ctY, rows * C);
+  printf("%s:\n", what);
+  return gc.run([&] { g::ARENA.reset(); g::lnForwardPairBias(ln, x, y, rows, w, nb, H, ex, swapN, swapY); });
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -217,6 +262,9 @@ int main(int argc, char** argv) {
   // OpenFold3's training dropout (pair 0.25: the triangle updates rowwise, the ending attention columnwise; MSA 0.15)
   failed += checkBlock("training dropout 0.25 (OpenFold3's pairformer)", {}, false, false, true, 8, true, false, 0.25f);
   failed += checkMsa("training dropout 0.15 / 0.25 (OpenFold3's MSA block)", {}, false, false, false, false, 15, 0.25f);
+  failed += checkPairBias128("lnPairBias Cz=128 H=4 (GridAttn + swapTransposedBias)", 4, true, false, true, 21);
+  failed += checkPairBias128("lnPairBias Cz=128 H=8 (no y)", 8, false, false, false, 22);
+  failed += checkPairBias128("lnPairBias Cz=128 H=16 (SingleAttn + extra)", 16, false, true, false, 23);
 #else
   std::string bundle = "model-af3-full-f32", family = "af3";
   int blk = 0, n = 37;
