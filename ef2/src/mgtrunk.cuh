@@ -402,10 +402,10 @@ inline void unparkShareEf2(int T, int C, bool kept) {
 }
 
 #ifndef LF_EF2_PAE_SLAB
-#define LF_EF2_PAE_SLAB 0   // rank 0 reads contiguous PAE rows from each device
+#define LF_EF2_PAE_SLAB 1   // rank 0 reads contiguous PAE rows from each device
 #endif
 #ifndef LF_EF2_CONTACT_SLAB
-#define LF_EF2_CONTACT_SLAB 0   // gather the contact map on the writer only
+#define LF_EF2_CONTACT_SLAB 1   // gather the contact map on the writer only
 #endif
 // Every rank writes its own real rows starting at offset zero. Keep all slabs live and
 // unchanged until the writer has completed the blocking host copies, also between samples.
