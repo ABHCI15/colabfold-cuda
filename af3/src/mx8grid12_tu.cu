@@ -1287,6 +1287,8 @@ static bool encode2D(CUtensorMap* out, const uint8_t* ptr, int cols, int rows, u
 }
 
 #if LF_MXFP8_GRID_1P256_SM12
+// Match ensureReady's lifetime. The optional kernels can fail independently of the chunked path.
+static LF_TLS bool ready1P256 = false;
 static bool prep1P256() {
   cudaFuncAttributes a{};
   auto k00 = mx8GridIn1P256K<false, 0>;
@@ -1341,7 +1343,7 @@ bool ready() {
   }
   if (!lf_tu::tmaEncoder()) return false;
 #if LF_MXFP8_GRID_1P256_SM12
-  if (!prep1P256()) return false;
+  ready1P256 = prep1P256();
 #endif
   return prepWidth<256>() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
 }
@@ -1353,6 +1355,7 @@ bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int K, int N) {
 
 #if LF_MXFP8_GRID_1P256_SM12
 bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K, int N) {
+  if (!ready1P256) return false;
   const int nT = (N + 127) >> 7;
   return encode2D(out, w8, K, nT * 128, 64u);
 }
