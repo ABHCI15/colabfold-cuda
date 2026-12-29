@@ -396,6 +396,7 @@ for port in "${ports[@]}"; do
   # carries PTX for a newer card; and the toolkit whose runtime is linked in, or another --cuda-home would find the old program ready)
   stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
+  if [ "${CFW_KERNELS:-0}" = 1 ] && [ -n "${CFW_KEYBASE:-}" ]; then stamp+=" cfw-kernels"; fi
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
