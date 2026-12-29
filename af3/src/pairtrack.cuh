@@ -3669,6 +3669,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool g128I8 = !fusedGin && !f8 && !lean && grid128_80::prepare(pre, heads, pairs, tr);
       std::string qkvg = g128I8 ? std::string() : qkvgWeight(pre, C, Wd, true);
       std::string wb = g128I8 ? std::string() : paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
+#if LF_VSMOOTH_SM89
+      const float* sm89VCorr = (ccOf() == 89 && f8 && !g128I8)
+          ? wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd).first : nullptr;
+#endif
       if (fusedGin) {
         // toutGin90K already wrote bias with inline zero-padding to stride
       } else if (lean) {
@@ -3933,6 +3937,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_QG_PACK
           GRID_Q8.qgPack = f8a::FUSE_GIN_G8.qgPack;
 #endif
+#if LF_VSMOOTH_SM89
+          sm89VCorr = f8a::FUSE_GIN_G8.vCorr;
+#endif
           vtDone = true;
           f8a::FUSE_GIN_G8 = {};
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -3960,7 +3967,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                          n, firstChunk ? 0 : (int)r0, firstChunk ? n : (int)rows, (int)rows, tr,
                                          firstChunk ? Wh(wb) : nullptr, firstChunk ? bias : nullptr,
                                          heads, stride, tr && swapBias,
-                                         scale * LOG2E, pair_mla::ovfDev(), STREAM);
+                                         scale * LOG2E, pair_mla::ovfDev(), STREAM
+#if LF_VSMOOTH_SM89
+                                         , sm89VCorr
+#endif
+                                         );
           CK(cudaGetLastError());
           fl90::PV_HACC_USED = true;
           mla8Done = true;
@@ -3993,21 +4004,37 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                                  heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
             gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                      wideIn(pairs), vt8, r0 * n, r0 * n + prs);
+                      wideIn(pairs), vt8, r0 * n, r0 * n + prs
+#if LF_VSMOOTH_SM89
+                      , sm89VCorr
+#endif
+                      );
           }
         } else {
           if (!(vtTc5 && tc5fp8::gridInTc1Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
                                                  gateBias, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr,
                                                  0, 0, false, kv8, vt8, 0, SIZE_MAX))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
-            gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8);
+            gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
+#if LF_VSMOOTH_SM89
+                      , 0, SIZE_MAX, sm89VCorr
+#endif
+                      );
           }
         }
 #else
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                    wideIn(pairs), vt8, r0 * n, r0 * n + prs);
-        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8);
+                    wideIn(pairs), vt8, r0 * n, r0 * n + prs
+#if LF_VSMOOTH_SM89
+                    , sm89VCorr
+#endif
+                    );
+        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
+#if LF_VSMOOTH_SM89
+                       , 0, SIZE_MAX, sm89VCorr
+#endif
+                       );
 #endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
@@ -4039,7 +4066,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (mla8Done) {
           pair_mla::launchFlash8hBfwMla(mlaQ8, mlaG16, kv8, vt8, bias, stride, gathered,
                                         n, (n + 63) / 64 * 64, heads, rows, n >= 3500 ? 4 : 0,
-                                        pair_mla::ovfDev(), STREAM);
+                                        pair_mla::ovfDev(), STREAM
+#if LF_VSMOOTH_SM89
+                                        , sm89VCorr
+#endif
+                                        );
           CK(cudaGetLastError());
         } else if (mla16Done) {
           // The fused row path can bypass launchGridIn16Mla and its usage flag.
@@ -4065,6 +4096,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
 #if LF_GRID_QG_PACK
               , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+              , sm89VCorr
 #endif
               );
         }
@@ -5445,6 +5479,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           f8a::FUSE_GIN_G8 = { true, false, useH, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), qb, nullptr, nullptr, nullptr, nullptr, ovf,
                                (1.f / sqrtf((float)D)) * LOG2E, n, heads, stride };
+#if LF_VSMOOTH_SM89
+          f8a::FUSE_GIN_G8.vCorr = wideVCorr(Wh(qkvg), W(gPre + ".actNormOffset"), C, Wd).first;
+#endif
         }
       }
     }

@@ -29,6 +29,7 @@
 #define LF_FLASH8_ADA_BFW_MIN_LT128 1000 // skips L=800 odd q64=13 regression (+0.86% L4 / +0.62% 66-SM def)
 #endif
 #include "grid_qg_pack.h"
+#include "vsmooth_sm89.h"
 #if LF_FLASH8_ADA_BFW
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,9 @@ void launchFp32(bool spec, bool nogate,
 #if LF_GRID_QG_PACK
                 , bool qgPack = false
 #endif
+#if LF_VSMOOTH_SM89
+                , const float* vCorr = nullptr
+#endif
                 );
 
 void launchH16(bool nogate,
@@ -57,6 +61,9 @@ void launchH16(bool nogate,
                half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
 #if LF_GRID_QG_PACK
                , bool qgPack = false
+#endif
+#if LF_VSMOOTH_SM89
+               , const float* vCorr = nullptr
 #endif
                );
 }  // namespace flash8_ada
