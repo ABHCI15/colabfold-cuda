@@ -818,7 +818,15 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
     tHats[s] = prev * (1 + (prev >= 4e-4 && prev <= 80 ? churn : 0));
     at.push_back((float)tHats[s]); at.push_back((float)levels[s + 1]);
   }
-  if (onLevels) onLevels(at);
+  // Keep the paired device table and the frame/Heun indexing unchanged.
+  // First order calls only slot 2*s. Second order also calls slot 2*s+1.
+  if (onLevels) {
+    if (!CHAI_SECOND_ORDER && chaiPreGOn()) {
+      std::vector<float> used(T);
+      for (int s = 0; s < T; ++s) used[s] = at[2 * s];
+      onLevels(used);
+    } else onLevels(at);
+  }
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));

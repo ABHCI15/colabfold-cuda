@@ -20,6 +20,11 @@
 #ifndef LF_CHAI_DIFF_SM12
 #define LF_CHAI_DIFF_SM12 0
 #endif
+// Precompute Chai-1's two raw conditioning products independently of the
+// SM12 attention and fork changes. The sampler supplies the levels it calls.
+#ifndef LF_CHAI_PREG
+#define LF_CHAI_PREG 0
+#endif
 
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
 struct DiffQkvMcPackedW {
@@ -8160,9 +8165,8 @@ struct DiffusionFold {
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
   DiffLow16 low16 = DiffLow16::Off;
-#if LF_CHAI_DIFF_SM12
-  int preDevStride = 1;
-  size_t preCursor = 0;
+#if LF_CHAI_PREG || LF_CHAI_DIFF_SM12
+  size_t preCursor = SIZE_MAX;
 #endif
 };
 inline LF_TLS bool GRAPHS = true;
@@ -8305,24 +8309,18 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
 // both transitions and the single-conditioning projection run as a few large GEMMs over
 // steps x tokens rows instead of ~15 small kernels a step (68 tokens: ~0.1 ms of a 1.9 ms step)
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels);
+inline bool chaiPreGOn() {
+  if (!(LF_CHAI_PREG || LF_CHAI_DIFF_SM12) || !ADA_RAW || !DIFF_HALF || sh::DLO >= 0) return false;
+  const int cc = ccOf();
+  return ((LF_CHAI_PREG && cc >= 80) || (LF_CHAI_DIFF_SM12 && (cc == 120 || cc == 121))) &&
+         M.flag("trunk.dialect.chaiSampler");
+}
 // 🔴 asked before the sampler's first step, made before its second: the lever (diff.precompute) is then asked of what
 // is left beside the step's own buffers, which the first step has made - asked before them, 1,536 tokens with 9.8 GiB
 // of an A100 took 1.9 GB of it and the first step ran out at its 0.05 GB attention buffer. (The second step is the one
 // a graph captures, so the replayed steps all take the precomputed rows.)
 inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& levels) {
-#if LF_CHAI_DIFF_SM12
-  f.preCursor = 0;
-  if (f.calls == 0) { f.preDevStride = 1; f.preWanted = levels; f.preAsked = levels.size(); f.usePre = false; return; }
-  if (f.preDevStride == 2 && M.flag("trunk.dialect.chaiSampler") && (levels.size() & 1) == 0 && levels.size() >= 4) {
-    std::vector<float> halfLv(levels.size() >> 1);
-    for (size_t i = 0; i < halfLv.size(); ++i) halfLv[i] = levels[2 * i];
-    f.preAsked = halfLv.size();
-    precomputeNow(f, halfLv);
-    return;
-  }
-#else
   if (f.calls == 0) { f.preWanted = levels; f.preAsked = levels.size(); f.usePre = false; return; }
-#endif
   precomputeNow(f, levels);
 }
 struct PreGWBound { float l1 = 0.f, bMax = 0.f; bool bad = true; };
@@ -8353,6 +8351,7 @@ inline bool preGF16Active() {      // (sums held in f16: --approx alone, as ever
   return false;
 #endif
 }
+inline constexpr size_t PRE_G_LT_WS_BYTES = 4ull << 20;
 // Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue (OPUS c17d331).
 // Supports FP16 NN (100% exact FP16 for wNorm and --no-fp8 wRaw) and FP8 e4m3 TN with device scales (for 8-bit wRaw).
 inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
@@ -8361,7 +8360,7 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
   static LF_TLS cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
   const bool useF16Acc = !fp8 && !forceF32 && preGF16Active();
-  const size_t wsSize = 4ull << 20;
+  const size_t wsSize = PRE_G_LT_WS_BYTES;
   void* ws = scratch<uint8_t>("pre.ltws", wsSize);
   cublasLtMatmulDesc_t op;
   CB(cublasLtMatmulDescCreate(&op, useF16Acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F, useF16Acc ? CUDA_R_16F : CUDA_R_32F));
@@ -8471,7 +8470,7 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   // contain consecutive Cc-wide rows. Keep staging for device indexing,
   // clamped final windows and byte inputs.
   const bool direct = ((LF_PREG_WIN12_SM80 && ccOf() == 80 && f.preCc == 384) ||
-                       (LF_CHAI_DIFF_SM12 && !f.preCn && (ccOf() == 120 || ccOf() == 121) && (f.preCc & 31) == 0)) &&
+                       ((LF_CHAI_PREG || LF_CHAI_DIFF_SM12) && !f.preCn && (f.preCc & 31) == 0)) &&
                       !dStepIdx && !f.preCond8 && s >= 0 && s <= f.preS - levels;
   const half* raw = direct ? f.preCondT + (size_t)s * perLevel : f.preCondTWin;
   const half* cn = f.preCn ? (direct ? f.preCn + (size_t)s * perLevel : f.preCnWin) : raw;
@@ -8585,8 +8584,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn", "pre.sn16", "pt.xn16", "pt.wide16", "pt.gated16" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
-#if LF_CHAI_DIFF_SM12
-  f.preCursor = 0;
+  const bool chaiPreG = chaiPreGOn();
+#if LF_CHAI_PREG || LF_CHAI_DIFF_SM12
+  // Repeated levels are common with churn off. Walk the order supplied by
+  // sampleChai, so even equal values advance through a window in order.
+  f.preCursor = chaiPreG ? 0 : SIZE_MAX;
 #endif
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
@@ -8596,12 +8598,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #ifndef LF_PREG_SM90_MIN
 #define LF_PREG_SM90_MIN 1024
 #endif
-  const bool preGOn = !hopperKernels() || n >= LF_PREG_SM90_MIN;
+  const bool preGOn = chaiPreG || !hopperKernels() || n >= LF_PREG_SM90_MIN;
   static const bool preGLtOn = true;
   TransformerCache& tc = TCACHE;
   const std::string Tn = "diffusion.transformer";
-  const bool chaiPreG12 = LF_CHAI_DIFF_SM12 && ADA_RAW && (ccOf() == 120 || ccOf() == 121);
-  if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && (!ADA_RAW || chaiPreG12)) {
+  if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && (!ADA_RAW || chaiPreG)) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
@@ -8611,8 +8612,8 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // of the card holds it (its few wide GEMMs cost less than the window's two hundred narrow ones); a larger one filled the card
     // for that little (41 GB in use at 800 tokens on a 46 GB L40S - MAIZE; the byte count KITE's).
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
-    const bool noCn = chaiPreG12 && ltForm;
-    const size_t inBytes = rows * (noCn ? (size_t)Cc * 2 : (size_t)Ca * 4);
+    const bool noCn = chaiPreG && ltForm;
+    const size_t inBytes = noCn ? rows * Cc * sizeof(half) + PRE_G_LT_WS_BYTES : rows * Ca * 4;
     const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + inBytes;
     const bool winForm = ltForm && Cc == Cs;
     int winLevels = std::min(S, std::max(1, f.preWinWant));
@@ -8632,17 +8633,24 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // channels and 24 blocks this batches six levels at 200 tokens and two at 600.
     const bool win80 = LF_PREG_WIN12_SM80 && ccOf() == 80 && af3OrOb0Pre && Cc == 384 && C == 768 && tc.nblocks == 24;
     const size_t winStageCols = noCn ? (size_t)Cc : (size_t)2 * Ca;
-    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || chaiPreG12 || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
+    // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
+    auto winBytes = [&](int w) { return (size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes; };
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || chaiPreG || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
       const size_t level = (size_t)n * (ldn + ldr) * 2;
       const size_t budget = (size_t)1 << (win80 ? 28 : 30);
       const int w = std::min<int>(S, (int)std::min<size_t>(16, budget / level));
-      // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)
-      if (w > 1 && roomFor((size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes + othersReserved("diff.preGWin"),
-                           { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) winLevels = w;
+      // Ask with the same reservation as the lever. A miss there is sticky.
+      // On tight Chai-1 jobs try a smaller window before falling back to one level.
+      for (int tryWin = w; tryWin > 1; tryWin /= 2) {
+        if (roomFor(winBytes(tryWin) + othersReserved("diff.preGWin"),
+                    { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
+          winLevels = tryWin;
+          break;
+        }
+        if (!noCn) break;
+      }
     }
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
-    // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
-    auto winBytes = [&](int w) { return (size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes; };
     bool take = false;
     if (Cc == Cs) {
       if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
@@ -8965,61 +8973,16 @@ __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restri
 // without waiting on the host.
 inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float noiseLevel,
                           const float* deviceLevel = nullptr) {
-#if LF_CHAI_DIFF_SM12
-  size_t rawLvIdx = SIZE_MAX;
-  if (deviceLevel && (!f.preWanted.empty() || f.usePre)) {
-    const auto itLv = SCRATCH.find(heldAs("sample.levels"));
-    if (itLv != SCRATCH.end() && itLv->second.first) {
-      const uintptr_t lvLo = reinterpret_cast<uintptr_t>(itLv->second.first);
-      const size_t lvCap = itLv->second.second / sizeof(float);
-      const uintptr_t devU = reinterpret_cast<uintptr_t>(deviceLevel);
-      if (devU >= lvLo && ((devU - lvLo) % sizeof(float)) == 0 && ((devU - lvLo) / sizeof(float)) < lvCap)
-        rawLvIdx = (size_t)((devU - lvLo) / sizeof(float));
-    }
-  }
-  if (!f.preWanted.empty() && f.calls >= 1) {
-    std::vector<float> l;
-    l.swap(f.preWanted);
-    if (M.flag("trunk.dialect.chaiSampler") && (l.size() & 1) == 0 && l.size() >= 4) {
-      if (rawLvIdx == 2 && l[2] == noiseLevel) f.preDevStride = 2;
-      else if (rawLvIdx == 1 && l[1] == noiseLevel) f.preDevStride = 1;
-      if (f.preDevStride == 2) {
-        std::vector<float> halfLv(l.size() >> 1);
-        for (size_t i = 0; i < halfLv.size(); ++i) halfLv[i] = l[2 * i];
-        l.swap(halfLv);
-        f.preAsked = l.size();
-      }
-    }
-    precomputeNow(f, l);
-  }
-#else
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
-#endif
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
-#if LF_CHAI_DIFF_SM12
-    size_t s = SIZE_MAX;
-    if (rawLvIdx != SIZE_MAX && (rawLvIdx % (size_t)f.preDevStride) == 0) {
-      const size_t cand = rawLvIdx / (size_t)f.preDevStride;
-      if (cand < f.preLevels.size() && f.preLevels[cand] == noiseLevel) s = cand;
-    }
-    if (s == SIZE_MAX) {
-      const size_t start = std::min(f.preCursor, f.preLevels.size());
-      auto at = std::find(f.preLevels.begin() + start, f.preLevels.end(), noiseLevel);
-      if (at == f.preLevels.end() && start > 0)
-      {
-        at = std::find(f.preLevels.begin(), f.preLevels.begin() + start, noiseLevel);
-        if (at == f.preLevels.begin() + start) at = f.preLevels.end();      // (not found there either: KITE's finding)
-      }
-      if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
-      s = (size_t)(at - f.preLevels.begin());
-    }
-    f.preCursor = s + 1;
-    size_t n = f.n;
-#else
-    auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
+    auto at = f.preLevels.end();
+#if LF_CHAI_PREG || LF_CHAI_DIFF_SM12
+    if (f.preCursor < f.preLevels.size() && f.preLevels[f.preCursor] == noiseLevel)
+      at = f.preLevels.begin() + f.preCursor++;
+#endif
+    if (at == f.preLevels.end()) at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
-#endif
     // (a window: this step's level and, where the host drives the steps, the ones after it, made when the window lacks it)
     if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
       f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);
