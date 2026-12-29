@@ -821,8 +821,7 @@ inline void runOpmOutWidth(bool p16, const half* P, const half* Wout, const floa
 #if M80_TC5_OPM
   const half* packed = packOpmWOut(Wout, C);
   if (!packed && !tc5msa::aligned(Wout)) {
-    fprintf(stderr, "runOpmOut capture requires 16-byte aligned weights or an eager pack\n");
-    lfExit(1);
+    lfFailStreamJob("the MSA stack's outer product has no aligned weights inside a graph capture");
   }
   const OpmWeight Wt{packed ? packed : Wout, !packed};
 #else
@@ -840,7 +839,7 @@ inline void runOpmOut(bool p16, int C, const half* P, const half* Wout, const fl
 #if defined(LF_AF3_MAIN_TU) && M80_TC5_OPM
   if (ccOf() == 100) {
     // Both paths require trunk's mask-product plane. There is no implicit count.
-    if (!norm) { fprintf(stderr, "runOpmOut requires norm\n"); lfExit(1); }
+    if (!norm) lfFailStreamJob("the MSA stack's outer product has no mask plane");
     if (tc5msa::tryOpm(p16, C, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after)) return;
   }
 #endif
