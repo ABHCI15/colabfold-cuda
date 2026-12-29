@@ -18,6 +18,7 @@
 #pragma once
 #include "ops.cuh"
 #include "fp8.cuh"
+#include "pairtrans_i8_80_host.cuh"
 #include "lt16.cuh"
 #include "../../af3/src/flash.cuh"
 #include "pairbias.cuh"
@@ -785,6 +786,10 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   bool tr8 = false;
   if constexpr (std::is_same_v<TP, half>)
     tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (doTri || !fuse);
+  bool trI8 = false;
+  if constexpr (std::is_same_v<TZ, half>)
+    trI8 = !tr8 && transitionI8_80() && n >= trans_i8_80::PT_MIN_N &&
+           P == trans_i8_80::PT_P && hidden == trans_i8_80::PT_H;
   F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
@@ -802,6 +807,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   }
   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
+  float2* st3 = (trI8 && doTri && fuse && raw) ? scratch<float2>("rfd4p.pu.st3", rows) : nullptr;
   if (raw) {
     if (d.pairWrite == 1) hadamardThenLn<TZ, TP, true>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
     else hadamardThenLn<TZ, TP, false>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
@@ -835,6 +841,9 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
     if (tr8 && fuse)
       triangle<TZ, TP, F8>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", norm8,
                            trLnW, trLnB, raw ? st2 : nullptr, nullptr, inInBias, inGBias);
+    else if (st3)
+      triangle<TZ, TP>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", (TP*)nullptr,
+                       nullptr, nullptr, st2, st3, inInBias, inGBias);
     else
       triangle<TZ, TP>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", fuse ? norm : nullptr,
                        fuse ? trLnW : nullptr, fuse ? trLnB : nullptr, raw ? st2 : nullptr, nullptr,
@@ -843,7 +852,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   if (!fuse) {
     if (tr8)
       layerNormIn<TZ, F8>(z, norm8, rows, P, trLnW, trLnB);
-    else
+    else if (!trI8)
       layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
   }
   if (tr8) {
@@ -852,6 +861,18 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
                        wn(tr + ".linear_2.weight"), wn(tr + ".linear_2.bias"));
     return;
   }
+#if LF_RFD4P_I8_TRANS80
+  if (trI8) {
+    if constexpr (std::is_same_v<TZ, half>) {
+      if (transitionI8_80Run(z, st3, trLnW, trLnB, pairMask, rows, P, hidden,
+                             wn(tr + ".linear_1.weight"), wn(tr + ".linear_1.bias"),
+                             wn(tr + ".linear_2.weight"), wn(tr + ".linear_2.bias"))) {
+        return;
+      }
+      if (st3 || !fuse) layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
+    }
+  }
+#endif
 
   // PairTransition: up, ReLU, down, residual - its LayerNorm was done by whatever wrote z last.
   if constexpr (std::is_same_v<TZ, half>) {
