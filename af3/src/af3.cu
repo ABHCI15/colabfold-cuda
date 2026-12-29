@@ -1,5 +1,8 @@
 #define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
 #define LF_FLASH90_LINKED 1    // (flash90's units linked in: flash90.cuh launches theirs)
+#ifndef LF_PV_PHASE_TRACE
+#define LF_PV_PHASE_TRACE 0
+#endif
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...
@@ -1777,8 +1780,15 @@ static int foldMain(int argc, char** argv) {
     if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
     }
-    auto retryGroup = [&]() {
-      if (!fl90::pvOverflowed()) return false;
+    auto retryGroup = [&](const char* phase) {
+      const bool retry = fl90::pvOverflowed();
+#if LF_PV_PHASE_TRACE
+      fprintf(stderr, "pv-phase seed=%llu n=%d after=%s used=%d off=%d overflow=%d\n",
+              (unsigned long long)seedGroups[gi][0], t.n, phase, (int)fl90::PV_HACC_USED, (int)fl90::PV_HACC_OFF, (int)retry);
+#else
+      (void)phase;
+#endif
+      if (!retry) return false;
       if (mg::WORLD > 1) { fprintf(stderr, "half-precision accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
       if (pvRedo) lfFailJob("half-precision accumulators overflowed in a group's second run");
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
@@ -1786,7 +1796,7 @@ static int foldMain(int argc, char** argv) {
       fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
       return true;
     };
-    if (retryGroup()) {
+    if (retryGroup("trunk")) {
       trunkMs += ms(f0, clock());
       if (frameTapGuard.active) { frameTapGuard.active = false; TAP().shrink(); }
       pvRedo = true;
@@ -2166,6 +2176,17 @@ static int foldMain(int argc, char** argv) {
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
     if (NS && xs.empty()) return 1;
     if (dealt) {
+#if LF_PV_PHASE_TRACE
+    // The scored path normally checks again only after confidence.
+    // Peek at the sticky bit without consuming it or resetting the bins.
+    if (NS && !noConfidence && fl90::PV_HACC_USED && !fl90::PV_HACC_OFF) {
+      unsigned flag = 0;
+      CK(cudaMemcpyAsync(&flag, fl90::pvOvfDev(), sizeof flag, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      fprintf(stderr, "pv-phase seed=%llu n=%d after=sampler overflow=%u\n",
+              (unsigned long long)seedGroups[gi][0], t.n, flag);
+    }
+#endif
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
       for (size_t k = 0, j = 0; k < cn; ++k)
@@ -2339,7 +2360,7 @@ static int foldMain(int argc, char** argv) {
       xk = std::move(xr);
     };
     if (noConfidence) {
-      if (retryGroup()) break;
+      if (retryGroup("sampler")) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.
       if (c0 + cn < runs.size() && !t.pair && !structural && !pairParked)     // (parked before its preparation: the next batch reads it there too - CODEX)
         unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
@@ -2597,7 +2618,7 @@ static int foldMain(int argc, char** argv) {
       catch (const std::exception& e) { if (hostErr.empty()) hostErr = std::string("Error: ") + e.what(); }
     }
     if (!hostErr.empty()) lfFailJob(hostErr, hostCode);
-    if (retryGroup()) break;
+    if (retryGroup("confidence")) break;
     if (!kept && c0 + cn < runs.size()) kept = Kept{ bestScore, best, bestSeed, bestSS, ranking.size(), conf, x, bestContact, affinityX, affinityIptm, bestPath };
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
