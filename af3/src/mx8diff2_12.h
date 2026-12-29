@@ -34,7 +34,7 @@
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
 #ifndef LF_MX8DF2_APPROX_SM12
-#define LF_MX8DF2_APPROX_SM12 0   // 0: --approx uses diffE8Lt; 1: keep mx8df2 (+ adamx2_12) on >=114-SM sm_120/121; 2: all sm_120/121
+#define LF_MX8DF2_APPROX_SM12 0   // 0: --approx uses diffE8Lt; 1: mx8df2 + adamx2_12 on >=114-SM sm_120/121; 2: also projections-only on <114-SM sm_120/121
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
@@ -72,11 +72,13 @@ inline bool ensureReady(unsigned*& ovfOut) {
 }
 
 // True when mx8df2 owns the denoiser projections under --fp8 --approx on Blackwell sm_120/sm_121
-// (suppressing global-scale cuBLASLt diffE8Lt and BF16 dt.actBf so adamx2_12 + mx8df2 run cleanly;
-// independent of PV_HACC_OFF/PV_HACC_HOLD so overflow retries fall back to exact FP16-F32, not diffE8Lt).
+// (suppressing global-scale cuBLASLt diffE8Lt, and BF16 dt.actBf on >=114 SMs where adamx2_12 runs;
+// respects PV_HACC_HOLD for --frames=/multi-GPU, while staying independent of PV_HACC_OFF so
+// mid-fold overflow retries fall back to exact FP16-F32 rather than diffE8Lt).
 inline bool approxMode() {
-#if LF_MX8DF2_APPROX_SM12
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12) & 7) == 7
   if (!MODEL_ON || !fp8Tensor() || !lfmath::allowApprox() || DENOISER16) return false;
+  if (fl90::PV_HACC_HOLD) return false;
   if (ccOf() != 120 && ccOf() != 121) return false;
   if (LF_MX8DF2_APPROX_SM12 < 2 && gemm16Sms() < 114) return false;
   if (M.flag("trunk.dialect.seqIndexRope") || M.flag("confidence.hf3")) return false;
