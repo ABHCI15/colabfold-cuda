@@ -915,7 +915,7 @@ static int foldMain(int argc, char** argv) {
 #define LF_SPARSE_GRID80_WIDE_RF3 1      // (FoldBench, eight seeds: mean DockQ x100 -0.53 [-1.60, +0.46])
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_PROTENIX2
-#define LF_SPARSE_GRID80_WIDE_PROTENIX2 0      // (two seeds were too few to tell: DockQ and the share both rose)
+#define LF_SPARSE_GRID80_WIDE_PROTENIX2 1      // (FoldBench, six fresh seeds: mean DockQ x100 -0.40 [-1.08, +0.30], ligand success +0.5 [-1.6, +3.2])
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_OPENDDE
 #define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (the same: too few seeds)
