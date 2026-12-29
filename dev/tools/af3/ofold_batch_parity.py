@@ -89,7 +89,8 @@ def main():
   from alphafold3.constants import decoded_ccd
   from alphafold3.model.pipeline import ofold_features as OF
   native = read_bin(pos[0])
-  job = folding_input.Input.from_json(open(pos[1]).read())
+  with open(pos[1]) as jf:
+    job = folding_input.Input.from_json(jf.read())
   f, _ = OF.featurise(job, decoded_ccd.get_ccd(), augment=False)
   meta = {k: v for k, v in native.items() if k.startswith('ofold') and not isinstance(v, np.ndarray)}
   print('native', {k: int(v) for k, v in meta.items()})
@@ -98,11 +99,15 @@ def main():
   for k, v in rows:
     print(f'  {k:34s} {v}')
   if 'genuine' in opt:
-    g = dict(np.load(opt['genuine']))
-    grows, _ = compare(native, lambda k: g[k][0] if k in g else None, tol)
+    with np.load(opt['genuine']) as g:
+      grows, gbad = compare(native, lambda k: g[k][0] if k in g else None, tol)
     print('-- against the genuine OFold processor')
     for k, v in grows:
       print(f'  {k:34s} {v}')
+    if not grows:
+      print('  ERROR: no matching fields found in --genuine dump')
+      gbad = True
+    bad = bad or gbad
   sys.exit(1 if bad else 0)
 
 
