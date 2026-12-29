@@ -16,7 +16,7 @@ namespace sparsegrid80_s32 {
 // Must be called outside any CUDA Graph capture (invoked by sparsegrid80::wideReady()).
 bool ready(int cc, int nkKeep, int nkLong, int hybExp);
 
-// Returns true iff the calling thread's cached device is sm_86 with s32 ready (capture-safe, 0 API calls).
+// Returns true iff the calling thread's current device is sm_86 with s32 ready (capture-safe).
 bool useS32Flash();
 
 void launchPoolQk(
@@ -26,7 +26,7 @@ void launchPoolQk(
     int B, int N, int heads, int nqBlk, int nkBlk, int G,
     cudaStream_t stream);
 
-void launchTopK(
+bool launchTopK(
     const float* Q_blk, const float* q_rad,
     const float* K_blk, const float* k_rad,
     const float* b_lse, const float* b_mean, const float* b_pmass,
@@ -34,7 +34,7 @@ void launchTopK(
     int heads, int nqBlk, int nkBlk, int G, int nkKeep, float scale,
     cudaStream_t stream);
 
-void launchFlashHalf(
+bool launchFlashHalf(
     const half* qkvg, const half* bias, int biasStride,
     const int32_t* BlkIdx, half* out,
     int n, int heads, float scale,
@@ -42,7 +42,7 @@ void launchFlashHalf(
     size_t outRowStride, size_t outPosStride,
     int nkKeep, int hybExp, unsigned* pvOvf, cudaStream_t stream);
 
-void launchFlashBf16(
+bool launchFlashBf16(
     const half* qkvg, const half* bias, int biasStride,
     const int32_t* BlkIdx, __nv_bfloat16* out,
     int n, int heads, float scale,
