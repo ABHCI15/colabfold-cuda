@@ -18,6 +18,15 @@
 #ifndef LF_TINW90_F16_C512
 #define LF_TINW90_F16_C512 1
 #endif
+#ifndef LF_TINW90_FP8_C512
+#define LF_TINW90_FP8_C512 0
+#endif
+#ifndef LF_TINW90_FP8_C512_T2_E8
+#define LF_TINW90_FP8_C512_T2_E8 1  // 0 keeps t2 in half for a matched gate comparison
+#endif
+#ifndef LF_TINW90_FP8_C512_CENTERED
+#define LF_TINW90_FP8_C512_CENTERED 0
+#endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
 #include "wide_hacc90.cuh"
@@ -2176,6 +2185,75 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
     if (qb < p.pp) { const unsigned u = (unsigned)qb, i = u / (unsigned)p.np, j = u - i * (unsigned)p.np;
       if (i < (unsigned)p.n && j < (unsigned)p.n) m1 = p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f; }
 
+#if LF_TINW90_FP8_C512 && LF_TINW90_FP8_C512_CENTERED
+    if constexpr (C == 512) {
+      // Match lnPlaneK<512, B16, TR, true>. Each lane owns two 8-element
+      // spans 256 channels apart. Only the destination changes to SW128.
+#if LF_TINW90_FAST
+      const float *sc = sLnSc, *of = sLnOf;
+#else
+      const float *sc = p.lnSc, *of = p.lnOf;
+#endif
+#pragma unroll 4
+      for (int r = 0; r < 16; ++r) {
+        const uint32_t tr = 16u * warp + r;
+        const long long qq = row0 + tr;
+        const unsigned u = (unsigned)qq, qi = u / (unsigned)p.np, qj = u - qi * (unsigned)p.np;
+        const bool ok = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
+        float v[16], sum = 0.f;
+        float mean = 0.f, invLn = 0.f;
+        if (ok) {
+          const size_t src = p.T ? (size_t)qj * p.n + qi : (size_t)qi * p.n + qj;
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const auto* a = p.pair + src * C + (lane + 32 * k) * 8;
+#if LF_TINW90_FAST
+            const uint4 z = tinLdg128First(a);
+#else
+            const uint4 z = __ldg(reinterpret_cast<const uint4*>(a));
+#endif
+            const uint32_t w[4] = {z.x, z.y, z.z, z.w};
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+              const float lo = bflo(w[d]), hi = bfhi(w[d]);
+              v[8 * k + 2 * d] = lo; v[8 * k + 2 * d + 1] = hi;
+              sum += lo + hi;
+            }
+          }
+#pragma unroll
+          for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+          mean = sum / C;
+          float qd = 0.f;
+#pragma unroll
+          for (int d = 0; d < 16; ++d) { const float x = v[d] - mean; qd += x * x; }
+#pragma unroll
+          for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
+          invLn = rsqrtf(qd / C + 1e-5f);
+        }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const uint32_t ch = (lane + 32 * k) * 8;
+          uint32_t packed[2] = {};
+          if (ok) {
+#pragma unroll
+            for (int d = 0; d < 2; ++d) {
+              const float4 g4 = *reinterpret_cast<const float4*>(sc + ch + 4 * d);
+              const float4 b4 = *reinterpret_cast<const float4*>(of + ch + 4 * d);
+              const int b = k * 8 + d * 4;
+              const uint32_t lo = e8x2(((v[b]     - mean) * invLn * g4.x + b4.x) * 16.f,
+                                       ((v[b + 1] - mean) * invLn * g4.y + b4.y) * 16.f);
+              const uint32_t hi = e8x2(((v[b + 2] - mean) * invLn * g4.z + b4.z) * 16.f,
+                                       ((v[b + 3] - mean) * invLn * g4.w + b4.w) * 16.f);
+              packed[d] = lo | (hi << 16);
+            }
+          }
+          const uint32_t off = (ch >> 7) * 8192u + tr * 128u + ((ch & 127u) ^ ((tr & 7u) << 4));
+          asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA_u + off), "r"(packed[0]), "r"(packed[1]) : "memory");
+        }
+      }
+    } else
+#endif
+    {
     // (all four row groups' pair loads go out before the first LayerNorm)
     uint4 rawAll[4][NSL64];
     bool okAll[4];
@@ -2252,6 +2330,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
         const uint32_t off = trow * 128u + (((cb & ~15u) ^ ((trow & 7u) << 4)) | (cb & 8u));
         asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA_u + (uint32_t)(KC - 1) * 8192u + off), "r"(0u), "r"(0u) : "memory");
       }
+    }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -2353,9 +2432,50 @@ TINW90_API void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, 
   packK<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(wTiles, w8, C, NT, mx, vecGate);
 }
 
-#ifndef LF_TINW90_FP8_C512
-#define LF_TINW90_FP8_C512 0
+#if LF_TINW90_FP8_C512
+#if LF_GIN90
+static __global__ void __launch_bounds__(32) fp8C512ProbeK() {}
+#else
+static __global__ void fp8C512ProbeK() {}
 #endif
+#endif
+
+// Decline before the caller skips lnPlaneK or switches the output gate to bytes.
+TINW90_API bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream) {
+#if LF_TINW90_FP8_C512
+  static LF_TLS int ready[2][2] = {{-1, -1}, {-1, -1}};
+  int& state = ready[gate8][pack32];
+  if (state >= 0) return state != 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(stream, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  auto prep = [](auto k) {
+    constexpr int bytes = Lay8_256<512>::SMEM;
+    int blocks = 0;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, fp8C512ProbeK) != cudaSuccess || a.maxThreadsPerBlock != 32 ||
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, 384, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return blocks > 0;
+  };
+  if (pack32) {
+#if LF_MOL1_TMA_LIVE >= 2
+    state = gate8 ? prep(tinw90Fp8K256PP<512, true, true>) : prep(tinw90Fp8K256PP<512, false, true>);
+#else
+    state = 0;
+#endif
+  } else {
+    state = gate8 ? prep(tinw90Fp8K256PP<512, true>) : prep(tinw90Fp8K256PP<512, false>);
+  }
+  return state != 0;
+#else
+  (void)gate8; (void)pack32; (void)stream;
+  return false;
+#endif
+}
 template <int C>
 static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                            const Params& p, const PlaneParams* dp, cudaStream_t stream) {
@@ -2479,6 +2599,7 @@ TINW90_API void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, b
 }
 #undef TINW90_API
 #else
+bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream);
 void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream);
 void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
@@ -2504,6 +2625,21 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 #if !defined(LF_TINW90_TU)
 // where it runs: a Hopper card with FP8 triangle forms on, C 384 or 512 (AF3_TINW90=0 for triInGemmK; GH200 1764631).
 inline bool enabled() { static const bool on = fp8Asked90(); return on; }
+#if LF_TINW90_FP8_C512
+inline bool gateBytes512(int n, int np) {
+  return LF_TINW90_FP8_C512_T2_E8 && toutw90::willUseFp8T2E8() && n >= h90TriMin() && (np % 8) == 0;
+}
+
+inline bool canFuse512(const void* pair, const float* sc, const float* of, const void* a,
+                       const void* b, const half* t2, int n, int np, size_t cs, int live) {
+  if (!enabled() || !pair || !sc || !of || !a || !b || !t2 ||
+      n <= 0 || np < n || (np & 7) || cs != (size_t)np * np || cs > UINT32_MAX ||
+      live <= 0 || live > 512 || (live & 31)) return false;
+  if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of) & 15u)
+    return false;
+  return tu_readyFp8C512(gateBytes512(n, np), (live & 32) != 0, STREAM);
+}
+#endif
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
 template <int C>
 inline uint8_t* plane(size_t pp) {
@@ -2528,9 +2664,6 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int G = std::max(1, sms / LY::NT);
   // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
-#ifndef LF_TINW90_FP8_C512
-#define LF_TINW90_FP8_C512 0
-#endif
   static const int form = 2;
   static const bool fp8_256 = true;
 #if LF_TINW90_FP8_C512
@@ -2562,9 +2695,17 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
     if constexpr (C == 320 || C == 384 || C == 448) {
 #endif
       static const bool usePP = true;
+#if LF_TINW90_FP8_C512
+      const bool t2E8 = C == 512 ? gateBytes512(n, np) :
+          toutw90::willUseFp8T2E8() && n >= h90TriMin() && (np % 8) == 0;
+#else
       const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
-      toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;
+#endif
       tu_launchRun8(C, 3, t2E8, e8, usePP, pairBf != nullptr, G, sms, p, nullptr, STREAM);
+#if LF_TINW90_FP8_C512
+      if constexpr (C == 512) CK(cudaGetLastError());
+#endif
+      toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;
       if (t2E8) { e8Sat("trunk: wide triangle output gate", reinterpret_cast<const __nv_fp8_e4m3*>(t2), pp * C); }
       return true;
     }
