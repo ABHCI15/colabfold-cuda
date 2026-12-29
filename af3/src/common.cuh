@@ -3531,11 +3531,9 @@ inline const half* Wh(const std::string& k) {
   }
   return WH[k] = h;
 }
-// a file's device copy without the entries `drop` names (they must have their f16 mirror already):
-// every cached f32 pointer into it and any address-keyed pack derived from it forgotten
+// The caller must materialize the replacements before dropping f32 inputs.
+// ESM3 keeps these in Wbf, whose cache is itself cleared by FORGET_HOOKS.
 inline size_t compactWeights(int seg, const std::function<bool(const std::string&)>& drop) {
-  CK(lfDeviceSynchronize());
-  for (auto& f : FORGET_HOOKS) f();
   size_t freed = M.compact(seg, drop);
   for (auto it = WF.begin(); it != WF.end();) {
     if (M.has(it->first) && M.at(it->first).seg == seg) it = WF.erase(it); else ++it;

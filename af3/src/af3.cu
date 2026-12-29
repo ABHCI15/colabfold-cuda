@@ -494,16 +494,19 @@ static int foldMain(int argc, char** argv) {
     if (mod == "singleAttention")
       return leaf == "qProjection" || leaf == "kProjection" || leaf == "vProjection" ||
              leaf == "gatingQuery" || leaf == "outputProjection";
-    if (mod == "singleTransition")
-      return !singleTransF32 && (leaf == "transition1" || leaf == "transition2");
+    if (mod == "singleTransition" || (msaBlk && mod == "msaTransition")) {
+      if (mod == "singleTransition" && singleTransF32) return false;
+      // glu90::upDown16Float reads W1 via Wh but converts W2 from W to bf16.
+      // Rows vary by job (S*n for the MSA, n for the single), including under --serve.
+      if (leaf == "transition2" && hopperKernels() && !fp8Asked90()) return false;
+      return leaf == "transition1" || leaf == "transition2";
+    }
     if (mod == "pairTransition")
       return leaf == "transition1";
     if (mod == "pairAttention1" || mod == "pairAttention2")
       return leaf == "qProjection" || leaf == "kProjection" || leaf == "vProjection" || leaf == "gatingQuery";
     if (mod == "triangleMultiplicationOutgoing" || mod == "triangleMultiplicationIncoming")
       return leaf == "projection" || leaf == "gate" || leaf == "gatingLinear" || leaf == "outputProjection";
-    if (msaBlk && mod == "msaTransition")
-      return leaf == "transition1" || leaf == "transition2";
     return false;
   };
   Trunk t{};
@@ -520,6 +523,10 @@ static int foldMain(int argc, char** argv) {
         const bool condFolded = foldTransformerCondHalf();
         warmSegmentHalf(0, condFolded ? af3CondMatF32 : std::function<bool(const std::string&)>{});
         const bool singleTransF32 = M.flag("trunk.dialect.singleTransitionF32");
+        // This startup path has no users of derived packs yet. Invalidate any
+        // address-keyed entries here, before moving the f32 segment.
+        CK(lfDeviceSynchronize());
+        for (auto& f : FORGET_HOOKS) f();
         const size_t freed = compactWeights(0, [&](const std::string& k) {
           return af3DropF32(k, singleTransF32, condFolded);
         });
