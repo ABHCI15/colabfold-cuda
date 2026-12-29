@@ -1,0 +1,22 @@
+// gout90_hot.h - the C = 128 grid-out / transition forms that folds launch by default, held by gout90_hot_tu.cu (explicit
+// instantiation) and declared for gout90_tu.cu (extern template), so a fold loads their code without the rest of that
+// unit's 12.7 MB module. A form left out only stays in gout90_tu.cu.
+#pragma once
+#define GOUT90_HOT_LIST(X) \
+  X(FGG, false, false, gout90::ParamsGG, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
+  X(FGG, false, false, gout90::ParamsGG, true, true, false, true, true, true, false, 2, false, true, false, true, false) \
+  X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
+  X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
+  X(FGG, false, false, gout90::ParamsGGE, true, true, true, false, false, false, false, 2, false, false, false, false, false) \
+  X(FGG, false, false, gout90::ParamsGGE, true, true, true, true, true, false, false, 2, false, false, false, false, false) \
+  X(FGG, true, true, gout90::ParamsGG, true, true, false, false, true, true, true, 3, true, false, true, false, false) \
+  X(FGG, true, true, gout90::ParamsGG, true, true, false, false, true, true, true, 3, true, false, true, false, true) \
+  X(FGG, true, true, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
+  X(FT90, false, gout90::ParamsT, false, true, true, true, false) \
+  X(FT90, false, gout90::ParamsTE, false, true, true, true, false) \
+  X(FT3, gout90::ParamsT, true, true, true, true, true) \
+  X(FT3, gout90::ParamsTE, true, true, true, true, false) \
+  X(FT3, gout90::ParamsTE, true, true, true, true, true) \
+  X(FT3F, gout90::ParamsT, true, true, false, true) \
+  X(FT3F, gout90::ParamsTE, true, true, false, true) \
+  X(FG90, 3, 5)

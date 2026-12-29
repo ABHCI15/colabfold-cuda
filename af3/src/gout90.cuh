@@ -68,6 +68,9 @@ struct Params {
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
+#if defined(LF_GOUT90_HOT)   // (not a template: its one definition is gout90_tu.cu's)
+__global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p);
+#else
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -150,6 +153,7 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#endif  // (LF_GOUT90_HOT)
 #else
 void tu_launchGout(const Params& p, int sms, cudaStream_t stream);
 #endif
