@@ -2,6 +2,7 @@
 // with an optional clip by the global gradient norm, computed on the device and read back once a step.
 // Float32 moments; 8 bytes a parameter beside the 8 of value and gradient.
 #pragma once
+#include <climits>
 #include "core.cuh"
 
 namespace grad {
@@ -58,6 +59,10 @@ struct AdamW {
     return std::sqrt(h);
   }
   void update(Params& ps) {
+    if (step < 0 || step == LONG_MAX) {
+      fprintf(stderr, "optimizer step limit reached\n");
+      exit(1);
+    }
     if (m.empty() && !ps.all.empty()) init(ps);
     ++step;
     real scale = 1.f;

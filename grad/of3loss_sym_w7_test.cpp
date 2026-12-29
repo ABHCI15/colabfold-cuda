@@ -95,6 +95,34 @@ static bool testOf3Loss() {
     const double want = (dp - dg) * (dp - dg) / of3::den32(1.0);
     if (!near(D.bond, want, 1e-15, "OpenFold3 main den32 bond denominator")) return false;
   }
+
+  // b2::diffusionLoss must propagate NaN/invalid sigma or sigmaData (never mask lw to 0).
+  {
+    b2::Layout B;
+    B.L = &L;
+    B.n = L.n;
+    B.dense = L.dense;
+    const std::vector<double> x = {0, 0, 0, 2, 0, 0};
+    b2::DiffusionWeights W;
+    std::vector<double> dx(6, 0.0);
+    const auto dNanSigma = b2::diffusionLoss(B, x, xt, gm, std::nan(""), W, &dx);
+    if (std::isfinite(dNanSigma.total) || !std::isnan(dNanSigma.total)) {
+      fprintf(stderr, "FAIL b2::diffusionLoss masked NaN sigma: total=%.17g\n", dNanSigma.total);
+      return false;
+    }
+    b2::DiffusionWeights wNan = W;
+    wNan.sigmaData = std::nan("");
+    const auto dNanSd = b2::diffusionLoss(B, x, xt, gm, 4.0, wNan, nullptr);
+    if (std::isfinite(dNanSd.total) || !std::isnan(dNanSd.total)) {
+      fprintf(stderr, "FAIL b2::diffusionLoss masked NaN sigmaData: total=%.17g\n", dNanSd.total);
+      return false;
+    }
+    const auto dZeroSigma = b2::diffusionLoss(B, x, xt, gm, 0.0, W, nullptr);
+    if (std::isfinite(dZeroSigma.total)) {
+      fprintf(stderr, "FAIL b2::diffusionLoss masked zero sigma: total=%.17g\n", dZeroSigma.total);
+      return false;
+    }
+  }
   return true;
 }
 
