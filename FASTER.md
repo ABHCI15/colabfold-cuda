@@ -1030,6 +1030,11 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1043 | AKSHAY; review, test and shared-memory layout CODEX | the trainers, 16-bit pair, every card | The triangle product's centre norm reads and writes the 16-bit planes itself, with no 32-bit copy between. Gradients of the norm's own weights differ in the last digits (another order of the sums). One Pairformer block at 768 tokens, forward and backward: B200 25.4 to 24.7 ms, A100 77.2 to 75.7 ms. |
 | `visibleGpus()` | PLUMB | every card, `--gpus` | The cards are counted from their device files where a container hides `/proc/driver` (on `main` as #1045). |
 | (this batch) | CODEX | AF3-type models over several cards | The confidence head no longer computes, copies or gathers the predicted distance error, which no output reads. |
+| `LF_VSMOOTH_SM89` 0 | bio-rat (#1047); CODEX, PLUMB | V-Smooth in the 8-bit pair attention of Ada cards, OpenBind-0 | Closer to the 16-bit fold on most of 19 targets, about 1% slower (bio-rat's numbers). Its FoldBench is running on L40 cards; off until it is in. CODEX's fix covers the trimmed 16-bit input. |
+| trainers: pair-bias norm (#1046) | an0308x; CODEX, PLUMB | AF2, AF3-type trainers | Norm, projection and column swap of the grid attention's pair bias in one pass. Same gradients as separate 32-bit steps within 4e-7. |
+| trainers: single attention (#1048) | an0308x; CODEX, PLUMB | AF3-type trainers, 16-bit | The single attention saves 16-bit values for the backward pass. With #1043 and #1046, one block at 768 tokens: B200 25.3 to 24.0 ms, A100 78.4 to 74.1 ms forward and backward, peak memory 10,799 to 10,510 MiB. |
+| trainers: frozen weights | CODEX; PLUMB | all trainers | Freezing some weights of an attention or triangle layer lost the gradients of the others, or wrote through a null pointer. Also on main (#1052), with the over-long read of the attention without Flash. |
+| `LF_ESM2_FLASH` 2 (default 0) | CODEX; PLUMB | Chai-1's ESM-2 | Packs queries and keys where they are rotated. Batch 28's notes described it, but it was not in that batch. Not timed. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

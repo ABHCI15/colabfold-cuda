@@ -169,7 +169,7 @@ static void checkTriCenter(int C, size_t rows, bool fixed) {
 // Use separate FP32 GEMMs and the old gridBiasK and swap01 as an independent layout and adjoint check.
 static void checkGridBias(int n, int H, bool col, bool swap) {
   Scratch scratch;
-  setBf16(true);
+  setBf16(false);   // (the reference's GEMMs in FP32: under BF16 cuBLAS rounds their operands)
   const int C = 128;
   const size_t rows = (size_t)n * n, count = rows * C, nh = rows * H;
   printf("grid bias n=%d H=%d column=%d swapBias=%d\n", n, H, col, swap);
@@ -212,6 +212,7 @@ static void checkGridBias(int n, int H, bool col, bool swap) {
   proj.backward(row, draw, drow, rows, true);
   lnBackward(ref, s0, drow, dx0, rows, true);
 
+  setBf16(true);
   bf* y = bfGet(count);
   float* nb = ARENA.get(nh);
   LnSave s = lnForwardPairBias(got, x, y, rows, w, nb, H, nullptr, swap ? n : 0, false, col ? n : 0);
