@@ -492,12 +492,19 @@ __global__ void __launch_bounds__(128, 2) gemmK(const half* __restrict__ x, cons
 #ifndef LF_DT_GEMM12
 #define LF_DT_GEMM12 1
 #endif
+#ifndef LF_DT_GEMM12_80
+#define LF_DT_GEMM12_80 0
+#endif
 inline int gemm12Rows(size_t rows, int N) {
   const int sms = gemm16Sms();
   if (!LF_DT_GEMM12 || ccOf() != 120 || sms != 70 || N != 768 || rows > 8000) return 0;
   const int ct = N / BN, b = ct * (int)((rows + 127) / 128), w = (b + sms - 1) / sms;
   if (w < 2 || 4 * b >= 3 * w * sms) return 0;
   if (ct * (int)((rows + 63) / 64) <= 2 * sms) return 0;       // (cuBLASLt's tile 18 fits two waves)
+#if LF_DT_GEMM12_80
+  // Six column tiles fit 23 row tiles in one wave of two blocks per SM.
+  if (ct * (int)((rows + 79) / 80) <= 2 * sms) return 80;
+#endif
   for (int bm : {96, 144}) if (ct * (int)((rows + bm - 1) / bm) <= 2 * sms) return bm;
   return 0;
 }
@@ -508,6 +515,13 @@ inline bool gemm12(const half* x, size_t rows, int K, int N, const half* W, half
   if (!roomFor((size_t)K * N * 2)) return false;     // (a copy of the weight is kept, 151 MB over the 24 blocks: a full card takes cuBLAS's)
   const half* wt = ptc::kMajor(W, K, N);
   const dim3 grid((unsigned)(N / BN), (unsigned)((rows + bm - 1) / bm));
+#if LF_DT_GEMM12_80
+  if (bm == 80) {
+    constexpr size_t smem = 3 * (80 + BN) * LDS * 2;
+    gemmK<80, 3><<<grid, 128, smem, STREAM>>>(x, wt, out, (int)rows, K, N, alpha);
+    return true;
+  }
+#endif
   if (bm == 96) {
     constexpr size_t smem = 3 * (96 + BN) * LDS * 2;
     static LF_TLS bool attr = false;
