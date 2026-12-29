@@ -228,6 +228,441 @@ inline void forEachParam(SwaStack& st, const std::string& prefix, int nb, const 
 // the atom layout a stack reads: the valid atoms in rank order, the mask, the rotary table
 struct AtomLayout { int A = 0, nValid = 0; const int* valid; const real* mask; const real *cosT, *sinT; };
 
+#ifndef GRAD_F64
+__global__ void ef2UnpackLinK(Pack4 p, int Nt, const float* dW, int K) {
+  __shared__ Pack4 sp;
+  if (threadIdx.x == 0) sp = p;
+  __syncthreads();
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)K * Nt) return;
+  const int col = (int)(i % Nt), k = (int)(i / Nt);
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    if (r < sp.n && col >= sp.off[r] && col < sp.off[r + 1]) {
+      if (sp.g[r]) {
+        const int j = col - sp.off[r], N = sp.off[r + 1] - sp.off[r];
+        sp.g[r][sp.trans[r] ? (size_t)j * K + k : (size_t)k * N + j] += dW[i];
+      }
+      return;
+    }
+  }
+}
+inline bool anyGrad(const Linear* const* L, int n) {
+  for (int r = 0; r < n; ++r) if (L[r]->w.g) return true;
+  return false;
+}
+inline bf* ef2PackWeights(const Linear* const* L, int n) {
+  const Pack4 p = pack4(L, n);
+  const int K = L[0]->K, Nt = p.off[n];
+  bf* W = bfGet((size_t)K * Nt);
+  packLinK<<<blocks((size_t)K * Nt), 256, 0, STREAM>>>(p, W, nullptr, K, false);
+  return W;
+}
+inline void ef2UnpackGrads(const Linear* const* L, int n, const float* dW) {
+  const Pack4 p = pack4(L, n);
+  const int Nt = p.off[n];
+  ef2UnpackLinK<<<blocks((size_t)L[0]->K * Nt), 256, 0, STREAM>>>(p, Nt, dW, L[0]->K);
+}
+__global__ void siluFwdBfK(const float* x, bf* y, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) y[t] = __float2bfloat16(x[t] / (1.f + __expf(-x[t])));
+}
+__global__ void rmsModToBfK(const float* __restrict__ x, const float* __restrict__ mod, int shift, int scale,
+                            bf* __restrict__ y, float* __restrict__ xhat, float* __restrict__ inv, int rows, int C) {
+  int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const float* xr = x + (size_t)row * C;
+  const float* m = mod + (size_t)row * 6 * C;
+  float s = 0.f;
+  for (int c = lane; c < C; c += 32) s += xr[c] * xr[c];
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  float iv = rsqrtf(s / C + (float)RMS_EPS);
+  if (lane == 0) inv[row] = iv;
+  for (int c = lane; c < C; c += 32) {
+    float h = xr[c] * iv;
+    xhat[(size_t)row * C + c] = h;
+    y[(size_t)row * C + c] = __float2bfloat16(h * (1.f + m[scale * C + c]) + m[shift * C + c]);
+  }
+}
+__global__ void gatedAddOutF32K(const float* __restrict__ xIn, const float* __restrict__ mod, const float* __restrict__ d,
+                                float* __restrict__ xOut, int A, int C, int which) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * C) return;
+  size_t a = t / C; int c = (int)(t % C);
+  xOut[t] = xIn[t] + mod[a * 6 * C + which * C + c] * d[t];
+}
+__global__ void gatedAddBwdToBfK(const float* __restrict__ dx, const float* __restrict__ mod, const float* __restrict__ d,
+                                 float* __restrict__ dmod, bf* __restrict__ dd, int A, int C, int which) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * C) return;
+  size_t a = t / C; int c = (int)(t % C);
+  float g = dx[t];
+  dmod[a * 6 * C + which * C + c] = g * d[t];
+  dd[t] = __float2bfloat16(g * mod[a * 6 * C + which * C + c]);
+}
+// one warp (32 lanes = HD) per (atom, part in {0, 1}, head): coalesced FP32 RMSNorm + 3D RoPE via warp shuffle
+__global__ void qkPrepWarpK(float* __restrict__ qkvg, const float* __restrict__ cosT, const float* __restrict__ sinT,
+                            float* __restrict__ nrm, float* __restrict__ inv, int A, int C) {
+  const int heads = C / HD;
+  size_t w = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  int d = threadIdx.x & 31;
+  if (w >= (size_t)A * 2 * heads) return;
+  int h = (int)(w % heads), part = (int)((w / heads) % 2); size_t a = w / (2 * heads);
+  float* x = qkvg + a * 4 * C + part * C + h * HD;
+  float xv = x[d];
+  float s = xv * xv;
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  float iv = rsqrtf(s * (1.f / HD) + (float)RMS_EPS);
+  if (d == 0) inv[w] = iv;
+  float nv = xv * iv;
+  nrm[a * 2 * C + part * C + h * HD + d] = nv;
+  float np = __shfl_xor_sync(~0u, nv, 16);
+  float cs = cosT[a * 16 + (d & 15)], sn = sinT[a * 16 + (d & 15)];
+  x[d] = nv * cs + (d < 16 ? -1.f : 1.f) * np * sn;
+}
+__global__ void qkPrepBwdWarpK(const float* __restrict__ dqk, const float* __restrict__ nrm, const float* __restrict__ inv,
+                               const float* __restrict__ cosT, const float* __restrict__ sinT, float* __restrict__ dqkvg,
+                               int A, int C) {
+  const int heads = C / HD;
+  size_t w = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  int e = threadIdx.x & 31;
+  if (w >= (size_t)A * 2 * heads) return;
+  int h = (int)(w % heads), part = (int)((w / heads) % 2); size_t a = w / (2 * heads);
+  float gv = dqk[a * 2 * C + part * C + h * HD + e];
+  float nv = nrm[a * 2 * C + part * C + h * HD + e];
+  float gp = __shfl_xor_sync(~0u, gv, 16);
+  float cs = cosT[a * 16 + (e & 15)], sn = sinT[a * 16 + (e & 15)];
+  float dn = gv * cs + (e < 16 ? 1.f : -1.f) * gp * sn;
+  float dot = dn * nv;
+  for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(~0u, dot, o);
+  dot *= (1.f / HD);
+  dqkvg[a * 4 * C + part * C + h * HD + e] = (dn - nv * dot) * inv[w];
+}
+// 32x32 shared-memory tiled sliding-window attention with online softmax in FP32 (no global [heads, nValid, W] matrix)
+__global__ void __launch_bounds__(256)
+swaFwdTiledK(const float* __restrict__ qkvg, const int* __restrict__ valid, int nValid, int hw, float scale,
+             float* __restrict__ ctx, float* __restrict__ lse, int C) {
+  __shared__ float Qs[32][33], Ks[32][33], Vs[32][33], Ps[32][33];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r0 = blockIdx.x * 32, h = blockIdx.y;
+  if (r0 >= nValid) return;
+  for (int m = 0; m < 4; ++m) {
+    int iq = 4 * warp + m, rq = r0 + iq;
+    Qs[iq][lane] = rq < nValid ? qkvg[(size_t)valid[rq] * 4 * C + h * HD + lane] : 0.f;
+  }
+  float o[4] = {0.f, 0.f, 0.f, 0.f};
+  float mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  float l[4] = {0.f, 0.f, 0.f, 0.f};
+  const int rMax = min(nValid, r0 + 32) - 1;
+  const int kStart = max(0, r0 - hw), kEnd = min(nValid, rMax + hw + 1);
+  for (int kb = kStart; kb < kEnd; kb += 32) {
+    __syncthreads();
+    for (int m = 0; m < 4; ++m) {
+      int ik = 4 * warp + m, rk = kb + ik;
+      if (rk < kEnd) {
+        size_t base = (size_t)valid[rk] * 4 * C + h * HD + lane;
+        Ks[ik][lane] = qkvg[base + C];
+        Vs[ik][lane] = qkvg[base + 2 * C];
+      } else {
+        Ks[ik][lane] = 0.f;
+        Vs[ik][lane] = 0.f;
+      }
+    }
+    __syncthreads();
+    const int rk = kb + lane;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      int iq = 4 * warp + m, rq = r0 + iq;
+      bool inWin = rq < nValid && rk < kEnd && rk >= rq - hw && rk <= rq + hw;
+      float s = -INFINITY;
+      if (inWin) {
+        float dot = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; ++d) dot += Qs[iq][d] * Ks[lane][d];
+        s = dot * scale;
+      }
+      float tileMx = s;
+      for (int off = 16; off; off >>= 1) tileMx = fmaxf(tileMx, __shfl_xor_sync(~0u, tileMx, off));
+      if (tileMx > -INFINITY) {
+        float mNew = fmaxf(mx[m], tileMx);
+        float alpha = mx[m] > -INFINITY ? __expf(mx[m] - mNew) : 0.f;
+        float p = inWin ? __expf(s - mNew) : 0.f;
+        float pSum = p;
+        for (int off = 16; off; off >>= 1) pSum += __shfl_xor_sync(~0u, pSum, off);
+        l[m] = l[m] * alpha + pSum;
+        mx[m] = mNew;
+        o[m] *= alpha;
+        Ps[iq][lane] = p;
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 32; ++j) o[m] += Ps[iq][j] * Vs[j][lane];
+        __syncwarp();
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    int rq = r0 + 4 * warp + m;
+    if (rq >= nValid) continue;
+    ctx[(size_t)valid[rq] * C + h * HD + lane] = o[m] / l[m];
+    if (lane == 0) lse[(size_t)h * nValid + rq] = mx[m] + logf(l[m]);
+  }
+}
+__global__ void __launch_bounds__(256)
+swaBwdQTiledK(const float* __restrict__ qkvg, const float* __restrict__ ctx, const float* __restrict__ dctx,
+              const float* __restrict__ lse, const int* __restrict__ valid, int nValid, int hw, float scale,
+              float* __restrict__ dqk, float* __restrict__ Di, int C) {
+  __shared__ float Qs[32][33], dOs[32][33], Ks[32][33], Vs[32][33], dSs[32][33];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r0 = blockIdx.x * 32, h = blockIdx.y;
+  if (r0 >= nValid) return;
+  float dq[4] = {0.f, 0.f, 0.f, 0.f}, di[4], ls[4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    int iq = 4 * warp + m, rq = r0 + iq;
+    float qv = 0.f, dov = 0.f, cv = 0.f;
+    if (rq < nValid) {
+      size_t a = valid[rq];
+      qv = qkvg[a * 4 * C + h * HD + lane];
+      dov = dctx[a * C + h * HD + lane];
+      cv = ctx[a * C + h * HD + lane];
+    }
+    Qs[iq][lane] = qv;
+    dOs[iq][lane] = dov;
+    float dsum = dov * cv;
+    for (int off = 16; off; off >>= 1) dsum += __shfl_xor_sync(~0u, dsum, off);
+    di[m] = dsum;
+    ls[m] = rq < nValid ? lse[(size_t)h * nValid + rq] : 0.f;
+    if (lane == 0 && rq < nValid) Di[(size_t)h * nValid + rq] = dsum;
+  }
+  const int rMax = min(nValid, r0 + 32) - 1;
+  const int kStart = max(0, r0 - hw), kEnd = min(nValid, rMax + hw + 1);
+  for (int kb = kStart; kb < kEnd; kb += 32) {
+    __syncthreads();
+    for (int m = 0; m < 4; ++m) {
+      int ik = 4 * warp + m, rk = kb + ik;
+      if (rk < kEnd) {
+        size_t base = (size_t)valid[rk] * 4 * C + h * HD + lane;
+        Ks[ik][lane] = qkvg[base + C];
+        Vs[ik][lane] = qkvg[base + 2 * C];
+      } else {
+        Ks[ik][lane] = 0.f;
+        Vs[ik][lane] = 0.f;
+      }
+    }
+    __syncthreads();
+    const int rk = kb + lane;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      int iq = 4 * warp + m, rq = r0 + iq;
+      bool inWin = rq < nValid && rk < kEnd && rk >= rq - hw && rk <= rq + hw;
+      float ds = 0.f;
+      if (inWin) {
+        float s = 0.f, dp = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; ++d) { s += Qs[iq][d] * Ks[lane][d]; dp += dOs[iq][d] * Vs[lane][d]; }
+        float p = __expf(s * scale - ls[m]);
+        ds = p * (dp - di[m]) * scale;
+      }
+      dSs[iq][lane] = ds;
+      __syncwarp();
+#pragma unroll
+      for (int j = 0; j < 32; ++j) dq[m] += dSs[iq][j] * Ks[j][lane];
+      __syncwarp();
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    int rq = r0 + 4 * warp + m;
+    if (rq < nValid) dqk[(size_t)valid[rq] * 2 * C + h * HD + lane] = dq[m];
+  }
+}
+__global__ void __launch_bounds__(256)
+swaBwdKVTiledK(const float* __restrict__ qkvg, const float* __restrict__ dctx, const float* __restrict__ lse,
+               const float* __restrict__ Di, const int* __restrict__ valid, int nValid, int hw, float scale,
+               float* __restrict__ dqk, float* __restrict__ dqkvg, int C) {
+  __shared__ float Ks[32][33], Vs[32][33], Qs[32][33], dOs[32][33], Ps[32][33], dSs[32][33], lseS[32], diS[32];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int k0 = blockIdx.x * 32, h = blockIdx.y;
+  if (k0 >= nValid) return;
+  for (int m = 0; m < 4; ++m) {
+    int ik = 4 * warp + m, rk = k0 + ik;
+    if (rk < nValid) {
+      size_t base = (size_t)valid[rk] * 4 * C + h * HD + lane;
+      Ks[ik][lane] = qkvg[base + C];
+      Vs[ik][lane] = qkvg[base + 2 * C];
+    } else {
+      Ks[ik][lane] = 0.f;
+      Vs[ik][lane] = 0.f;
+    }
+  }
+  float dk[4] = {0.f, 0.f, 0.f, 0.f}, dv[4] = {0.f, 0.f, 0.f, 0.f};
+  const int kMax = min(nValid, k0 + 32) - 1;
+  const int qStart = max(0, k0 - hw), qEnd = min(nValid, kMax + hw + 1);
+  for (int qb = qStart; qb < qEnd; qb += 32) {
+    __syncthreads();
+    for (int m = 0; m < 4; ++m) {
+      int iq = 4 * warp + m, rq = qb + iq;
+      if (rq < qEnd) {
+        size_t a = valid[rq];
+        Qs[iq][lane] = qkvg[a * 4 * C + h * HD + lane];
+        dOs[iq][lane] = dctx[a * C + h * HD + lane];
+      } else {
+        Qs[iq][lane] = 0.f;
+        dOs[iq][lane] = 0.f;
+      }
+    }
+    if (warp == 0) {
+      int rq = qb + lane;
+      lseS[lane] = rq < qEnd ? lse[(size_t)h * nValid + rq] : 0.f;
+      diS[lane] = rq < qEnd ? Di[(size_t)h * nValid + rq] : 0.f;
+    }
+    __syncthreads();
+    const int rq = qb + lane;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      int ik = 4 * warp + m, rk = k0 + ik;
+      bool inWin = rk < nValid && rq < qEnd && rk >= rq - hw && rk <= rq + hw;
+      float p = 0.f, ds = 0.f;
+      if (inWin) {
+        float s = 0.f, dp = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; ++d) { s += Qs[lane][d] * Ks[ik][d]; dp += dOs[lane][d] * Vs[ik][d]; }
+        p = __expf(s * scale - lseS[lane]);
+        ds = p * (dp - diS[lane]) * scale;
+      }
+      Ps[ik][lane] = p;
+      dSs[ik][lane] = ds;
+      __syncwarp();
+#pragma unroll
+      for (int j = 0; j < 32; ++j) {
+        dk[m] += dSs[ik][j] * Qs[j][lane];
+        dv[m] += Ps[ik][j] * dOs[j][lane];
+      }
+      __syncwarp();
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    int rk = k0 + 4 * warp + m;
+    if (rk >= nValid) continue;
+    size_t a = valid[rk];
+    dqk[a * 2 * C + C + h * HD + lane] = dk[m];
+    dqkvg[a * 4 * C + 2 * C + h * HD + lane] = dv[m];
+  }
+}
+__global__ void gateLiveFwdToBfK(const float* __restrict__ ctx, const float* __restrict__ qkvg,
+                                 const float* __restrict__ mask, bf* __restrict__ out, int A, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * C) return;
+  size_t a = t / C; int c = (int)(t % C);
+  if (mask[a] == 0.f) { out[t] = __float2bfloat16(0.f); return; }
+  float g = qkvg[a * 4 * C + 3 * C + c];
+  out[t] = __float2bfloat16(ctx[t] / (1.f + __expf(-g)));
+}
+__global__ void gateLiveBwdPackedK(const float* __restrict__ ctx, const float* __restrict__ qkvg,
+                                   const float* __restrict__ mask, const float* __restrict__ d,
+                                   float* __restrict__ dctx, float* __restrict__ dqkvg, int A, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * C) return;
+  size_t a = t / C; int c = (int)(t % C);
+  if (mask[a] == 0.f) {
+    dctx[t] = 0.f;
+    dqkvg[a * 4 * C + 3 * C + c] = 0.f;
+    return;
+  }
+  float g = qkvg[a * 4 * C + 3 * C + c];
+  float s = 1.f / (1.f + __expf(-g)), dv = d[t];
+  dctx[t] = dv * s;
+  dqkvg[a * 4 * C + 3 * C + c] = dv * ctx[t] * s * (1.f - s);
+}
+
+struct SwaSaveBf {
+  bf *xm1, *cg, *xm2, *h, *sg;
+  float *mod, *xh1, *qkvg, *nrm, *ctx, *att, *xh2, *f, *iv1, *iv2, *ivh, *lse;
+};
+inline SwaSaveBf swaForwardBf(const SwaStack& st, const SwaBlock& b, const AtomLayout& L, const bf* sc0, const float* x, float* out) {
+  SwaSaveBf s{};
+  const int A = L.A, C = st.C, Hd = st.hidden, heads = C / HD, hw = std::min(st.hw, A);
+  const size_t AC = (size_t)A * C;
+  s.mod = ARENA.get(AC * 6); linearFwdBf(b.adaln, sc0, s.mod, A);
+  s.xh1 = ARENA.get(AC); s.iv1 = ARENA.get(A); s.xm1 = bfGet(AC);
+  rmsModToBfK<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, s.mod, 0, 1, s.xm1, s.xh1, s.iv1, A, C);
+  s.qkvg = ARENA.get(AC * 4);
+  {
+    Scratch sc;
+    const Linear* Lq[2] = {&b.qkv, &b.gate};
+    bf* Wq = ef2PackWeights(Lq, 2);
+    mmBf(s.xm1, Wq, s.qkvg, A, C, 4 * C);
+  }
+  s.nrm = ARENA.get(AC * 2); s.ivh = ARENA.get((size_t)A * 2 * heads);
+  qkPrepWarpK<<<blocks((size_t)A * 2 * heads * 32), 256, 0, STREAM>>>(s.qkvg, L.cosT, L.sinT, s.nrm, s.ivh, A, C);
+  s.lse = ARENA.get((size_t)heads * std::max(L.nValid, 1));
+  s.ctx = ARENA.zeros(AC);
+  if (L.nValid) {
+    dim3 gr((unsigned)((L.nValid + 31) / 32), (unsigned)heads);
+    swaFwdTiledK<<<gr, 256, 0, STREAM>>>(s.qkvg, L.valid, L.nValid, hw, 1.f / sqrtf((float)HD), s.ctx, s.lse, C);
+  }
+  s.cg = bfGet(AC); gateLiveFwdToBfK<<<blocks(AC), 256, 0, STREAM>>>(s.ctx, s.qkvg, L.mask, s.cg, A, C);
+  s.att = ARENA.get(AC); linearFwdBf(b.out, s.cg, s.att, A);
+  s.xh2 = ARENA.get(AC); s.iv2 = ARENA.get(A); s.xm2 = bfGet(AC);
+  s.h = bfGet((size_t)A * 2 * Hd); s.sg = bfGet((size_t)A * Hd); s.f = ARENA.get(AC);
+  {
+    Scratch sc;
+    float* x1 = ARENA.get(AC);
+    gatedAddOutF32K<<<blocks(AC), 256, 0, STREAM>>>(x, s.mod, s.att, x1, A, C, 2);
+    rmsModToBfK<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x1, s.mod, 3, 4, s.xm2, s.xh2, s.iv2, A, C);
+    linearFwdBf(b.up, s.xm2, s.h, A);
+    swigluBf(s.h, s.sg, A, Hd);
+    linearFwdBf(b.down, s.sg, s.f, A);
+    gatedAddOutF32K<<<blocks(AC), 256, 0, STREAM>>>(x1, s.mod, s.f, out, A, C, 5);
+  }
+  return s;
+}
+inline void swaBackwardBf(SwaStack& st, SwaBlock& b, const AtomLayout& L, const bf* sc0, const SwaSaveBf& s,
+                          const float* dout, float* dx, float* dsc0) {
+  Scratch scratch;
+  const int A = L.A, C = st.C, Hd = st.hidden, heads = C / HD, hw = std::min(st.hw, A);
+  const size_t AC = (size_t)A * C;
+  float* dmod = ARENA.zeros(AC * 6);
+  bf* df = bfGet(AC);
+  gatedAddBwdToBfK<<<blocks(AC), 256, 0, STREAM>>>(dout, s.mod, s.f, dmod, df, A, C, 5);
+  bf* dsg = bfGet((size_t)A * Hd); linearBwdBf(b.down, s.sg, df, dsg, A);
+  bf* dh = bfGet((size_t)A * 2 * Hd); swigluBwdBf(s.h, dsg, dh, A, Hd);
+  float* dxm2 = ARENA.get(AC); linearBwdBf(b.up, s.xm2, dh, dxm2, A);
+  float* dx1 = cloneR(dout, AC);
+  rmsModBwdK<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(s.xh2, s.iv2, s.mod, 3, 4, dxm2, dmod, dx1, A, C);
+  bf* datt = bfGet(AC);
+  gatedAddBwdToBfK<<<blocks(AC), 256, 0, STREAM>>>(dx1, s.mod, s.att, dmod, datt, A, C, 2);
+  float* dcg = ARENA.get(AC); linearBwdBf(b.out, s.cg, datt, dcg, A);
+  float* dctx = ARENA.get(AC);
+  float* dqkvgF = ARENA.zeros(AC * 4);
+  gateLiveBwdPackedK<<<blocks(AC), 256, 0, STREAM>>>(s.ctx, s.qkvg, L.mask, dcg, dctx, dqkvgF, A, C);
+  float* dqk = ARENA.zeros(AC * 2);
+  if (L.nValid) {
+    float* Di = ARENA.get((size_t)heads * L.nValid);
+    dim3 gr((unsigned)((L.nValid + 31) / 32), (unsigned)heads);
+    const float sc = 1.f / sqrtf((float)HD);
+    swaBwdQTiledK<<<gr, 256, 0, STREAM>>>(s.qkvg, s.ctx, dctx, s.lse, L.valid, L.nValid, hw, sc, dqk, Di, C);
+    swaBwdKVTiledK<<<gr, 256, 0, STREAM>>>(s.qkvg, dctx, s.lse, Di, L.valid, L.nValid, hw, sc, dqk, dqkvgF, C);
+  }
+  qkPrepBwdWarpK<<<blocks((size_t)A * 2 * heads * 32), 256, 0, STREAM>>>(dqk, s.nrm, s.ivh, L.cosT, L.sinT, dqkvgF, A, C);
+  bf* dqkvg = toBf(dqkvgF, AC * 4);
+  const Linear* Lq[2] = {&b.qkv, &b.gate};
+  bf* Wq = ef2PackWeights(Lq, 2);
+  if (anyGrad(Lq, 2)) {
+    float* dW = ARENA.get((size_t)C * 4 * C);
+    mmATBf(s.xm1, dqkvg, dW, A, C, 4 * C, 0.f);
+    ef2UnpackGrads(Lq, 2, dW);
+  }
+  float* dxm1 = ARENA.get(AC);
+  mmBTBf(dqkvg, Wq, dxm1, A, C, 4 * C);
+  GK(cudaMemcpyAsync(dx, dx1, AC * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  rmsModBwdK<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(s.xh1, s.iv1, s.mod, 0, 1, dxm1, dmod, dx, A, C);
+  linearBwdBf(b.adaln, sc0, toBf(dmod, AC * 6), dsc0, A, true);
+}
+#endif
+
 struct SwaSave { real *mod, *xh1, *iv1, *xm1, *qkvRaw, *qkv, *nrm, *ivh, *P, *ctx, *g, *cg, *att, *x1, *xh2, *iv2, *xm2, *h, *sg; };
 inline SwaSave swaForward(const SwaStack& st, const SwaBlock& b, const AtomLayout& L, const real* sc0, const real* x, real* out) {
   SwaSave s{};
@@ -296,9 +731,31 @@ inline void swaBackward(SwaStack& st, SwaBlock& b, const AtomLayout& L, const re
   b.adaln.backward(sc0, dmod, dsc0, A, true);
 }
 // The stack: c0 conditions every block (silu'd once); x in place of out allowed.
-struct SwaRun { std::vector<real*> acts; real* sc0 = nullptr; };
+struct SwaRun {
+  std::vector<real*> acts;
+  real* sc0 = nullptr;
+#ifndef GRAD_F64
+  bf* sc0Bf = nullptr;
+  std::vector<SwaSaveBf> bfSaves;
+#endif
+};
 inline void swaStackForward(SwaStack& st, const AtomLayout& L, const real* c0, const real* x, real* out, SwaRun& r) {
   const size_t AC = (size_t)L.A * st.C;
+#ifndef GRAD_F64
+  r.bfSaves.clear();
+  if (BF16 && st.C % HD == 0 && st.hidden % 8 == 0) {
+    r.acts.assign(st.blocks.size() + 1, nullptr);
+    for (auto& p : r.acts) p = ARENA.get(AC);
+    GK(cudaMemcpyAsync(r.acts[0], x, AC * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    r.sc0Bf = bfGet(AC);
+    siluFwdBfK<<<blocks(AC), 256, 0, STREAM>>>(c0, r.sc0Bf, AC);
+    r.bfSaves.resize(st.blocks.size());
+    for (size_t b = 0; b < st.blocks.size(); ++b)
+      r.bfSaves[b] = swaForwardBf(st, st.blocks[b], L, r.sc0Bf, r.acts[b], r.acts[b + 1]);
+    GK(cudaMemcpyAsync(out, r.acts.back(), AC * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    return;
+  }
+#endif
   r.sc0 = ARENA.get(AC); siluFwdK<<<blocks(AC), 256, 0, STREAM>>>(c0, r.sc0, AC);
   r.acts.assign(st.blocks.size() + 1, nullptr);
   for (auto& p : r.acts) p = ARENA.get(AC);
@@ -315,6 +772,19 @@ inline void swaStackBackward(SwaStack& st, const AtomLayout& L, const real* c0, 
   const size_t AC = (size_t)L.A * st.C;
   real* d = cloneR(dout, AC);
   real* dsc0 = ARENA.zeros(AC);
+#ifndef GRAD_F64
+  if (!r.bfSaves.empty()) {
+    for (size_t b = st.blocks.size(); b-- > 0;) {
+      Scratch sc;
+      real* dIn = ARENA.get(AC);
+      swaBackwardBf(st, st.blocks[b], L, r.sc0Bf, r.bfSaves[b], d, dIn, dsc0);
+      GK(cudaMemcpyAsync(d, dIn, AC * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    }
+    GK(cudaMemcpyAsync(dx, d, AC * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    siluBwdK<<<blocks(AC), 256, 0, STREAM>>>(c0, dsc0, dc0, AC);
+    return;
+  }
+#endif
   for (size_t b = st.blocks.size(); b-- > 0;) {
     Scratch sc;
     real* o = ARENA.get(AC);
