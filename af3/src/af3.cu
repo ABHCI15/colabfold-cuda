@@ -654,6 +654,9 @@ static int foldMain(int argc, char** argv) {
     LEVERS.clear();
     ROOM_ANSWERED.clear();
     diffi8::resetFold();
+#if LF_TRI_PURE32_I8
+    trimul_pure32_i8::foldOn = false;
+#endif
     MEM_PHASE = "setup";
     ST_EAGER_LOOP = false;
     DEEP_MSA_FLOOR = 0;
@@ -1481,6 +1484,19 @@ static int foldMain(int argc, char** argv) {
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
       diffi8::resetFold();
+#if LF_TRI_PURE32_I8
+      {
+        // One decision per fold, from length and total card memory alone (never live free memory):
+        // every triangle contraction in the fold takes the same path and served jobs match cold ones.
+        const int npFold = (t.n + 15) / 16 * 16;
+        const size_t need = trimul_pure32_i8::scratchBytes(npFold, t.C);
+        trimul_pure32_i8::foldOn = trimul_pure32_i8::modelOn && int8Asked() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            trimul_pure32_i8::eligible(ccOf(), npFold, (size_t)npFold * npFold, t.C) &&
+            need <= cardBytes() / LF_TRI_PURE32_MEM_DIV &&
+            trimul_pure32_i8::ready();
+      }
+#endif
     };
     if (loadEmbeddings) {
       trunkRoom();
@@ -1663,7 +1679,7 @@ static int foldMain(int argc, char** argv) {
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
 #if LF_TRI_PURE32_I8
-    if (LEVERS.erase(trimul_pure32_i8::workKey)) {
+    if (trimul_pure32_i8::foldOn) {
       SCRATCH_ASKED.erase(trimul_pure32_i8::workKey);
       if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_pure32_i8::workKey });
     }

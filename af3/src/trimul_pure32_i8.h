@@ -17,10 +17,17 @@
 #define LF_TRI_PURE32_MIN_NP 512
 #endif
 
+// Max fraction of total card memory (cardBytes() / DIV) allowed for the fold-level work buffer.
+// Decided once per fold from (length, cardBytes()) alone, never from live free memory.
+#ifndef LF_TRI_PURE32_MEM_DIV
+#define LF_TRI_PURE32_MEM_DIV 32
+#endif
+
 namespace trimul_pure32_i8 {
 
 inline constexpr const char* workKey = "tripure32.ws";
 inline bool modelOn = false;
+inline thread_local bool foldOn = false;
 
 bool eligible(int cc, int np, size_t cs, int C);
 bool ready();
