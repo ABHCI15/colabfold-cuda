@@ -590,6 +590,38 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
       s, vdLast, S, acc, peaks, threshold, bFold, ovfMask, ovfBitLo, nextS, bBase0, bBase1, bBase2, bBase3, preTq);
 }
 
+#ifndef LF_FL8_RESC_H2
+#define LF_FL8_RESC_H2 0
+#endif
+
+// Shared by the three softmax paths. The two output bits always name
+// adjacent rows, starting at ovfBitLo (1, 4, 16 or 64).
+FL90_DEVI __half2 pv8Ceil4x4(__half2 both, uint32_t& ovfMask, uint32_t ovfBitLo) {
+  constexpr float kMaxC = LF_FL8_PV8_E5 ? 2034.f : 2038.f;
+#if LF_FL8_RESC_H2
+  // Unordered above catches both NaN signs. -Inf is the masked-row sentinel.
+  const uint32_t bad = __hgtu2_mask(both, __float2half2_rn(kMaxC)) |
+      (__hlt2_mask(both, __float2half2_rn(-1024.f)) & __hgt2_mask(both, __float2half2_rn(-INFINITY)));
+  ovfMask |= (bad & ovfBitLo) | ((bad >> 16) & (ovfBitLo << 1));
+  if (!__hneu2_mask(both, both)) {
+    // In [1024,2048) half values are integers. Increment only the odd
+    // ones. 2047 -> 2048 is 0x67ff -> 0x6800, so lanes cannot carry.
+    // Larger positive finite halves are already even.
+    const uint32_t tag = asU32(both) & 0xfc01fc01u;  // sign, exponent, low bit
+    const uint32_t inc = __heq2_mask(asH2(tag), asH2(0x64016401u)) & 0x00010001u;
+    return asH2(asU32(h2ceil(both)) + inc);
+  }
+  // Keep the original float conversion for NaN payloads in either lane.
+#endif
+  const float2 nf = __half22float2(both);
+#if !LF_FL8_RESC_H2
+  if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= kMaxC)) ovfMask |= ovfBitLo;
+  if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= kMaxC)) ovfMask |= (ovfBitLo << 1);
+#endif
+  return __floats2half2_rn((nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
+                           (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+}
+
 template <int N, bool IS_FIRST, bool PACK = false, int PRE_TQ = 0, int STG = 0, bool NO_COMMIT = false, bool BIAS_T = false>
 FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                               uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
@@ -606,19 +638,13 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
     constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
-    constexpr float kMaxC = LF_FL8_PV8_E5 ? 2034.f : 2038.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= kMaxC)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= kMaxC)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(
-        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
-        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -798,19 +824,13 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
     constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
-    constexpr float kMaxC = LF_FL8_PV8_E5 ? 2034.f : 2038.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= kMaxC)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= kMaxC)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(
-        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
-        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -886,19 +906,13 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
     constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
-    constexpr float kMaxC = LF_FL8_PV8_E5 ? 2034.f : 2038.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= kMaxC)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= kMaxC)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(
-        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
-        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
