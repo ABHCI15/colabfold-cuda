@@ -4394,6 +4394,18 @@ __device__ __forceinline__ uint8_t biasCodeByte(float a) {
   if (r > 0x42780000u) r = 0x42780000u;
   return (uint8_t)((r - 0x3A800000u) >> 19);
 }
+#if LF_TOKW8_B4
+static __device__ __forceinline__ uint16_t biasW8Pair(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t e;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(b), "f"(a));
+  return e;
+#else
+  const __nv_fp8x2_e4m3 e(make_float2(a, b));
+  return *reinterpret_cast<const uint16_t*>(&e);
+#endif
+}
+#endif
 // One warp per [h, i] row, 4 warps/CTA, registers-only two-pass (single HBM read, coalesced 16B uint4 writes).
 // Covers stride8 <= 1536 (3 chunks of 16 elements per lane).
 __global__ void __launch_bounds__(128, 4)
@@ -4447,6 +4459,24 @@ encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
     if (j0 < stride8) {
       const half* h0 = reinterpret_cast<const half*>(&lo[k]);
       const half* h1 = reinterpret_cast<const half*>(&hi[k]);
+#if LF_TOKW8_B4
+      // The row maximum becomes +2. Preserve the [0,1,8,9], ... order for ldmatrix.
+      const float center = mx - 2.f;
+      uint32_t w[4];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        float lo2[2], hi2[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int i = 2 * t + j;
+          const float a = __half2float(h0[i]) - center, b1 = __half2float(h1[i]) - center;
+          lo2[j] = j0 + i < n && isfinite(a) ? a : -448.f;
+          hi2[j] = j0 + i + 8 < n && isfinite(b1) ? b1 : -448.f;
+        }
+        w[t] = (uint32_t)biasW8Pair(lo2[0], lo2[1]) | ((uint32_t)biasW8Pair(hi2[0], hi2[1]) << 16);
+      }
+      *reinterpret_cast<uint4*>(dst + j0) = make_uint4(w[0], w[1], w[2], w[3]);
+#else
       uint8_t u[16];
 #pragma unroll
       for (int m = 0; m < 8; ++m)
@@ -4459,6 +4489,7 @@ encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
       const uint32_t w2 = (uint32_t)u[4] | ((uint32_t)u[5] << 8) | ((uint32_t)u[12] << 16) | ((uint32_t)u[13] << 24);
       const uint32_t w3 = (uint32_t)u[6] | ((uint32_t)u[7] << 8) | ((uint32_t)u[14] << 16) | ((uint32_t)u[15] << 24);
       *reinterpret_cast<uint4*>(dst + j0) = make_uint4(w0, w1, w2, w3);
+#endif
     }
   }
 }
