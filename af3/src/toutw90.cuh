@@ -28,7 +28,7 @@
 #define LF_TOUTW90_TIN8_MIN 512
 #endif
 #ifndef LF_TOUTW90_3CTA
-#define LF_TOUTW90_3CTA 0   // (Hopper FP8 C=320/448 Mol-1: 3-CTA/SM 65 KiB toutW90Fp8K3Cta for K<=128 at short L)
+#define LF_TOUTW90_3CTA 0   // (Hopper FP8 C=320/448 Mol-1: 3-CTA/SM 65 KiB toutW90Fp8K3Cta for K<=128, up to 3,000 tiles: 428 tokens)
 #endif
 #ifndef LF_TOUTW90_3CTA_MAX_TILES
 #define LF_TOUTW90_3CTA_MAX_TILES 3000
