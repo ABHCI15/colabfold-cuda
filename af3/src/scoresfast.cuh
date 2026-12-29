@@ -15,6 +15,9 @@
 #endif
 
 #if defined(__x86_64__)
+#if defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 13 && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED 1      // (nvcc 12.4 does not know the builtins of GCC 13.4's AMX header; nothing here uses AMX)
+#endif
 #include <immintrin.h>
 #elif defined(__aarch64__) && !(defined(__CUDACC__) && defined(__GNUC__) && __GNUC__ >= 13)
 #define LF_SCORES_NEON 1                 // (nvcc does not take GCC 13's arm_neon.h, a DGX Spark's: the scalar loop there)
