@@ -306,8 +306,14 @@ __global__ void confPairInitBwdWK(const real* d, const int* bin, const real* sq,
 inline void confPairInitBwdW(const real* d, const int* bin, const real* sq, const real* pm, real* dWd, real* dWdist, int n, int C, int bins) {
   if (!dWd && !dWdist) return;
   const size_t smem = (size_t)bins * 128 * sizeof(real);
-  static bool attr = false;
-  if (!attr) { GK(cudaFuncSetAttribute(confPairInitBwdWK, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024)); attr = true; }
+  if (smem > 48 * 1024) {
+    int dev = 0; GK(cudaGetDevice(&dev));
+    static size_t maxSmem[64] = {};
+    if (dev < 0 || dev >= 64 || smem > maxSmem[dev]) {
+      GK(cudaFuncSetAttribute(confPairInitBwdWK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+      if (dev >= 0 && dev < 64) maxSmem[dev] = smem;
+    }
+  }
   { FxScope fxs({{dWd, (size_t)bins * C}, {dWdist, (size_t)C}}); confPairInitBwdWK<<<dim3(432, (C + 127) / 128), 128, smem, STREAM>>>(d, bin, sq, pm, dWd, dWdist, n, C, bins); }
 }
 
@@ -569,8 +575,14 @@ inline void reembedPairInitBwd(const real* d, const int* bin, const real* pm, co
   if (!dWd && !(cb.bonds && dwb) && !dwbt && !dun && !dWrel) return;
   constexpr int BW = sizeof(real) == 4 ? 64 : 32;
   const size_t smem = (size_t)(bins + 146) * BW * sizeof(real);
-  static bool attr = false;
-  if (!attr) { GK(cudaFuncSetAttribute(reembedPairInitBwdK<BW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024)); attr = true; }
+  if (smem > 48 * 1024) {
+    int dev = 0; GK(cudaGetDevice(&dev));
+    static size_t maxSmem[64] = {};
+    if (dev < 0 || dev >= 64 || smem > maxSmem[dev]) {
+      GK(cudaFuncSetAttribute(reembedPairInitBwdK<BW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+      if (dev >= 0 && dev < 64) maxSmem[dev] = smem;
+    }
+  }
   FxScope fxs({{dWd, (size_t)bins * C}, {dwb, (size_t)C}, {dwbt, (size_t)7 * C}, {dun, (size_t)C}, {dWrel, (size_t)139 * C}});
   reembedPairInitBwdK<BW><<<dim3(432, (C + BW - 1) / BW), BW, smem, STREAM>>>(
       d, bin, pm, cb.bonds, cb.orders, cb.ri, cb.ti, cb.asym, cb.ent, cb.sym, dWd, dwb, dwbt, dun, dWrel, n, C, bins);
@@ -790,7 +802,6 @@ inline void confGroupFwd(std::initializer_list<const Linear*> ls, const float* x
 }
 inline void confGroupBwd(std::initializer_list<Linear*> ls, const float* x, const bf* xbSaved,
                          std::initializer_list<const float*> dys, float* dx, int M, bool accumulate) {
-  std::initializer_list<const Linear*> cls;
   const int K = (*ls.begin())->K;
   bool anyG = false, ok = true, okBf = true;
   ConfPack p{};
@@ -803,7 +814,6 @@ inline void confGroupBwd(std::initializer_list<Linear*> ls, const float* x, cons
     p.w[r] = l->w.w; p.g[r] = l->w.g; p.dy[r] = *di++; p.off[r + 1] = p.off[r] + l->N; ++r;
   }
   p.n = r;
-  (void)cls;
   const int Nt = p.off[p.n];
   if (xbSaved && ok && okBf) {
     if (!anyG && !dx) return;
@@ -1402,7 +1412,10 @@ inline ConfidenceSave confidenceForward(ConfidenceHead& h, const real* trunkPair
   const real* src = z;
   if (h.preSym) { s.sym = ARENA.get(nn * h.C); pairSym(z, s.sym, n, h.C); src = s.sym; }
 #ifndef GRAD_F64
-  s.bfPair = BF16 && (h.C % 8 == 0) && (h.NB % 8 == 0);
+  const bool splitPlain = !h.split ||
+      ((!h.preSym || (!h.pde.hasBias && !h.pdeInter.hasBias && !h.pde.trans && !h.pdeInter.trans)) &&
+       !h.pae.hasBias && !h.paeInter.hasBias && !h.pae.trans && !h.paeInter.trans);
+  s.bfPair = BF16 && (h.C % 8 == 0) && (h.NB % 8 == 0) && splitPlain;
   if (s.bfPair) {
     bf* xnBf = bfGet(nn * h.C);
     if (h.hasLogitsLn) s.lx = lnForward(h.logitsLn, src, xnBf, nn);
@@ -1655,7 +1668,7 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
     const bool sparseRel = !h.relPos.hasBias && !h.relPos.trans && h.relPos.K == 139 && h.relPos.N == h.C;
     reembedPairInitBwd(dz, s.bin, pairMask, cb, h.distW.g, h.bondW.g, h.bondType.g, h.unspecified.g,
                        sparseRel ? h.relPos.w.g : nullptr, n, h.C, h.bins);
-    if (!sparseRel && h.relPos.w.g) {
+    if (!sparseRel && (h.relPos.w.g || (h.relPos.hasBias && h.relPos.b.g))) {
       Scratch sc;
       real* oh = ARENA.get(nn * 139);
       relposK<<<blocks(nn * 139), 256, 0, STREAM>>>(cb.ri, cb.ti, cb.asym, cb.ent, cb.sym, oh, n);
