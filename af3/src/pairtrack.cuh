@@ -5945,8 +5945,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                  nullptr, nullptr, nullptr, n, 0, live::planes(inPre, C) / 8, 0 };
 #if LF_TRICONTRACT_H16_SM86 && defined(LF_AF3_MAIN_TU)
         const int cc86 = ccOf();
+        const int npTri = triPlane16(n) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
         if ((cc86 == 86 || cc86 == 87 || cc86 == 89) &&
-            np8Tri >= 256 && np8Tri <= th16_sm86::MAX_NP && (np8Tri & 7) == 0 &&
+            npTri >= 256 && npTri <= th16_sm86::MAX_NP && (npTri & 7) == 0 &&
+            wideTriInWarps(C) == TRIIN_TWO_TILES &&
             lfmath::allowApprox() && haccAllowed() &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
             th16_sm86::ready(cc86, capturingNow()) && th16_sm86_host::ensureTriInAttr(PAIR16) && th16_sm86_host::acquire() != nullptr) {
