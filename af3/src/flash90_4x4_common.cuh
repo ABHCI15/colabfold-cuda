@@ -22,6 +22,11 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 
 namespace fl90 {
 
+// 0 and 1 build only E4M3 or E5M2. In mode 2 the host selects by model. E5M2 bypasses LF_FL8_4X4_TAILS.
+#ifndef LF_FL8_PV8_E5
+#define LF_FL8_PV8_E5 2
+#endif
+
 #if LF_FL90
 FL90_DEVI void mmaOL_H4(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f16.f16.f16 "
@@ -33,59 +38,60 @@ FL90_DEVI void mmaOL_H4(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, u
 #ifndef LF_FL8_4X4_TAILS
 #define LF_FL8_4X4_TAILS 0
 #endif
-#ifndef LF_FL8_PV8_E5
-#define LF_FL8_PV8_E5 0  // When 1, uses E5M2 PV8 and bypasses LF_FL8_4X4_TAILS.
-#endif
+template <bool E5>
 FL90_DEVI uint32_t foldBpv8(uint32_t c) {
-#if LF_FL8_PV8_E5
-  // E5M2 PV8 (WARP #1103d): A=32 (32 - 4c) * 2^-24 at thOff=12.5; d=0 -> 0x20 (2^-7), d=12.5 -> 0x52 (48).
-  uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80048004u), "r"(0x00200020u));
-  return b;
-#else
-  // In units of 2^-24, use the half exponent bias instead of the e4m3
-  // bias when packing via half. Both encode the same weight at d = 0.
-  constexpr uint32_t bias = LF_FL8_4X4_TAILS ? 0x00800080u : 0x00400040u;
-  uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(bias));
-  return b;
-#endif
+  if constexpr (E5) {
+    // E5M2 PV8 (WARP #1103d): A=32 (32 - 4c) * 2^-24 at thOff=12.5; d=0 -> 0x20 (2^-7), d=12.5 -> 0x52 (48).
+    uint32_t b;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80048004u), "r"(0x00200020u));
+    return b;
+  } else {
+    // In units of 2^-24, use the half exponent bias instead of the e4m3
+    // bias when packing via half. Both encode the same weight at d = 0.
+    constexpr uint32_t bias = LF_FL8_4X4_TAILS ? 0x00800080u : 0x00400040u;
+    uint32_t b;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(bias));
+    return b;
+  }
 }
+template <bool E5>
 FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
-  constexpr uint32_t m = LF_FL8_PV8_E5 ? 0x00040004u : 0x00080008u;
+  constexpr uint32_t m = E5 ? 0x00040004u : 0x00080008u;
   uint32_t r;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(m), "r"(b));
   return r;
 }
+template <bool E5>
 FL90_DEVI uint32_t packPV8(uint32_t a, uint32_t b) {
-#if LF_FL8_4X4_TAILS && !LF_FL8_PV8_E5
-  // d = score - center. The low byte of each lane is max(0, rn(128 + 8*d)).
-  // Shift the three mantissa bits into half position, then let cvt round
-  // subnormals (d = -8, -9, -10 give 4, 2, 1). Normal bytes are unchanged.
-  uint16_t lo, hi;
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(lo) : "r"((a & 0x00ff00ffu) << 7));
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(hi) : "r"((b & 0x00ff00ffu) << 7));
-  return uint32_t(lo) | (uint32_t(hi) << 16);
-#else
-  uint32_t r;
-  asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b));
-  return r;
-#endif
+  if constexpr (LF_FL8_4X4_TAILS && !E5) {
+    // d = score - center. The low byte of each lane is max(0, rn(128 + 8*d)).
+    // Shift the three mantissa bits into half position, then let cvt round
+    // subnormals (d = -8, -9, -10 give 4, 2, 1). Normal bytes are unchanged.
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(lo) : "r"((a & 0x00ff00ffu) << 7));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(hi) : "r"((b & 0x00ff00ffu) << 7));
+    return uint32_t(lo) | (uint32_t(hi) << 16);
+  } else {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+  }
 }
+template <bool E5>
 FL90_DEVI void mmaOL_H8(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
-#if LF_FL8_PV8_E5
-  asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e5m2.e4m3 "
-               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
-                 "+r"(l[0]), "+r"(l[1])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
-#else
-  asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 "
-               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
-                 "+r"(l[0]), "+r"(l[1])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
-#endif
+  if constexpr (E5) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e5m2.e4m3 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                   "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                   "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+  }
 }
 #endif
 
@@ -596,8 +602,9 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
 
 // Shared by the three softmax paths. The two output bits always name
 // adjacent rows, starting at ovfBitLo (1, 4, 16 or 64).
+template <bool E5>
 FL90_DEVI __half2 pv8Ceil4x4(__half2 both, uint32_t& ovfMask, uint32_t ovfBitLo) {
-  constexpr float kMaxC = LF_FL8_PV8_E5 ? 2034.f : 2038.f;
+  constexpr float kMaxC = E5 ? 2034.f : 2038.f;
 #if LF_FL8_RESC_H2
   // Unordered above catches both NaN signs. -Inf is the masked-row sentinel.
   const uint32_t bad = __hgtu2_mask(both, __float2half2_rn(kMaxC)) |
@@ -622,7 +629,7 @@ FL90_DEVI __half2 pv8Ceil4x4(__half2 both, uint32_t& ovfMask, uint32_t ovfBitLo)
                            (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
 }
 
-template <int N, bool IS_FIRST, bool PACK = false, int PRE_TQ = 0, int STG = 0, bool NO_COMMIT = false, bool BIAS_T = false>
+template <bool E5, int N, bool IS_FIRST, bool PACK = false, int PRE_TQ = 0, int STG = 0, bool NO_COMMIT = false, bool BIAS_T = false>
 FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                               uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                               uint32_t (&nextS)[16], int curS = 0,
@@ -637,14 +644,14 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
+    constexpr float kTh = E5 ? 12.f : 5.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
+    const __half2 cNew = pv8Ceil4x4<E5>(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -655,7 +662,7 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     }
     const __half2 thK = __hadd2(cNew, __float2half2_rn(kTh));
     threshold = __hfma2(__hlt2(thK, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), thK);
-    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+    bFold = foldBpv8<E5>(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -664,21 +671,21 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     loadBias4x4<N, STG, BIAS_T>(PRE_TQ, curS, bBase0, bBase1, bBase2, bBase3, nextS);
   }
 #pragma unroll
-  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<E5>(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
-    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
+    w[0] = packPV8<E5>(S[0], S[2]); w[1] = packPV8<E5>(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8<E5>(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8<E5>(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8<E5>(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8<E5>(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8<E5>(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8<E5>(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
   fenceR(S);
   if constexpr (NO_COMMIT) fenceR(nextS);
   wgFence();
-  mmaOL_H8(acc.l, acc.o, S, vd0);
-  if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, vd0 + 2ull);
+  mmaOL_H8<E5>(acc.l, acc.o, S, vd0);
+  if constexpr (N >= 48) mmaOL_H8<E5>(acc.l, acc.o, S + 4, vd0 + 2ull);
   if constexpr (!NO_COMMIT) wgCommit();
 }
 
@@ -807,7 +814,7 @@ FL90_DEVI void seedBiasHi8_4x4(int t, int tq, int s, int n, int tig,
   loadBiasHi8_4x4<N, IS_LAST, STG, BIAS_T>(t, tq, s, n, tig, bBase2, bBase3, S);
 }
 
-template <int N, bool IS_FIRST, bool CLAST, bool PACK, int STG, bool NO_COMMIT, bool BIAS_T = false, bool USE_B8 = true>
+template <bool E5, int N, bool IS_FIRST, bool CLAST, bool PACK, int STG, bool NO_COMMIT, bool BIAS_T = false, bool USE_B8 = true>
 FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
                                   uint32_t bBase2, uint32_t bBase3, const uint32_t (&B8)[8],
                                   uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
@@ -823,14 +830,14 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
+    constexpr float kTh = E5 ? 12.f : 5.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
+    const __half2 cNew = pv8Ceil4x4<E5>(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -841,7 +848,7 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     }
     const __half2 thK = __hadd2(cNew, __float2half2_rn(kTh));
     threshold = __hfma2(__hlt2(thK, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), thK);
-    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+    bFold = foldBpv8<E5>(asU32(__hmax2(cNew, kLow)));
   }
 #if LF_FL8_4X4_OPT
   if constexpr (NO_COMMIT) {
@@ -858,13 +865,13 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
   acc.fence();
 #pragma unroll
-  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<E5>(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
-    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
+    w[0] = packPV8<E5>(S[0], S[2]); w[1] = packPV8<E5>(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8<E5>(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8<E5>(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8<E5>(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8<E5>(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8<E5>(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8<E5>(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
@@ -877,19 +884,19 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     fenceR(S);
     fenceR(nextS);
     wgFence();
-    mmaOL_H8(acc.l, acc.o, S, vd0);
-    if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, vd0 + 2ull);
+    mmaOL_H8<E5>(acc.l, acc.o, S, vd0);
+    if constexpr (N >= 48) mmaOL_H8<E5>(acc.l, acc.o, S + 4, vd0 + 2ull);
   } else {
     fenceR(S);
     wgFence();
-    mmaOL_H8(acc.l, acc.o, S, vd0);
-    if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, vd0 + 2ull);
+    mmaOL_H8<E5>(acc.l, acc.o, S, vd0);
+    if constexpr (N >= 48) mmaOL_H8<E5>(acc.l, acc.o, S + 4, vd0 + 2ull);
     wgCommit();
     seedBiasHi8_4x4<N, CLAST, STG, BIAS_T>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
   }
 }
 
-template <int N, int NW, bool IS_FIRST, bool NLAST, bool PACK, int STG, bool BIAS_T = false>
+template <bool E5, int N, int NW, bool IS_FIRST, bool NLAST, bool PACK, int STG, bool BIAS_T = false>
 FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxtPh, uint64_t* full,
                                        int n, int tig, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                                        uint32_t (&B8)[8], uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
@@ -905,14 +912,14 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    constexpr float kTh = LF_FL8_PV8_E5 ? 12.f : 5.f;
+    constexpr float kTh = E5 ? 12.f : 5.f;
     const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) {
       cOld = h2floor(__hsub2(threshold, __float2half2_rn(kTh)));
       both = __hmax2_nan(both, cOld);
     }
-    const __half2 cNew = pv8Ceil4x4(both, ovfMask, ovfBitLo);
+    const __half2 cNew = pv8Ceil4x4<E5>(both, ovfMask, ovfBitLo);
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -923,7 +930,7 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
     }
     const __half2 thK = __hadd2(cNew, __float2half2_rn(kTh));
     threshold = __hfma2(__hlt2(thK, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), thK);
-    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+    bFold = foldBpv8<E5>(asU32(__hmax2(cNew, kLow)));
   }
   barWait(full + nxtS, nxtPh);
   loadBiasLo8_4x4<NW, NLAST, STG, BIAS_T>(tNext, tq, nxtS, n, tig, bBase0, bBase1, B8);
@@ -938,13 +945,13 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
   acc.fence();
 #pragma unroll
-  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<E5>(S[i], (i & 1) ? b1 : b0);
   {
     uint32_t w[8];
-    w[0] = packPV8(S[0], S[2]); w[1] = packPV8(S[1], S[3]);
-    w[2] = (N >= 32) ? packPV8(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8(S[5], S[7]) : 0u;
-    w[4] = (N >= 48) ? packPV8(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8(S[9], S[11]) : 0u;
-    w[6] = (N >= 64) ? packPV8(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8(S[13], S[15]) : 0u;
+    w[0] = packPV8<E5>(S[0], S[2]); w[1] = packPV8<E5>(S[1], S[3]);
+    w[2] = (N >= 32) ? packPV8<E5>(S[4], S[6]) : 0u; w[3] = (N >= 32) ? packPV8<E5>(S[5], S[7]) : 0u;
+    w[4] = (N >= 48) ? packPV8<E5>(S[8], S[10]) : 0u; w[5] = (N >= 48) ? packPV8<E5>(S[9], S[11]) : 0u;
+    w[6] = (N >= 64) ? packPV8<E5>(S[12], S[14]) : 0u; w[7] = (N >= 64) ? packPV8<E5>(S[13], S[15]) : 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
@@ -954,8 +961,8 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
   fenceR(S);
   fenceR(nextS);
   wgFence();
-  mmaOL_H8(acc.l, acc.o, S, vd0);
-  if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, vd0 + 2ull);
+  mmaOL_H8<E5>(acc.l, acc.o, S, vd0);
+  if constexpr (N >= 48) mmaOL_H8<E5>(acc.l, acc.o, S + 4, vd0 + 2ull);
 }
 
 template <int N, int STG, bool NO_FENCE = false>

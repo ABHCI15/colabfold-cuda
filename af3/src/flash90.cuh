@@ -18,6 +18,7 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
+inline LF_TLS bool PV8_E5_MODEL = false;     // Set for each model, including changes in a long-lived process.
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
 inline unsigned*& pvOvfSlot() {
@@ -2167,7 +2168,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
 #endif
 #endif
-                  launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
+                  launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3, PV8_E5_MODEL);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
@@ -2944,7 +2945,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                    r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
 #endif
-        launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, PV8_E5_MODEL);
         continue;
       }
 #if LF_FLASH90_GATED_SHORT
