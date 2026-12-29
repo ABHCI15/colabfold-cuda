@@ -69,7 +69,7 @@ inline void decline() {
 }
 
 inline bool isWideC(int C) {
-  return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
+  return C == 320 || C == 384 || C == 448 || (LF_GRIDIN_WIDE_ADA >= 2 && (C == 256 || C == 512));
 }
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence pair-attention Q/K/V/G weights
@@ -114,7 +114,7 @@ inline void prepareModel() {
     const size_t cLen = lenW(pre + ".actNormScale");
     int C = 0;
     for (int cand : {256, 320, 384, 448, 512}) {
-      if (cLen == (size_t)cand) { C = cand; break; }
+      if (cLen == (size_t)cand && isWideC(cand)) { C = cand; break; }
     }
     if (!C) continue;
     const size_t cc = (size_t)C * (size_t)C;

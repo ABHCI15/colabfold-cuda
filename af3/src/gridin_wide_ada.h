@@ -15,12 +15,13 @@
 //      362 TFLOPS mma.m16n8k32.f32.e4m3.e4m3 -> FP16 qkvgOut (eliminates 512-768 MB grid.norm scratch,
 //      preserves 100% 16-bit attention precision for Mol-1 and Chai-1).
 //
-// Compile-time switch (default 0; opt-in via build.sh --define=LF_GRIDIN_WIDE_ADA=1):
+// Compile-time switch (default 1):
 //   -DLF_GRIDIN_WIDE_ADA=0 : compiled out (empty TU, 0-instruction SASS diff)
-//   -DLF_GRIDIN_WIDE_ADA=1 : enabled on sm_89 (--approx only)
+//   -DLF_GRIDIN_WIDE_ADA=1 : on sm_89, --approx, for the widths FoldBench passed (384: OpenDDE; 320 and 448: Mol-1)
+//   -DLF_GRIDIN_WIDE_ADA=2 : 256 (Protenix-2 and Chai-1 missed) and 512 (not scored) too
 #pragma once
 #ifndef LF_GRIDIN_WIDE_ADA
-#define LF_GRIDIN_WIDE_ADA 0
+#define LF_GRIDIN_WIDE_ADA 1
 #endif
 
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16
