@@ -14,6 +14,9 @@
 #include "trioutin16.h"
 
 namespace tri90 {
+#ifndef LF_EF2_HOPPER_WAVE_GEN
+#define LF_EF2_HOPPER_WAVE_GEN 0
+#endif
 constexpr int TI = 1024, BH = 64, NHC = TI / BH;                    // hidden width, its slices
 constexpr int T_BM = 128, T_SLOT = 32768, T_NSLOT = 5, T_NSLOT_SR = 4;
 constexpr int T_SMEM = T_BM * CZ * 2 + T_NSLOT * T_SLOT + 2 * CZ * 4 + 128;
@@ -1469,7 +1472,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       triOutG90K<1, GParams, 3><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
-    if (e8 == 3 && !dst && sms == 114 && L >= 256) {
+    if (e8 == 3 && !dst && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 256) {
       constexpr size_t bytes = G_SMEM;   // 4*16KB sW + 16KB sO (H100A bfdf039)
       static bool attr4e = false;
       if (!attr4e) { smemAttrNamed((triOutG90K<3, GParams, 4>), bytes, "triOutG90K<3,four>"); attr4e = true; }
@@ -1485,7 +1488,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     return;
   }
   // Stage Chai-1 BF16 separate residuals through sZ via TMA (H100A 16aed77).
-  if (dst && sms == 114 && L >= 192) {
+  if (dst && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 192) {
     GResidualParams r = residualParams();
     static bool attrR = false;
     if (!attrR) { smemAttrNamed((triOutG90K<0, GResidualParams>), (size_t)G_SMEM, "triOutG90K<bf16,residual>"); attrR = true; }
@@ -3000,7 +3003,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             if (pass && it > 0) mbar_wait(xEmpty, (it - 1) & 1);
             const int c = 1 - pass;
             // A split task is last on this CTA. WG1 only keeps barriers and never waits on xRead.
+#if LF_EF2_HOPPER_WAVE_GEN
+            if (c && p.half0 && tile >= p.half0) continue;
+#else
             if constexpr (!EDGE) if (c && p.half0 && tile >= p.half0) continue;
+#endif
             uint64_t* ready = c ? xRead : xFull;
             mbar_expect(ready, 16384);
 #pragma unroll
@@ -3642,7 +3649,7 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
   const int rem = L & 63, eh = edgeRows(L, Lp);
   const int edge_body = ((L + 1) / 2) * (L / BJ);
   const int edge_tiles = eh ? edge_body + (L + eh - 1) / eh : f_tiles;
-  const bool earlyX = earlyXOn && sms == 114 && L <= 9 * BJ;
+  const bool earlyX = earlyXOn && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L <= 9 * BJ;
   const bool useEdge = edgeOtOn && eh && wavesOf(edge_tiles, sms) < wavesOf(f_tiles, sms);
   const bool useTail = (!useEdge && L >= 256 && rem > 0 && rem <= 24 && f_waves > t_waves);
   if (!useEdge && !useTail && (long long)f_tiles * 100 > (long long)t_tiles * 109 && f_waves > t_waves) return false;
@@ -3669,7 +3676,11 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
     p.tm_xe = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {pld, gd.pr, (uint64_t)CZ}, {pld, pld * gd.pr}, {(uint32_t)(128 / eh), (uint32_t)eh / 2, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_ze = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, (uint32_t)(128 / eh), (uint32_t)eh}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_oe = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, (uint32_t)(128 / eh), (uint32_t)eh / 2}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_EF2_HOPPER_WAVE_GEN
+    p.tiles_j = L / BJ; p.body_tiles = edge_body; p.eh = eh; p.num_tiles = halveLast(edge_tiles, sms, p.half0);
+#else
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.eh = eh; p.num_tiles = earlyX && eh == 8 ? edge_tiles : halveLast(edge_tiles, sms, p.half0);
+#endif
     auto launchE = [&](auto k) {
       static std::set<const void*> attrs;
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>");
@@ -3694,7 +3705,7 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
     if constexpr (fastLn) {
-      if (LF_EF2_EARLYX && sms == 132 && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, true>);
+      if (LF_EF2_EARLYX && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 132) && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, true>);
       else                       launchP(triOutTrans90K<0, FParams, true, true, false, true>);
     }
     else                  launchP(triOutTrans90K<0, FParams, true, true, false, false>);
@@ -4139,7 +4150,7 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
     };
-    const bool fwd = (sms == 114 && L >= 320);
+    const bool fwd = ((LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 320);
     if constexpr (fastLn) {
       if (fwd) launch(triOutIn90K<OIEParams, true, true>);
       else     launch(triOutIn90K<OIEParams, false, true>);
@@ -4158,8 +4169,19 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)OI_SMEM, "tri90::triOutIn90K");
     k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
   };
+#if LF_EF2_HOPPER_WAVE_GEN
+  const bool fwd = (sms >= 114 && L >= 320);
+  if constexpr (fastLn) {
+    if (fwd) launch(triOutIn90K<OIParams, true, true>);
+    else     launch(triOutIn90K<OIParams, false, true>);
+  } else {
+    if (fwd) launch(triOutIn90K<OIParams, true, false>);
+    else     launch(triOutIn90K<OIParams, false, false>);
+  }
+#else
   if constexpr (fastLn) launch(triOutIn90K<OIParams, false, true>);
   else                  launch(triOutIn90K<OIParams, false, false>);
+#endif
   return true;
 }
 
