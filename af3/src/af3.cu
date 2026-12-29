@@ -894,8 +894,15 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_SPARSE_GRID80_WIDE_RF3
 #define LF_SPARSE_GRID80_WIDE_RF3 0      // (as above: mean DockQ passed, the share did not)
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_PROTENIX2
+#define LF_SPARSE_GRID80_WIDE_PROTENIX2 0      // (two seeds were too few to tell: DockQ and the share both rose)
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_OPENDDE
+#define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (the same: too few seeds)
+#endif
     sparsegrid80::WIDE_ON = lfmath::allowApprox() &&
-        (m == "openbind0" || m == "boltz2" || (LF_SPARSE_GRID80_WIDE_RF3 && m == "rosettafold3")) &&   // FoldBench on A100: RoseTTAFold-3, Protenix-2, Mol-1 and OpenDDE missed
+        (m == "openbind0" || m == "boltz2" || (LF_SPARSE_GRID80_WIDE_RF3 && m == "rosettafold3") ||
+         (LF_SPARSE_GRID80_WIDE_PROTENIX2 && m == "protenix2") || (LF_SPARSE_GRID80_WIDE_OPENDDE && m == "opendde")) &&   // FoldBench on A100: RoseTTAFold-3, Protenix-2, Mol-1 and OpenDDE missed
         sparsegrid80::wideReady();
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
