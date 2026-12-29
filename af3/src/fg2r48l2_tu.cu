@@ -624,7 +624,8 @@ bool readyPack(int cc) {
   auto one = [&](auto* f) {
     cudaFuncAttributes a{};
     ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess &&
-         (cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120) &&
+         (cc == 89 ? (LF_FG2R48_L2_SM89 && LF_TOK_PACK_SM89 && a.binaryVersion == 89 && a.ptxVersion >= 89) : a.ptxVersion >= 120) &&
+         a.numRegs > 4 &&
          cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
   };
   one(fg2r48K<uint8_t, false, true>); one(fg2r48K<uint8_t, true, true>); one(fg2r48K<half, false, true>); one(fg2r48K<half, true, true>);

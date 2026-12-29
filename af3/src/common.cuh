@@ -2679,13 +2679,23 @@ inline bool bf16Kernels() {
 #else
 #define LF_GRID_Q8_DEVICE 0
 #endif
+#if LF_GRID_Q8_DEVICE
+static __global__ void __launch_bounds__(32) gridQ8ProbeK() {}
+#else
+static __global__ void gridQ8ProbeK() {}
+#endif
+#if LF_GRID_Q8_DEVICE && LF_GRID_Q8H && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8H_SM89 && __CUDA_ARCH__ == 890))
+static __global__ void __launch_bounds__(32) gridQ8hProbeK() {}
+#else
+static __global__ void gridQ8hProbeK() {}
+#endif
 // (an sm_120 card may be running sm_89's code; gate sm_89 behind LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89)
 inline bool gridQ8hBuilt() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))); }();
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridQ8hProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && a.maxThreadsPerBlock == 32; }();
   return on;
 }
 inline bool gridQ8Built() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89)))); }();
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridQ8ProbeK)); return LF_GRID_Q8 && a.maxThreadsPerBlock == 32; }();
   return on;
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a

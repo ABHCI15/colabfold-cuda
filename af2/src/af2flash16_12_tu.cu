@@ -450,14 +450,13 @@ bool ready(int cc) {
   // Check the switch in this TU too. An older PTX image can JIT to the right
   // binary version with an empty body, or a lower minor's cubin can load directly.
   if (!sm12 && !AF2FL16_8X_ARCH(cc * 10)) return false;
-  const auto err = sm12 ? cudaFuncGetAttributes(&attr, af2Flash16_12ProbeK)
-                        : cudaFuncGetAttributes(&attr, af2Flash16_12K<false, half, false>);
+  const auto err = cudaFuncGetAttributes(&attr, af2Flash16_12K<false, half, false>);
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
   if (sm12) {
-    if (attr.ptxVersion != 120 && attr.ptxVersion != 121) return false;
+    if ((attr.binaryVersion != 120 && attr.binaryVersion != 121) || attr.ptxVersion < 120 || attr.numRegs <= 4) return false;
   } else if (attr.binaryVersion != cc || attr.ptxVersion < cc || attr.numRegs <= 4) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, false>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BIAS) != cudaSuccess) return false;

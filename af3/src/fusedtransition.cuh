@@ -315,8 +315,8 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
   if (ready < 0) {
     if (capturingNow()) return false;
     cudaFuncAttributes a{}, b{};
-    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<P16>) == cudaSuccess && (a.ptxVersion == 89 || (a.binaryVersion == 89 && a.ptxVersion >= 89) || a.ptxVersion >= 120) && a.numRegs > 4 &&
-             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && (b.ptxVersion == 89 || (b.binaryVersion == 89 && b.ptxVersion >= 89) || b.ptxVersion >= 120) && b.numRegs > 4) ? 1 : 0;
+    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<P16>) == cudaSuccess && a.ptxVersion >= 89 && a.numRegs > 4 &&
+             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && b.ptxVersion >= 89 && b.numRegs > 4) ? 1 : 0;
   }
   if (!ready) return false;
   if (!ovf12) {
