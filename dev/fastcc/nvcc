@@ -30,7 +30,7 @@ EXACT_THROUGH = {
     '--resource-usage', '-res-usage',
 }
 PREFIX_THROUGH = (
-    '-include', '--pre-include', '-isystem', '-iquote', '-idirafter', '--include-path',
+    '-include', '--pre-include', '-isystem', '--system-include', '-iquote', '-idirafter', '--include-path',
     '-optf', '--options-file', '@',
     '-ccbin', '--compiler-bindir',
     '-Xcompiler', '--compiler-options', '-Xpreprocessor', '--preprocessor-options',
@@ -70,6 +70,8 @@ while todo:
             filter_lf = False
         else:
             lf_names.update(re.findall(rb'\bLF_\w+\b', joined))
+    if re.search(rb'(?:\*/[ \t]*(?:#|%:)|^[ \t]*%:)[ \t]*include(?:_next)?\b', joined, re.M):
+        through()
     for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
         q = re.match(rb'(["<])([^">]+)[">]', m[1])
         if not q: through()

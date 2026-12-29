@@ -336,6 +336,30 @@ class FastccNvccTests(unittest.TestCase):
         self.assertEqual(leftovers, [], f"orphaned temp file(s) left in cache: {leftovers}")
         _ = real_copyfile
 
+    def test_system_include_flag_bypasses_cache(self):
+        sysinc = self.tmp / "sysinc"
+        sysinc.mkdir()
+        (sysinc / "defs.h").write_text("#define X 1\n", encoding="utf-8")
+        out = self.tmp / "sysinc.o"
+        for flag in (f"--system-include={sysinc}", "--system-include"):
+            argv = ["-c", str(self.src), flag] + ([str(sysinc)] if flag == "--system-include" else []) + ["-o", str(out)]
+            kind, _, _, _ = self._run_wrapper(argv)
+            self.assertEqual(kind, "passthrough", f"{flag} must bypass cache")
+
+    def test_block_comment_and_digraph_include_bypass_cache(self):
+        hdr = self.tree / "src" / "hidden.h"
+        hdr.write_text("#define V 1\n", encoding="utf-8")
+        out = self.tmp / "inc.o"
+        for label, snippet in (
+            ("same-line block comment", '/* c */ #include "hidden.h"\n'),
+            ("multi-line block comment", '/* line1\nline2 */ #include "hidden.h"\n'),
+            ("digraph %:include", '%:include "hidden.h"\n'),
+        ):
+            src = self.tree / "src" / "tricky.cu"
+            src.write_text(snippet + "int f() { return V; }\n", encoding="utf-8")
+            kind, _, _, _ = self._run_wrapper(["-c", str(src), "-o", str(out)])
+            self.assertEqual(kind, "passthrough", f"{label} must bypass cache")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
