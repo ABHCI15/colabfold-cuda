@@ -4209,7 +4209,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // The projection has now written. Hold what it actually added at the sampled positions
         // against what the diagnostic predicted - the one check that tests the weight layout, the
         // pair index, the gate and the sparse recomputation together, instead of inferring them.
-        if (sparsegrid80::RECALL_DEST.on && !outFused80 && C == 128) {
+        // KITE: without this the check runs on a launch that recorded nothing - under RECALL=2
+        // it bumped the checked count while no positions had been sampled at all.
+        if (sparsegrid80::RECALL_DEST.on && sparsegrid80::RECALL_DEST.sampled &&
+            !outFused80 && C == 128) {
           const int nqb = (n + sparsegrid80::QB - 1) / sparsegrid80::QB;
           sparsegrid80::recallCheck(into(pair), PAIR16, n, C, (int)r0, tr, nqb, outBias, STREAM);
         }
