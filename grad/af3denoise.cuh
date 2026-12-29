@@ -111,7 +111,7 @@ __global__ void fourierFwdSK(const real* w, const real* b, const real* scal, rea
 __global__ void fourierBwdSK(const real* w, const real* b, const real* scal, const real* d, real* dw, real* db, int nc, int S) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= nc) return;
-  real gw = dw ? dw[j] : 0, gb = db ? db[j] : 0;
+  real gw = dw ? dw[j] : (real)0, gb = db ? db[j] : (real)0;
   for (int k = 0; k < S; ++k) {
     const real tr = scal[k * 4];
     real s = -sin((real)6.283185307179586 * (tr * w[j] + b[j])) * (real)6.283185307179586 * d[(size_t)k * nc + j];
@@ -149,18 +149,98 @@ struct DiffCond {
   int swidth() const { return Cst + F + (pad ? 2 : 0) - dnTail(); }
 };
 struct CondSave {
-  real *rel, *relProj, *tn, *tproj, *f2, *f2n, *pair0, *pair1, *pairOut, *f1, *f1n, *base, *e, *en, *nproj, *s0, *s1, *sOut, *sFinal, *pairPre;
+  real *rel, *tn, *f2, *f2n, *pair0, *pair1, *pairOut, *f1, *f1n, *base, *e, *en, *nproj, *s0, *s1, *sOut, *sFinal, *pairPre;
+  const int *ri = nullptr, *ti = nullptr, *asym = nullptr, *ent = nullptr, *sym = nullptr;
   LnSave lp, lz, ls, le, lf, lpf;
   GtSave pt0, pt1, st0, st1;
   real tr;
   int n;
 };
+// dst[r, 0..wDst) (= or +=) src[r, off..off+wDst), avoiding a zeroed buffer + concat2K pass
+__global__ void sliceCopyAddK(const real* __restrict__ src, int wSrc, int off, real* __restrict__ dst, int wDst,
+                              size_t rows, bool accumulate) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * wDst) return;
+  size_t r = t / wDst; int c = (int)(t % wDst);
+  real v = src[r * wSrc + off + c];
+  dst[t] = accumulate ? dst[t] + v : v;
+}
+// relative-position bins for pair (i, j) (139 columns: c0 in 0..65, c1 in 66..131, c2 = 132 iff sameEntity, c3 in 133..138)
+__device__ __forceinline__ void relposBins(int i, int j, const int* ri, const int* ti, const int* asym, const int* ent,
+                                           const int* sym, int& c0, int& c1, bool& sameEntity, int& c3) {
+  const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
+  auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
+  bool sameChain = asym[i] == asym[j]; sameEntity = ent[i] == ent[j];
+  c0 = sameChain ? clamp(ri[i] - ri[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
+  bool sameRes = sameChain && ri[i] == ri[j];
+  c1 = positionBins + (sameRes ? clamp(ti[i] - ti[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
+  c3 = positionBins * 2 + 1 + (sameEntity ? clamp(sym[i] - sym[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
+}
+// fused [first | relpeProj(one_hot)] (or [first | one_hot] when Wrel is null) directly into f2, without materializing [nn, 139]
+__global__ void relpeConcatFwdK(const real* __restrict__ first, int fw, const real* __restrict__ Wrel, int Cz,
+                                const int* __restrict__ ri, const int* __restrict__ ti, const int* __restrict__ asym,
+                                const int* __restrict__ ent, const int* __restrict__ sym, real* __restrict__ f2, int n) {
+  const size_t nn = (size_t)n * n, ij = (size_t)blockIdx.x * blockDim.y + threadIdx.y;
+  const int W = fw + (Wrel ? Cz : 139), col = blockIdx.y * 32 + threadIdx.x;
+  if (ij >= nn || col >= W) return;
+  if (col < fw) { f2[ij * W + col] = first[ij * fw + col]; return; }
+  int c0, c1, c3; bool sameEnt;
+  relposBins((int)(ij / n), (int)(ij % n), ri, ti, asym, ent, sym, c0, c1, sameEnt, c3);
+  const int c = col - fw;
+  if (!Wrel) {
+    f2[ij * W + col] = (c == c0 || c == c1 || c == c3 || (c == 132 && sameEnt)) ? (real)1 : (real)0;
+    return;
+  }
+  real v = Wrel[(size_t)c0 * Cz + c] + Wrel[(size_t)c1 * Cz + c] + Wrel[(size_t)c3 * Cz + c];
+  if (sameEnt) v += Wrel[(size_t)132 * Cz + c];
+  f2[ij * W + col] = v;
+}
+template <bool FX>
+__global__ void relpeProjBwdK(const real* __restrict__ df2, int W, int fw, int Cz, const int* __restrict__ ri,
+                              const int* __restrict__ ti, const int* __restrict__ asym, const int* __restrict__ ent,
+                              const int* __restrict__ sym, real* __restrict__ dW, unsigned long long* __restrict__ fxW, int n) {
+  __shared__ union { real f[139][32]; unsigned long long u[139][32]; } sh;
+  const int tx = threadIdx.x, ty = threadIdx.y, col = blockIdx.x * 32 + tx;
+  for (int b0 = ty; b0 < 139; b0 += 8) {
+    if constexpr (FX) { sh.u[b0][tx] = 0; } else { sh.f[b0][tx] = 0; }
+  }
+  __syncthreads();
+  const size_t nn = (size_t)n * n;
+  if (col < Cz) {
+    for (size_t ij = (size_t)blockIdx.y * 8 + ty; ij < nn; ij += (size_t)gridDim.y * 8) {
+      const real g = df2[ij * W + fw + col];
+      if (g == 0) continue;
+      int c0, c1, c3; bool sameEnt;
+      relposBins((int)(ij / n), (int)(ij % n), ri, ti, asym, ent, sym, c0, c1, sameEnt, c3);
+      if constexpr (FX) {
+        const unsigned long long ug = (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD);
+        atomicAdd(&sh.u[c0][tx], ug); atomicAdd(&sh.u[c1][tx], ug);
+        if (sameEnt) atomicAdd(&sh.u[132][tx], ug);
+        atomicAdd(&sh.u[c3][tx], ug);
+      } else {
+        atomicAdd(&sh.f[c0][tx], g); atomicAdd(&sh.f[c1][tx], g);
+        if (sameEnt) atomicAdd(&sh.f[132][tx], g);
+        atomicAdd(&sh.f[c3][tx], g);
+      }
+    }
+  }
+  __syncthreads();
+  if (col < Cz) {
+    for (int b0 = ty; b0 < 139; b0 += 8) {
+      if constexpr (FX) {
+        const unsigned long long v = sh.u[b0][tx];
+        if (v) atomicAdd(fxW + (size_t)b0 * Cz + col, v);
+      } else {
+        const real v = sh.f[b0][tx];
+        if (v != 0) atomicAdd(dW + (size_t)b0 * Cz + col, v);
+      }
+    }
+  }
+}
 // chai-1's structure token-pair columns (af3's chaiStructurePairK): docking (5: none), the relative chain (6..11),
 // entity (12..14), residue (15..81) and token (82..148) separations, and the two masked restraints (155, 162)
-__global__ void chaiStructOneHotK(const int* ri, const int* ti, const int* asym, const int* entRank, const int* symRank, real* out, int n) {
-  size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (ij >= (size_t)n * n) return;
-  int i = ij / n, j = ij % n;
+__device__ __forceinline__ void chaiStructBins(int i, int j, const int* ri, const int* ti, const int* asym,
+                                               const int* entRank, const int* symRank, int (&bins)[7]) {
   auto clip = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
   bool same = asym[i] == asym[j];
   int rss = same ? clip(ri[i] - ri[j] + 33, 0, 65) : 66;
@@ -168,34 +248,134 @@ __global__ void chaiStructOneHotK(const int* ri, const int* ti, const int* asym,
   int relE = entRank[i] - entRank[j];
   int rchain = relE != 0 ? 5 : clip(symRank[i] - symRank[j] + 2, 0, 4);
   int rent = clip(relE + 1, 0, 2);
+  bins[0] = 5; bins[1] = 6 + rchain; bins[2] = 12 + rent; bins[3] = 15 + rss; bins[4] = 82 + rts; bins[5] = 155; bins[6] = 162;
+}
+__global__ void chaiStructOneHotK(const int* ri, const int* ti, const int* asym, const int* entRank, const int* symRank, real* out, int n) {
+  size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (ij >= (size_t)n * n) return;
+  int bins[7];
+  chaiStructBins((int)(ij / n), (int)(ij % n), ri, ti, asym, entRank, symRank, bins);
   real* o = out + ij * 163;
   for (int k = 0; k < 163; ++k) o[k] = 0;
-  o[5] = o[155] = o[162] = 1; o[6 + rchain] = 1; o[12 + rent] = 1; o[15 + rss] = 1; o[82 + rts] = 1;
+  for (int k = 0; k < 7; ++k) o[bins[k]] = 1;
+}
+// fused [trunkPair | structW(one_hot) + structB (+ declBonds * structBond)] directly into f2, without [nn, 163]
+__global__ void chaiStructConcatFwdK(const real* __restrict__ trunkPair, int Czt, const real* __restrict__ Wst,
+                                     const real* __restrict__ Bst, const real* __restrict__ declBonds,
+                                     const real* __restrict__ bondW, int Cz, const int* __restrict__ ri,
+                                     const int* __restrict__ ti, const int* __restrict__ asym,
+                                     const int* __restrict__ entRank, const int* __restrict__ symRank,
+                                     real* __restrict__ f2, int n) {
+  const size_t nn = (size_t)n * n, ij = (size_t)blockIdx.x * blockDim.y + threadIdx.y;
+  const int W = Czt + Cz, col = blockIdx.y * 32 + threadIdx.x;
+  if (ij >= nn || col >= W) return;
+  if (col < Czt) { f2[ij * W + col] = trunkPair[ij * Czt + col]; return; }
+  int bins[7];
+  chaiStructBins((int)(ij / n), (int)(ij % n), ri, ti, asym, entRank, symRank, bins);
+  const int c = col - Czt;
+  real v = Bst ? Bst[c] : (real)0;
+  for (int k = 0; k < 7; ++k) v += Wst[(size_t)bins[k] * Cz + c];
+  if (declBonds && bondW) v += declBonds[ij] * bondW[c];
+  f2[ij * W + col] = v;
+}
+template <bool FX>
+__global__ void chaiStructBwdK(const real* __restrict__ df2, int W, int Czt, int Cz, const int* __restrict__ ri,
+                               const int* __restrict__ ti, const int* __restrict__ asym, const int* __restrict__ entRank,
+                               const int* __restrict__ symRank, const real* __restrict__ declBonds, real* __restrict__ dW,
+                               real* __restrict__ dB, real* __restrict__ dBond, unsigned long long* __restrict__ fxW,
+                               unsigned long long* __restrict__ fxB, unsigned long long* __restrict__ fxBond, int n) {
+  __shared__ union { real f[163][32]; unsigned long long u[163][32]; } sh;
+  const int tx = threadIdx.x, ty = threadIdx.y, col = blockIdx.x * 32 + tx;
+  if (dW) {
+    for (int b0 = ty; b0 < 163; b0 += 8) {
+      if constexpr (FX) { sh.u[b0][tx] = 0; } else { sh.f[b0][tx] = 0; }
+    }
+    __syncthreads();
+  }
+  const size_t nn = (size_t)n * n;
+  real accB = 0, accBond = 0;
+  if (col < Cz) {
+    for (size_t ij = (size_t)blockIdx.y * 8 + ty; ij < nn; ij += (size_t)gridDim.y * 8) {
+      const real g = df2[ij * W + Czt + col];
+      accB += g;
+      if (declBonds && dBond) accBond += declBonds[ij] * g;
+      if (dW && g != 0) {
+        int bins[7];
+        chaiStructBins((int)(ij / n), (int)(ij % n), ri, ti, asym, entRank, symRank, bins);
+        if constexpr (FX) {
+          const unsigned long long ug = (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD);
+          for (int k = 0; k < 7; ++k) atomicAdd(&sh.u[bins[k]][tx], ug);
+        } else {
+          for (int k = 0; k < 7; ++k) atomicAdd(&sh.f[bins[k]][tx], g);
+        }
+      }
+    }
+    if (dB) addFx(&dB[col], fxB ? fxB + col : nullptr, accB);
+    if (declBonds && dBond) addFx(&dBond[col], fxBond ? fxBond + col : nullptr, accBond);
+  }
+  if (dW) {
+    __syncthreads();
+    if (col < Cz) {
+      for (int b0 = ty; b0 < 163; b0 += 8) {
+        if constexpr (FX) {
+          const unsigned long long v = sh.u[b0][tx];
+          if (v) atomicAdd(fxW + (size_t)b0 * Cz + col, v);
+        } else {
+          const real v = sh.f[b0][tx];
+          if (v != 0) atomicAdd(dW + (size_t)b0 * Cz + col, v);
+        }
+      }
+    }
+  }
 }
 inline CondSave condForward(DiffCond& c, const real* trunkSingle, const real* trunkPair, const real* targetFeat,
                             const int* ri, const int* ti, const int* asym, const int* ent, const int* sym, real sigma, int n) {
   const size_t nn = (size_t)n * n; const int W = c.width(), SW = c.swidth();
-  CondSave s{}; s.n = n;
+  CondSave s{}; s.n = n; s.ri = ri; s.ti = ti; s.asym = asym; s.ent = ent; s.sym = sym;
   s.f2 = ARENA.get(nn * W);
+  const dim3 g2((unsigned)blocks(nn, 8), (unsigned)blocks(W, 32)), b2(32, 8);
   if (c.chai) {
-    s.rel = ARENA.get(nn * 163);
-    chaiStructOneHotK<<<blocks(nn), 256, 0, STREAM>>>(ri, ti, asym, c.entRank, c.symRank, s.rel, n);
-    s.relProj = ARENA.get(nn * c.Cz); c.structW.forward(s.rel, s.relProj, nn);
-    if (c.hasStructBond && c.declBonds) mm(c.declBonds, c.structBond.w, s.relProj, (int)nn, 1, c.Cz, 1);
-    concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(trunkPair, c.Czt, s.relProj, c.Cz, s.f2, nn, -1, -1, nullptr, nullptr);
-  } else {
-  s.rel = ARENA.get(nn * c.rel);
-  relposK<<<blocks(nn * c.rel), 256, 0, STREAM>>>(ri, ti, asym, ent, sym, s.rel, n);
-  if (c.split || c.relpe) {
-    s.relProj = ARENA.get(nn * c.Cz); c.relpeProj.forward(s.rel, s.relProj, nn);
-    const real* first = trunkPair; int fw = c.Czt;
+    if (c.structW.K == 163 && !c.structW.trans) {
+      chaiStructConcatFwdK<<<g2, b2, 0, STREAM>>>(trunkPair, c.Czt, c.structW.w.w, c.structW.hasBias ? c.structW.b.w : nullptr,
+          c.hasStructBond ? c.declBonds : nullptr, c.hasStructBond ? c.structBond.w : nullptr, c.Cz, ri, ti, asym,
+          c.entRank, c.symRank, s.f2, n);
+    } else {
+      s.rel = ARENA.get(nn * 163);
+      chaiStructOneHotK<<<blocks(nn), 256, 0, STREAM>>>(ri, ti, asym, c.entRank, c.symRank, s.rel, n);
+      Scratch tmp;
+      real* relProj = ARENA.get(nn * c.Cz); c.structW.forward(s.rel, relProj, nn);
+      if (c.hasStructBond && c.declBonds) mm(c.declBonds, c.structBond.w, relProj, (int)nn, 1, c.Cz, 1);
+      concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(trunkPair, c.Czt, relProj, c.Cz, s.f2, nn, -1, -1, nullptr, nullptr);
+    }
+  } else if (c.split || c.relpe) {
+    const bool direct = c.rel == 139 && !c.relpeProj.hasBias && !c.relpeProj.trans;
+    // Keep the inputs needed by both projection backwards. The projections
+    // themselves only feed the concatenation on STREAM.
     if (c.split) {
       s.tn = ARENA.get(nn * c.Czt); s.lz = lnForward(c.zTrunkLn, trunkPair, s.tn, nn);
-      s.tproj = ARENA.get(nn * c.Cz); c.zTrunkProj.forward(s.tn, s.tproj, nn);
-      first = s.tproj; fw = c.Cz;
     }
-    concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(first, fw, s.relProj, c.Cz, s.f2, nn, -1, -1, nullptr, nullptr);
-  } else concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(trunkPair, c.Czt, s.rel, c.rel, s.f2, nn, -1, -1, nullptr, nullptr);
+    if (!direct) {
+      s.rel = ARENA.get(nn * c.rel);
+      relposK<<<blocks(nn * c.rel), 256, 0, STREAM>>>(ri, ti, asym, ent, sym, s.rel, n);
+    }
+    Scratch tmp;
+    const real* first = trunkPair; int fw = c.Czt;
+    if (c.split) {
+      real* tproj = ARENA.get(nn * c.Cz); c.zTrunkProj.forward(s.tn, tproj, nn);
+      first = tproj; fw = c.Cz;
+    }
+    if (direct) {
+      relpeConcatFwdK<<<g2, b2, 0, STREAM>>>(first, fw, c.relpeProj.w.w, c.Cz, ri, ti, asym, ent, sym, s.f2, n);
+    } else {
+      real* relProj = ARENA.get(nn * c.Cz); c.relpeProj.forward(s.rel, relProj, nn);
+      concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(first, fw, relProj, c.Cz, s.f2, nn, -1, -1, nullptr, nullptr);
+    }
+  } else if (c.rel == 139) {
+    relpeConcatFwdK<<<g2, b2, 0, STREAM>>>(trunkPair, c.Czt, nullptr, 0, ri, ti, asym, ent, sym, s.f2, n);
+  } else {
+    s.rel = ARENA.get(nn * c.rel);
+    relposK<<<blocks(nn * c.rel), 256, 0, STREAM>>>(ri, ti, asym, ent, sym, s.rel, n);
+    concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(trunkPair, c.Czt, s.rel, c.rel, s.f2, nn, -1, -1, nullptr, nullptr);
   }
   s.f2n = ARENA.get(nn * W); s.lp = lnForward(c.pairLn, s.f2, s.f2n, nn);
   s.pair0 = ARENA.get(nn * c.Cz); c.pairProj.forward(s.f2n, s.pair0, nn);
@@ -211,8 +391,8 @@ inline CondSave condForward(DiffCond& c, const real* trunkSingle, const real* tr
   s.e = ARENA.get(c.nc); fourierFwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, s.e, c.nc);
   s.en = ARENA.get(c.nc); s.le = lnForward(c.noiseLn, s.e, s.en, 1);
   s.nproj = ARENA.get(c.Cs); c.noiseProj.forward(s.en, s.nproj, 1);
-  s.s0 = cloneR(s.base, (size_t)n * c.Cs);
-  addRowVecK<<<blocks((size_t)n * c.Cs), 256, 0, STREAM>>>(s.s0, s.nproj, n, c.Cs);
+  s.s0 = ARENA.get((size_t)n * c.Cs);
+  addBaseSK<<<blocks((size_t)n * c.Cs), 256, 0, STREAM>>>(s.s0, s.base, s.nproj, (size_t)n * c.Cs, c.Cs, (size_t)n * c.Cs);
   s.s1 = cloneR(s.s0, (size_t)n * c.Cs); s.st0 = gtForward(c.singleT[0], s.s0, s.s1, n, 1);
   s.sOut = cloneR(s.s1, (size_t)n * c.Cs); s.st1 = gtForward(c.singleT[1], s.s1, s.sOut, n, 1);
   s.sFinal = s.sOut;
@@ -229,8 +409,8 @@ inline CondSave condSingleForward(DiffCond& c, const CondSave& base, real sigma,
   s.e = ARENA.get(c.nc); fourierFwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, s.e, c.nc, trD);
   s.en = ARENA.get(c.nc); s.le = lnForward(c.noiseLn, s.e, s.en, 1);
   s.nproj = ARENA.get(c.Cs); c.noiseProj.forward(s.en, s.nproj, 1);
-  s.s0 = cloneR(s.base, (size_t)n * c.Cs);
-  addRowVecK<<<blocks((size_t)n * c.Cs), 256, 0, STREAM>>>(s.s0, s.nproj, n, c.Cs);
+  s.s0 = ARENA.get((size_t)n * c.Cs);
+  addBaseSK<<<blocks((size_t)n * c.Cs), 256, 0, STREAM>>>(s.s0, s.base, s.nproj, (size_t)n * c.Cs, c.Cs, (size_t)n * c.Cs);
   s.s1 = cloneR(s.s0, (size_t)n * c.Cs); s.st0 = gtForward(c.singleT[0], s.s0, s.s1, n, 1);
   s.sOut = cloneR(s.s1, (size_t)n * c.Cs); s.st1 = gtForward(c.singleT[1], s.s1, s.sOut, n, 1);
   s.sFinal = s.sOut;
@@ -258,21 +438,24 @@ inline void condSingleBatchBackward(DiffCond& c, const CondSave& s, const real* 
                                     real* dtrunkSingle, real* dtargetFeat) {
   Scratch scratch;
   const int n = s.n, SW = c.swidth(); const size_t rows = (size_t)S * n;
-  real* ds = cloneR(dsingle, rows * c.Cs);
-  if (c.hasSingleFinal) { real* t = ARENA.get(rows * c.Cs); lnBackward(c.singleFinal, s.lf, ds, t, rows, false); ds = t; }
-  { real* du = cloneR(ds, rows * c.Cs); gtBackward(c.singleT[1], s.st1, du, ds); }
-  { real* du = cloneR(ds, rows * c.Cs); gtBackward(c.singleT[0], s.st0, du, ds); }
+  real* ds;
+  if (c.hasSingleFinal) { ds = ARENA.get(rows * c.Cs); lnBackward(c.singleFinal, s.lf, dsingle, ds, rows, false); }
+  else ds = cloneR(dsingle, rows * c.Cs);
+  gtBackward(c.singleT[1], s.st1, ds, ds);
+  gtBackward(c.singleT[0], s.st0, ds, ds);
   real* dnp = ARENA.get((size_t)S * c.Cs);
   colSumSK<<<blocks((size_t)S * c.Cs), 256, 0, STREAM>>>(dnp, ds, n, c.Cs, S);
   real* den = ARENA.get((size_t)S * c.nc); c.noiseProj.backward(s.en, dnp, den, S);
   real* de = ARENA.get((size_t)S * c.nc); lnBackward(c.noiseLn, s.le, den, de, S, false);
   if (c.fw.g || c.fb.g) fourierBwdSK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, scal, de, c.fw.g, c.fb.g, c.nc, S);
   real* dsum = ARENA.zeros((size_t)n * c.Cs); addRep(dsum, ds, (size_t)n * c.Cs, S);
-  real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, dsum, df1n, n);
-  real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
-  real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
-  concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
-                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
+  real* df1 = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, dsum, df1, n);
+  lnBackward(c.singleLn, s.ls, df1, df1, n, false);
+  if (dtrunkSingle || dtargetFeat) {
+    real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
+    concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
+                                                         c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
+  }
 }
 // dpair [nn, Cz], dsingle [n, Cs] -> dtrunkSingle, dtrunkPair, dtargetFeat (added; any may be null). Either input may be
 // null, its half skipped: a batch backs each sample's single half and then the samples' summed pair once
@@ -282,45 +465,95 @@ inline void condBackward(DiffCond& c, const CondSave& s, const real* dpairIn, co
   const int n = s.n; const size_t nn = (size_t)n * n; const int W = c.width(), SW = c.swidth();
   // single
   if (dsingleIn) {
-  real* ds = cloneR(dsingleIn, (size_t)n * c.Cs);
-  if (c.hasSingleFinal) { real* t = ARENA.get((size_t)n * c.Cs); lnBackward(c.singleFinal, s.lf, ds, t, n, false); ds = t; }
-  { real* du = cloneR(ds, (size_t)n * c.Cs); gtBackward(c.singleT[1], s.st1, du, ds); }
-  { real* du = cloneR(ds, (size_t)n * c.Cs); gtBackward(c.singleT[0], s.st0, du, ds); }
-  real* dnp = ARENA.zeros(c.Cs);
-  colSum(dnp, ds, n, c.Cs);
-  real* den = ARENA.get(c.nc); c.noiseProj.backward(s.en, dnp, den, 1);
-  real* de = ARENA.get(c.nc); lnBackward(c.noiseLn, s.le, den, de, 1, false);
-  if (c.fw.g || c.fb.g) fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
-  real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, ds, df1n, n);
-  real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
-  real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
-  concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
-                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
+    Scratch single;
+    real* ds;
+    if (c.hasSingleFinal) { ds = ARENA.get((size_t)n * c.Cs); lnBackward(c.singleFinal, s.lf, dsingleIn, ds, n, false); }
+    else ds = cloneR(dsingleIn, (size_t)n * c.Cs);
+    gtBackward(c.singleT[1], s.st1, ds, ds);
+    gtBackward(c.singleT[0], s.st0, ds, ds);
+    real* dnp = ARENA.zeros(c.Cs);
+    colSum(dnp, ds, n, c.Cs);
+    real* den = ARENA.get(c.nc); c.noiseProj.backward(s.en, dnp, den, 1);
+    real* de = ARENA.get(c.nc); lnBackward(c.noiseLn, s.le, den, de, 1, false);
+    if (c.fw.g || c.fb.g) fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
+    real* df1 = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, ds, df1, n);
+    lnBackward(c.singleLn, s.ls, df1, df1, n, false);
+    if (dtrunkSingle || dtargetFeat) {
+      real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
+      concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
+                                                           c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
+    }
   }
   // pair
   if (!dpairIn) return;
-  real* dp = cloneR(dpairIn, nn * c.Cz);
-  if (c.chai) { real* t = ARENA.get(nn * c.Cz); lnBackward(c.pairFinal, s.lpf, dp, t, nn, false); dp = t; }
-  { real* du = cloneR(dp, nn * c.Cz); gtBackward(c.pairT[1], s.pt1, du, dp); }
-  { real* du = cloneR(dp, nn * c.Cz); gtBackward(c.pairT[0], s.pt0, du, dp); }
-  real* df2n = ARENA.get(nn * W); c.pairProj.backward(s.f2n, dp, df2n, nn);
-  real* df2 = ARENA.get(nn * W); lnBackward(c.pairLn, s.lp, df2n, df2, nn, false);
-  real* tpd = dtrunkPair ? dtrunkPair : ARENA.zeros(nn * c.Czt);
+  real* dp;
+  if (c.chai) { dp = ARENA.get(nn * c.Cz); lnBackward(c.pairFinal, s.lpf, dpairIn, dp, nn, false); }
+  else dp = cloneR(dpairIn, nn * c.Cz);
+  gtBackward(c.pairT[1], s.pt1, dp, dp);
+  gtBackward(c.pairT[0], s.pt0, dp, dp);
+  // Both LayerNorm kernels support dy == dx when accumulation is off.
+  real* df2 = ARENA.get(nn * W); c.pairProj.backward(s.f2n, dp, df2, nn);
+  lnBackward(c.pairLn, s.lp, df2, df2, nn, false);
+  const unsigned slabs = (unsigned)std::min<size_t>(blocks(nn, 64), 256);
+  const dim3 gBwd(blocks(c.Cz, 32), slabs), bBwd(32, 8);
   if (c.chai) {
-    real* ds2 = ARENA.zeros(nn * c.Cz);
-    concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(nullptr, c.Czt, nullptr, c.Cz, df2, nn, -1, -1, tpd, ds2);
-    c.structW.backward(s.rel, ds2, nullptr, nn);
-    if (c.hasStructBond && c.declBonds) mmAT(c.declBonds, ds2, c.structBond.g, (int)nn, 1, c.Cz);
-  } else if (c.split || c.relpe) {
-    real* drp = ARENA.zeros(nn * c.Cz);
-    real* dfirst = c.split ? ARENA.zeros(nn * c.Cz) : tpd;
-    concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(nullptr, c.split ? c.Cz : c.Czt, nullptr, c.Cz, df2, nn, -1, -1, dfirst, drp);
-    c.relpeProj.backward(s.rel, drp, nullptr, nn);
-    if (c.split) {
-      real* dtn = ARENA.get(nn * c.Czt); c.zTrunkProj.backward(s.tn, dfirst, dtn, nn);
-      lnBackward(c.zTrunkLn, s.lz, dtn, tpd, nn, true);
+    if (!s.rel && c.structW.K == 163 && !c.structW.trans && s.ri) {
+      if (dtrunkPair) sliceCopyAddK<<<blocks(nn * c.Czt), 256, 0, STREAM>>>(df2, W, 0, dtrunkPair, c.Czt, nn, true);
+      real* dB = c.structW.hasBias ? c.structW.b.g : nullptr;
+      real* dBond = (c.hasStructBond && c.declBonds) ? c.structBond.g : nullptr;
+      if (c.structW.w.g || dB || dBond) {
+        const FixedSum fw(c.structW.w.g, c.structW.w.n), fb(dB, c.Cz), fbd(dBond, c.Cz);
+        if (DETERMINISTIC)
+          chaiStructBwdK<true><<<gBwd, bBwd, 0, STREAM>>>(df2, W, c.Czt, c.Cz, s.ri, s.ti, s.asym, c.entRank, c.symRank,
+              c.declBonds, c.structW.w.g, dB, dBond, fw.fx(), fb.fx(), fbd.fx(), n);
+        else
+          chaiStructBwdK<false><<<gBwd, bBwd, 0, STREAM>>>(df2, W, c.Czt, c.Cz, s.ri, s.ti, s.asym, c.entRank, c.symRank,
+              c.declBonds, c.structW.w.g, dB, dBond, nullptr, nullptr, nullptr, n);
+        fw.finish(); fb.finish(); fbd.finish();
+      }
+    } else {
+      real* tpd = dtrunkPair ? dtrunkPair : ARENA.zeros(nn * c.Czt);
+      real* ds2 = ARENA.zeros(nn * c.Cz);
+      concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(nullptr, c.Czt, nullptr, c.Cz, df2, nn, -1, -1, tpd, ds2);
+      c.structW.backward(s.rel, ds2, nullptr, nn);
+      if (c.hasStructBond && c.declBonds) mmAT(c.declBonds, ds2, c.structBond.g, (int)nn, 1, c.Cz);
     }
-  } else concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(nullptr, c.Czt, nullptr, c.rel, df2, nn, -1, -1, tpd, nullptr);
+  } else if (c.split || c.relpe) {
+    const int fw = c.split ? c.Cz : c.Czt;
+    if (!s.rel && c.rel == 139 && !c.relpeProj.hasBias && !c.relpeProj.trans && s.ri) {
+      if (c.relpeProj.w.g) {
+        const FixedSum fW(c.relpeProj.w.g, c.relpeProj.w.n);
+        if (DETERMINISTIC)
+          relpeProjBwdK<true><<<gBwd, bBwd, 0, STREAM>>>(df2, W, fw, c.Cz, s.ri, s.ti, s.asym, s.ent, s.sym,
+              c.relpeProj.w.g, fW.fx(), n);
+        else
+          relpeProjBwdK<false><<<gBwd, bBwd, 0, STREAM>>>(df2, W, fw, c.Cz, s.ri, s.ti, s.asym, s.ent, s.sym,
+              c.relpeProj.w.g, nullptr, n);
+        fW.finish();
+      }
+      if (c.split) {
+        real* dfirst = ARENA.get(nn * c.Cz);
+        sliceCopyAddK<<<blocks(nn * c.Cz), 256, 0, STREAM>>>(df2, W, 0, dfirst, c.Cz, nn, false);
+        real* dtn = ARENA.get(nn * c.Czt); c.zTrunkProj.backward(s.tn, dfirst, dtn, nn);
+        if (dtrunkPair) lnBackward(c.zTrunkLn, s.lz, dtn, dtrunkPair, nn, true);
+        else lnBackward(c.zTrunkLn, s.lz, dtn, dtn, nn, false);
+      } else if (dtrunkPair) {
+        sliceCopyAddK<<<blocks(nn * c.Czt), 256, 0, STREAM>>>(df2, W, 0, dtrunkPair, c.Czt, nn, true);
+      }
+    } else {
+      real* tpd = dtrunkPair ? dtrunkPair : ARENA.zeros(nn * c.Czt);
+      real* drp = ARENA.zeros(nn * c.Cz);
+      real* dfirst = c.split ? ARENA.zeros(nn * c.Cz) : tpd;
+      concat2K<<<blocks(nn * W), 256, 0, STREAM>>>(nullptr, fw, nullptr, c.Cz, df2, nn, -1, -1, dfirst, drp);
+      c.relpeProj.backward(s.rel, drp, nullptr, nn);
+      if (c.split) {
+        real* dtn = ARENA.get(nn * c.Czt); c.zTrunkProj.backward(s.tn, dfirst, dtn, nn);
+        lnBackward(c.zTrunkLn, s.lz, dtn, tpd, nn, true);
+      }
+    }
+  } else if (dtrunkPair) {
+    sliceCopyAddK<<<blocks(nn * c.Czt), 256, 0, STREAM>>>(df2, W, 0, dtrunkPair, c.Czt, nn, true);
+  }
 }
 
 // ---------------------------------------------------------------- the per-atom conditioning and the encoder
@@ -377,22 +610,114 @@ __global__ void perAtomFwdK(const real* pos, const real* mask, const int* elemen
   for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) v += Wname[(size_t)(k * 64 + code) * C + c]; }
   act[t] = v * m;
 }
-__global__ void perAtomBwdK(const real* pos, const real* mask, const int* element, const real* charge, const int* name,
-                            const real* d, real* dWpos, real* dWmask, real* dWelem, real* dWcharge, real* dWname, real* dbias,
-                            int rows, int C, bool rawCharge) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)rows * C) return;
-  int r = t / C, c = t % C;
-  real m = mask[r], g = d[t] * m;
-  if (g == 0) return;
-  real ch = rawCharge ? charge[r] : asinh(charge[r]);
-  // (null: that table is frozen; the others still take theirs)
-  if (dWpos) for (int a = 0; a < 3; ++a) addFxT(&dWpos[a * C + c], g * pos[r * 3 + a]);
-  if (dbias) addFxT(&dbias[c], g);
-  if (dWmask) addFxT(&dWmask[c], g * m);
-  int z = element[r]; if (dWelem && z >= 0 && z < 128) addFxT(&dWelem[(size_t)z * C + c], g);
-  if (dWcharge) addFxT(&dWcharge[c], g * ch);
-  if (dWname) for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) addFxT(&dWname[(size_t)(k * 64 + code) * C + c], g); }
+struct PerAtomGrads {
+  real *wPos, *wMask, *wElem, *wCharge, *wName, *bias;
+  unsigned long long *fPos, *fMask, *fElem, *fCharge, *fName, *fBias;
+};
+// blockDim = (8, 16): 8 channels per block, 16 atom lanes; sparse tables reduced in 24 KB shared memory, dense in registers
+template <bool FX>
+__global__ void perAtomBwdSlabK(const real* __restrict__ pos, const real* __restrict__ mask, const int* __restrict__ element,
+                                const real* __restrict__ charge, const int* __restrict__ name, const real* __restrict__ d,
+                                PerAtomGrads gr, int rows, int C, bool rawCharge) {
+  __shared__ union { real f[384][8]; unsigned long long u[384][8]; } sh;
+  const int tx = threadIdx.x, ty = threadIdx.y, c = blockIdx.x * 8 + tx;
+  if (gr.wElem) {
+    for (int r0 = ty; r0 < 128; r0 += 16) {
+      if constexpr (FX) { sh.u[r0][tx] = 0; } else { sh.f[r0][tx] = 0; }
+    }
+  }
+  if (gr.wName) {
+    for (int r0 = 128 + ty; r0 < 384; r0 += 16) {
+      if constexpr (FX) { sh.u[r0][tx] = 0; } else { sh.f[r0][tx] = 0; }
+    }
+  }
+  if (gr.wElem || gr.wName) __syncthreads();
+  real p0 = 0, p1 = 0, p2 = 0, pb = 0, pm = 0, pch = 0;
+  if (c < C) {
+    for (int r = (int)blockIdx.y * 16 + ty; r < rows; r += (int)gridDim.y * 16) {
+      const real m = mask[r], g = d[(size_t)r * C + c] * m;
+      if (g == 0) continue;
+      if (gr.wPos) { p0 += g * pos[(size_t)r * 3]; p1 += g * pos[(size_t)r * 3 + 1]; p2 += g * pos[(size_t)r * 3 + 2]; }
+      if (gr.bias) pb += g;
+      if (gr.wMask) pm += g * m;
+      if (gr.wCharge) pch += g * (rawCharge ? charge[r] : asinh(charge[r]));
+      if (gr.wElem) {
+        const int z = element[r];
+        if (z >= 0 && z < 128) {
+          if constexpr (FX) {
+            atomicAdd(&sh.u[z][tx], (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD));
+          } else {
+            atomicAdd(&sh.f[z][tx], g);
+          }
+        }
+      }
+      if (gr.wName) {
+        unsigned long long ug = 0;
+        if constexpr (FX) {
+          ug = (unsigned long long)__double2ll_rn((double)g * FIXED_GRAD);
+        }
+        for (int k = 0; k < 4; ++k) {
+          const int code = name[(size_t)r * 4 + k];
+          if (code >= 0 && code < 64) {
+            if constexpr (FX) {
+              atomicAdd(&sh.u[128 + k * 64 + code][tx], ug);
+            } else {
+              atomicAdd(&sh.f[128 + k * 64 + code][tx], g);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (gr.wElem || gr.wName) {
+    __syncthreads();
+    if (c < C) {
+      if (gr.wElem) {
+        for (int r0 = ty; r0 < 128; r0 += 16) {
+          if constexpr (FX) {
+            const unsigned long long v = sh.u[r0][tx];
+            if (v) atomicAdd(gr.fElem + (size_t)r0 * C + c, v);
+          } else {
+            const real v = sh.f[r0][tx];
+            if (v != 0) atomicAdd(gr.wElem + (size_t)r0 * C + c, v);
+          }
+        }
+      }
+      if (gr.wName) {
+        for (int r0 = 128 + ty; r0 < 384; r0 += 16) {
+          const int nm = r0 - 128;
+          if constexpr (FX) {
+            const unsigned long long v = sh.u[r0][tx];
+            if (v) atomicAdd(gr.fName + (size_t)nm * C + c, v);
+          } else {
+            const real v = sh.f[r0][tx];
+            if (v != 0) atomicAdd(gr.wName + (size_t)nm * C + c, v);
+          }
+        }
+      }
+    }
+  }
+  if (gr.wPos || gr.bias || gr.wMask || gr.wCharge) {
+    __syncthreads();
+    sh.f[ty * 6 + 0][tx] = p0; sh.f[ty * 6 + 1][tx] = p1; sh.f[ty * 6 + 2][tx] = p2;
+    sh.f[ty * 6 + 3][tx] = pb; sh.f[ty * 6 + 4][tx] = pm; sh.f[ty * 6 + 5][tx] = pch;
+    __syncthreads();
+    if (ty == 0 && c < C) {
+      real s0 = 0, s1 = 0, s2 = 0, sb = 0, sm = 0, sch = 0;
+      for (int w = 0; w < 16; ++w) {
+        s0 += sh.f[w * 6 + 0][tx]; s1 += sh.f[w * 6 + 1][tx]; s2 += sh.f[w * 6 + 2][tx];
+        sb += sh.f[w * 6 + 3][tx]; sm += sh.f[w * 6 + 4][tx]; sch += sh.f[w * 6 + 5][tx];
+      }
+      if (gr.wPos) {
+        addFx(&gr.wPos[c], gr.fPos ? gr.fPos + c : nullptr, s0);
+        addFx(&gr.wPos[C + c], gr.fPos ? gr.fPos + C + c : nullptr, s1);
+        addFx(&gr.wPos[2 * C + c], gr.fPos ? gr.fPos + 2 * C + c : nullptr, s2);
+      }
+      if (gr.bias) addFx(&gr.bias[c], gr.fBias ? gr.fBias + c : nullptr, sb);
+      if (gr.wMask) addFx(&gr.wMask[c], gr.fMask ? gr.fMask + c : nullptr, sm);
+      if (gr.wCharge) addFx(&gr.wCharge[c], gr.fCharge ? gr.fCharge + c : nullptr, sch);
+    }
+  }
 }
 // pair[q, k] = row[q] + col[k] + valid (offsets W + dist / (1 + |d|^2) + Wvalid) (+ the token pair, gathered)
 __global__ void atomPairFwdK(const real* row, const real* col, const real* qPos, const real* kPos, const real* qUid,
@@ -488,19 +813,80 @@ __global__ void broadcastBwdK(const real* d, const int* t2qI, const real* t2qM, 
   dskip[t] += g;
   if (t2qM[q] != 0) { const size_t k = (size_t)(t2qI[q] / dense) * C + c; addFx(&dproj[k], fx ? fx + k : nullptr, g); }
 }
+// writes dskip directly (no prior memset) and coalesces consecutive queries sharing a token before hitting dproj
+__global__ void broadcastBwdCoalescedK(const real* __restrict__ d, const int* __restrict__ t2qI, const real* __restrict__ t2qM,
+                                       const real* __restrict__ qMask, real* __restrict__ dproj, real* __restrict__ dskip,
+                                       size_t Rq, int C, int dense, unsigned long long* __restrict__ fx = nullptr) {
+  const int c = blockIdx.y * 32 + threadIdx.x;
+  if (c >= C) return;
+  const size_t q0 = ((size_t)blockIdx.x * 4 + threadIdx.y) * 8;
+  bool has = false;
+  int curTok = -1;
+  real acc = 0;
+  for (int j = 0; j < 8; ++j) {
+    const size_t q = q0 + j;
+    if (q >= Rq) break;
+    const real g = d[q * C + c] * qMask[q];
+    dskip[q * C + c] = g;
+    if (t2qM[q] != 0) {
+      const int tok = t2qI[q] / dense;
+      if (has && tok == curTok) acc += g;
+      else {
+        if (has) {
+          const size_t k = (size_t)curTok * C + c;
+          addFx(&dproj[k], fx ? fx + k : nullptr, acc);
+        }
+        has = true; curTok = tok; acc = g;
+      }
+    }
+  }
+  if (has) {
+    const size_t k = (size_t)curTok * C + c;
+    addFx(&dproj[k], fx ? fx + k : nullptr, acc);
+  }
+}
 // out = (skip x + out upd) mask, and the scaled input x mask in
 // (scal: [tr, in, sk, ou] on the device instead - a sample's every perS atoms, samples stacked; perS 0: one)
 __global__ void edmOutK(const real* x, const real* upd, const real* mask, real* o, size_t atoms, real sk, real ou,
                         const real* scal = nullptr, size_t perS = 0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= atoms * 3) return;
   if (scal) { const size_t k = perS ? t / 3 / perS * 4 : 0; sk = scal[k + 2]; ou = scal[k + 3]; }
-  if (t < atoms * 3) o[t] = (sk * x[t] + ou * upd[t]) * mask[t / 3];
+  o[t] = (sk * x[t] + ou * upd[t]) * mask[t / 3];
+}
+__global__ void edmBwdK(const real* __restrict__ dout, const real* __restrict__ mask, real* __restrict__ dupdA,
+                        real* __restrict__ dx, size_t atoms, real sk, real ou, const real* __restrict__ scal = nullptr,
+                        size_t perS = 0) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= atoms * 3) return;
+  if (scal) { const size_t k = perS ? t / 3 / perS * 4 : 0; sk = scal[k + 2]; ou = scal[k + 3]; }
+  real dm = dout[t] * mask[t / 3];
+  dupdA[t] = dm * ou;
+  if (dx) { real dxs = dm * sk; dx[t] += dxs; }
 }
 __global__ void scaleMaskK(const real* x, const real* mask, real* y, size_t atoms, real a, const real* aD = nullptr,
                            size_t perS = 0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= atoms * 3) return;
   if (aD) a = aD[perS ? t / 3 / perS * 4 : 0];
-  if (t < atoms * 3) y[t] = x[t] * mask[t / 3] * a;
+  y[t] = x[t] * mask[t / 3] * a;
+}
+__global__ void scaleMaskAddK(const real* __restrict__ x, const real* __restrict__ mask, real* __restrict__ y,
+                              size_t atoms, real a, const real* __restrict__ aD = nullptr, size_t perS = 0) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= atoms * 3) return;
+  if (aD) a = aD[perS ? t / 3 / perS * 4 : 0];
+  real v = x[t] * mask[t / 3] * a;
+  y[t] += v;
+}
+__global__ void initQueryAct0K(real* __restrict__ act0, const real* __restrict__ base, const real* __restrict__ pp,
+                               const real* __restrict__ qMask, size_t per, size_t Rq, int C, bool maskBase) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= Rq * C) return;
+  real m = qMask[t / C], v = base[t % per];
+  if (maskBase) v *= m;
+  if (pp) { real pm = pp[t] * m; v += pm; }
+  act0[t] = v;
 }
 // the uid gather stock AF3 makes off the wrong layout (keysUidFromQueriesLayout off): the index clamped to the array
 __global__ void gatherClampK(const int* idx, const real* m, const real* src, size_t len, real* out, int count) {
@@ -566,6 +952,299 @@ __global__ void chaiRefMaskK(real* mb, const real* qUid, const real* tqM, const 
   size_t qi = (size_t)s * Q + q, ki = (size_t)s * K + k;
   if (!(tqM[qi] != 0 && tkM[ki] != 0 && qUid[qi] == kUid[ki])) mb[t] = (real)-1e9;
 }
+// Cp == 16 fused atom-pair features + 3-layer (or chai 2-layer) pair MLP in registers via half-warp shuffles;
+// saves post-ReLU r0, r1, r2 (!CHAI) or p0, r1 (CHAI) for a single-pass backward without recomputation
+template <bool CHAI>
+__global__ void atomPairMlpFwd16K(const real* __restrict__ row, const real* __restrict__ col, const real* __restrict__ qPos,
+                                  const real* __restrict__ kPos, const real* __restrict__ qUid, const real* __restrict__ kUid,
+                                  const real* __restrict__ kMask, const real* __restrict__ wOffOrFeat,
+                                  const real* __restrict__ wDistOrBias, const real* __restrict__ wValid,
+                                  const real* __restrict__ tp, const int* __restrict__ tqI, const real* __restrict__ tqM,
+                                  const int* __restrict__ tkI, const real* __restrict__ tkM, const real* __restrict__ w1,
+                                  const real* __restrict__ w2, const real* __restrict__ w3, real* __restrict__ out0,
+                                  real* __restrict__ out1, real* __restrict__ out2, real* __restrict__ pair,
+                                  int subsets, int Q, int K, int tokens, bool maskPadded) {
+  __shared__ real sW1[16][17], sW2[16][17], sW3[16][17];
+  const int wr = threadIdx.x >> 4, wc = threadIdx.x & 15;
+  sW1[wr][wc] = w1[threadIdx.x];
+  sW2[wr][wc] = w2[threadIdx.x];
+  if constexpr (!CHAI) {
+    sW3[wr][wc] = w3[threadIdx.x];
+  }
+  __syncthreads();
+  const size_t rows = (size_t)subsets * Q * K, r = (size_t)blockIdx.x * 16 + wr;
+  const int c = wc, base = threadIdx.x & 16;
+  const unsigned hmask = base ? 0xffff0000u : 0x0000ffffu;
+  real p0 = 0;
+  if (r < rows) {
+    const int key = (int)(r % K);
+    const size_t qi = r / K;
+    const int s = (int)(qi / Q);
+    const size_t ki = (size_t)s * K + key;
+    p0 = row[qi * 16 + c] + col[ki * 16 + c];
+    if constexpr (CHAI) {
+      if (tp && tqM[qi] != 0 && tkM[ki] != 0) p0 += tp[((size_t)tqI[qi] * tokens + tkI[ki]) * 16 + c];
+      const bool valid = qUid[qi] == kUid[ki];
+      const real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
+      const real sq = d0 * d0 + d1 * d1 + d2 * d2;
+      p0 += wDistOrBias[c] + wOffOrFeat[(size_t)chaiPairBin(sq, valid) * 16 + c] + wOffOrFeat[(size_t)12 * 16 + c] / (1 + sq)
+            + (valid ? wOffOrFeat[(size_t)13 * 16 + c] : (real)0);
+    } else {
+      const bool valid = qUid[qi] == kUid[ki] && (!maskPadded || kMask[ki] != 0);
+      if (valid) {
+        const real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
+        p0 += (d0 * wOffOrFeat[c] + d1 * wOffOrFeat[16 + c] + d2 * wOffOrFeat[32 + c])
+              + wDistOrBias[c] / (1 + d0 * d0 + d1 * d1 + d2 * d2) + wValid[c];
+      }
+      if (tp && tqM[qi] != 0 && tkM[ki] != 0) p0 += tp[((size_t)tqI[qi] * tokens + tkI[ki]) * 16 + c];
+    }
+  }
+  if constexpr (CHAI) {
+    real h1 = 0;
+    for (int k = 0; k < 16; ++k) h1 += __shfl_sync(hmask, p0, base | k) * sW1[k][c];
+    const real r1 = fmax(h1, (real)0);
+    real y2 = 0;
+    for (int k = 0; k < 16; ++k) y2 += __shfl_sync(hmask, r1, base | k) * sW2[k][c];
+    if (r < rows) {
+      out0[r * 16 + c] = p0;
+      out1[r * 16 + c] = r1;
+      pair[r * 16 + c] = p0 + y2;
+    }
+  } else {
+    const real r0 = fmax(p0, (real)0);
+    real h1 = 0;
+    for (int k = 0; k < 16; ++k) h1 += __shfl_sync(hmask, r0, base | k) * sW1[k][c];
+    const real r1 = fmax(h1, (real)0);
+    real h2 = 0;
+    for (int k = 0; k < 16; ++k) h2 += __shfl_sync(hmask, r1, base | k) * sW2[k][c];
+    const real r2 = fmax(h2, (real)0);
+    real y3 = 0;
+    for (int k = 0; k < 16; ++k) y3 += __shfl_sync(hmask, r2, base | k) * sW3[k][c];
+    if (r < rows) {
+      out0[r * 16 + c] = r0;
+      out1[r * 16 + c] = r1;
+      out2[r * 16 + c] = r2;
+      pair[r * 16 + c] = p0 + y3;
+    }
+  }
+}
+// Cp == 16 fused pair-MLP backward (128 threads = 8 half-warps): updates dpair in place and writes deterministic block partials of dW1..dW3
+template <bool CHAI>
+__global__ void pairMlpBwd16K(real* __restrict__ dpair, const real* __restrict__ s0, const real* __restrict__ s1,
+                              const real* __restrict__ s2, const real* __restrict__ w1, const real* __restrict__ w2,
+                              const real* __restrict__ w3, real* __restrict__ part1, real* __restrict__ part2,
+                              real* __restrict__ part3, size_t rows) {
+  __shared__ real sW1[16][17], sW2[16][17], sW3[16][17];
+  __shared__ real sRed[8][256];
+  for (int i = threadIdx.x; i < 256; i += 128) {
+    const int wr = i >> 4, wc = i & 15;
+    sW1[wr][wc] = w1[i];
+    sW2[wr][wc] = w2[i];
+    if constexpr (!CHAI) {
+      sW3[wr][wc] = w3[i];
+    }
+  }
+  __syncthreads();
+  const int hw = threadIdx.x >> 4, c = threadIdx.x & 15, base = threadIdx.x & 16;
+  const unsigned hmask = base ? 0xffff0000u : 0x0000ffffu;
+  real dw1[16], dw2[16], dw3[16];
+  for (int k = 0; k < 16; ++k) { dw1[k] = 0; dw2[k] = 0; dw3[k] = 0; }
+  for (size_t r = (size_t)blockIdx.x * 8 + hw; r < rows; r += (size_t)gridDim.x * 8) {
+    const real dy = dpair[r * 16 + c], v1 = s1[r * 16 + c], v0 = s0[r * 16 + c];
+    if constexpr (CHAI) {
+      if (part2) {
+        for (int k = 0; k < 16; ++k) dw2[k] += __shfl_sync(hmask, v1, base | k) * dy;
+      }
+      real dr1 = 0;
+      for (int j = 0; j < 16; ++j) dr1 += __shfl_sync(hmask, dy, base | j) * sW2[c][j];
+      const real dh1 = v1 > (real)0 ? dr1 : (real)0;
+      if (part1) {
+        for (int k = 0; k < 16; ++k) dw1[k] += __shfl_sync(hmask, v0, base | k) * dh1;
+      }
+      real dp0 = 0;
+      for (int j = 0; j < 16; ++j) dp0 += __shfl_sync(hmask, dh1, base | j) * sW1[c][j];
+      dpair[r * 16 + c] = dy + dp0;
+    } else {
+      const real v2 = s2[r * 16 + c];
+      if (part3) {
+        for (int k = 0; k < 16; ++k) dw3[k] += __shfl_sync(hmask, v2, base | k) * dy;
+      }
+      real dr2 = 0;
+      for (int j = 0; j < 16; ++j) dr2 += __shfl_sync(hmask, dy, base | j) * sW3[c][j];
+      const real dh2 = v2 > (real)0 ? dr2 : (real)0;
+      if (part2) {
+        for (int k = 0; k < 16; ++k) dw2[k] += __shfl_sync(hmask, v1, base | k) * dh2;
+      }
+      real dr1 = 0;
+      for (int j = 0; j < 16; ++j) dr1 += __shfl_sync(hmask, dh2, base | j) * sW2[c][j];
+      const real dh1 = v1 > (real)0 ? dr1 : (real)0;
+      if (part1) {
+        for (int k = 0; k < 16; ++k) dw1[k] += __shfl_sync(hmask, v0, base | k) * dh1;
+      }
+      real dr0 = 0;
+      for (int j = 0; j < 16; ++j) dr0 += __shfl_sync(hmask, dh1, base | j) * sW1[c][j];
+      dpair[r * 16 + c] = dy + (v0 > (real)0 ? dr0 : (real)0);
+    }
+  }
+  auto flush = [&](const real (&dw)[16], real* part) {
+    if (!part) return;
+    for (int k = 0; k < 16; ++k) sRed[hw][k * 16 + c] = dw[k];
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += 128) {
+      real sum = 0;
+      for (int w = 0; w < 8; ++w) sum += sRed[w][i];
+      part[(size_t)blockIdx.x * 256 + i] = sum;
+    }
+    __syncthreads();
+  };
+  flush(dw1, part1);
+  flush(dw2, part2);
+  if constexpr (!CHAI) {
+    flush(dw3, part3);
+  }
+}
+struct PairFeatGrads {
+  real *w0, *w1, *w2, *dtp;
+  unsigned long long *f0, *f1, *f2, *fTp;
+};
+// Q == 32, K == 128, Cp == 16 tiled backward (grid (subsets, 4), 128 threads = 8 half-warps):
+// writes dcol directly (0 atomics), writes 4 deterministic drow partials (0 atomics), block-reduces weights, coalesces dtp
+template <bool CHAI>
+__global__ void pairFeatBwd16K(const real* __restrict__ d, const real* __restrict__ qPos, const real* __restrict__ kPos,
+                               const real* __restrict__ qUid, const real* __restrict__ kUid, const real* __restrict__ kMask,
+                               real* __restrict__ drowPart, real* __restrict__ dcol, PairFeatGrads gr,
+                               const int* __restrict__ tqI, const real* __restrict__ tqM, const int* __restrict__ tkI,
+                               const real* __restrict__ tkM, int subsets, int tokens, bool maskPadded) {
+  constexpr int NB = CHAI ? 12 : 1, NHW = CHAI ? 8 : 1;
+  __shared__ real sQPos[32][3], sKPos[32][3];
+  __shared__ real sQUid[32], sKUid[32], sKMask[32], sTqM[32], sTkM[32];
+  __shared__ int sTqI[32], sTkI[32];
+  __shared__ real sDcol[8][32][16];
+  __shared__ real sBinW[NHW][NB][16];
+  const int s = blockIdx.x, kb = blockIdx.y, hw = threadIdx.x >> 4, c = threadIdx.x & 15;
+  const size_t qBase = (size_t)s * 32, kBase = (size_t)s * 128 + (size_t)kb * 32;
+  if (threadIdx.x < 32) {
+    const int i = threadIdx.x;
+    const size_t qi = qBase + i, ki = kBase + i;
+    sQPos[i][0] = qPos[qi * 3]; sQPos[i][1] = qPos[qi * 3 + 1]; sQPos[i][2] = qPos[qi * 3 + 2];
+    sKPos[i][0] = kPos[ki * 3]; sKPos[i][1] = kPos[ki * 3 + 1]; sKPos[i][2] = kPos[ki * 3 + 2];
+    sQUid[i] = qUid[qi]; sKUid[i] = kUid[ki];
+    sKMask[i] = (!CHAI && kMask) ? kMask[ki] : (real)1;
+    sTqM[i] = gr.dtp ? tqM[qi] : (real)0; sTkM[i] = gr.dtp ? tkM[ki] : (real)0;
+    sTqI[i] = gr.dtp ? tqI[qi] : 0; sTkI[i] = gr.dtp ? tkI[ki] : 0;
+  }
+  for (int kl = 0; kl < 32; ++kl) sDcol[hw][kl][c] = 0;
+  if constexpr (CHAI) {
+    if (gr.w0) {
+      for (int b0 = 0; b0 < 12; ++b0) sBinW[hw][b0][c] = 0;
+    }
+  }
+  __syncthreads();
+  real acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0, acc4 = 0;
+  for (int p = 0; p < 4; ++p) {
+    const int q = hw + 8 * p;
+    const size_t qi = qBase + q;
+    const real qp0 = sQPos[q][0], qp1 = sQPos[q][1], qp2 = sQPos[q][2], qu = sQUid[q];
+    const bool qHasTp = gr.dtp && sTqM[q] != 0;
+    const int tqi = sTqI[q];
+    real accRow = 0, accTp = 0;
+    bool hasTp = false;
+    int curTk = -1;
+    const real* dq = d + ((qi * 128) + (size_t)kb * 32) * 16 + c;
+    for (int kl = 0; kl < 32; ++kl) {
+      const real g = dq[(size_t)kl * 16];
+      accRow += g;
+      sDcol[hw][kl][c] += g;
+      if constexpr (CHAI) {
+        acc0 += g;
+        if (gr.w0) {
+          const bool valid = qu == sKUid[kl];
+          const real d0 = qp0 - sKPos[kl][0], d1 = qp1 - sKPos[kl][1], d2 = qp2 - sKPos[kl][2];
+          const real sq = d0 * d0 + d1 * d1 + d2 * d2;
+          sBinW[hw][chaiPairBin(sq, valid)][c] += g;
+          acc1 += g / (1 + sq);
+          if (valid) acc2 += g;
+        }
+      } else {
+        const bool valid = qu == sKUid[kl] && (!maskPadded || sKMask[kl] != 0);
+        if (valid) {
+          const real d0 = qp0 - sKPos[kl][0], d1 = qp1 - sKPos[kl][1], d2 = qp2 - sKPos[kl][2];
+          acc0 += g * d0; acc1 += g * d1; acc2 += g * d2;
+          acc3 += g / (1 + d0 * d0 + d1 * d1 + d2 * d2);
+          acc4 += g;
+        }
+      }
+      if (qHasTp && sTkM[kl] != 0) {
+        const int tki = sTkI[kl];
+        if (hasTp && tki == curTk) accTp += g;
+        else {
+          if (hasTp) {
+            const size_t k = ((size_t)tqi * tokens + curTk) * 16 + c;
+            addFx(&gr.dtp[k], gr.fTp ? gr.fTp + k : nullptr, accTp);
+          }
+          hasTp = true; curTk = tki; accTp = g;
+        }
+      }
+    }
+    if (hasTp) {
+      const size_t k = ((size_t)tqi * tokens + curTk) * 16 + c;
+      addFx(&gr.dtp[k], gr.fTp ? gr.fTp + k : nullptr, accTp);
+    }
+    drowPart[((size_t)kb * subsets * 32 + qi) * 16 + c] = accRow;
+  }
+  __syncthreads();
+  for (int kl = hw; kl < 32; kl += 8) {
+    real sum = 0;
+    for (int w = 0; w < 8; ++w) sum += sDcol[w][kl][c];
+    dcol[(kBase + kl) * 16 + c] = sum;
+  }
+  if constexpr (CHAI) {
+    if (gr.w0 || gr.w1) {
+      __syncthreads();
+      sDcol[hw][0][c] = acc0; sDcol[hw][1][c] = acc1; sDcol[hw][2][c] = acc2;
+      __syncthreads();
+      if (hw == 0) {
+        if (gr.w1) {
+          real sb = 0;
+          for (int w = 0; w < 8; ++w) sb += sDcol[w][0][c];
+          addFx(&gr.w1[c], gr.f1 ? gr.f1 + c : nullptr, sb);
+        }
+        if (gr.w0) {
+          for (int b0 = 0; b0 < 12; ++b0) {
+            real s0 = 0;
+            for (int w = 0; w < 8; ++w) s0 += sBinW[w][b0][c];
+            addFx(&gr.w0[(size_t)b0 * 16 + c], gr.f0 ? gr.f0 + (size_t)b0 * 16 + c : nullptr, s0);
+          }
+          real s12 = 0, s13 = 0;
+          for (int w = 0; w < 8; ++w) { s12 += sDcol[w][1][c]; s13 += sDcol[w][2][c]; }
+          addFx(&gr.w0[(size_t)12 * 16 + c], gr.f0 ? gr.f0 + (size_t)12 * 16 + c : nullptr, s12);
+          addFx(&gr.w0[(size_t)13 * 16 + c], gr.f0 ? gr.f0 + (size_t)13 * 16 + c : nullptr, s13);
+        }
+      }
+    }
+  } else {
+    if (gr.w0 || gr.w1 || gr.w2) {
+      __syncthreads();
+      sDcol[hw][0][c] = acc0; sDcol[hw][1][c] = acc1; sDcol[hw][2][c] = acc2;
+      sDcol[hw][3][c] = acc3; sDcol[hw][4][c] = acc4;
+      __syncthreads();
+      if (hw == 0) {
+        real s0 = 0, s1 = 0, s2 = 0, sd = 0, sv = 0;
+        for (int w = 0; w < 8; ++w) {
+          s0 += sDcol[w][0][c]; s1 += sDcol[w][1][c]; s2 += sDcol[w][2][c];
+          sd += sDcol[w][3][c]; sv += sDcol[w][4][c];
+        }
+        if (gr.w0) {
+          addFx(&gr.w0[c], gr.f0 ? gr.f0 + c : nullptr, s0);
+          addFx(&gr.w0[16 + c], gr.f0 ? gr.f0 + 16 + c : nullptr, s1);
+          addFx(&gr.w0[32 + c], gr.f0 ? gr.f0 + 32 + c : nullptr, s2);
+        }
+        if (gr.w1) addFx(&gr.w1[c], gr.f1 ? gr.f1 + c : nullptr, sd);
+        if (gr.w2) addFx(&gr.w2[c], gr.f2 ? gr.f2 + c : nullptr, sv);
+      }
+    }
+  }
+}
 
 struct EncSave {
   real *cond, *qCond0, *tsn, *tsProj, *qCond, *kCond, *qMask, *kMask, *rq, *rk, *row, *col, *tpn, *tp, *qPos, *kPos, *qUid, *kUid,
@@ -574,6 +1253,7 @@ struct EncSave {
   StackRun run;
   AtomCtx ctx;
   StackPre spre;     // the atom stack's terms every sample shares (its pair logits, its blocks' conditioning)
+  bool mlpFused = false;
   int n;
 };
 struct DecSave { real *proj, *act0, *act, *xm, *xn, *upd, *qc, *kc; LnSave ln, lc; StackRun run; AtomCtx ctx; };
@@ -616,12 +1296,12 @@ inline EncSave encShared(DiffEncoder& e, const AtomBatch& b, const real* trunkSi
       e.wMask.w, e.wElem.w, e.wCharge.w, e.wName.w, e.hasBias ? e.bias.w : nullptr, s.cond, (int)atoms, C, e.rawCharge);
   s.qMask = ARENA.get(Rq); gather(b.t2q, b.refMask, s.qMask, 1);
   s.qCond0 = ARENA.get(Rq * C); gather(b.t2q, s.cond, s.qCond0, C);
-  s.qCond = cloneR(s.qCond0, Rq * C);
   if (trunkSingle) {
     s.tsn = ARENA.get((size_t)n * e.Cst); s.lts = lnForward(e.tsLn, trunkSingle, s.tsn, n);
     s.tsProj = ARENA.get((size_t)n * C); e.tsProj.forward(s.tsn, s.tsProj, n);
-    real* pq = ARENA.get(Rq * C); gather(b.tq, s.tsProj, pq, C); add(s.qCond, pq, Rq * C);
-  }
+    real* pq = ARENA.get(Rq * C); gather(b.tq, s.tsProj, pq, C);
+    s.qCond = ARENA.get(Rq * C); add3(s.qCond, s.qCond0, pq, Rq * C);
+  } else s.qCond = cloneR(s.qCond0, Rq * C);
   if (e.chai) {     // chai: the conditioning LayerNormed, affine-free, before the mask
     s.qPre = s.qCond; s.qCond = ARENA.get(Rq * C);
     LayerNorm plain; plain.C = C;
@@ -645,33 +1325,53 @@ inline EncSave encShared(DiffEncoder& e, const AtomBatch& b, const real* trunkSi
   s.kUid = ARENA.get(Rk);
   if (e.keysUidFromQueries) gather(b.q2k, s.qUid, s.kUid, 1);
   else gatherClampK<<<blocks(Rk), 256, 0, STREAM>>>(b.q2k.idx, b.q2k.mask, b.uid, atoms, s.kUid, (int)Rk);
-  s.pair0 = ARENA.get(rows * Cp);
-  if (e.chai)
-    chaiPairFwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, e.wPairFeat.w, e.pairFeatBias.w,
-        s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, s.pair0, b.subsets, b.Q, b.K, Cp, n);
-  else
-  atomPairFwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask, e.wOff.w, e.wDist.w,
-      e.wValid.w, s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, s.pair0, b.subsets, b.Q, b.K, Cp, n, e.maskPaddedKeys);
-  s.h1 = ARENA.get(rows * Cp); s.h2 = ARENA.get(rows * Cp);
-  if (e.chai) {     // chai's pair MLP: pair = pair0 + W2 relu(W1 pair0)
-    e.mlp1.forward(s.pair0, s.h1, rows);
-    s.pair = cloneR(s.pair0, rows * Cp);
-    Scratch sc;
-    real* r = ARENA.get(rows * Cp); reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h1, rows * Cp);
-    e.mlp2.forward(r, s.pair, rows, 1);
+  const bool fuseMlp = Cp == 16 && !e.mlp1.hasBias && !e.mlp1.trans && !e.mlp2.hasBias && !e.mlp2.trans
+                       && (e.chai || (!e.mlp3.hasBias && !e.mlp3.trans));
+  if (fuseMlp) {
+    s.mlpFused = true;
+    s.pair0 = ARENA.get(rows * 16);
+    s.h1 = ARENA.get(rows * 16);
+    s.h2 = e.chai ? nullptr : ARENA.get(rows * 16);
+    s.pair = ARENA.get(rows * 16);
+    if (rows) {
+      if (e.chai)
+        atomPairMlpFwd16K<true><<<blocks(rows, 16), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, nullptr,
+            e.wPairFeat.w, e.pairFeatBias.w, nullptr, s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, e.mlp1.w.w, e.mlp2.w.w,
+            nullptr, s.pair0, s.h1, nullptr, s.pair, b.subsets, b.Q, b.K, n, false);
+      else
+        atomPairMlpFwd16K<false><<<blocks(rows, 16), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask,
+            e.wOff.w, e.wDist.w, e.wValid.w, s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, e.mlp1.w.w, e.mlp2.w.w,
+            e.mlp3.w.w, s.pair0, s.h1, s.h2, s.pair, b.subsets, b.Q, b.K, n, e.maskPaddedKeys);
+    }
   } else {
-  {
-    Scratch sc;
-    real* r = ARENA.get(rows * Cp);
-    reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.pair0, rows * Cp); e.mlp1.forward(r, s.h1, rows);
-    reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h1, rows * Cp); e.mlp2.forward(r, s.h2, rows);
-  }
-  s.pair = cloneR(s.pair0, rows * Cp);
-  {
-    Scratch sc;
-    real* r = ARENA.get(rows * Cp);
-    reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h2, rows * Cp); e.mlp3.forward(r, s.pair, rows, 1);
-  }
+    s.pair0 = ARENA.get(rows * Cp);
+    if (e.chai)
+      chaiPairFwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, e.wPairFeat.w, e.pairFeatBias.w,
+          s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, s.pair0, b.subsets, b.Q, b.K, Cp, n);
+    else
+      atomPairFwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(s.row, s.col, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask, e.wOff.w, e.wDist.w,
+          e.wValid.w, s.tp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, s.pair0, b.subsets, b.Q, b.K, Cp, n, e.maskPaddedKeys);
+    s.h1 = ARENA.get(rows * Cp); s.h2 = e.chai ? nullptr : ARENA.get(rows * Cp);
+    if (e.chai) {     // chai's pair MLP: pair = pair0 + W2 relu(W1 pair0)
+      e.mlp1.forward(s.pair0, s.h1, rows);
+      s.pair = cloneR(s.pair0, rows * Cp);
+      Scratch sc;
+      real* r = ARENA.get(rows * Cp); reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h1, rows * Cp);
+      e.mlp2.forward(r, s.pair, rows, 1);
+    } else {
+      {
+        Scratch sc;
+        real* r = ARENA.get(rows * Cp);
+        reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.pair0, rows * Cp); e.mlp1.forward(r, s.h1, rows);
+        reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h1, rows * Cp); e.mlp2.forward(r, s.h2, rows);
+      }
+      s.pair = cloneR(s.pair0, rows * Cp);
+      {
+        Scratch sc;
+        real* r = ARENA.get(rows * Cp);
+        reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h2, rows * Cp); e.mlp3.forward(r, s.pair, rows, 1);
+      }
+    }
   }
   s.mb = ARENA.get(rows);
   atomMaskBiasK<<<blocks(rows), 256, 0, STREAM>>>(s.qMask, s.kMask, s.mb, b.subsets, b.Q, b.K, e.stack.blocks[0].keyMasked);
@@ -686,18 +1386,17 @@ inline EncSave encSample(DiffEncoder& e, const AtomBatch& b, EncSave s, const re
   // the queries: the start (cond, or its masked pre-trunk copy - chai's always), plus the positions' projection, masked
   const bool preStart = e.preTrunkQuery && (s.tsn || e.chai);   // (s.tsn: a trunk single was given)
   const int S = s.ctx.samples();   // (samples stacked: the conditioning one sample's, tiled)
-  s.act0 = ARENA.get(Rq * C); tileK<<<blocks(Rq * C), 256, 0, STREAM>>>(s.act0, preStart ? s.qCond0 : s.qCond, Rq / S * C, Rq * C);
-  if (preStart) rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(s.act0, s.qMask, Rq, C);
+  s.act0 = ARENA.get(Rq * C);
+  real* pp = nullptr;
   if (positions) {
     s.pos = ARENA.get(Rq * 3); gather(b.t2q, positions, s.pos, 3);
-    real* pp = ARENA.get(Rq * C); e.posProj.forward(s.pos, pp, Rq);
+    pp = ARENA.get(Rq * C); e.posProj.forward(s.pos, pp, Rq);
     if (e.hasChiral) {
       if (!b.chCentres) { fprintf(stderr, "denoiser: rf3's chirality term and no chirality centres in the batch\n"); exit(1); }
       real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.forward(cg, pp, Rq, 1);
     }
-    rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(pp, s.qMask, Rq, C);
-    add(s.act0, pp, Rq * C);
   }
+  initQueryAct0K<<<blocks(Rq * C), 256, 0, STREAM>>>(s.act0, preStart ? s.qCond0 : s.qCond, pp, s.qMask, Rq / S * C, Rq, C, preStart);
   s.skip = ARENA.get(Rq * C);
   stackForward(e.stack, s.ctx, s.pair, s.act0, s.skip, s.run, &s.spre);
   rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(s.skip, s.qMask, Rq, C);
@@ -733,25 +1432,24 @@ inline void encSampleBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
                                                                        n, b.dense, e.perToken, fs.fx());
     fs.finish();
   }
-  real* dskip = cloneR(dskipIn, Rq * C);
-  e.aggr.backward(s.skip, dproj, dskip, Rq, true);
+  real* dskip = dskipIn ? dskipIn : ARENA.get(Rq * C);
+  e.aggr.backward(s.skip, dproj, dskip, Rq, dskipIn != nullptr);
   rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dskip, s.qMask, Rq, C);
   real* dact0 = ARENA.get(Rq * C);
   if (dqCondIn) add(g.dqCond, dqCondIn, Rq * C);    // (null where samples are stacked: the decoder's then in g.sg)
   if (dpairIn) add(g.dpair, dpairIn, rows * Cp);
   stackBackward(e.stack, s.ctx, s.pair, s.run, dskip, dact0, g.dqCond, g.dkCond, g.dpair, &s.spre, &g.sg);
+  const int S = s.ctx.samples();   // (samples stacked: their gradients into the shared conditioning summed)
+  const bool preStart = e.preTrunkQuery && (trunkSingle || e.chai);
+  if (!preStart) addRep(g.dqCond, dact0, Rq / S * C, S);
+  if (positions || preStart) rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dact0, s.qMask, Rq, C);
   if (positions) {
-    real* dpp = cloneR(dact0, Rq * C);
-    rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dpp, s.qMask, Rq, C);
     real* dpos = ARENA.get(Rq * 3);
-    e.posProj.backward(s.pos, dpp, dpos, Rq);
-    if (e.hasChiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.backward(cg, dpp, nullptr, Rq); }
+    e.posProj.backward(s.pos, dact0, dpos, Rq);
+    if (e.hasChiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.backward(cg, dact0, nullptr, Rq); }
     if (dpositions) scatter(b.t2q, dpos, dpositions, 3, (size_t)b.tokens * b.dense);
   }
-  const int S = s.ctx.samples();   // (samples stacked: their gradients into the shared conditioning summed)
-  if (e.preTrunkQuery && (trunkSingle || e.chai)) {
-    real* t = cloneR(dact0, Rq * C); rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(t, s.qMask, Rq, C); addRep(g.dqCond0, t, Rq / S * C, S);
-  } else addRep(g.dqCond, dact0, Rq / S * C, S);
+  if (preStart) addRep(g.dqCond0, dact0, Rq / S * C, S);
 }
 // ...and the shared part's, once: g -> dtrunkSingle, dcondPair (added; may be null) and the encoder's parameters
 inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave& s, const real* trunkSingle, EncGrads& g,
@@ -762,7 +1460,25 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
   real *dqCond = g.dqCond, *dqCond0 = g.dqCond0, *dkCond = g.dkCond, *dpair = g.dpair;
   stackPreBackward(e.stack, s.ctx, s.pair, s.spre, g.sg, dqCond, dkCond, dpair);   // (the samples' summed: once)
   // the pair: MLP residual, then its features
-  if (e.chai) {
+  if (s.mlpFused) {
+    if (rows) {
+      Scratch partials;
+      const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 512);
+      real* p1 = e.mlp1.w.g ? ARENA.get((size_t)gr * 256) : nullptr;
+      real* p2 = e.mlp2.w.g ? ARENA.get((size_t)gr * 256) : nullptr;
+      real* p3 = (!e.chai && e.mlp3.w.g) ? ARENA.get((size_t)gr * 256) : nullptr;
+      if (e.chai)
+        pairMlpBwd16K<true><<<gr, 128, 0, STREAM>>>(dpair, s.pair0, s.h1, nullptr, e.mlp1.w.w, e.mlp2.w.w, nullptr,
+                                                    p1, p2, nullptr, rows);
+      else
+        pairMlpBwd16K<false><<<gr, 128, 0, STREAM>>>(dpair, s.pair0, s.h1, s.h2, e.mlp1.w.w, e.mlp2.w.w, e.mlp3.w.w,
+                                                     p1, p2, p3, rows);
+      if (p1) sumPartialsK<<<1, 256, 0, STREAM>>>(e.mlp1.w.g, p1, (int)gr, 256, 1, 1);
+      if (p2) sumPartialsK<<<1, 256, 0, STREAM>>>(e.mlp2.w.g, p2, (int)gr, 256, 1, 1);
+      if (p3) sumPartialsK<<<1, 256, 0, STREAM>>>(e.mlp3.w.g, p3, (int)gr, 256, 1, 1);
+    }
+  } else if (e.chai) {
+    Scratch mlp;
     real *r = ARENA.get(rows * Cp), *dr = ARENA.get(rows * Cp), *dh = ARENA.get(rows * Cp);
     reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h1, rows * Cp);
     e.mlp2.backward(r, dpair, dr, rows);
@@ -770,6 +1486,7 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     e.mlp1.backward(s.pair0, dr, dh, rows);
     add(dpair, dh, rows * Cp);
   } else {
+    Scratch mlp;
     real *r = ARENA.get(rows * Cp), *dr = ARENA.get(rows * Cp), *dh = ARENA.get(rows * Cp);
     reluK<<<blocks(rows * Cp), 256, 0, STREAM>>>(r, s.h2, rows * Cp);
     e.mlp3.backward(r, dpair, dr, rows);
@@ -782,8 +1499,30 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     reluBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dr, s.pair0, rows * Cp);
     add(dpair, dr, rows * Cp);                       // d pair0 = d pair (the residual) + the MLP's
   }
-  real *drow = ARENA.zeros(Rq * Cp), *dcol = ARENA.zeros(Rk * Cp), *dtp = s.tp ? ARENA.zeros((size_t)n * n * Cp) : nullptr;
-  {
+  real *drow = nullptr, *dcol = nullptr, *dtp = s.tp ? ARENA.zeros((size_t)n * n * Cp) : nullptr;
+  if (Cp == 16 && b.Q == 32 && b.K == 128 && b.subsets > 0) {
+    drow = ARENA.get(Rq * 16); dcol = ARENA.get(Rk * 16);
+    Scratch tmp;
+    real* drowPart = ARENA.get(4 * Rq * 16);
+    const FixedSum ft(dtp, (size_t)n * n * 16);
+    if (e.chai) {
+      const FixedSum f0(e.wPairFeat.g, e.wPairFeat.n), f1(e.pairFeatBias.g, e.pairFeatBias.n);
+      PairFeatGrads gr{e.wPairFeat.g, e.pairFeatBias.g, nullptr, dtp, f0.fx(), f1.fx(), nullptr, ft.fx()};
+      pairFeatBwd16K<true><<<dim3((unsigned)b.subsets, 4), 128, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, nullptr,
+          drowPart, dcol, gr, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, n, false);
+      f0.finish(); f1.finish();
+    } else {
+      const FixedSum f0(e.wOff.g, e.wOff.n), f1(e.wDist.g, e.wDist.n), f2(e.wValid.g, e.wValid.n);
+      PairFeatGrads gr{e.wOff.g, e.wDist.g, e.wValid.g, dtp, f0.fx(), f1.fx(), f2.fx(), ft.fx()};
+      pairFeatBwd16K<false><<<dim3((unsigned)b.subsets, 4), 128, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask,
+          drowPart, dcol, gr, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, n, e.maskPaddedKeys);
+      f0.finish(); f1.finish(); f2.finish();
+    }
+    ft.finish();
+    sumPartialsK<<<blocks(Rq * 16), 256, 0, STREAM>>>(drow, drowPart, 4, Rq * 16, 1, 0);
+  } else {
+    drow = ARENA.zeros(Rq * Cp); dcol = ARENA.zeros(Rk * Cp);
+    Scratch tmp;
     const FixedSum fr(drow, Rq * Cp), fc(dcol, Rk * Cp), ft(dtp, (size_t)n * n * Cp);
     FxScope fxs(e.chai ? std::initializer_list<std::pair<real*, size_t>>{{e.wPairFeat.g, e.wPairFeat.n}, {e.pairFeatBias.g, e.pairFeatBias.n}}
                        : std::initializer_list<std::pair<real*, size_t>>{{e.wOff.g, e.wOff.n}, {e.wDist.g, e.wDist.n}, {e.wValid.g, e.wValid.n}});
@@ -797,10 +1536,11 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     fxs.finish(); fr.finish(); fc.finish(); ft.finish();
   }
   if (s.tp) {
+    Scratch tp;
     const size_t nn = (size_t)n * n;
     real* dtpn = ARENA.get(nn * e.Cz); e.tpProj.backward(s.tpn, dtp, dtpn, nn);
     if (dcondPair) lnBackward(e.tpLn, s.ltp, dtpn, dcondPair, nn, true);
-    else { real* t = ARENA.get(nn * e.Cz); lnBackward(e.tpLn, s.ltp, dtpn, t, nn, false); }
+    else lnBackward(e.tpLn, s.ltp, dtpn, dtpn, nn, false);
   }
   real* drq = ARENA.get(Rq * C); e.row.backward(s.rq, drow, drq, Rq);
   reluBwdK<<<blocks(Rq * C), 256, 0, STREAM>>>(drq, s.qCond, Rq * C); add(dqCond, drq, Rq * C);
@@ -819,11 +1559,25 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     real* dts = ARENA.zeros((size_t)n * C); scatter(b.tq, dqCond, dts, C, n);
     real* dtsn = ARENA.get((size_t)n * e.Cst); e.tsProj.backward(s.tsn, dts, dtsn, n);
     if (dtrunkSingle) lnBackward(e.tsLn, s.lts, dtsn, dtrunkSingle, n, true);
-    else { real* t = ARENA.get((size_t)n * e.Cst); lnBackward(e.tsLn, s.lts, dtsn, t, n, false); }
+    else lnBackward(e.tsLn, s.lts, dtsn, dtsn, n, false);
   }
-  real* dcond = ARENA.zeros(atoms * C); scatter(b.t2q, dqCond0, dcond, C, atoms);
-  { FxScope fxs({{e.wPos.g, e.wPos.n}, {e.wMask.g, e.wMask.n}, {e.wElem.g, e.wElem.n}, {e.wCharge.g, e.wCharge.n}, {e.wName.g, e.wName.n}, {e.hasBias ? e.bias.g : nullptr, e.bias.n}}); perAtomBwdK<<<blocks(atoms * C), 256, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars, dcond, e.wPos.g,
-      e.wMask.g, e.wElem.g, e.wCharge.g, e.wName.g, e.hasBias ? e.bias.g : nullptr, (int)atoms, C, e.rawCharge); }
+  real* dbias = e.hasBias ? e.bias.g : nullptr;
+  if (atoms && (e.wPos.g || e.wMask.g || e.wElem.g || e.wCharge.g || e.wName.g || dbias)) {
+    real* dcond = ARENA.zeros(atoms * C); scatter(b.t2q, dqCond0, dcond, C, atoms);
+    const FixedSum fp(e.wPos.g, e.wPos.n), fm(e.wMask.g, e.wMask.n), fe(e.wElem.g, e.wElem.n),
+                   fc(e.wCharge.g, e.wCharge.n), fn(e.wName.g, e.wName.n), fb(dbias, e.bias.n);
+    PerAtomGrads gr{e.wPos.g, e.wMask.g, e.wElem.g, e.wCharge.g, e.wName.g, dbias,
+                    fp.fx(), fm.fx(), fe.fx(), fc.fx(), fn.fx(), fb.fx()};
+    const unsigned slabs = (unsigned)std::min<size_t>(blocks(atoms, 64), 128);
+    const dim3 gAt(blocks(C, 8), slabs), bAt(8, 16);
+    if (DETERMINISTIC)
+      perAtomBwdSlabK<true><<<gAt, bAt, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars,
+          dcond, gr, (int)atoms, C, e.rawCharge);
+    else
+      perAtomBwdSlabK<false><<<gAt, bAt, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars,
+          dcond, gr, (int)atoms, C, e.rawCharge);
+    fp.finish(); fm.finish(); fe.finish(); fc.finish(); fn.finish(); fb.finish();
+  }
 }
 // dtokenAct, dskip (from the decoder), dpair (from the decoder's pair logits), dqCondDec (the decoder's conditioning)
 //   -> dtrunkSingle, dcondPair, dpositions (added; may be null)
@@ -924,7 +1678,8 @@ inline void denoisePost(Denoiser& m, const AtomBatch& b, DenoiseSave& s, const r
   }
   s.ds.act = ARENA.get(Rq * C);
   stackForward(m.decStack, s.ds.ctx, s.es.pair, s.ds.act0, s.ds.act, s.ds.run, dec ? &dec->pre : nullptr);
-  s.ds.xm = cloneR(s.ds.act, Rq * C); rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(s.ds.xm, s.es.qMask, Rq, C);
+  rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(s.ds.act, s.es.qMask, Rq, C);
+  s.ds.xm = s.ds.act;
   s.ds.xn = ARENA.get(Rq * C); s.ds.ln = lnForward(m.decLn, s.ds.xm, s.ds.xn, Rq);
   s.ds.upd = ARENA.get(Rq * 3); m.decUpdate.forward(s.ds.xn, s.ds.upd, Rq);
   s.updAtoms = ARENA.get(atoms * 3); gather(b.q2t, s.ds.upd, s.updAtoms, 3);
@@ -976,17 +1731,12 @@ inline void denoiseStepForward(Denoiser& m, const AtomBatch& b, const CondSave& 
 struct DenoiseGrads { real *dtrOut, *dskip, *dpairDec, *dqCondDec; };
 // (dec, dsg: the decoder's shared part, and its gradients added into dsg - g.dqCondDec and g.dpairDec then null)
 inline DenoiseGrads denoiseBackPost(Denoiser& m, const AtomBatch& b, const DenoiseSave& s, const real* dout, real* dx,
-                                    const DecPre* dec = nullptr, StackGrads* dsg = nullptr) {
+                                    const DecPre* dec = nullptr, StackGrads* dsg = nullptr, real* dtrOutBuf = nullptr) {
   const int n = s.n, C = m.enc.C, P = m.enc.perToken, Cp = m.enc.Cp;
   const size_t atoms = (size_t)n * b.dense, Rq = (size_t)b.subsets * b.Q, Rk = (size_t)b.subsets * b.K, rows = Rq * b.K;
   // out = (sk x + ou upd) mask
   real* dupdA = ARENA.get(atoms * 3);
-  scaleMaskK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dout, b.atomMask, dupdA, atoms, s.ou, s.scal ? s.scal + 3 : nullptr, s.perS);
-  if (dx) {
-    real* t = ARENA.get(atoms * 3);
-    scaleMaskK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dout, b.atomMask, t, atoms, s.sk, s.scal ? s.scal + 2 : nullptr, s.perS);
-    add(dx, t, atoms * 3);
-  }
+  edmBwdK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dout, b.atomMask, dupdA, dx, atoms, s.sk, s.ou, s.scal, s.perS);
   real* dupd = ARENA.zeros(Rq * 3); scatter(b.q2t, dupdA, dupd, 3, Rq);
   real* dxn = ARENA.get(Rq * C); m.decUpdate.backward(s.ds.xn, dupd, dxn, Rq);
   real* dact = ARENA.get(Rq * C); lnBackward(m.decLn, s.ds.ln, dxn, dact, Rq, false);
@@ -1001,14 +1751,16 @@ inline DenoiseGrads denoiseBackPost(Denoiser& m, const AtomBatch& b, const Denoi
     scatter(b.q2k, dkCondDec, g.dqCondDec, C, Rq);
     if (m.decChai) { real* t = ARENA.get(Rq * C); lnBackward(m.decCondLn, s.ds.lc, g.dqCondDec, t, Rq, false); g.dqCondDec = t; }
   }
-  real* ddproj = ARENA.zeros((size_t)n * C); g.dskip = ARENA.zeros(Rq * C);
-  {
+  real* ddproj = ARENA.zeros((size_t)n * C); g.dskip = ARENA.get(Rq * C);
+  if (Rq) {
     const FixedSum fs(ddproj, (size_t)n * C);
-    broadcastBwdK<<<blocks(Rq * C), 256, 0, STREAM>>>(dact0, b.t2q.idx, b.t2q.mask, s.es.qMask, ddproj, g.dskip, Rq, C, b.dense, fs.fx());
+    broadcastBwdCoalescedK<<<dim3(blocks(Rq, 32), blocks(C, 32)), dim3(32, 4), 0, STREAM>>>(dact0, b.t2q.idx, b.t2q.mask,
+        s.es.qMask, ddproj, g.dskip, Rq, C, b.dense, fs.fx());
     fs.finish();
   }
   real* dactn = ARENA.get((size_t)n * P); m.decBroadcast.backward(s.actn, ddproj, dactn, n);
-  g.dtrOut = ARENA.get((size_t)n * P); lnBackward(m.outLn, s.lout, dactn, g.dtrOut, n, false);
+  g.dtrOut = dtrOutBuf ? dtrOutBuf : ARENA.get((size_t)n * P);
+  lnBackward(m.outLn, s.lout, dactn, g.dtrOut, n, false);
   return g;
 }
 // dtok, the transformer input's gradient; dsF [n, Cs] the conditioning single's (added to); dpc the pair conditioning's
@@ -1016,19 +1768,14 @@ inline DenoiseGrads denoiseBackPost(Denoiser& m, const AtomBatch& b, const Denoi
 // untouched by this sample)
 inline void denoiseBackPre(Denoiser& m, const AtomBatch& b, const DenoiseSave& s, const DenoiseGrads& g, const real* trunkSingle,
                            const real* dtok, real* dsF, real* dpc, real* dtrunkSingle, real* dx, EncGrads* shared = nullptr) {
-  const int n = s.n, Cs = m.cond.Cs, P = m.enc.perToken;
+  const int n = s.n, Cs = m.cond.Cs;
   const size_t atoms = (size_t)n * b.dense;
   // the encoder (its tokenAct = aggregated + snProj)
-  real* dsnP = cloneR(dtok, (size_t)n * P);
   real* dscaled = dx ? ARENA.zeros(atoms * 3) : nullptr;
   if (shared) encSampleBackward(m.enc, b, s.es, trunkSingle, s.scaled, dtok, g.dskip, g.dpairDec, g.dqCondDec, dscaled, *shared);
   else encBackward(m.enc, b, s.es, trunkSingle, s.scaled, dtok, g.dskip, g.dpairDec, g.dqCondDec, dtrunkSingle, dpc, dscaled);
-  if (dx) {                                          // scaled = x mask in
-    real* t = ARENA.get(atoms * 3);
-    scaleMaskK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dscaled, b.atomMask, t, atoms, s.in, s.scal ? s.scal + 1 : nullptr, s.perS);
-    add(dx, t, atoms * 3);
-  }
-  real* dsn = ARENA.get((size_t)n * Cs); m.snProj.backward(s.sn, dsnP, dsn, n);
+  if (dx) scaleMaskAddK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dscaled, b.atomMask, dx, atoms, s.in, s.scal ? s.scal + 1 : nullptr, s.perS);
+  real* dsn = ARENA.get((size_t)n * Cs); m.snProj.backward(s.sn, dtok, dsn, n);
   if (m.hasSnLn) lnBackward(m.snLn, s.lsn, dsn, dsF, n, true); else add(dsF, dsn, (size_t)n * Cs);
 }
 // dout [atoms, 3] -> every parameter; dtrunkSingle, dtrunkPair, dtargetFeat, dx (added; any may be null)
@@ -1054,6 +1801,57 @@ inline void denoiseBackward(Denoiser& m, const AtomBatch& b, const DenoiseSave& 
 // (offset to its sample), the encoder's and decoder's shared parts as views whose stacks read one sample's terms
 struct Quads { real v[64]; };
 __global__ void putQuadsK(Quads q, int n, real* out) { if ((int)threadIdx.x < n) out[threadIdx.x] = q.v[threadIdx.x]; }
+struct ConstPtr16 { const real* p[16]; };
+struct MutPtr16 { real* p[16]; };
+__global__ void packPtrs16K(ConstPtr16 src, real* __restrict__ dst, size_t per, int cnt) {
+  __shared__ const real* sp[16];
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) sp[i] = src.p[i];
+  }
+  __syncthreads();
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)cnt * per) return;
+  dst[t] = sp[t / per][t % per];
+}
+__global__ void unpackPtrs16K(const real* __restrict__ src, MutPtr16 dst, size_t per, int cnt, bool accumulate) {
+  __shared__ real* sp[16];
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) sp[i] = dst.p[i];
+  }
+  __syncthreads();
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)cnt * per) return;
+  size_t k = t / per, u = t % per;
+  if (accumulate) sp[k][u] += src[t];
+  else sp[k][u] = src[t];
+}
+inline void packBatchPtrs(const std::vector<const real*>& src, real* dst, size_t per) {
+  if (!per) return;
+  const int S = (int)src.size();
+  for (int k0 = 0; k0 < S; k0 += 16) {
+    ConstPtr16 p{}; const int cnt = std::min(16, S - k0);
+    for (int k = 0; k < cnt; ++k) p.p[k] = src[k0 + k];
+    packPtrs16K<<<blocks((size_t)cnt * per), 256, 0, STREAM>>>(p, dst + (size_t)k0 * per, per, cnt);
+  }
+}
+inline void unpackBatchPtrs(const real* src, const std::vector<real*>& dst, size_t per, bool accumulate) {
+  if (!per) return;
+  const int S = (int)dst.size();
+  for (int k0 = 0; k0 < S; k0 += 16) {
+    MutPtr16 p{}; const int cnt = std::min(16, S - k0);
+    bool distinct = true;
+    for (int k = 0; k < cnt; ++k) {
+      p.p[k] = dst[k0 + k];
+      for (int j = 0; j < k; ++j) if (p.p[j] == p.p[k]) distinct = false;
+    }
+    if (!accumulate || distinct)
+      unpackPtrs16K<<<blocks((size_t)cnt * per), 256, 0, STREAM>>>(src + (size_t)k0 * per, p, per, cnt, accumulate);
+    else
+      for (int k = 0; k < cnt; ++k) add(p.p[k], src + (size_t)(k0 + k) * per, per);
+  }
+}
 struct AtomsStacked { AtomBatch b; EncSave enc; DecPre dec; real* seqMask = nullptr; };
 inline Gather repGather(const Gather& g, int S, int off) {
   const size_t n = (size_t)g.count * S;
@@ -1138,8 +1936,7 @@ inline DenoiseBatch denoiseBatchForward(Denoiser& m, const AtomBatch& b, const r
   B.cs = condSingleBatch(m.cond, B.pair, B.scal, S);
   r_.reset(); r_.emplace("dn.pre");
   B.xS = ARENA.get((size_t)S * atoms * 3);
-  for (int k = 0; k < S; ++k)
-    GK(cudaMemcpyAsync(B.xS + (size_t)k * atoms * 3, xs[k], atoms * 3 * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  packBatchPtrs(xs, B.xS, atoms * 3);
   B.tokS = ARENA.get((size_t)S * n * P); B.trOutS = ARENA.get((size_t)S * n * P);
   const int ng = (S + G - 1) / G;
   B.per.resize(ng);
@@ -1163,8 +1960,7 @@ inline DenoiseBatch denoiseBatchForward(Denoiser& m, const AtomBatch& b, const r
     const int k0 = g * G;
     denoisePost(m, B.at(g).b, B.per[g], B.xS + (size_t)k0 * atoms * 3, B.trOutS + (size_t)k0 * n * P, outS + (size_t)k0 * atoms * 3, &B.at(g).dec);
   }
-  for (int k = 0; k < S; ++k)
-    GK(cudaMemcpyAsync(outs[k], outS + (size_t)k * atoms * 3, atoms * 3 * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  unpackBatchPtrs(outS, outs, atoms * 3, false);
   return B;
 }
 // douts[k] -> every parameter; dtrunkSingle, dtrunkPair, dtargetFeat and dxs[k] (added; any may be null, dxs empty)
@@ -1177,15 +1973,15 @@ inline void denoiseBatchBackward(Denoiser& m, const AtomBatch& b, const DenoiseB
   EncGrads eg = encGrads(m.enc, b);
   StackGrads dsg = stackGrads(m.decStack, atomShape(b));
   real* doutS = ARENA.get((size_t)S * atoms * 3);
-  for (int k = 0; k < S; ++k)
-    GK(cudaMemcpyAsync(doutS + (size_t)k * atoms * 3, douts[k], atoms * 3 * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  packBatchPtrs(douts, doutS, atoms * 3);
   real* dxS = dxs.empty() ? nullptr : ARENA.zeros((size_t)S * atoms * 3);
   std::vector<DenoiseGrads> g(ng);
   real* dtrOutS = ARENA.get((size_t)S * n * P);
   for (int j = 0; j < ng; ++j) {
     const size_t k0 = (size_t)j * G;
-    { Range rb_("dnb.post"); g[j] = denoiseBackPost(m, B.at(j).b, B.per[j], doutS + k0 * atoms * 3, dxS ? dxS + k0 * atoms * 3 : nullptr, &B.at(j).dec, &dsg); }
-    GK(cudaMemcpyAsync(dtrOutS + k0 * n * P, g[j].dtrOut, (size_t)B.per[j].n * P * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    Range rb_("dnb.post");
+    g[j] = denoiseBackPost(m, B.at(j).b, B.per[j], doutS + k0 * atoms * 3, dxS ? dxS + k0 * atoms * 3 : nullptr,
+                           &B.at(j).dec, &dsg, dtrOutS + k0 * n * P);
   }
   real *dtokS = ARENA.get((size_t)S * n * P), *dsFS = ARENA.zeros((size_t)S * n * Cs), *dpc = ARENA.zeros(nn * m.cond.Cz);
   { Range rt_("dnb.transformer"); transformerBackward(m.tr, m.run, B.cs.sFinal, B.maskS, B.pair.pairOut, dtrOutS, dtokS, dsFS, dpc); }
@@ -1198,7 +1994,7 @@ inline void denoiseBatchBackward(Denoiser& m, const AtomBatch& b, const DenoiseB
   { Range rc_("dnb.condSingle"); condSingleBatchBackward(m.cond, B.cs, B.scal, S, dsFS, condFromTrunk ? dtrunkSingle : nullptr, dtargetFeat); }
   { Range re_("dnb.encShared"); decSharedBackward(m, b, B.enc, B.dec, dsg, eg); encSharedBackward(m.enc, b, B.enc, trunkSingle, eg, dtrunkSingle, dpc); }
   { Range rc_("dnb.cond"); condBackward(m.cond, B.pair, dpc, nullptr, nullptr, condFromTrunk ? dtrunkPair : nullptr, nullptr); }   // (the one pair half)
-  if (dxS) for (int k = 0; k < S; ++k) add(dxs[k], dxS + (size_t)k * atoms * 3, atoms * 3);
+  if (dxS) unpackBatchPtrs(dxS, dxs, atoms * 3, true);
 }
 
 
