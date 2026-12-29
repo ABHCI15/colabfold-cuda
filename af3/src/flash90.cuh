@@ -127,7 +127,7 @@ static inline int pvHaccVScaleK(int n = 0) {
 // Hopper, --fp8 --approx, 2049..4096. Try the full grid independently
 // of the KV format. V8T uses V/16, so its headroom needs its own check.
 #ifndef LF_FL8_LONG_CHAIN
-#define LF_FL8_LONG_CHAIN 0   // 1 chain only, 2 also pack K8/V16, 3 prefer packed K8/V8T
+#define LF_FL8_LONG_CHAIN 3   // 1 chain only, 2 also pack K8/V16, 3 prefer packed K8/V8T
 #endif
 static inline bool longChain8(int n) {
   return LF_FL8_LONG_CHAIN > 0 && n > 2048 && n <= 4096 && pv8ApproxOn() &&
