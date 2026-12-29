@@ -191,8 +191,7 @@ static int foldMain(int argc, char** argv) {
   // attention's input and the fold's pLDDT fell 95.25 -> 84.69 with its coordinates nearly unmoved)
   SHARED_NESTED = { { "tmpl.", "tri." }, { "tmpl.", "grid." }, { "tmpl.", "tr." }, { "tmpl.", "p16." }, { "emb.", "p16." },
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
-  // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
-  // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
+  // The dialect sets the per-pass limit (Boltz-2 permits 16,384 rows). The input can ask for fewer.
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
@@ -1082,7 +1081,13 @@ static int foldMain(int argc, char** argv) {
     int templates = 0;
     if (M.has("template.passes"))
       for (int t = 0; t < (int)M.meta("template.passes"); ++t) templates += M.meta("template." + std::to_string(t) + ".repeat") != 0.;
-    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)), templates > 0, pc);
+    size_t msaRows = (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0));
+#if LF_SHORT_PAIR_BOLTZ_POOL
+    // makeTrunk caps each pass at the available rows. Keep foldFits' 1,024-row allowance for shallow pools.
+    if (qualifies && m == "boltz2" && msaRows > 1024 && M.has("batch.sequences") && !M.flag("trunk.dialect.msaNativeSample"))
+      msaRows = (size_t)std::min<double>(msaRows, std::max<double>(1024, M.meta("batch.sequences")));
+#endif
+    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, msaRows, templates > 0, pc);
     if (qualifies && SHORT_PAIR_TIMES != 18) SHORT_PAIR_KEEP = (size_t)1 << 30;
     SHORT_PAIR_OWN = 0;        // (pairStays16 may have asked by the old multiple, before the keep was set)
   }

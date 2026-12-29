@@ -1966,6 +1966,9 @@ inline LF_TLS double SHORT_PAIR_TIMES = 0;
 #ifndef LF_SHORT_PAIR_FAST
 #define LF_SHORT_PAIR_FAST 8
 #endif
+#ifndef LF_SHORT_PAIR_BOLTZ_POOL
+#define LF_SHORT_PAIR_BOLTZ_POOL 0   // price only the alignment rows a Boltz-2 pass can read, with a 1,024-row floor
+#endif
 inline LF_TLS size_t SHORT_PAIR_KEEP = 0;
 // (a buffer the caller has still to allocate, held back while it asks: AF2's extra alignment - af2.cu)
 inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
