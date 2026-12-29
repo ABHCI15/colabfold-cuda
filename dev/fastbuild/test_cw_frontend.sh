@@ -1,0 +1,40 @@
+#!/bin/bash
+# Pure-CPU unit tests for dev/fastbuild/cw_frontend.sh (no nvcc/opt/GPU required).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=cw_frontend.sh
+source "$here/cw_frontend.sh"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+valid='"$CICC_PATH/cicc" --c++17 -arch compute_89 -m64 -ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 -fast-math --gen_div_approx_ftz a.cpp1.ii -o "out.ptx"'
+
+# 1. Valid cicc line succeeds in cw_backend.
+out=$(cw_backend "$valid") || fail "cw_backend rejected valid line: $out"
+[ "$out" = $'--gen_div_approx_ftz\n-arch=compute_89 -ftz=1 -prec-div=0 -prec-sqrt=0 -fma=1 -fast-math' ] || \
+  fail "unexpected cw_backend output: $out"
+
+# 2. Duplicate -ftz paired with missing -fmad must fail closed (previously passed with n=4).
+dup_ftz='"$CICC_PATH/cicc" --c++17 -arch compute_89 -m64 -ftz=1 -ftz=0 -prec_div=0 -prec_sqrt=0 a.cpp1.ii -o "out.ptx"'
+if cw_backend "$dup_ftz" >/dev/null 2>&1; then
+  fail "cw_backend accepted duplicate -ftz with missing -fmad"
+fi
+
+# 3. Duplicate -arch must fail closed in cw_backend.
+dup_arch='"$CICC_PATH/cicc" --c++17 -arch compute_80 -arch compute_89 -m64 -ftz=1 -prec_div=0 -prec_sqrt=0 -fmad=1 a.cpp1.ii -o "out.ptx"'
+if cw_backend "$dup_arch" >/dev/null 2>&1; then
+  fail "cw_backend accepted duplicate -arch"
+fi
+
+# 4. Duplicate -prec_div / -prec_sqrt / -fmad must fail closed.
+for bad in \
+  '"$CICC_PATH/cicc" -arch compute_89 -ftz=1 -prec_div=0 -prec_div=1 -prec_sqrt=0 a.cpp1.ii -o "out.ptx"' \
+  '"$CICC_PATH/cicc" -arch compute_89 -ftz=1 -prec_sqrt=0 -prec_sqrt=1 -fmad=1 a.cpp1.ii -o "out.ptx"' \
+  '"$CICC_PATH/cicc" -arch compute_89 -prec_div=0 -prec_sqrt=0 -fmad=0 -fmad=1 a.cpp1.ii -o "out.ptx"'
+do
+  if cw_backend "$bad" >/dev/null 2>&1; then
+    fail "cw_backend accepted duplicate numeric flag: $bad"
+  fi
+done
+
+echo "PASS test_cw_frontend.sh (cw_backend)"
