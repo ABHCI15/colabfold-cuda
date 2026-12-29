@@ -1808,6 +1808,22 @@ inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, f
 // 100% of transIn90SRK<512,true>'s pair DRAM traffic (241 GB/fold at 522) and 576 kernel launches.
 // Uses sZ (64 KB) + sW (48 KB) as a 3-slot 32 KB weight ring for trans512 with ph==1 prefetch overlap,
 // warpgroup ping-pong, and 4x16/2x32 right-edge packing. Bit-identical to triOutDual90K<1,3> + transIn90SRK<512,true>.
+#ifndef LF_TRIOUT_DT_FAST
+#define LF_TRIOUT_DT_FAST 1  // (triOutDualTrans90K: bit-exact ldsm_x4/stsm_x4 epilogue -> 0 spills, L2 evict_first/last cache hints)
+#endif
+#if LF_TRI90 && LF_TRIOUT_DT_FAST
+T90_DEVI uint64_t dt_evict_first() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+T90_DEVI uint64_t dt_evict_last() {
+  uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol;
+}
+T90_DEVI void dt_tma_load_3d(void* dst, const CUtensorMap* m, uint64_t* b, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(b)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+#endif
+
 struct DualTransParams {
   CUtensorMap tm_x1, tm_x2, tm_z, tm_x1_p, tm_x2_p, tm_z_p, tm_w1, tm_w2, tm_w8_1, tm_w8_2, tm_tw1, tm_tw2, tm_o, tm_o_p;
   const float *gi1, *bi1, *go1, *bo1, *gi2, *bi2, *go2, *bo2, *gtr, *btr;
@@ -1862,19 +1878,35 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (warp == 2 && lane == 0) {
+#if LF_TRIOUT_DT_FAST
+      const uint64_t polFirst = dt_evict_first();
+#endif
       for (int it = 0; it < nIter; ++it) {
         int i0, j0; bool packed; decodeTile((int)blockIdx.x + it * (int)gridDim.x, i0, j0, packed);
         if (it > 0) mbar_wait(xEmpty, (it - 1) & 1);
         mbar_expect(xFull, 2 * SX_WG);
         if (!packed) {
           for (int c = 0; c < NCWG; ++c)
-            for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1, xFull, j0, i0 + c, 64 * cb);
+            for (int cb = 0; cb < 4; ++cb)
+#if LF_TRIOUT_DT_FAST
+              dt_tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1, xFull, j0, i0 + c, 64 * cb, polFirst);
+#else
+              tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1, xFull, j0, i0 + c, 64 * cb);
+#endif
         } else {
           for (int c = 0; c < NCWG; ++c)
-            for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1_p, xFull, j0, i0 + c * p.pack, 64 * cb);
+            for (int cb = 0; cb < 4; ++cb)
+#if LF_TRIOUT_DT_FAST
+              dt_tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1_p, xFull, j0, i0 + c * p.pack, 64 * cb, polFirst);
+#else
+              tma_load_3d(sX + c * SX_WG + cb * SX_BOX, &p.tm_x1_p, xFull, j0, i0 + c * p.pack, 64 * cb);
+#endif
         }
       }
     } else if (warp == 0 && lane == 0) {
+#if LF_TRIOUT_DT_FAST
+      const uint64_t polFirst = dt_evict_first();
+#endif
       for (int it = 0; it < nIter; ++it) {
         int i0, j0; bool packed; decodeTile((int)blockIdx.x + it * (int)gridDim.x, i0, j0, packed);
         if (it > 0) mbar_wait(szFree, (it - 1) & 1);
@@ -1889,13 +1921,26 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
         mbar_expect(zFull, 2 * SX_WG);
         if (!packed) {
           for (int c = 0; c < NCWG; ++c)
-            for (int cb = 0; cb < 4; ++cb) tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2, zFull, j0, i0 + c, 64 * cb);
+            for (int cb = 0; cb < 4; ++cb)
+#if LF_TRIOUT_DT_FAST
+              dt_tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2, zFull, j0, i0 + c, 64 * cb, polFirst);
+#else
+              tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2, zFull, j0, i0 + c, 64 * cb);
+#endif
         } else {
           for (int c = 0; c < NCWG; ++c)
-            for (int cb = 0; cb < 4; ++cb) tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2_p, zFull, j0, i0 + c * p.pack, 64 * cb);
+            for (int cb = 0; cb < 4; ++cb)
+#if LF_TRIOUT_DT_FAST
+              dt_tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2_p, zFull, j0, i0 + c * p.pack, 64 * cb, polFirst);
+#else
+              tma_load_3d(sZ + c * SX_WG + cb * SX_BOX, &p.tm_x2_p, zFull, j0, i0 + c * p.pack, 64 * cb);
+#endif
         }
       }
     } else if (warp == 1 && lane == 0) {
+#if LF_TRIOUT_DT_FAST
+      const uint64_t polLast = dt_evict_last();
+#endif
       for (int it = 0; it < nIter; ++it) {
         if (it > 0) mbar_wait(twEmpty + 2, (it - 1) & 1);
         for (int b16 = 0; b16 < 16; ++b16) {
@@ -1906,8 +1951,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
           const CUtensorMap* mw8 = (b16 < 8) ? &p.tm_w8_1 : &p.tm_w8_2;
           uint8_t* dst = sW + s * PAIR_BYTES;
           mbar_expect(wFull + s, PAIR_BYTES);
+#if LF_TRIOUT_DT_FAST
+          for (int kc = 0; kc < 2; ++kc) dt_tma_load_3d(dst + kc * 4096, mw8, wFull + s, 128 * kc, 32 * b, 0, polLast);
+          for (int kc = 0; kc < 4; ++kc) dt_tma_load_3d(dst + WG_BYTES + kc * 4096, mw, wFull + s, 64 * kc, CZ + 32 * b, 0, polLast);
+#else
           for (int kc = 0; kc < 2; ++kc) tma_load_3d(dst + kc * 4096, mw8, wFull + s, 128 * kc, 32 * b, 0);
           for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + WG_BYTES + kc * 4096, mw, wFull + s, 64 * kc, CZ + 32 * b, 0);
+#endif
         }
         mbar_wait(zProdEmpty, it & 1);
         for (int w = 0; w < 16; ++w) {
@@ -1921,11 +1971,20 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
           uint8_t* dst = (s == 0) ? sZ : ((s == 1) ? sZ + 32768 : sW);
           if (h == 0) {
             mbar_expect(twFull + s, 32768);
+#if LF_TRIOUT_DT_FAST
+            dt_tma_load_3d(dst, &p.tm_tw1, twFull + s, 0, 128 * j, 0, polLast);
+            dt_tma_load_3d(dst + 16384, &p.tm_tw1, twFull + s, 128, 128 * j, 0, polLast);
+#else
             tma_load_3d(dst, &p.tm_tw1, twFull + s, 0, 128 * j, 0);
             tma_load_3d(dst + 16384, &p.tm_tw1, twFull + s, 128, 128 * j, 0);
+#endif
           } else {
             mbar_expect(twFull + s, 16384);
+#if LF_TRIOUT_DT_FAST
+            dt_tma_load_3d(dst, &p.tm_tw2, twFull + s, BH * j, 0, 0, polLast);
+#else
             tma_load_3d(dst, &p.tm_tw2, twFull + s, BH * j, 0, 0);
+#endif
           }
         }
         mbar_wait(twEmpty + 1, it & 1);
@@ -2108,6 +2167,20 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
     for (int j = 1; j < TIK / BH; ++j) step(j, false);
     wgmma_wait0(); fence_regs(out);
     __syncwarp(); if (lane == 0) mbar_arrive(twEmpty + 0);
+#if LF_TRIOUT_DT_FAST
+    const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
+      const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
+      uint32_t r[4];
+      ldsm_x4(r, sX_u + off);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j] * p.invTr2, bfhi(r[j]) + out[8 * h + 2 * j + 1] * p.invTr2);
+      stsm_x4(sX_u + off, r[0], r[1], r[2], r[3]);
+    }
+#else
     const uint32_t rl = (uint32_t)(64 * cw + 16 * wiw + g);
 #pragma unroll
     for (int nb = 0; nb < 32; ++nb) {
@@ -2117,6 +2190,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
       *r0 = pack_bf16(bflo(x0) + out[4 * nb + 0] * p.invTr2, bfhi(x0) + out[4 * nb + 1] * p.invTr2);
       *r1 = pack_bf16(bflo(x1) + out[4 * nb + 2] * p.invTr2, bfhi(x1) + out[4 * nb + 3] * p.invTr2);
     }
+#endif
     fence_proxy_async();
     named_bar_sync(1 + cw, 128);
     if (elect) {

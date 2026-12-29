@@ -15,6 +15,9 @@
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
+#ifndef LF_GIN256_F16_ALU
+#define LF_GIN256_F16_ALU 1  // (gin256F16W128K: scoped gm/bt -> 0 spills, specialized Q/K/V/G blocks to cut dead FFMAs)
+#endif
 
 namespace tri90 {
 constexpr int Q_SLOT = 32768, Q_NSLOT = 4, Q_STAGE = NCWG * 2 * 16384, Q_HEADS = 16;
@@ -835,9 +838,11 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
   const bool elect = (wiw == 0 && lane == 0);
   const unsigned n = (unsigned)p.n;
   const int l16 = lane & 15, half_ = lane >> 4;
+#if !LF_GIN256_F16_ALU
   float gm[16], bt[16];
 #pragma unroll
   for (int e = 0; e < 16; ++e) { gm[e] = sG[16 * l16 + e]; bt[e] = sB[16 * l16 + e]; }
+#endif
   const uint32_t xSlab = (uint32_t)(l16 >> 2) * 16384u;
   const uint32_t xGran = (uint32_t)((l16 & 3) * 32);
   const int srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
@@ -846,6 +851,16 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
     const int tileId = (cIdx + t * nClus) * 2 + (int)rank;
     const size_t row0 = (size_t)tileId * W128_BM, wg0 = row0 + 64 * cw;
     if (t > 0) named_bar_sync(bar, 128);
+    {
+#if LF_GIN256_F16_ALU
+      float gm[16], bt[16];
+#pragma unroll
+      for (int e = 0; e < 16; e += 2) {
+        const float2 gv = lds64f(smem_u32(sG) + 4u * (uint32_t)(16 * l16 + e));
+        const float2 bv = lds64f(smem_u32(sB) + 4u * (uint32_t)(16 * l16 + e));
+        gm[e] = gv.x; gm[e + 1] = gv.y; bt[e] = bv.x; bt[e + 1] = bv.y;
+      }
+#endif
     uint4 pref[2][2];
     auto fetch = [&](int u) {
 #pragma unroll
@@ -912,6 +927,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         sts128(sX_u + xSlab + swz128(trow, xGran + 16u), h1);
       }
     }
+    }
     fence_proxy_async();
     named_bar_sync(bar, 128);
     auto store128 = [&](const float (&acc)[64], int b) {
@@ -927,6 +943,49 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f;
 #endif
         uint32_t hA[8], hB[8];
+#if LF_GIN256_F16_ALU
+        if (!gate && m == 1.f) {
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+            hA[c] = pack_h2(a[4 * c], a[4 * c + 1]);
+            hB[c] = pack_h2(a[4 * c + 2], a[4 * c + 3]);
+          }
+        } else if (!gate) {
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+            hA[c] = pack_h2(a[4 * c] * m, a[4 * c + 1] * m);
+            hB[c] = pack_h2(a[4 * c + 2] * m, a[4 * c + 3] * m);
+          }
+        } else if (m == 1.f) {
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+#if LF_Q16_BYTES
+            const int gc = bytes ? 16 * (c >> 1) + 4 * q + 2 * (c & 1) : 8 * c + 2 * q;      // (bytesOrder's)
+            const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + gc);
+            const float b0 = bytes ? bv.x * 16.f : bv.x, b1 = bytes ? bv.y * 16.f : bv.y;
+#else
+            const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + 8 * c + 2 * q);
+            const float b0 = bv.x, b1 = bv.y;
+#endif
+            hA[c] = pack_h2(a[4 * c] + b0, a[4 * c + 1] + b1);
+            hB[c] = pack_h2(a[4 * c + 2] + b0, a[4 * c + 3] + b1);
+          }
+        } else {
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+#if LF_Q16_BYTES
+            const int gc = bytes ? 16 * (c >> 1) + 4 * q + 2 * (c & 1) : 8 * c + 2 * q;      // (bytesOrder's)
+            const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + gc);
+            const float b0 = bytes ? bv.x * 16.f : bv.x, b1 = bytes ? bv.y * 16.f : bv.y;
+#else
+            const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + 8 * c + 2 * q);
+            const float b0 = bv.x, b1 = bv.y;
+#endif
+            hA[c] = pack_h2(a[4 * c] * m + b0, a[4 * c + 1] * m + b1);
+            hB[c] = pack_h2(a[4 * c + 2] * m + b0, a[4 * c + 3] * m + b1);
+          }
+        }
+#else
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
           float b0 = 0.f, b1 = 0.f;
@@ -943,6 +1002,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
           hA[c] = pack_h2(a[4 * c] * m + b0, a[4 * c + 1] * m + b1);
           hB[c] = pack_h2(a[4 * c + 2] * m + b0, a[4 * c + 3] * m + b1);
         }
+#endif
         if (elect) {      // (as above: a group past the last row commits nothing, and must not write under the tile before's stores)
           if (wg0 < p.wRows) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
           else asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");

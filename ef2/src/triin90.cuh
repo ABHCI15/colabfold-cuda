@@ -77,6 +77,9 @@ T90_DEVI TileAt tileAt(int k, int half0, int tiles_j, int body = 0, int eh = 0) 
 #ifndef LF_TRI90_WAVES
 #define LF_TRI90_WAVES 1      // off (whole tiles, and an edge of 1-16 columns alone): --define=LF_TRI90_WAVES=0
 #endif
+#ifndef LF_TRIIN90_INTERIOR_MASK
+#define LF_TRIIN90_INTERIOR_MASK 1  // (triIn90K: bit-exact interior vA&&vB path skips *mA/*mB FFMAs when !HAS_MASK)
+#endif
 // the last wave of `tiles` in halves where that is one wave still; returns the launches, half0 set
 inline int halveLast(int tiles, int sms, int& half0) {
   half0 = 0;
@@ -771,6 +774,32 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
       uint8_t* sbufp = sStage + cw * STAGE_WG + buf * 8192;
       if (b < NAB) {                      // plane channels 32 b .. 32 b + 31: columns 0-31 the gates, 32-63 the projections
         uint32_t pk[4][2];
+#if LF_TRIIN90_INTERIOR_MASK
+        if constexpr (!HAS_MASK) {
+          if (vA && vB) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              pk[q][0] = pack_bf16(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), __fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]));
+              pk[q][1] = pack_bf16(__fmul_rn(sigm(acc[4 * q + 2]), acc[4 * (q + 4) + 2]), __fmul_rn(sigm(acc[4 * q + 3]), acc[4 * (q + 4) + 3]));
+            }
+          } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              float a0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), mA), a1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]), mA);
+              float b0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 2]), acc[4 * (q + 4) + 2]), mB), b1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 3]), acc[4 * (q + 4) + 3]), mB);
+              pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            float a0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), mA), a1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]), mA);
+            float b0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 2]), acc[4 * (q + 4) + 2]), mB), b1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 3]), acc[4 * (q + 4) + 3]), mB);
+            // (a token past the chain: mA, mB are 0 there, and its LayerNormed zeros project to finite values)
+            pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
+          }
+        }
+#else
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           float a0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), mA), a1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]), mA);
@@ -778,6 +807,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
           // (a token past the chain: mA, mB are 0 there, and its LayerNormed zeros project to finite values)
           pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
         }
+#endif
         stsm_x4_t(sbuf + store0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
         stsm_x4_t(sbuf + store1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
         if (EDGE && !(b & 1)) return;   // store both 32-channel halves together
