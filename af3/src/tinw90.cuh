@@ -15,6 +15,9 @@
 #ifndef LF_TINW90_FAST // (tinw90Fp8K256PP: SMEM lnSc/lnOf cache, ping-pong sOa (1 barSync/store), L2::evict_first on pair/a/b/t2, L2::evict_last on mw)
 #define LF_TINW90_FAST 1
 #endif
+#ifndef LF_TINW90_F16_C512
+#define LF_TINW90_F16_C512 0
+#endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
 #if !defined(LF_TINW90_TU)
@@ -1105,6 +1108,34 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         const int t = tt < LIVE ? tt : tt + p.idle;
         const int idx0 = seq + 2 + 2 * tt, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
+#if LF_TINW90_F16_C512
+        if constexpr (C == 512 && HACC) {
+          uint32_t accH[32];
+          if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
+          barWait(full + k0s, (idx0 / NSLOT) & 1);
+#pragma unroll
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16H<0, 0, K16>(accH, a, desc(su(smem) + (uint32_t)(k0s * SLOT)), std::make_integer_sequence<int, K0>{});
+          wgCommit();
+          barWait(full + k1s, (idx1 / NSLOT) & 1);
+#pragma unroll
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          wgFence();
+          product16H<1, K0, K16>(accH, a, desc(su(smem) + (uint32_t)(k1s * SLOT)), std::make_integer_sequence<int, K1>{});
+          wgCommit();
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          arriveEmpty(k0s);
+          wgWait0();
+          fenceH32(accH);
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          arriveEmpty(k1s);
+          if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          continue;
+        }
+#endif
         float acc[64];
         if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
         barWait(full + k0s, (idx0 / NSLOT) & 1);
@@ -1146,7 +1177,11 @@ inline bool enabled16() {
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C, bool t2b = false) {
+#if LF_TINW90_F16_C512
+  static_assert(C == 320 || C == 384 || C == 448 || C == 512, "tinw90::run16 supports C=320/384/448/512");
+#else
   static_assert(C == 320 || C == 384 || C == 448, "tinw90::run16 supports C=320/384/448");
+#endif
   using L = Lay16<C>;
   const size_t pp = (size_t)np * np;
   PlaneParams d{};
@@ -1171,8 +1206,13 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
     static const int ppEnv = -1;
     static const bool hacc = haccAllowed();
     static const int cl2Mode = 2;
+#if LF_TINW90_F16_C512
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512);
+    const bool useCl2 = (C == 384 || C == 512);
+#else
     const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384));
     const bool useCl2 = (C == 384);
+#endif
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
       if (ok < 0) { int dev = 0, cl = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev)); ok = cl ? 1 : 0; }
@@ -1199,6 +1239,31 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
           if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
           CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
         }
+#if LF_TINW90_F16_C512
+      } else if constexpr (C == 512) {
+        if (!hacc && cl2Mode >= 1 && cl2OkFn()) {
+          const int clTiles = (d.rowTiles + 1) / 2;
+          const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
+          cudaLaunchConfig_t cfg{};
+          cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384);
+          cfg.dynamicSmemBytes = LP::SMEM; cfg.stream = STREAM;
+          cudaLaunchAttribute attr[1]{};
+          attr[0].id = cudaLaunchAttributeClusterDimension;
+          attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+          cfg.attrs = attr; cfg.numAttrs = 1;
+          static LF_TLS bool a512 = false;
+          if (!a512) { smemAttrNamed((tinw90F16PPK<C, false, true, true>), LP::SMEM, "tinw90F16PPK_CL2_ORD"); a512 = true; }
+          CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, false, true, true>), d));
+        } else if (hacc) {
+          static LF_TLS bool attrPPH = false;
+          if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
+          tinw90F16PPK<C, true, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        } else {
+          static LF_TLS bool attrPP = false;
+          if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false, false, true>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
+          tinw90F16PPK<C, false, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        }
+#endif
       } else if (hacc) {
         static LF_TLS bool attrPPH = false;
         if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
@@ -2397,7 +2462,11 @@ inline bool enabled16() {
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
+#if LF_TINW90_F16_C512
+  const bool t2b = (C <= 448) && LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
+#else
   const bool t2b = LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
+#endif
   toutw90::WIDE_T2_E8_PTR = t2b ? static_cast<const void*>(t2) : nullptr;
   tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, STREAM);
 }

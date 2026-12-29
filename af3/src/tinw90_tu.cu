@@ -42,6 +42,9 @@ void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, v
   gStream = stream;
   if (C == 320) run16<320>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
   else if (C == 384) run16<384>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
+#if LF_TINW90_F16_C512
+  else if (C == 512) run16<512>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
+#endif
   else run16<448>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b);
 }
 
