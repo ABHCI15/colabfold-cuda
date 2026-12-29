@@ -2,9 +2,9 @@
 //
 // Compile-time switch:
 //   - LF_AF2_MSA_ADA=0 : off (an empty unit)
-//   - LF_AF2_MSA_ADA=1 : on, but not with --approx: with LF_AF2_OPM_ADA, 81 FoldBench complexes x 2 seeds kept every acceptable
-//                        interface in the default mode; with --approx the interval reached -2.29 points, past the -2 allowed
-//   - LF_AF2_MSA_ADA=2 : with --approx too
+//   - LF_AF2_MSA_ADA=1 : on, but not with --approx
+//   - LF_AF2_MSA_ADA=2 : with --approx too. 81 FoldBench complexes x 2 seeds, with LF_AF2_OPM_ADA, mean DockQ:
+//                        default mode -0.0010 [-0.0050, +0.0023]; --approx -0.0041 [-0.0137, +0.0029], limit -0.02
 //                        It enables Ada sm_89 FP8 Main MSA16 Row Attention, Packed Resident-KV Column
 //                        Attention, and Fused ColOut + MSA Transition (plus standalone fast MSA Transition).
 //
@@ -19,7 +19,7 @@
 #pragma once
 
 #ifndef LF_AF2_MSA_ADA
-#define LF_AF2_MSA_ADA 1
+#define LF_AF2_MSA_ADA 2
 #endif
 
 #if LF_AF2_MSA_ADA

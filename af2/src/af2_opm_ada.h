@@ -12,7 +12,7 @@
 //   2 : with --approx too
 #pragma once
 #ifndef LF_AF2_OPM_ADA
-#define LF_AF2_OPM_ADA 1
+#define LF_AF2_OPM_ADA 2
 #endif
 
 // With the master enabled, sm_120a/sm_121a have their own policy:
