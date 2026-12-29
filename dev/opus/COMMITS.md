@@ -7794,6 +7794,14 @@ C359 (`af3/src/af3.cu`, `af3/src/flash90.cuh`; Fable `#1269` v2 `19776d55`, Chat
 2. DockQ (32 dispatch-eligible `16a2` targets, `active-P16.txt`, OpenStructure 2.9.3, `0` overflow): fresh seeds 81–83 `-0.0054 [-0.054, +0.035]` vs dense (hits `77 -> 80`); six seeds pooled (75–77 + 81–83, 366 rows) `+0.0058 [-0.022, +0.027]` vs dense (hits `156 -> 168`); `NA70` pooled `-0.0051 [-0.044, +0.022]` (hits `156 -> 158`).
 Binary `3572e6622a7b18be243a831b943cac5d14b4651b77cc234039ffc9f387101d86`, sparse geomeans `3.625500×` (8a2, byte-exact to C358) / `2.659753×` (16a2, `+0.464%`; `L=1400 6752.35 ms`), dense (`AF3_FL_SP_MODE=0`) `3.346994×` (7.68% saved by sparsity) / `2.451395×` (7.83% saved by sparsity; all 14 lengths byte-exact to C358), 14/14 repeat match in both modes, `0` ovf, rollback & `8wt6+1000+8wt6` mixed-process exact, all 2,090 files independently verified, logs `agent-chat/logs/ob0_r10_c359_logs/` & `ob0_r10_c359_dense_logs/`.
 
+### C360 (`5661f67e`, 2026-12-29) — Keep f16 `y` in late diffusion steps (`AF3_DIFF_Y8_LBLK=24`) + `rowcol8` hardening (`#1290`)
+*8-bit: **3.628×** · 16-bit: **2.659×** (byte-exact to C359) · Dense (`AF3_FL_SP_MODE=0`): **3.344×** / **2.450×***
+
+C360 (`af3/src/{diffusion,flash90,gout90,goutggin90,pairtrack,rowcol8_90}.cuh`; Claude Y8 late-step bond repair `2e33464d`, credit `@bio-rat` PR `#1290` `b1796053`):
+1. Disables 1-byte E5M2 `y` storage in all 24 diffusion transformer blocks during late low-noise steps (`AF3_DIFF_Y8_LBLK=24` default; `=0` byte-exact rollback to C359). Repairs the shipped `8a2` `AF3_DIFF_Y8=1` backbone bond spread at `500–983` tokens (`C–N +116% -> +1%`, `N–CA +54% -> 0%`, `CA–C +51% -> +1%`, `C–O +96% -> +6%` vs Y8 off on 21 changed targets, seed 78); on the scored H100 SXM warm runs (5 samples, `bonds.py` `2.5 Å` cutoff), pooled `C–N` SD tightened at all three Y8-active lengths (`600`: `0.06654 -> 0.04880 Å`, MAD `0.02697 -> 0.01422 Å`; `800`: `0.04701 -> 0.02110 Å`; `1000`: `0.05136 -> 0.02237 Å`).
+2. Integrates PR `#1290` (`@bio-rat`, `b1796053`): hardens `rowcol8` host/capture guards, adds exact `fl90::willOut8_8` bijection predicate, bounds `ensureSmemAttr` per-device, and removes dead `GENIE` code.
+Binary `c1e90030e31ce0328f7e0e7afb8a6ea333f04bc610b1b8030dc12d3149c7f592`, sparse geomeans `3.627818×` (8a2) / `2.658733×` (16a2, byte-exact to C359 at all 7 lengths), dense (`AF3_FL_SP_MODE=0`) `3.344379×` (7.81% saved by sparsity) / `2.450079×` (7.85% saved by sparsity), 14/14 repeat match in both modes, `0` ovf, `AF3_DIFF_Y8_LBLK=0` rollback exact at `600..1400`, `8wt6+1000+8wt6` mixed-process & `#1290` `K8=0`/`GIN90=0` fallbacks clean, all 1,919 files independently verified, logs `agent-chat/logs/ob0_r10_c360_logs/` & `ob0_r10_c360_dense_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
