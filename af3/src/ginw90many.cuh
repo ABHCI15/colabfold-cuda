@@ -127,7 +127,10 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
   __syncthreads();
 
   if (wg == 0) {
-    setmaxnreg_dec<LF_GINW90_FAST && NW == 3 ? 32 : 24>();
+    // COLUMN has only the output ring and LN. Keep the 384-thread
+    // register split uniform. A 24-register producer spills when ptxas
+    // unrolls the nine or sixteen weight loads and their wait loops.
+    if constexpr (!COLUMN) setmaxnreg_dec<LF_GINW90_FAST && NW == 3 ? 32 : 24>();
     if (warp == 0 && lane == 0) {
 #if LF_GINW90_FAST
       uint64_t polLast;
@@ -173,7 +176,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
   // JOIN has two consumers. Match ginw90K256's 384-thread split.
   // (24 + 2 * 240) * 128 = 64,512 registers, averaging 168 per lane.
-  setmaxnreg_inc<JOIN ? 240 : (NW == 4 ? 112 : 160)>();
+  if constexpr (!COLUMN) setmaxnreg_inc<JOIN ? 240 : (NW == 4 ? 112 : 160)>();
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const int sg = lane >> 3, slane = lane & 7;
   const unsigned sgMask = 0xffu << (sg * 8);
