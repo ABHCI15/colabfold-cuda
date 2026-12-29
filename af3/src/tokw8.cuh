@@ -6,6 +6,9 @@
 #ifndef LF_TOK_BIAS_HOIST
 #define LF_TOK_BIAS_HOIST 1
 #endif
+#ifndef LF_TOKW8_PAIR_EARLY
+#define LF_TOKW8_PAIR_EARLY 0
+#endif
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -1250,6 +1253,20 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       const int bs0 = ((t & 1) << 1) + tqA, bs1 = ((t & 1) << 1) + tqB;
       const uint32_t bph = (uint32_t)((t >> 1) & 1);
       uint32_t S0[keys / 4], S1[keys / 4];
+#if LF_TOKW8_PAIR_EARLY
+      // Producer warp 0 fills the bias ring independently of the three K/V warps.
+      // Consume and release this tile before waiting on K/V. Only WG 4 needs two biases.
+      loadBiasVT(bs0, bph, t, S0, keysTag, lastTag);
+      if (sameQ) {
+#pragma unroll
+        for (int i = 0; i < keys / 4; ++i)
+          asm volatile("mov.b32 %0, %1;" : "=r"(S1[i]) : "r"(S0[i]));
+      }
+      barWait(kvFull + cks, ckph);
+      runQKVT(q64A, q32A, k64A, k32A, kSD, S0, keysTag);
+      if (!sameQ) loadBiasVT(bs1, bph, t, S1, keysTag, lastTag);
+      runQKVT(q64B, q32B, k64B, k32B, kSD, S1, keysTag);
+#else
       barWait(kvFull + cks, ckph);
       if (sameQ) {
         loadBiasVT(bs0, bph, t, S0, keysTag, lastTag);
@@ -1264,6 +1281,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         loadBiasVT(bs1, bph, t, S1, keysTag, lastTag);
         runQKVT(q64B, q32B, k64B, k32B, kSD, S1, keysTag);
       }
+#endif
       asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
       fenceR(S0);
       runSoftPVVT(vdA + kSD, S0, acc0, peaks0, thresh0, bFold0, keysTag, firstTag);
