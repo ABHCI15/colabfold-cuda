@@ -45,7 +45,7 @@ inline bool vt8Takes(int n, int rows, int heads) {
   const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
   const int QT = (n + 63) / 64, rem6 = QT % 6;
   if (n < 385 && !(n >= 193 && n <= 208 && minN <= 193)) return false;
-  return rows == 5 && heads == 16 && n >= minN && n <= maxN && (rem6 == 0 || rem6 == 1 || rem6 == 4);
+  return rows == 5 && heads == 16 && n >= minN && n <= maxN && (QT > 22 || rem6 == 0 || rem6 == 1 || rem6 == 4);
 }
 inline bool tok6wgQt7(int sms) {
   static const bool on = true;
@@ -8633,7 +8633,7 @@ struct Lay5s3qVT_T {
 using Lay5s3qVT = Lay5s3qVT_T<false>;
 static_assert(Lay5s3qVT_T<false>::BYTES <= 232448 && Lay5s3qVT_T<true>::BYTES <= 232448, "Lay5s3qVT smem");
 
-template <bool E8, int LAST_W, bool QK8 = false, bool BIAS_E8 = false>
+template <bool E8, int LAST_W, bool QK8 = false, bool BIAS_E8 = false, bool SHORT_LAST = false>
 __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay5s3qVT_T<QK8>;
@@ -8854,7 +8854,7 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
     if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+      for (int nb = (SHORT_LAST ? 2 : keys / 8 - 2); nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
         if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -9327,8 +9327,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   static const int tok5s2qEnv = 1;
   static const int tok5s3qEnv = 1;
   const int rem6Vt = QT % 6;
+  const bool rem6Ok = (rem6Vt == 0 || rem6Vt == 1 || rem6Vt == 4);
+  const int items5s3 = heads * ((QT + 2) / 3), waves5s3 = (items5s3 + sms - 1) / sms;
+  const bool eff5s3Ok = (items5s3 * 100 >= waves5s3 * sms * 88);
   if (!TOK90_BIAS_E8 && TOK90_VT8 && usePvHacc && p.approx && rows == 5 && heads == 16 && sms >= 114 &&
-      (rem6Vt == 0 || rem6Vt == 1 || rem6Vt == 4)) {
+      (QT > 22 || rem6Ok)) {
     const int nT64 = (n + BK - 1) / BK;
     VtParams pv{};
     static_cast<Params&>(pv) = p;
@@ -9439,7 +9442,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else                 launch(std::false_type{}, std::false_type{});
       return;
     }
-    if ((vt5s3 >= 1 && QT == 19) || (vt5s3 >= 2 && (QT == 16 || QT == 22))) {
+    if ((vt5s3 >= 1 && (QT == 19 || (QT > 22 && (!rem6Ok || eff5s3Ok)))) || (vt5s3 >= 2 && (QT == 16 || QT == 22))) {
       pv.biasPre = biasPreVt && biasPre5s && TOK90_BIASPRE;
       const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
       pv.items = heads * perH;
@@ -9451,15 +9454,16 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       pv.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       auto launch = [&](auto e8Tag, auto qk8Tag) {
         constexpr bool E8 = decltype(e8Tag)::value, QK8 = decltype(qk8Tag)::value;
-        auto go = [&](auto lwTag) {
-          auto kernel = tok90_5s3q_pv8tK<E8, decltype(lwTag)::value, QK8, false>;
+        auto go = [&](auto lwTag, auto slTag) {
+          auto kernel = tok90_5s3q_pv8tK<E8, decltype(lwTag)::value, QK8, false, decltype(slTag)::value>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT_T<QK8>::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT_T<QK8>::THREADS), (size_t)Lay5s3qVT_T<QK8>::BYTES, pv);
         };
-        if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 48 && last > 32) go(std::integral_constant<int, 48>{});
-        else                 go(std::integral_constant<int, 64>{});
+        if (last <= 16)      go(std::integral_constant<int, 16>{}, std::false_type{});
+        else if (last <= 32) go(std::integral_constant<int, 48>{}, std::true_type{});
+        else if (last <= 48) go(std::integral_constant<int, 48>{}, std::false_type{});
+        else                 go(std::integral_constant<int, 64>{}, std::false_type{});
       };
       if (useQk8)          launch(std::true_type{}, std::true_type{});
       else if (pv.e8 > 0.f) launch(std::true_type{}, std::false_type{});
@@ -9596,15 +9600,18 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #ifndef LF_TOK_5S3Q_EXACT
 #define LF_TOK_5S3Q_EXACT 1
 #endif
-    const bool qt5s3q = (QT == 19) || (LF_TOK_5S3Q_EXACT && sms >= 128 && QT >= 20 && QT <= 24);
+    const bool qt5s3qLong = (QT > 22 && QT <= 64) && eff5s3Ok;
+    const bool qt5s3q = (QT == 19) || (LF_TOK_5S3Q_EXACT && sms >= 128 && QT >= 20 && QT <= 22) || qt5s3qLong;
     // On 132 SMs, allow last < 48 in tok90_5s3qK for QT=20,21 (all modes: -81ms/-31ms 6/6) and QT=22 (non---approx:
     // -13.6ms 6/6; keeping QT=22 --approx on 7wgCoverK preserves 100% SHA-256 bit-exactness). SHORT_LAST=false keeps
     // existing last >= 48 kernels (1200, 1400) completely untouched with 0 spills.
+    // For QT in 23..64 (n in 1409..4096), dispatch 5s3qK only when its non-persistent wave efficiency is >= 88%
+    // (avoiding wave-tail regressions vs persistent tok90_2x2K) and keep !useAp exact mode gated to sms >= 128.
     const bool shortLast5s3q = (last < 48);
-    const bool lastOk5s3q = !shortLast5s3q ||
+    const bool lastOk5s3q = !shortLast5s3q || qt5s3qLong ||
                             (LF_TOK_5S_OFFGRID_132 && sms >= 128 && (QT == 20 || QT == 21 || (QT == 22 && !useAp)));
-    const bool want5s3q = (useAp || LF_TOK_5S3Q_EXACT) && lastOk5s3q && ((tok5s3qEnv >= 2 && QT >= 10) ||
-                          (tok5s3qEnv == 1 && qt5s3q));
+    const bool want5s3q = (useAp || (LF_TOK_5S3Q_EXACT && (QT <= 22 || sms >= 128))) && lastOk5s3q &&
+                          ((tok5s3qEnv >= 2 && QT >= 10) || (tok5s3qEnv == 1 && qt5s3q));
     if (want5s3q) {
       p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
       const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;

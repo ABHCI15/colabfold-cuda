@@ -3861,7 +3861,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       static const bool chain = true;
       static const int chainMax = 2048;
       const bool long8 = fl90::longChain8(n) && !f8 && PAIR16 && MASK_ALL_ONES && heads == 4 && D == 32 && fp8TriHopper();
-      if (chain && !lean && !f8 && (n <= chainMax || long8) && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+      const bool long16 = fl90::longChain16(n) && !f8 && PAIR16 && MASK_ALL_ONES && heads == 4 && D == 32 && !fp8TriHopper() && hopperKernels();
+      if (chain && !lean && !f8 && (n <= chainMax || long8 || long16) && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + spFixed + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
@@ -5571,7 +5572,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // row attention and column attention when both fusions fit in memory.
         static const bool chain = true;
         static const int chainMax = 2048;
-        const bool extend = k8 ? (q8 && (n <= chainMax || fl90::longChain8(n))) : (n <= chainMax);
+        const bool extend = k8 ? (q8 && (n <= chainMax || fl90::longChain8(n))) : (n <= chainMax || fl90::longChain16(n));
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
