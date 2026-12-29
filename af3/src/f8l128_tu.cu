@@ -863,7 +863,8 @@ flash8L128RR4Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8
 
 static bool prepKernelRR4(const void* fn, size_t maxSmem) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.ptxVersion != 120 || a.numRegs <= 4 ||
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess ||
+      a.binaryVersion != 120 || a.ptxVersion < 120 || a.numRegs <= 4 ||
       (size_t)a.sharedSizeBytes + SMEM_RR4 > maxSmem) {
     (void)cudaGetLastError();
     return false;
