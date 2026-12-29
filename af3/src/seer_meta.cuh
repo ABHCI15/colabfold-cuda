@@ -25,7 +25,8 @@
 #define LF_FL8_SEER_4K_K 6
 #endif
 #define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
-// The same choice of key tiles for the wide gated models (8-bit, packed keys, any number of heads). 1: Mol-1, 2: OpenDDE.
+// Wide gated pair attention. Bits 1 and 2 select the Mol-1 and OpenDDE
+// pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
 #ifndef LF_FL8_SEER_WIDE
 #define LF_FL8_SEER_WIDE 0
 #endif
@@ -292,7 +293,9 @@ inline MetaBuf16& metaDev16() {
 }
 #if LF_FL8_SEER_WIDE
 // One allocation a job, before its first pass: the bias maxima of the tiles, then the masks [ceil(n/4)][heads][64].
-struct MetaWide { float* bMax = nullptr; uint32_t* sp = nullptr; int n = 0, heads = 0; };
+// Both stacks use the same stream, so each launch can reuse the maximum
+// allocation. Match each enabled head count exactly, never by capacity.
+struct MetaWide { float* bMax = nullptr; uint32_t* sp = nullptr; int n = 0, heads = 0, msaHeads = 0; };
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);

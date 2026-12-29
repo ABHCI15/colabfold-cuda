@@ -72,7 +72,8 @@ inline bool prepareSeer16(int n) {
   return true;
 }
 #if LF_FL8_SEER_WIDE
-inline bool prepareSeerWide(int n, int heads) {
+inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
+  const int heads = std::max(pairHeads, msaHeads);
   auto& m = seer::metaWide();
   if (capturingNow() || m.sp || n < 1 || n > seer::MAX_N16 || heads < 1 || heads > seer::MAX_H) return false;
   const size_t scores = (size_t)heads * seer::MAX_TILES16 * seer::MAX_TILES16 * sizeof(float);
@@ -83,7 +84,7 @@ inline bool prepareSeerWide(int n, int heads) {
   const auto err = lfMalloc(&b, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores), n, heads};
+  m = {b, reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores), n, pairHeads, msaHeads};
   return true;
 }
 inline void releaseSeerWide() {
@@ -3095,22 +3096,23 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
 #if LF_FL_SP_PASSES != 0
-        // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886;
-        //  keep this path active when LF_FL_SP_SEER=1 too since p.spPrebuilt stays false and #886 writes buf[0]=1)
-        p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
-                   r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
-#endif
+        const bool sparse = SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack &&
+                            p.outSc >= 16.f && r == (size_t)n && qt1 >= 4;
 #if LF_FL8_SEER_WIDE
-        // (a job of the wide selector: its own masks, or this launch stays dense. In flash90_d32_tu.cu, which launches these - not af3.cu)
+        // Avoid allocating #886's separate scratch before replacing it with
+        // the wide masks. An unselected stack in a wide job stays dense.
         if (auto& wide = seer::metaWide(); wide.sp) {
           p.spBuf = nullptr;
-          if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f && r == (size_t)n &&
-              n == wide.n && heads == wide.heads && qt1 >= 4 && qt1 <= seer::MAX_TILES16) {
+          if (sparse && n == wide.n && (heads == wide.heads || heads == wide.msaHeads) && qt1 <= seer::MAX_TILES16) {
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
                                        seer::FL16_CHAIN_FLOOR_MASK, wide.bMax, wide.sp, STREAM);
             p.spBuf = wide.sp;
             p.spPrebuilt = true;
           }
+        } else
+#endif
+        {
+          p.spBuf = (sparse && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 <= 32) ? spBufDev() : nullptr;
         }
 #endif
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, PV8_E5_MODEL);

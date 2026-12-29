@@ -805,7 +805,7 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_FL_SEER16_MODELS
 #define LF_FL_SEER16_MODELS 1
 #endif
-  int seerWideHeads = 0;   // (LF_FL8_SEER_WIDE: the heads of its model's pair attention)
+  int seerWideHeads = 0, seerWideMsaHeads = 0;
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #endif
   {
@@ -826,6 +826,7 @@ static int foldMain(int argc, char** argv) {
     seer8Box = seer8Model && seerBit == 1;
 #if LF_FL8_SEER_WIDE
     seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 : ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 : 0;
+    seerWideMsaHeads = ((LF_FL8_SEER_WIDE & 4) && m == "mol1") ? 14 : 0;
 #endif
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
 #endif
@@ -1573,10 +1574,10 @@ static int foldMain(int argc, char** argv) {
     constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
 #if LF_FL8_SEER_WIDE
-    const bool seer8WideJob = seerWideHeads > 0 && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
+    const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
         flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        fl90::prepareSeerWide(t.n, seerWideHeads);
+        fl90::prepareSeerWide(t.n, seerWideHeads, seerWideMsaHeads);
 #else
     constexpr bool seer8WideJob = false;
 #endif

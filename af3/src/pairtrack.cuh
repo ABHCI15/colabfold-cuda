@@ -5250,7 +5250,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
 #if LF_FL_SP_PASSES != 0
-        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+        bool sparseBlock = fl90::pairformerSparseEligible(pre.c_str());
+#if (LF_FL8_SEER_WIDE & 4) && defined(LF_AF3_MAIN_TU)
+        // Only the packed wide selector may skip MSA pair tiles. Keep the
+        // bias-only fallback and all 128-channel paths on their old policy.
+        if (const auto& wide = seer::metaWide(); wide.sp && heads == wide.msaHeads) {
+          constexpr char prefix[] = "trunk.msaBlocks.";
+          sparseBlock = n == wide.n && C == 448 && D == 32 && pre.compare(0, sizeof(prefix) - 1, prefix) == 0;
+        }
+#endif
+        fl90::GATE_OUT.sparseOk = sparseBlock && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #endif
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
