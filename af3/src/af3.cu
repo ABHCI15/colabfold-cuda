@@ -796,6 +796,10 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRI_CHROUTE_Q4
+    trimul_chroute_q4::modelOn = (LF_TRI_CHROUTE_Q4 == 2 || m == "openbind0") && lfmath::allowApprox() &&
+        !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
+#endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
     seerOpenBind = m == "openbind0";
 #endif
@@ -1628,6 +1632,12 @@ static int foldMain(int argc, char** argv) {
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
+#if LF_TRI_CHROUTE_Q4
+    if (LEVERS.erase(trimul_chroute_q4::workKey)) {
+      SCRATCH_ASKED.erase(trimul_chroute_q4::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_chroute_q4::workKey });
+    }
+#endif
 #if LF_OPM_HAD64_I8
     // The graph is gone and no later stage needs the INT8 contraction.
     // If the MSA was shallow the private buffer can still be resident.

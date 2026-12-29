@@ -1064,6 +1064,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #endif
 
 #include "tricontract.cuh"
+#include "trimul_chroute_q4.h"
 #if LF_TRICONTRACT_H16_SM12
 #include "th16h.cuh"        // (sm_120 --approx: the bf16 contraction on TMA + f16 MMAs, the scale hoisted into triIn256K)
 #endif
@@ -2010,6 +2011,45 @@ inline size_t triPlaneElements(size_t plane, int C, int K) {
 #endif
   return plane * C;
 }
+#if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
+namespace trimul_chroute_q4 {
+inline LF_TLS bool modelOn = false;
+// Private to the trunk. A captured graph may retain the pointer across the
+// intervening MSA, template and pairformer scratch releases.
+constexpr const char* workKey = "chq4.work";
+inline bool tryProduct(const std::string& pre, bool outgoing, int np, size_t cs, int C, int products,
+                       float alpha, const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+  if (!modelOn || SCRATCH_NS || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      strcmp(MEM_PHASE, "trunk") != 0 || products > C ||
+      !eligible(ccOf(), np, np, cs, np, cs, products)) return false;
+  static const std::string head = "trunk.pairformerBlocks.";
+  if (pre.compare(0, head.size(), head) != 0) return false;
+  const int k = std::atoi(pre.c_str() + head.size());
+  if (!M.has(head + std::to_string(k + 1) + ".singleChannels")) return false;
+
+  // Reserve for the full stack width even when the first triangle has fewer
+  // live planes. The channel split and pointer lists are rebuilt on device.
+  const size_t bytes = scratchBytes(np, C);
+  auto plan = LEVERS.find(workKey);
+  if (plan == LEVERS.end()) {
+    if (capturingNow() || !leverForScratch(workKey, {{workKey, bytes}})) return false;
+    if (!scratch<unsigned char>(workKey, bytes, false)) {
+      LEVERS.at(workKey).taken = false;
+      SCRATCH_ASKED.erase(workKey);
+      return false;
+    }
+    (void)fl90::pvOvfDev();
+  } else if (!plan->second.taken || plan->second.reserved < bytes) return false;
+  auto held = SCRATCH.find(workKey);
+  if (held == SCRATCH.end() || !held->second.first || held->second.second < bytes || !fl90::pvOvfSlot()) return false;
+  fl90::PV_HACC_USED = true;
+  CB(run(H, STREAM, outgoing, np, np, cs, np, cs, products, alpha, a, b, p,
+         static_cast<unsigned char*>(held->second.first), fl90::pvOvfSlot()));
+  return true;
+}
+}  // namespace trimul_chroute_q4
+#endif
+
 // The 128-channel triangle's three fused kernels, on operand planes of type AB.
 // Everything below them is already templated - triIn128<TA> writes its planes as TA, triOut128<TP> reads
 // its product as TP - and only this block's declarations were fixed at bf16.  AB = half is for a card
@@ -2031,7 +2071,12 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
                        triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
                        reinterpret_cast<__nv_bfloat16*>(ab), reinterpret_cast<__nv_bfloat16*>(bb), t2, n, np, cs, nullptr);
   if (!inDone) triIn128<AB>(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
-  triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
+#if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
+  bool routed = false;
+  if constexpr (bf16ab) routed = trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, C, alpha, ab, bb, pb);
+  if (!routed)
+#endif
+    triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
@@ -2625,7 +2670,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             });
           }
-          triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+#if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
+          if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
+#endif
+            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
 #if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
           if constexpr (CC == 320 || CC == 448) {
             if (products < K) {
