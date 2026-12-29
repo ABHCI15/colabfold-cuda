@@ -19,13 +19,13 @@
 #define LF_TINW90_F16_C512 1
 #endif
 #ifndef LF_TINW90_FP8_C512
-#define LF_TINW90_FP8_C512 0
+#define LF_TINW90_FP8_C512 1
 #endif
 #ifndef LF_TINW90_FP8_C512_T2_E8
-#define LF_TINW90_FP8_C512_T2_E8 1  // 0 keeps t2 in half for a matched gate comparison
+#define LF_TINW90_FP8_C512_T2_E8 0  // 0 keeps t2 in half for a matched gate comparison
 #endif
 #ifndef LF_TINW90_FP8_C512_CENTERED
-#define LF_TINW90_FP8_C512_CENTERED 0
+#define LF_TINW90_FP8_C512_CENTERED 1
 #endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
