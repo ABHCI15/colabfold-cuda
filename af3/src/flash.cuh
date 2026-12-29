@@ -4402,6 +4402,36 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
     }
   }
 #endif
+#if LF_FLASH8H_BFW_SM12 && defined(LF_AF3_MAIN_TU)
+  if (((ccOf() == 120 && gemm16Sms() >= LF_FLASH8H_BFW_SM12_SMS) || (LF_FLASH8H_BFW_SM121 && ccOf() == 121)) &&
+      !qBias && heads > 0 && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
+    const int q64 = (n + 63) >> 6;
+    if (n >= LF_FLASH8H_BFW_SM12_MIN && ((q64 & 1) == 0 || n >= LF_FLASH8H_BFW_SM12_ODD) &&
+        (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
+      static LF_TLS int stateH12 = -1;
+      if (stateH12 < 0 && !capturingNow()) stateH12 = flash8_ada::readyH16Sm12() ? 1 : 0;
+      if (stateH12 == 1) {
+#if LF_GATE_OUT_SM12
+        const bool ng = go12::GATE_OUT12.in;
+#else
+        const bool ng = false;
+#endif
+        flash8_ada::launchH16Sm12(q8, ng, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, sw12, ovf12, STREAM
+#if LF_GRID_QG_PACK
+            , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+            , vCorr
+#endif
+            );
+#if LF_GATE_OUT_SM12
+        if (ng) go12::GATE_OUT12.att = true;
+#endif
+        return true;
+      }
+    }
+  }
+#endif
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) {            // (go12: no gate quarter was written - the same kernel, ungated)
     if (q8) {
