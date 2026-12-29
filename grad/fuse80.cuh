@@ -1,22 +1,29 @@
 // sm_80 (A100 / A30) fused BF16 training kernels for Pairformer / Evoformer (Wave-3 v3):
 //   - gtFwdFused80K      : 2Mx4N warp-tiled fused LayerNorm + W1 + SwiGLU + W2 + coalesced float4 residual
-//   - gtBwdChunk80K<DX>  : 2Mx4N warp-tiled chunked W1 recompute + dg + SwiGLU bwd + dxn + FUSED lnBackward
+//   - gtBwdChunk80K<DX>  : 2Mx4N warp-tiled chunked W1 recompute + dg + SwiGLU bwd + dxn (BF16-rounded) + FUSED lnBackward
 //                          (deletes dxnC buffer and 5-8 lnBackward launches; FixedSum deterministic!)
-//   - triProj80K         : BM=128 BK=32 cp.async TriMul fused projection with fast-rcp sigmoid (2 CTAs/SM)
+//   - triProj80K         : BM=128 BK=32 cp.async TriMul fused projection (2 CTAs/SM)
 //   - outGateDpoBf8K     : lightweight TriMul dpo = dout * og (defers dgl to chunked phase)
 //   - triMergeDxLn80K    : 43 KB aliased-SMEM (3 CTAs/SM!) mega-fused TriMul mergeGateBwd + outGateBwd
-//                          + dxn=dpre@W^T (batched LDSM) + FUSED lnBackward (deletes mmBTBf, dxnC, and lnIn bwd!)
+//                          + dxn=dpre@W^T (batched LDSM, BF16-rounded) + FUSED lnBackward
 //   - triMergeOutBwd80K  : sm_75-portable fallback for chunked TriMul dpre prep
-//   - lnFwd128K          : single-pass bit-exact stride-32 LayerNorm forward for C=128
+//   - lnFwd128K          : single-pass bit-exact stride-32 LayerNorm forward for C=128 (non-transposed rows, inner==0)
 //
-// Guarded under LF_GRAD_FUSE80 (default 0) and runtime sm_80..sm_87 / ptxVersion in [80, 89) verification for T4 (sm_75) portability.
+// Guarded under LF_GRAD_FUSE80 (default 0) and per-device capture-safe sm_80 (cc == 80, ptxVersion == 80) +
+// __CUDA_ARCH__ >= 800 checks (optional LF_GRAD_FUSE80_ALLOW_SM86=1 for sm_86 unit-test coverage).
 #pragma once
+#include <array>
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <mutex>
 
 #ifndef LF_GRAD_FUSE80
 #define LF_GRAD_FUSE80 0
+#endif
+#ifndef LF_GRAD_FUSE80_ALLOW_SM86
+#define LF_GRAD_FUSE80_ALLOW_SM86 0
 #endif
 
 #if LF_GRAD_FUSE80 && !defined(GRAD_F64)
@@ -24,31 +31,87 @@
 namespace grad {
 namespace fuse80 {
 
-// Runtime check: requires Ampere (sm_80..sm_87) hardware, opt-in SMEM headroom, AND ptxVersion in [80, 89)
-// (protects sm_75 T4 binaries and prevents launching Ampere-tuned kernels on Ada/Hopper/Blackwell).
-template <class Fn>
-inline bool canRunSm80(Fn fn, size_t needSmem = 0) {
-  int dev = 0, maj = 0, min = 0, optin = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+// Thread-local dispatch trace for gates (zero runtime overhead on host; confirms each path fired).
+enum SeenBits : unsigned {
+  SEEN_GT_FWD         = 1u << 0,
+  SEEN_GT_BWD_BF      = 1u << 1,
+  SEEN_GT_BWD_F32     = 1u << 2,
+  SEEN_TRI_PROJ       = 1u << 3,
+  SEEN_TRI_MERGE_MEGA = 1u << 4,
+  SEEN_TRI_MERGE_FALL = 1u << 5,
+  SEEN_LN_FWD_128     = 1u << 6,
+  SEEN_GRID_GATE8     = 1u << 7,
+};
+inline thread_local unsigned FUSE80_SEEN = 0;
+
+// Per-device hardware & loaded-code check: strictly sm_80 (cc == 80, ptxVersion == 80) in production
+// (A100/A30 are the measured 164 KB SMEM cards; gtBwdChunk80K at 76.3 KB drops to 1 CTA/SM on sm_86).
+// Clears any sticky CUDA error so callers can cleanly fall back.
+inline bool deviceOk(int dev, const void* fn, size_t needSmem = 0) {
+  int maj = 0, min = 0, optin = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    cudaGetLastError();
     return false;
   }
   const int cc = maj * 10 + min;
-  if (cc < 80 || cc >= 89 || (size_t)optin < needSmem) return false;
+#if LF_GRAD_FUSE80_ALLOW_SM86
+  if (cc != 80 && cc != 86) return false;
+#else
+  if (cc != 80) return false;
+#endif
+  if ((size_t)optin < needSmem) return false;
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(fn)) != cudaSuccess) return false;
+  if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+#if LF_GRAD_FUSE80_ALLOW_SM86
   return attr.ptxVersion >= 80 && attr.ptxVersion < 89;
+#else
+  return attr.ptxVersion == 80;
+#endif
+}
+
+template <class Fn>
+inline bool prepKernel(int dev, Fn fn, size_t needSmem, bool setAttr) {
+  if (!deviceOk(dev, reinterpret_cast<const void*>(fn), needSmem)) return false;
+  if (setAttr && cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)needSmem) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+// Per-device, thread-safe, CUDA-graph-capture-safe initializer (returns 0 on failure or active capture while cold;
+// otherwise 0x80u | init-result bitmask).
+template <class InitFn>
+inline uint8_t getState(std::mutex& mu, std::array<std::atomic<uint8_t>, 64>& cache,
+                        cudaStream_t stream, InitFn&& initFn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  uint8_t st = dev < (int)cache.size() ? cache[dev].load(std::memory_order_acquire) : uint8_t(0);
+  if (st & 0x80u) return st;
+  std::lock_guard<std::mutex> hold(mu);
+  st = dev < (int)cache.size() ? cache[dev].load(std::memory_order_relaxed) : uint8_t(0);
+  if (st & 0x80u) return st;
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess) {
+    cudaGetLastError();
+    return 0;
+  }
+  if (cs != cudaStreamCaptureStatusNone) return 0;
+  st = (uint8_t)(0x80u | (initFn(dev) & 0x7fu));
+  if (dev < (int)cache.size()) cache[dev].store(st, std::memory_order_release);
+  return st;
 }
 
 __device__ __forceinline__ float bfr80(float x) { return __bfloat162float(__float2bfloat16(x)); }
-__device__ __forceinline__ float sig80(float x) {
-  float y;
-  const float d = 1.f + __expf(-x);
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(d));
-  return y;
-}
+__device__ __forceinline__ float sig80(float x) { return 1.f / (1.f + __expf(-x)); }
 __device__ __forceinline__ uint32_t packBf2(float a, float b) {
   const __nv_bfloat162 r = __floats2bfloat162_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&r);
@@ -273,8 +336,8 @@ __global__ void __launch_bounds__(256, 2) gtFwdFused80K(GtFwd80Params p) {
         const int row = wm * 32 + m * 16 + g + h * 8;
         const float a0 = bfr80(ha[m][2 * h]),     b0 = bfr80(hb[m][2 * h]);
         const float a1 = bfr80(ha[m][2 * h + 1]), b1 = bfr80(hb[m][2 * h + 1]);
-        const float g0 = a0 * sig80(a0) * b0;
-        const float g1 = a1 * sig80(a1) * b1;
+        const float g0 = a0 / (1.f + __expf(-a0)) * b0;
+        const float g1 = a1 / (1.f + __expf(-a1)) * b1;
         *reinterpret_cast<uint32_t*>(Gs + row * LG + cG) = packBf2(g0, g1);
       }
     }
@@ -515,7 +578,8 @@ __global__ void __launch_bounds__(256, 2) gtBwdChunk80K(GtBwd80Params<DX> p) {
         const int row = wm * 32 + m * 16 + g + h * 8;
         const float a0 = bfr80(ha[m][2 * h]),     b0 = bfr80(hb[m][2 * h]),     d0 = bfr80(dg[m][2 * h]);
         const float a1 = bfr80(ha[m][2 * h + 1]), b1 = bfr80(hb[m][2 * h + 1]), d1 = bfr80(dg[m][2 * h + 1]);
-        const float s0 = sig80(a0), s1 = sig80(a1);
+        const float e0 = 1.f + __expf(-a0), e1 = 1.f + __expf(-a1);
+        const float s0 = 1.f / e0, s1 = 1.f / e1;
         const float dha0 = d0 * b0 * (s0 + a0 * s0 * (1.f - s0));
         const float dha1 = d1 * b1 * (s1 + a1 * s1 * (1.f - s1));
         const float dhb0 = d0 * a0 * s0;
@@ -523,7 +587,7 @@ __global__ void __launch_bounds__(256, 2) gtBwdChunk80K(GtBwd80Params<DX> p) {
         *reinterpret_cast<uint32_t*>(Dhs + row * LDH + cG)      = packBf2(dha0, dha1);
         *reinterpret_cast<uint32_t*>(Dhs + row * LDH + 32 + cG) = packBf2(dhb0, dhb1);
         if (p.gOut) {
-          *reinterpret_cast<uint32_t*>(Gs + row * LG + cG) = packBf2(a0 * s0 * b0, a1 * s1 * b1);
+          *reinterpret_cast<uint32_t*>(Gs + row * LG + cG) = packBf2(a0 / e0 * b0, a1 / e1 * b1);
         }
       }
     }
@@ -597,10 +661,11 @@ __global__ void __launch_bounds__(256, 2) gtBwdChunk80K(GtBwd80Params<DX> p) {
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int row = wm * 32 + m * 16 + g + h * 8;
+        // Round dxn through BF16 before fused LN reduction, matching base's BF16 dxn boundary.
         *reinterpret_cast<float2*>(DxnF + row * 132 + cLo) =
-            make_float2(dxnAcc[m][j][2 * h], dxnAcc[m][j][2 * h + 1]);
+            make_float2(bfr80(dxnAcc[m][j][2 * h]), bfr80(dxnAcc[m][j][2 * h + 1]));
         *reinterpret_cast<float2*>(DxnF + row * 132 + cHi) =
-            make_float2(dxnAcc[m][2 + j][2 * h], dxnAcc[m][2 + j][2 * h + 1]);
+            make_float2(bfr80(dxnAcc[m][2 + j][2 * h]), bfr80(dxnAcc[m][2 + j][2 * h + 1]));
       }
     }
   }
@@ -724,7 +789,7 @@ __global__ void __launch_bounds__(256, 2) triProj80K(TriProj80Params p) {
 
   const size_t r0 = (size_t)blockIdx.x * BM;
   if (r0 >= p.rows) return;
-  const bool vec = (p.rows & 7) == 0;
+  const bool vec = ((p.rows & 7) == 0) && !((uintptr_t)p.ab & 15);
   const int I2 = p.I2, C = p.C, P = 2 * I2 + C, GS = I2 + C;
   const int nPair = I2 >> 5, nch = nPair + (C >> 6);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -989,7 +1054,8 @@ __global__ void __launch_bounds__(256, 3) triMergeDxLn80K(TriMergeDxLn80Params p
   const int g = lane >> 2, t = lane & 3;
   const int aOff = (lane & 7) + ((lane >> 3) & 1) * 8;
   const int aColBase = (lane >> 4) * 8;
-  const bool vecCm = ((p.totalRows & 7) == 0) && ((p.rowBase & 7) == 0);
+  const bool vecCm = ((p.totalRows & 7) == 0) && ((p.rowBase & 7) == 0) &&
+                     !((uintptr_t)p.dab & 15) && !((uintptr_t)p.ab & 15);
   const uint16_t* Wp = reinterpret_cast<const uint16_t*>(p.W);
 
   auto loadW32 = [&](uint16_t* dst, int pCol0) {
@@ -1246,8 +1312,9 @@ __global__ void __launch_bounds__(256, 3) triMergeDxLn80K(TriMergeDxLn80Params p
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int row = wm * 32 + m * 16 + g + h * 8;
+        // Round dxn through BF16 before fused LN reduction, matching base's BF16 dxn boundary.
         *reinterpret_cast<float2*>(DxnF + row * 132 + c) =
-            make_float2(dxnAcc[m][j][2 * h], dxnAcc[m][j][2 * h + 1]);
+            make_float2(bfr80(dxnAcc[m][j][2 * h]), bfr80(dxnAcc[m][j][2 * h + 1]));
       }
     }
   }
@@ -1361,7 +1428,8 @@ __global__ void __launch_bounds__(256) triMergeOutBwd80K(TriMergeOutBwd80Params 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 
   if (ch < nPair) {
-    const bool vecCm = ((p.totalRows & 7) == 0) && ((p.rowBase & 7) == 0);
+    const bool vecCm = ((p.totalRows & 7) == 0) && ((p.rowBase & 7) == 0) &&
+                       !((uintptr_t)p.dab & 15) && !((uintptr_t)p.ab & 15);
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const int idx = threadIdx.x + it * 256;
@@ -1497,7 +1565,8 @@ __global__ void __launch_bounds__(256) triMergeOutBwd80K(TriMergeOutBwd80Params 
 }
 
 // ---------------------------------------------------------------------------
-// 7. Single-pass Bit-Exact C=128 LayerNorm Forward (matches lnFwdK reduction order!)
+// 7. Single-pass Bit-Exact C=128 LayerNorm Forward (matches lnFwdK reduction order;
+//    non-transposed rows only — callers with inner != 0 remain on lnFwdK!)
 // ---------------------------------------------------------------------------
 template <class X>
 __device__ __forceinline__ float ld1Scalar(const X* p) {
@@ -1547,6 +1616,43 @@ __global__ void __launch_bounds__(256) lnFwd128K(const X* __restrict__ x, const 
     st1Scalar(yr + c, (xv[k] - mu) * rs * gv + bv);
     if (xcr) xcr[c] = __float2bfloat16(xv[k] - mu);
   }
+}
+
+// Per-device, thread-safe, CUDA-capture-safe readiness helpers (all template types spelled explicitly for CUDA 12.8).
+inline bool readyGt80(cudaStream_t stream) {
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = getState(mu, cache, stream, [](int dev) -> uint8_t {
+    const bool ok =
+        prepKernel(dev, gtFwdFused80K, gtFwd80Smem(), true) &&
+        prepKernel(dev, gtBwdChunk80K<__nv_bfloat16>, gtBwd80Smem(), true) &&
+        prepKernel(dev, gtBwdChunk80K<float>, gtBwd80Smem(), true);
+    return ok ? 1u : 0u;
+  });
+  return (st & 1u) != 0;
+}
+
+inline bool readyTriProj80(cudaStream_t stream) {
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = getState(mu, cache, stream, [](int dev) -> uint8_t {
+    return prepKernel(dev, triProj80K, triProj80Smem(), true) ? 1u : 0u;
+  });
+  return (st & 1u) != 0;
+}
+
+inline bool readyTriMergeDxLn80(cudaStream_t stream) {
+  static std::mutex mu;
+  static std::array<std::atomic<uint8_t>, 64> cache{};
+  const uint8_t st = getState(mu, cache, stream, [](int dev) -> uint8_t {
+    const bool ok =
+        prepKernel(dev, triMergeDxLn80K<false, false>, triMergeDxLn80Smem(), false) &&
+        prepKernel(dev, triMergeDxLn80K<false, true>,  triMergeDxLn80Smem(), false) &&
+        prepKernel(dev, triMergeDxLn80K<true,  false>, triMergeDxLn80Smem(), false) &&
+        prepKernel(dev, triMergeDxLn80K<true,  true>,  triMergeDxLn80Smem(), false);
+    return ok ? 1u : 0u;
+  });
+  return (st & 1u) != 0;
 }
 
 }  // namespace fuse80

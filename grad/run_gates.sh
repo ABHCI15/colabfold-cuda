@@ -2,21 +2,28 @@
 # Every grad gate, built and run. Float32: the training forward against each port; float64 (-DGRAD_F64): the
 # backward against central differences of the same forward. Needs the bundles under the repository root and the AF2
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
-#   bash grad/run_gates.sh [--sm=80] [--jobs=16]     (from the repository root)
-#     --sm=<cc>    the card the tests are compiled for (sm_80 by default: an A100)
-#     --jobs=<n>   builds at a time (below)
+#   bash grad/run_gates.sh [--sm=80] [--jobs=16] [--define=NAME[=VAL]]...  (from the repository root)
+#     --sm=<cc>            the card the tests are compiled for (sm_80 by default: an A100)
+#     --jobs=<n>           builds at a time (below)
+#     --define=NAME[=VAL]  extra -D macro passed to nvcc (repeatable)
 set -u
-SM=80; J=16
+SM=80; J=16; DEFS=()
 for a in "$@"; do
   case "$a" in
     --sm=[0-9]*) SM="${a#--sm=}" ;;
     --jobs=[1-9]*) J="${a#--jobs=}" ;;
-    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>)" >&2; exit 1 ;;
+    --define=*)
+      d="${a#--define=}"
+      case "$d" in
+        ''|*[!A-Za-z0-9_=.-]*) echo "invalid --define= value: $d" >&2; exit 1 ;;
+      esac
+      DEFS+=("-D$d") ;;
+    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>, --define=NAME[=VAL])" >&2; exit 1 ;;
   esac
 done
 case "$SM/$J" in *[!0-9a]*/*|*/*[!0-9]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
 cd "$(dirname "$0")/.."   # (this repository's root)
-NV="nvcc -std=c++17 -arch=sm_$SM"
+NV=(nvcc -std=c++17 "-arch=sm_$SM" ${DEFS[@]+"${DEFS[@]}"})
 fail=0
 run() {
   echo "== $*"
@@ -35,7 +42,7 @@ build() {
   while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
   rm -f "$out"   # (a failed build must not leave a stale binary for the runs)
   # wait -n may reap this job before built(). Only a successful compiler writes the marker.
-  ( $NV "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
+  ( "${NV[@]}" "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
 }
 built() {   # every build finished, its errors printed
   wait
@@ -49,6 +56,7 @@ built() {   # every build finished, its errors printed
   rm -rf "$BL"
 }
 build grad/test-flash -O1 grad/test_flash.cu
+build grad/test-fuse80 -O2 grad/test_fuse80.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
 build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
@@ -131,6 +139,7 @@ built
 # single blocks. (The three-block stack in float32 holds ~2.7M ReLU inputs, and a tie among them is a coin toss on
 # the arithmetic's last bit, not a defect: it moved with an unrelated change of rounding, see README.)
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
+run grad/test-fuse80                                    # sm_80 BF16 Pairformer/TriMul fused kernels gate (skips when LF_GRAD_FUSE80=0)
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
 run grad/test-af2-frozen --L=128 --S=64 --blocks=4      # frozen weights, DETERMINISTIC, forwardOnly
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks

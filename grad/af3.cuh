@@ -104,7 +104,7 @@ inline GtSave gtForwardBf(const GatedTransition& t, const real* x, real* out, si
   if (t.C == 128 && t.F > 0 && t.F % 32 == 0 && !t.t1.hasBias && !t.t2.hasBias && !t.t1.trans && !t.t2.trans &&
       !t.ln.saveBf && rows >= 1024 && !((uintptr_t)x & 15) && !((uintptr_t)out & 15) &&
       (!residIn || !((uintptr_t)residIn & 15)) && (!t.ln.g.w || !((uintptr_t)t.ln.g.w & 15)) &&
-      (!t.ln.b.w || !((uintptr_t)t.ln.b.w & 15)) && fuse80::canRunSm80(fuse80::gtFwdFused80K, fuse80::gtBwd80Smem())) {
+      (!t.ln.b.w || !((uintptr_t)t.ln.b.w & 15)) && fuse80::readyGt80(STREAM)) {
     s.fused80 = true;
     bf* xb = bfGet(rows * t.C);
     s.ln = {x, ARENA.get(rows), ARENA.get(rows), nullptr};
@@ -112,11 +112,7 @@ inline GtSave gtForwardBf(const GatedTransition& t, const real* x, real* out, si
     Scratch sc;
     bf* W1 = toBf(t.t1.w.w, (size_t)t.C * 2 * t.F);
     bf* W2 = toBf(t.t2.w.w, (size_t)t.F * t.C);
-    static bool attr = false;
-    if (!attr) {
-      GK(cudaFuncSetAttribute(fuse80::gtFwdFused80K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fuse80::gtFwd80Smem()));
-      attr = true;
-    }
+    fuse80::FUSE80_SEEN |= fuse80::SEEN_GT_FWD;
     fuse80::GtFwd80Params p{x, t.ln.g.w, t.ln.b.w, W1, W2, residIn, xb, s.ln.mean, s.ln.rstd, out, rows, t.F, t.ln.eps, beta};
     fuse80::gtFwdFused80K<<<(unsigned)((rows + 63) / 64), 256, fuse80::gtFwd80Smem(), STREAM>>>(p);
     return s;
@@ -149,6 +145,14 @@ inline void gtBackwardBf(GatedTransition& t, const GtSave& s, const PD* dout, PD
   if constexpr (sizeof(PD) == 2) db = dout; else db = toBf(dout, rows * t.C);
 #if LF_GRAD_FUSE80
   if (s.fused80) {
+    // gtBwdChunk80K reads db with 16-byte cp.async.cg; stage misaligned BF16 dout into an aligned buffer.
+    if constexpr (sizeof(PD) == 2) {
+      if ((uintptr_t)db & 15) {
+        bf* dbAligned = bfGet(rows * t.C);
+        GK(cudaMemcpyAsync(dbAligned, db, rows * t.C * sizeof(bf), cudaMemcpyDeviceToDevice, STREAM));
+        db = dbAligned;
+      }
+    }
     bf* W1 = toBf(t.t1.w.w, (size_t)t.C * 2 * t.F);
     bf* W2 = toBf(t.t2.w.w, (size_t)t.F * t.C);
     // Balanced chunking within gridBwd scratch envelope (<=196K rows for F=512: 3ch at N=768, 6ch at N=1024;
@@ -163,27 +167,17 @@ inline void gtBackwardBf(GatedTransition& t, const GtSave& s, const PD* dout, PD
     bf* dbCopy = needDbCopy ? bfGet(rcMax * t.C) : nullptr;
     bf* dhC    = t.t1.w.g ? bfGet(rcMax * 2 * t.F) : nullptr;
     const FixedSum fg(t.ln.g.g, (size_t)t.ln.C), fb(t.ln.b.g, (size_t)t.ln.C);
-    if constexpr (sizeof(PD) == 2) {
-      static bool attrBf = false;
-      if (!attrBf) {
-        GK(cudaFuncSetAttribute(fuse80::gtBwdChunk80K<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fuse80::gtBwd80Smem()));
-        attrBf = true;
-      }
-    } else {
-      static bool attrF = false;
-      if (!attrF) {
-        GK(cudaFuncSetAttribute(fuse80::gtBwdChunk80K<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fuse80::gtBwd80Smem()));
-        attrF = true;
-      }
-    }
+    (void)fuse80::readyGt80(STREAM);
     for (size_t r0 = 0; r0 < rows; r0 += R) {
       const size_t r = std::min(R, rows - r0);
       if constexpr (sizeof(PD) == 2) {
+        fuse80::FUSE80_SEEN |= fuse80::SEEN_GT_BWD_BF;
         fuse80::GtBwd80Params<__nv_bfloat16> p{
             xb + r0 * t.C, db + r0 * t.C, W1, W2, s.ln.x + r0 * t.C, s.ln.mean + r0, s.ln.rstd + r0, t.ln.g.w,
             dx + r0 * t.C, t.ln.g.g, t.ln.b.g, fg.fx(), fb.fx(), dbCopy, gC, dhC, r, t.F};
         fuse80::gtBwdChunk80K<__nv_bfloat16><<<(unsigned)((r + 63) / 64), 256, fuse80::gtBwd80Smem(), STREAM>>>(p);
       } else {
+        fuse80::FUSE80_SEEN |= fuse80::SEEN_GT_BWD_F32;
         fuse80::GtBwd80Params<float> p{
             xb + r0 * t.C, db + r0 * t.C, W1, W2, s.ln.x + r0 * t.C, s.ln.mean + r0, s.ln.rstd + r0, t.ln.g.w,
             dx + r0 * t.C, t.ln.g.g, t.ln.b.g, fg.fx(), fb.fx(), dbCopy, gC, dhC, r, t.F};
@@ -400,10 +394,11 @@ inline void gridBackwardBf(GridAttn& g, const Dialect& d, const GridSave& s, con
       if constexpr (sizeof(PD) == 2) dyb = dy; else dyb = toBf(dy, nn * g.C);
       bf* dog = bfGet(nn * HD);
       linearBwdBf(g.out, og, dyb, dog, nn);
-      if (g.D % 8 == 0 && g.D <= 256 && !((g.D / 8) & (g.D / 8 - 1)) && P % 8 == 0 && 256 % (HD / 8) == 0 &&
+      if (g.D > 0 && g.D % 8 == 0 && g.D <= 256 && !((g.D / 8) & (g.D / 8 - 1)) && P % 8 == 0 && 256 % (HD / 8) == 0 &&
           !((uintptr_t)dog & 15) && !((uintptr_t)ob & 15) && !((uintptr_t)gt & 15) &&
           !((uintptr_t)dO & 15) && !((uintptr_t)(dqkvg + 3 * HD) & 15)) {
         gateSummed = true;
+        fuse80::FUSE80_SEEN |= fuse80::SEEN_GRID_GATE8;
         const FixedSum fs(g.gate.hasBias ? g.gate.b.g : nullptr, (size_t)HD);
         const size_t gSmem = (g.gate.hasBias && g.gate.b.g) ? (size_t)(256 / (HD / 8)) * HD * sizeof(float) : 0;
         gateBwdLdDiBf8K<<<432, 256, gSmem, STREAM>>>(
@@ -918,7 +913,9 @@ inline PairformerSave pairformerForward(Pairformer& b, const Dialect& d, const r
         b.pairTrans.C == 128 && b.pairTrans.F > 0 && b.pairTrans.F % 32 == 0 &&
         !b.pairTrans.t1.hasBias && !b.pairTrans.t2.hasBias && !b.pairTrans.t1.trans && !b.pairTrans.t2.trans &&
         !b.pairTrans.ln.saveBf && nn >= 1024 && !((uintptr_t)s.p4 & 15) && !((uintptr_t)pairOut & 15) &&
-        fuse80::canRunSm80(fuse80::gtFwdFused80K, fuse80::gtBwd80Smem())) {
+        (!b.pairTrans.ln.g.w || !((uintptr_t)b.pairTrans.ln.g.w & 15)) &&
+        (!b.pairTrans.ln.b.w || !((uintptr_t)b.pairTrans.ln.b.w & 15)) &&
+        fuse80::readyGt80(STREAM)) {
       s.pair5 = nullptr;
       s.pt = gtForwardBf(b.pairTrans, s.p4, pairOut, nn, 0.f, s.p4);
     } else

@@ -142,6 +142,7 @@ inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, 
     bf* xb = bfGet(rows * ln.C);
 #if LF_GRAD_FUSE80
     if (ln.C == 128) {
+      fuse80::FUSE80_SEEN |= fuse80::SEEN_LN_FWD_128;
       fuse80::lnFwd128K<float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb);
       s.xb = xb; s.x = nullptr;
       return s;
@@ -153,6 +154,7 @@ inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, 
   }
 #if LF_GRAD_FUSE80
   if (ln.C == 128) {
+    fuse80::FUSE80_SEEN |= fuse80::SEEN_LN_FWD_128;
     fuse80::lnFwd128K<float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, nullptr);
     return s;
   }
@@ -166,6 +168,7 @@ inline LnSave lnForward(const LayerNorm& ln, const bf* x, bf* y, size_t rows, bo
   bf* xb = bfGet(rows * ln.C);
 #if LF_GRAD_FUSE80
   if (ln.C == 128) {
+    fuse80::FUSE80_SEEN |= fuse80::SEEN_LN_FWD_128;
     fuse80::lnFwd128K<__nv_bfloat16, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb);
     s.xb = xb;
     return s;
@@ -1166,6 +1169,9 @@ __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __re
   const int T = D / 8, W8 = H * T;   // (a row's eight-channel groups)
   const int cg = threadIdx.x % W8, rg = threadIdx.x / W8, RG = blockDim.x / W8;
   const int h = cg / T, c8 = cg % T;
+  const int lane = threadIdx.x & 31;
+  // Exact converged T-lane subgroup mask for this (rg, h) head (safe when rows is odd and W8 < 32).
+  const unsigned mask = T == 32 ? ~0u : (((1u << T) - 1u) << (lane & ~(T - 1)));
   float bs[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   for (size_t row = (size_t)blockIdx.x * RG + rg; row < rows; row += (size_t)gridDim.x * RG) {
     const size_t t = row * W8 + cg, i = (row * ld + (size_t)h * D) / 8 + c8;
@@ -1188,7 +1194,7 @@ __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __re
     }
     dO[t] = X4;
     dgp[i] = D4;
-    for (int off = T / 2; off; off >>= 1) acc += __shfl_xor_sync(~0u, acc, off);
+    for (int off = T / 2; off; off >>= 1) acc += __shfl_xor_sync(mask, acc, off);
     if (c8 == 0) { const size_t b = row / Q, q = row % Q; Di[(b * H + h) * Q + q] = acc; }
   }
   if (!gGate) return;
@@ -1447,13 +1453,7 @@ __global__ void swigluBf8K(const uint4* __restrict__ h, uint4* __restrict__ g, s
   float a[8], b[8], o[8];
   bf8(h[r * 2 * F8 + f], a); bf8(h[r * 2 * F8 + F8 + f], b);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-#if LF_GRAD_FUSE80
-    o[i] = a[i] * fuse80::sig80(a[i]) * b[i];
-#else
-    o[i] = a[i] / (1.f + __expf(-a[i])) * b[i];
-#endif
-  }
+  for (int i = 0; i < 8; ++i) o[i] = a[i] / (1.f + __expf(-a[i])) * b[i];
   g[t] = bf8(o);
 }
 __global__ void swigluBwdBf8K(const uint4* __restrict__ h, const uint4* __restrict__ dg, uint4* __restrict__ dh, size_t rows, int F) {
@@ -1464,11 +1464,7 @@ __global__ void swigluBwdBf8K(const uint4* __restrict__ h, const uint4* __restri
   bf8(h[r * 2 * F8 + f], a); bf8(h[r * 2 * F8 + F8 + f], b); bf8(dg[t], d);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-#if LF_GRAD_FUSE80
-    const float sg = fuse80::sig80(a[i]);
-#else
     const float sg = 1.f / (1.f + __expf(-a[i]));
-#endif
     da[i] = d[i] * b[i] * (sg + a[i] * sg * (1.f - sg)); db[i] = d[i] * a[i] * sg;
   }
   dh[r * 2 * F8 + f] = bf8(da); dh[r * 2 * F8 + F8 + f] = bf8(db);

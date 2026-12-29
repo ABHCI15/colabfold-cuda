@@ -579,12 +579,10 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
   bf* ab = bfGet(rows * I2);                                      // channel-major a then b
   dim3 b(32, 8);
 #if LF_GRAD_FUSE80
-  if (m.C == 128 && I2 % 32 == 0 && rows >= 1024 && fuse80::canRunSm80(fuse80::triProj80K, fuse80::triProj80Smem())) {
-    static bool attr80 = false;
-    if (!attr80) {
-      GK(cudaFuncSetAttribute(fuse80::triProj80K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fuse80::triProj80Smem()));
-      attr80 = true;
-    }
+  if (m.C == 128 && I2 % 32 == 0 && rows >= 1024 &&
+      !((uintptr_t)xn & 15) && !((uintptr_t)W & 15) && !((uintptr_t)gs & 15) &&
+      fuse80::readyTriProj80(STREAM)) {
+    fuse80::FUSE80_SEEN |= fuse80::SEEN_TRI_PROJ;
     fuse80::TriProj80Params tp{xn, W, bias, m.masked ? mask : nullptr, ab, gs, rows, I2, m.C, m.interleaved ? 1 : 0};
     fuse80::triProj80K<<<(unsigned)((rows + 127) / 128), 256, fuse80::triProj80Smem(), STREAM>>>(tp);
   } else
@@ -713,9 +711,11 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
                    fGate(m.gate.hasBias ? m.gate.b.g : nullptr, (size_t)I2);
     real* dW = needDw ? ARENA.get((size_t)m.C * P) : nullptr;
     const bool lnXAligned = s.lnIn.xb ? !((uintptr_t)s.lnIn.xb & 7) : !((uintptr_t)s.lnIn.x & 15);
-    const bool useMega80 = lnXAligned && !((uintptr_t)dpair & 7) && (!m.lnIn.g.w || !((uintptr_t)m.lnIn.g.w & 15)) &&
-                           fuse80::canRunSm80(fuse80::triMergeDxLn80K<false, false>);
+    const bool useMega80 = lnXAligned && !((uintptr_t)dpair & 7) && !((uintptr_t)W & 15) &&
+                           (!m.lnIn.g.w || !((uintptr_t)m.lnIn.g.w & 15)) &&
+                           fuse80::readyTriMergeDxLn80(STREAM);
     if (useMega80) {
+      fuse80::FUSE80_SEEN |= fuse80::SEEN_TRI_MERGE_MEGA;
       // Mega-fused sm_80 Phase-2: deletes mmBTBf, dxnC, and all lnIn backward launches!
       // Balanced chunking (dpreC <= 430 MiB: 1ch N<=512, 2ch N=640/768, 3ch N=1024; 1ch & 0B dpreC if frozen!).
       const size_t maxR = needDw ? std::max<size_t>(64, (size_t)352256 * 640 / (size_t)P) : rows;
@@ -752,6 +752,7 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
       }
       fLnG.finish(); fLnB.finish();
     } else {
+      fuse80::FUSE80_SEEN |= fuse80::SEEN_TRI_MERGE_FALL;
       const size_t R = 196608;
       const size_t rcMax = std::min(R, rows);
       bf* dpreC = bfGet(rcMax * P);
