@@ -4070,7 +4070,13 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     // 48-95 compare different rows and the pairing is lost: those are host calls 96 apart, and
     // c % G shifts the group by 96 % G - 21, 96, 96 at 600, 1000, 1400 tokens, which matches 0 of
     // 96 offsets (KITE). Sampling on (c % 96) % G instead holds the row fixed across the pair.
-    const int gSel = (int)((c % 96u) % (unsigned)G);
+    // (c % 96) % G held the row fixed across a pair but only ever named groups 0-95, so with G =
+    // 125 at 1,000 tokens and 175 at 1,400 every row from 768 up went unsampled - the whole last
+    // quarter at 1,400 (WARP). This walks the 96 buckets across the full row range and keeps the
+    // pairing: 96/96 matching call pairs, 75/96/96 distinct groups spanning 0-74, 0-124 and 0-174,
+    // and 5 of the 20 tail calls in the last quarter, checked on CPU before adopting it.
+    const unsigned i96 = (37u * (c % 96u)) % 96u;
+    const int gSel = (int)(((2u * i96 + 1u) * (unsigned)G) / 192u);
     const int callBin = (int)((c / 2u) < (unsigned)recall::CALLB ? (c / 2u) : (unsigned)(recall::CALLB - 1));
     const int tail = c >= 192u ? 1 : 0;     // the last ten pairs sit outside the 96-call cycle
     const size_t shm = ((size_t)n + 32) * sizeof(float) + (size_t)nkBlk * sizeof(int);
