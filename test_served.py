@@ -1,5 +1,6 @@
 """Pure-CPU unit tests for served.py lifecycle, reap, startup timeout, and edge cases."""
 import os
+from pathlib import Path
 import subprocess
 import tempfile
 import unittest
@@ -84,6 +85,39 @@ class ServedTests(unittest.TestCase):
             self.assertEqual(proc_holder[0].waits, [60, None])
             self.assertEqual(proc_holder[0].poll(), -9)
 
+    def test_served_checks_shutdown_after_successful_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cold = Path(tmp) / "cold.pdb"
+            cold.touch()
+
+            def start(cmd, stdout, **kwargs):
+                stdout.write("serving\n")
+                stdout.flush()
+                jobs = Path(cmd[-1].split("=", 1)[1])
+                for i in range(2):
+                    (jobs / f"{i:03d}.done").write_text("0\n")
+                    (jobs.parent / f"case-{i}.pdb").touch()
+                return proc
+
+            for status, wait, expected in ((None, [0], None), (23, [], "23"), (None, [17], "17"),
+                                           (None, [subprocess.TimeoutExpired("server", 60), -9], "timeout")):
+                with self.subTest(expected=expected):
+                    proc = mock.Mock()
+                    proc.poll.return_value = status
+                    proc.wait.side_effect = wait
+                    with mock.patch.object(served.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                            mock.patch.object(served.subprocess, "Popen", side_effect=start), \
+                            mock.patch.object(served, "check_outputs", return_value=("ok", [])):
+                        problems = served.served("af3", ["server"], [("case", ["feat"], [], cold)], tmp)
+                    if expected is None:
+                        self.assertEqual(problems, [])
+                    else:
+                        self.assertEqual(len(problems), 1)
+                        self.assertIn(expected, problems[0])
+                    if expected == "timeout":
+                        proc.kill.assert_called_once_with()
+                        self.assertEqual(proc.wait.call_args_list, [mock.call(60), mock.call()])
+
     def test_served_handles_corrupt_done_file_without_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:
             cold = os.path.join(tmp, "cold.pdb")
@@ -97,7 +131,7 @@ class ServedTests(unittest.TestCase):
                     stdout.flush()
                     jobs_dir = [a.split("=", 1)[1] for a in cmd if a.startswith("--serve=")][0]
                     for k in (0, 1):
-                        open(os.path.join(jobs_dir, f"{k:03d}.done"), "w").write("")
+                        (Path(jobs_dir) / f"{k:03d}.done").touch()
 
                 def poll(self):
                     return self.rc

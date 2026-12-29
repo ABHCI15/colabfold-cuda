@@ -153,7 +153,7 @@ class GateTests(Files):
 class ScratchProofTests(Files):
     def subject(self, *args):
         gate = SimpleNamespace(fold_cases=lambda: [("known", [], None)])
-        served = SimpleNamespace(split=None, weights=None)
+        served = load("served.py")
         return load("dev/scratch_proof.py", "--no-build", f"--tmp={self.tmp}", *args, gate=gate, served=served)
 
     def run_proof(self, *args, first=b"ATOM  a\n", second=b"ATOM  a\n"):
@@ -234,24 +234,20 @@ class ScratchProofTests(Files):
         self.assertTrue(proc.killed)
         self.assertEqual(proc.waits, [60, None])
 
-    def test_served_run_handles_corrupt_done_and_missing_log(self):
+    def test_served_run_handles_corrupt_done_missing_log_and_shutdown_error(self):
         m = self.subject()
         m.split = lambda inputs, port: ([], [])
         m.server_for = lambda model: ([], ["true", "{dir}"], ())
         ok = subprocess.CompletedProcess([], 0, "", "")
-        for done_text, expected in (("", "invalid exit status"), ("1\n", "exit 1")):
+        for done_text, expected in (("", "invalid exit status"), ("1\n", "exit 1"), ("0\n", "status 17")):
             with self.subTest(done_text=done_text):
                 def fake_popen(cmd, stdout=None, **kw):
                     jobs = next(a.split("=", 1)[1] for a in cmd if a.startswith("--serve="))
                     stdout.write("serving\n")
                     stdout.flush()
                     (Path(jobs) / "000.done").write_text(done_text)
-                    class DoneProc:
-                        def poll(self):
-                            return 0
-                        def wait(self, timeout=None):
-                            return 0
-                    return DoneProc()
+                    (Path(jobs).parent / "00-c1.pdb").touch()
+                    return SimpleNamespace(poll=lambda: None, wait=lambda timeout: 17)
                 with patch.object(subprocess, "run", return_value=ok), patch.object(subprocess, "Popen", side_effect=fake_popen):
                     outs, err = m.served_run("0", "0", "model_1_ptm", [("c1", [])], "t", startup_timeout=1.0)
                 self.assertIsNone(outs)
