@@ -519,7 +519,7 @@ gemm_mc_rhad256_128x128_k(const int8_t* __restrict__ X8,
       const int idx = tx + u * 256;
       const int r   = idx >> 2;
       const int c   = idx & 3;
-      const int sw  = c ^ (r & 3);
+      const int sw  = c ^ ((r >> 1) & 3);
       const int gm  = bm + r;
       const int gn  = bn + r;
       cpAsync16(&smX[buf][r][sw * 4], X8 + (size_t)(gm < rows ? gm : 0) * (size_t)kCIn + (size_t)(kOff + c * 16), gm < rows);
@@ -571,13 +571,13 @@ gemm_mc_rhad256_128x128_k(const int8_t* __restrict__ X8,
       #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
         const int rL = wm + mi * 16 + ldRowA;
-        ldsm4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], &smX[cur][rL][((sub * 2 + ldChkA) ^ (rL & 3)) * 4]);
+        ldsm4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], &smX[cur][rL][((sub * 2 + ldChkA) ^ ((rL >> 1) & 3)) * 4]);
       }
       #pragma unroll
       for (int np2 = 0; np2 < 4; ++np2) {
         const int rn = wn + np2 * 16 + ldRowB;
         uint32_t rb0, rb1, rb2, rb3;
-        ldsm4(rb0, rb1, rb2, rb3, &smW[cur][rn][((sub * 2 + ldChkB) ^ (rn & 3)) * 4]);
+        ldsm4(rb0, rb1, rb2, rb3, &smW[cur][rn][((sub * 2 + ldChkB) ^ ((rn >> 1) & 3)) * 4]);
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
           mma_s8_16832(d[mi][np2 * 2][0],     d[mi][np2 * 2][1],     d[mi][np2 * 2][2],     d[mi][np2 * 2][3],
@@ -683,11 +683,12 @@ bool ready(int cc) {
 
 bool eligible(int cc, int ns, int nTok, int C, int N_out, int ldW, int ldY) {
 #if LF_DIFF_QKV_MC_I8
-  if (cc != 80 && cc != 86 && cc != 87 && cc != 89) return false;
+  if (cc != 86 && cc != 87 && cc != 89) return false;
   if (ns < 1 || ns > 65535 || nTok < 1 || nTok < LF_DIFF_QKV_MC_I8_MIN_N) return false;
   // Both the sample grid and the grouped tile grid must fit. The latter
   // also flattens its CTAs into a signed int in the kernel.
   const size_t rows = (size_t)ns * nTok;
+  if (cc == 89 && rows < 1024u) return false;
   if (rows > 65535u * 128u || N_out > INT_MAX - 127) return false;
   if (C != kCIn) return false;
   if (N_out < 64 || (N_out & 63) != 0) return false;
