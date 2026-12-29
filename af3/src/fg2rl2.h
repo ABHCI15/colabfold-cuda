@@ -16,6 +16,9 @@
 #ifndef LF_FG2RL2_ST3_SM12
 #define LF_FG2RL2_ST3_SM12 1
 #endif
+#ifndef LF_FG2RL2_ST3_SM89
+#define LF_FG2RL2_ST3_SM89 1
+#endif
 // (Ada, 512 tokens and up: on with LF_FA2_A16_SM89)
 #ifndef LF_FG2R_L2_SM89
 #define LF_FG2R_L2_SM89 1
@@ -37,7 +40,9 @@ constexpr bool SWZ_BIAS = (LF_FG2R_L2_SM12 != 2);
 constexpr int BQ = 16 * MT * WARPS;                                  // 128 (mode 1) or 192 (mode 2) queries/CTA
 constexpr int LDB = SWZ_BIAS ? BK : (BK + 8);
 constexpr size_t STAGE = (size_t)RR * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;
-constexpr size_t SMEM = (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12) ? (3 * STAGE) : (2 * STAGE);
+constexpr bool ST3_SM12 = (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12);
+constexpr bool ST3_SM89 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_ST3_SM89);
+constexpr size_t SMEM = (ST3_SM12 || ST3_SM89) ? (3 * STAGE) : (2 * STAGE);
 
 // Returns true iff native device code is present (ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
 // for all 3 instantiations (<half, false>, <half, true>, <__nv_bfloat16, false>). Called once outside capture.
