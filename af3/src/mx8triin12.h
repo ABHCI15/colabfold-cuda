@@ -14,6 +14,9 @@
 #ifndef LF_MXFP8_TRIIN_1P256_SM12
 #define LF_MXFP8_TRIIN_1P256_SM12 1  // single-pass zero-scratch C=256 (0-ULP bit-exact to 2-pass mx8ti12<256>)
 #endif
+#ifndef LF_MXFP8_TRIIN_1PWIDE_SM12
+#define LF_MXFP8_TRIIN_1PWIDE_SM12 1  // single-pass zero-scratch C in {320, 384, 512} (0-ULP bit-exact to 2-pass)
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -29,6 +32,15 @@ constexpr size_t SMEM = 512u + (size_t)3 * STG_BYTES + 6 * 8;   // 49,712 B <= 5
 #if LF_MXFP8_TRIIN_1P256_SM12
 constexpr size_t SMEM_1P256 = 512u + (size_t)3 * (64u * 64u) + (size_t)4 * (128u * 64u) +
                               (size_t)8 * (2u * 8u * 32u) + 6u * 8u;  // 49,712 B <= 50,176 B -> 2 CTAs/SM
+#endif
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+// Zero-sEpi single-pass wide triIn (sSfX overlays last TMA stage; register-shuffle a/b & t2 epilogues):
+//   C=320: BM=96, BN=128, 2x4=8w, ST=2 -> 47,648 B <= 50,176 B (2 CTAs/SM)
+//   C=384: BM=96, BN=64,  3x2=6w, ST=3 -> 49,712 B <= 50,176 B (2 CTAs/SM)
+//   C=512: BM=64, BN=128, 2x4=8w, ST=2 -> 49,696 B <= 50,176 B (2 CTAs/SM)
+constexpr size_t SMEM_1P320 = 512u + (size_t)2 * (128u * 64u) + (size_t)5 * (96u * 64u) + 4u * 8u;
+constexpr size_t SMEM_1P384 = 512u + (size_t)3 * (64u * 64u)  + (size_t)6 * (96u * 64u) + 6u * 8u;
+constexpr size_t SMEM_1P512 = 512u + (size_t)2 * (128u * 64u) + (size_t)8 * (64u * 64u) + 4u * 8u;
 #endif
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot X8 chunk (<= 16% of RTX 5090 L2)
 
