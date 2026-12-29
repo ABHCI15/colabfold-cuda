@@ -174,10 +174,18 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   }
   __syncthreads();
 
+  auto splitTile = [&](int tile) {
+#if LF_EF2_HOPPER_WAVE_GEN
+    return p.half0 && tile >= p.half0;
+#else
+    return false;
+#endif
+  };
+
   auto decodeTile = [&](int tile, int& j0, int& i0) -> bool {
 #if LF_EF2_HOPPER_WAVE_GEN
     int side = 0;
-    if (p.half0 && tile >= p.half0) {
+    if (splitTile(tile)) {
       const int h = tile - p.half0;
       tile = p.half0 + (h >> 1);
       side = h & 1;
@@ -211,25 +219,32 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
     if (warp == 0 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         int j0, i0;
-        const bool isEdge = decodeTile((int)blockIdx.x + it * (int)gridDim.x, j0, i0);
+        const int tile = (int)blockIdx.x + it * (int)gridDim.x;
+        const bool isEdge = decodeTile(tile, j0, i0);
+        const bool split = splitTile(tile);
         if (it > 0) mbar_wait(zFree, (it - 1) & 1);
-        mbar_expect(zFull, 65536);
-        const CUtensorMap* zm = &p.tm_z;
-        if constexpr (EDGE) { if (isEdge) zm = &p.tm_ze; }
+        // Z is updated in place. A full load on a split tile would also read
+        // the next CTA's rows. The store maps cover exactly one consumer.
+        mbar_expect(zFull, split ? 32768 : 65536);
+        const CUtensorMap* zm = split ? &p.tm_zo : &p.tm_z;
+        if constexpr (EDGE) { if (isEdge) zm = split ? &p.tm_zoe : &p.tm_ze; }
 #pragma unroll
         for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * 16384, zm, zFull, 64 * kc, i0, j0);
       }
     } else if (warp == 2 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         int j0, i0;
-        const bool isEdge = decodeTile((int)blockIdx.x + it * (int)gridDim.x, j0, i0);
+        const int tile = (int)blockIdx.x + it * (int)gridDim.x;
+        const bool isEdge = decodeTile(tile, j0, i0);
+        const bool split = splitTile(tile);
         if (it > 0) mbar_wait(xFree, (it - 1) & 1);
-        mbar_expect(xFull, 65536);
+        mbar_expect(xFull, split ? 32768 : 65536);
         const CUtensorMap* xm = &p.tm_x;
         int jStep = 1;
         if constexpr (EDGE) { if (isEdge) { xm = &p.tm_xe; jStep = 4; } }
 #pragma unroll
         for (int cw = 0; cw < 2; ++cw) {
+          if (cw && split) continue;
 #pragma unroll
           for (int kc = 0; kc < 4; ++kc) tma_load_3d(sX + cw * 32768 + kc * 8192, xm, xFull, i0, j0 + jStep * cw, 64 * kc);
         }
@@ -288,7 +303,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
     const bool isEdge = [&] {
       if constexpr (EDGE) {
         int tile = (int)blockIdx.x + t * (int)gridDim.x;
-        if (p.half0 && tile >= p.half0) tile = p.half0 + ((tile - p.half0) >> 1);
+        if (splitTile(tile)) tile = p.half0 + ((tile - p.half0) >> 1);
         return tile >= p.body_tiles;
       }
       return false;
