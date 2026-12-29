@@ -75,7 +75,6 @@ inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? ato
 inline int spSkipBEnv() { static const int v = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : 2; return v; }
 inline int spKEnv() { static const int v = getenv("AF3_FL_SP_K") ? atoi(getenv("AF3_FL_SP_K")) : 3; return v; }
 inline float spTauEnv() { static const float v = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f; return v; }
-inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : (spModeEnv() == 2 ? 3 : 7); return v; }
 inline int spRowTilePctEnv() { static const int v = getenv("AF3_FL_SP_ROW_TILE_PCT") ? atoi(getenv("AF3_FL_SP_ROW_TILE_PCT")) : 20; return v; }
 inline int spMassPctEnv(bool is8 = false) {
   static const int env = getenv("AF3_FL_SP_MASS_PCT") ? atoi(getenv("AF3_FL_SP_MASS_PCT")) : -1;
@@ -87,6 +86,9 @@ inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RS
 //  EVERY key, bias included - instead of tile means. One cut for all rows and both directions (ChatGPT): past the floor AF3_FL_SP_FLOOR pct
 //  a tile stays while mass x tiles >= AF3_FL_SP_THR pct; the two groups of 4 rows a block loads share their samples)
 inline int spSoftEnv() { static const int v = getenv("AF3_FL_SP_SOFT") ? atoi(getenv("AF3_FL_SP_SOFT")) : 1; return v; }
+// (#1262, fable/claude: soft selector already picks diagonal tiles by mass, so default DIAG=0 in mode 2 soft; confidence slots 96..103 keep 3 unless AF3_FL_SP_DIAG is set)
+inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
+inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnv() == 2 && spSoftEnv()) ? 0 : (spModeEnv() == 2 ? 3 : 7)); return v; }
 inline int spFloorEnv() { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : 70; return v; }
 inline int spThrEnv(bool is8) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? 50 : 40); }
 inline int spPoolEnv() { static const int v = getenv("AF3_FL_SP_POOL") ? atoi(getenv("AF3_FL_SP_POOL")) : 50; return v; }
@@ -11621,7 +11623,8 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.tailE = spModeEnv();
   psSel.qBias = spSoftEnv() ? spSmpDev() : nullptr;     // (#1247)
   psSel.tailHA = spKEnv();
-  psSel.tailHB = spDiagEnv();
+  const bool isConfSlot = GATE_OUT.spKey >= SP_CONF_SLOT_BASE && GATE_OUT.spKey < SP_CONF_SLOT_BASE + SP_CONF_SLOT_CNT;
+  psSel.tailHB = (!spDiagSetEnv() && isConfSlot && spModeEnv() == 2) ? 3 : spDiagEnv();
   psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;

@@ -1321,7 +1321,7 @@ static int foldMain(int argc, char** argv) {
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
         const int spDefHi = (spMode == 2)
-            ? std::min(10, std::max(0, lastPass))
+            ? (fp8TriHopper() ? std::min(10, std::max(0, lastPass)) : (lastPass > 0 ? (lastPass + 1) : 0))
             : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
         const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
