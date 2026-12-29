@@ -379,6 +379,7 @@ struct BlockSave {
   TriMulSave tOut, tIn;
   LnSave stQ, enQ; real *stXn, *enX, *enXn, *stNb, *enNb, *pairMaskT; AttnSave stA, enA;
   real *pairOpm;                 // the pair after OPM when opm runs last
+  bool enSwap80 = false;
 };
 
 inline real* clone(const real* x, size_t n) {
@@ -412,7 +413,7 @@ inline void resAdd(real* y, const bf* a, const real* b, size_t n) { resAddK<<<bl
 inline void resSwapAdd(const real* in, bf* out, int A, int B, int C, const bf* base) {
   resSwapAddBfK<<<blocks((size_t)A * B * C), 256, 0, STREAM>>>(in, out, base, A, B, C);
 }
-inline void resWiden(real* y, const bf* x, size_t n) { bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n); }
+inline void resWiden(real* y, const bf* x, size_t n) { bfToF(x, y, n); }
 // the three modules a residual state feeds, from a bf16 state (BF16 only)
 inline TransSave transForward(const Transition& t, const bf* x, real* out, size_t rows) { return transForwardBf(t, x, out, rows); }
 inline TriMulSave triMulForward(const TriMul& m, const bf* x, const real* mask, real* out, int L) {
@@ -465,18 +466,44 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
   }
   s.pair1 = pcur;
   // MSA row attention with pair bias
-  s.rowXn = tmp(mr * Cm);
-  s.rowQ = lnForward(b.row.qn, msa, s.rowXn, mr);
-  s.rowPn = tmp(pr * Cz);
-  s.rowP = lnForward(b.row.pn, s.pair1, s.rowPn, pr);
-  s.rowNb = ARENA.get(pr * 8);
-  pairBias(s.rowPn, b.row.feat2d.w, s.rowNb, L, Cz, 8);
-  addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(s.rowNb, pairMask, 8, pr);
   real* upd = ARENA.get(mr * Cm);
-  s.rowA = attnForward(b.row.at, s.rowXn, msaMask, s.rowNb, upd, S, L);
-  dropout(b, DROP_ROW, upd, S, L, Cm, false);
   T* msa1 = st(mr * Cm);
-  resAdd(msa1, msa, upd, mr * Cm);
+  bool fusedRow = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && Cz == 128) {
+      fusedRow = true;
+      bf* rowXb = bfGet(mr * Cm);
+      s.rowQ = lnForward(b.row.qn, msa, rowXb, mr);
+      s.rowNb = ARENA.get(pr * 8);
+      s.rowP = lnForwardPairBias(b.row.pn, s.pair1, (bf*)nullptr, pr, b.row.feat2d, s.rowNb, 8, nullptr, 0, b.row.pn.saveBf, 0);
+      addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(s.rowNb, pairMask, 8, pr);
+      if (!b.dropout) {
+        s.rowA = attnForwardBf(b.row.at, nullptr, msaMask, s.rowNb, upd, S, L, true, rowXb);
+        if (!addBiasResidFloat(msa1, msa, upd, b.row.at.bo.w, mr, Cm)) {
+          biasAddFloat(upd, b.row.at.bo.w, mr, Cm);
+          resAdd(msa1, msa, upd, mr * Cm);
+        }
+      } else {
+        s.rowA = attnForwardBf(b.row.at, nullptr, msaMask, s.rowNb, upd, S, L, false, rowXb);
+        dropout(b, DROP_ROW, upd, S, L, Cm, false);
+        resAdd(msa1, msa, upd, mr * Cm);
+      }
+    }
+  }
+#endif
+  if (!fusedRow) {
+    s.rowXn = tmp(mr * Cm);
+    s.rowQ = lnForward(b.row.qn, msa, s.rowXn, mr);
+    s.rowPn = tmp(pr * Cz);
+    s.rowP = lnForward(b.row.pn, s.pair1, s.rowPn, pr);
+    s.rowNb = ARENA.get(pr * 8);
+    pairBias(s.rowPn, b.row.feat2d.w, s.rowNb, L, Cz, 8);
+    addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(s.rowNb, pairMask, 8, pr);
+    s.rowA = attnForward(b.row.at, s.rowXn, msaMask, s.rowNb, upd, S, L);
+    dropout(b, DROP_ROW, upd, S, L, Cm, false);
+    resAdd(msa1, msa, upd, mr * Cm);
+  }
   s.msa1 = keep(msa1);
   // MSA column attention, on the transposed MSA [L, S, C]
   // (BF16: no transposed copy - the column LayerNorm reads msa1's rows in [L, S] order itself, its saved copy in that
@@ -487,22 +514,56 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
   s.colX = keep(colX);
   s.colMask = ARENA.get(mr);
   transpose(msaMask, s.colMask, S, L);
-  s.colXn = b.extra ? ARENA.get(mr * Cm) : tmp(mr * Cm);   // (the global attention keeps a pointer to it)
   real* updT = ARENA.get(mr * Cm);
+  T* msa2 = st(mr * Cm);
   if (!b.extra) {
-    s.colQ = lnForward(b.col.qn, colX, s.colXn, mr, tr ? S : 0);
-    s.colA = attnForward(b.col.at, s.colXn, s.colMask, nullptr, updT, L, S);
+    bool fusedCol = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+    if constexpr (sizeof(T) == 4) {
+      if (BF16) {
+        fusedCol = true;
+        bf* colXb = bfGet(mr * Cm);
+        s.colQ = lnForward(b.col.qn, colX, colXb, mr, true, S);
+        s.colA = attnForwardBf(b.col.at, nullptr, s.colMask, nullptr, updT, L, S, true, colXb);
+        if (!swapBiasResidFloat(updT, msa2, msa1, b.col.at.bo.w, L, S, Cm)) {
+          biasAddFloat(updT, b.col.at.bo.w, mr, Cm);
+          resSwapAdd(updT, msa2, L, S, Cm, msa1);
+        }
+      }
+    }
+#endif
+    if (!fusedCol) {
+      s.colXn = tmp(mr * Cm);
+      s.colQ = lnForward(b.col.qn, colX, s.colXn, mr, tr ? S : 0);
+      s.colA = attnForward(b.col.at, s.colXn, s.colMask, nullptr, updT, L, S);
+      resSwapAdd(updT, msa2, L, S, Cm, msa1);
+    }
   } else {
+    s.colXn = ARENA.get(mr * Cm);   // (the global attention keeps a pointer to it)
     s.colQ = lnForward(b.colg.qn, colX, s.colXn, mr, tr ? S : 0);
     s.colG = gaForward(b.colg.at, s.colXn, s.colMask, updT, L, S);
+    resSwapAdd(updT, msa2, L, S, Cm, msa1);
   }
-  T* msa2 = st(mr * Cm);
-  resSwapAdd(updT, msa2, L, S, Cm, msa1);
   s.msa2 = keep(msa2);
   // MSA transition
-  s.msaT = transForward(b.msaTrans, msa2, upd, mr);
   T* msa3 = st(mr * Cm);
-  resAdd(msa3, msa2, upd, mr * Cm);
+  bool fusedMsaT = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && b.msaTrans.l2.hasBias && !b.msaTrans.l2.trans) {
+      fusedMsaT = true;
+      s.msaT = transForwardBf(b.msaTrans, msa2, upd, mr, true);
+      if (!addBiasResidFloat(msa3, msa2, upd, b.msaTrans.l2.b.w, mr, Cm)) {
+        biasAddFloat(upd, b.msaTrans.l2.b.w, mr, Cm);
+        resAdd(msa3, msa2, upd, mr * Cm);
+      }
+    }
+  }
+#endif
+  if (!fusedMsaT) {
+    s.msaT = transForward(b.msaTrans, msa2, upd, mr);
+    resAdd(msa3, msa2, upd, mr * Cm);
+  }
   s.msa3 = keep(msa3);
   real* pc = s.pair1;
   if (!b.opmFirst) {
@@ -513,37 +574,123 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
   }
   // triangle multiplications
   real* pu = ARENA.get(pr * Cz);
-  s.tOut = triMulForward(b.triOut, pc, pairMask, pu, L);
-  dropout(b, DROP_TRI_OUT, pu, L, L, Cz, false);
-  T* pair2 = st(pr * Cz); resAdd(pair2, pc, pu, pr * Cz);
-  s.tIn = triMulForward(b.triIn, pair2, pairMask, pu, L);
-  dropout(b, DROP_TRI_IN, pu, L, L, Cz, false);
-  T* pair3 = st(pr * Cz); resAdd(pair3, pair2, pu, pr * Cz);
+  T* pair2 = st(pr * Cz);
+  T* pair3 = st(pr * Cz);
+  bool fusedTri = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && !b.dropout) {
+      fusedTri = true;
+      s.tOut = triMulForwardBf(b.triOut, pc, pairMask, pair2, L, Resid{pc});
+      s.tIn  = triMulForwardBf(b.triIn, pair2, pairMask, pair3, L, Resid{pair2});
+    }
+  }
+#endif
+  if (!fusedTri) {
+    s.tOut = triMulForward(b.triOut, pc, pairMask, pu, L);
+    dropout(b, DROP_TRI_OUT, pu, L, L, Cz, false);
+    resAdd(pair2, pc, pu, pr * Cz);
+    s.tIn = triMulForward(b.triIn, pair2, pairMask, pu, L);
+    dropout(b, DROP_TRI_IN, pu, L, L, Cz, false);
+    resAdd(pair3, pair2, pu, pr * Cz);
+  }
   // triangle attention, starting node (per row)
-  s.stXn = tmp(pr * Cz);
-  s.stQ = lnForward(b.triStart.qn, pair3, s.stXn, pr);
-  s.stNb = ARENA.get(pr * 4);
-  pairBias(s.stXn, b.triStart.feat2d.w, s.stNb, L, Cz, 4);
-  s.stA = attnForward(b.triStart.at, s.stXn, pairMask, s.stNb, pu, L, L);
-  dropout(b, DROP_TRI_START, pu, L, L, Cz, false);
-  T* pair4 = st(pr * Cz); resAdd(pair4, pair3, pu, pr * Cz);
+  T* pair4 = st(pr * Cz);
+  bool fusedSt = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && Cz == 128) {
+      fusedSt = true;
+      bf* stXb = bfGet(pr * Cz);
+      s.stNb = ARENA.get(pr * 4);
+      s.stQ = lnForwardPairBias(b.triStart.qn, pair3, stXb, pr, b.triStart.feat2d, s.stNb, 4, nullptr, 0, true, 0);
+      if (!b.dropout) {
+        bool done = false;
+        s.stA = attnForwardBf(b.triStart.at, nullptr, pairMask, s.stNb, pair4, L, L, true, stXb, pair3, false, &done);
+        if (!done) {
+          if (!addBiasResidFloat(pair4, pair3, pair4, b.triStart.at.bo.w, pr, Cz)) {
+            biasAddFloat(pair4, b.triStart.at.bo.w, pr, Cz);
+            resAdd(pair4, pair3, pair4, pr * Cz);
+          }
+        }
+      } else {
+        s.stA = attnForwardBf(b.triStart.at, nullptr, pairMask, s.stNb, pu, L, L, false, stXb);
+        dropout(b, DROP_TRI_START, pu, L, L, Cz, false);
+        resAdd(pair4, pair3, pu, pr * Cz);
+      }
+    }
+  }
+#endif
+  if (!fusedSt) {
+    s.stXn = tmp(pr * Cz);
+    s.stQ = lnForward(b.triStart.qn, pair3, s.stXn, pr);
+    s.stNb = ARENA.get(pr * 4);
+    pairBias(s.stXn, b.triStart.feat2d.w, s.stNb, L, Cz, 4);
+    s.stA = attnForward(b.triStart.at, s.stXn, pairMask, s.stNb, pu, L, L);
+    dropout(b, DROP_TRI_START, pu, L, L, Cz, false);
+    resAdd(pair4, pair3, pu, pr * Cz);
+  }
   // ending node: on the transposed pair, with the transposed mask
   T* enX = pair4;   // (BF16: read transposed by the LayerNorm, as colX)
   if (!tr) { enX = st(pr * Cz); swap01(pair4, enX, L, L, Cz); }
   s.pairMaskT = ARENA.get(pr);
   transpose(pairMask, s.pairMaskT, L, L);
-  s.enXn = tmp(pr * Cz);
-  s.enQ = lnForward(b.triEnd.qn, enX, s.enXn, pr, tr ? L : 0);
-  s.enNb = ARENA.get(pr * 4);
-  pairBias(s.enXn, b.triEnd.feat2d.w, s.enNb, L, Cz, 4);
-  s.enA = attnForward(b.triEnd.at, s.enXn, s.pairMaskT, s.enNb, pu, L, L);
   T* pair5 = st(pr * Cz);
-  dropout(b, DROP_TRI_END, pu, L, L, Cz, true);
-  resSwapAdd(pu, pair5, L, L, Cz, pair4);
+  bool fusedEn = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && Cz == 128) {
+      fusedEn = true;
+      bf* enXb = bfGet(pr * Cz);
+      s.enNb = ARENA.get(pr * 4);
+      s.enQ = lnForwardPairBias(b.triEnd.qn, pair4, enXb, pr, b.triEnd.feat2d, s.enNb, 4, nullptr, L, true, L);
+      s.enSwap80 = true;
+      if (!b.dropout) {
+        bool done = false;
+        s.enA = attnForwardBf(b.triEnd.at, nullptr, s.pairMaskT, s.enNb, pair5, L, L, true, enXb, pair4, true, &done);
+        if (!done) {
+          if (!swapBiasResidFloat(pair5, pu, pair4, b.triEnd.at.bo.w, L, L, Cz)) {
+            biasAddFloat(pair5, b.triEnd.at.bo.w, pr, Cz);
+            resSwapAdd(pair5, pu, L, L, Cz, pair4);
+          }
+          GK(cudaMemcpyAsync(pair5, pu, pr * Cz * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+        }
+      } else {
+        s.enA = attnForwardBf(b.triEnd.at, nullptr, s.pairMaskT, s.enNb, pu, L, L, false, enXb);
+        dropout(b, DROP_TRI_END, pu, L, L, Cz, true);
+        resSwapAdd(pu, pair5, L, L, Cz, pair4);
+      }
+    }
+  }
+#endif
+  if (!fusedEn) {
+    s.enXn = tmp(pr * Cz);
+    s.enQ = lnForward(b.triEnd.qn, enX, s.enXn, pr, tr ? L : 0);
+    s.enNb = ARENA.get(pr * 4);
+    pairBias(s.enXn, b.triEnd.feat2d.w, s.enNb, L, Cz, 4);
+    s.enA = attnForward(b.triEnd.at, s.enXn, s.pairMaskT, s.enNb, pu, L, L);
+    dropout(b, DROP_TRI_END, pu, L, L, Cz, true);
+    resSwapAdd(pu, pair5, L, L, Cz, pair4);
+  }
   s.pair2 = keep(pair2); s.pair3 = keep(pair3); s.pair4 = keep(pair4); s.enX = keep(enX); s.pair5 = keep(pair5);
   // pair transition
-  s.pairT = transForward(b.pairTrans, pair5, pu, pr);
-  resAdd(pairOut, pair5, pu, pr * Cz);
+  bool fusedPairT = false;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && b.pairTrans.l2.hasBias && !b.pairTrans.l2.trans) {
+      fusedPairT = true;
+      s.pairT = transForwardBf(b.pairTrans, pair5, pu, pr, true);
+      if (!addBiasResidFloat(pairOut, pair5, pu, b.pairTrans.l2.b.w, pr, Cz)) {
+        biasAddFloat(pu, b.pairTrans.l2.b.w, pr, Cz);
+        resAdd(pairOut, pair5, pu, pr * Cz);
+      }
+    }
+  }
+#endif
+  if (!fusedPairT) {
+    s.pairT = transForward(b.pairTrans, pair5, pu, pr);
+    resAdd(pairOut, pair5, pu, pr * Cz);
+  }
   resWiden(msaOut, msa3, mr * Cm);
   for (void* p : tmps) GK(cudaFreeAsync(p, STREAM));
   if (!tmps.empty()) {
@@ -575,7 +722,7 @@ inline void pairBiasBackward(const real* pn, Param& w, const real* dnb, real* dp
 #ifndef GRAD_F64
 inline bf* bfGetT(size_t n) { return bfGet(n); }
 inline void toP(const real* x, bf* y, size_t n) { toBf(x, y, n); }
-inline void fromP(const bf* x, real* y, size_t n) { bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n); }
+inline void fromP(const bf* x, real* y, size_t n) { bfToF(x, y, n); }
 #else
 inline real* bfGetT(size_t n) { return ARENA.get(n); }
 #endif
@@ -604,9 +751,13 @@ inline void blockBackwardRun(Block& b, const BlockSave& s, const real* msaMask, 
     real* dnb = ARENA.zeros(pr * 4);
     PD* dxn = getP(pr * Cz);   // (bf16 in BF16 mode: only the LayerNorm's backward reads it)
     attnBackward(b.triEnd.at, s.enA, s.pairMaskT, s.enNb, dupdT, dxn, dnb, false);
-    PD* dx = getP(pr * Cz);
-    lnBackwardPairBias(b.triEnd.qn, s.enQ, dxn, dx, pr, false, dnb, b.triEnd.feat2d, 4);
-    swap01(dx, dp, L, L, Cz, true);
+    if (s.enSwap80) {
+      lnBackwardPairBias(b.triEnd.qn, s.enQ, dxn, dp, pr, true, dnb, b.triEnd.feat2d, 4, L, L);
+    } else {
+      PD* dx = getP(pr * Cz);
+      lnBackwardPairBias(b.triEnd.qn, s.enQ, dxn, dx, pr, false, dnb, b.triEnd.feat2d, 4);
+      swap01(dx, dp, L, L, Cz, true);
+    }
   }
   // starting node
   {

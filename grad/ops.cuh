@@ -127,18 +127,76 @@ inline LnSave lnForward(const LayerNorm& ln, const real* x, real* y, size_t rows
   return s;
 }
 #ifndef GRAD_F64
+#if LF_GRAD_GEMM80
+// Single-pass exact stride-32 LayerNorm forward for C = 32*N (N=4 -> C=128, N=8 -> C=256):
+// 0 differing bytes vs lnFwdK on mean, rstd, y, xc (handles inner transposed reads too), 8 CTAs/SM, 0 B spills.
+template <int N, class X, class Y>
+__global__ void __launch_bounds__(256)
+lnFwdRegS32_80K(const X* __restrict__ x, const float* __restrict__ g, const float* __restrict__ b,
+                Y* __restrict__ y, float* __restrict__ mean, float* __restrict__ rstd,
+                size_t rows, float eps, __nv_bfloat16* __restrict__ xc, int inner = 0) {
+  constexpr int C = 32 * N;
+  const size_t r = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const size_t xrIdx = inner ? (r % (size_t)inner) * (rows / (size_t)inner) + r / (size_t)inner : r;
+  const X* xr = x + xrIdx * C;
+  float xv[N];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    xv[k] = ldr(xr + lane + 32 * k);
+    s += xv[k];
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / (float)C;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    const float d = xv[k] - mu;
+    v += d * d;
+  }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float rs = rsqrtf(v / (float)C + eps);
+  if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
+  Y* yr = y + r * C;
+  __nv_bfloat16* xcr = xc ? (xc + r * C) : nullptr;
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    const int c = lane + 32 * k;
+    const float d = xv[k] - mu;
+    const float gv = g ? g[c] : 1.f;
+    const float bv = b ? b[c] : 0.f;
+    str(yr + c, d * rs * gv + bv);
+    if (xcr) xcr[c] = __float2bfloat16(d);
+  }
+}
+#endif
 // BF16: the normalised output in bf16; with ln.saveBf x - mean in bf16 as well, in the same pass, and no pointer to x.
 // (Kept IN ADDITION to the float x it was 0.1-0.7 ms off a block's backward and as much onto its forward; replacing it,
 // written by the kernel that reads x anyway, it is the float x's memory that goes.)
-inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, bool saveBf = false) {
+inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, bool saveBf = false, int inner = 0) {
   LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
-  if (BF16 && (ln.saveBf || saveBf)) {   // (saveBf: the caller frees x whatever the module's setting)
-    bf* xb = bfGet(rows * ln.C);
-    lnFwdK<bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps, xb);
-    s.xb = xb; s.x = nullptr;
+  const bool wantXb = BF16 && (ln.saveBf || saveBf);
+  bf* xb = wantXb ? bfGet(rows * ln.C) : nullptr;
+  if (xb) { s.xb = xb; s.x = nullptr; }
+#if LF_GRAD_GEMM80
+  if (ln.C == 256 && rows > 0) {
+    lnFwdRegS32_80K<8, float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb, inner);
     return s;
   }
-  lnFwdK<<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps);
+#if !defined(LF_GRAD_FUSE80) || !LF_GRAD_FUSE80
+  if (ln.C == 128 && rows > 0) {
+    lnFwdRegS32_80K<4, float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb, inner);
+    return s;
+  }
+#endif
+#endif
+  if (xb) {
+    lnFwdK<bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps, xb, inner);
+    return s;
+  }
+  lnFwdK<bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps, (bf*)nullptr, inner);
   return s;
 }
 // x in bf16 (a block's bf16 residual chain): the backward's copy is always the centred one - x is a temporary
@@ -266,6 +324,176 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
   }
 }
 #ifndef GRAD_F64
+#if LF_GRAD_GEMM80
+__device__ __forceinline__ void ld4Vec80(const float* p, float v[4]) {
+  const float4 f = *reinterpret_cast<const float4*>(p);
+  v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+}
+__device__ __forceinline__ void ld4Vec80(const __nv_bfloat16* p, float v[4]) {
+  const uint2 u = *reinterpret_cast<const uint2*>(p);
+  v[0] = __uint_as_float(u.x << 16);
+  v[1] = __uint_as_float(u.x & 0xffff0000u);
+  v[2] = __uint_as_float(u.y << 16);
+  v[3] = __uint_as_float(u.y & 0xffff0000u);
+}
+__device__ __forceinline__ void st4Vec80(float* p, const float v[4], bool accumulate) {
+  float4 out;
+  if (accumulate) {
+    const float4 old = *reinterpret_cast<const float4*>(p);
+    out = make_float4(old.x + v[0], old.y + v[1], old.z + v[2], old.w + v[3]);
+  } else {
+    out = make_float4(v[0], v[1], v[2], v[3]);
+  }
+  *reinterpret_cast<float4*>(p) = out;
+}
+__device__ __forceinline__ void st4Vec80(__nv_bfloat16* p, const float v[4], bool accumulate) {
+  float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+  if (accumulate) {
+    const uint2 old = *reinterpret_cast<const uint2*>(p);
+    a0 += __uint_as_float(old.x << 16);
+    a1 += __uint_as_float(old.x & 0xffff0000u);
+    a2 += __uint_as_float(old.y << 16);
+    a3 += __uint_as_float(old.y & 0xffff0000u);
+  }
+  const __nv_bfloat162 r0 = __floats2bfloat162_rn(a0, a1);
+  const __nv_bfloat162 r1 = __floats2bfloat162_rn(a2, a3);
+  *reinterpret_cast<uint2*>(p) =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&r0), *reinterpret_cast<const uint32_t*>(&r1));
+}
+// Vectorized C == 128 LayerNorm + pair-bias backward (HB == 4 or HB == 8): 4 contiguous channels/lane (float4/uint2),
+// algebraic beta factoring (HB=4: 64 regs, 4 CTAs/SM; HB=8: 118 regs, 2 CTAs/SM; 0 B spills), warp-local
+// 32-row coalesced prefetch via __shfl_sync (zero inner-loop __syncthreads()), exact balanced per-warp [rStart, rEnd)
+// partitioning (eliminates 11-20% chunk-tail imbalance), incremental swapY (zero inner div).
+template <class X, class DY, class DX, int HB, int MIN_CTAS>
+__global__ void __launch_bounds__(256, MIN_CTAS)
+lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float* __restrict__ g,
+                const float* __restrict__ mean, const float* __restrict__ rstd, DX* __restrict__ dx,
+                float* __restrict__ dg, float* __restrict__ db, size_t rows, bool accumulate,
+                LnPairBias pbias = {}, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
+  constexpr int C = 128;
+  __shared__ float sh[8][2 * C];
+  __shared__ float Ws[HB][4][32];
+  __shared__ float nbSumS[8][HB];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int c0 = lane * 4;
+  for (int i = threadIdx.x; i < HB * C; i += 256) {
+    const int c = i / HB, h = i % HB;
+    Ws[h][c & 3][c >> 2] = pbias.w[i];
+  }
+  __syncthreads();
+  float gg[4], pg[4] = {0.f, 0.f, 0.f, 0.f}, pb[4] = {0.f, 0.f, 0.f, 0.f};
+  if (g) ld4Vec80(g + c0, gg);
+  else { gg[0] = gg[1] = gg[2] = gg[3] = 1.f; }
+  float pw[4][HB];
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+    if (lane == 0) nbSumS[warp][h] = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) pw[k][h] = 0.f;
+  }
+  const size_t nWarps = (size_t)gridDim.x * 8;
+  const size_t wid = (size_t)blockIdx.x * 8 + (size_t)warp;
+  const size_t rStart = (wid * rows) / nWarps;
+  const size_t rEnd = ((wid + 1) * rows) / nWarps;
+  int ri = 0, rj = 0;
+  if (pbias.swapY && rStart < rEnd) {
+    ri = (int)(rStart / (size_t)pbias.swapY);
+    rj = (int)(rStart - (size_t)ri * (size_t)pbias.swapY);
+  }
+  for (size_t rBase = rStart; rBase < rEnd; rBase += 32) {
+    const int nRows = (rBase + 32 <= rEnd) ? 32 : (int)(rEnd - rBase);
+    const bool valid = lane < nRows;
+    const size_t rr = rBase + (size_t)lane;
+    const float muLane = (valid && mean) ? mean[rr] : 0.f;
+    const float rsLane = valid ? rstd[rr] : 0.f;
+    float nbLane[HB];
+    const size_t src = (pbias.swapN && valid)
+        ? (rr % (size_t)pbias.swapN) * (size_t)pbias.swapN + rr / (size_t)pbias.swapN : rr;
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      const float v = valid ? pbias.dnb[(size_t)h * rows + src] : 0.f;
+      nbLane[h] = v;
+      float s = v;
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+      if (lane == 0) nbSumS[warp][h] += s;
+    }
+    for (int j = 0; j < nRows; ++j) {
+      const size_t r = rBase + (size_t)j;
+      const float mu = __shfl_sync(0xffffffffu, muLane, j);
+      const float rs = __shfl_sync(0xffffffffu, rsLane, j);
+      float xv[4], dv[4];
+      ld4Vec80(x + r * C + c0, xv);
+      if (dy) {
+        const size_t yr = pbias.swapY ? (size_t)rj * (size_t)pbias.swapY + (size_t)ri : r;
+        ld4Vec80(dy + yr * C + c0, dv);
+      } else { dv[0] = dv[1] = dv[2] = dv[3] = 0.f; }
+      if (pbias.swapY && ++rj == pbias.swapY) { rj = 0; ++ri; }
+      float xh[4];
+      float s1 = 0.f, s2 = 0.f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) xh[k] = (xv[k] - mu) * rs;
+#pragma unroll
+      for (int h = 0; h < HB; ++h) {
+        const float nbh = __shfl_sync(0xffffffffu, nbLane[h], j);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          dv[k] = __fmaf_rn(nbh, Ws[h][k][lane], dv[k]);
+          pw[k][h] = __fmaf_rn(xh[k], nbh, pw[k][h]);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float dh = dv[k] * gg[k];
+        s1 += dh;
+        s2 = __fmaf_rn(dh, xh[k], s2);
+        pg[k] = __fmaf_rn(dv[k], xh[k], pg[k]);
+        pb[k] += dv[k];
+      }
+      for (int o = 16; o; o >>= 1) {
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+      }
+      s1 *= (1.f / 128.f);
+      s2 *= (1.f / 128.f);
+      float outV[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) outV[k] = rs * (dv[k] * gg[k] - s1 - xh[k] * s2);
+      st4Vec80(dx + r * C + c0, outV, accumulate);
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    sh[warp][c0 + k] = pg[k];
+    sh[warp][C + c0 + k] = pb[k];
+  }
+  __syncthreads();
+  for (int c = threadIdx.x; c < C; c += 256) {
+    float a = 0.f, b = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) { a += sh[w][c]; b += sh[w][C + c]; }
+    if (dg) addFx(&dg[c], fg ? fg + c : nullptr, a);
+    if (db) addFx(&db[c], fb ? fb + c : nullptr, b);
+  }
+  if (pbias.part) {
+    float bb[4];
+    if (pbias.beta) ld4Vec80(pbias.beta + c0, bb);
+    else { bb[0] = bb[1] = bb[2] = bb[3] = 0.f; }
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < 4; ++k) sh[warp][c0 + k] = gg[k] * pw[k][h] + bb[k] * nbSumS[warp][h];
+      __syncthreads();
+      for (int c = threadIdx.x; c < C; c += 256) {
+        float a = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) a += sh[w][c];
+        pbias.part[(size_t)blockIdx.x * C * HB + c * HB + h] = a;
+      }
+    }
+  }
+}
+#endif
 __global__ void bfToFK(const bf* x, float* y, size_t n);
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx, size_t rows, bool accumulate);
 // x from its bf16 copy (s.xb) and/or dy in bf16, where C is a multiple of 32 the register kernel covers
@@ -447,9 +675,30 @@ inline void lnBackwardPairBias(LayerNorm& ln, const LnSave& s, const DY* dy, DX*
   if (ln.C != 128 || (H != 4 && H != 8 && H != 16)) { fprintf(stderr, "lnBackwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
   if (!rows) return;
   Scratch scratch;
+  const int n = ln.C * H;
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if ((H == 4 || H == 8) && (!ln.g.w || !((uintptr_t)ln.g.w & 15)) && (!ln.b.w || !((uintptr_t)ln.b.w & 15)) &&
+      (!dy || !((uintptr_t)dy & (sizeof(DY) * 4 - 1))) && !((uintptr_t)dx & (sizeof(DX) * 4 - 1))) {
+    const bool xOk = s.xb ? !((uintptr_t)s.xb & 7) : !((uintptr_t)s.x & 15);
+    if (xOk) {
+      const unsigned gr80 = (unsigned)std::min<size_t>(std::max<size_t>(1, blocks(rows, 8)), 432);
+      const LnPairBias pb{dnb, w.w, w.g ? ARENA.get((size_t)gr80 * n) : nullptr, ln.b.w, swapN, swapY};
+      const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);
+      if (H == 4) {
+        if (s.xb) lnBwdVec128_80K<__nv_bfloat16, DY, DX, 4, 4><<<gr80, 256, 0, STREAM>>>(static_cast<const __nv_bfloat16*>(s.xb), dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+        else      lnBwdVec128_80K<float, DY, DX, 4, 4><<<gr80, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+      } else {
+        if (s.xb) lnBwdVec128_80K<__nv_bfloat16, DY, DX, 8, 2><<<gr80, 256, 0, STREAM>>>(static_cast<const __nv_bfloat16*>(s.xb), dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+        else      lnBwdVec128_80K<float, DY, DX, 8, 2><<<gr80, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+      }
+      fg.finish(); fb.finish();
+      if (w.g) sumColsK<<<(n + 31) / 32, 256, 0, STREAM>>>(w.g, pb.part, (int)gr80, n);
+      return;
+    }
+  }
+#endif
   const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
-  const int n = ln.C * H;
   const LnPairBias pb{dnb, w.w, w.g ? ARENA.get((size_t)gr * n) : nullptr, ln.b.w, swapN, swapY};
   const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients)
 #ifndef GRAD_F64
@@ -662,6 +911,49 @@ __global__ void swapResidV4K(const float4* __restrict__ u, float4* __restrict__ 
   const float4 w = base[o];
   out[o] = make_float4(w.x + v[0], w.y + v[1], w.z + v[2], w.w + v[3]);
 }
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+// Fused transpose + bias + residual for AF2 (out[b, a, c] = base[b, a, c] + (u[a, b, c] + bias[c])).
+__global__ void swapBiasResid4Swiz32K(const float4* __restrict__ u, float4* __restrict__ out,
+                                      const float4* __restrict__ base, const float4* __restrict__ bias,
+                                      int A, int B) {
+  const int a = (int)blockIdx.y;
+  const int bx = ((int)blockIdx.x + a) % (int)gridDim.x;
+  const int b = bx * 8 + (int)threadIdx.y;
+  const int c = (int)threadIdx.x;
+  if (b >= B) return;
+  const size_t t = ((size_t)a * B + b) * 32 + c;
+  const size_t o = ((size_t)b * A + a) * 32 + c;
+  const float4 x = u[t], bv = bias[c], w = base[o];
+  out[o] = make_float4(w.x + (x.x + bv.x), w.y + (x.y + bv.y), w.z + (x.z + bv.z), w.w + (x.w + bv.w));
+}
+__global__ void swapBiasResid4K(const float4* __restrict__ u, float4* __restrict__ out, const float4* __restrict__ base,
+                                const float4* __restrict__ bias, int A, int B, int C4) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * B * C4) return;
+  const int c = (int)(t % (size_t)C4);
+  const size_t ab = t / (size_t)C4;
+  const int b = (int)(ab % (size_t)B), a = (int)(ab / (size_t)B);
+  const size_t o = ((size_t)b * A + a) * C4 + c;
+  const float4 x = u[t], bv = bias[c], w = base[o];
+  out[o] = make_float4(w.x + (x.x + bv.x), w.y + (x.y + bv.y), w.z + (x.z + bv.z), w.w + (x.w + bv.w));
+}
+inline bool swapBiasResidFloat(const float* u, float* out, const float* base, const float* bias, int A, int B, int C) {
+  if (C % 4 == 0 && !(((uintptr_t)u | (uintptr_t)out | (uintptr_t)base | (uintptr_t)bias) & 15)) {
+    if (C == 128 && A > 0 && B > 0 && A <= 65535) {
+      dim3 blk(32, 8), grd((unsigned)((B + 7) / 8), (unsigned)A);
+      swapBiasResid4Swiz32K<<<grd, blk, 0, STREAM>>>(
+          reinterpret_cast<const float4*>(u), reinterpret_cast<float4*>(out),
+          reinterpret_cast<const float4*>(base), reinterpret_cast<const float4*>(bias), A, B);
+      return true;
+    }
+    swapBiasResid4K<<<blocks((size_t)A * B * (C / 4)), 256, 0, STREAM>>>(
+        reinterpret_cast<const float4*>(u), reinterpret_cast<float4*>(out),
+        reinterpret_cast<const float4*>(base), reinterpret_cast<const float4*>(bias), A, B, C / 4);
+    return true;
+  }
+  return false;
+}
+#endif
 inline void swapResid(const real* u, real* out, const Resid& r, int A, int B, int C) {
   if (sizeof(real) == 4 && C % 4 == 0 && ((uintptr_t)u | (uintptr_t)out | (uintptr_t)r.in) % 16 == 0) {
     swapResidV4K<<<blocks((size_t)A * B * C / 4), 256, 0, STREAM>>>(reinterpret_cast<const float4*>(u), reinterpret_cast<float4*>(out),
@@ -927,10 +1219,32 @@ __global__ void bfToFK(const bf* x, float* y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __bfloat162float(x[t]);
 }
+#if LF_GRAD_GEMM80
+__global__ void bfToF8K(const uint4* __restrict__ x, float4* __restrict__ y, size_t n8) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n8) return;
+  const uint4 v = x[i];
+  const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+  const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+  const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+  const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+  y[2 * i]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+  y[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+#endif
+inline void bfToF(const bf* x, float* y, size_t n) {
+#if LF_GRAD_GEMM80
+  if (n >= 8 && (n % 8 == 0) && !(((uintptr_t)x | (uintptr_t)y) & 15)) {
+    bfToF8K<<<blocks(n / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(x), reinterpret_cast<float4*>(y), n / 8);
+    return;
+  }
+#endif
+  bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n);
+}
 inline float* widenCols(const bf* x, int ld, size_t rows, int C) {
   const size_t n = rows * C;
   float* y = ARENA.get(n);
-  if (ld == C) bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n);
+  if (ld == C) bfToF(x, y, n);
   else widenColsK<<<blocks(n), 256, 0, STREAM>>>(x, y, ld, rows, C);
   return y;
 }
@@ -1014,8 +1328,37 @@ __global__ void swap01Bf8K(const uint4* __restrict__ in, uint4* __restrict__ out
   }
   out[o] = v;
 }
+#if LF_GRAD_GEMM80
+__global__ void swap01Bf8Swiz16K(const uint4* __restrict__ in, uint4* __restrict__ out, int A, int B, bool accumulate) {
+  const int a = (int)blockIdx.y;
+  const int bx = ((int)blockIdx.x + a) % (int)gridDim.x;
+  const int b = bx * 16 + (int)threadIdx.y;
+  const int c = (int)threadIdx.x;
+  if (b >= B) return;
+  const size_t t = ((size_t)a * B + b) * 16 + c;
+  const size_t o = ((size_t)b * A + a) * 16 + c;
+  uint4 v = in[t];
+  if (accumulate) {
+    const uint4 w = out[o];
+    uint32_t* vw = &v.x; const uint32_t* ww = &w.x;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const __nv_bfloat162 r = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(ww + k), *reinterpret_cast<const __nv_bfloat162*>(vw + k));
+      vw[k] = *reinterpret_cast<const uint32_t*>(&r);
+    }
+  }
+  out[o] = v;
+}
+#endif
 inline void swap01(const bf* in, bf* out, int A, int B, int C, bool accumulate = false) {   // (C even)
   if (C % 8 == 0 && !((uintptr_t)in & 15) && !((uintptr_t)out & 15)) {
+#if LF_GRAD_GEMM80
+    if (C == 128 && A > 0 && B > 0 && A <= 65535) {
+      dim3 blk(16, 16), grd((unsigned)((B + 15) / 16), (unsigned)A);
+      swap01Bf8Swiz16K<<<grd, blk, 0, STREAM>>>(reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), A, B, accumulate);
+      return;
+    }
+#endif
     swap01Bf8K<<<blocks((size_t)A * B * C / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(in),
                                                                  reinterpret_cast<uint4*>(out), A, B, C / 8, accumulate);
     return;
@@ -1194,13 +1537,58 @@ __global__ void gateSigLdBfK(bf* g, size_t rows, int C, int ld) {               
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) { bf& x = g[(t / C) * ld + t % C]; x = __float2bfloat16(1.f / (1.f + __expf(-__bfloat162float(x)))); }
 }
+#if LF_GRAD_GEMM80
+// 8-channel uint4 vectorized gateFwd & gateMul for AF2/AF3 attention (bit-exact with scalar gateFwdBfK/gateMulBfK).
+__global__ void __launch_bounds__(256)
+gateFwdBf8K(uint4* __restrict__ g, const float4* __restrict__ b, size_t rows, int HD8, int ld8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)HD8) return;
+  const size_t r = t / (size_t)HD8;
+  const int c8 = (int)(t - r * (size_t)HD8);
+  uint4* gp = g + r * (size_t)ld8 + c8;
+  const uint4 xv = *gp;
+  const float4 b0 = b[2 * c8], b1 = b[2 * c8 + 1];
+  const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+  const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+  uint32_t ow[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xw + k));
+    const __nv_bfloat162 res = __floats2bfloat162_rn(
+        1.f / (1.f + __expf(-(f.x + bv[2 * k]))),
+        1.f / (1.f + __expf(-(f.y + bv[2 * k + 1]))));
+    ow[k] = *reinterpret_cast<const uint32_t*>(&res);
+  }
+  *gp = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+}
+__global__ void __launch_bounds__(256)
+gateMulBf8K(uint4* __restrict__ og, const uint4* __restrict__ o, const uint4* __restrict__ g,
+            size_t rows, int HD8, int ld8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)HD8) return;
+  const size_t r = t / (size_t)HD8;
+  const int c8 = (int)(t - r * (size_t)HD8);
+  const uint4 ov = o[t], gv = g[r * (size_t)ld8 + c8];
+  const uint32_t ow[4] = {ov.x, ov.y, ov.z, ov.w}, gw[4] = {gv.x, gv.y, gv.z, gv.w};
+  uint32_t rw[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 fo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ow + k));
+    const float2 fg = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gw + k));
+    const __nv_bfloat162 res = __floats2bfloat162_rn(fo.x * fg.x, fo.y * fg.y);
+    rw[k] = *reinterpret_cast<const uint32_t*>(&res);
+  }
+  og[t] = make_uint4(rw[0], rw[1], rw[2], rw[3]);
+}
+#endif
 inline AttnSave attnForwardBf(const Attention& a, const real* x, const real* mask, const real* nb, real* out, int B,
-                              int Q) {
+                              int Q, bool skipBias = false, bf* xbPre = nullptr, const real* residBase = nullptr,
+                              bool swapResidOut = false, bool* fusedResidDone = nullptr) {
   const int HD = a.H * a.D, roles = a.gating ? 4 : 3, P = roles * HD;
   const size_t rows = (size_t)B * Q;
   AttnSave s{};
   s.B = B; s.Q = Q; s.bf = true;
-  bf* xb = toBf(x, rows * a.C);
+  bf* xb = xbPre ? xbPre : toBf(x, rows * a.C);
   bf* W = bfGet((size_t)a.C * P);
   bf* qkvg = bfGet(rows * P);
   const bool cached = a.cachedO != nullptr;
@@ -1220,15 +1608,47 @@ inline AttnSave attnForwardBf(const Attention& a, const real* x, const real* mas
     toBf(Wf, W, (size_t)a.C * P);
   }
   mmBf(xb, W, qkvg, (int)rows, a.C, P);
-  if (a.gating) gateFwdBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(qkvg + 3 * HD, a.bg.w, rows, HD, P);
-  if (!cached) sdpaForwardBf(af2Sdpa(a, B, Q, mask, nb), qkvg, P, qkvg + HD, P, qkvg + 2 * HD, P, ob, HD, s.lse);
-  if (a.gating) gateMulBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(og, ob, qkvg + 3 * HD, rows, HD, P);
-  else GK(cudaMemcpyAsync(og, ob, rows * HD * 2, cudaMemcpyDeviceToDevice, STREAM));
-  {
-    Scratch scratch;
-    mmBf(og, toBf(a.wo.w, (size_t)HD * a.O), out, (int)rows, HD, a.O);
+  if (a.gating) {
+#if LF_GRAD_GEMM80
+    if (HD % 8 == 0 && P % 8 == 0 && !(((uintptr_t)(qkvg + 3 * HD) | (uintptr_t)a.bg.w) & 15))
+      gateFwdBf8K<<<blocks(rows * (size_t)(HD / 8)), 256, 0, STREAM>>>(
+          reinterpret_cast<uint4*>(qkvg + 3 * HD), reinterpret_cast<const float4*>(a.bg.w), rows, HD / 8, P / 8);
+    else
+#endif
+      gateFwdBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(qkvg + 3 * HD, a.bg.w, rows, HD, P);
   }
-  biasK<<<blocks(rows * a.O), 256, 0, STREAM>>>(out, a.bo.w, rows, a.O);
+  if (!cached) sdpaForwardBf(af2Sdpa(a, B, Q, mask, nb), qkvg, P, qkvg + HD, P, qkvg + 2 * HD, P, ob, HD, s.lse);
+  if (a.gating) {
+#if LF_GRAD_GEMM80
+    if (HD % 8 == 0 && P % 8 == 0 && !(((uintptr_t)og | (uintptr_t)ob | (uintptr_t)(qkvg + 3 * HD)) & 15))
+      gateMulBf8K<<<blocks(rows * (size_t)(HD / 8)), 256, 0, STREAM>>>(
+          reinterpret_cast<uint4*>(og), reinterpret_cast<const uint4*>(ob),
+          reinterpret_cast<const uint4*>(qkvg + 3 * HD), rows, HD / 8, P / 8);
+    else
+#endif
+      gateMulBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(og, ob, qkvg + 3 * HD, rows, HD, P);
+  }
+  else GK(cudaMemcpyAsync(og, ob, rows * HD * 2, cudaMemcpyDeviceToDevice, STREAM));
+  bool fusedDone = false;
+#if LF_GRAD_GEMM80
+  if (residBase && HD == 128 && a.O == 128) {
+    fusedDone = mm128GridOutResid80(og, a.wo.w, false, a.bo.w, residBase, out, nullptr, B, Q, swapResidOut, true, 0.f);
+  }
+#endif
+  if (fusedResidDone) *fusedResidDone = fusedDone;
+  if (!fusedDone) {
+    {
+      Scratch scratch;
+      mmBf(og, toBf(a.wo.w, (size_t)HD * a.O), out, (int)rows, HD, a.O);
+    }
+    if (!skipBias) {
+#if LF_GRAD_GEMM80
+      biasAddFloat(out, a.bo.w, rows, a.O);
+#else
+      biasK<<<blocks(rows * a.O), 256, 0, STREAM>>>(out, a.bo.w, rows, a.O);
+#endif
+    }
+  }
   s.x = reinterpret_cast<const real*>(xb); s.W = reinterpret_cast<real*>(W);
   s.qkvg = reinterpret_cast<real*>(qkvg); s.og = reinterpret_cast<real*>(og);
   return s;
@@ -1526,6 +1946,46 @@ inline void bmmBf(bool ta, bool tb, int M, int N, int K, const bf* A, long long 
                   long long sc, int count, float alpha = 1.f) {
   const int lda = ta ? M : K, ldb = tb ? K : N;
   const float zero = 0.f;
+#if LF_GRAD_GEMM80
+  if (count > 0 && M > 0 && N > 0 && K > 0 && sa >= 0 && sb >= 0 && sc >= 0) {
+    static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
+    void* ws = ltWorkspace();
+    const cublasOperation_t opA = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t opB = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const uint32_t alA = ltAlignBytes(B), alB = ltAlignBytes(A), alC = ltAlignBytes(C);
+    const int alignBits = (int)(alA | (alB << 5) | (alC << 10));
+    const LtPlanKey key{(int)opA, (int)opB, N, M, K, CUDA_R_16BF, ldb, CUDA_R_16BF, lda, (int)dtype<Y>(), N, sb, sa, sc, count, DETERMINISTIC ? 1 : 0, alignBits};
+    auto it = plans.find(key);
+    if (it == plans.end()) {
+      LtPlan p{};
+      GB(cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof opA));
+      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof opB));
+      GB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16BF, opA == CUBLAS_OP_N ? N : K, opA == CUBLAS_OP_N ? K : N, ldb));
+      GB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16BF, opB == CUBLAS_OP_N ? K : M, opB == CUBLAS_OP_N ? M : K, lda));
+      GB(cublasLtMatrixLayoutCreate(&p.c, dtype<Y>(), N, M, N));
+      GB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
+      GB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof sb));
+      GB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
+      GB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof sa));
+      GB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
+      GB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof sc));
+      const size_t totalElems = (count > 1 ? (size_t)(count - 1) * (size_t)sc : 0) + (size_t)N * (size_t)M;
+      const size_t outBytes = totalElems * sizeof(Y);
+      if (ltSelectAlgo(p.d, p.a, p.b, p.c, N, M, K, CUDA_R_16BF, CUDA_R_16BF, dtype<Y>(), alA, alB, alC, alC, B, A, C, C, 0.f, outBytes, false, p.algo)) {
+        it = plans.emplace(key, p).first;
+      } else {
+        cublasLtMatrixLayoutDestroy(p.a); cublasLtMatrixLayoutDestroy(p.b); cublasLtMatrixLayoutDestroy(p.c); cublasLtMatmulDescDestroy(p.d);
+      }
+    }
+    if (it != plans.end()) {
+      LtPlan& p = it->second;
+      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &alpha, B, p.a, A, p.b, &zero, C, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
+      if (st == CUBLAS_STATUS_SUCCESS) return;
+      fprintf(stderr, "bmmBf %d x %d x %d (B=%d): cublasLt %d\n", M, N, K, count, (int)st); exit(1);
+    }
+  }
+#endif
   GB(cublasGemmStridedBatchedEx(BLAS, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &alpha,
                                 B, CUDA_R_16BF, ldb, sb, A, CUDA_R_16BF, lda, sa, &zero, C, dtype<Y>(), N, sc, count,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1609,15 +2069,57 @@ __global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float*
   for (int y = 1; y < 8; ++y) { s.x += part[y][threadIdx.x].x; s.y += part[y][threadIdx.x].y; }
   addFx(&g[2 * c], fx ? fx + 2 * c : nullptr, s.x); addFx(&g[2 * c + 1], fx ? fx + 2 * c + 1 : nullptr, s.y);
 }
+#if LF_GRAD_GEMM80
+// 8-channel uint4 vectorized ReLU backward + bias column sum (32 regs, 0 B spills, 8 CTAs/SM, zero-tail 432-CTA grid).
+__global__ void __launch_bounds__(256)
+reluBwdSumBf8K(uint4* __restrict__ d, const uint4* __restrict__ h, float* __restrict__ g,
+               size_t rows, int C8, unsigned long long* fx = nullptr) {
+  __shared__ float part[8][256];
+  const int c8 = blockIdx.x * 32 + threadIdx.x;
+  float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if (c8 < C8) {
+    for (size_t r = (size_t)blockIdx.y * 8 + threadIdx.y; r < rows; r += (size_t)gridDim.y * 8) {
+      const size_t i = r * (size_t)C8 + c8;
+      const uint4 hv = h[i], dv = d[i];
+      const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w}, dw[4] = {dv.x, dv.y, dv.z, dv.w};
+      uint32_t ow[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(hw + k));
+        const float2 df = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dw + k));
+        const float vx = hf.x > 0.f ? df.x : 0.f;
+        const float vy = hf.y > 0.f ? df.y : 0.f;
+        const __nv_bfloat162 out2 = __floats2bfloat162_rn(vx, vy);
+        ow[k] = *reinterpret_cast<const uint32_t*>(&out2);
+        s[2 * k]     += vx;
+        s[2 * k + 1] += vy;
+      }
+      d[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+  }
+  if (!g) return;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) part[threadIdx.y][threadIdx.x * 8 + k] = s[k];
+  __syncthreads();
+  const int tid = threadIdx.y * 32 + threadIdx.x;
+  const int col = blockIdx.x * 256 + tid;
+  if (col < C8 * 8) {
+    float a = 0.f;
+#pragma unroll
+    for (int y = 0; y < 8; ++y) a += part[y][tid];
+    addFx(&g[col], fx ? fx + col : nullptr, a);
+  }
+}
+#endif
 // BF16: the normalised input and the hidden layer in bf16, both GEMMs on bf16 operands
 template <class X>   // (X: real, or bf - a block's bf16 residual chain)
-inline TransSave transForwardBf(const Transition& t, const X* x, real* out, size_t rows) {
+inline TransSave transForwardBf(const Transition& t, const X* x, real* out, size_t rows, bool skipBias = false) {
   TransSave s; s.rows = rows; s.bf = true;
   bf* xn = bfGet(rows * t.ln.C);
   s.ln = lnForward(t.ln, x, xn, rows);
   bf* h = bfGet(rows * t.l1.N);
   linearFwdBf(t.l1, xn, h, rows, 0.f, true);   // (the relu in the GEMM's epilogue)
-  linearFwdBf(t.l2, h, out, rows);
+  linearFwdBf(t.l2, h, out, rows, 0.f, false, skipBias);
   s.xn = reinterpret_cast<real*>(xn); s.h = reinterpret_cast<real*>(h);
   return s;
 }
@@ -1632,12 +2134,23 @@ inline void transBackwardBf(Transition& t, const TransSave& s, const PD* dout, P
   linearBwdBf(t.l2, h, db, dr, rows);
   bf* dxn = bfGet(rows * t.ln.C);   // (only the LayerNorm's backward reads it)
   if (t.l1.N % 2 == 0) {   // the mask and l1's bias gradient in one pass
-    const int C2 = t.l1.N / 2;
-    const unsigned xb = (C2 + 31) / 32;
-    dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
     const FixedSum fs(t.l1.hasBias ? t.l1.b.g : nullptr, (size_t)t.l1.N);
-    reluBwdSumBfK<<<gr, b, 0, STREAM>>>(reinterpret_cast<__nv_bfloat162*>(dr), reinterpret_cast<const __nv_bfloat162*>(h),
-                                        t.l1.hasBias ? t.l1.b.g : nullptr, rows, C2, fs.fx());
+#if LF_GRAD_GEMM80
+    if (t.l1.N % 8 == 0 && !(((uintptr_t)dr | (uintptr_t)h) & 15)) {
+      const int C8 = t.l1.N / 8;
+      const unsigned xb = (C8 + 31) / 32;
+      dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 432 / xb)));
+      reluBwdSumBf8K<<<gr, b, 0, STREAM>>>(reinterpret_cast<uint4*>(dr), reinterpret_cast<const uint4*>(h),
+                                           t.l1.hasBias ? t.l1.b.g : nullptr, rows, C8, fs.fx());
+    } else
+#endif
+    {
+      const int C2 = t.l1.N / 2;
+      const unsigned xb = (C2 + 31) / 32;
+      dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
+      reluBwdSumBfK<<<gr, b, 0, STREAM>>>(reinterpret_cast<__nv_bfloat162*>(dr), reinterpret_cast<const __nv_bfloat162*>(h),
+                                          t.l1.hasBias ? t.l1.b.g : nullptr, rows, C2, fs.fx());
+    }
     fs.finish();
     Linear l1 = t.l1; l1.hasBias = false;   // (its bias gradient taken above)
     linearBwdBf(l1, xn, dr, dxn, rows);
