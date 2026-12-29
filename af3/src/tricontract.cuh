@@ -750,7 +750,7 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
 #endif
 inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p) {
   const int cc = ccOf(), sms = gemm16Sms();
-  const bool sm120Lo = cc == 120 && sms < 150 && np < 496 && np != 384;
+  const bool sm120Lo = (cc == 120 || cc == 121) && sms < 150 && np < 496 && np != 384;
   bool sm120Hi = false;
   if (LF_TRI8_PROD12_HI_SM12 && cc == 120 && sms >= 170 && C > 0 && np >= 16 && np <= 512) {
     static LF_TLS size_t l2Bytes = 0;

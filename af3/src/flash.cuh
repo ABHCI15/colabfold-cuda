@@ -4784,7 +4784,7 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
   // With three 64-query tiles the last block can be half idle even if the grid takes fewer waves.
   const int cc = ccOf();
   const bool ada = cc == 89 && OUT8 && n < 256 && (n + 63) / 64 % 2 == 0;
-  if ((!ada && (cc != 120 || sms >= 114)) || n > 1100 || rows * heads > 65535) return false;
+  if ((!ada && !(((cc == 120 || cc == 121) && sms < 114))) || n > 1100 || rows * heads > 65535) return false;
   auto waves = [&](int q) { return ((size_t)((n + q - 1) / q) * rows * heads + 2 * sms - 1) / (2 * sms); };
   if (waves(128) >= waves(64)) return false;
   static LF_TLS bool attr = false;
@@ -4896,7 +4896,7 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     fl90::PV_HACC_USED = true;
 #if LF_TOK_PACK12
     static LF_TLS int pack = -1;      // (the packed form where it takes fewer waves: tokpack12.cuh; two blocks an SM, both)
-    const bool packCard = (cc == 120 && (sms < 114 || (LF_TOK_PACK12_HI_SM12 && sms >= 170))) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150);
+    const bool packCard = (cc == 120 && (sms < 114 || (LF_TOK_PACK12_HI_SM12 && sms >= 170))) || (cc == 121 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150);
     if (packCard && pack < 0 && !capturingNow()) pack = fg2r48l2::readyPack(cc);
     const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
     if (packCard && pack > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {

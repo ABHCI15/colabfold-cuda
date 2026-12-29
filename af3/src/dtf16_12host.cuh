@@ -4,7 +4,7 @@
 #pragma once
 #include "dtf16_12.h"
 #ifndef LF_DT_F16_SM12_MIN_SMS
-#define LF_DT_F16_SM12_MIN_SMS 150   // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
+#define LF_DT_F16_SM12_MIN_SMS 150  // timed on an RTX 5090 (170) and an RTX PRO 6000 (188)
 #endif
 // (the queries and keys beside 8-bit values: an RTX PRO 6000's diffusion, OpenBind-0, takes 5% less at 2,000 rows and 2% more at 5,000; an RTX 5090's 0.8% less at 2,800)
 #ifndef LF_DT_F16_SM12_SLICE_MAX
@@ -39,7 +39,8 @@ inline bool active() {
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
   // (a smaller card keeps the cuBLASLt tiles timed for it, and the shapes where cuBLAS splits k: gemm16LtLinear)
-  if (gemm16Sms() < LF_DT_F16_SM12_MIN_SMS) return false;
+  // (GB10, sm_121a: 48 SMs; other sm_120 cards keep the 150-SM cutoff timed for them)
+  if (gemm16Sms() < (cc == 121 ? 48 : LF_DT_F16_SM12_MIN_SMS)) return false;
   if (ptc::f16WeightDropBits(3) != 0) return false;
   if (!fitsSmem(49712u)) return false;
   return true;

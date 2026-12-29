@@ -3839,8 +3839,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
 #endif
           if constexpr (!R)
-            if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) && ccOf() == 120 &&
-                tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
+            if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) &&
+                (ccOf() == 120 || (LF_ADA_GB10 && ccOf() == 121)) && tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
               const int nsv = adaTokNs(rows, period);
               auto kernel = ADALN_E8 > 0.f ? (nsv == 3 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 3>
                                             : nsv == 2 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 2>
@@ -5235,9 +5235,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     const size_t w8PerBlk =
         ((!anyUp && C == 768) ? (size_t)4 * C * C : 0) +
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
-        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && (!useBiasE8 || ccOf() == 89) && C == 768) ? (size_t)C * C : 0) +
+        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) && (!useBiasE8 || ccOf() == 89) && C == 768) ? (size_t)C * C : 0) +
 #else
-        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !useBiasE8 && C == 768) ? (size_t)C * C : 0) +
+        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) && !useBiasE8 && C == 768) ? (size_t)C * C : 0) +
 #endif
         ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
         ((I == 1536) ? (size_t)I * C : 0);
@@ -6180,10 +6180,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
-      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
                 (!tc.biasIsE8 || ccOf() == 89) && !tok && !shardedQ && MASK_ALL_ONES &&
 #else
-      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
 #endif
                 D == 48 && C == 768 && Wd == 768 && tc.stride % 8 == 0 && !FLASH_QHI && (n < 1280 || flashGrid2ROut8For(n, NS)) &&
                 krows >= 64 && NS <= (size_t)(65535 / heads) && fitsSmem(2 * faStage<48, 4, 48>()) &&
