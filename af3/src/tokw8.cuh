@@ -1446,7 +1446,7 @@ static_assert(Lay6Wg2qVT::BYTES <= 232448, "Lay6Wg2qVT #469v2 smem");
 
 // WARP #1226. 1 prefetches the packed bias, 2 also reuses it for the same query.
 #ifndef LF_TOKW8_NEXT6
-#define LF_TOKW8_NEXT6 0
+#define LF_TOKW8_NEXT6 2
 #endif
 template <int LAST_W, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(const __grid_constant__ VtParams p) {

@@ -693,7 +693,7 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
-    tokw8::MODEL_ON = m == "openbind0" || m == "protenix2" || m == "mol1" || m == "opendde";
+    tokw8::MODEL_ON = m == "protenix2" || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
 #if LF_DIFF_QK16_WIN
     diffqk::model = ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
                     ((LF_DIFF_QK16_WIN & 2) && m == "openbind0");

@@ -4311,11 +4311,15 @@ inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 // The token attention at 577 to 1,408 tokens with every operand in bytes (tokw8.cuh: WARP's, 9c4de55c): --fp8 --approx on a Hopper card of
 // 128 SMs or more, five samples. MODEL_ON is set in af3.cu by the model's own name.
 #ifndef LF_TOKW8
-#define LF_TOKW8 0   // (faster, and less accurate: FASTER.md)
+#define LF_TOKW8 1   // (0: the 16-bit operands of the other models)
 #endif
 // ...its Q and K weights rotated head by head by a fixed orthogonal matrix, so every code of a row carries a 48th of every channel: the
 // products q . k are the same, their rounding errors average (WARP #863h). 0: as the model has them
 // (...and its operands straight from one projection that writes bytes, the gate among them: qkvw8.cuh. =0: qkvAllE8's, an f16 gate)
+// 0: Protenix-2 alone, the model that kept its FoldBench score with it (OpenBind-0 did not). 1: OpenBind-0, Mol-1 and OpenDDE too, for scoring
+#ifndef LF_TOKW8_ALL
+#define LF_TOKW8_ALL 0
+#endif
 #ifndef LF_TOKW8_QKV
 #define LF_TOKW8_QKV 1
 #endif
