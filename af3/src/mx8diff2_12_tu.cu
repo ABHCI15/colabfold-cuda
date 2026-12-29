@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <type_traits>
+#include "mx8upgrid12.cuh"
 
 namespace mx8df2 {
 
@@ -734,7 +735,7 @@ mx8UpSwiglu2BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
-  const int gridM = (Mp + BM - 1) / BM, gridN = I / 64;
+  const int gridM = mx8upgrid::rows<2, BM>(M, Mp), gridN = I / 64;
   const int lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN;
   const int grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
@@ -908,6 +909,7 @@ mx8UpSwiglu2BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__
       sfG16[(size_t)(m0 + r) * 2 + (bn & 1)] = pair;
     }
   }
+  mx8upgrid::finish<2, BM>(sfG16, bn, m0, M, Mp);
 #else
   (void)tmA; (void)tmB; (void)sfA; (void)sfB; (void)G8; (void)sfG; (void)M; (void)I; (void)K; (void)Mp; (void)Np; (void)ovf;
 #endif
@@ -1122,7 +1124,7 @@ bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
   // 2-CTA/SM full waves (ceil(tiles160 / (2*sms)) < ceil(tiles128 / (2*sms))), trim wave-tail cost.
   const int sms = deviceSmCount();
   if (sms >= 170) {
-    const int tiles160 = ((Mp + 159) / 160) * gridN;
+    const int tiles160 = mx8upgrid::rows<2, 160>(M, Mp) * gridN;
     const int w2 = 2 * sms;
     if ((tiles160 + w2 - 1) / w2 < ((int)tiles + w2 - 1) / w2) {
       if (!encode2D(&tmA, x8, K, M, 64u, 160u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||

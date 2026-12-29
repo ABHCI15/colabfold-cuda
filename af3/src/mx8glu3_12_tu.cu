@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <type_traits>
+#include "mx8upgrid12.cuh"
 
 namespace mx8glu3_12 {
 
@@ -208,7 +209,7 @@ mx8UpSwiglu3K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ C
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
-  const int gridM = Mp / BM, gridN = I / 64;
+  const int gridM = mx8upgrid::rows<3, BM>(M, Mp), gridN = I / 64;
   const int lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN;
   const int grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
@@ -398,6 +399,7 @@ mx8UpSwiglu3K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ C
     const uint16_t pair = (uint16_t)sScale[r * 2] | ((uint16_t)sScale[r * 2 + 1] << 8);
     sfG16[(size_t)(m0 + r) * 2 + (bn & 1)] = pair;
   }
+  mx8upgrid::finish<3, BM>(sfG16, bn, m0, M, Mp);
 #else
   (void)tmA; (void)tmB; (void)sfA; (void)sfB; (void)G8; (void)sfG; (void)M; (void)I; (void)K; (void)Mp; (void)Np; (void)ovf;
 #endif
@@ -431,7 +433,7 @@ mx8UpSwiglu3BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
-  const int gridM = (Mp + BM - 1) / BM, gridN = I / 64;
+  const int gridM = mx8upgrid::rows<3, BM>(M, Mp), gridN = I / 64;
   const int lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN;
   const int grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
@@ -617,6 +619,7 @@ mx8UpSwiglu3BMK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__
       sfG16[(size_t)(m0 + r) * 2 + (bn & 1)] = pair;
     }
   }
+  mx8upgrid::finish<3, BM>(sfG16, bn, m0, M, Mp);
 #else
   (void)tmA; (void)tmB; (void)sfA; (void)sfB; (void)G8; (void)sfG; (void)M; (void)I; (void)K; (void)Mp; (void)Np; (void)ovf;
 #endif
@@ -681,7 +684,7 @@ bool launchUpSwiglu3(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
       ((((uintptr_t)x8 | (uintptr_t)w8 | (uintptr_t)G8) & 15u) != 0))
     return false;
   const int gridN = I / 64;
-  const unsigned ctas = (unsigned)((Mp / 64) * gridN);
+  const unsigned ctas = (unsigned)(mx8upgrid::rows<3, 64>(M, Mp) * gridN);
   CUtensorMap tmA, tmB;
 #if LF_MX8_GLU3_TILES_SM12
   // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs): pick the smallest BM in {64, 96, 128}
@@ -689,7 +692,7 @@ bool launchUpSwiglu3(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, 
   const int sms = deviceSmCount();
   if (sms >= 170) {
     const int w2 = 2 * sms;
-    const int ctas96  = ((Mp + 95) / 96) * gridN;
+    const int ctas96  = mx8upgrid::rows<3, 96>(M, Mp) * gridN;
     const int ctas128 = (Mp / 128) * gridN;
     const int fw64  = ((int)ctas + w2 - 1) / w2;
     const int fw96  = (ctas96 + w2 - 1) / w2;
