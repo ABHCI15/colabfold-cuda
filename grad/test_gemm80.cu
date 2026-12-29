@@ -448,13 +448,18 @@ static void checkCaptureAndLtAlign() {
   // Cold shapes under CUDA stream capture on STREAM == 0 (--default-stream per-thread) with DETERMINISTIC=false!
   // Uses shapes not seen earlier in this process (72 x 48 x 64) so ltSelectAlgo is guaranteed to miss cache.
   const int cm = 72, cn = 48, ck = 64;
-  bf* cA = bfZeros((size_t)cm * ck);
-  bf* cB = bfZeros((size_t)ck * cn);
+  auto bfOnes = [](size_t n) {
+    bf* dst = bfGet(n);
+    const std::vector<uint16_t> ones(n, 0x3f80u);  // bf16 1.0
+    GK(cudaMemcpy(dst, ones.data(), n * sizeof(bf), cudaMemcpyHostToDevice));
+    return dst;
+  };
+  bf* cA = bfOnes((size_t)cm * ck);
+  bf* cB = bfOnes((size_t)ck * cn);
   float* cC = ARENA.zeros((size_t)cm * cn);
-  bf* bA = bfZeros((size_t)3 * 32 * 32);
-  bf* bB = bfZeros((size_t)3 * 32 * 32);
+  bf* bA = bfOnes((size_t)3 * 32 * 32);
+  bf* bB = bfOnes((size_t)3 * 32 * 32);
   bf* bC = bfZeros((size_t)3 * 32 * 32);
-  GK(cudaMemsetAsync(y1, 0, (size_t)M * N * sizeof(bf), STREAM));
   GK(cudaStreamSynchronize(STREAM));
 
   cudaGraph_t graph = nullptr;
@@ -475,6 +480,10 @@ static void checkCaptureAndLtAlign() {
   ltLinear(x, w, false, b + 1, false, y1, M, K, N, 0.f);
   GK(cudaStreamEndCapture(STREAM, &graph));
   GK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  // Poison after capture so a stray eager launch cannot pass as graph work.
+  GK(cudaMemsetAsync(cC, 0xff, (size_t)cm * cn * sizeof(float), STREAM));
+  GK(cudaMemsetAsync(bC, 0xff, (size_t)3 * 32 * 32 * sizeof(bf), STREAM));
+  GK(cudaMemsetAsync(y1, 0, (size_t)M * N * sizeof(bf), STREAM));
   GK(cudaGraphLaunch(exec, STREAM));
   GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
   GK(cudaGraphExecDestroy(exec));
@@ -484,6 +493,14 @@ static void checkCaptureAndLtAlign() {
   GB(cublasSetStream(BLAS, STREAM));
   GK(cudaStreamDestroy(capStream));
 #endif
+  for (float v : hostv(cC, (size_t)cm * cn)) if (v != (float)ck) {
+    fprintf(stderr, "  FAIL: mmBf replay got=%g expected=%d\n", v, ck);
+    ++fails; break;
+  }
+  for (uint16_t bits : hostbf(bC, (size_t)3 * 32 * 32)) if (bits != 0x4200u) {  // bf16 32.0
+    fprintf(stderr, "  FAIL: bmmBf replay got=0x%04x expected=0x4200\n", (unsigned)bits);
+    ++fails; break;
+  }
   checkBias(y1, 1, "replay");
 }
 

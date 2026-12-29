@@ -87,6 +87,14 @@ inline cublasStatus_t xgemmB(cublasHandle_t h, cublasOperation_t a, cublasOperat
   } while (0)
 
 inline cudaStream_t STREAM = 0;
+// An implicit stream is resolved in the caller's CUDA compilation unit. Give
+// the separately compiled BLAS libraries the same stream explicitly.
+inline cudaStream_t blasStream() {
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+  if (!STREAM) return cudaStreamPerThread;
+#endif
+  return STREAM;
+}
 inline cublasHandle_t BLAS = nullptr;
 // TF32 in the GEMMs: off for the gates (plain float32 against a float64 reference), on for a training run.
 inline bool TF32 = false;
@@ -94,7 +102,7 @@ inline bool TF32 = false;
 inline void init() {
   if (BLAS) return;
   GB(cublasCreate(&BLAS));
-  GB(cublasSetStream(BLAS, STREAM));
+  GB(cublasSetStream(BLAS, blasStream()));
   GB(cublasSetMathMode(BLAS, TF32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   // the stream-ordered pool keeps what it has handed out (by default it gives it back at every synchronisation, and
   // the next cudaMallocAsync of the same bytes goes to the driver again: 0.9 ms on AF2's block forward)
@@ -595,7 +603,6 @@ inline void* ltWorkspace() {
   if (!LT) { GB(cublasLtCreate(&LT)); GK(cudaMalloc(&ws, LT_WS)); }
   return ws;
 }
-#if LF_GRAD_GEMM80
 // Unconditional stream-capture check (handles STREAM == 0 under --default-stream per-thread, matching flash_tc5.cuh).
 inline bool ltStreamCapturing() {
   cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
@@ -603,6 +610,7 @@ inline bool ltStreamCapturing() {
   if (capSt == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
   return capSt == cudaStreamCaptureStatusActive;
 }
+#if LF_GRAD_GEMM80
 struct LtPlan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
 struct LtPlanKey {
   int opA, opB, m, n, k, tA, la, tB, lb, tC, lc;
@@ -769,7 +777,7 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
   const void* srcC = (C_in && C_in != C_out && beta != 0.f) ? C_in : tc;
   const float one = 1.f;
   // Pass 1: 1 warmup + screen all candidates back-to-back with 1 GPU sync.
-  if (cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[0], ws, LT_WS, STREAM) != CUBLAS_STATUS_SUCCESS)
+  if (cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[0], ws, LT_WS, blasStream()) != CUBLAS_STATUS_SUCCESS)
     (void)cudaGetLastError();
   std::vector<cudaEvent_t> ev(2 * nc);
   for (size_t i = 0; i < 2 * nc; ++i) GK(cudaEventCreate(&ev[i]));
@@ -777,7 +785,7 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
   okIdx.reserve(nc);
   for (size_t i = 0; i < nc; ++i) {
     GK(cudaEventRecord(ev[2 * i], STREAM));
-    const cublasStatus_t st = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[i], ws, LT_WS, STREAM);
+    const cublasStatus_t st = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[i], ws, LT_WS, blasStream());
     GK(cudaEventRecord(ev[2 * i + 1], STREAM));
     if (st == CUBLAS_STATUS_SUCCESS) okIdx.push_back(i);
     else (void)cudaGetLastError();
@@ -804,7 +812,7 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
         const size_t idx = scored[ti].second;
         for (int r = 0; r < 2; ++r) {
           GK(cudaEventRecord(ev2[4 * ti + 2 * r], STREAM));
-          const cublasStatus_t st2 = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[idx], ws, LT_WS, STREAM);
+          const cublasStatus_t st2 = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[idx], ws, LT_WS, blasStream());
           GK(cudaEventRecord(ev2[4 * ti + 2 * r + 1], STREAM));
           if (st2 != CUBLAS_STATUS_SUCCESS) {
             valid[ti] = false;
@@ -872,7 +880,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     if (it != plans.end()) {
       LtPlan& p = it->second;
       const float one = 1.f;
-      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, srcC, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
+      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, srcC, p.c, C, p.c, &p.algo, ws, LT_WS, blasStream());
       if (st == CUBLAS_STATUS_SUCCESS) return;
       fprintf(stderr, "gemmEx %d x %d x %d: cublasLt %d\n", m, n, k, (int)st); exit(1);
     }
@@ -910,7 +918,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     cublasLtMatmulPreferenceDestroy(pr);
     if (!nh) { fprintf(stderr, "gemmEx: no cuBLASLt algorithm for %d x %d x %d\n", m, n, k); exit(1); }
     p.algo = h[0].algo;
-    if (nh > 1 && !DETERMINISTIC) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
+    if (nh > 1 && !DETERMINISTIC && !ltStreamCapturing()) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
       const size_t es = tC == CUDA_R_32F ? 4 : 2, bytes = ((size_t)lc * (n - 1) + m) * es + 16;
       char* sc; GK(cudaMallocAsync(&sc, bytes, STREAM));
       void* tc = sc + ((uintptr_t)C % 16);
@@ -921,7 +929,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
       for (int round = 0; round < 2; ++round)
         for (int i = 0; i < nh; ++i) {
           cudaEventRecord(e0, STREAM);
-          const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, tc, p.c, tc, p.c, &h[i].algo, ws, LT_WS, STREAM);
+          const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, tc, p.c, tc, p.c, &h[i].algo, ws, LT_WS, blasStream());
           cudaEventRecord(e1, STREAM);
           GK(cudaEventSynchronize(e1));
           float t; cudaEventElapsedTime(&t, e0, e1);
@@ -934,7 +942,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
   }
   Plan& p = it->second;
   const float one = 1.f;
-  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, C, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
+  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, C, p.c, C, p.c, &p.algo, ws, LT_WS, blasStream());
   if (st != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "gemmEx %d x %d x %d: cublasLt %d\n", m, n, k, (int)st); exit(1); }
 #endif
 }
@@ -1010,7 +1018,7 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
   LtPlan& p = it->second;
   GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
   const float one = 1.f;
-  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, y, p.c, y, p.c, &p.algo, ws, LT_WS, STREAM);
+  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, y, p.c, y, p.c, &p.algo, ws, LT_WS, blasStream());
   if (st != CUBLAS_STATUS_SUCCESS) {
     fprintf(stderr, "ltLinear %d x %d x %d trans %d relu %d out %zu beta %g: cublas %d (x %p w %p y %p b %p)\n", M, K, N,
             trans, relu, sizeof(Y), beta, (int)st, (const void*)x, (const void*)w, (void*)y, bias);
@@ -1049,7 +1057,7 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
   Plan& p = it->second;
   GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
   const float one = 1.f;
-  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, y, p.c, y, p.c, &p.algo, ws, WS, STREAM);
+  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, y, p.c, y, p.c, &p.algo, ws, WS, blasStream());
   if (st != CUBLAS_STATUS_SUCCESS) {
     fprintf(stderr, "ltLinear %d x %d x %d trans %d relu %d out %zu beta %g: cublas %d (x %p w %p y %p b %p)\n", M, K, N,
             trans, relu, sizeof(Y), beta, (int)st, (const void*)x, (const void*)w, (void*)y, bias);

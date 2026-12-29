@@ -2034,7 +2034,7 @@ inline void bmmBf(bool ta, bool tb, int M, int N, int K, const bf* A, long long 
     }
     if (it != plans.end()) {
       LtPlan& p = it->second;
-      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &alpha, B, p.a, A, p.b, &zero, C, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
+      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &alpha, B, p.a, A, p.b, &zero, C, p.c, C, p.c, &p.algo, ws, LT_WS, blasStream());
       if (st == CUBLAS_STATUS_SUCCESS) return;
       fprintf(stderr, "bmmBf %d x %d x %d (B=%d): cublasLt %d\n", M, N, K, count, (int)st); exit(1);
     }
