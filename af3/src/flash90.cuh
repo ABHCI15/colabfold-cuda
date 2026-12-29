@@ -111,6 +111,8 @@ inline uint32_t* spBufDev() {
 //  (bit 0 always forced on). On reuse passes launchSpSel skips BOTH selector kernels completely and the attention consumes
 //  the slot written by the last select pass via a separate reuse CUDA graph -> zero selector launches, zero PDL bubbles.)
 constexpr int SP_SLOTS = 128;
+constexpr int SP_CONF_SLOT_BASE = 96;   // (BIO-RAT #1155: slots 96..103 = the confidence blocks, trunk 0..95, MSA stacks 112..)
+constexpr int SP_CONF_SLOT_CNT  = 8;
 constexpr size_t SP_SLOT_WORDS = 70656;     // header 16 + masks 512 * 4 * 32 + pad, bias LSE 4096 at 65568, bad flags after it
 // (claude #1245: chains shorter than AF3_FL_SP_SHORT tokens - peptides, oligonucleotides, ligands - are averaged away in the selector's
 //  64-token tile means. Bit t = tile t holds a token of such a chain: AF3_FL_SP_SHORT_LVL=1 always keeps it as a key tile, =2 also computes
@@ -162,6 +164,15 @@ inline int spWhereEnv() { static const int v = getenv("AF3_FL_SP_WHERE") ? atoi(
 inline int spMsaSkipEnv() { static const int v = getenv("AF3_FL_SP_MSA_SKIPB") ? atoi(getenv("AF3_FL_SP_MSA_SKIPB")) : 0; return v; }
 inline bool pairformerSparseEligible(const char* pre, int* blk = nullptr) {
   if (!pre) return false;
+  if (spConfEnv() > 0) {                                 // (BIO-RAT #1155)
+    constexpr char kConf[] = "confidence.blocks.";
+    int i = 0; while (i < 18 && pre[i] == kConf[i]) ++i;
+    if (i == 18) {
+      if (pre[18] < '0' || pre[18] >= '0' + SP_CONF_SLOT_CNT / 2 || (pre[19] != '\0' && pre[19] != '.')) return false;
+      if (blk) *blk = SP_CONF_SLOT_BASE / 2 + (pre[18] - '0');
+      return true;
+    }
+  }
   constexpr char kPref[] = "trunk.pairformerBlocks.";
   constexpr char kMsa[] = "trunk.msaBlocks.";
   bool isPf = true, isMsa = true;
@@ -11568,7 +11579,7 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   const int spTiles = (p.n + BQ - 1) / BQ;
   if (!spBs8Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
   if (spMode == 2 && spLm64Env() > 0) return false;
-  if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
+  if (!spLenOk(p.n, true) || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || !p.pv8t || !p.kv8p || !p.out8 || !(p.pv8Th > 6.5f) || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox() || !pv8Env() || !p.use195 || p.outSc != 1.f) return false;
   Params ps = p;
@@ -11588,7 +11599,7 @@ inline bool sp16WillRun(const Params& p, int mode) {
   const int spTiles = (p.n + BQ - 1) / BQ;
   if (!spBs16Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
   if (spMode == 2 && spLm64Env() > 0) return false;
-  if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
+  if (!spLenOk(p.n, false) || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox()) return false;
   Params ps = p;
@@ -13690,7 +13701,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               else streamRows16_4x4<BK>(p, sms, useRh4x4, pvHaccMode16, hPair);
               continue;
             }
-            if (use4x3_16 && !avoid4x3L64) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
+            const bool sp16_600 = SPARSE_PASS && sp16_600Env() > 0 && spModeEnv() == 2 && spLm64Env() <= 0 && pvHaccMode16 == 3 &&     // (BIO-RAT #1155)
+                                  approxExpAllowed() && lfmath::allowApprox2() && sp16_600LenOk(n) && at == 0 && (int)r == n;
+            if ((use4x3_16 || sp16_600) && !avoid4x3L64) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
               PV_HACC_USED = true;
               const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
