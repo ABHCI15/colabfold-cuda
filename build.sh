@@ -20,6 +20,9 @@
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
+# --uncompressed stores each unit's device code uncompressed (nvcc --compress-mode=none, CUDA 12.8 or newer): a binary
+# about 2.4 times the size (af3 for one H100: 126 -> 296 MB), but no fatbin to unpack at each unit's first launch -
+# 0.06-0.15 s a process on an H100 at 200-1,000 tokens, same kernels and bytes. For a server with a local disk; off by default.
 # Keep the toolchain and build environment fixed. Use a fresh build after changing system headers,
 # conditional header availability or compilers. Do not edit sources or run two builds concurrently.
 # Rebuilding after an edit takes much less than the first build (dev/README.md, "Building quickly"):
@@ -30,7 +33,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""
+archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
@@ -38,7 +41,8 @@ for a in "$@"; do
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
     --incremental) incremental=1 ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental)" >&2; exit 1 ;;
+    --uncompressed) uncompressed=1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -113,6 +117,7 @@ fi
 if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
+[ -z "$uncompressed" ] || archflags="$archflags --compress-mode=none"     # (--uncompressed: no fatbin to unpack at first launch)
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
