@@ -849,8 +849,8 @@ T90_DEVI void mma32r8(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint3
 }
 
 // a 256-deep chain of m64n32 products against a [32 n][256 k] block (k-chunks of [32][64], 4 KB apart)
-template <int... Is>
-T90_DEVI void chain32_(float (&acc)[16], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+template <int N, int... Is>
+T90_DEVI void chain32_(float (&acc)[16], const uint32_t (&f)[N][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
   (mma32r<(Is >> 2) * 4096 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
 }
 T90_DEVI void chain32(float (&acc)[16], const uint32_t (&f)[KS][4], uint64_t d) {
@@ -1525,6 +1525,7 @@ template <int E8M, int SLOTS>
 __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__ DualParams p) {
 #if LF_TRI90
   constexpr bool E8G = E8M & 1, E8P = E8M & 2;
+  constexpr bool FZ_SMEM = !E8G && !E8P && (SLOTS == 2);
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = (E8M == 3) ? 2 : 1, SX_WG = 64 * CZ * 2, SX_BOX = 8192;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1537,6 +1538,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
   float *sGi2 = sBo1 + CZ, *sBi2 = sGi2 + CZ, *sGo2 = sBi2 + CZ, *sBo2 = sGo2 + CZ;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sBo2 + CZ);
   uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 3, *wFull = bars + 4, *wEmpty = wFull + SLOTS;
+  constexpr size_t SFZ_OFF = ((size_t)(2 * SX_WG + BMT * CZ * 2 + SLOTS * PAIR_BYTES + 8 * O_SLOTS * G_OUT + 8 * CZ * 4 + (4 + 2 * SLOTS) * 8) + 1023u) & ~size_t(1023u);
+  uint8_t* sFz = smem + SFZ_OFF;                            // FZ_SMEM only: 2x [64][32] f16 SWIZZLE_64B = 8,192 B (1024B-aligned; 230,400 <= 232,448)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   for (int i = tid; i < CZ; i += NTHR) {
@@ -1636,7 +1639,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
       const uint32_t resBase = ph ? sX_u : sZ_u;
       const uint32_t prodBase = ph ? xb2 : xb1;
       if (ph == 0) mbar_wait(zFull, 0);
-      uint32_t fz[E8G ? 1 : KS][4], ez[KS / 2][4], ex[KS / 2][4], fx[E8P ? 1 : KS][4];
+      constexpr int FZ_REG = FZ_SMEM ? (KS - 2) : (E8G ? 1 : KS);
+      uint32_t fz[FZ_REG][4], ez[KS / 2][4], ex[KS / 2][4], fx[E8P ? 1 : KS][4];
+      const uint32_t sFz_wg = smem_u32(sFz) + (uint32_t)(cw * 4096);
       {
         const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
         if constexpr (E8G) {
@@ -1645,6 +1650,24 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
           for (int ks = 0; ks < KS; ++ks) ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
           if (ph == 1) { fence_proxy_async(); __syncwarp(); if (lane == 0) mbar_arrive(zEmpty); }
           ln_regs8(ez, fzTmp, gi, bi, lane, p.eps);
+        } else if constexpr (FZ_SMEM) {
+          uint32_t fzTmp[KS][4];
+#pragma unroll
+          for (int ks = 0; ks < KS; ++ks) ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+          if (ph == 1) { fence_proxy_async(); __syncwarp(); if (lane == 0) mbar_arrive(zEmpty); }
+          ln_regs(fzTmp, gi, bi, lane, p.eps);
+          const uint32_t frow = (uint32_t)(16 * wiw + r8 + ((m & 1) ? 8 : 0));
+          const uint32_t sw64 = (frow >> 1) & 3u, atom = (uint32_t)(m >> 1);
+          named_bar_sync(2 + cw, 128);
+          stsm_x4(sFz_wg + frow * 64u + ((atom ^ sw64) << 4), fzTmp[KS - 2][0], fzTmp[KS - 2][1], fzTmp[KS - 2][2], fzTmp[KS - 2][3]);
+          stsm_x4(sFz_wg + frow * 64u + (((2u + atom) ^ sw64) << 4), fzTmp[KS - 1][0], fzTmp[KS - 1][1], fzTmp[KS - 1][2], fzTmp[KS - 1][3]);
+          fence_proxy_async();
+          named_bar_sync(2 + cw, 128);
+#pragma unroll
+          for (int ks = 0; ks < KS - 2; ++ks) {
+            fz[ks][0] = fzTmp[ks][0]; fz[ks][1] = fzTmp[ks][1]; fz[ks][2] = fzTmp[ks][2]; fz[ks][3] = fzTmp[ks][3];
+            fence_regs(fz[ks]);
+          }
         } else {
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
@@ -1687,7 +1710,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
         mbar_wait(wFull + sw, (w / SLOTS) & 1);
         wgmma_fence();
         if constexpr (E8G) chain32e(ag, ez, smem_desc(sW_u + sw * PAIR_BYTES));
-        else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
+        else if constexpr (FZ_SMEM) {
+          const uint64_t db = smem_desc(sW_u + sw * PAIR_BYTES);
+          const uint64_t da = smem_desc64(sFz_wg);
+          chain32_(ag, fz, (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS - 2>{});
+          mma32s<0,  ((KS - 2) >> 2) * 4096 + ((KS - 2) & 3) * 32>(ag, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+          mma32s<32, ((KS - 1) >> 2) * 4096 + ((KS - 1) & 3) * 32>(ag, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+        } else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
         wgmma_commit();
         wgmma_fence();
         if constexpr (E8P) chain32e(ap, ex, smem_desc(sW_u + sw * PAIR_BYTES + WG_BYTES));
@@ -1727,7 +1756,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
         }
       }
       if (ph == 1) { fence_proxy_async(); __syncwarp(); if (lane == 0) mbar_arrive(xEmpty); }
-      if constexpr (!E8G) { for (int ks = 0; ks < KS; ++ks) fence_regs(fz[ks]); }
+      if constexpr (!E8G) { for (int ks = 0; ks < FZ_REG; ++ks) fence_regs(fz[ks]); }
       else { for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ez[ks]); }
       if constexpr (!E8P) { for (int ks = 0; ks < KS; ++ks) fence_regs(fx[ks]); }
       else { for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ex[ks]); }
@@ -1797,7 +1826,7 @@ inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, f
     static_assert(sm <= 232448, "triOutDual90K<2,3> smem");
     run(triOutDual90K<2, 3>, sm);
   } else {
-    constexpr size_t sm = 65536 + 65536 + 2 * 32768 + 8 * 1 * G_OUT + 8 * CZ * 4 + 256;
+    constexpr size_t sm = ((65536 + 65536 + 2 * 32768 + 8 * 1 * G_OUT + 8 * CZ * 4 + (4 + 2 * 2) * 8 + 1023) & ~size_t(1023)) + 8192;
     static_assert(sm <= 232448, "triOutDual90K<0,2> smem");
     run(triOutDual90K<0, 2>, sm);
   }
