@@ -409,11 +409,15 @@ mx8TriInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant__
   };
 
   const int rA0 = loc0 + wm * WM + g + ((lane & 1) << 3);
-  const int rB0 = wn * 64 + g;
+  // The shared one-pass pack interleaves projection/gate every 16 columns.
+  constexpr bool interleave16 = LF_MXFP8_TRIIN_1PWIDE_SM12 && (C == 320 || C == 384 || C == 512);
+  constexpr int sfRows = interleave16 && C == 384 ? 64 : 128;
+  const int sfTile = sfRows == 64 ? 2 * t + wn : t;
+  const int rB0 = sfRows == 64 ? g : wn * 64 + g;
   uint32_t sA[MT], sB[NT], sA_next[MT], sB_next[NT];
   auto loadSF = [&](int kb, uint32_t* dA, uint32_t* dB) {
     const uint16_t* pA = sfX + (size_t)kb * cntPad + rA0;
-    const uint16_t* pB = sfW + ((size_t)t * NK64 + kb) * 128 + rB0;
+    const uint16_t* pB = sfW + ((size_t)sfTile * NK64 + kb) * sfRows + rB0;
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) dA[mt] = (uint32_t)__ldg(pA + mt * 16);
 #pragma unroll
@@ -483,8 +487,10 @@ mx8TriInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant__
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int ch = j * 4 + tig;
-        const float* pv = af[mt][j];
-        const float* gv = af[mt][j + 4];
+        // Eight 8-column fragments per warp. The narrow pack has PPGGPPGG.
+        const int pj = interleave16 ? j + (j & 2) : j;
+        const float* pv = af[mt][pj];
+        const float* gv = af[mt][pj + (interleave16 ? 2 : 4)];
         const float va0 = pv[0] * sigmH(gv[0]) * m0, vb0 = pv[1] * sigmH(gv[1]) * m0;
         const float va1 = pv[2] * sigmH(gv[2]) * m1, vb1 = pv[3] * sigmH(gv[3]) * m1;
         if (live0) badEpi |= !(isfinite(va0) && isfinite(vb0));
@@ -1345,6 +1351,9 @@ int readyMask() {
   if (prep1PWideOne<320, 96, 128, 2, 4, 2, SMEM_1P320>()) mask |= widthBit(320);
   if (prep1PWideOne<384, 96,  64, 3, 2, 3, SMEM_1P384>()) mask |= widthBit(384);
   if (prep1PWideOne<512, 64, 128, 2, 4, 2, SMEM_1P512>()) mask |= widthBit(512);
+  if (prepWidth<320>()) mask |= widthBit(320, true);
+  if (prepWidth<384>()) mask |= widthBit(384, true);
+  if (prepWidth<512>()) mask |= widthBit(512, true);
 #else
   if (prepWidth<320>()) mask |= widthBit(320);
   if (prepWidth<384>()) mask |= widthBit(384);
@@ -1361,6 +1370,10 @@ bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C) {
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
   if (C == 384) return encode2D(out, w8, C, 30 * 64, 64u);
 #endif
+  return encodeWeightMap2P(out, w8, C);
+}
+
+bool encodeWeightMap2P(CUtensorMap* out, const uint8_t* w8, int C) {
   const int ntot = (C >> 5) + ((C + 127) >> 7);
   return encode2D(out, w8, C, ntot * 128, 128u);
 }
@@ -1446,12 +1459,18 @@ bool launch(bool pairBf16, bool tr, int C,
     case 256: return go(std::integral_constant<int, 256>{});
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
-    case 320: return launch1PWide<320, 96, 128, 2, 4, 2, SMEM_1P320>(
+    case 320:
+      if (x8 != nullptr) return go(std::integral_constant<int, 320>{});
+      return launch1PWide<320, 96, 128, 2, 4, 2, SMEM_1P320>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
-    case 384: return launch1PWide<384, 96,  64, 3, 2, 3, SMEM_1P384>(
+    case 384:
+      if (x8 != nullptr) return go(std::integral_constant<int, 384>{});
+      return launch1PWide<384, 96,  64, 3, 2, 3, SMEM_1P384>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
     case 448: return go(std::integral_constant<int, 448>{});
-    case 512: return launch1PWide<512, 64, 128, 2, 4, 2, SMEM_1P512>(
+    case 512:
+      if (x8 != nullptr) return go(std::integral_constant<int, 512>{});
+      return launch1PWide<512, 64, 128, 2, 4, 2, SMEM_1P512>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
 #else
     case 320: return go(std::integral_constant<int, 320>{});

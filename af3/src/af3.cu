@@ -863,9 +863,9 @@ static int foldMain(int argc, char** argv) {
 #define LF_PAIRFUSE80_I8_SM89_RF3 1
 #endif
 #ifndef LF_PAIRFUSE80_I8_SM89_BOLTZ2
-#define LF_PAIRFUSE80_I8_SM89_BOLTZ2 0      // (missed the older share limit; mean DockQ passed: being scored on fresh seeds)
+#define LF_PAIRFUSE80_I8_SM89_BOLTZ2 1      // (FoldBench, eight seeds: mean DockQ x100 +0.05 [-0.32, +0.43])
 #endif
-    pairfuse80_i8::SM89_MODEL_ON = m == "openbind0" || (LF_PAIRFUSE80_I8_SM89_BOLTZ2 && m == "boltz2") || (LF_PAIRFUSE80_I8_SM89_RF3 && m == "rosettafold3");   // (OpenBind-0 and RoseTTAFold3 passed FoldBench; Boltz-2 missed its share limit by under half a point: FASTER.md, #726)
+    pairfuse80_i8::SM89_MODEL_ON = m == "openbind0" || (LF_PAIRFUSE80_I8_SM89_BOLTZ2 && m == "boltz2") || (LF_PAIRFUSE80_I8_SM89_RF3 && m == "rosettafold3");   // (each passed FoldBench: FASTER.md, #726)
     pairfuse80_i8::warm();      // (prime ptxReady & smemAttr outside any capture: cold process and graph capture see identical state)
 #ifndef LF_PV8T_OB0
 #define LF_PV8T_OB0 1      // 0: OpenBind-0's pair attention keeps its values in FP16 from 385 tokens too, as AlphaFold 2's monomer models do
@@ -895,7 +895,7 @@ static int foldMain(int argc, char** argv) {
     if (LF_SPARSE_GRID80_QB16 && sparsegrid80::ON) (void)fl90::pvOvfDev();  // before graph capture
 #if LF_SPARSE_GRID80_WIDE_SM80
 #ifndef LF_SPARSE_GRID80_WIDE_RF3
-#define LF_SPARSE_GRID80_WIDE_RF3 0      // (as above: mean DockQ passed, the share did not)
+#define LF_SPARSE_GRID80_WIDE_RF3 1      // (FoldBench, eight seeds: mean DockQ x100 -0.53 [-1.60, +0.46])
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_PROTENIX2
 #define LF_SPARSE_GRID80_WIDE_PROTENIX2 0      // (two seeds were too few to tell: DockQ and the share both rose)
@@ -936,7 +936,7 @@ static int foldMain(int argc, char** argv) {
                        m != "chai1" && m != "helixfold3" && m != "boltz2";
     mx8df2::FORKS = m == "rosettafold3";
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    mx8df2::APPROX_READY = mx8df2::warmApprox();
+    mx8df2::APPROX_READY = (LF_MX8DF2_APPROX_ALL_SM12 || m == "openbind0") && mx8df2::warmApprox();
 #endif
 #endif
   }

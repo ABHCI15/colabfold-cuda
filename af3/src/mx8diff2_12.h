@@ -8,7 +8,7 @@
 // Strictly excludes Chai-1 (!DENOISER16), HelixFold-3 (!seqIndexRope && !confidence.hf3), Boltz-2
 // (!anyUp — stays bit-exact on stock FoldBench-cleared mx8diff12 for affinity-head precision),
 // --no-fp8, --no-fp8 --approx and --f32. Hybrid QKV keeps Q+K in FP16 with FP32 sums.
-// --fp8 --approx is opt-in via LF_MX8DF2_APPROX_SM12.
+// --fp8 --approx: OpenBind-0 alone (LF_MX8DF2_APPROX_SM12).
 //
 // Compile-time scope bitmask (-DLF_MXFP8_DIFF2_SM12=<mask>):
 //   0 : compiled out
@@ -34,10 +34,15 @@
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
 #ifndef LF_MX8DF2_1P_SM12
-#define LF_MX8DF2_1P_SM12 1       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
+// (off: alone it is a third faster, but in a fold's replayed steps it is not: RTX PRO 6000, five samples, the diffusion stage +2.2% at 400 tokens
+//  and +0.8% at 1,000 for Protenix-2, +2.3% at 400 for Mol-1)
+#define LF_MX8DF2_1P_SM12 0       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
 #endif
 #ifndef LF_MX8DF2_APPROX_SM12
-#define LF_MX8DF2_APPROX_SM12 0  // 1: >=114 SMs, 2: also projections on smaller SM120/121 cards
+#define LF_MX8DF2_APPROX_SM12 1  // 1: >=114 SMs, 2: also projections on smaller SM120/121 cards (OpenBind-0: FoldBench on an RTX 5090, FASTER.md)
+#endif
+#ifndef LF_MX8DF2_APPROX_ALL_SM12
+#define LF_MX8DF2_APPROX_ALL_SM12 0  // the other models that take these projections in plain --fp8: not scored with --approx
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>

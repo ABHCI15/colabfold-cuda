@@ -8,11 +8,14 @@ struct Packed {
   uint8_t* w8 = nullptr;
   uint16_t* sfW = nullptr;
   CUtensorMap tmW{};
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+  CUtensorMap tmW2{};  // C=384 only: same packed weights, 128-row box instead of 64
+#endif
   const half *wp = nullptr, *wgate = nullptr, *wgl = nullptr;
   int C = 0;
 };
 
-inline bool ensureReady(int C, unsigned*& ovfOut) {
+inline bool ensureReady(int C, bool shortWide, unsigned*& ovfOut) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (state < 0) {
@@ -20,7 +23,7 @@ inline bool ensureReady(int C, unsigned*& ovfOut) {
     state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
-  if (!(state & widthBit(C)) || !ovf) return false;
+  if (!(state & widthBit(C, shortWide)) || !ovf) return false;
   ovfOut = ovf;
   return true;
 }
@@ -55,7 +58,11 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
   p.wp = Wp; p.wgate = Wgate; p.wgl = Wgl; p.C = C;
   CK(keptMalloc(&p.w8, (size_t)ntot * 128 * (size_t)C));
   CK(keptMalloc(&p.sfW, (size_t)ntot * (size_t)nk64 * 128 * sizeof(uint16_t)));
-  if (!encodeWeightMap(&p.tmW, p.w8, C)) {
+  bool encoded = encodeWeightMap(&p.tmW, p.w8, C);
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+  if (encoded && C == 384) encoded = encodeWeightMap2P(&p.tmW2, p.w8, C);
+#endif
+  if (!encoded) {
     CaptureRelaxed scope;
     CK(cudaFree(p.w8));
     CK(cudaFree(p.sfW));
@@ -96,7 +103,9 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
       lenW(pre + ".gatingLinear") != (size_t)C * C)
     return false;
   unsigned* ovf = nullptr;
-  if (!ensureReady(C, ovf)) return false;
+  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && n < LF_MXFP8_TRIIN_1PWIDE_MIN_N &&
+                         (C == 320 || C == 384 || C == 512);
+  if (!ensureReady(C, shortWide, ovf)) return false;
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
 
@@ -106,7 +115,7 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
       (C == 256) ||
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
-      (C == 320 || C == 384 || C == 512) ||
+      (!shortWide && (C == 320 || C == 384 || C == 512)) ||
 #endif
       false;
   if (use1P) {
@@ -121,11 +130,15 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   const int allocPad = (allocRows + 127) & ~127;
   uint8_t* x8 = scratch<uint8_t>("tri.mx8x", (size_t)allocPad * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("tri.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
-  if ((((uintptr_t)x8) & 15) != 0) return false;
+  if (!x8 || !sfX || (((uintptr_t)x8) & 15) != 0) return false;
 
   const int liveAb = (K + 31) / 32;
   fl90::PV_HACC_USED = true;
-  return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
+  const CUtensorMap* tmW = &p->tmW;
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+  if (C == 384) tmW = &p->tmW2;
+#endif
+  return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, tmW, p->sfW,
                 x8, sfX, rChunk, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
 }
 }  // namespace mx8ti12

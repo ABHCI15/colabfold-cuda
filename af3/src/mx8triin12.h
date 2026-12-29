@@ -17,6 +17,9 @@
 #ifndef LF_MXFP8_TRIIN_1PWIDE_SM12
 #define LF_MXFP8_TRIIN_1PWIDE_SM12 1  // single-pass zero-scratch C in {320, 384, 512} (0-ULP bit-exact to 2-pass)
 #endif
+#ifndef LF_MXFP8_TRIIN_1PWIDE_MIN_N
+#define LF_MXFP8_TRIIN_1PWIDE_MIN_N 304  // below this use 2P for C=320/384/512. 0 keeps 1P at every length.
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -46,18 +49,21 @@ constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot 
 
 // A width whose shared-memory setup fails falls back before its weights are packed.
 // The caller checks C in {256,320,384,448,512} before indexing this mask.
-constexpr int widthBit(int C) { return 1 << (C / 64); }
+// Keep the short-input two-pass setup independent of the one-pass kernel.
+constexpr int widthBit(int C, bool shortWide = false) { return 1 << (C / 64 + (shortWide ? 5 : 0)); }
 int readyMask();
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [ntot*128, C].
 bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C);
+bool encodeWeightMap2P(CUtensorMap* out, const uint8_t* w8, int C);
 
 // Packs Wp[C, 2C], Wgate[C, 2C], Wgl[C, C] -> MXFP8 w8[ntot*128, C] + sfW[ntot, C/64, 128] uint16.
 // Zero padding on C=320 and C=448. Elementwise !isfinite check traps into *ovf.
 void packWeights(const half* Wp, const half* Wgate, const half* Wgl,
                  uint8_t* w8, uint16_t* sfW, int C, unsigned* ovf, cudaStream_t stream);
 
-// Launches L2-chunked 2-pass MXFP8 wide triIn:
+// At C=320,384,512, null x8 requests the one-pass kernel when enabled.
+// A non-null x8 selects L2-chunked 2-pass MXFP8 wide triIn:
 //   1) lnQuantPlaneMx8K<C, TR, PT>: LayerNorm(pair) + KITE pre-fmaxf !isfinite + per-32 UE8M0 MXFP8 quant -> x8 + sfX
 //   2) mx8TriInGemm2PK<C, TR>: 2D-TMA SWIZZLE_64B 128x128x64 2-CTA/SM QMMA.SF -> gated e4m3 a8, b8 + half t2
 bool launch(bool pairBf16, bool tr, int C,
