@@ -1,4 +1,4 @@
-// Host cache, --serve-safe OOM fallback, and gating for Ampere (sm_80..sm_88) INT8 IMMA + RHad64 Triangle Input.
+// Host cache, --serve-safe OOM fallback, and explicit --fp8 gating for Ampere (sm_80..sm_88) INT8 IMMA + RHad64 Triangle Input.
 #pragma once
 #include "tri_i8_80.h"
 #include <map>
@@ -13,7 +13,8 @@ inline bool triInI8_80Available(int C, int H) {
     hwOk = (ccOf() >= 80 && ccOf() < 89 && loadedArch() >= 80 && loadedArch() < 89 &&
             tri_i8_80::triInKernelReady()) ? 1 : 0;
   }
-  return hwOk == 1 && !proc().noFp8 && !proc().f32 && F32_TF32 && C == tri_i8_80::TRI_C && H == tri_i8_80::TRI_H;
+  return hwOk == 1 && !INT8_HELD && proc().fp8Asked && !proc().noFp8 && !proc().f32 && F32_TF32 &&
+         C == tri_i8_80::TRI_C && H == tri_i8_80::TRI_H;
 #else
   (void)C;
   (void)H;
