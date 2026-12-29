@@ -6,6 +6,9 @@
 #ifndef LF_ATOM12_FQ
 #define LF_ATOM12_FQ 1
 #endif
+#ifndef LF_ATOM12_FQ_ADALN2R
+#define LF_ATOM12_FQ_ADALN2R 1
+#endif
 
 #if LF_ATOM12_FQ
 
@@ -312,6 +315,59 @@ atomFfnQkv12K(const FfnQkvW8Args p) {
     const int warp = tid >> 5, lane = tid & 31, c4 = lane << 2;
     half* sX = reinterpret_cast<half*>(smem);
     half* sAtt = sX + 64 * 128;
+#if LF_ATOM12_FQ_ADALN2R
+    const int rStart = row0 + warp * 8;
+    int pr0 = (rStart < p.q1) ? rStart : (int)((unsigned)rStart % (unsigned)p.q1);
+    auto doRow = [&](bool ok, int srow, int row, float4 v, uint2 ayG, float4 gv, float4 sc, float4 sh) -> uint2 {
+      if (!ok) return make_uint2(0u, 0u);
+      if constexpr (!NO_RES) {
+        const uint2 ay = HAS_TR2 ? *reinterpret_cast<const uint2*>(sAtt + xSw128(srow, c4)) : ayG;
+        const float4 dv = u2f4(ay);
+        v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+        *reinterpret_cast<float4*>(p.act + (size_t)row * 128 + c4) = v;
+      }
+      float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+      const float mean = sum * (1.f / 128.f);
+      const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+      float qv = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
+      const float inv = rsqrtf(qv * (1.f / 128.f) + adaEps<RAW>());
+      return f4u2(sc.x * (d0 * inv) + sh.x, sc.y * (d1 * inv) + sh.y, sc.z * (d2 * inv) + sh.z, sc.w * (d3 * inv) + sh.w);
+    };
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const int srow0 = warp * 8 + bi * 2, srow1 = srow0 + 1;
+      const int rowA = row0 + srow0, rowB = row0 + srow1;
+      const int prA = pr0; if (++pr0 >= p.q1) pr0 = 0;
+      const int prB = pr0; if (++pr0 >= p.q1) pr0 = 0;
+      const bool okA = rowA < p.A, okB = rowB < p.A;
+      float4 vA{}, vB{}, gvA{}, gvB{}, scA{}, scB{}, shA{}, shB{};
+      uint2 ayA{}, ayB{};
+      if (okA) {
+        vA = *reinterpret_cast<const float4*>(p.act + (size_t)rowA * 128 + c4);
+        if constexpr (!NO_RES) {
+          if constexpr (!HAS_TR2) ayA = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)rowA * 128 + c4));
+          gvA = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)prA * 128 + c4));
+        }
+        scA = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)prA * 128 + c4));
+        shA = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)prA * 128 + c4));
+      }
+      if (okB) {
+        vB = *reinterpret_cast<const float4*>(p.act + (size_t)rowB * 128 + c4);
+        if constexpr (!NO_RES) {
+          if constexpr (!HAS_TR2) ayB = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)rowB * 128 + c4));
+          gvB = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)prB * 128 + c4));
+        }
+        scB = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)prB * 128 + c4));
+        shB = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)prB * 128 + c4));
+      }
+      *reinterpret_cast<uint2*>(sX + xSw128(srow0, c4)) = doRow(okA, srow0, rowA, vA, ayA, gvA, scA, shA);
+      *reinterpret_cast<uint2*>(sX + xSw128(srow1, c4)) = doRow(okB, srow1, rowB, vB, ayB, gvB, scB, shB);
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int srow = warp * 8 + i, row = row0 + srow;
@@ -342,6 +398,7 @@ atomFfnQkv12K(const FfnQkvW8Args p) {
       }
       *reinterpret_cast<uint2*>(sX + xSw128(srow, c4)) = htn;
     }
+#endif
     __syncthreads();
   }
 
@@ -494,6 +551,98 @@ atomFfnQkv12K(const FfnQkvW8Args p) {
     }
   }
   __syncthreads();
+#if LF_ATOM12_FQ_ADALN2R
+  {
+    const int rStart = row0 + warp * 8;
+    int pr0 = (rStart < p.q1) ? rStart : (int)((unsigned)rStart % (unsigned)p.q1);
+    auto doRow2 = [&](bool ok, int srow, int row, float4 xv, float4 ya, float4 ga, float4 tgv, float pm,
+                      float4 qs, float4 qh, float4 ks, float4 kh, uint2& hq, uint2& hk) {
+      hq = make_uint2(0u, 0u); hk = make_uint2(0u, 0u);
+      if (!ok) return;
+      if constexpr (NO_RES) {
+        xv.x += ya.x * ga.x; xv.y += ya.y * ga.y; xv.z += ya.z * ga.z; xv.w += ya.w * ga.w;
+      }
+      const float4 a4 = u2f4(*reinterpret_cast<const uint2*>(sFfnH + xSw128(srow, c4)));
+      xv.x += a4.x * tgv.x; xv.y += a4.y * tgv.y; xv.z += a4.z * tgv.z; xv.w += a4.w * tgv.w;
+      if (p.postMask) {
+        xv.x *= pm; xv.y *= pm; xv.z *= pm; xv.w *= pm;
+      }
+      *reinterpret_cast<float4*>(p.act + (size_t)row * 128 + c4) = xv;
+      float sum = (xv.x + xv.y) + (xv.z + xv.w);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+      const float mean = sum * (1.f / 128.f);
+      const float d0 = xv.x - mean, d1 = xv.y - mean, d2 = xv.z - mean, d3 = xv.w - mean;
+      float qv = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
+      const float inv = rsqrtf(qv * (1.f / 128.f) + adaEps<RAW>());
+      const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+      const float q0v = qs.x * n0 + qh.x, q1v = qs.y * n1 + qh.y, q2v = qs.z * n2 + qh.z, q3v = qs.w * n3 + qh.w;
+      hq = f4u2(q0v, q1v, q2v, q3v);
+      if constexpr (CHAINED) {
+        float s2 = (q0v + q1v) + (q2v + q3v);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(~0u, s2, o);
+        const float m2 = s2 * (1.f / 128.f);
+        const float e0 = q0v - m2, e1 = q1v - m2, e2 = q2v - m2, e3 = q3v - m2;
+        float v2 = (e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v2 += __shfl_xor_sync(~0u, v2, o);
+        const float inv2 = rsqrtf(v2 * (1.f / 128.f) + adaEps<RAW>());
+        hk = f4u2(ks.x * (e0 * inv2) + kh.x, ks.y * (e1 * inv2) + kh.y, ks.z * (e2 * inv2) + kh.z, ks.w * (e3 * inv2) + kh.w);
+      } else {
+        hk = f4u2(ks.x * n0 + kh.x, ks.y * n1 + kh.y, ks.z * n2 + kh.z, ks.w * n3 + kh.w);
+      }
+    };
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const int srow0 = warp * 8 + bi * 2, srow1 = srow0 + 1;
+      const int rowA = row0 + srow0, rowB = row0 + srow1;
+      const int prA = pr0; if (++pr0 >= p.q1) pr0 = 0;
+      const int prB = pr0; if (++pr0 >= p.q1) pr0 = 0;
+      const bool okA = rowA < p.A, okB = rowB < p.A;
+      float4 xvA{}, xvB{}, yaA{}, yaB{}, gaA{}, gaB{}, tgA{}, tgB{}, qsA{}, qhA{}, ksA{}, khA{};
+      float pmA = 1.f, pmB = 1.f;
+      if (okA) {
+        xvA = *reinterpret_cast<const float4*>(p.act + (size_t)rowA * 128 + c4);
+        if constexpr (NO_RES) {
+          yaA = ld4h(p.y + (size_t)rowA * 128 + c4);
+          gaA = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)prA * 128 + c4));
+        }
+        tgA = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)prA * 128 + c4));
+        if (p.postMask) pmA = __ldg(p.postMask + prA);
+        qsA = __ldg(reinterpret_cast<const float4*>(p.nextQScale + (size_t)prA * 128 + c4));
+        qhA = __ldg(reinterpret_cast<const float4*>(p.nextQShift + (size_t)prA * 128 + c4));
+        ksA = __ldg(reinterpret_cast<const float4*>(p.nextKScale + (size_t)prA * 128 + c4));
+        khA = __ldg(reinterpret_cast<const float4*>(p.nextKShift + (size_t)prA * 128 + c4));
+      }
+      if (okB) {
+        xvB = *reinterpret_cast<const float4*>(p.act + (size_t)rowB * 128 + c4);
+        if constexpr (NO_RES) {
+          yaB = ld4h(p.y + (size_t)rowB * 128 + c4);
+          gaB = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)prB * 128 + c4));
+        }
+        tgB = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)prB * 128 + c4));
+        if (p.postMask) pmB = __ldg(p.postMask + prB);
+      }
+      uint2 hqA, hkA, hqB, hkB;
+      doRow2(okA, srow0, rowA, xvA, yaA, gaA, tgA, pmA, qsA, qhA, ksA, khA, hqA, hkA);
+      float4 qsB{}, qhB{}, ksB{}, khB{};
+      if (okB) {
+        qsB = __ldg(reinterpret_cast<const float4*>(p.nextQScale + (size_t)prB * 128 + c4));
+        qhB = __ldg(reinterpret_cast<const float4*>(p.nextQShift + (size_t)prB * 128 + c4));
+        ksB = __ldg(reinterpret_cast<const float4*>(p.nextKScale + (size_t)prB * 128 + c4));
+        khB = __ldg(reinterpret_cast<const float4*>(p.nextKShift + (size_t)prB * 128 + c4));
+      }
+      doRow2(okB, srow1, rowB, xvB, yaB, gaB, tgB, pmB, qsB, qhB, ksB, khB, hqB, hkB);
+      *reinterpret_cast<uint2*>(sFfnH + xSw128(srow0, c4)) = hqA;
+      *reinterpret_cast<uint2*>(sXk   + xSw128(srow0, c4)) = hkA;
+      *reinterpret_cast<uint2*>(sFfnH + xSw128(srow1, c4)) = hqB;
+      *reinterpret_cast<uint2*>(sXk   + xSw128(srow1, c4)) = hkB;
+    }
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int srow = warp * 8 + i, row = row0 + srow;
@@ -548,6 +697,7 @@ atomFfnQkv12K(const FfnQkvW8Args p) {
     *reinterpret_cast<uint2*>(sFfnH + xSw128(srow, c4)) = hq;
     *reinterpret_cast<uint2*>(sXk   + xSw128(srow, c4)) = hk;
   }
+#endif
   __syncthreads();
   const int side = warp >> 2, mwq = warp & 3;
   const half* myX = side ? sXk : sFfnH;
