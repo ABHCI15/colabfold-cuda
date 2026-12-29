@@ -3229,7 +3229,8 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #endif
     if (!lane) redMean2[warp] = s2;
     __syncthreads();
-    mu = __fdiv_rn(redMean2[0] + redMean2[1] + redMean2[2], 768.f);
+    const float m2a = redMean2[0], m2b = redMean2[1], m2c = redMean2[2];
+    mu = (m2a == m2b && m2b == m2c) ? (m2a * 0x1p-8f) : __fdiv_rn(m2a + m2b + m2c, 768.f);
     auto sqS4 = [mu](float4 x) {
       const float d0 = x.x - mu, d1 = x.y - mu, d2 = x.z - mu, d3 = x.w - mu;
       return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
@@ -3394,7 +3395,8 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
     for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
     if (!lane) redMean2[warp] = s2;
     __syncthreads();
-    const float m2 = __fdiv_rn(redMean2[0] + redMean2[1] + redMean2[2], 768.f);
+    const float m2a = redMean2[0], m2b = redMean2[1], m2c = redMean2[2];
+    const float m2 = (m2a == m2b && m2b == m2c) ? (m2a * 0x1p-8f) : __fdiv_rn(m2a + m2b + m2c, 768.f);
     d0 = sx0 - m2; d1 = sx1 - m2; d2 = sx2 - m2; d3 = sx3 - m2;
     d4 = sx4 - m2; d5 = sx5 - m2; d6 = sx6 - m2; d7 = sx7 - m2;
     float ss2 = ((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) + ((d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7));
