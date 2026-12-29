@@ -469,7 +469,11 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutGinP16K(
     const float* __restrict__ qb,
     half* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     half* __restrict__ bias, int heads, int stride, float q8s,
-    int n, int np, unsigned* __restrict__ pvOvf) {
+    int n, int np, unsigned* __restrict__ pvOvf
+#if LF_VSMOOTH_SM89
+    , const float* __restrict__ vCorr = nullptr
+#endif
+    ) {
 #if defined(__CUDA_ARCH__) && LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890 && LF_P8_DEVICE
   if constexpr (H && !LF_P8H_DEVICE) return;
   constexpr int C = 128, NTH = TOG_WARPS * 32, KS = C / 16, KG = C / 32, NQ = 512, WQ = 128, NC = 64, CHUNKS = 8;
@@ -819,8 +823,24 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutGinP16K(
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
         uint32_t x, y;
-        if constexpr (H) { x = a ? e2h(acc[nt][0]) : 0u; y = b ? e2h(acc[nt][1]) : 0u; }
-        else { x = a ? e2(acc[nt][0], acc[nt][1]) : 0u; y = b ? e2(acc[nt][2], acc[nt][3]) : 0u; }
+#if LF_VSMOOTH_SM89
+        if (vCorr) {
+          const float2 vc = __ldg(reinterpret_cast<const float2*>(vCorr + cc + nt * 8 + tig * 2));
+          if constexpr (H) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&acc[nt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&acc[nt][1]));
+            x = a ? e2(f0.x - vc.x, f0.y - vc.y) : 0u;
+            y = b ? e2(f1.x - vc.x, f1.y - vc.y) : 0u;
+          } else {
+            x = a ? e2(acc[nt][0] - vc.x, acc[nt][1] - vc.y) : 0u;
+            y = b ? e2(acc[nt][2] - vc.x, acc[nt][3] - vc.y) : 0u;
+          }
+        } else
+#endif
+        {
+          if constexpr (H) { x = a ? e2h(acc[nt][0]) : 0u; y = b ? e2h(acc[nt][1]) : 0u; }
+          else { x = a ? e2(acc[nt][0], acc[nt][1]) : 0u; y = b ? e2(acc[nt][2], acc[nt][3]) : 0u; }
+        }
         m[nt] = (x & 0xFFu) | (y & 0xFFu) << 8 | (x & 0xFF00u) << 8 | (y & 0xFF00u) << 16;
       }
 #pragma unroll

@@ -36,6 +36,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include "vsmooth_sm89.h"
 
 namespace pair_mla {
 
@@ -112,12 +113,20 @@ void launchGridInP16Q8Mla(const __nv_bfloat16* pair, const float* lnScale, const
                           uint8_t* k8Out, uint8_t* vt8Out,
                           int n, int row0, int rows, int wRows, bool tr,
                           const half* Wb, half* bias, int heads, int stride, bool swap,
-                          float q8s, unsigned* pvOvf, cudaStream_t stream);
+                          float q8s, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                          , const float* vCorr = nullptr
+#endif
+                          );
 
 // 8-bit Path (140+-SM Ada sm_89): D_QK=16, D_V=32 Blocked-FW FP8-FP16acc Flash Attention (80 KB SMEM, 0 spills).
 void launchFlash8hBfwMla(const uint8_t* q8, const half* g16, const uint8_t* k8, const uint8_t* vt8,
                          const half* bias, int biasStride, half* out,
-                         int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream);
+                         int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                         , const float* vCorr = nullptr
+#endif
+                         );
 
 }  // namespace pair_mla
 #endif

@@ -225,6 +225,9 @@ struct FuseGinG8 {
 #if LF_GRID_QG_PACK
   bool qgPack = false;
 #endif
+#if LF_VSMOOTH_SM89
+  const float* vCorr = nullptr;
+#endif
 };
 inline LF_TLS FuseGinG8 FUSE_GIN_G8;
 inline bool toutGinP16SizeOk(int n) {
@@ -287,7 +290,11 @@ inline void toutGinP16(const std::string& pre, const half* wt, const __nv_bfloat
                    w.wt + 4 * 128 * 128, w.inv / XN_SCALE, pair,
                    FUSE_GIN_G8.gLnScale, FUSE_GIN_G8.gLnOffset, FUSE_GIN_G8.Wq, FUSE_GIN_G8.Wb, FUSE_GIN_G8.qb,
                    FUSE_GIN_G8.out, FUSE_GIN_G8.kv8, FUSE_GIN_G8.vt8, FUSE_GIN_G8.bias,
-                   FUSE_GIN_G8.heads, FUSE_GIN_G8.stride, FUSE_GIN_G8.q8s, n, np, FUSE_GIN_G8.pvOvf, STREAM);
+                   FUSE_GIN_G8.heads, FUSE_GIN_G8.stride, FUSE_GIN_G8.q8s, n, np, FUSE_GIN_G8.pvOvf, STREAM
+#if LF_VSMOOTH_SM89
+                   , FUSE_GIN_G8.vCorr
+#endif
+                   );
   FUSE_GIN_G8.done = true;
 }
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply

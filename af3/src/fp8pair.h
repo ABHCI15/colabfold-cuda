@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include "grid_qg_pack.h"
+#include "vsmooth_sm89.h"
 namespace f8a {
 struct Rect { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; };
 // gridInK's form at C 128, NQ 512, NC 64 columns a stage (64 x 128 bytes), one row tile a warp
@@ -58,7 +59,11 @@ void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale,
                       const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                       float* pair, const float* gLnScale, const float* gLnOffset, const half* Wq, const half* Wb,
                       const float* qb, half* out, uint8_t* k8, uint8_t* vt8, half* bias, int heads, int stride,
-                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream);
+                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                      , const float* vCorr = nullptr
+#endif
+                      );
 // sm_120 (and <=72-SM sm_89 at np <= 208): the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says.
 #ifndef LF_TRI8_PROD12
 #define LF_TRI8_PROD12 1

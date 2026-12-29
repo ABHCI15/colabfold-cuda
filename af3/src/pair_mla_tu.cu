@@ -1149,7 +1149,11 @@ gridInP16Q8MlaK(const __nv_bfloat16* __restrict__ pair, const float* __restrict_
                 uint8_t* __restrict__ k8Out, uint8_t* __restrict__ vt8Out,
                 int n, int row0, int rows, int wRows, bool tr,
                 const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap,
-                float q8s, unsigned* __restrict__ pvOvf) {
+                float q8s, unsigned* __restrict__ pvOvf
+#if LF_VSMOOTH_SM89
+                , const float* __restrict__ vCorr = nullptr
+#endif
+                ) {
 #if PMLA_SM89_F8
   constexpr int WARPS = 8, C = 128, NC = 64, NQ = 384, CHUNKS = 6, KS = 8, WQ_V = 128;
   constexpr size_t STAGE = (size_t)C * NC * 2;
@@ -1294,11 +1298,29 @@ gridInP16Q8MlaK(const __nv_bfloat16* __restrict__ pair, const float* __restrict_
         // Chunks 2, 3: V8 transposed inline into vt8Out (exact vtPerm64 layout matching flash8hBfw!)
         const int vColOff = (j - 2) * 64;
         const bool odd = (g & 1) != 0, a = g < wlen, b = g + 8 < wlen;
+#if LF_VSMOOTH_SM89
+        auto e2 = [](float fa, float fb) -> uint32_t {
+          const half2 h = __floats2half2_rn(fa, fb);
+          return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3) & 0xFFFFu;
+        };
+#endif
         uint32_t m[8];
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-          const uint32_t x = a ? e2h(acc[nt][0]) : 0u;
-          const uint32_t y = b ? e2h(acc[nt][1]) : 0u;
+          uint32_t x, y;
+#if LF_VSMOOTH_SM89
+          if (vCorr) {
+            const float2 vc = __ldg(reinterpret_cast<const float2*>(vCorr + vColOff + nt * 8 + tig * 2));
+            const float2 f0 = __half22float2(asH2(acc[nt][0]));
+            const float2 f1 = __half22float2(asH2(acc[nt][1]));
+            x = a ? e2(f0.x - vc.x, f0.y - vc.y) : 0u;
+            y = b ? e2(f1.x - vc.x, f1.y - vc.y) : 0u;
+          } else
+#endif
+          {
+            x = a ? e2h(acc[nt][0]) : 0u;
+            y = b ? e2h(acc[nt][1]) : 0u;
+          }
           m[nt] = (x & 0xFFu) | (y & 0xFFu) << 8 | (x & 0xFF00u) << 8 | (y & 0xFF00u) << 16;
         }
 #pragma unroll
@@ -1376,6 +1398,9 @@ gridInP16Q8MlaK(const __nv_bfloat16* __restrict__ pair, const float* __restrict_
   (void)pair; (void)lnScale; (void)lnOffset; (void)Wq384; (void)q8Out; (void)g16Out;
   (void)k8Out; (void)vt8Out; (void)n; (void)row0; (void)rows; (void)wRows; (void)tr;
   (void)Wb; (void)bias; (void)heads; (void)stride; (void)swap; (void)q8s; (void)pvOvf;
+#if LF_VSMOOTH_SM89
+  (void)vCorr;
+#endif
 #endif
 }
 
@@ -1400,7 +1425,11 @@ __global__ void __launch_bounds__(512, 1)
 flash8hBfwDqK16K(const uint8_t* __restrict__ q8, const half* __restrict__ g16,
                  const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
                  const half* __restrict__ bias, int biasStride, half* __restrict__ out,
-                 int n, int NK, int heads, size_t rows, int sw, unsigned* __restrict__ pvOvf) {
+                 int n, int NK, int heads, size_t rows, int sw, unsigned* __restrict__ pvOvf
+#if LF_VSMOOTH_SM89
+                 , const float* __restrict__ vCorr = nullptr
+#endif
+                 ) {
 #if PMLA_SM89_F8
   constexpr int WARPS = 2, MT = 4, RR = 8, BQ = 128, BK = 64, DQK_ = 16, D = 32, NT = 8;
   constexpr uint32_t KT = BK * DQK_; // 1024 B
@@ -1592,6 +1621,14 @@ flash8hBfwDqK16K(const uint8_t* __restrict__ q8, const half* __restrict__ g16,
     return asU32(__floats2half2_rn(a.x / (1.f + __expf(-f.x)), a.y / (1.f + __expf(-f.y))));
   };
   uint32_t bad = 0u;
+#if LF_VSMOOTH_SM89
+  float2 vc[4] = {};
+  if (vCorr) {
+#pragma unroll
+    for (int d = 0; d < 4; ++d)
+      vc[d] = __ldg(reinterpret_cast<const float2*>(vCorr + he * 32 + d * 8 + tE * 2));
+  }
+#endif
 #pragma unroll
   for (int m = 0; m < MT; ++m) {
     const float2 lf = __half22float2(asH2(lh[m]));
@@ -1601,8 +1638,15 @@ flash8hBfwDqK16K(const uint8_t* __restrict__ q8, const half* __restrict__ g16,
     for (int d = 0; d < 4; ++d) {
       const float2 ov0 = __half22float2(asH2(o[m][d][0]));
       const float2 ov1 = __half22float2(asH2(o[m][d][1]));
+#if LF_VSMOOTH_SM89
+      *reinterpret_cast<uint32_t*>(Os + gE * 64 + d * 16 + tE * 4) =
+          asU32(__floats2half2_rn(fmaf(ov0.x, inv0, vc[d].x), fmaf(ov0.y, inv0, vc[d].y)));
+      *reinterpret_cast<uint32_t*>(Os + (gE + 8) * 64 + d * 16 + tE * 4) =
+          asU32(__floats2half2_rn(fmaf(ov1.x, inv1, vc[d].x), fmaf(ov1.y, inv1, vc[d].y)));
+#else
       *reinterpret_cast<uint32_t*>(Os + gE * 64 + d * 16 + tE * 4) = asU32(__floats2half2_rn(ov0.x * inv0, ov0.y * inv0));
       *reinterpret_cast<uint32_t*>(Os + (gE + 8) * 64 + d * 16 + tE * 4) = asU32(__floats2half2_rn(ov1.x * inv1, ov1.y * inv1));
+#endif
     }
     __syncwarp();
 #pragma unroll
@@ -1623,6 +1667,9 @@ flash8hBfwDqK16K(const uint8_t* __restrict__ q8, const half* __restrict__ g16,
 #else
   (void)q8; (void)g16; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
   (void)n; (void)NK; (void)heads; (void)rows; (void)sw; (void)pvOvf;
+#if LF_VSMOOTH_SM89
+  (void)vCorr;
+#endif
 #endif
 }
 
@@ -1739,19 +1786,35 @@ void launchGridInP16Q8Mla(const __nv_bfloat16* pair, const float* lnScale, const
                           uint8_t* k8Out, uint8_t* vt8Out,
                           int n, int row0, int rows, int wRows, bool tr,
                           const half* Wb, half* bias, int heads, int stride, bool swap,
-                          float q8s, unsigned* pvOvf, cudaStream_t stream) {
+                          float q8s, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                          , const float* vCorr
+#endif
+                          ) {
   const unsigned grid = ((unsigned)rows * (((unsigned)n + 15u) / 16u) + 7u) / 8u;
   gridInP16Q8MlaK<<<grid, 256, SMEM_GRIDIN_MLA, stream>>>(
       pair, lnScale, lnOffset, Wq384, q8Out, g16Out, k8Out, vt8Out,
-      n, row0, rows, wRows, tr, Wb, bias, heads, stride, swap, q8s, pvOvf);
+      n, row0, rows, wRows, tr, Wb, bias, heads, stride, swap, q8s, pvOvf
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
 }
 
 void launchFlash8hBfwMla(const uint8_t* q8, const half* g16, const uint8_t* k8, const uint8_t* vt8,
                          const half* bias, int biasStride, half* out,
-                         int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream) {
+                         int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                         , const float* vCorr
+#endif
+                         ) {
   dim3 grid((unsigned)((n + 127) / 128), (unsigned)(((rows + 7) / 8) * (size_t)heads));
   flash8hBfwDqK16K<<<grid, 512, SMEM_FLASH8_DQK16, stream>>>(
-      q8, g16, k8, vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf);
+      q8, g16, k8, vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
 }
 
 }  // namespace pair_mla

@@ -7,6 +7,7 @@
 // -DLF_GRID_IN_P12=0: gridInK
 // -DLF_GRID_IN_P12_Q16=0: disable the 16-bit-query (Q16) & sm_121a 2-CTA/SM extension (pure-SASS identical to pre-Q16)
 #pragma once
+#include "vsmooth_sm89.h"
 #ifndef LF_GRID_IN_P12
 #define LF_GRID_IN_P12 1
 #endif
@@ -225,6 +226,9 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #if LF_GRID_QG_PACK
     , bool qgPack = false
 #endif
+#if LF_VSMOOTH_SM89
+    , const float* __restrict__ vCorr = nullptr
+#endif
     ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_GRID_IN_P12_GATED_SM89 && __CUDA_ARCH__ == 890))
   if constexpr ((WITH_GATE || H) && __CUDA_ARCH__ != 890) return;
@@ -433,8 +437,24 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInP16K(const __nv_bfloat16*
 #pragma unroll
           for (int nt = 0; nt < NC / 8; ++nt) {
             uint32_t x, y;
-            if constexpr (H) { x = a ? e2h(acc[nt][0]) : 0u; y = b ? e2h(acc[nt][1]) : 0u; }
-            else { x = a ? e2(acc[nt][0], acc[nt][1]) : 0u; y = b ? e2(acc[nt][2], acc[nt][3]) : 0u; }
+#if LF_VSMOOTH_SM89
+            if (vCorr) {
+              const float2 vc = __ldg(reinterpret_cast<const float2*>(vCorr + cc + nt * 8 + tig * 2));
+              if constexpr (H) {
+                const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&acc[nt][0]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&acc[nt][1]));
+                x = a ? e2(f0.x - vc.x, f0.y - vc.y) : 0u;
+                y = b ? e2(f1.x - vc.x, f1.y - vc.y) : 0u;
+              } else {
+                x = a ? e2(acc[nt][0] - vc.x, acc[nt][1] - vc.y) : 0u;
+                y = b ? e2(acc[nt][2] - vc.x, acc[nt][3] - vc.y) : 0u;
+              }
+            } else
+#endif
+            {
+              if constexpr (H) { x = a ? e2h(acc[nt][0]) : 0u; y = b ? e2h(acc[nt][1]) : 0u; }
+              else { x = a ? e2(acc[nt][0], acc[nt][1]) : 0u; y = b ? e2(acc[nt][2], acc[nt][3]) : 0u; }
+            }
             m[nt] = (x & 0xFFu) | (y & 0xFFu) << 8 | (x & 0xFF00u) << 8 | (y & 0xFF00u) << 16;
           }
 #pragma unroll
@@ -578,6 +598,9 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
 #if LF_GRID_QG_PACK
                        , bool qgPack = false
 #endif
+#if LF_VSMOOTH_SM89
+                       , const float* vCorr = nullptr
+#endif
                        ) {
   if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_QB_SMS || ((uintptr_t)qb & 7))) return false;
@@ -596,11 +619,14 @@ inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnO
     out, kv8, vt8, n, (int)(q0 / n), (int)g, (int)wg, tr, Wb, bias, heads, stride, swap, qs
 #if LF_GRID_IN_P12_ADA_EXT
     , nullptr, qb
-#elif LF_GRID_QG_PACK
+#elif LF_GRID_QG_PACK || LF_VSMOOTH_SM89
     , nullptr
 #endif
 #if LF_GRID_QG_PACK
     , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+    , vCorr
 #endif
     );
   return true;
@@ -615,6 +641,9 @@ inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* ln
                         const float* qb = nullptr
 #if LF_GRID_QG_PACK
                         , bool qgPack = false
+#endif
+#if LF_VSMOOTH_SM89
+                        , const float* vCorr = nullptr
 #endif
                         ) {
   const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
@@ -639,6 +668,9 @@ inline bool runGatedQ8H(const float* pair, const float* lnScale, const float* ln
 #endif
 #if LF_GRID_QG_PACK
     , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+    , vCorr
 #endif
     );
   return true;

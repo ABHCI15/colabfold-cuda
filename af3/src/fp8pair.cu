@@ -141,22 +141,37 @@ void launchToutGinP16(bool h16, const __nv_bfloat16* prod, const float* cnScale,
                       const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                       float* pair, const float* gLnScale, const float* gLnOffset, const half* Wq, const half* Wb,
                       const float* qb, half* out, uint8_t* k8, uint8_t* vt8, half* bias, int heads, int stride,
-                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream) {
+                      float q8s, int n, int np, unsigned* pvOvf, cudaStream_t stream
+#if LF_VSMOOTH_SM89
+                      , const float* vCorr
+#endif
+                      ) {
 #if LF_TRIOUT_G8 && LF_TOUT_GIN_P16 && LF_TRIOUT_G8_SM89
   const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
   if (h16) {
     toutGinP16K<true><<<blocks, 32 * TOG_WARPS, toutGinP16Smem(), stream>>>(
         prod, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
-        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, pvOvf);
+        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, pvOvf
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        );
   } else {
     toutGinP16K<false><<<blocks, 32 * TOG_WARPS, toutGinP16Smem(), stream>>>(
         prod, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
-        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, nullptr);
+        gLnScale, gLnOffset, Wq, Wb, qb, out, k8, vt8, bias, heads, stride, q8s, n, np, nullptr
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        );
   }
 #else
   (void)h16; (void)prod; (void)cnScale; (void)cnOffset; (void)Wo; (void)lnScale; (void)lnOffset; (void)Wg8; (void)alphaOut;
   (void)pair; (void)gLnScale; (void)gLnOffset; (void)Wq; (void)Wb; (void)qb; (void)out; (void)k8; (void)vt8; (void)bias;
   (void)heads; (void)stride; (void)q8s; (void)n; (void)np; (void)pvOvf; (void)stream;
+#if LF_VSMOOTH_SM89
+  (void)vCorr;
+#endif
 #endif
 }
 bool triProd8Compiled() {

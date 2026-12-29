@@ -1329,6 +1329,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #if LF_GRID_QG_PACK
     , bool qgPack = false
 #endif
+#if LF_VSMOOTH_SM89
+    , const float* __restrict__ vCorr = nullptr
+#endif
     ) {
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   // (the f16 P V accumulators are an sm_89 / sm_120 form: gridInAt asks for those instantiations whatever the
@@ -1589,18 +1592,37 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #else
     constexpr int outStride = NQ, gateBase = 0;
 #endif
+#if LF_VSMOOTH_SM89
+    const bool subV = (vCorr != nullptr) && kv8 && (j * NC >= 2 * WQ) && (j * NC < 3 * WQ);
+#endif
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       if (mt > 0) __syncwarp();
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
         int c = nt * 8 + tig * 2;
-        if constexpr (HACC16) {
-          *reinterpret_cast<uint32_t*>(Ys + g * LDW + c) = acc[mt][nt][0];
-          *reinterpret_cast<uint32_t*>(Ys + (g + 8) * LDW + c) = acc[mt][nt][1];
-        } else {
-          *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
-          *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+#if LF_VSMOOTH_SM89
+        if (subV) {
+          const float2 vc = __ldg(reinterpret_cast<const float2*>(vCorr + (j * NC - 2 * WQ) + c));
+          if constexpr (HACC16) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mt][nt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mt][nt][1]));
+            *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(f0.x - vc.x, f0.y - vc.y);
+            *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(f1.x - vc.x, f1.y - vc.y);
+          } else {
+            *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(acc[mt][nt][0] - vc.x, acc[mt][nt][1] - vc.y);
+            *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(acc[mt][nt][2] - vc.x, acc[mt][nt][3] - vc.y);
+          }
+        } else
+#endif
+        {
+          if constexpr (HACC16) {
+            *reinterpret_cast<uint32_t*>(Ys + g * LDW + c) = acc[mt][nt][0];
+            *reinterpret_cast<uint32_t*>(Ys + (g + 8) * LDW + c) = acc[mt][nt][1];
+          } else {
+            *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
+            *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+          }
         }
       }
       __syncwarp();
@@ -2618,7 +2640,11 @@ inline LF_TLS GridQ8 GRID_Q8;
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
-              uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
+              uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX
+#if LF_VSMOOTH_SM89
+              , const float* vCorr = nullptr
+#endif
+              ) {
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT, MB = gridInMinB(C, WARPS, NCI, MT);
   size_t smem = gridInSmem(WARPS, NCI, C);
   // a Volta: the kernel reads its weights from gridInTilesT's transposed stage layout (once a weight, cached); on every
@@ -2657,6 +2683,9 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #if LF_GRID_QG_PACK
                                                 , kv8 && GRID_Q8.qs != 0.f && GRID_Q8.qgPack
 #endif
+#if LF_VSMOOTH_SM89
+                                                , vCorr
+#endif
                                                 );
     if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
   };
@@ -2682,12 +2711,18 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #if LF_GRID_QG_PACK
           , GRID_Q8.qgPack
 #endif
+#if LF_VSMOOTH_SM89
+          , vCorr
+#endif
           )) { GRID_Q8.done = true; return; }
 #if LF_GRID_IN_P12_GATED_H16_SM89
     if constexpr (V16 && decltype(H)::value && std::is_same_v<decltype(pt), __nv_bfloat16>)
       if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8H(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, ovf, qb
 #if LF_GRID_QG_PACK
           , GRID_Q8.qgPack
+#endif
+#if LF_VSMOOTH_SM89
+          , vCorr
 #endif
           )) { GRID_Q8.done = true; return; }
 #endif
@@ -2716,7 +2751,11 @@ template <int C = 128>
 inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                       half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr,
                       int heads = 0, int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, bool wide = false,
-                      uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true) {
+                      uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true
+#if LF_VSMOOTH_SM89
+                      , const float* vCorr = nullptr
+#endif
+                      ) {
   // a B200: its common AF3 form on tcgen05 (pair_tc5.cuh; tc false: gridInK there too - test_pair_tc5 compares the two)
   if (C == 128 && tc && ptc::gridInTcRun(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
@@ -2731,20 +2770,40 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
   // over twice the rows: an RTX PRO 6000's 1,000-residue triangle attention 3.63 -> 3.41 ms a call (--bench-pair: 16
   // warps at 32-column stages 3.43, at the 64-column ones 3.63), bit-identical
   if (wide && (rows + 255) / 256 >= MIN_BLOCKS && fitsSmem(gridInSmem(16, 16, C))) {
-    gridInAt<16, 16, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
+    gridInAt<16, 16, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        );
     return;
   }
   // a T4 (64 KB an SM): 4 warps at two 16-row tiles each (MT=2, 128 rows a block) and 32-column stages, with prologue Xs
   // aliasing stage 1 of Wst + YsBase (27.0 KB a block -> 2 blocks = 8 warps = 256 rows an SM, and half the shared-memory
   // ldsm4t weight reads per row)
   if (GI_T4_NC && ccMajor() < 8 && (rows + 127) / 128 >= (size_t)MIN_BLOCKS && fitsSmem(gridInSmem(4, GI_T4_NC, C))) {
-    gridInAt<4, GI_T4_NC, C, 2>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
+    gridInAt<4, GI_T4_NC, C, 2>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        );
     return;
   }
   switch (warpsFitting(warpsFor(rows, {GI_WARPS, 4, 2}), {GI_WARPS, 4, 2}, [](int w) { return gridInSmem(w, 64, C); })) {
-    case 2: gridInAt<2, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi); break;
-    case 4: gridInAt<4, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi); break;
-    default: gridInAt<GI_WARPS, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
+    case 2: gridInAt<2, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        ); break;
+    case 4: gridInAt<4, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        ); break;
+    default: gridInAt<GI_WARPS, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+        , vCorr
+#endif
+        );
   }
 }
 // GeForce Blackwell, --fp8 --approx: AF3's projection with q, k and v on e4m3 MMAs with f16 sums, the gate on HMMA.F16 and the
@@ -2766,14 +2825,26 @@ template <int C = 128>
 inline void gridIn128(const float* pair, const std::string& pre, const std::string& wq, half* out, int n, size_t q0,
                       size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr, int heads = 0,
                       int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, const float* qb = nullptr,
-                      bool wide = false, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
+                      bool wide = false, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX
+#if LF_VSMOOTH_SM89
+                      , const float* vCorr = nullptr
+#endif
+                      ) {
 #if (LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89) && defined(LF_AF3_MAIN_TU)
-  if (gin8h12::run<C>(pair, pre, wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, wide, vt8, wlo, whi)) return;
+  if (
+#if LF_VSMOOTH_SM89
+      !vCorr &&
+#endif
+      gin8h12::run<C>(pair, pre, wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, wide, vt8, wlo, whi)) return;
 #endif
 #if !((LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89) && defined(LF_AF3_MAIN_TU))
 #endif
   gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wq), qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
-               heads, stride, swap, kv8, wide, vt8, wlo, whi);
+               heads, stride, swap, kv8, wide, vt8, wlo, whi
+#if LF_VSMOOTH_SM89
+               , true, vCorr
+#endif
+               );
 }
 template <int WARPS, int WQ = 1, int C = 128>
 void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
