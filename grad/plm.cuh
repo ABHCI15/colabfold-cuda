@@ -448,13 +448,14 @@ inline bool qkNormRopeFwd(const Config& c, const Block& b, const T* qkv, const r
                           LnSave& lq, LnSave& lk, size_t R, bool save) {
   if (!R) return true;
   if (!(c.D == 64 && c.C == c.H * 64 && !b.qn.b.w && !b.kn.b.w)) return false;
-  if (save) {
-    lq.mean = ARENA.get(R); lq.rstd = ARENA.get(R);
-    lk.mean = ARENA.get(R); lk.rstd = ARENA.get(R);
-  }
   const dim3 gr(blocks(R, 8), 2);
-#define PLM_QKF(HH) case HH: qkNormRopeFwdK<HH, T><<<gr, 256, 0, STREAM>>>(qkv, b.qn.g.w, b.kn.g.w, cs, q, k, \
-                               lq.mean, lq.rstd, lk.mean, lk.rstd, R, b.qn.eps, b.kn.eps); return true;
+#define PLM_QKF(HH) case HH: { \
+  if (save) { \
+    lq.mean = ARENA.get(R); lq.rstd = ARENA.get(R); \
+    lk.mean = ARENA.get(R); lk.rstd = ARENA.get(R); \
+  } \
+  qkNormRopeFwdK<HH, T><<<gr, 256, 0, STREAM>>>(qkv, b.qn.g.w, b.kn.g.w, cs, q, k, \
+                               lq.mean, lq.rstd, lk.mean, lk.rstd, R, b.qn.eps, b.kn.eps); return true; }
   switch (c.H) {
     PLM_QKF(1) PLM_QKF(2) PLM_QKF(4)
 #ifndef GRAD_F64
@@ -472,10 +473,11 @@ inline bool qkNormRopeBwd(const Config& c, Block& b, const T* qkv, const DQ* dq,
   if (!R) return true;
   if (!(c.D == 64 && c.C == c.H * 64 && !b.qn.b.w && !b.kn.b.w)) return false;
   const dim3 gr((unsigned)std::min<size_t>(blocks(R, 4), 512), 2);
-  const FixedSum fqg(b.qn.g.g, c.C), fkg(b.kn.g.g, c.C);
-#define PLM_QKB(HH) case HH: qkNormRopeBwdK<HH, T, DQ><<<gr, 128, 0, STREAM>>>(qkv, dq, dk, b.qn.g.w, b.kn.g.w, \
+#define PLM_QKB(HH) case HH: { \
+  const FixedSum fqg(b.qn.g.g, c.C), fkg(b.kn.g.g, c.C); \
+  qkNormRopeBwdK<HH, T, DQ><<<gr, 128, 0, STREAM>>>(qkv, dq, dk, b.qn.g.w, b.kn.g.w, \
                                lq.mean, lq.rstd, lk.mean, lk.rstd, cs, dqkv, b.qn.g.g, b.kn.g.g, R, fqg.fx(), fkg.fx()); \
-                               fqg.finish(); fkg.finish(); return true;
+                               fqg.finish(); fkg.finish(); return true; }
   switch (c.H) {
     PLM_QKB(1) PLM_QKB(2) PLM_QKB(4)
 #ifndef GRAD_F64
@@ -570,8 +572,8 @@ resBiasLnFwdRegK(const real* __restrict__ x0, const real* __restrict__ u, const 
 template <int N, class X = real, class DY = real, class DU = real>
 __global__ void __launch_bounds__(128)
 plmLnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
-             const real* __restrict__ mean, const real* __restrict__ rstd, const real* __restrict__ addIn,
-             real* __restrict__ dx, DU* __restrict__ duOut, real duScale, real* __restrict__ dg,
+             const real* __restrict__ mean, const real* __restrict__ rstd, const real* addIn,
+             real* dx, DU* __restrict__ duOut, real duScale, real* __restrict__ dg,
              real* __restrict__ db, size_t rows, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   constexpr int C = 32 * N, WARPS = 4;
   __shared__ real sh[WARPS * C];
@@ -638,12 +640,13 @@ plmLnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __r
 
 inline LnSave plmLnForward(const LayerNorm& ln, const real* x, real* y, size_t rows, bool save = true,
                            real* meanOut = nullptr, real* rstdOut = nullptr) {
+#ifndef GRAD_F64
+  // External statistics must outlive the temporary projections in the Q/K fallback.
+  if (rows && BF16 && ln.saveBf && save && !meanOut && !rstdOut) return lnForward(ln, x, y, rows);
+#endif
   LnSave s{x, save ? (meanOut ? meanOut : ARENA.get(rows)) : nullptr,
            save ? (rstdOut ? rstdOut : ARENA.get(rows)) : nullptr};
   if (!rows) return s;
-#ifndef GRAD_F64
-  if (BF16 && ln.saveBf && save) return lnForward(ln, x, y, rows);
-#endif
   if (ln.C % 32 == 0) {
     const unsigned gr = blocks(rows, 8);
 #define PLM_LNF(NN) case NN: plmLnFwdRegK<NN><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps); return s;
@@ -663,13 +666,14 @@ inline LnSave plmLnForward(const LayerNorm& ln, const real* x, real* y, size_t r
 
 #ifndef GRAD_F64
 inline LnSave plmLnForwardBf(const LayerNorm& ln, const float* x, bf* y, size_t rows, bool save) {
-  LnSave s{nullptr, nullptr, save ? ARENA.get(rows) : nullptr};
-  if (!rows) return s;
-  bf* xb = save ? bfGet(rows * ln.C) : nullptr;
-  s.xb = xb;
+  if (!rows) return {};
   if (ln.C % 32 == 0) {
     const unsigned gr = blocks(rows, 8);
-#define PLM_LNFB(NN) case NN: plmLnFwdRegK<NN, bf, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, nullptr, s.rstd, rows, ln.eps, xb); return s;
+#define PLM_LNFB(NN) case NN: { \
+  LnSave s{nullptr, nullptr, save ? ARENA.get(rows) : nullptr}; \
+  bf* xb = save ? bfGet(rows * ln.C) : nullptr; \
+  s.xb = xb; \
+  plmLnFwdRegK<NN, bf, bf><<<gr, 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, nullptr, s.rstd, rows, ln.eps, xb); return s; }
     switch (ln.C / 32) {
       PLM_LNFB(1) PLM_LNFB(2) PLM_LNFB(4) PLM_LNFB(6) PLM_LNFB(8) PLM_LNFB(12) PLM_LNFB(16) PLM_LNFB(20)
       PLM_LNFB(24) PLM_LNFB(30) PLM_LNFB(36) PLM_LNFB(40)
@@ -717,12 +721,13 @@ inline void plmLnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, const re
   if (!rows) return;
   if (ln.C % 32 == 0) {
     const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 4), 512);
-    const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);
 #ifndef GRAD_F64
     if (s.xb) {
       const bf* xb = static_cast<const bf*>(s.xb);
-#define PLM_LNBB(NN) case NN: plmLnBwdRegK<NN, bf, DY, DU><<<gr, 128, 0, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, addIn, \
-                                dx, duOut, duScale, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); fg.finish(); fb.finish(); return;
+#define PLM_LNBB(NN) case NN: { \
+    const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C); \
+  plmLnBwdRegK<NN, bf, DY, DU><<<gr, 128, 0, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, addIn, \
+                                dx, duOut, duScale, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); fg.finish(); fb.finish(); return; }
       switch (ln.C / 32) {
         PLM_LNBB(1) PLM_LNBB(2) PLM_LNBB(4) PLM_LNBB(6) PLM_LNBB(8) PLM_LNBB(12) PLM_LNBB(16) PLM_LNBB(20)
         PLM_LNBB(24) PLM_LNBB(30) PLM_LNBB(36) PLM_LNBB(40)
@@ -732,8 +737,10 @@ inline void plmLnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, const re
     } else
 #endif
     {
-#define PLM_LNB(NN) case NN: plmLnBwdRegK<NN, real, DY, DU><<<gr, 128, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, addIn, \
-                               dx, duOut, duScale, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); fg.finish(); fb.finish(); return;
+#define PLM_LNB(NN) case NN: { \
+    const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C); \
+  plmLnBwdRegK<NN, real, DY, DU><<<gr, 128, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, addIn, \
+                               dx, duOut, duScale, ln.g.g, ln.b.g, rows, fg.fx(), fb.fx()); fg.finish(); fb.finish(); return; }
       switch (ln.C / 32) {
         PLM_LNB(1) PLM_LNB(2) PLM_LNB(4) PLM_LNB(8)
 #ifndef GRAD_F64
@@ -772,7 +779,7 @@ inline Sdpa towerSdpa(const Config& c, int R, const int* seq) {
 
 #ifndef GRAD_F64
 inline void mmLinBf(const Linear& l, const bf* x, const bf* w, bf* y, size_t R) {
-  if (l.hasBias && l.N % 8 == 0) {
+  if (l.hasBias && l.K % 8 == 0 && l.N % 8 == 0) {
     Scratch sc;
     ltLinear(x, w, l.trans, toBf(l.b.w, l.N), false, y, (int)R, l.K, l.N, 0.f);
     return;
@@ -1142,6 +1149,7 @@ inline void towerBackward(Tower& t, Run& run, const real* dout, const int* ids, 
 // the sequence head and a masked-LM cross entropy over the rows whose target >= 0: returns the mean loss, and
 // leaves the gradient of the tower's output in dout
 inline double headLoss(Tower& t, const real* x, const int* target, int count, real* dout, size_t R, bool grads = true) {
+  if (!R) return 0.0;
   Scratch scratch;
   const Config& c = t.cfg;
   real *h = ARENA.get(R * c.C), *g = ARENA.get(R * c.C), *gn = ARENA.get(R * c.C), *z = ARENA.get(R * c.vocab),
