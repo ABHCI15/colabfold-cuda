@@ -241,10 +241,10 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
 // LF_TRI_F16_AB selects f16 operands and product in the fused 128-channel
 // triangle on a V100. The T4 fails triFusedFits even at four warps. The
 // contraction still accumulates in f32. The pair uses its own storage flag
-// (P16/LF_PAIR_FP16 in pair16.h). On since batch 38: V100 folds are 5 to 17% shorter at 200 to 800 tokens and
-// the trunk is as near --f32 as with bf16 (Ink-33's measurements, #1153). 0 keeps bf16.
+// (P16/LF_PAIR_FP16 in pair16.h). Off: with the product divided by 8 it leaves f16's range from about
+// 800 tokens in OpenBind-0 and at 1,000 in Boltz-2, and the fold is run again in bf16 (CuBeans2, V100, #1153).
 #ifndef LF_TRI_F16_AB
-#define LF_TRI_F16_AB 1
+#define LF_TRI_F16_AB 0
 #endif
 // LF_TRI_AB_SCALE_LOG2: the power of two the f16 arm divides the product by before writing it, so that a
 // product of sums stays inside f16's range.  The centre norm's epsilon shrinks with the variance, i.e. by
