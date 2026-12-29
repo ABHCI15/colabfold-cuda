@@ -494,6 +494,22 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
           [[maybe_unused]] const uint32_t sb = sb_u + (uint32_t)(h * STG_HALF);
           const void* sp = sStage + ((cw * STG_PING + ping) * 2 + h) * STG_HALF;
           if constexpr (PACK) {
+#ifndef LF_GINW90_ST_EF
+#define LF_GINW90_ST_EF 0
+#endif
+#if LF_GINW90_ST_EF
+            uint64_t stPolEf;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(stPolEf));
+            if (sec == 1) {
+              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
+              asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n" :: "l"(d), "r"(sb), "r"(2048u), "l"(stPolEf) : "memory");
+              asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n" :: "l"(d + 16384u), "r"(sb + 2048u), "r"(2048u), "l"(stPolEf) : "memory");
+            } else if (sec == 2) {
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_vt), "r"(smem_u32(sp)), "r"((int)((prow & 3u) * 128u)), "r"(0), "r"((int)(((prow >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5)), "l"(stPolEf) : "memory");
+            } else {
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_o8), "r"(smem_u32(sp)), "r"((sec == 0 ? 0 : C) + loc0), "r"((int)(kt * 64u)), "r"((int)prow), "l"(stPolEf) : "memory");
+            }
+#else
             if (sec == 1) {
               const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
               bulk_store(d, sb, 2048u); bulk_store(d + 16384u, sb + 2048u, 2048u);
@@ -502,6 +518,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK>::NTH, 1) ginw90Ma
             } else {
               tma_store_3d(&p.tm_o8, sp, (sec == 0 ? 0 : C) + loc0, (int)(kt * 64u), (int)prow);
             }
+#endif
           } else if (K8Q8 && sec != 2) {
             tma_store_3d(&p.tm_o8, sp, (sec == 0) ? loc0 : (sec == 1 ? (2 * C + loc0) : (6 * C + loc0)), (int)wg0, 0);
           } else {
