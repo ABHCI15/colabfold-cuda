@@ -7,6 +7,12 @@
 #ifndef LF_FL8_PAIR8_CYCLE
 #define LF_FL8_PAIR8_CYCLE 0
 #endif
+
+// WARP #1256. Rotate complete groups of four quads when G fixes a CTA
+// to the same quarter each wave. All producers and consumers use itemAt.
+#ifndef LF_FL8_SEER_ROT4
+#define LF_FL8_SEER_ROT4 0
+#endif
 #ifndef LF_FL8_BIAS_FIRST
 #define LF_FL8_BIAS_FIRST 0   // bit 0 LAST=16, bit 1 LAST=32
 #endif
@@ -1176,6 +1182,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
 #endif
       }
+      if constexpr (SPARSE && LF_FL8_SEER_ROT4) {
+        // The last S groups each trade three quads for four triples.
+        if (st.qtp == 4 && (G & 3) == 0 && grp < st.groups - st.S)
+          qTile0 = (int)(((unsigned)qTile0 - (unsigned)row0) & 15u);
+      }
       q0 = qTile0 * BQ;
       return true;
     } else {
@@ -1290,6 +1301,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         qi = rem - rg * qtp; row0 = rg * 4;
       }
 #endif
+      if constexpr (SPARSE && LF_FL8_SEER_ROT4) {
+        if (qt1 == 16 && (G & 3) == 0)
+          qi = (int)(((unsigned)qi - (unsigned)(row0 >> 2)) & 3u);
+      }
       isTrip = (qi >= nQuad);
       q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
       return true;
