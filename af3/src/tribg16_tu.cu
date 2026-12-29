@@ -409,6 +409,7 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
   __syncthreads();
 
   const float qMean = (sQsum[0][lane] + sQsum[1][lane] + sQsum[2][lane] + sQsum[3][lane]) / (float)qcnt;
+  const float qNorm = sqrtf(warpSum(qMean * qMean));
   float wRqSq = 0.f;
   for (int qi = 0; qi < wqcnt; ++qi) {
     float diff = __half2float(sQ[(warp * 16 + qi) * 32 + lane]) - qMean;
@@ -433,14 +434,15 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
   if (!isfinite(sRq[0]) || !isfinite(sRq[1]) || !isfinite(sRq[2]) || !isfinite(sRq[3])) maxRqSq = NAN;
   const float rQ = sqrtf(maxRqSq);
 
-  // 2. 4-Warp Parallel Per-Row Cauchy-Schwarz Tile Selector.
+  // 2. 4-Warp Parallel Per-Row Cauchy-Schwarz Tile Selector (includes linear cross-terms).
   for (int kb = warp; kb < nk16; kb += 4) {
     float kbd = __half2float(kBarRow[(size_t)kb * D_HEAD + lane]);
     float qk = warpSum(qMean * kbd);
+    float kNorm = sqrtf(warpSum(kbd * kbd));
     if (lane == 0) {
       float rk = __half2float(rKRow[kb]);
       float bt = bTileRow[kb];
-      sSel[kb] = bt + scale * (qk + 1.5f * rQ * rk);
+      sSel[kb] = bt + scale * (qk + rQ * rk + 0.25f * (qNorm * rk + rQ * kNorm));
     }
   }
   __syncthreads();
@@ -656,7 +658,10 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
 
 bool ready() {
   int dev = -1;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
   static thread_local int cachedDev = -1;
   static thread_local bool cachedOk = false;
   if (cachedDev == dev) return cachedOk;
@@ -664,15 +669,23 @@ bool ready() {
   bool ok = false;
   int maj = 0, min = 0;
   if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-      maj == 7 && min == 0) {
-    cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, tribg16AttnQ64NativeK) == cudaSuccess && attr.ptxVersion == 70) {
-      (void)cudaFuncSetAttribute(tribg16AttnQ64NativeK, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      ok = true;
-    } else {
-      (void)cudaGetLastError();
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+    if (maj == 7 && min == 0) {
+      cudaFuncAttributes attr{};
+      // Native sm_70 cubin (including multi-arch fatbins) has binaryVersion==70 or ptxVersion==70
+      // AND allocates the real 12 KB static SMEM (lower-PTX JIT stubs compile #else with sharedSizeBytes==0).
+      if (cudaFuncGetAttributes(&attr, tribg16AttnQ64NativeK) == cudaSuccess &&
+          (attr.ptxVersion == 70 || attr.binaryVersion == 70) &&
+          attr.sharedSizeBytes >= 4096u) {
+        if (cudaFuncSetAttribute(tribg16AttnQ64NativeK, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
+          (void)cudaGetLastError();
+        ok = true;
+      } else {
+        (void)cudaGetLastError();
+      }
     }
+  } else {
+    (void)cudaGetLastError();
   }
   cachedDev = dev;
   cachedOk = ok;
