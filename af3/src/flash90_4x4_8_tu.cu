@@ -534,7 +534,7 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
     int n, int tiles, int heads, int topK, uint64_t chainFloor, uint32_t* __restrict__ spBuf) {
 #if LF_FL90
   extern __shared__ __align__(16) half wideS[];
-  const int g = blockIdx.x, W = heads * 32;
+  const int g = blockIdx.x, W = heads * 32, KP = W + 2;   // (the keys' rows a word apart in the banks: 32 lanes read 32 tiles at once)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   half* const sQ = wideS;
   half* const sK = wideS + tiles * W;
@@ -572,7 +572,7 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
     for (int e = 0; e < 16; ++e) {
       if (!isfinite(aq[e]) || !isfinite(ak[e])) bad = true;
       sQ[t * W + lane * 16 + e] = __float2half_rn(aq[e] * inv);
-      sK[t * W + lane * 16 + e] = __float2half_rn(ak[e] * inv);
+      sK[t * KP + lane * 16 + e] = __float2half_rn(ak[e] * inv);
     }
   }
   const bool dense = __syncthreads_or(bad) != 0;
@@ -589,7 +589,7 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
       auto score = [&](int kt) -> float {
         if (kt >= tiles) return -1e30f;
         const half* a = sQ + qt * W + h * 32;
-        const half* b = sK + kt * W + h * 32;
+        const half* b = sK + kt * KP + h * 32;
         float dot = 0.f;
 #pragma unroll
         for (int d = 0; d < 32; ++d) dot = fmaf(__half2float(a[d]), __half2float(b[d]), dot);
@@ -632,12 +632,12 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   const int tiles = (n + 63) / 64;
   static LF_TLS bool attr = false;
   if (!attr) {
-    const cudaError_t e = cudaFuncSetAttribute(seerWideMaskK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)((size_t)MAX_TILES16 * MAX_H * 32 * 2 * sizeof(half)));
+    const cudaError_t e = cudaFuncSetAttribute(seerWideMaskK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)((size_t)MAX_TILES16 * (MAX_H * 64 + 2) * sizeof(half)));
     if (e != cudaSuccess) { fprintf(stderr, "seer: %s\n", cudaGetErrorString(e)); exit(1); }
     attr = true;
   }
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
-  seerWideMaskK<<<(n + 3) / 4, 256, (size_t)tiles * heads * 32 * 2 * sizeof(half), stream>>>(
+  seerWideMaskK<<<(n + 3) / 4, 256, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
       q8, kv, bMax, n, tiles, heads, topK, chainFloor, spBuf);
 }
 #endif
