@@ -8,6 +8,7 @@
 // that. The LayerNorms walk the add tree of a warp a row as ln8.cuh does; the products accumulate 16 k (TF32: 8) at a time in f32,
 // as cuBLAS's do. No state is kept from pass to pass.
 #pragma once
+#include "cyclic_policy.h"
 #ifndef LF_EMB12
 #define LF_EMB12 1      // 0: the separate kernels
 #endif
@@ -108,7 +109,8 @@ __global__ void __launch_bounds__(WARPS * 32, 1)
 recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ W,
          const float* __restrict__ left, const float* __restrict__ right, const int* __restrict__ residueIndex,
          const int* __restrict__ tokenIndex, const int* __restrict__ asymId, const int* __restrict__ entityId,
-         const int* __restrict__ symId, const float* __restrict__ Wpos, int n, bool residueGate) {
+         const int* __restrict__ symId, const float* __restrict__ Wpos, int n, bool residueGate,
+         const float* __restrict__ cyclicPeriod = nullptr) {
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW1 + warp * 16 * LDX;
@@ -130,7 +132,10 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
       if (r >= rows) continue;
       const int i = (int)(r / n), j = (int)(r - (size_t)i * n);
       const bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-      const int ri = residueIndex[i], rj = residueIndex[j], offset = clamp(ri - rj + maxIdx, 2 * maxIdx);
+      const int ri = residueIndex[i], rj = residueIndex[j];
+      int dRes = ri - rj;
+      if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+      const int offset = clamp(dRes + maxIdx, 2 * maxIdx);
       const int c0 = (residueGate ? ri == rj : sameChain) ? offset : 2 * maxIdx + 1;
       const int c1 = positionBins + (sameChain && ri == rj ? clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
       const int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(symId[i] - symId[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
@@ -325,9 +330,10 @@ inline bool on(bool p16, int C, int n) {
   return LF_EMB12 && p16 && C == 128 && n >= 128 && archOk && ready();
 }
 inline void recycle(float* pair, const float* lnS, const float* lnO, const half* W, const float* left, const float* right, const int* res,
-                    const int* tok, const int* asym, const int* ent, const int* sym, const float* Wpos, int n, bool residueGate) {
+                    const int* tok, const int* asym, const int* ent, const int* sym, const float* Wpos, int n, bool residueGate,
+                    const float* cyclicPeriod = nullptr) {
   (void)ready(); constexpr size_t S = smem(128, LDW1, NW);
-  recycleK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(reinterpret_cast<P16*>(pair), lnS, lnO, W, left, right, res, tok, asym, ent, sym, Wpos, n, residueGate);
+  recycleK<NW><<<grid((size_t)n * n), NW * 32, S, STREAM>>>(reinterpret_cast<P16*>(pair), lnS, lnO, W, left, right, res, tok, asym, ent, sym, Wpos, n, residueGate, cyclicPeriod);
   CK(cudaGetLastError());
 }
 inline void query(const float* pair, const float* lnS, const float* lnO, const half* W, const float* row, const float* col, float* act, int n) {
