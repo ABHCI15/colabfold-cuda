@@ -637,24 +637,25 @@ static_assert(SM_2CTA <= 50176 && SM_BK128 <= 101376, "sm_120 smem budget");
 #ifndef LF_MX8_UP12
 #define LF_MX8_UP12 1        // 0: launchUpSwiglu's 128 x 128 tiles alone
 #endif
-static bool sms70() {
-  static const bool on = [] { int d = 0, n = 0; return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 70; }();
-  return on;
-}
-#if LF_DT_QKV12 && LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
-static bool sms188() {
+static int deviceSms() {
   static thread_local int cachedDev = -1;
-  static thread_local bool cachedOn = false;
+  static thread_local int cachedN = 0;
   int d = 0;
-  if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   if (d != cachedDev) {
     int n = 0;
-    cachedOn = (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 188);
-    if (!cachedOn) (void)cudaGetLastError();
+    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    cachedN = n;
     cachedDev = d;
   }
-  return cachedOn;
+  return cachedN;
 }
+static bool sms70() { return deviceSms() == 70; }
+#if LF_DT_QKV12 && LF_DT_TILES12 && LF_DT_QKV12_SM12_BIG
+static bool sms188() { return deviceSms() == 188; }
 #endif
 // a product's cost on 70 SMs: `one` a wave of a block an SM; with two blocks an SM `two` a full wave of 140 and `half` a last one of 70 or fewer
 static int waveCost(int tiles, int one) { return (tiles + 69) / 70 * one; }
