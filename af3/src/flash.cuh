@@ -40,38 +40,6 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
   return true;
 }
 #endif
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
-template <class OT, bool NOGATE = false>
-inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
-                                 int n, int heads, size_t rows, float scale, const float* qBias,
-                                 size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
-  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
-  else {
-    const int cc = ccOf();
-    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89)) || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
-    // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
-    if (cc == 89 && n < 512) return false;
-    const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
-    // Ada already gates on n. A short final chunk can fall below 256 CTAs
-    // and switch BK32 to BK48 on the 4090 solely because the row budget changed.
-    if (cc != 89 && blks < 256) return false;
-    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
-    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
-    if (!fitsSmem(fg2rl2::SMEM)) return false;
-    static LF_TLS int state = -1;
-    if (state < 0) {
-      if (capturingNow()) return false;
-      state = fg2rl2::ready(cc) ? 1 : 0;
-    }
-    if (!state) return false;
-    if constexpr (std::is_same_v<OT, half>)
-      fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    else
-      fg2rl2::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
-    return true;
-  }
-}
-#endif
 
 constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
@@ -4504,6 +4472,69 @@ inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
 // FLASH_QHI), its bias planes FLASH_BIAS_ROWS rows from query FLASH_QLO; 0 - every query, the whole bias
 inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
+// Keep the first pass on its usual kernel. A retry must skip the regular
+// A16 fallback too, even when another shape set the overflow flag.
+inline bool fg2rl2Retry(int n) {
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+  if (fl90::PV_HACC_OFF) {
+    const int cc = ccOf();
+    return (LF_FG2R_L2_SM89 && cc == 89 && n >= 512) || (LF_FG2R_L2_SM12 && cc == 120);
+  }
+#else
+  (void)n;
+#endif
+  return false;
+}
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+inline LF_TLS int FG2RL2_STATE = -1;
+inline bool fg2rl2Ready(int cc) {
+  if (FG2RL2_STATE < 0) {
+    if (capturingNow()) return false;
+    FG2RL2_STATE = fg2rl2::ready(cc) ? 1 : 0;
+  }
+  return FG2RL2_STATE != 0;
+}
+inline void fg2rl2Warm() {
+  const int cc = ccOf();
+  if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120))) return;
+  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc))
+    (void)fl90::pvOvfDev();
+}
+template <class OT, bool NOGATE = false>
+inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                 int n, int heads, size_t rows, float scale, const float* qBias,
+                                 size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
+  else {
+    const int cc = ccOf();
+    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89)) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
+    // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
+    if (cc == 89 && n < 512) return false;
+    const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
+    // Ada already gates on n. A short final chunk can fall below 256 CTAs
+    // and switch BK32 to BK48 on the 4090 solely because the row budget changed.
+    if (cc != 89 && blks < 256) return false;
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+    if (!fitsSmem(fg2rl2::SMEM) || !fg2rl2Ready(cc)) return false;
+    unsigned* ovf = nullptr;
+    if (!fl90::PV_HACC_HOLD) {
+      ovf = fl90::pvOvfSlot();
+      if (!ovf) {
+        if (capturingNow()) return false;
+        ovf = fl90::pvOvfDev();
+      }
+      fl90::PV_HACC_USED = true;
+    }
+    if constexpr (std::is_same_v<OT, half>)
+      fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    else
+      fg2rl2::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    CK(cudaGetLastError());
+    return true;
+  }
+}
+#endif
 #if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
 template <class OT>
 inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4574,7 +4605,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
           return;
       }
 #endif
-      if (flash2RA16()) {
+      if (flash2RA16() && !fg2rl2Retry(n)) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         {
           const size_t W = (size_t)heads * D;
@@ -4852,7 +4883,7 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
                        const float* qBias) {
   static_assert(D == 32, "go12's attention is the 32-wide heads'");
   if constexpr (!LF_ACC16) {
-    if (flash2RA16()) {
+    if (flash2RA16() && !fg2rl2Retry(n)) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
       {
         const size_t W = (size_t)heads * D;
@@ -5241,7 +5272,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
                                                rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
         return true;
 #endif
-      if (flash2RA16()) {
+      if (flash2RA16() && !fg2rl2Retry(n)) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))

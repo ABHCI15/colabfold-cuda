@@ -1,6 +1,6 @@
-// fg2rl2_tu.cu - GeForce Blackwell (sm_120 / sm_121) L2-tiled 32-wide FP16-accum grid attention (flashGrid2R A16).
-// Guarded strictly by #if LF_FG2R_L2_SM12 (empty TU when 0) and device body guarded by sm_120/sm_121 so 7-arch
-// builds (sm_75,80,89,90a,100a,120,121) stay 100% clean.
+// fg2rl2_tu.cu - Ada (sm_89) / GeForce Blackwell (sm_120 / sm_121) L2-tiled 32-wide FP16-accum grid attention (flashGrid2R A16).
+// Guarded by #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 (empty TU when both 0); device body guarded by sm_89/sm_120/sm_121
+// so 8-arch builds (sm_75,80,86,89,90a,100a,120,121) stay clean.
 #include "fg2rl2.h"
 #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <algorithm>
@@ -36,6 +36,7 @@ constexpr uint32_t ONES_H2 = 0x3C003C00u;
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ __half2 asH2(uint32_t u) { __half2 h; asm("mov.b32 %0, %1;" : "=r"(*(uint32_t*)&h) : "r"(u)); return h; }
 __device__ __forceinline__ uint32_t asU32(__half2 h) { uint32_t u; asm("mov.b32 %0, %1;" : "=r"(u) : "r"(*(const uint32_t*)&h)); return u; }
+__device__ __forceinline__ uint32_t asU32(__nv_bfloat162 b) { uint32_t u; asm("mov.b32 %0, %1;" : "=r"(u) : "r"(*(const uint32_t*)&b)); return u; }
 __device__ __forceinline__ uint32_t pack2(float a, float b) { return asU32(__floats2half2_rn(a, b)); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
 
@@ -98,7 +99,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB)
 flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                    OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
                    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                   int sw) {
+                   int sw, unsigned* __restrict__ pvOvf) {
 #if FG2RL2_ST3_DEV
   constexpr int D = 32, LDK = 32, NTR = WARPS * 32;
   constexpr float SPEC_RISE = LF_SPEC_RISE16;
@@ -383,8 +384,16 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     else return __floats2bfloat162_rn(x, y);
   };
   using OT2 = decltype(cv(0.f, 0.f));
+  constexpr uint32_t EXP_LO = std::is_same_v<OT, half> ? 0x7C00u : 0x7F80u;
+  constexpr uint32_t EXP_HI = EXP_LO << 16;
+  uint32_t bad = 0u;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
+    const int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
+    const uint32_t lu0 = __float_as_uint(lsum[mt][0]), lu1 = __float_as_uint(lsum[mt][2]);
+    // Branchless normal-positive check: catches <= 0, subnormals, +-Inf, and NaN even under --use_fast_math.
+    if (i0 < n) bad |= ((lu0 - 0x00800000u) >= 0x7F000000u);
+    if (i1 < n) bad |= ((lu1 - 0x00800000u) >= 0x7F000000u);
     const float inv0 = 1.f / lsum[mt][0], inv1 = 1.f / lsum[mt][2];
     const int sw0 = (g >> 1) & 3, sw1 = ((g + 8) >> 1) & 3;
 #pragma unroll
@@ -396,7 +405,6 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
         z1 = cv(f1.x * inv1, f1.y * inv1);
       } else {
         const half* base = qkvg + rl * rowStride + h * D;
-        const int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
         const int e = et * 8 + tig * 2;
         const half2 ga = i0 < n ? *reinterpret_cast<const half2*>(base + (size_t)i0 * posStride + 3 * Wd + e) : half2{};
         const half2 gb = i1 < n ? *reinterpret_cast<const half2*>(base + (size_t)i1 * posStride + 3 * Wd + e) : half2{};
@@ -404,6 +412,10 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
         z0 = cv(f0.x * inv0 * sigm(a.x), f0.y * inv0 * sigm(a.y));
         z1 = cv(f1.x * inv1 * sigm(b2.x), f1.y * inv1 * sigm(b2.y));
       }
+      // Post-RNE packed exponent mask: catches |y| >= 65520 (half) / 0x1.ffp127f (bf16), +-Inf/NaN accumulators, and NaN gates.
+      const uint32_t zu0 = asU32(z0), zu1 = asU32(z1);
+      if (i0 < n) bad |= ((zu0 & EXP_LO) == EXP_LO) | ((zu0 & EXP_HI) == EXP_HI);
+      if (i1 < n) bad |= ((zu1 & EXP_LO) == EXP_LO) | ((zu1 & EXP_HI) == EXP_HI);
       *reinterpret_cast<OT2*>(Os + g * 64 + ((et ^ sw0) << 4) + tig * 4) = z0;
       *reinterpret_cast<OT2*>(Os + (g + 8) * 64 + ((et ^ sw1) << 4) + tig * 4) = z1;
     }
@@ -417,6 +429,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     }
     __syncwarp();
   }
+  if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #elif FG2RL2_DEV
   constexpr int D = 32, LDK = 32, NT = WARPS * RR * 32, NTR = WARPS * 32;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -647,11 +660,18 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     else return __floats2bfloat162_rn(x, y);
   };
   using OT2 = decltype(cv(0.f, 0.f));
+  constexpr uint32_t EXP_LO = std::is_same_v<OT, half> ? 0x7C00u : 0x7F80u;
+  constexpr uint32_t EXP_HI = EXP_LO << 16;
+  uint32_t bad = 0u;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
+    const int i0 = ib(mt), i1 = i0 + 8;
+    const uint32_t lu0 = __float_as_uint(lsum0[mt]), lu1 = __float_as_uint(lsum2[mt]);
+    // Branchless normal-positive check: catches <= 0, subnormals, +-Inf, and NaN even under --use_fast_math.
+    if (i0 < n) bad |= ((lu0 - 0x00800000u) >= 0x7F000000u);
+    if (i1 < n) bad |= ((lu1 - 0x00800000u) >= 0x7F000000u);
     const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
     const int sw0 = (g >> 1) & 3, sw1 = ((g + 8) >> 1) & 3;
-    const int i0 = ib(mt), i1 = i0 + 8;
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       const int e = et * 8 + tig * 2;
@@ -667,6 +687,10 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
         z0 = cv(f0.x * inv0 * sigm(a.x), f0.y * inv0 * sigm(a.y));
         z1 = cv(f1.x * inv1 * sigm(b2.x), f1.y * inv1 * sigm(b2.y));
       }
+      // Post-RNE packed exponent mask: catches |y| >= 65520 (half) / 0x1.ffp127f (bf16), +-Inf/NaN accumulators, and NaN gates.
+      const uint32_t zu0 = asU32(z0), zu1 = asU32(z1);
+      if (i0 < n) bad |= ((zu0 & EXP_LO) == EXP_LO) | ((zu0 & EXP_HI) == EXP_HI);
+      if (i1 < n) bad |= ((zu1 & EXP_LO) == EXP_LO) | ((zu1 & EXP_HI) == EXP_HI);
       *reinterpret_cast<OT2*>(Os + g * 64 + ((et ^ sw0) << 4) + tig * 4) = z0;
       *reinterpret_cast<OT2*>(Os + (g + 8) * 64 + ((et ^ sw1) << 4) + tig * 4) = z1;
     }
@@ -680,9 +704,10 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     }
     __syncwarp();
   }
+  if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)out; (void)n; (void)heads; (void)scale; (void)qBias;
-  (void)rowsTotal; (void)rowStride; (void)posStride; (void)outRowStride; (void)outPosStride; (void)sw;
+  (void)rowsTotal; (void)rowStride; (void)posStride; (void)outRowStride; (void)outPosStride; (void)sw; (void)pvOvf;
 #endif
 }
 
@@ -734,7 +759,7 @@ template <class OT, bool NOGATE>
 static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* out,
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                       int sw, cudaStream_t stream) {
+                       int sw, unsigned* pvOvf, cudaStream_t stream) {
   const size_t sm = launchSmemNow();
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
@@ -742,25 +767,25 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR - 1) / RR * heads));
     flashGrid2RL2Sm12K<OT, NOGATE><<<grid, 32 * WARPS * RR, sm, stream>>>(
         qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, sw);
+        rowStride, posStride, outRowStride, outPosStride, sw, pvOvf);
   }
 }
 
 void launchHalf(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream) {
+                int sw, unsigned* pvOvf, cudaStream_t stream) {
   if (nogate)
-    launchImpl<half, true>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, stream);
+    launchImpl<half, true>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
   else
-    launchImpl<half, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, stream);
+    launchImpl<half, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
 }
 
 void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream) {
-  launchImpl<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, stream);
+                int sw, unsigned* pvOvf, cudaStream_t stream) {
+  launchImpl<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
 }
 }  // namespace fg2rl2
 #endif

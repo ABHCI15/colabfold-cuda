@@ -821,6 +821,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
+    if (!LF_ACC16 && !proc().f32) fg2rl2Warm();
+#endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0 && !LF_FL_SP_QK
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
