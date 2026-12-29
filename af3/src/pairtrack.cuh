@@ -1985,27 +1985,24 @@ inline size_t triPlaneElements(size_t plane, int C, int K) {
 // Everything below them is already templated - triIn128<TA> writes its planes as TA, triOut128<TP> reads
 // its product as TP - and only this block's declarations were fixed at bf16.  AB = half is for a card
 // without bf16 tensor cores, where cuBLAS's bf16 answer for the contraction is an fp32 emulation.
-// The product follows the operands: bf16 beside f16 operands is not a pair cuBLAS offers at all.
-// It is scaled by 2^-3 first, because f16 tops out at 65,504 while this product runs well past that on
-// the longer folds; nothing scales it back, since its only reader is the centre norm and a LayerNorm is
-// invariant under a uniform power-of-two scaling - exact, bar a rounding-level effect on the 1e-5f under
-// its rsqrt.  The divisor is sized by the longest fold measured, not by the shortest.
+// With half inputs keep the FP32 sum in tri.prod. This avoids overflow on the output conversion
+// and lets the centre norm keep the original epsilon. The room check already budgets ten bytes
+// per channel for this path (two half planes, the float product and the half gate).
 template <class AB>
 inline void triangleFused128(float* pair, const float* mask, int n, int np, size_t cs, int C, const std::string& pre,
                              const std::string& pg, bool outgoing, float alpha, half* t2) {
   constexpr bool bf16ab = std::is_same_v<AB, __nv_bfloat16>;
-  using PB = std::conditional_t<bf16ab, __nv_bfloat16, half>;
+  using PB = std::conditional_t<bf16ab, __nv_bfloat16, float>;
   AB* ab = reinterpret_cast<AB*>(scratch<__nv_bfloat16>("tri.abf", cs * C));      // the same bytes, the plane's type
   AB* bb = reinterpret_cast<AB*>(scratch<__nv_bfloat16>("tri.bbf", cs * C));
-  PB* pb = scratch<PB>(bf16ab ? "tri.pbf" : "tri.pbf16", cs * C);
+  PB* pb = scratch<PB>(bf16ab ? "tri.pbf" : "tri.prod", cs * C);
   bool inDone = false;
   if constexpr (bf16ab)      // (the warp-set form is an sm_80 build, bf16 alone)
     inDone = triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
                        reinterpret_cast<__nv_bfloat16*>(ab), reinterpret_cast<__nv_bfloat16*>(bb), t2, n, np, cs, nullptr);
   if (!inDone) triIn128<AB>(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
-  const float abScale = bf16ab ? 1.f : 0.125f;
-  triContractBf16(outgoing, np, cs, C, alpha * abScale, ab, bb, pb, cudaType<AB>(), cudaType<PB>());
+  triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
@@ -2646,11 +2643,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }
     if (!biased && HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
-      // (a, b and the product in bf16 - f32's range at half the bytes, AF3's own activation precision -
-      // or all three in f16 on a card without bf16 tensor cores: triFusedFits<bf16> is the wider of the
-      // two, since sizeof(TP) enters only the product's stage)
-      if (triF16Ab()) triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
-      else            triangleFused128<__nv_bfloat16>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
+#if LF_TRI_F16_AB
+      if (triF16Ab() && triFusedFits<float>())
+        triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
+      else
+#endif
+        triangleFused128<__nv_bfloat16>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
       return;
     }
   }

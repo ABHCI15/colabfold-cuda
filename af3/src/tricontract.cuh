@@ -259,9 +259,9 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
-    static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int>, Plan> plans;
+    static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int, int, int>, Plan> plans;
     if (!lt) CB(cublasLtCreate(&lt));
-    auto key = std::make_tuple((int)ta, (int)tb, m, nn, k, lda, ldb, ldc, sA, sB, sC, batch);
+    auto key = std::make_tuple((int)ta, (int)tb, m, nn, k, lda, ldb, ldc, sA, sB, sC, batch, (int)abd, (int)cd);
     auto it = plans.find(key);
     if (it == plans.end()) {
       Plan pl{};
@@ -795,8 +795,8 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
   triContractTN8(np, np, cs, C, alpha, a, b, p);
 }
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
-                            const void* b, void* p, cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
-                            bool planAll = false) {
+                            const void* b, void* p, bool planAll = false,
+                            cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
   // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
   // re-instantiated, and their own cc gates would exclude pre-Ampere anyway.
   const bool bf16ab = (abd == CUDA_R_16BF);
