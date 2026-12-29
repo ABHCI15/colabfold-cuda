@@ -1169,6 +1169,7 @@ struct ResidentInt8 { const signed char* codes; size_t elements; int block;
 inline size_t residentScaleBytes(const BRec& b) { return 4 * (size_t)b.rowBlocks * b.block; }
 struct Model {
   std::map<std::string, Entry> index;
+  std::map<std::string, int> textMeta;    // non-numeric `m` keys per segment, for duplicate detection
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   // Optional derived resident-weight caches. Notify before resident names/storage can be reused;
@@ -1184,6 +1185,10 @@ struct Model {
         if (it->second.seg == seg) it = index.erase(it);
         else ++it;
       }
+      for (auto it = textMeta.begin(); it != textMeta.end();) {
+        if (it->second == seg) it = textMeta.erase(it);
+        else ++it;
+      }
       err = msg;
       return false;
     };
@@ -1194,12 +1199,29 @@ struct Model {
       if (!(in >> kind >> name)) return rollback(-1, "malformed line in " + dir + "/model.idx");
       Entry e{kind, 0, 0, 0, seg};
       if (kind == 'm') {
-        if (!(in >> e.value)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+        std::string raw;
+        if (!(in >> raw)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+        if (index.count(name) || textMeta.count(name)) return rollback(-1, name + " is in two model directories");
+        std::string extra;
+        // Non-numeric metadata (e.g. AF2's `m meta/model <name>`): track key without inserting a bogus 0.0 entry.
+        if (in >> extra) { textMeta[name] = seg; continue; }
+        const size_t pos = (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) ? 1 : 0;
+        if (pos + 1 < raw.size() && raw[pos] == '0' && (raw[pos + 1] == 'x' || raw[pos + 1] == 'X')) {
+          textMeta[name] = seg;
+          continue;
+        }
+        errno = 0;
+        char* end = nullptr;
+        const double v = std::strtod(raw.c_str(), &end);
+        if (end != raw.c_str() + raw.size()) { textMeta[name] = seg; continue; }
+        if (errno == ERANGE && (std::isinf(v) || v == 0.0))
+          return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+        e.value = v;
       } else {
         if (!(in >> e.offset >> e.length))
           return rollback(-1, "malformed tensor line for " + name + " in " + dir + "/model.idx");
+        if (index.count(name) || textMeta.count(name)) return rollback(-1, name + " is in two model directories");
       }
-      if (index.count(name)) return rollback(-1, name + " is in two model directories");
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
@@ -1631,6 +1653,10 @@ struct Model {
     }
     for (auto it = index.begin(); it != index.end();) {
       if (it->second.seg >= seg) { names.push_back(it->first); it = index.erase(it); }
+      else ++it;
+    }
+    for (auto it = textMeta.begin(); it != textMeta.end();) {
+      if (it->second >= seg) it = textMeta.erase(it);
       else ++it;
     }
     for (size_t si = (size_t)seg; si < segs.size(); ++si) {

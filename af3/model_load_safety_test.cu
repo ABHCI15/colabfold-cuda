@@ -2,7 +2,9 @@
 // Verify Model::load / tryLoad bounds, overflow checks, fd/index rollback, and safe Model::unload.
 #include "common.cuh"
 #include <cassert>
+#include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <dirent.h>
 #include <filesystem>
@@ -107,7 +109,186 @@ int main() {
     assert(countOpenFds() == fdsBefore);
   }
 
-  // 7. Safe Model::unload: out-of-range seg is a no-op, valid seg shrinks segs and closes fd.
+  // 7. Non-numeric metadata (AF2's `m meta/model <name>`, multi-word text, C99 hex tokens)
+  //    and special jsNumber scalars (including valid IEEE 754 subnormal and NaN/Infinity).
+  fs::path textMeta = root / "text_meta";
+  writeDir(textMeta,
+           "m meta/model model_1_ptm\n"
+           "m meta/partial 68x\n"
+           "m meta/spaced 1 model\n"
+           "m meta/words my model\n"
+           "m meta/words3 a b c\n"
+           "m meta/erange_multi 1e500 foo\n"
+           "m meta/hex 0xdeadbeef\n"
+           "m meta/hex_upper 0X1.fp3\n"
+           "m meta/hex_plus +0x10\n"
+           "m meta/hex_minus -0Xff\n"
+           "m meta/L 42\n"
+           "m meta/zero 0.0\n"
+           "m meta/neg -3.5e-2\n"
+           "m meta/sub 5e-324\n"
+           "m meta/nan NaN\n"
+           "m meta/inf Infinity\n"
+           "m meta/ninf -Infinity\n"
+           "t c 0 4\n",
+           32);
+  {
+    Model mt;
+    std::string merr;
+    errno = ERANGE;  // pre-existing errno must not poison strtod
+    if (!mt.tryLoad(textMeta.string(), merr)) {
+      std::fprintf(stderr, "textMeta tryLoad failed: %s\n", merr.c_str());
+      fs::remove_all(root, ec);
+      return 1;
+    }
+    for (const char* tk : {"meta/model", "meta/partial", "meta/spaced", "meta/words",
+                           "meta/words3", "meta/erange_multi", "meta/hex",
+                           "meta/hex_upper", "meta/hex_plus", "meta/hex_minus"}) {
+      assert(!mt.has(tk));
+      assert(mt.meta(tk, -1.0) == -1.0);
+      assert(mt.textMeta.count(tk) == 1);
+    }
+    assert(mt.has("meta/L") && mt.meta("meta/L") == 42.0);
+    assert(mt.has("meta/zero") && mt.meta("meta/zero") == 0.0);
+    assert(mt.has("meta/neg") && std::fabs(mt.meta("meta/neg") - (-0.035)) < 1e-12);
+    assert(mt.has("meta/sub") && mt.meta("meta/sub") > 0.0 && mt.meta("meta/sub") < 1e-320);
+    assert(mt.has("meta/nan") && std::isnan(mt.meta("meta/nan")));
+    assert(mt.has("meta/inf") && std::isinf(mt.meta("meta/inf")) && mt.meta("meta/inf") > 0);
+    assert(mt.has("meta/ninf") && std::isinf(mt.meta("meta/ninf")) && mt.meta("meta/ninf") < 0);
+    assert(mt.has("c") && mt.len("c") == 4);
+    auto mtDropped = mt.unload(0);
+    assert(mtDropped.size() == 8);  // only index keys (7 numeric meta + 1 tensor), not textMeta
+    assert(mt.textMeta.empty());
+  }
+
+  // Verify standalone hex token (`m meta/model 0xdeadbeef`) and multi-word text (`my model`, `a b c`)
+  // each followed directly by a valid record.
+  fs::path hexModel = root / "hex_model";
+  writeDir(hexModel, "m meta/model 0xdeadbeef\nt h 0 4\n", 16);
+  fs::path multiWord2 = root / "multi_word_2";
+  writeDir(multiWord2, "m meta/model my model\nm meta/L 7\nt w 0 4\n", 16);
+  fs::path multiWord3 = root / "multi_word_3";
+  writeDir(multiWord3, "m meta/model a b c\nt w 0 4\n", 16);
+  for (const fs::path& okDir : {hexModel, multiWord2, multiWord3}) {
+    Model mt;
+    std::string merr;
+    assert(mt.tryLoad(okDir.string(), merr));
+    assert(!mt.has("meta/model"));
+    assert(mt.meta("meta/model", -1.0) == -1.0);
+    assert(mt.textMeta.count("meta/model") == 1);
+    if (okDir == multiWord2) assert(mt.has("meta/L") && mt.meta("meta/L") == 7.0);
+    assert(mt.has(okDir == hexModel ? "h" : "w"));
+    mt.unload(0);
+    assert(mt.textMeta.empty());
+  }
+
+  // 8. Missing/blank metadata value, ERANGE overflow/zero-underflow, duplicate keys colliding
+  //    with prior numeric or text entries, and failing records after text/numeric metadata.
+  fs::path blankMeta = root / "blank_meta";
+  writeDir(blankMeta, "m meta/L 42\nm meta/model\n", 16);
+  fs::path wsMeta = root / "ws_meta";
+  writeDir(wsMeta, "m meta/model   \t \n", 16);
+  fs::path dupTextMeta = root / "dup_text_meta";
+  writeDir(dupTextMeta, "m meta/n model_1_ptm\n", 16);
+  fs::path failAfterText = root / "fail_after_text";
+  writeDir(failAfterText, "m meta/model model_1_ptm\nm meta/L 42\nt big 0 100\n", 16);
+  fs::path erangePosInf = root / "erange_pos_inf";
+  writeDir(erangePosInf, "m meta/model 1e500\n", 16);
+  fs::path erangeNegInf = root / "erange_neg_inf";
+  writeDir(erangeNegInf, "m meta/model -1e500\n", 16);
+  fs::path erangeUnderflow = root / "erange_underflow";
+  writeDir(erangeUnderflow, "m meta/model 1e-400\n", 16);
+  fs::path erangeNegUnderflow = root / "erange_neg_underflow";
+  writeDir(erangeNegUnderflow, "m meta/model -1e-400\n", 16);
+  // Intra-file duplicates with text metadata first: text-then-numeric, text-then-tensor, text-then-text.
+  fs::path intraTextNum = root / "intra_text_num";
+  writeDir(intraTextNum, "m meta/model model_1_ptm\nm meta/model 42\n", 16);
+  fs::path intraTextTensor = root / "intra_text_tensor";
+  writeDir(intraTextTensor, "m meta/model model_1_ptm\nt meta/model 0 4\n", 16);
+  fs::path intraTextText = root / "intra_text_text";
+  writeDir(intraTextText, "m meta/model model_1_ptm\nm meta/model model_2_ptm\n", 16);
+
+  for (const fs::path& bad : {blankMeta, wsMeta, dupTextMeta, failAfterText,
+                              erangePosInf, erangeNegInf, erangeUnderflow, erangeNegUnderflow,
+                              intraTextNum, intraTextTensor, intraTextText}) {
+    err.clear();
+    assert(!m.tryLoad(bad.string(), err));
+    assert(!err.empty());
+    if (bad == blankMeta || bad == wsMeta || bad == erangePosInf ||
+        bad == erangeNegInf || bad == erangeUnderflow || bad == erangeNegUnderflow)
+      assert(err.find("malformed metadata line for meta/model") != std::string::npos);
+    if (bad == dupTextMeta || bad == intraTextNum || bad == intraTextTensor || bad == intraTextText)
+      assert(err.find("is in two model directories") != std::string::npos);
+    assert(m.segs.size() == 1);
+    assert(m.index.size() == 3);
+    assert(m.textMeta.empty());
+    assert(m.meta("meta/n") == 4.0);
+    assert(!m.has("meta/L") && !m.has("meta/model"));
+    assert(countOpenFds() == fdsBefore);
+  }
+
+  // 8b. Cross-directory duplicates with text metadata first (text-then-numeric, text-then-tensor,
+  //     text-then-text) and served-mode segment unload + reload.
+  fs::path jobText = root / "job_text";
+  writeDir(jobText, "m meta/model model_1_ptm\nm meta/L 16\nt job 0 4\n", 16);
+  fs::path crossTextNum = root / "cross_text_num";
+  writeDir(crossTextNum, "m meta/model 42\n", 16);
+  fs::path crossTextTensor = root / "cross_text_tensor";
+  writeDir(crossTextTensor, "t meta/model 0 4\n", 16);
+  fs::path crossTextText = root / "cross_text_text";
+  writeDir(crossTextText, "m meta/model model_2_ptm\n", 16);
+
+  assert(m.tryLoad(jobText.string(), err));
+  assert(m.segs.size() == 2);
+  assert(m.index.size() == 5);
+  assert(m.textMeta.size() == 1 && m.textMeta.at("meta/model") == 1);
+  const int fdsTwoSegs = countOpenFds();
+
+  for (const fs::path& bad : {crossTextNum, crossTextTensor, crossTextText}) {
+    err.clear();
+    assert(!m.tryLoad(bad.string(), err));
+    assert(err.find("meta/model is in two model directories") != std::string::npos);
+    assert(m.segs.size() == 2);
+    assert(m.index.size() == 5);
+    assert(m.textMeta.size() == 1 && m.textMeta.at("meta/model") == 1);
+    assert(countOpenFds() == fdsTwoSegs);
+  }
+
+  // Resident --serve reload: unload seg 1, verify textMeta cleared for seg 1 only, then reload cleanly.
+  auto jobDropped = m.unload(1);
+  assert(jobDropped.size() == 2);  // meta/L and job (not meta/model)
+  assert(m.segs.size() == 1);
+  assert(m.index.size() == 3);
+  assert(m.textMeta.empty());
+  assert(countOpenFds() == fdsBefore);
+
+  err.clear();
+  assert(m.tryLoad(jobText.string(), err));
+  assert(m.segs.size() == 2 && m.index.size() == 5);
+  assert(!m.has("meta/model") && m.textMeta.size() == 1 && m.textMeta.at("meta/model") == 1);
+  assert(m.has("job") && m.meta("meta/L") == 16.0);
+  m.unload(1);
+  assert(m.segs.size() == 1 && m.index.size() == 3 && m.textMeta.empty());
+  assert(countOpenFds() == fdsBefore);
+
+  // Unloading seg 1 must preserve seg 0's textMeta entries while clearing seg 1's.
+  {
+    fs::path baseText = root / "base_text";
+    writeDir(baseText, "m meta/base base_v1\nt base 0 4\n", 16);
+    Model ms;
+    std::string serr;
+    assert(ms.tryLoad(baseText.string(), serr));
+    assert(ms.tryLoad(jobText.string(), serr));
+    assert(ms.textMeta.size() == 2 && ms.textMeta.at("meta/base") == 0 && ms.textMeta.at("meta/model") == 1);
+    ms.unload(1);
+    assert(ms.textMeta.size() == 1 && ms.textMeta.at("meta/base") == 0);
+    assert(ms.tryLoad(jobText.string(), serr));
+    assert(!ms.tryLoad(baseText.string(), serr));
+    ms.unload(0);
+    assert(ms.textMeta.empty());
+  }
+
+  // 9. Safe Model::unload: out-of-range seg is a no-op, valid seg shrinks segs and closes fd.
   assert(m.unload(-1).empty());
   assert(m.unload(5).empty());
   assert(m.segs.size() == 1);
@@ -116,6 +297,7 @@ int main() {
   assert(dropped.size() == 3);
   assert(m.segs.empty());
   assert(m.index.empty());
+  assert(m.textMeta.empty());
   assert(countOpenFds() == fdsBefore - 1);
 
   fs::remove_all(root, ec);
