@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include "pair16.h"
 #include "tu_common.cuh"
 
@@ -1741,6 +1742,19 @@ static bool encode2D_sw64(CUtensorMap* m, const void* p, int K, int rows, uint32
             CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
+#if LF_MXFP8_WIDE320_1P_SM12
+static std::atomic<uint64_t> g_ready1P320Mask{0};
+
+bool ready1P320() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return ((g_ready1P320Mask.load(std::memory_order_acquire) >> (unsigned)dev) & 1ULL) != 0ULL;
+}
+#endif
+
 bool ready() {
   cudaFuncAttributes p{}, a{};
   if (cudaFuncGetAttributes(&p, mx8w12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
@@ -1751,18 +1765,12 @@ bool ready() {
 #if LF_MXFP8_WIDE256_SM12
   auto k1_256 = mx8Wide1PassK<256,  64, 4, 3, 2>;
 #endif
-#if LF_MXFP8_WIDE320_1P_SM12
-  auto k1_320 = mx8Wide1Pass320K;
-#endif
   auto k1_384 = mx8Wide1PassK<384,  64, 4, 3, 1>;
   auto k2_up  = mx8WideUpSwiglu12K<4>;
   auto k2_dn  = mx8WideDownRes12K<128, 4>;
   if (
 #if LF_MXFP8_WIDE256_SM12
       cudaFuncGetAttributes(&a, k1_256) != cudaSuccess ||
-#endif
-#if LF_MXFP8_WIDE320_1P_SM12
-      cudaFuncGetAttributes(&a, k1_320) != cudaSuccess ||
 #endif
       cudaFuncGetAttributes(&a, k1_384) != cudaSuccess ||
       cudaFuncGetAttributes(&a, k2_up)  != cudaSuccess || cudaFuncGetAttributes(&a, k2_dn)  != cudaSuccess) {
@@ -1773,15 +1781,29 @@ bool ready() {
 #if LF_MXFP8_WIDE256_SM12
       cudaFuncSetAttribute(k1_256, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_256) != cudaSuccess ||
 #endif
-#if LF_MXFP8_WIDE320_1P_SM12
-      cudaFuncSetAttribute(k1_320, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_320) != cudaSuccess ||
-#endif
       cudaFuncSetAttribute(k1_384, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_384) != cudaSuccess ||
       cudaFuncSetAttribute(k2_up,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess ||
       cudaFuncSetAttribute(k2_dn,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_MXFP8_WIDE320_1P_SM12
+  {
+    int dev = 0;
+    const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+    if (!devOk) (void)cudaGetLastError();
+    auto k1_320 = mx8Wide1Pass320K;
+    const bool ok320 = devOk &&
+        cudaFuncGetAttributes(&a, k1_320) == cudaSuccess &&
+        cudaFuncSetAttribute(k1_320, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_320) == cudaSuccess;
+    if (ok320) {
+      g_ready1P320Mask.fetch_or(1ULL << (unsigned)dev, std::memory_order_release);
+    } else {
+      (void)cudaGetLastError();
+      if (devOk) g_ready1P320Mask.fetch_and(~(1ULL << (unsigned)dev), std::memory_order_release);
+    }
+  }
+#endif
   return true;
 }
 
@@ -1836,6 +1858,16 @@ bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnO
 #endif
       ;
   if (rows == 0 || !okC || I <= 0 || (I % 64) != 0) return false;
+  if (x != dst) {
+    if (rows > SIZE_MAX / ((size_t)C * sizeof(P16))) return false;
+    const size_t bytes = rows * (size_t)C * sizeof(P16);
+    const uintptr_t x0 = reinterpret_cast<uintptr_t>(x), x1 = x0 + bytes;
+    const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst), d1 = d0 + bytes;
+    if (x1 < x0 || d1 < d0 || (x0 < d1 && d0 < x1)) return false;
+  }
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320 && !ready1P320()) return false;
+#endif
   CUtensorMap tmW1, tmW2;
   if (!encode2D_sw64(&tmW1, w1_8, C, 2 * I, 64u, 128u) ||
       !encode2D_sw64(&tmW2, w2_8, I, C, 64u, 128u))

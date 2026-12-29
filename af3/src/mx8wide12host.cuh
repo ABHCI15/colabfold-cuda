@@ -171,7 +171,6 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   if (!supportedC(C) || I <= 0 || (I % 64) != 0) return false;
   if (rows < (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS || !x || !dst) return false;
   if ((((uintptr_t)x | (uintptr_t)dst) & 15) != 0) return false;
-  if (!fitsSmem(smemFor(C, I))) return false;
   if (lenW(pre + ".transition1") != (size_t)C * 2 * (size_t)I ||
       lenW(pre + ".transition2") != (size_t)I * (size_t)C)
     return false;
@@ -179,12 +178,29 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
 
+  bool want1P = use1P(C, I);
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (!want1P && ccOf() == 120 && C == 320) {
+    static LF_TLS int sms = 0;
+    if (!sms) {
+      int dev = 0, s = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && s > 0)
+        sms = s;
+      else { (void)cudaGetLastError(); sms = 64; }
+    }
+    want1P = use1P320(C, rows, sms) && ready1P320() && fitsSmem(SMEM_1P_320);
+  }
+#endif
+  if (!want1P && !fitsSmem(smemFor(C, I))) return false;
+  if (want1P && C != 320 && !fitsSmem(smemFor(C, I))) return false;
+
   const half* W1 = Wh(pre + ".transition1");
   const half* W2 = Wh(pre + ".transition2");
   const float* sc = W(pre + ".inputLayerNormScale");
   const float* of = W(pre + ".inputLayerNormOffset");
 
-  if (use1P(C, I)) {
+  if (want1P) {
     const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovf);
     if (!p) return false;
     fl90::PV_HACC_USED = true;

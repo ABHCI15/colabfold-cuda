@@ -16,7 +16,7 @@
 #define LF_MXFP8_WIDE256_SM12 0   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a; off until FoldBench-scored)
 #endif
 #ifndef LF_MXFP8_WIDE320_1P_SM12
-#define LF_MXFP8_WIDE320_1P_SM12 1  // 1: 2-CTA/SM single-pass zero-scratch C=320 (Mol-1, 0-ULP bit-exact to 2P_L2)
+#define LF_MXFP8_WIDE320_1P_SM12 1  // 1: 2-CTA/SM single-pass zero-scratch C=320 on sms >= 170 && rows >= 72000 (Mol-1, 0-ULP bit-exact to 2P_L2)
 #endif
 #ifndef LF_MXFP8_WIDE256_PROTENIX
 #define LF_MXFP8_WIDE256_PROTENIX 1  // (per-model sub-gates under LF_MXFP8_WIDE256_SM12 so Protenix-2 and Chai-1 toggle independently)
@@ -48,11 +48,16 @@ inline constexpr bool use1P(int C, int I) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return true;
 #endif
-#if LF_MXFP8_WIDE320_1P_SM12
-  if (C == 320) return true;
-#endif
   return C == 384 && I <= 768;
 }
+#if LF_MXFP8_WIDE320_1P_SM12
+// Empirically gated on PRO 6000 (188 SMs): 2P wins at n<=250 (<=62,500 rows), 1P wins monotonically from n>=300
+// (90,000 rows: -10.1% at n=300, -11.8% at n=400, -17.0% at n=600, -8..-10% at n=800..1000).
+inline constexpr size_t MIN_ROWS_1P_320 = 72000;
+inline constexpr bool use1P320(int C, size_t rows, int sms) {
+  return C == 320 && sms >= 170 && rows >= MIN_ROWS_1P_320;
+}
+#endif
 inline constexpr bool supportedC(int C) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return true;
@@ -62,9 +67,6 @@ inline constexpr bool supportedC(int C) {
 inline constexpr size_t smemFor(int C, int I) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return SMEM_1P_256;
-#endif
-#if LF_MXFP8_WIDE320_1P_SM12
-  if (C == 320) return SMEM_1P_320;
 #endif
   return use1P(C, I) ? SMEM_1P_384 : SMEM_2P;
 }
@@ -83,6 +85,10 @@ inline constexpr size_t sf2Count2P(int C, int I) { return (size_t)(I / 64) * (si
 // Runtime capability probe (never called during CUDA graph capture): verifies sm_120a / sm_121a SASS via
 // 32-thread launch-bound probe, resolves cuTensorMapEncodeTiled, and raises dynamic SMEM for all kernels.
 bool ready();
+#if LF_MXFP8_WIDE320_1P_SM12
+// Per-device readiness for the C=320 1P kernel (set inside ready(); failure falls back cleanly to 2P).
+bool ready1P320();
+#endif
 
 // One-time weight packers with KITE pre-fmaxf !isfinite traps into *ovf.
 void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,
