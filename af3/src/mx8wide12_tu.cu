@@ -2497,7 +2497,6 @@ goutMx8Wide256K(const __grid_constant__ CUtensorMap tmWout,
       __syncwarp();
     }
   }
-  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
 
   // ---- Phase 4: Exact 0-ULP NH=16 lnNormHeadsK<256,4,P16> off Z_new in sZmid (0 HBM read) ----
   if constexpr (HAS_HEADS) {
@@ -2536,6 +2535,8 @@ goutMx8Wide256K(const __grid_constant__ CUtensorMap tmWout,
       }
 #pragma unroll
       for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+      // A finite BF16 residual can square to infinity and silently zero the inverse.
+      bad |= live && !isfinite(ss);
       const float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
       uint4 o4 = make_uint4(0u, 0u, 0u, 0u);
       if (live) {
@@ -2578,10 +2579,15 @@ goutMx8Wide256K(const __grid_constant__ CUtensorMap tmWout,
     for (int h = warp; h < 16; h += NW) {
 #pragma unroll
       for (int r = lane; r < BM; r += 32) {
-        if (row0 + (size_t)r < rows) hOut[(size_t)h * rows + row0 + (size_t)r] = Os[h * LDO + r];
+        if (row0 + (size_t)r < rows) {
+          const float logit = Os[h * LDO + r];
+          bad |= !isfinite(logit);
+          hOut[(size_t)h * rows + row0 + (size_t)r] = logit;
+        }
       }
     }
   }
+  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #else
   (void)tmWout; (void)tmW1; (void)tmW2; (void)sfWout; (void)sfW1; (void)sfW2;
   (void)g16; (void)pair; (void)lnScale; (void)lnOffset; (void)rows; (void)I; (void)ovf;
