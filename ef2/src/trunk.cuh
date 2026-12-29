@@ -463,11 +463,19 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     if (fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
       // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8;
-      // on GeForce RTX 5090 from 640 tokens, pad to 64 to avoid the ldA % 64 != 0 thrash cliff in mx8Tri12K)
+      // on GeForce RTX 5090 from 640 tokens, pad to 64 for mx8Tri12K unless LF_EF2_PROD8_SM12 bypasses it)
+      const int lp16 = (L + 15) / 16 * 16;
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
-      Lp = (C == 256) ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
+#if LF_EF2_PROD8_SM12
+      const bool prod8Bypass = PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() &&
+                               (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/")) &&
+                               to8sm12::ready(lp16);
 #else
-      Lp = (L + 15) / 16 * 16;
+      const bool prod8Bypass = false;
+#endif
+      Lp = (C == 256 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : lp16;
+#else
+      Lp = lp16;
 #endif
       plane = (size_t)Lp * Lp;
       F8* a = scratch<F8>("ftri.a8", plane * C);
@@ -1189,7 +1197,14 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     // (the FP8 path: a, b and the gate a byte each, the product two)
     const bool f8 = C == 256 && bf16Mma() && fp8Tensor() && L >= fused256MinTokens() && fused256Fits();
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
-    const int lpF8 = f8 ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
+#if LF_EF2_PROD8_SM12
+    const bool prod8Bypass = PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() &&
+                             (prefix == "blocks" || prefix == "lmEncoder/blocks") &&
+                             to8sm12::ready((L + 15) / 16 * 16);
+#else
+    const bool prod8Bypass = false;
+#endif
+    const int lpF8 = (f8 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
     const size_t planeF8 = (size_t)lpF8 * lpF8;
 #else
     const size_t planeF8 = plane16;
@@ -1511,6 +1526,9 @@ inline const __nv_bfloat16* EF2_ZI16 = nullptr;
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
                          bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT) {
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+  ef2mx8::warm(STREAM);
+#endif
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)

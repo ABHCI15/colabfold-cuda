@@ -2,6 +2,7 @@
 // Included inside ef2/src/trunk.cuh when LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU).
 #pragma once
 #include "ef2trans12.h"
+#include "ef2mx8.h"
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
 
 namespace ef2tr12 {

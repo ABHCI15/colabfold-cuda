@@ -33,6 +33,7 @@ constexpr int READY_EF2TR12 = 1 << 4;
 // Cached per device outside CUDA graph capture.
 bool geforce12();
 int initMask(cudaStream_t stream = nullptr);
+void warm(cudaStream_t stream = nullptr);
 
 // Returns 64-aligned Lp on GeForce RTX 5090 for L >= 640 (avoids ldA % 64 != 0 thrash cliff
 // in mx8Tri12K while keeping np == ld == Lp and 0-BYTE exactness); else (L + 15) / 16 * 16.
