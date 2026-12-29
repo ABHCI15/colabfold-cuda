@@ -18,6 +18,9 @@
 #ifndef LF_MX8TR_WAVES
 #define LF_MX8TR_WAVES 1            // under 114 SMs a launch of over one block an SM and under a wave goes as one block an SM; 0: always 2 x 8 warps an SM
 #endif
+#ifndef LF_MX8TR_WAVES_SM12
+#define LF_MX8TR_WAVES_SM12 1       // 1: extend waveForm to high-SM sm_120 (sms >= 170: RTX 5090 / PRO 6000); 0: stock sms < 114 only
+#endif
 #if LF_MXFP8_TRANS_SM12
 #include <cstdint>
 #include <cstddef>

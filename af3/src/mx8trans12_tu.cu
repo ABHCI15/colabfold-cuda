@@ -456,7 +456,12 @@ bool ready() {
 struct Wave { unsigned blocks = 0; int warps = 0; };
 static Wave waveForm(size_t rows, int sms) {
   const size_t tiles = (rows + 15) / 16;
-  if (sms >= 114 || tiles <= (size_t)sms * WARPS || tiles > (size_t)sms * 16) return {};
+#if LF_MX8TR_WAVES_SM12
+  const bool smOk = (sms < 114) || (sms >= 170);
+#else
+  const bool smOk = (sms < 114);
+#endif
+  if (!smOk || tiles <= (size_t)sms * WARPS || tiles > (size_t)sms * 16) return {};
   const int warps = (int)((tiles + sms - 1) / sms);
   return {(unsigned)((tiles + warps - 1) / warps), warps};
 }
