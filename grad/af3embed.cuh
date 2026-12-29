@@ -373,6 +373,7 @@ inline void normProjBwd(LayerNorm& ln, Linear& proj, const real* saveF, const vo
                         const real* dout, real* dxPrev, size_t rows) {
   const bool needLn = dxPrev || ln.g.g || ln.b.g;
   if (!needLn && !proj.w.g && !(proj.hasBias && proj.b.g)) return;
+  Scratch sc;
 #ifndef GRAD_F64
   if (saveBf) {
     const bf* xb = static_cast<const bf*>(saveBf);

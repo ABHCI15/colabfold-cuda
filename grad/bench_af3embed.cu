@@ -9,22 +9,19 @@
 
 namespace g = grad;
 
-static std::vector<float> gaussF(size_t n, unsigned seed, float sd) {
-  std::vector<float> v(n);
+static std::vector<g::real> gaussF(size_t n, unsigned seed, double sd) {
+  std::vector<g::real> v(n);
   unsigned long long x = seed * 2654435761ull + 1;
   for (auto& e : v) {
     x = x * 6364136223846793005ull + 1442695040888963407ull;
     const double u1 = ((x >> 11) + 0.5) / 9007199254740992.0;
     x = x * 6364136223846793005ull + 1442695040888963407ull;
     const double u2 = ((x >> 11) + 0.5) / 9007199254740992.0;
-    e = (float)(sd * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+    e = (g::real)(sd * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
   }
   return v;
 }
-#ifdef GRAD_F64
-#error "bench_af3embed.cu fills its buffers with float32: build it without -DGRAD_F64"
-#endif
-static g::real* devF(const std::vector<float>& h) {
+static g::real* devF(const std::vector<g::real>& h) {
   g::real* d; GK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(g::real)));
   GK(cudaMemcpy(d, h.data(), h.size() * sizeof(g::real), cudaMemcpyHostToDevice));
   return d;
@@ -99,10 +96,10 @@ int main(int argc, char** argv) {
     riH[i] = i; tiH[i] = i; asymH[i] = i / 128; entH[i] = i < (2 * n) / 3 ? 0 : 1; symH[i] = (i / 128) % 2;
   }
   for (size_t r = 0; r < rows; ++r) { msaRowsH[r] = (int)((r * 13 + 5) % 32); pairedH[r] = (r < (size_t)128 * n) ? 1 : 0; }
-  std::vector<float> bondsH(nn, 0.f), ordersH(nn, 0.f);
+  std::vector<g::real> bondsH(nn, (g::real)0), ordersH(nn, (g::real)0);
   if (bonds || chai) {
     const int ordVals[7] = {0, 1, 2, 3, 12, 16, 0};
-    for (size_t ij = 0; ij < nn; ++ij) { bondsH[ij] = (ij % 29 == 0) ? 1.f : 0.f; ordersH[ij] = (float)ordVals[ij % 7]; }
+    for (size_t ij = 0; ij < nn; ++ij) { bondsH[ij] = (ij % 29 == 0) ? (g::real)1 : (g::real)0; ordersH[ij] = (g::real)ordVals[ij % 7]; }
   }
   g::af3::EmbedBatch eb{
     devI(riH), devI(tiH), devI(asymH), devI(entH), devI(symH),
