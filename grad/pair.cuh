@@ -571,7 +571,8 @@ gateOutLdBf8K(float4* __restrict__ y, const uint4* __restrict__ a, const uint4* 
 #endif
 // out = r.in + drop(a g[r * P + c]): the output gate, the dropout and the residual link in one pass (gateOutLdBfK then
 // dropAddK's arithmetic), four channels a thread
-__global__ void gateResid4K(float4* __restrict__ out, const float4* __restrict__ in, const uint2* __restrict__ a,
+// The residual input and output may be the same vector. Each thread owns one float4.
+__global__ void gateResid4K(float4* out, const float4* in, const uint2* __restrict__ a,
                             const bf* __restrict__ g, const unsigned char* __restrict__ keep, int A, int B, int C, int P,
                             bool perRow, float rate) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
