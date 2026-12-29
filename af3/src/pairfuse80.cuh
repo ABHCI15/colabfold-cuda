@@ -42,6 +42,10 @@
 #ifndef LF_RF3_PAIRFUSE80
 #define LF_RF3_PAIRFUSE80 0
 #endif
+// 16-bit V2 M=128 bridges on Ada sm_89 (toutTin, toutGin, goutTrans; goutGin stays Ampere-only).
+#ifndef LF_PAIRFUSE80_F16_V2_SM89
+#define LF_PAIRFUSE80_F16_V2_SM89 1
+#endif
 #include "pair_mla.h"
 
 namespace pairfuse80 {
@@ -1402,7 +1406,7 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
              const half* __restrict__ WtIn,
              __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
              int n, int np, size_t cs, int abLim) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;    // 8 KB
   constexpr size_t ST_IN  = (size_t)4 * C * 16 * 2; // 16 KB
@@ -1716,7 +1720,7 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
              const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
              half* __restrict__ qkvgOut, half* __restrict__ biasOut,
              int n, int np, size_t cs, int heads, int biasStride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, NQ = 512, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, NC_G = 64;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;   // 8 KB
   constexpr size_t ST_G   = (size_t)C * NC_G * 2; // 16 KB (3 stages = 48 KB)
@@ -2318,7 +2322,7 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
                int n, size_t r0Chunk, size_t rowsChunk, int I,
                const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
                const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80V2K supports NH=0 or NH=16");
   constexpr int C = 128, NC16 = 16, KS = 8, NT = 16;
   constexpr size_t STAGE = (size_t)6 * C * NC16 * 2; // 24 KB (2 stages = 48 KB)
@@ -2850,10 +2854,19 @@ inline bool kernPtxOk(Kern k, int minPtx) {
   return a.ptxVersion >= minPtx;
 }
 
-inline bool v2CardOk() {
+inline bool v2AmpereCardOk() {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   const int cc = ccOf();
   return cc >= 80 && cc < 89 && bf16Kernels() && !hopperKernels();
+#else
+  return false;
+#endif
+}
+
+inline bool v2CardOk() {
+#if LF_PAIRFUSE80 && !LF_REG_STAGES
+  const int cc = ccOf();
+  return v2AmpereCardOk() || (LF_PAIRFUSE80_F16_V2_SM89 && LF_PAIRFUSE80_SM89 && cc == 89 && bf16Kernels() && !hopperKernels());
 #else
   return false;
 #endif
@@ -2863,7 +2876,7 @@ inline bool v2CardOk() {
 // both pairfuse80 (16-bit & INT8) and baseline gridInK/gridOutK natively support gateBias and outBias.
 inline bool allowBiasChain() {
 #if LF_RF3_PAIRFUSE80 && LF_PAIRFUSE80 && !LF_REG_STAGES
-  return v2CardOk();
+  return v2AmpereCardOk();
 #else
   return false;
 #endif
@@ -2888,7 +2901,7 @@ inline bool kernPtxIn(Kern k, int minPtx, int maxPtx) {
 #if LF_PAIRFUSE80_F16_V2_TOUTTIN
 inline bool v2TinPtxOk() {
   static LF_TLS int ptx = 0;
-  if (!ptx && !capturingNow()) ptx = kernPtxIn(toutTin80V2K, 80, 89) ? 80 : -1;
+  if (!ptx && !capturingNow()) ptx = kernPtxIn(toutTin80V2K, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89)) ? 80 : -1;
   return ptx >= 80;
 }
 #endif
@@ -2896,7 +2909,7 @@ inline bool v2TinPtxOk() {
 #if LF_PAIRFUSE80_F16_V2_TOUTGIN
 inline bool v2GinPtxOk() {
   static LF_TLS int ptx = 0;
-  if (!ptx && !capturingNow()) ptx = kernPtxIn(toutGin80V2K, 80, 89) ? 80 : -1;
+  if (!ptx && !capturingNow()) ptx = kernPtxIn(toutGin80V2K, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89)) ? 80 : -1;
   return ptx >= 80;
 }
 #endif
@@ -2913,7 +2926,7 @@ inline bool v2GoutGinPtxOk() {
 inline bool v2TransPtxOk() {
   static LF_TLS int ptx = 0;
   if (!ptx && !capturingNow())
-    ptx = (kernPtxIn(goutTrans80V2K<0>, 80, 89) && kernPtxIn(goutTrans80V2K<16>, 80, 89)) ? 80 : -1;
+    ptx = (kernPtxIn(goutTrans80V2K<0>, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89)) && kernPtxIn(goutTrans80V2K<16>, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89))) ? 80 : -1;
   return ptx >= 80;
 }
 #endif
@@ -2930,7 +2943,7 @@ inline void warm() {
   (void)v2GinPtxOk();
 #endif
 #if LF_PAIRFUSE80_F16_V2_GOUTGIN
-  (void)v2GoutGinPtxOk();
+  if (v2AmpereCardOk()) (void)v2GoutGinPtxOk();
 #endif
 #if LF_PAIRFUSE80_F16_V2_GOUTTRANS
   (void)v2TransPtxOk();
@@ -3067,7 +3080,7 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
     return true;
   }
 #if LF_PAIRFUSE80_F16_V2_GOUTGIN
-  if (v2CardOk() && fitsSmem(SMEM_GOUT_GIN_V2) && v2GoutGinPtxOk()) {
+  if (v2AmpereCardOk() && fitsSmem(SMEM_GOUT_GIN_V2) && v2GoutGinPtxOk()) {
     const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
     if (m128WavesOk((size_t)gx * gy)) {
       const dim3 grid(gx, gy, 1u);
