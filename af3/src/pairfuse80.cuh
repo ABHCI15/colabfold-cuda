@@ -1397,6 +1397,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 // and 0-Zmid 48 KB NC=32 SwiGLU + bit-exact NH=16 #549 TRANS_HEADS epilogue.
 // -----------------------------------------------------------------------------
 #if LF_PAIRFUSE80_F16_V2_TOUTTIN
+#if LF_TRICONTRACT_H16_SM86
+template <bool OSC = false>
+#endif
 __global__ void __launch_bounds__(256, 2)
 toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
@@ -1405,7 +1408,11 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
              const half* __restrict__ WtIn,
              __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
-             int n, int np, size_t cs, int abLim) {
+             int n, int np, size_t cs, int abLim
+#if LF_TRICONTRACT_H16_SM86
+             , const float* __restrict__ oscSc = nullptr
+#endif
+             ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;    // 8 KB
@@ -1666,10 +1673,23 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           const int ch = sub * 8 + nt * 4 + tig;
-          Ta[ch * LDT + lr0] = __float2bfloat16(p[nt][0] * sigmH(q[nt][0]) * m0);
-          Tb[ch * LDT + lr0] = __float2bfloat16(p[nt][1] * sigmH(q[nt][1]) * m0);
-          Ta[ch * LDT + lr1] = __float2bfloat16(p[nt][2] * sigmH(q[nt][2]) * m1);
-          Tb[ch * LDT + lr1] = __float2bfloat16(p[nt][3] * sigmH(q[nt][3]) * m1);
+#if LF_TRICONTRACT_H16_SM86
+          if constexpr (OSC) {
+            const int chGlob = it * 16 + ch;
+            const float sa = __ldg(oscSc + chGlob), sb = __ldg(oscSc + C + chGlob);
+            reinterpret_cast<half*>(Ta)[ch * LDT + lr0] = __float2half(p[nt][0] * sigmH(q[nt][0]) * m0 * sa);
+            reinterpret_cast<half*>(Tb)[ch * LDT + lr0] = __float2half(p[nt][1] * sigmH(q[nt][1]) * m0 * sb);
+            reinterpret_cast<half*>(Ta)[ch * LDT + lr1] = __float2half(p[nt][2] * sigmH(q[nt][2]) * m1 * sa);
+            reinterpret_cast<half*>(Tb)[ch * LDT + lr1] = __float2half(p[nt][3] * sigmH(q[nt][3]) * m1 * sb);
+          } else {
+#endif
+            Ta[ch * LDT + lr0] = __float2bfloat16(p[nt][0] * sigmH(q[nt][0]) * m0);
+            Tb[ch * LDT + lr0] = __float2bfloat16(p[nt][1] * sigmH(q[nt][1]) * m0);
+            Ta[ch * LDT + lr1] = __float2bfloat16(p[nt][2] * sigmH(q[nt][2]) * m1);
+            Tb[ch * LDT + lr1] = __float2bfloat16(p[nt][3] * sigmH(q[nt][3]) * m1);
+#if LF_TRICONTRACT_H16_SM86
+          }
+#endif
         }
       }
       __syncthreads();
@@ -2782,6 +2802,10 @@ struct FuseTinState {
   half* t2 = nullptr;
   int n = 0, np = 0, abLim = 16;
   size_t cs = 0;
+#if LF_TRICONTRACT_H16_SM86
+  const float* inOscSc = nullptr;
+  bool oscDone = false;
+#endif
 };
 struct FuseGinState {
   bool want = false, done = false;
@@ -2901,7 +2925,14 @@ inline bool kernPtxIn(Kern k, int minPtx, int maxPtx) {
 #if LF_PAIRFUSE80_F16_V2_TOUTTIN
 inline bool v2TinPtxOk() {
   static LF_TLS int ptx = 0;
+#if LF_TRICONTRACT_H16_SM86
+  if (!ptx && !capturingNow()) {
+    const int hi = LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89;
+    ptx = (kernPtxIn(toutTin80V2K<false>, 80, hi) && kernPtxIn(toutTin80V2K<true>, 80, hi)) ? 80 : -1;
+  }
+#else
   if (!ptx && !capturingNow()) ptx = kernPtxIn(toutTin80V2K, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89)) ? 80 : -1;
+#endif
   return ptx >= 80;
 }
 #endif
@@ -2956,6 +2987,31 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int Kout) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_TIN) || FUSE_TIN.n != n) return false;
+#if LF_TRICONTRACT_H16_SM86
+  if (FUSE_TIN.inOscSc) {
+#if LF_PAIRFUSE80_F16_V2_TOUTTIN
+    if (v2CardOk() && fitsSmem(SMEM_TOUT_TIN_V2) && v2TinPtxOk()) {
+      const size_t ctas128 = (cs + 127) / 128;
+      if (m128WavesOk(ctas128)) {
+        if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
+        const half* woutt = triangleOutTiles(Wout, 128, 32);
+        toutTin80V2K<true><<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
+            prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
+            FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim, FUSE_TIN.inOscSc);
+        FUSE_TIN.done = true;
+        FUSE_TIN.oscDone = true;
+        FUSE_TIN.a = aIn;
+        FUSE_TIN.b = bIn;
+        FUSE_TIN.t2 = t2;
+        FUSE_TIN.np = np;
+        FUSE_TIN.cs = cs;
+        return true;
+      }
+    }
+#endif
+    return false;
+  }
+#endif
   if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
                                    FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn,
                                    aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
@@ -2973,9 +3029,15 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     if (m128WavesOk(ctas128)) {
       if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
       const half* woutt = triangleOutTiles(Wout, 128, 32);
+#if LF_TRICONTRACT_H16_SM86
+      toutTin80V2K<false><<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
+          prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
+          FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim, nullptr);
+#else
       toutTin80V2K<<<(unsigned)ctas128, 256, SMEM_TOUT_TIN_V2, STREAM>>>(
           prod, cnScale, cnOffset, woutt, t2, pair, FUSE_TIN.mask,
           FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, aIn, bIn, n, np, cs, FUSE_TIN.abLim);
+#endif
       FUSE_TIN.done = true;
       FUSE_TIN.a = aIn;
       FUSE_TIN.b = bIn;

@@ -1077,6 +1077,75 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_TRICONTRACT_H16_SM12
 #include "th16h.cuh"        // (sm_120 --approx: the bf16 contraction on TMA + f16 MMAs, the scale hoisted into triIn256K)
 #endif
+#if LF_TRICONTRACT_H16_SM86
+#include "th16_sm86.h"      // (sm_86/sm_89 --approx: CuBeans-evolved 4-CTA/SM HMMA.16816.F16 contraction + fused toutTin OSC)
+namespace th16_sm86_host {
+inline unsigned* acquire() {
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
+  static LF_TLS unsigned* ovf = nullptr;
+  if (!ovf) {
+    if (capturingNow()) return nullptr;
+    ovf = fl90::pvOvfDev();
+  }
+  return ovf;
+}
+inline const float* scales(const float* lnS, const float* lnO, const half* Wp, int C) {
+  static LF_TLS std::map<const half*, float*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& [k, v] : cache) CK(cudaFreeAsync(v, STREAM)); cache.clear(); });
+    hooked = true;
+  }
+  auto it = cache.find(Wp);
+  if (it != cache.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  float* sc = poolAllocT<float>((size_t)5 * C);
+  int* sh = reinterpret_cast<int*>(sc + 3 * C);
+  th16_sm86::launchScales(lnS, lnO, Wp, C, sc, sh, STREAM);
+  CK(cudaGetLastError());
+  return cache[Wp] = sc;
+}
+inline bool ensureTriInAttr(bool pair16) {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  constexpr size_t smIn = wideTriInSmemW(128, TRIIN_TWO_TILES);
+  if (pair16) {
+    static LF_TLS int attrDev16 = -1;
+    if (attrDev16 == dev) return true;
+    if (capturingNow()) return false;
+    smemAttr((triIn256K<128, 4, half, 1, false, P16, 2, 4, half, true>), (int)smIn);
+    attrDev16 = dev;
+    return true;
+  } else {
+    static LF_TLS int attrDev32 = -1;
+    if (attrDev32 == dev) return true;
+    if (capturingNow()) return false;
+    smemAttr((triIn256K<128, 4, half, 1, false, float, 2, 4, half, true>), (int)smIn);
+    attrDev32 = dev;
+    return true;
+  }
+}
+inline const float* plan(int np, size_t cs, int C, const float* lnS, const float* lnO, const half* Wp,
+                         const void* a, const void* b, const void* p, unsigned** ovf) {
+  const int cc = ccOf();
+  if (!lfmath::allowApprox() || !haccAllowed() || (cc != 86 && cc != 87 && cc != 89)) return nullptr;
+  if (np < 256 || np > th16_sm86::MAX_NP || (np & 7) || cs != (size_t)np * np || C < 1 || C > 65535) return nullptr;
+  if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return nullptr;
+  if (!th16_sm86::ready(cc, capturingNow())) return nullptr;
+  if (!ensureTriInAttr(PAIR16)) return nullptr;
+  unsigned* o = acquire();
+  if (!o) return nullptr;
+  const float* sc = scales(lnS, lnO, Wp, C);
+  if (!sc) return nullptr;
+  fl90::PV_HACC_USED = true;
+  *ovf = o;
+  return sc;
+}
+}  // namespace th16_sm86_host
+#endif
 #include "triingemm.cuh"
 #include "widei8_80.cuh"
 namespace widegemm80 {
@@ -2589,10 +2658,65 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
+#if LF_TRICONTRACT_H16_SM86 && defined(LF_AF3_MAIN_TU)
+          // (sm_86/sm_89 --approx: CuBeans-evolved 4-CTA/SM HMMA.16816.F16 contraction keeping toutTin80V2K + toutGin80V2K fused)
+          if constexpr (CC == 128) {
+            unsigned* h16ovf = nullptr;
+            const float* h16sc = (C == 128 && HW == C && wideTriInWarps(C) == TRIIN_TWO_TILES)
+              ? th16_sm86_host::plan(np, cs, C, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                     Wh(pre + ".projection"), ab, bb, pb, &h16ovf)
+              : nullptr;
+            if (h16sc) {
+              half* ah = reinterpret_cast<half*>(ab);
+              half* bh = reinterpret_cast<half*>(bb);
+              const bool skipTinOsc = !outgoing && pairfuse80::FUSE_TIN.done && pairfuse80::FUSE_TIN.oscDone &&
+                                      pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
+                                      pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
+                                      pairfuse80::FUSE_TIN.cs == cs;
+              if (skipTinOsc) {
+                pairfuse80::FUSE_TIN = {};
+              } else {
+                const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+                constexpr size_t smIn = wideTriInSmemW(128, TRIIN_TWO_TILES);
+                const unsigned nbIn = (unsigned)((cs + triInRowsOf(TRIIN_TWO_TILES) - 1) / triInRowsOf(TRIIN_TWO_TILES));
+                const unsigned ntIn = (unsigned)(32 * triInWarpsOf(TRIIN_TWO_TILES));
+                if (PAIR16) {
+                  triIn256K<128, 4, half, 1, false, P16, 2, 4, half, true><<<nbIn, ntIn, smIn, STREAM>>>(
+                      pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ah, bh, t2,
+                      n, np, cs, h16sc, RectMap{});
+                } else {
+                  triIn256K<128, 4, half, 1, false, float, 2, 4, half, true><<<nbIn, ntIn, smIn, STREAM>>>(
+                      pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ah, bh, t2,
+                      n, np, cs, h16sc, RectMap{});
+                }
+              }
+              th16_sm86::launchRun(outgoing, np, cs, K, alpha, ah, bh, pb, h16sc + 2 * C, h16ovf, STREAM);
+              CK(cudaGetLastError());
+              bool outFused80 = false;
+              if (into(pair) == pair) {
+                if (outgoing) {
+                  outFused80 = pairfuse80::runToutTin(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                      Wh(pre + ".outputProjection"), t2, pair, ab, bb, n, np, cs, K);
+                } else {
+                  outFused80 = pairfuse80::runToutGin(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                      Wh(pre + ".outputProjection"), t2, pair, n, np, cs, K);
+                }
+              }
+              if (!outFused80) {
+                triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
+              }
+              return;
+            }
+          }
+#endif
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
           const bool skipTin80 = !outgoing && CC == 128 && pairfuse80::FUSE_TIN.done &&
+#if LF_TRICONTRACT_H16_SM86
+                                 !pairfuse80::FUSE_TIN.oscDone &&
+#endif
                                  pairfuse80::FUSE_TIN.a == ab && pairfuse80::FUSE_TIN.b == bb &&
                                  pairfuse80::FUSE_TIN.t2 == t2 && pairfuse80::FUSE_TIN.np == np &&
                                  pairfuse80::FUSE_TIN.cs == cs;
@@ -5819,6 +5943,17 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         pairfuse80::FUSE_TIN = { true, false, MASK_ALL_ONES ? nullptr : mask,
                                  W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"), wtIn,
                                  nullptr, nullptr, nullptr, n, 0, live::planes(inPre, C) / 8, 0 };
+#if LF_TRICONTRACT_H16_SM86 && defined(LF_AF3_MAIN_TU)
+        const int cc86 = ccOf();
+        if ((cc86 == 86 || cc86 == 87 || cc86 == 89) &&
+            np8Tri >= 256 && np8Tri <= th16_sm86::MAX_NP && (np8Tri & 7) == 0 &&
+            lfmath::allowApprox() && haccAllowed() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            th16_sm86::ready(cc86, capturingNow()) && th16_sm86_host::ensureTriInAttr(PAIR16) && th16_sm86_host::acquire() != nullptr) {
+          pairfuse80::FUSE_TIN.inOscSc = th16_sm86_host::scales(
+              W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"), Wh(inPre + ".projection"), C);
+        }
+#endif
       }
     }
     if (LF_TOUT_TIN_G8 && f8a::toutTinG8SizeOk(n) && f8a::toutTinG8Ready() &&
