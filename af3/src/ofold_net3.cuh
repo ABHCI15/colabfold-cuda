@@ -695,24 +695,25 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
           const bool cOk = (C == 128 || C == 256 || C == 384 || C == 512 || C == 768);
           const bool useAtomI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
                                   biasH != nullptr && ofoldFlash80::readyV2() && lin80::ready80() && cOk &&
+                                  R >= 16u && KW >= 16u &&
                                   lin80::i8Eligible(R, C, 2 * innerA) && lin80::i8Eligible(KW, C, 2 * innerA) &&
                                   ofoldFlash80::canLaunch16(NS * c.NW, WQ, WK, H, innerA / H,
                                                             2 * innerA, 2 * innerA, 2 * innerA, 2 * innerA, innerA));
           if (useAtomI8) {
             const size_t padR = (R + 15u) & ~size_t(15u);
             const size_t padKW = (KW + 15u) & ~size_t(15u);
-            int8_t* nqI8 = tmp<int8_t>(padR * (size_t)C);
-            float* nqSc = tmpf(padR);
-            int8_t* kbI8 = tmp<int8_t>(padR * (size_t)C);
-            float* kbSc = tmpf(padR);
-            int8_t* kwI8 = tmp<int8_t>(padKW * (size_t)C);
-            float* kwSc = tmpf(padKW);
+            // This branch returns before nq, kbH or kwH are used. For m >= 16 and C >= 128,
+            // (m + 15) * (C + sizeof(float)) <= 2 * m * C. Each half-sized buffer
+            // holds padded bytes followed by aligned scales. nq has a second half for updH.
+            int8_t* nqI8 = reinterpret_cast<int8_t*>(nq);
+            float* nqSc = reinterpret_cast<float*>(nqI8 + padR * (size_t)C);
+            int8_t* kbI8 = reinterpret_cast<int8_t*>(kbH);
+            float* kbSc = reinterpret_cast<float*>(kbI8 + padR * (size_t)C);
+            int8_t* kwI8 = reinterpret_cast<int8_t*>(kwH);
+            float* kwSc = reinterpret_cast<float*>(kwI8 + padKW * (size_t)C);
 #if LF_OFOLD_PAIRFUSE80_V3
             const bool useHalfUpd = (R >= 324u && (C == 256 || C == 512 || C == 768) && ((nb * C) & 7) == 0 && ((nb * 2 * C) & 7) == 0);
-            half* updH = useHalfUpd ? tmp<half>(R * (size_t)C) : nullptr;
-#else
-            constexpr bool useHalfUpd = false;
-            half* updH = nullptr;
+            half* updH = useHalfUpd ? reinterpret_cast<half*>(nq) + R * (size_t)C : nullptr;
 #endif
             pairfuse80_diff::launchLnAdaChainedDualToI8(
                 nqI8, nqSc, kbI8, kbSc, h,
@@ -767,8 +768,6 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
                                                       tp("conditioning_gate_projection/bias"), R, C, c.AP, nb * C);
               }
             }
-            if (updH) fr(updH);
-            fr(nqI8); fr(nqSc); fr(kbI8); fr(kbSc); fr(kwI8); fr(kwSc);
             fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH);
             fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd);
             return;
@@ -1014,19 +1013,18 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
           const bool ctOk = (d.Ct == 128 || d.Ct == 256 || d.Ct == 384 || d.Ct == 512 || d.Ct == 768);
           const bool useTokI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
                                  d.tokBiasStride != 0 && d.tokBiasH != nullptr && ofoldFlash80::readyV2() && lin80::ready80() && ctOk &&
-                                 lin80::i8Eligible(R, d.Ct, 4 * innerT) &&
+                                 R >= 16u && lin80::i8Eligible(R, d.Ct, 4 * innerT) &&
                                  ofoldFlash80::canLaunch16(NS, c.T, c.T, d.Htok, innerT / d.Htok,
                                                            4 * innerT, 4 * innerT, 4 * innerT, 4 * innerT, innerT));
           if (useTokI8) {
             const size_t padR = (R + 15u) & ~size_t(15u);
-            int8_t* nrmI8 = tmp<int8_t>(padR * (size_t)d.Ct);
-            float* nrmSc = tmpf(padR);
+            // As in the atom path, the first half of nrmF holds padded bytes and
+            // scales. The optional update lives in the second half until the MoE.
+            int8_t* nrmI8 = reinterpret_cast<int8_t*>(nrmF);
+            float* nrmSc = reinterpret_cast<float*>(nrmI8 + padR * (size_t)d.Ct);
 #if LF_OFOLD_PAIRFUSE80_V3
             const bool useHalfUpd = (R >= 324u && (d.Ct == 256 || d.Ct == 512 || d.Ct == 768) && ((d.nTok * d.Ct) & 7) == 0 && ((d.nTok * 2 * d.Ct) & 7) == 0);
-            half* updH = useHalfUpd ? tmp<half>(R * (size_t)d.Ct) : nullptr;
-#else
-            constexpr bool useHalfUpd = false;
-            half* updH = nullptr;
+            half* updH = useHalfUpd ? reinterpret_cast<half*>(nrmF) + R * (size_t)d.Ct : nullptr;
 #endif
             pairfuse80_diff::launchLnAdaFinishToI8(
                 nrmI8, nrmSc, h, adaAllAH, bp0("conditioned_norm/conditioning_scale_bias"),
@@ -1074,8 +1072,6 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
                                                       tp("conditioning_gate_projection/bias"), R, d.Ct, c.T, d.nTok * d.Ct);
               }
             }
-            if (updH) fr(updH);
-            fr(nrmI8); fr(nrmSc);
             fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
             fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd);
             (void)te;
