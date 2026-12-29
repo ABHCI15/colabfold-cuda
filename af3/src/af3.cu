@@ -938,7 +938,7 @@ static int foldMain(int argc, char** argv) {
 #define LF_SPARSE_GRID80_WIDE_PROTENIX2 1      // (FoldBench, six fresh seeds: mean DockQ x100 -0.40 [-1.08, +0.30], ligand success +0.5 [-1.6, +3.2])
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_OPENDDE
-#define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (the same: too few seeds)
+#define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (six fresh seeds: -0.51 [-4.49, +1.98], a miss)
 #endif
     // Keep the fixed-K model choices above, including the eight-seed RF3 result.
     const bool wideFixedModel =
