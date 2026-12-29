@@ -1286,14 +1286,40 @@ af2GoutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout
 #endif
 }
 
+// Only consume a matching, recoverable error from a clean optional probe.
+static bool probeOk(cudaError_t err) {
+  if (err == cudaSuccess) return true;
+  if ((err == cudaErrorInvalidDeviceFunction || err == cudaErrorNoKernelImageForDevice ||
+       err == cudaErrorInvalidValue || err == cudaErrorNotSupported) && cudaPeekAtLastError() == err)
+    (void)cudaGetLastError();
+  return false;
+}
+
 bool ready() {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, af2ToutTin80K) != cudaSuccess) {
-    cudaGetLastError();
-    return false;
-  }
+  if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaFuncGetAttributes(&a, af2ToutTin80K))) return false;
   return a.ptxVersion >= 80 && a.ptxVersion != 90 && a.ptxVersion != 100;
 }
+
+#if LF_AF2_PAIRFUSE80_EXT
+template<class Kernel>
+static bool nativeBridge(Kernel kernel, int cc, size_t bytes) {
+  cudaFuncAttributes a{};
+  if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaFuncGetAttributes(&a, kernel))) return false;
+  if (a.binaryVersion != cc || a.ptxVersion != cc || a.numRegs <= 4 || a.maxThreadsPerBlock < 128) return false;
+  // Normally 32 KiB fits without opt-in. Configure only on a cold, uncaptured probe.
+  return a.maxDynamicSharedSizeBytes >= (int)bytes ||
+         probeOk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
+}
+
+int readyExtensions(int cc, int requested) {
+  int mask = 0;
+  if ((requested & 1) && nativeBridge(af2ToutGin80K, cc, SMEM_TOUT_GIN)) mask |= 1;
+  if ((requested & 2) && nativeBridge(af2GoutGin80K, cc, SMEM_GOUT_GIN)) mask |= 2;
+  if ((requested & 4) && nativeBridge(af2GoutTrans80K, cc, SMEM_GOUT_TRANS)) mask |= 4;
+  return mask;
+}
+#endif
 
 void launchToutTin(const B16* prod, const float* cnScale, const float* cnOffset,
                    const half* Woutt, const float* obOut, half* t2, float* pair,

@@ -2,6 +2,9 @@
 // pairformer fusion in cf-af2 (included by af2/src/evoformer.cuh).
 #pragma once
 #include "af2_pairfuse80.h"
+#if LF_AF2_PAIRFUSE80_EXT
+#include <map>
+#endif
 
 namespace af2pf80 {
 
@@ -60,43 +63,78 @@ inline LF_TLS FuseGinState FUSE_GIN;
 inline LF_TLS FuseGoutGinState FUSE_GOUT_GIN;
 inline LF_TLS FuseTransState FUSE_TRANS;
 
-inline bool ensureReady() {
-#if LF_AF2_PAIRFUSE80
-  static LF_TLS int st = -1;
-  if (st < 0) {
-    if (capturingNow()) return false;
-    st = ready() ? 1 : 0;
-  }
-  return st == 1;
-#else
-  return false;
-#endif
-}
-
 #ifndef LF_AF2_PAIRFUSE80_SM89_GIN
 #define LF_AF2_PAIRFUSE80_SM89_GIN 0
 #endif
-
-inline bool on() {
-#if LF_AF2_PAIRFUSE80 && !LF_REG_STAGES
-  const int cc = ccOf();
-  return !LF_PAIR_FP16 && !hopperKernels() && bf16Kernels() &&
-         (cc == 80 || cc == 86 || cc == 87 || cc == 89 || cc == 120 || cc == 121) &&
-         ensureReady();
-#else
-  return false;
-#endif
-}
 
 inline bool isAmpere() {
   const int cc = ccOf();
   return cc == 80 || cc == 86 || cc == 87;
 }
 
+inline bool ensureReady(int bridge = 0) {
+#if LF_AF2_PAIRFUSE80
+#if LF_AF2_PAIRFUSE80_EXT
+  // ccOf() and the surrounding dispatchers assume one architecture per process.
+  // Never reuse another device's positive probe, even for the same cc.
+  struct State { int base = -1, extra = 0; };
+  static LF_TLS std::map<int, State> devices;
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  State& state = devices[dev];
+  int& st = state.base;
+#else
+  static LF_TLS int st = -1;
+#endif
+  if (st < 0) {
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(STREAM, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+      return false;
+#if LF_AF2_PAIRFUSE80_EXT
+    int major, minor;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+    const int cc = major * 10 + minor;
+    if (cc != ccOf()) return false;
+#endif
+    st = ready() ? 1 : 0;
+#if LF_AF2_PAIRFUSE80_EXT
+    const int requested = cc == 89 ? (LF_AF2_PAIRFUSE80_EXT) & 7 :
+                          (cc == 120 || cc == 121) ? (LF_AF2_PAIRFUSE80_EXT) >> 3 : 0;
+    if (st && requested && proc().noFp8 && !proc().f32)
+      state.extra = readyExtensions(cc, requested);
+#endif
+  }
+  if (st != 1) return false;
+  if (!bridge || isAmpere() || (bridge == 1 && LF_AF2_PAIRFUSE80_SM89_GIN && ccOf() == 89)) return true;
+#if LF_AF2_PAIRFUSE80_EXT
+  // Keep the retry and held-precision passes on their original path.
+  return (state.extra & bridge) && FAST && proc().noFp8 && !proc().f32 && !fp8Tensor() && !fp8Attn() &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+inline bool on(int bridge = 0) {
+#if LF_AF2_PAIRFUSE80 && !LF_REG_STAGES
+  const int cc = ccOf();
+  return !LF_PAIR_FP16 && !hopperKernels() && bf16Kernels() &&
+         (cc == 80 || cc == 86 || cc == 87 || cc == 89 || cc == 120 || cc == 121) &&
+         ensureReady(bridge);
+#else
+  return false;
+#endif
+}
+
 inline bool onToutTin()   { return on(); }
-inline bool onToutGin()   { return on() && (isAmpere() || (LF_AF2_PAIRFUSE80_SM89_GIN && ccOf() == 89)); }
-inline bool onGoutGin()   { return on() && isAmpere(); }
-inline bool onGoutTrans() { return on() && isAmpere(); }
+inline bool onToutGin()   { return on(1); }
+inline bool onGoutGin()   { return on(2); }
+inline bool onGoutTrans() { return on(4); }
 
 inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                        const half* Wout, const float* obOut, half* t2, float* pair,
@@ -125,7 +163,11 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
                        const half* Wout, const float* obOut, const half* t2In, float* pair,
                        int n, int np, size_t cs) {
 #if LF_AF2_PAIRFUSE80 && !LF_REG_STAGES
-  if (!FUSE_GIN.want || !PAIR16 || !on() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
+  if (!FUSE_GIN.want || !PAIR16 || !onToutGin() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
+#if LF_AF2_PAIRFUSE80_EXT
+  // If startup could not probe, later success cannot retroactively protect live scratch.
+  if (!nested("ftri.", "fatt.") || !nested("ftri.", "fbias.")) return false;
+#endif
   const half* woutt = triangleOutTiles(Wout, 128, 32);
   // Allocate after triContractBf16 finishes (ftriab.abf/bbf are dead, ftri.pbf/t2 nested-protected)
   // so fatt.qkvg reuses the dead ftriab.abf shared slot with ~0 MiB extra peak VRAM.
@@ -148,7 +190,7 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
 inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow, float* pair,
                        half* qkvgCol, half* biasCol, int n, int heads, int stride) {
 #if LF_AF2_PAIRFUSE80 && !LF_REG_STAGES
-  if (!FUSE_GOUT_GIN.want || !PAIR16 || !on() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
+  if (!FUSE_GOUT_GIN.want || !PAIR16 || !onGoutGin() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
   launchGoutGin(gatheredRow, WoutRow, obRow, pair,
                 FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
                 FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,
@@ -170,7 +212,7 @@ template <class MakeW1t>
 inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
                          MakeW1t&& makeW1t, int n, size_t r0Chunk, size_t rowsChunk) {
 #if LF_AF2_PAIRFUSE80 && !LF_REG_STAGES
-  if (!FUSE_TRANS.want || !PAIR16 || !on() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
+  if (!FUSE_TRANS.want || !PAIR16 || !onGoutTrans() || !fitsSmem(SMEM_GOUT_TRANS)) return false;
   const half* W1t = makeW1t();
   launchGoutTrans(gathered, Wout, ob, pair,
                   FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
