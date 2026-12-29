@@ -652,7 +652,9 @@ struct RBLay {
   static constexpr int O_BIASR = O_YS + (ZERO_Y ? 0 : R * BQ * D * (HALF_Y ? (YB / 2) : YB));
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
-  static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
+  static constexpr bool LB_SMEM = LONG_BIAS && (BT != 13);
+  static constexpr int O_LB = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
+  static constexpr int BYTES = O_LB + (LB_SMEM ? 16 : 0);
   // H100A 7e005126: streamed E4M3 grids use a full 128-thread producer warpgroup and overlap PV across 16-key groups.
   static constexpr bool STREAM_E8 = K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5;
   // H100A 31bcd0bd / OPUS f2c31a65 / fdfea515: stream rows with 1 Q box + 1 K/V 4D box + 128-thr producer WG (1Q or 2Q, NST=3 or 4).
@@ -712,10 +714,22 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   const bool paired = MIXED && (int)blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
   const int biasPlaneBytes = compactBias ? L::BIAS_PLANE : (tiles * BIAS_B);
+  int* sLB = reinterpret_cast<int*>(smem + L::O_LB);
   if (tid == 0) {
     for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     if constexpr (RB) { barInit(bBar, 1); if constexpr (reloadBias) barInit(bEmpty, 4 * R); }
+    if constexpr (L::LB_SMEM) {
+      const int lbPairs = p.heads * QT, lbSets = (int)gridDim.x / lbPairs;
+      const int lbMain = lbSets * lbPairs, lbSpare = (int)gridDim.x - lbMain;
+      const int lbChunk = min(RG / lbSets, (RG * lbPairs + 2 * lbSpare + (int)gridDim.x - 1) / (int)gridDim.x);
+      const int lbLeft = RG - lbChunk * lbSets;
+      const int lbJ = (int)blockIdx.x - lbMain;
+      sLB[0] = lbChunk;
+      sLB[1] = lbLeft;
+      sLB[2] = lbSpare ? lbJ * lbLeft * lbPairs / lbSpare : 0;
+      sLB[3] = lbSpare ? (lbJ + 1) * lbLeft * lbPairs / lbSpare : 0;
+    }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if constexpr (CL2) barExpect(bBar, queryTiles * biasPlaneBytes);
   }
@@ -807,11 +821,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   // Spread complete (query tile, head) sets across the card (H100A 04f2748).
   const int pairs = p.heads * QT, sets = LONG_BIAS ? (int)gridDim.x / pairs : 0;
   const int mainBlocks = sets * pairs, spare = (int)gridDim.x - mainBlocks;
-  const int chunk = LONG_BIAS ? min(RG / sets, (RG * pairs + 2 * spare + (int)gridDim.x - 1) / (int)gridDim.x) : 0;
-  const int left = RG - chunk * sets;
-  const int j = (int)blockIdx.x - mainBlocks;
-  const int lo = LONG_BIAS && spare ? j * left * pairs / spare : 0;
-  const int hi = LONG_BIAS && spare ? (j + 1) * left * pairs / spare : 0;
+  const int chunk = (LONG_BIAS && !L::LB_SMEM) ? min(RG / sets, (RG * pairs + 2 * spare + (int)gridDim.x - 1) / (int)gridDim.x) : 0;
+  const int left = (LONG_BIAS && !L::LB_SMEM) ? (RG - chunk * sets) : 0;
+  const int j = LONG_BIAS ? ((int)blockIdx.x - mainBlocks) : 0;
+  const int lo = (LONG_BIAS && !L::LB_SMEM && spare) ? j * left * pairs / spare : 0;
+  const int hi = (LONG_BIAS && !L::LB_SMEM && spare) ? (j + 1) * left * pairs / spare : 0;
   // Pair adjacent query tiles over two rows, then use four rows for the odd tile (H100A 0a86c84 / 782c29d / e7792a9).
   // For D=64 streaming MIXED (!RB), p.items carries the paired/singleton CTA boundary for any grid and any length.
   static_assert(!MIXED || (RB ? (R == 4 && D == 32 && !QQ && !SPLIT_TAIL &&
@@ -894,15 +908,17 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       row0 = rowCount * ((int)kk * (int)mBlk + mPart0);
       return row0 < p.rows;
     } else if constexpr (LONG_BIAS) {
+      const int lbChunk = L::LB_SMEM ? sLB[0] : chunk;
+      const int lbLeft  = L::LB_SMEM ? sLB[1] : left;
       if (j < 0) {
-        if ((int)kk >= chunk) return false;
+        if ((int)kk >= lbChunk) return false;
         cmb = (int)blockIdx.x % pairs;
-        row0 = ((int)blockIdx.x / pairs * chunk + (int)kk) * RR;
+        row0 = ((int)blockIdx.x / pairs * lbChunk + (int)kk) * RR;
       } else {
-        const int it = lo + (int)kk;
-        if (it >= hi) return false;
-        cmb = it / left;
-        row0 = (sets * chunk + it - cmb * left) * RR;
+        const int it = (L::LB_SMEM ? sLB[2] : lo) + (int)kk;
+        if (it >= (L::LB_SMEM ? sLB[3] : hi)) return false;
+        cmb = it / lbLeft;
+        row0 = (sets * lbChunk + it - cmb * lbLeft) * RR;
       }
       qt = cmb / p.heads; h = cmb % p.heads;
       return true;
