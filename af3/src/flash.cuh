@@ -4453,7 +4453,7 @@ inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* 
 #endif
                             , int spRowBase) {
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
-  if (ccOf() == 100 && spRowBase >= 0 && (spRowBase & 3) == 0 &&
+  if (ccOf() == 100 && spRowBase >= 0 && (spRowBase % 12) == 0 &&
       !qBias && heads == seer::SELECTOR_HEADS &&
       n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 &&
       rows > 0 && (size_t)spRowBase + rows <= (size_t)n && stride >= n && (stride & 7) == 0) {
