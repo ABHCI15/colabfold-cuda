@@ -2201,7 +2201,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t vBase0 = __shfl_sync(~0u, smBase + kvOff + K_BLK, 0);
       constexpr uint32_t V8_RSTEP = (V8T == 2) ? 512u : (uint32_t)V_ROW;
       if constexpr (GSTAGE) {   // the item's whole gate tile, hidden under the K loop
-        const int gRow = (int)(outRowQPack >> 16), gQ = (int)(outRowQPack & 0xffffu);
+        // outRowQPack is 0 when LF_FL8_4X4_OPT is off: take the same fallback writeOut takes (KITE)
+        const int gRow = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
+        const int gQ = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
         const size_t W8g = (size_t)p.heads * 32;
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
