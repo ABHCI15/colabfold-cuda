@@ -9,9 +9,6 @@
 #include "pair16.h"
 #include "tu_common.cuh"
 
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
-  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
-
 namespace mx8g12 {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
 #define MX8G12_DEV 1
@@ -2211,7 +2208,6 @@ void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsign
   const int total = nT * 128 * nk64;
   if (total <= 0) return;
   packRowMajorMx8K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W, w8, sfW, K, N, ovf);
-  CK(cudaGetLastError());
 }
 
 template <int C>
@@ -2328,11 +2324,15 @@ static bool rangesOverlap(const void* a, size_t aBytes, const void* b, size_t bB
   return a1 < a0 || b1 < b0 || (a0 < b1 && b0 < a1);
 }
 
-static bool check1PLaunch() {
-  const cudaError_t e = cudaGetLastError();
+static bool check1PLaunch(cudaStream_t stream) {
+  const cudaError_t e = cudaPeekAtLastError();
   if (e == cudaSuccess) return true;
-  if (e == cudaErrorLaunchOutOfResources || e == cudaErrorInvalidConfiguration) return false;
-  CK(e);
+  if (e == cudaErrorLaunchOutOfResources || e == cudaErrorInvalidConfiguration) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+    }
+  }
   return false;
 }
 #endif
@@ -2358,7 +2358,6 @@ bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* ln
   if (rangesOverlap(pairP16, pairElems * (size_t)C * sizeof(P16), qkvgOut, prs * (size_t)N * sizeof(half))) return false;
   const P16* pair = reinterpret_cast<const P16*>(pairP16);
   const unsigned grid = (unsigned)gridSz;
-  CK(cudaGetLastError());
   if (C == 320) {
     if (tr)
       mx8GridIn1PWideK<320, true, 0><<<grid, 192, SMEM_1P320, stream>>>(
@@ -2374,7 +2373,7 @@ bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* ln
       mx8GridIn1PWideK<384, false, 0><<<grid, 192, SMEM_1P384, stream>>>(
           *tmW64, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf);
   }
-  return check1PLaunch();
+  return check1PLaunch(stream);
 }
 #endif
 
@@ -2413,11 +2412,10 @@ bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnS
       mx8GridIn1PBigK<CC, false, 0><<<grid, NTH, sm, stream>>>(
           *tmW, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf);
   };
-  CK(cudaGetLastError());
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return check1PLaunch();
+  return check1PLaunch(stream);
 }
 #endif
 
@@ -2469,7 +2467,6 @@ void packBiasWeights(const half* Wb, half* wbT, int C, int heads, int hPad, unsi
   const int total = hPad * C;
   if (total <= 0) return;
   packBiasWeightsK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(Wb, wbT, C, heads, hPad, ovf);
-  CK(cudaGetLastError());
 }
 
 template <int C, bool TR, int HMAX>
@@ -2615,10 +2612,9 @@ bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float
             *tmW64, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, wbT, biasOut, heads, n, biasStride, biasSwap, biasScale, 0, prs, N, Wd, ovf);
     }
   };
-  CK(cudaGetLastError());
   if (C == 320) go(std::integral_constant<int, 320>{});
   else          go(std::integral_constant<int, 384>{});
-  return check1PLaunch();
+  return check1PLaunch(stream);
 }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
@@ -2672,11 +2668,10 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
             *tmW, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, wbT, biasOut, heads, n, biasStride, biasSwap, biasScale, 0, prs, N, Wd, ovf);
     }
   };
-  CK(cudaGetLastError());
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return check1PLaunch();
+  return check1PLaunch(stream);
 }
 #endif
 #endif

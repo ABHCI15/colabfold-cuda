@@ -87,12 +87,14 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     packWeights(W, p.w8, p.sfW, K, N, ovf, STREAM);
+    CK(cudaGetLastError());
     pdlMarkPack();
   } else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     packWeights(W, p.w8, p.sfW, K, N, ovf, side);
+    CK(cudaGetLastError());
     CK(cudaStreamSynchronize(side));
   }
   return &(cache[key] = p);
@@ -193,20 +195,24 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
   if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
+    CK(cudaGetLastError());
     if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
+    CK(cudaGetLastError());
   }
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
   if ((C == 320 || C == 384) && p->hasTmW64 && can1PWide(prs, C, N)) {
+    CK(cudaGetLastError());
     if (launchGridInPair1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
+    CK(cudaGetLastError());
   }
 #endif
   const int rChunk = chunkRows(prs, C, N, false);
@@ -310,12 +316,14 @@ inline const PackedBias* packedBiasWeights(const std::string& key, const half* W
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     packBiasWeights(Wb, p.wbT, C, heads, hPad, ovf, STREAM);
+    CK(cudaGetLastError());
     pdlMarkPack();
   } else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     packBiasWeights(Wb, p.wbT, C, heads, hPad, ovf, side);
+    CK(cudaGetLastError());
     CK(cudaStreamSynchronize(side));
   }
   return &(cache[key] = p);
@@ -367,22 +375,26 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
   if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
+    CK(cudaGetLastError());
     if (launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
+    CK(cudaGetLastError());
   }
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
   if ((C == 320 || C == 384) && heads <= 8 && p->hasTmW64 && can1PWide(prs, C, N)) {
+    CK(cudaGetLastError());
     if (launchGridInPairBias1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                    pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                    n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
+    CK(cudaGetLastError());
   }
 #endif
   const int rChunk = chunkRows(prs, C, N, false);
