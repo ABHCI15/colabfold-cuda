@@ -804,6 +804,70 @@ inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const 
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);
 }
+#if LF_TRI_PURE32_I8 && defined(LF_AF3_MAIN_TU)
+namespace trimul_pure32_i8 {
+struct FoldChoice {
+  bool decided = false, retry = false;
+  int device = -1;
+  LeverAsk room;
+};
+inline LF_TLS FoldChoice foldChoice;
+
+inline bool tryContract(bool outgoing, int np, size_t cs, int C, float alpha,
+                        const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out) {
+  if (!modelOn || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !lfmath::allowApprox() ||
+      !int8Asked() || !eligible(ccOf(), np, cs, C)) return false;
+  auto& plan = foldChoice;
+  if (plan.retry || (plan.decided && !plan.room.taken)) return false;
+  const bool capture = capturingNow();
+  // A cold capture cannot probe kernels or adopt scratch left by another job.
+  if (capture && !plan.decided) { plan.decided = true; return false; }
+  int device;
+  CK(cudaGetDevice(&device));
+  unsigned char* work = nullptr;
+  if (!plan.decided) {
+    plan.decided = true;
+    if (!ready()) return false;
+    // Later calls can tile over channels, even at the largest eligible np.
+    const size_t bytes = std::max(scratchBytes(np, C), scratchBytes(maxNp, 1));
+    if (!leverForScratch(workKey, {{workKey, bytes}})) return false;
+    work = scratch<unsigned char>(workKey, bytes, false);
+    if (!work) {
+      LEVERS.erase(workKey);
+      SCRATCH_ASKED.erase(SCRATCH_NS ? std::string(SCRATCH_NS) + workKey : workKey);
+      return false;
+    }
+    plan.device = device;
+    plan.room = LEVERS.at(workKey);
+    (void)fl90::pvOvfDev();
+  } else {
+    if (device != plan.device || !fl90::pvOvfSlot()) { plan.retry = true; return false; }
+    const size_t bytes = plan.room.reserved;
+    if (capture) {
+      const std::string key = SCRATCH_NS ? std::string(SCRATCH_NS) + workKey : heldAs(workKey);
+      auto it = SCRATCH.find(key);
+      if (it != SCRATCH.end() && it->second.second >= bytes)
+        work = static_cast<unsigned char*>(it->second.first);
+    } else {
+      // A new seed group may have released both the lease and the allocation.
+      if (!LEVERS.count(workKey)) LEVERS.emplace(workKey, plan.room).first->second.phase = MEM_PHASE;
+      work = scratch<unsigned char>(workKey, bytes, false);
+    }
+    // A lost workspace requires a whole group replay, never a mixed result.
+    if (!work) { plan.retry = true; return false; }
+  }
+  const int chunk = (int)std::min<size_t>(C, plan.room.reserved / scratchBytes(np, 1));
+  fl90::PV_HACC_USED = true;
+  for (int i = 0; i < C; i += chunk) {
+    const size_t offset = (size_t)i * cs;
+    CK(run(STREAM, outgoing, np, std::min(C - i, chunk), alpha, a + offset, b + offset, out + offset,
+           work, fl90::pvOvfSlot()));
+  }
+  return true;
+}
+}  // namespace trimul_pure32_i8
+#endif
+
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
                             const void* b, void* p, bool planAll = false,
                             cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
@@ -813,34 +877,8 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
   __nv_bfloat16* p16 = (__nv_bfloat16*)p;
 #if LF_TRI_PURE32_I8 && defined(LF_AF3_MAIN_TU)
-  if (bf16ab && (cd == CUDA_R_16BF) && lfmath::allowApprox() && int8Asked() &&
-      trimul_pure32_i8::modelOn && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      trimul_pure32_i8::eligible(ccOf(), np, cs, C)) {
-    static LF_TLS int p32Ready = -1;
-    static LF_TLS int p32Dev = -1;
-    int curDev = 0;
-    if (cudaGetDevice(&curDev) != cudaSuccess) { cudaGetLastError(); curDev = -1; }
-    if (curDev != p32Dev) { p32Dev = curDev; p32Ready = -1; }
-    if (p32Ready < 0 && !capturingNow() && curDev >= 0) {
-      p32Ready = trimul_pure32_i8::ready() ? 1 : 0;
-    }
-    if (p32Ready > 0) {
-      const size_t p32Bytes = trimul_pure32_i8::scratchBytes(np, C);
-      const std::string p32Key = SCRATCH_NS ? (std::string(SCRATCH_NS) + trimul_pure32_i8::workKey)
-                                            : heldAs(trimul_pure32_i8::workKey);
-      const auto itWork = SCRATCH.find(p32Key);
-      const bool workOk = capturingNow()
-          ? (itWork != SCRATCH.end() && itWork->second.first != nullptr && itWork->second.second >= p32Bytes)
-          : leverForScratch(trimul_pure32_i8::workKey, { {trimul_pure32_i8::workKey, p32Bytes} });
-      if (workOk) {
-        unsigned char* p32Buf = scratch<unsigned char>(trimul_pure32_i8::workKey, p32Bytes, false);
-        if (p32Buf) {
-          trimul_pure32_i8::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, p32Buf);
-          return;
-        }
-      }
-    }
-  }
+  if (bf16ab && cd == CUDA_R_16BF && trimul_pure32_i8::tryContract(outgoing, np, cs, C, alpha, a16, b16, p16))
+    return;
 #endif
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
   if (bf16ab && lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {

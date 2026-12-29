@@ -34,6 +34,8 @@ static constexpr uint32_t GEMM_SMEM   = STAGE_BYTES * 3u; // 49,152 B (48 KB -> 
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 static inline int pad128(int n) { return (n + 127) & ~127; }
+static_assert(((maxNp + 127) / 128) * 128 <= INT32_MAX / (128 * 128),
+              "signed byte dot products must fit in an int32 accumulator");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -109,6 +111,8 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
     return;
   }
 
+  // Staging writes contiguous lane groups, the transform reads a strided permutation.
+  __syncwarp();
   const float muScaled = mu * preScale;
   const half2 hMu = __float2half2_rn(muScaled);
   const bool use256 = ((Kpad & 255) == 0);
@@ -234,6 +238,7 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
     return;
   }
 
+  __syncwarp();  // The pack loop returns to contiguous lane groups.
   const float inv = (amax > 1e-30f) ? (127.f / amax) : 0.f;
   for (int k = lane * 8; k < Kpad; k += 256) {
     uint4 hs = *reinterpret_cast<const uint4*>(wBuf + k);
@@ -403,8 +408,8 @@ quantIn_pure32_k(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
                         *reinterpret_cast<const uint32_t*>(&h2),
                         *reinterpret_cast<const uint32_t*>(&h3));
     };
-    uint4 u0 = (k0 < N) ? load8bf16(xHead + (size_t)k0 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 u1 = (k1 < N) ? load8bf16(xHead + (size_t)k1 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u0 = (k0 < N && gCol < N) ? load8bf16(xHead + (size_t)k0 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u1 = (k1 < N && gCol < N) ? load8bf16(xHead + (size_t)k1 * (size_t)strideN + gCol) : make_uint4(0u, 0u, 0u, 0u);
     if (k0 < Kpad) {
       auto storePair = [&](int p, uint32_t w0, uint32_t w1) {
         const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0));
@@ -522,7 +527,7 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
                         const float* __restrict__ sB,
                         const float* __restrict__ muB,
                         __nv_bfloat16* __restrict__ Y,
-                        int C, int N, int strideY, int Npad, int Kpad, float alpha) {
+                        int C, int N, int strideY, int Npad, int Kpad, float alpha, unsigned* overflow) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   const uint32_t sb = sptr(smem);
@@ -607,6 +612,7 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
   const float fN = (float)N;
   __nv_bfloat16* yHead = Y + (size_t)c * (size_t)N * (size_t)strideY;
   const bool vecAligned = (((strideY & 1) == 0) && ((((uintptr_t)yHead) & 3u) == 0u));
+  uint32_t badBits = 0;
 
   #pragma unroll
   for (int m = 0; m < 2; ++m) {
@@ -628,21 +634,27 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
       const float o1 = alpha * fmaf((float)iAcc[m][n][1], sa0 * sb1, ma0 * mb1);
       const float o2 = alpha * fmaf((float)iAcc[m][n][2], sa1 * sb0, ma1 * mb0);
       const float o3 = alpha * fmaf((float)iAcc[m][n][3], sa1 * sb1, ma1 * mb1);
-      if (gc + 1 < N && vecAligned) {
-        if (gr0 < N) {
-          *reinterpret_cast<__nv_bfloat162*>(yHead + (size_t)gr0 * (size_t)strideY + gc) = __floats2bfloat162_rn(o0, o1);
+      auto writePair = [&](int row, float x, float y) {
+        if (row >= N || gc >= N) return;
+        const bool two = gc + 1 < N;
+        const __nv_bfloat162 v = __floats2bfloat162_rn(x, two ? y : 0.f);
+        // Test the rounded values, including overflow during BF16 conversion. Adding
+        // one to the two exponent fields sets each sign bit iff that exponent was 255.
+        const uint32_t bits = (uint32_t)__bfloat16_as_ushort(v.x) | ((uint32_t)__bfloat16_as_ushort(v.y) << 16);
+        badBits |= (bits & 0x7f807f80u) + 0x00800080u;
+        __nv_bfloat16* dst = yHead + (size_t)row * (size_t)strideY + gc;
+        if (two && vecAligned) *reinterpret_cast<__nv_bfloat162*>(dst) = v;
+        else {
+          dst[0] = v.x;
+          if (two) dst[1] = v.y;
         }
-        if (gr1 < N) {
-          *reinterpret_cast<__nv_bfloat162*>(yHead + (size_t)gr1 * (size_t)strideY + gc) = __floats2bfloat162_rn(o2, o3);
-        }
-      } else {
-        if (gr0 < N && gc < N)     yHead[(size_t)gr0 * (size_t)strideY + gc]     = __float2bfloat16(o0);
-        if (gr0 < N && gc + 1 < N) yHead[(size_t)gr0 * (size_t)strideY + gc + 1] = __float2bfloat16(o1);
-        if (gr1 < N && gc < N)     yHead[(size_t)gr1 * (size_t)strideY + gc]     = __float2bfloat16(o2);
-        if (gr1 < N && gc + 1 < N) yHead[(size_t)gr1 * (size_t)strideY + gc + 1] = __float2bfloat16(o3);
-      }
+      };
+      writePair(gr0, o0, o1);
+      writePair(gr1, o2, o3);
     }
   }
+  if (overflow && __any_sync(0xffffffffu, (badBits & 0x80008000u) != 0u) && lane == 0)
+    atomicOr(overflow, 1u);
 #endif
 }
 
@@ -650,7 +662,7 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
 
 bool eligible(int cc, int np, size_t cs, int C) {
   if (cc != 80 && cc != 86 && cc != 89) return false;
-  if (np < LF_TRI_PURE32_MIN_NP || np > 3072) return false;
+  if (np <= 0 || np < LF_TRI_PURE32_MIN_NP || np > maxNp) return false;
   if (C <= 0 || C > 256) return false;
   if (cs != (size_t)np * (size_t)np) return false;
   return true;
@@ -717,9 +729,9 @@ size_t scratchBytes(int np, int C) {
   return 2u * qB + 4u * sB;
 }
 
-void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
-         const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
-         unsigned char* workBuf) {
+cudaError_t run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+                unsigned char* workBuf, unsigned* overflow) {
   const int npad = pad128(np);
   const int kpad = pad128(np);
   const size_t qB = align256((size_t)C * (size_t)npad * (size_t)kpad);
@@ -736,9 +748,11 @@ void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
     const dim3 qGrid((unsigned)(npad >> 2), (unsigned)C);
     const size_t qSmem = (size_t)4 * (size_t)kpad * sizeof(half);
     quantOut_pure32_k<<<qGrid, 128, qSmem, stream>>>(a, qA, sA, muA, C, np, np, npad, kpad);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     quantOut_pure32_k<<<qGrid, 128, qSmem, stream>>>(b, qB_, sB_, muB, C, np, np, npad, kpad);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     const dim3 gGrid((unsigned)(npad >> 7), (unsigned)(npad >> 7), (unsigned)C);
-    triPure32_128x128_3st_k<<<gGrid, 256, GEMM_SMEM, stream>>>(qA, sA, muA, qB_, sB_, muB, out, C, np, np, npad, kpad, alpha);
+    triPure32_128x128_3st_k<<<gGrid, 256, GEMM_SMEM, stream>>>(qA, sA, muA, qB_, sB_, muB, out, C, np, np, npad, kpad, alpha, overflow);
   } else {
     // Incoming in triContractBf16: P[c, i, j] = alpha * sum_k B[c, k, i] * A[c, k, j]
     // (row-major LHS = B columns, RHS = A columns)
@@ -746,16 +760,21 @@ void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
       const dim3 qGrid((unsigned)(npad >> 4), (unsigned)C);
       const size_t qSmem = (size_t)16 * (size_t)kpad * sizeof(half);
       quantIn_pure32_k<16><<<qGrid, 256, qSmem, stream>>>(b, qB_, sB_, muB, C, np, np, npad, kpad);
+      if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
       quantIn_pure32_k<16><<<qGrid, 256, qSmem, stream>>>(a, qA, sA, muA, C, np, np, npad, kpad);
+      if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     } else {
       const dim3 qGrid((unsigned)(npad >> 3), (unsigned)C);
       const size_t qSmem = (size_t)8 * (size_t)kpad * sizeof(half);
       quantIn_pure32_k<8><<<qGrid, 256, qSmem, stream>>>(b, qB_, sB_, muB, C, np, np, npad, kpad);
+      if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
       quantIn_pure32_k<8><<<qGrid, 256, qSmem, stream>>>(a, qA, sA, muA, C, np, np, npad, kpad);
+      if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     }
     const dim3 gGrid((unsigned)(npad >> 7), (unsigned)(npad >> 7), (unsigned)C);
-    triPure32_128x128_3st_k<<<gGrid, 256, GEMM_SMEM, stream>>>(qB_, sB_, muB, qA, sA, muA, out, C, np, np, npad, kpad, alpha);
+    triPure32_128x128_3st_k<<<gGrid, 256, GEMM_SMEM, stream>>>(qB_, sB_, muB, qA, sA, muA, out, C, np, np, npad, kpad, alpha, overflow);
   }
+  return cudaGetLastError();
 }
 
 }  // namespace trimul_pure32_i8
@@ -766,7 +785,8 @@ namespace trimul_pure32_i8 {
 bool eligible(int, int, size_t, int) { return false; }
 bool ready() { return false; }
 size_t scratchBytes(int, int) { return 0; }
-void run(cudaStream_t, bool, int, int, float, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, unsigned char*) {}
+cudaError_t run(cudaStream_t, bool, int, int, float, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
+                unsigned char*, unsigned*) { return cudaErrorNotSupported; }
 }  // namespace trimul_pure32_i8
 
 #endif

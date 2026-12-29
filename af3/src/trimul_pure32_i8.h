@@ -20,13 +20,14 @@
 namespace trimul_pure32_i8 {
 
 inline constexpr const char* workKey = "tripure32.ws";
+inline constexpr int maxNp = 3072;
 inline bool modelOn = false;
 
 bool eligible(int cc, int np, size_t cs, int C);
 bool ready();
 size_t scratchBytes(int np, int C);
-void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
-         const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
-         unsigned char* workBuf);
+cudaError_t run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+                unsigned char* workBuf, unsigned* overflow = nullptr);
 
 }  // namespace trimul_pure32_i8
