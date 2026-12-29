@@ -110,9 +110,16 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
 #else
       true;
 #endif
-  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && (n < minWide || !bigSmemOk) &&
-                         (C == 320 || C == 384 || C == 512);
-  if (!ensureReady(C, shortWide, ovf)) return false;
+  bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && (n < minWide || !bigSmemOk) &&
+                   (C == 320 || C == 384 || C == 512);
+  if (!ensureReady(C, shortWide, ovf)) {
+    if (LF_MXFP8_TRIIN_1PWIDE_SM12 && !shortWide && (C == 320 || C == 384 || C == 512)) {
+      shortWide = true;
+      if (!ensureReady(C, true, ovf)) return false;
+    } else {
+      return false;
+    }
+  }
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
 

@@ -169,7 +169,7 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
 #else
   if (C == 320 || C == 384 || C == 512) {
 #endif
-    // 128-row tile layout for single-pass C in {320, 512} (BN=128, 4x32-col warp strips):
+    // 128-row tile layout for single-pass C in {320, 384 (1PBIG), 512} (BN=128, 4x32-col warp strips):
     //   ab tiles t=0..NAB-1: four 32-row strips each [16 cols Wp, 16 cols Wgate] (8 channels/warp)
     //   t2 tiles t=NAB..NTOT-1: 128 contiguous cols of Wgl (zero-padded for C=320 tail)
     const int t = rowTot >> 7, cl = rowTot & 127;
@@ -931,9 +931,11 @@ __device__ __forceinline__ void storeAbTurn8(F8* dst, size_t cs, int chBase, siz
 #endif
 
 // Single-pass zero-scratch zero-sEpi MXFP8 wide Triangle Input for C in {320, 384, 512}:
-//   - C=320: BM=96, BN=128, 2x4=8w (256 th), ST=2 (47,648 B <= 50,176 B, 2 CTAs/SM)
-//   - C=384: BM=96, BN=64,  3x2=6w (192 th), ST=3 (49,712 B <= 50,176 B, 2 CTAs/SM)
-//   - C=512: BM=64, BN=128, 2x4=8w (256 th), ST=2 (49,696 B <= 50,176 B, 2 CTAs/SM)
+//   - C=320: BM=96,  BN=128, 2x4=8w  (256 th), ST=2 (47,648 B <= 50,176 B, 2 CTAs/SM)
+//   - C=384: 1PBIG=1: BM=192, BN=128, 3x4=12w (384 th), ST=3 (98,864 B, 1 CTA/SM)
+//            1PBIG=0: BM=96,  BN=64,  3x2=6w  (192 th), ST=3 (49,712 B, 2 CTAs/SM)
+//   - C=512: 1PBIG=1: BM=128, BN=128, 4x4=16w (512 th), ST=3 (90,672 B, 1 CTA/SM)
+//            1PBIG=0: BM=64,  BN=128, 2x4=8w  (256 th), ST=2 (49,696 B, 2 CTAs/SM)
 // sSfX overlays stage ST-1 before fence_async_smem + __syncthreads + stage-(ST-1) TMA issue;
 // both a/b (storeAbTurn8) and t2 (turn) epilogues are 100% register-shuffle, zero SMEM, zero __syncwarp().
 template <int C, bool TR, class PT, int BM, int BN, int WM_W, int WN_W, int ST, int MINB = 2>
