@@ -221,7 +221,9 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
     asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
   }
   if (wg < 2) {
-    if constexpr (C == 448) asm volatile("setmaxnreg.dec.sync.aligned.u32 96;" ::: "memory");
+    // At 96/160 the two-slot W1 loop spilled 13 words while W2 topped
+    // out at R135 (sm_90a, CUDA 12.8). Return 16 registers to W1.
+    if constexpr (C == 448) asm volatile("setmaxnreg.dec.sync.aligned.u32 112;" ::: "memory");
 #pragma unroll
     for (int k = 0; k < L::slots; ++k) loadUp(k, 0);
     // One warp per row, identical lane order, two reductions, affine and
@@ -334,8 +336,8 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
     }
   } else {
     // Two groups each own 128 columns and a tail. The 448-wide accumulator
-    // has 112 floats per lane. Redistribute 32 registers from each W1 lane.
-    if constexpr (C == 448) asm volatile("setmaxnreg.inc.sync.aligned.u32 160;" ::: "memory");
+    // has 112 floats per lane. Redistribute 16 registers from each W1 lane.
+    if constexpr (C == 448) asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
     // The K32 chain is fixed here. fp8GemmTN can choose another reduction.
     const int first = (wg - 2) * (C / 2);
     loadDown(0);
