@@ -4018,7 +4018,6 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (ccOf() == 89 ? LF_FLASH8_SPEC_SM89 : 1024)); }
 #include "f8l2.h"
 #include "flash8_ada.h"
-#include "triattn128_sm12.h"
 #if LF_F8_SMALL_SM89
 inline bool flash8Small89Shape(int n, int heads, size_t rows, int stride) {
   return heads == 4 && n > 0 && n < 1024 && rows <= (size_t)n && stride >= n && stride <= 1024;
@@ -4375,27 +4374,6 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
-#if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
-  if ((ccOf() == 120 || ccOf() == 121) && triattn128sm12::bfwAllowedH16(n, gemm16Sms()) &&
-      (NK & 63) == 0 && fitsSmem(triattn128sm12::BFW_SMEM_H16) &&
-      (!qBias || (((uintptr_t)qBias) & 15) == 0) &&
-      (((rows + triattn128sm12::BFW_RR_H16 - 1) / triattn128sm12::BFW_RR_H16) * (size_t)heads <= 65535)) {
-    static LF_TLS int stateBfwH = -1;
-    if (stateBfwH < 0 && !capturingNow()) stateBfwH = triattn128sm12::readyBfwH16() ? 1 : 0;
-    if (stateBfwH == 1) {
-#if LF_GATE_OUT_SM12
-      const bool ng = go12::GATE_OUT12.in;
-#else
-      const bool ng = false;
-#endif
-      triattn128sm12::launchBfwH16(ng, q8, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12, STREAM);
-#if LF_GATE_OUT_SM12
-      if (ng) go12::GATE_OUT12.att = true;
-#endif
-      return true;
-    }
-  }
-#endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
   const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && bfwSmsH == 58) || (LF_FLASH8_ADA_BFW_LT128 && bfwSmsH >= 58 && bfwSmsH < 128);
