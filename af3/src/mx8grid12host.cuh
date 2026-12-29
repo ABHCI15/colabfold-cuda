@@ -9,7 +9,7 @@ struct Packed {
   uint8_t* w8 = nullptr;
   uint16_t* sfW = nullptr;
   CUtensorMap tmW{};
-#if LF_MXFP8_GRID_1P256_SM12
+#if LF_MXFP8_GRID_1P256_SM12 || LF_MXFP8_GRID_1PWIDE_SM12
   CUtensorMap tmW64{};
   bool hasTmW64 = false;
 #endif
@@ -72,8 +72,16 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
     CK(cudaFree(p.sfW));
     return nullptr;
   }
+#if LF_MXFP8_GRID_1P256_SM12 || LF_MXFP8_GRID_1PWIDE_SM12
+  const bool want1P =
 #if LF_MXFP8_GRID_1P256_SM12
-  if (K == 256) p.hasTmW64 = encodeWeightMap64(&p.tmW64, p.w8, K, N);
+      (K == 256) ||
+#endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+      (K == 320 || K == 384) ||
+#endif
+      false;
+  if (want1P) p.hasTmW64 = encodeWeightMap64(&p.tmW64, p.w8, K, N);
 #endif
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -117,6 +125,15 @@ inline bool can1P256(size_t prs) {
   return sms > 0 && ((prs + 127u) >> 7) >= (size_t)sms * 3u && fitsSmem(SMEM_1P256);
 }
 #endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+// Require >= 2.5 full 2-CTA/SM waves (N <= 512, n >= 301 on 188 SMs) or >= 3.5 full waves (N > 512, n >= 356 on 188 SMs)
+// so short grids stay on 2-pass (which splits across nT weight tiles) while medium/long grids take 0-scratch 1-pass.
+inline bool can1PWide(size_t prs, int C, int N) {
+  const int sms = gemm16Sms();
+  const size_t minCtas = (size_t)sms * (N <= 512 ? 5u : 7u);
+  return sms > 0 && ((prs + 95u) / 96u) >= minCtas && fitsSmem(smem1PWide(C));
+}
+#endif
 
 inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
@@ -155,6 +172,15 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if (C == 256 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+  if ((C == 320 || C == 384) && p->hasTmW64 && can1PWide(prs, C, N)) {
+    if (launchGridInPair1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
@@ -311,6 +337,16 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
     if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+  }
+#endif
+#if LF_MXFP8_GRID_1PWIDE_SM12
+  if ((C == 320 || C == 384) && heads <= 8 && p->hasTmW64 && can1PWide(prs, C, N)) {
+    if (launchGridInPairBias1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
+                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                   n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
