@@ -38,6 +38,7 @@
 #pragma once
 #if LF_PHYS_GUIDE
 #include "pxproject.cuh"
+#include "symcom.cuh"
 #include <algorithm>
 #include <memory>
 #if LF_FORCE_TRACE
@@ -114,6 +115,12 @@ inline double unionLambda(double t) {
   const double a = -2.0;
   return 8.0 + (0.0 - 8.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
 }
+// ExponentialInterpolation(start=1, end=5, alpha=-2): SymmetricChainCOMPotential's buffer, which is
+// a schedule rather than a constant - 1 A apart will do at the first step, 5 A by the last.
+inline double comBuffer(double t) {
+  const double a = -2.0;
+  return 1.0 + (5.0 - 1.0) * (std::exp(a * t) - 1.0) / (std::exp(a) - 1.0);
+}
 inline double steeringT(int step, int steps) { return 1.0 - (double)(step - 1) / (double)steps; }
 
 // 2.0 A is both models' own buffer; --define=LF_PHYS_GUIDE_BUFFER=<A> moves it, for a test that
@@ -150,14 +157,19 @@ struct ModelGuidance {
   double pairWeight, pairBondBuffer, pairAngleBuffer, pairClashBuffer;
   int pairInterval;
   bool pairQuadratic;  // Protenix's quadratic penalty rather than Boltz's flat bottom
+  // boltz2's SymmetricChainCOMPotential, the heaviest weight in its set. Its buffer is a schedule
+  // rather than a constant (comBuffer below). Protenix's registry has a term of the same shape, but
+  // its shipped list is configuration rather than code, so its weight is left at zero here.
+  double comWeight;
+  int comInterval;
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
     0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false,
-    0.01, 0.125, 0.125, 0.10, 1, false};
+    0.01, 0.125, 0.125, 0.10, 1, false, 0.5, 4};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
     0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true,
-    0.5,  0.0,   0.0,   0.0,  1, true};
+    0.5,  0.0,   0.0,   0.0,  1, true,  0.0, 1};
 static_assert(!BOLTZ2_GUIDANCE.chiralProject && !BOLTZ2_GUIDANCE.vdwVina && BOLTZ2_GUIDANCE.vdwScheduled &&
               !BOLTZ2_GUIDANCE.lastStep && !BOLTZ2_GUIDANCE.stereoAtan2 && BOLTZ2_GUIDANCE.mu == 1.0);
 static_assert(PROTENIX2_GUIDANCE.chiralProject && PROTENIX2_GUIDANCE.vdwVina && !PROTENIX2_GUIDANCE.vdwScheduled &&
@@ -598,6 +610,56 @@ inline const Conns& conns() {
 }
 
 #if LF_PHYS_GUIDE
+// ---------------------------------------------------------------- symmetric chains
+// boltz2's SymmetricChainCOMPotential. Chains that are copies of one entity have their centroids
+// held at least comBuffer(t) apart, so two copies cannot settle on top of each other.
+//
+// Two details are Boltz's rather than the obvious choice, and both are kept:
+//   - a chain of one atom takes no part (chain_sizes > 1), so a lone ion never pushes anything;
+//   - the gradient is gathered back to the atoms, not shared among them (grad_atom = grad_com[
+//     com_index]), so every atom of a chain carries the chain's whole gradient and the force on a
+//     chain grows with its atom count. Dividing by the atom count would be the true derivative of
+//     a centroid, and would not be Boltz.
+struct SymChains { std::vector<int> a, b; bool any = false; };
+
+inline bool comActive() {
+  return LF_PHYS_GUIDE && guide().comWeight > 0 && M.has("batch.symmetricChains") &&
+         M.len("batch.symmetricChains") >= 2;
+}
+
+inline const SymChains& symChains() {
+  static const SymChains NONE;
+  if (!comActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS SymChains held;
+  const long id = M.segs[M.at("batch.symmetricChains").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = SymChains{};
+  const size_t count = M.len("batch.symmetricChains"), n = count / 2;
+  if (count % 2) lfFailJob("symmetric chains require a [2, P] index");
+  const float* idx = M.f("batch.symmetricChains");
+  const Vdw& vd = vdw();
+  for (size_t k = 0; k < n; ++k) {
+    const float fa = idx[k], fb = idx[n + k];
+    if (fa != std::floor(fa) || fb != std::floor(fb) || fa < 0 || fb < 0 ||
+        (int)fa >= vd.chains || (int)fb >= vd.chains || fa == fb)
+      lfFailJob("symmetric chains name a chain the batch does not hold");
+    const int a = (int)fa, b = (int)fb;
+    // Boltz drops a chain of a single atom; chainBig already carries that test for the steric term
+    if (a >= (int)vd.chainBig.size() || b >= (int)vd.chainBig.size() ||
+        !vd.chainBig[(size_t)a] || !vd.chainBig[(size_t)b]) continue;
+    held.a.push_back(a);
+    held.b.push_back(b);
+  }
+  held.any = !held.a.empty();
+  if (held.any)
+    printf("symmetric chains: %zu pair(s) of copies, buffer 1.0 to 5.0 A, weight %.3f, every %d iterations\n",
+           held.a.size(), guide().comWeight, guide().comInterval);
+  seen = id;
+  return held;
+}
+
 // Both models restrain these bounds, so the export carries them for either; the weight says which
 // asked. Only Protenix projects, so the layout below is built for it alone.
 inline bool pairwiseActive() {
@@ -662,7 +724,7 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
 // (whether the job has anything for guideContacts to do: the sampler's captured loop cannot stop for it)
 inline bool guided() {
 #if LF_PHYS_GUIDE
-  if (pairwiseActive()) return true;
+  if (pairwiseActive() || comActive()) return true;
 #endif
   return active() || connActive() || chiralActive() || stereoActive() || vdwActive();
 }
@@ -683,6 +745,12 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const Stereos& st = stereos();
   const Vdw& vd = vdw();
 #if LF_PHYS_GUIDE
+  const SymChains& sy = symChains();
+  const bool doCom = sy.any;
+#else
+  constexpr bool doCom = false;
+#endif
+#if LF_PHYS_GUIDE
   const auto& layout = pw ? pw->projection : ch.projection;
 #endif
   if (step >= steps && !G.lastStep) return d;
@@ -691,7 +759,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const bool doContacts = p.any && w > 0;
   const double wVdw = vdwWeight(t);
   const bool doVdw = vd.any && wVdw > 0;
-  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs) return d;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs && !doCom) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
@@ -711,6 +779,9 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
 #if LF_PHYS_GUIDE
   std::vector<double> projected, correction;
   StericList steric;              // its buffers are kept across the samples, its contents are not
+  // the chain centroids and their gradient, one entry a chain, reused across the samples
+  std::vector<double> com, gcom;
+  std::vector<int> comCount;
 #endif
 #if LF_PHYS_GUIDE && LF_STERIC_VERIFY
   std::vector<double> gradBefore(n3);
@@ -743,8 +814,18 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool stereoIt = st.any && (it % G.stereoInterval) == 0;
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
       const bool pairIt = doPairs && (it % G.pairInterval) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt) continue;
+      const bool comIt = doCom && (it % G.comInterval) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt && !comIt) continue;
       std::fill(grad.begin(), grad.end(), 0.0);
+#if LF_PHYS_GUIDE
+      // the symmetric chains: their centroids held apart, the gradient gathered back to the atoms
+      if (comIt) {
+        lf::symcom::centroids(vd.live, vd.chain, x, upd.data(), vd.chains, com, comCount);
+        if (!lf::symcom::gradient(sy.a, sy.b, com, vd.chains, comBuffer(t), G.comWeight, gcom))
+          lfFailJob("non-finite centroid distance during refinement");
+        lf::symcom::scatter(vd.live, vd.chain, gcom, vd.chains, grad.data());
+      }
+#endif
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
         for (size_t k = 0; k < c.a.size(); ++k) {
