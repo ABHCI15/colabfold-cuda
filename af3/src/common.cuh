@@ -2709,7 +2709,7 @@ inline bool gridQ8Built() {
 #define LF_GRID_F32_APPROX_SM12 1
 #endif
 #ifndef LF_GRID_F32_APPROX_SM89
-#define LF_GRID_F32_APPROX_SM89 0
+#define LF_GRID_F32_APPROX_SM89 1
 #endif
 #ifndef LF_GRID_F32_APPROX_SM89_MAX_N
 #define LF_GRID_F32_APPROX_SM89_MAX_N 767
