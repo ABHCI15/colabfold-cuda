@@ -70,10 +70,31 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int ldw, 
   return &(cache[key] = e);
 }
 
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
+// Refresh on each input, including excluded models on a persistent worker. No
+// memory decision here. That belongs to the diffusion phase, after the trunk.
+inline LF_TLS bool APPROX_READY = false;
+inline bool warmApprox() {
+  if (!MODEL_ON || !fp8Tensor() || !lfmath::allowApprox() || DENOISER16) return false;
+  if (ccOf() != 120 && ccOf() != 121) return false;
+  if (LF_MX8DF2_APPROX_SM12 < 2 && gemm16Sms() < 114) return false;
+  if (M.flag("trunk.dialect.seqIndexRope") || M.flag("confidence.hf3") || !fitsSmem(49712u)) return false;
+  unsigned* ovf = nullptr;
+  return ensureReady(ovf);
+}
+inline bool approxMode() {
+  // Preserve the existing Lt route for held groups. On overflow, stay on the
+  // unquantized retry. Otherwise check the MX budget before dropping Lt or BF16.
+  return APPROX_READY && !fl90::PV_HACC_HOLD &&
+         (fl90::PV_HACC_OFF || lever("diff.mx8df2", 256ull << 20));
+}
+#endif
+
 inline bool active() {
-  // Active ONLY on Blackwell sm_120 (RTX 5090 / PRO 6000 / PRO 4000) & sm_121 (Spark GB10) in `default` mode:
-  //   - Strictly excludes Chai-1 (!DENOISER16), HelixFold-3 (!seqIndexRope && !confidence.hf3),
-  //     --fp8 --approx, --no-fp8, --no-fp8 --approx, and --f32.
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
+  if (lfmath::allowApprox()) return !fl90::PV_HACC_OFF && approxMode();
+#endif
+  // Blackwell default mode, with model exclusions shared with warmApprox.
   //   - Uses lever("diff.mx8df2", 256 MiB) instead of !SCRATCH_DIRECT so wide models (OpenDDE/Mol-1/IF-2) run on
   //     32 GB RTX 5090 with one consistent per-fold decision (O(1) inside capture, zero mid-fold flip).
   if (!MODEL_ON || !fp8Tensor() || lfmath::allowApprox() || DENOISER16) return false;
@@ -93,7 +114,8 @@ struct QkvPlan {
 };
 
 inline bool planQkvHybrid(QkvPlan& p, const half* X, const half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {
-  if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || Wd <= 0 || (Wd & 15) != 0 ||
+  if (!active() || (gemm16Sms() < 114 && !(LF_MX8DF2_APPROX_SM12 >= 2 && lfmath::allowApprox())) ||
+      rows < 64 || C <= 0 || (C & 127) != 0 || Wd <= 0 || (Wd & 15) != 0 ||
       !X || !qkvg || X == qkvg || (((uintptr_t)X | (uintptr_t)qkvg) & 15u) != 0)
     return false;
   const int nHalf = 2 * Wd, ldy = 4 * Wd;
@@ -184,7 +206,8 @@ struct FfwPlan {
 inline bool planFfw(FfwPlan& p, const half* tn, const half* proj, size_t rows, int C, int I,
                     const std::string& w1Name, const std::string& w2Name) {
   const int upCols = 2 * I;
-  if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
+  if (!active() || (gemm16Sms() < 114 && !(LF_MX8DF2_APPROX_SM12 >= 2 && lfmath::allowApprox())) ||
+      rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
       !tn || !proj || tn == proj || (((uintptr_t)tn | (uintptr_t)proj) & 15u) != 0 ||
       rows > (size_t)INT_MAX / (size_t)upCols ||
       lenW(w1Name) != (size_t)C * (size_t)upCols || lenW(w2Name) != (size_t)I * (size_t)C)

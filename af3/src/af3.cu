@@ -936,6 +936,9 @@ static int foldMain(int argc, char** argv) {
                         m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
                        m != "chai1" && m != "helixfold3" && m != "boltz2";
     mx8df2::FORKS = m == "rosettafold3";
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    mx8df2::APPROX_READY = mx8df2::warmApprox();
+#endif
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)

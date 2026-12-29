@@ -7,8 +7,8 @@
 //
 // Strictly excludes Chai-1 (!DENOISER16), HelixFold-3 (!seqIndexRope && !confidence.hf3), Boltz-2
 // (!anyUp — stays bit-exact on stock FoldBench-cleared mx8diff12 for affinity-head precision),
-// --fp8 --approx, --no-fp8, --no-fp8 --approx, --f32, and Q+K MXFP8 quantization (Q+K stay exact
-// FP16-F32 via Hybrid QKV).
+// --no-fp8, --no-fp8 --approx and --f32. Hybrid QKV keeps Q+K in FP16 with FP32 sums.
+// --fp8 --approx is opt-in via LF_MX8DF2_APPROX_SM12.
 //
 // Compile-time scope bitmask (-DLF_MXFP8_DIFF2_SM12=<mask>):
 //   0 : compiled out
@@ -36,6 +36,9 @@
 #ifndef LF_MX8DF2_1P_SM12
 #define LF_MX8DF2_1P_SM12 1       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
 #endif
+#ifndef LF_MX8DF2_APPROX_SM12
+#define LF_MX8DF2_APPROX_SM12 0  // 1: >=114 SMs, 2: also projections on smaller SM120/121 cards
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +50,9 @@ namespace mx8df2 {
 // Set once per loaded model in af3.cu without modifying MXFP8_MODEL (opmfused12 stays untouched).
 #if defined(LF_AF3_MAIN_TU)
 inline LF_TLS bool MODEL_ON = false;
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+inline bool approxMode();
+#endif
 #endif
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS (runtime probe launch-bound == 32),
