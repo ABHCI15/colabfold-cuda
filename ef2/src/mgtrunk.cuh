@@ -423,7 +423,7 @@ inline void readPairSlabsEf2(const mg::Shared& slab, int T, std::vector<float>& 
   mg::barrier();
 }
 
-// pair positions [p0, p0 + n) of z + z^T off this rank's rows of z and of z^T (both bf16, indexed by the global pair)
+// A local range of z + z^T on a rank. Both inputs start at this rank's first pair.
 __global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT, float* out, size_t p0, size_t n, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * C) return;
@@ -440,27 +440,30 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
   const size_t p0 = (size_t)lo * T;
   mg::Shared& zTS = mg::shared("sh.zT", EF2_ZS->bytes);
   PAIR16 = true; sh::transpose(*EF2_ZS, zTS, T, C); PAIR16 = false;
-  const B16* zb = (const B16*)EF2_ZS->local - p0 * C; const B16* zTb = (const B16*)zTS.local - p0 * C;
+  const B16* zb = (const B16*)EF2_ZS->local; const B16* zTb = (const B16*)zTS.local;
   // (rows padded to 4 floats in the gathered buffer: allGather moves 16-byte pieces)
   const int rowsHere = sh::storedRows(T, mg::RANK), Tp = (T + 3) / 4 * 4;
   const size_t count = LF_EF2_CONTACT_SLAB ? (size_t)sh::maxStored(T) * T : (size_t)T * Tp;
   mg::Shared* probsS = needContacts ? &mg::shared("ef2.contacts", count * sizeof(float)) : nullptr;
   float* probs = probsS ? (float*)probsS->local : nullptr;
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * std::max(C, bins)));    // token rows a chunk
-  // Once symmetrised, these rows of z^T are dead. The logits (64 or 128 floats) fit in their 256 bf16
-  // channels, so keep them there for rank 0, packed from the start and never reaching an unread row.
-  if (save && bins * 2 > C) { fprintf(stderr, "the distogram logits do not fit the transposed pair\n"); lfExit(1); }
-  float* zs = scratch<float>("dg.symRows", (size_t)rb * T * C);
-  float* block = save ? nullptr : scratch<float>("dg.logitRows", (size_t)rb * T * bins);
-  float* pr = probs && !LF_EF2_CONTACT_SLAB ? scratch<float>("dg.probRows", (size_t)rb * T) : nullptr;
+  const size_t per = std::max<size_t>(1, (size_t)std::min(rb, rowsHere) * T);
+  // After the symmetrization reads a chunk on STREAM, the projection can reuse its transposed rows.
+  // Packed logits end at (local + n) * bins floats, within the prefix already read, even without a file.
+  const bool inTranspose = bins <= C / 2;
+  if (save && !inTranspose) { fprintf(stderr, "the distogram logits do not fit the transposed pair\n"); lfExit(1); }
+  float* zs = scratch<float>("dg.symRows", per * C);
+  float* block = inTranspose ? nullptr : scratch<float>("dg.logitRows", per * bins);
+  float* pr = probs && !LF_EF2_CONTACT_SLAB ? scratch<float>("dg.probRows", per) : nullptr;
   for (int i0 = lo; i0 < lo + rowsHere; i0 += rb) {
     const int b = std::min(rb, lo + rowsHere - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T;
-    symmetriseShareK<<<blocks(n * C), 256, 0, STREAM>>>(zb, zTb, zs, q0, n, C);
-    float* dg = save ? (float*)zTS.local + (q0 - p0) * bins : block;
+    const size_t local = q0 - p0;
+    symmetriseShareK<<<blocks(n * C), 256, 0, STREAM>>>(zb, zTb, zs, local, n, C);
+    float* dg = inTranspose ? (float*)zTS.local + local * bins : block;
     gemm(zs, F("distogram/weights"), dg, n, C, bins);
     addBias(dg, distogramBias(), n, bins);
     if (!probs) continue;
-    if (LF_EF2_CONTACT_SLAB) contacts(dg, q0, n, probs + (q0 - p0));
+    if (LF_EF2_CONTACT_SLAB) contacts(dg, q0, n, probs + local);
     else {
       contacts(dg, q0, n, pr);
       CK(cudaMemcpy2DAsync(probs + (size_t)i0 * Tp, (size_t)Tp * 4, pr, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
