@@ -19,6 +19,9 @@
 #ifndef LF_AF2_COL_FP8
 #define LF_AF2_COL_FP8 1
 #endif
+#ifndef LF_AF2_EXACT_HALVELAST
+#define LF_AF2_EXACT_HALVELAST 0
+#endif
 
 namespace rowfp8_90 {
 
@@ -30,6 +33,9 @@ struct QkvgParams {
   const float* gb;       // [256] gate bias (colGrp == 3)
   uint8_t* y;            // [rows, 2048] bytes: Q8(+0), K8(+512), V16(+1024), G8(+1536)
   int rows, tiles, ctasPerGrp;
+#if LF_AF2_EXACT_HALVELAST
+  int half0;
+#endif
   float sQ, sK, sV, sG, gbScale;
 };
 
@@ -44,6 +50,9 @@ struct OutLnParams {
   float outScale;        // wo8.inv / OUT_E8_SCALE
   long long rows;
   int tiles;
+#if LF_AF2_EXACT_HALVELAST
+  int half0;
+#endif
   int N, L;              // used when transMode == 1 ([N, L] -> [L, N])
   int transMode;         // 0 = row-major, 1 = [N, L] -> [L, N]
 };
@@ -96,8 +105,25 @@ inline void runQkvg(const f8m::F8* xn8, const f8m::W& wq8, const float* gateBias
   p.gb = gateBias;
   p.y = qkvg8;
   p.rows = (int)rows;
+#if LF_AF2_EXACT_HALVELAST
+  {
+    const int orig = (int)((rows + 127) / 128);
+    const int cap = sms / 4;
+    const int full = (cap > 0) ? (orig / cap) * cap : 0;
+    const int rest = orig - full;
+    if (full > 0 && rest > 0 && 2 * rest <= cap) {
+      p.half0 = full;
+      p.tiles = full + 2 * rest;
+    } else {
+      p.half0 = 0;
+      p.tiles = orig;
+    }
+    p.ctasPerGrp = std::min(p.tiles, cap);
+  }
+#else
   p.tiles = (int)((rows + 127) / 128);
   p.ctasPerGrp = std::min(p.tiles, sms / 4);
+#endif
   const float base = wq8.inv / f8m::XN_SCALE;
   p.sQ = base * (attnScale * kLog2E * 0.25f);
   p.sK = base * 4.f;
@@ -122,7 +148,23 @@ inline void runOutLn(const uint8_t* O8, const f8m::W& wo8, const float* bias,
   p.xn = reinterpret_cast<uint8_t*>(xn8);
   p.outScale = wo8.inv / OUT_E8_SCALE;
   p.rows = (long long)rows;
+#if LF_AF2_EXACT_HALVELAST
+  {
+    const int orig = (int)((rows + 127) / 128);
+    const int cap = smCount();
+    const int full = (cap > 0) ? (orig / cap) * cap : 0;
+    const int rest = orig - full;
+    if (full > 0 && rest > 0 && 2 * rest <= cap) {
+      p.half0 = full;
+      p.tiles = full + 2 * rest;
+    } else {
+      p.half0 = 0;
+      p.tiles = orig;
+    }
+  }
+#else
   p.tiles = (int)((rows + 127) / 128);
+#endif
   p.N = transN;
   p.L = transL;
   p.transMode = transMode;

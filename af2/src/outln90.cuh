@@ -22,6 +22,9 @@
 #ifndef LF_AF2_OUTLN90_RESIDUAL_MATRIX
 #define LF_AF2_OUTLN90_RESIDUAL_MATRIX 1
 #endif
+#ifndef LF_AF2_EXACT_HALVELAST
+#define LF_AF2_EXACT_HALVELAST 0
+#endif
 
 namespace outln90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -49,6 +52,9 @@ struct Params {
   const float* lnS; const float* lnO;
   TO* xn;
   long long rows; int tiles;
+#if LF_AF2_EXACT_HALVELAST
+  int half0;
+#endif
   int N, L;                  // when TRANS_MODE != 0: [N][L][256] <-> [L][N][256]
 };
 
@@ -205,7 +211,14 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
     if (warp == 0 && lane == 0) {
       const uint32_t sOu = su(sO);
       for (int t = 0; t < nIter; ++t) {
+#if LF_AF2_EXACT_HALVELAST
+        const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+        const int row0 = (p.half0 && tile >= p.half0)
+            ? (p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+            : tile * BM;
+#else
         const int row0 = ((int)blockIdx.x + t * (int)gridDim.x) * BM;
+#endif
         if (t > 0) barWait(oEmpty, (t - 1) & 1);
         barExpect(oFull, O_BYTES);
 #pragma unroll
@@ -224,8 +237,19 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
   const int c0 = lane * 8;
 
   barWait(wRes, 0);
+#if LF_AF2_EXACT_HALVELAST
+  const bool idle = cw && p.half0 && nIter > 0 && ((int)blockIdx.x + (nIter - 1) * (int)gridDim.x) >= p.half0;
+  const int mine = nIter - (idle ? 1 : 0);
+  for (int t = 0; t < mine; ++t) {
+    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+    const long long row0 = (p.half0 && tile >= p.half0)
+        ? (long long)(p.half0 + ((tile - p.half0) >> 1)) * BM + ((tile - p.half0) & 1) * 64
+        : (long long)tile * BM;
+    const long long rowBase = row0 + 64 * cw + 16 * wiw;
+#else
   for (int t = 0; t < nIter; ++t) {
     const long long rowBase = ((long long)blockIdx.x + (long long)t * gridDim.x) * BM + 64 * cw + 16 * wiw;
+#endif
     float out[128];
     barWait(oFull, t & 1);
     wgFence();
@@ -405,10 +429,26 @@ inline bool run(const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bia
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, O, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 },
                       { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias; p.msa = msa; p.lnS = lnS; p.lnO = lnO; p.xn = xn;
-  p.rows = (long long)rows; p.tiles = (int)((rows + BM - 1) / BM);
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  p.rows = (long long)rows;
+#if LF_AF2_EXACT_HALVELAST
+  {
+    const int orig = (int)((rows + BM - 1) / BM);
+    const int full = (sms > 0) ? (orig / sms) * sms : 0;
+    const int rest = orig - full;
+    if (full > 0 && rest > 0 && 2 * rest <= sms) {
+      p.half0 = full;
+      p.tiles = full + 2 * rest;
+    } else {
+      p.half0 = 0;
+      p.tiles = orig;
+    }
+  }
+#else
+  p.tiles = (int)((rows + BM - 1) / BM);
+#endif
   p.N = transN; p.L = transL;
   const int tm = (transMode >= 0) ? transMode : ((transN > 0 && transL > 0) ? 1 : 0);
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (tm == 2) {
     static LF_TLS bool attrTI = false;
     if (!attrTI) { smemAttrNamed(outLn90K<TO, 2>, (size_t)SMEM, "outln90::outLn90K<TI>"); attrTI = true; }
