@@ -2220,8 +2220,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                       seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
                     p.spBuf = seer::metaDev16().spBuf64;
                     p.spPrebuilt = true;
-                  } else
-#endif
+                  }
+#else
                   if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.n <= seer::MAX_N && p.heads == 4 &&
                       !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
@@ -2234,6 +2234,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                       ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
                     p.spBuf = spBufDev();
                   }
+#endif
 #else
                   if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.heads <= 16 &&

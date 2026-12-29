@@ -2821,6 +2821,10 @@ static int foldMain(int argc, char** argv) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
         fl90::resetJobPvHacc();
         fl90::PV_HACC_HOLD = false;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        fl90::releaseSeer16();
+        seer::FL16_CHAIN_FLOOR_MASK = 0;
+#endif
         FRAME_HOOK = nullptr;
         // A throw inside a pair update skips the normal resets. A later template
         // stack reads its float pair before the trunk sets PAIR16 again.
