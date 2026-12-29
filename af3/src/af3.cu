@@ -643,6 +643,34 @@ static int foldMain(int argc, char** argv) {
   };
   auto runInput = [&](size_t which) -> int {
     LEVER_FLOOR = 0;      // (the confidence head of the input before this one leaves its own: KITE)
+    // Prior job's precision, scratch/room caches, lever memoization, phase, and PV_HACC flags must not leak across jobs.
+    // Do NOT apply PV_HACC_REFUSED here: cold IntelliFold-2 on Hopper keeps PV_HACC_OFF = false until :1249.
+    TRUNK_PAIR16 = false;
+    SCRATCH_DIRECT = false;
+    SHORT_PAIR_ROOM = 0;
+    SHORT_PAIR_OWN = 0;
+    SHORT_PAIR_TIMES = 18;
+    SHORT_PAIR_KEEP = 0;
+    LEVERS.clear();
+    ROOM_ANSWERED.clear();
+    MEM_PHASE = "setup";
+    ST_EAGER_LOOP = false;
+    DEEP_MSA_FLOOR = 0;
+    DIFF_PAIR16 = false;
+    fl90::clearPvOvfDev();
+    fl90::PV_HACC_OFF = false;
+    fl90::PV_HACC_USED = false;
+    fl90::PV_HACC_HOLD = false;
+    fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+    fl90::SEER_READY = false;
+#endif
+#if LF_DIFF_BG80
+    TCACHE.diffBg80Used = false; TCACHE.diffBg80MinRows = 0;
+#endif
+#if LF_DIFF_BG80_V4
+    TCACHE.diffBg80V4Used = false; TCACHE.diffBg80V4MinRows = 0;
+#endif
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
@@ -699,6 +727,7 @@ static int foldMain(int argc, char** argv) {
   }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   SHORT_PAIR_TIMES = 18; SHORT_PAIR_KEEP = 0;   // (an input that qualifies is moved below, before anything asks)
+  FOLD_CACHE_BYTES = familyCacheBytes();      // (before any pre-trunk oracle can ask shortPair and memoize SHORT_PAIR_OWN)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
@@ -1011,7 +1040,6 @@ static int foldMain(int argc, char** argv) {
   }
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
-  FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
   {   // (the short-of-room rule's multiple for this input: common.cuh, LF_SHORT_PAIR_FAST)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
     const int pc = (int)M.meta("trunk.embedder.pairChannels");
@@ -1253,6 +1281,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_DIFF_BG80_V4
   TCACHE.diffBg80V4Used = false;
 #endif
+  fl90::clearPvOvfDev();      // (closes standalone dead-drain across resetJobPvHacc even if PV_HACC_OFF/!PV_HACC_USED skipped pvOverflowed)
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
