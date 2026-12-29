@@ -641,6 +641,8 @@ __global__ void plddtBwdSTiledK(const real* __restrict__ W, const int* __restric
   __syncthreads();
   const int tok = a2t[a], sl = slot[a], cBase = blockIdx.y * 64 + hw;
   const real* wSlot = W + (size_t)sl * Cs * bins;
+  // An odd channel tail can leave only the first half of a warp in this iteration.
+  const unsigned mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int c = cBase + 16 * k;
@@ -648,7 +650,7 @@ __global__ void plddtBwdSTiledK(const real* __restrict__ W, const int* __restric
     const real* wc = wSlot + (size_t)c * bins;
     real acc = 0;
     for (int b = lane; b < bins; b += 16) acc += wc[b] * shD[b];
-    for (int o = 8; o; o >>= 1) acc += __shfl_xor_sync(~0u, acc, o);
+    for (int o = 8; o; o >>= 1) acc += __shfl_xor_sync(mask, acc, o, 16);
     if (lane == 0) {
       const size_t idx = (size_t)tok * Cs + c;
       addFx(&dsn[idx], fx ? fx + idx : nullptr, acc);

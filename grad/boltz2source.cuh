@@ -411,6 +411,46 @@ __global__ void nanCountSlabsK(const real* __restrict__ w, const size_t* __restr
   if ((threadIdx.x & 31) == 0 && local) atomicAdd(bad, local);
 }
 
+// Kernel arguments snapshot the pointers at capture, including the very first redirection.
+// Keep the batch below 4 KiB even with 64-bit pointers and the other arguments.
+struct SourceGradBatch { real* p[256]; };
+__global__ void sourceSetGradPtrsK(real** dst, const SourceGradBatch batch, unsigned count) {
+  if (threadIdx.x < count) dst[threadIdx.x] = batch.p[threadIdx.x];
+}
+struct SourceGradTable {
+  std::vector<real*> last;
+  real** data = nullptr;
+  bool valid = false;
+
+  void init(size_t n) {
+    last.resize(n);
+    valid = false;
+    if (n) GK(cudaMalloc(&data, 2 * n * sizeof(real*)));
+  }
+  template <class Get>
+  real** update(bool capture, Get get) {
+    const size_t n = last.size();
+    if (!capture && valid) {
+      size_t i = 0;
+      while (i < n && last[i] == get(i)) ++i;
+      if (i == n) return data;
+    }
+    // Graph replay writes a separate table so it cannot invalidate the eager cache.
+    real** dst = capture ? data + n : data;
+    for (size_t i = 0; i < n; i += 256) {
+      SourceGradBatch batch{};
+      const unsigned count = (unsigned)std::min<size_t>(256, n - i);
+      for (unsigned j = 0; j < count; ++j) {
+        batch.p[j] = get(i + j);
+        if (!capture) last[i + j] = batch.p[j];
+      }
+      sourceSetGradPtrsK<<<1, 256, 0, STREAM>>>(dst + i, batch, count);
+    }
+    if (!capture) valid = true;
+    return dst;
+  }
+};
+
 struct Boltz2Source {
   std::vector<std::string> names;       // the sources, Boltz-2's keys
   std::vector<Param> params; Params ps; // the optimiser's parameters (w and g in the two slabs below)
@@ -420,8 +460,8 @@ struct Boltz2Source {
 
   // execution plan for gather / scatter: tiled transposes, packed slices, unique-store flags, and DETERMINISTIC / frozen metadata
   std::vector<Param*> portParams;
-  std::vector<real*> lastParamG, lastPortG;
-  real **dParamG = nullptr, **dPortG = nullptr;
+  std::vector<real*> initialPortG;
+  SourceGradTable paramTable, portTable;
   size_t *dParamOff = nullptr, *dParamN = nullptr;
   int *dChunkParam = nullptr, *dChunkFxOff = nullptr, *dSharedChunks = nullptr;
   unsigned nSharedChunks = 0;
@@ -878,10 +918,10 @@ struct Boltz2Source {
       GK(cudaMemcpyAsync(dScatterBlocks, sBlocks.data(), sBlocks.size() * sizeof(SourcePackBlock), cudaMemcpyHostToDevice, STREAM));
     }
 
-    lastParamG.resize(params.size());
-    for (size_t i = 0; i < params.size(); ++i) lastParamG[i] = params[i].g;
-    lastPortG.resize(portParams.size());
-    for (size_t i = 0; i < portParams.size(); ++i) lastPortG[i] = portParams[i]->g;
+    paramTable.init(params.size());
+    portTable.init(portParams.size());
+    initialPortG.resize(portParams.size());
+    for (size_t i = 0; i < portParams.size(); ++i) initialPortG[i] = portParams[i]->g;
   }
 
   // the port's tensors from the sources (after every optimiser step, and after swapping in the EMA). 🔴 FROM WHERE THE
@@ -909,16 +949,17 @@ struct Boltz2Source {
       if (params[i].g != g + offset[i]) customParamG = true;
     }
     if (!anyParamG) return;
+    bool customPortG = false;
+    for (size_t i = 0; i < portParams.size(); ++i) {
+      if (portParams[i]->g != initialPortG[i]) { customPortG = true; break; }
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (customParamG || customPortG) GK(cudaStreamIsCapturing(STREAM, &status));
+    if (status == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
+    const bool capture = status == cudaStreamCaptureStatusActive;
+    real** dParamG = nullptr;
     if (customParamG) {
-      bool changed = !dParamG;
-      if (!changed) {
-        for (size_t i = 0; i < params.size(); ++i) if (params[i].g != lastParamG[i]) { changed = true; break; }
-      }
-      if (changed) {
-        for (size_t i = 0; i < params.size(); ++i) lastParamG[i] = params[i].g;
-        if (!dParamG) GK(cudaMalloc(&dParamG, params.size() * sizeof(real*)));
-        GK(cudaMemcpyAsync(dParamG, lastParamG.data(), params.size() * sizeof(real*), cudaMemcpyHostToDevice, STREAM));
-      }
+      dParamG = paramTable.update(capture, [&](size_t i) { return params[i].g; });
       size_t maxN = 1;
       for (const auto& p : params) if (p.g && p.n > maxN) maxN = p.n;
       const unsigned bx = (unsigned)std::min<size_t>((maxN + 255) / 256, 256);
@@ -927,22 +968,8 @@ struct Boltz2Source {
       GK(cudaMemsetAsync(g, 0, total * sizeof(real), STREAM));
     }
 
-    bool customPortG = dPortG != nullptr;
-    if (!customPortG) {
-      for (size_t i = 0; i < portParams.size(); ++i) if (portParams[i]->g != lastPortG[i]) { customPortG = true; break; }
-    }
-    if (customPortG) {
-      bool changed = !dPortG;
-      if (!changed) {
-        for (size_t i = 0; i < portParams.size(); ++i) if (portParams[i]->g != lastPortG[i]) { changed = true; break; }
-      }
-      if (changed) {
-        for (size_t i = 0; i < portParams.size(); ++i) lastPortG[i] = portParams[i]->g;
-        if (!dPortG) GK(cudaMalloc(&dPortG, std::max<size_t>(portParams.size(), 1) * sizeof(real*)));
-        if (!portParams.empty())
-          GK(cudaMemcpyAsync(dPortG, lastPortG.data(), portParams.size() * sizeof(real*), cudaMemcpyHostToDevice, STREAM));
-      }
-    }
+    real** dPortG = nullptr;
+    if (customPortG) dPortG = portTable.update(capture, [&](size_t i) { return portParams[i]->g; });
 
     Scratch sc;
     unsigned long long* fxBuf = nullptr;
@@ -951,8 +978,7 @@ struct Boltz2Source {
       fxBuf = reinterpret_cast<unsigned long long*>(ARENA.get((nFx * 8 + sizeof(real) - 1) / sizeof(real)));
       GK(cudaMemsetAsync(fxBuf, 0, nFx * 8, STREAM));
     }
-    const SourceScatterCtx ctx{g, customParamG ? dParamG : nullptr, dParamOff, dChunkParam,
-                               customPortG ? dPortG : nullptr, fxBuf, dChunkFxOff};
+    const SourceScatterCtx ctx{g, dParamG, dParamOff, dChunkParam, dPortG, fxBuf, dChunkFxOff};
     if (nTransTiles) sourceScatterTransK<<<nTransTiles, dim3(32, 8), 0, STREAM>>>(runs, dTransTiles, mw, ctx);
     if (nScatterBlocks) sourceScatterPackedK<<<nScatterBlocks, 256, 0, STREAM>>>(runs, dScatterSlices, dScatterBlocks, mw, ctx);
     if (fxBuf) sourceFinishChunkFxK<<<nSharedChunks, 64, 0, STREAM>>>(dSharedChunks, fxBuf, ctx, total);

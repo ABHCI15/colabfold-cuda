@@ -513,6 +513,50 @@ int main(int argc, char** argv) {
       if (detDiffs) { fprintf(stderr, "DETERMINISTIC scatter differed across runs (%zu)\n", detDiffs); ++fails; }
       printf("  DETERMINISTIC scatter bitwise repeatability (5 runs): %s\n", detDiffs ? "FAIL" : "PASS (0-bit diff)");
 
+      // The first custom destinations and frozen input must be captured by value.
+      // Interleave replay with a distinct, unchanged eager set of both tables.
+      {
+        auto& src = bm.params[0];
+        auto& port = *ph.ps.all[0];
+        float *savedSrc = src.g, *savedPort = port.g, *captureG, *eagerG, *copyG;
+        const size_t bytes = src.n * sizeof(float);
+        GK(cudaMalloc(&captureG, bytes));
+        GK(cudaMalloc(&eagerG, bytes));
+        GK(cudaMalloc(&copyG, port.n * sizeof(float)));
+        const cudaStream_t prev = g::STREAM;
+        GK(cudaStreamCreateWithFlags(&g::STREAM, cudaStreamNonBlocking));
+        GK(cudaMemcpyAsync(copyG, savedPort, port.n * sizeof(float), cudaMemcpyDeviceToDevice, g::STREAM));
+        src.g = captureG;
+        port.g = nullptr;
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        GK(cudaStreamBeginCapture(g::STREAM, cudaStreamCaptureModeThreadLocal));
+        bm.scatter();
+        GK(cudaStreamEndCapture(g::STREAM, &graph));
+        GK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        src.g = eagerG;
+        port.g = copyG;
+        bm.scatter();
+        bool ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+          GK(cudaMemsetAsync(captureG, 0x7f, bytes, g::STREAM));
+          GK(cudaGraphLaunch(exec, g::STREAM));
+          for (float x : g::host(captureG, src.n)) if (x != 0.f) ok = false;
+          GK(cudaMemsetAsync(eagerG, 0x7f, bytes, g::STREAM));
+          bm.scatter();
+          auto cur = g::host(eagerG, src.n);
+          if (std::memcmp(cur.data(), refDet.data() + bm.offset[0], bytes)) ok = false;
+        }
+        if (!ok) { fprintf(stderr, "captured and eager scatter pointers crossed\n"); ++fails; }
+        src.g = savedSrc;
+        port.g = savedPort;
+        GK(cudaGraphExecDestroy(exec));
+        GK(cudaGraphDestroy(graph));
+        GK(cudaStreamDestroy(g::STREAM));
+        g::STREAM = prev;
+        GK(cudaFree(copyG)); GK(cudaFree(eagerG)); GK(cudaFree(captureG));
+      }
+
       // 2. EMA slab pointer swap check
       float* emaSlab = nullptr;
       GK(cudaMalloc(&emaSlab, bm.total * sizeof(float)));

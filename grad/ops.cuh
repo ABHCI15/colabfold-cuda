@@ -70,9 +70,10 @@ __global__ void lnFwdK(const X* __restrict__ x, const real* __restrict__ g, cons
 }
 // dx = rstd (dxhat - mean(dxhat) - xhat mean(dxhat xhat)), dxhat = dy g; dg += dy xhat, db += dy (atomics a block)
 // (FX, DETERMINISTIC: the block's partials summed in fixed point, then added through fg / fb)
+// The z-normalization parameter-only backward reuses dy as dx. Each lane owns its outputs.
 template <bool FX = false>
-__global__ void lnBwdK(const real* __restrict__ x, const real* __restrict__ dy, const real* __restrict__ g,
-                       const real* __restrict__ mean, const real* __restrict__ rstd, real* __restrict__ dx,
+__global__ void lnBwdK(const real* __restrict__ x, const real* dy, const real* __restrict__ g,
+                       const real* __restrict__ mean, const real* __restrict__ rstd, real* dx,
                        real* __restrict__ dg, real* __restrict__ db, size_t rows, int C, bool accumulate,
                        unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   extern __shared__ __align__(8) unsigned char shRaw[];   // [2 C] block partials of dg, db
@@ -245,8 +246,8 @@ inline LnSave lnForward(const LayerNorm& ln, const bf* x, real* y, size_t rows, 
 
 struct LnPairBias { const real* dnb = nullptr; const real* w = nullptr; real* part = nullptr; const real* beta = nullptr; int swapN = 0; int swapY = 0; };
 template <int N, class X = real, class DY = real, class DX = real, int HB = 0>   // (DX bf16: a bf16 running gradient)
-__global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
-                          const real* __restrict__ mean, const real* __restrict__ rstd, DX* __restrict__ dx,
+__global__ void lnBwdRegK(const X* __restrict__ x, const DY* dy, const real* __restrict__ g,
+                          const real* __restrict__ mean, const real* __restrict__ rstd, DX* dx,
                           real* __restrict__ dg, real* __restrict__ db, size_t rows, bool accumulate,
                           LnPairBias pbias = {}, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   constexpr int C = 32 * N;
@@ -531,17 +532,19 @@ inline bool lnBackwardBf(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx, s
 #undef LNREGB
   return false;
 }
+// A bf16 save contains x - mean. Untiled backward needs the expanded values and a zero mean.
+inline LnSave lnExpandedSave(const LnSave& s, size_t rows, int C) {
+  if (!s.xb) return s;
+  real* xf = ARENA.get(rows * C);
+  bfToFK<<<blocks(rows * C), 256, 0, STREAM>>>(static_cast<const bf*>(s.xb), xf, rows * C);
+  return LnSave{xf, ARENA.zeros(rows), s.rstd};
+}
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const bf* dy, real* dx, size_t rows, bool accumulate) {
   if (lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
   Scratch scratch;
   real* t = ARENA.get(rows * ln.C);
   bfToFK<<<blocks(rows * ln.C), 256, 0, STREAM>>>(dy, t, rows * ln.C);
-  LnSave f = s; f.xb = nullptr;
-  if (s.xb) {   // (centred: a zero mean)
-    real* xf = ARENA.get(rows * ln.C); bfToFK<<<blocks(rows * ln.C), 256, 0, STREAM>>>(static_cast<const bf*>(s.xb), xf, rows * ln.C);
-    f.x = xf; f.mean = ARENA.zeros(rows);
-  }
-  lnBackward(ln, f, t, dx, rows, accumulate);
+  lnBackward(ln, lnExpandedSave(s, rows, ln.C), t, dx, rows, accumulate);
 }
 // into a bf16 running gradient (BF16 mode's pair track)
 template <class DY>
@@ -553,7 +556,11 @@ inline void lnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, bf* dx, siz
 #endif
 inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx, size_t rows, bool accumulate) {
 #ifndef GRAD_F64
-  if (s.xb && lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
+  if (s.xb) {
+    Scratch scratch;
+    if (lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
+    return lnBackward(ln, lnExpandedSave(s, rows, ln.C), dy, dx, rows, accumulate);
+  }
 #endif
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
