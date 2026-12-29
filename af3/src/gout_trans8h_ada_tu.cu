@@ -556,7 +556,6 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
     }
 #endif
     cpWait<0>(); __syncthreads();
-    issueGate16(1, 1);
 
     // Phase 0b: Double-buffered 4 KB Wg stages in [32..40 KB), parking ga[0..1] in [40..48 KB) -> 0 B spills!
     auto gt = [](uint32_t v, float g0, float g1) {
