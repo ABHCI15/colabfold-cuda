@@ -3670,9 +3670,13 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
   }
   return {entry.v, entry.v + Wd};
 }
+#ifndef LF_GRID_REUSE_TG80
+#define LF_GRID_REUSE_TG80 1
+#endif
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
-                   const std::string& pre, bool tr, bool swapBias) {
+                   const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false) {
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
   //
@@ -3784,6 +3788,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
       const bool lean = shortPair(pairs, C) || mg::splitting(pair);
+      const char* qkvgScratch = haveTgQkvg && !f8 && !lean ? "tg.qkvg" : "grid.qkvg";
       const bool g128I8 = !fusedGin && !f8 && !lean && grid128_80::prepare(pre, heads, pairs, tr);
       std::string qkvg = g128I8 ? std::string() : qkvgWeight(pre, C, Wd, true);
       std::string wb = g128I8 ? std::string() : paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
@@ -3849,7 +3854,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool chainAll = true;
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
             ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain() || pairfuse80::allowBiasChain()) &&
-            lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))
+            lever("grid.chain", bytes, {qkvgScratch, "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))
           R = n;
       }
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
@@ -3939,9 +3944,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                       : (fusedColGin80 && r0 == 0 && prs == pairs) ? pairfuse80::FUSE_GOUT_GIN.out
                       : (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.out
 #if LF_GRID_QG_PACK
-                      : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
+                      : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
 #else
-                      : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
+                      : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
 #endif
         uint8_t* kv8 = (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.kv8
 #if LF_GRID_QG_PACK
@@ -5503,6 +5508,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                          M.flag("trunk.dialect.bf16TriAttBias"), mg::splitting(pair), RESIDUAL_INTO != nullptr);
   }
 #endif
+  bool haveTgQkvg = false;
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutGinOn = true;
     const size_t pairs = (size_t)n * n;
@@ -5600,6 +5606,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           // Private "tg.*" buffers (matching tout90::FUSE_GIN): "grid.*" shares SHARED_SLOT with "tri.*".
           half* tgBias = scratch<half>("tg.bias", (size_t)heads * n * stride);
           half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
+          // Both passes run on STREAM. The row consumes this full buffer before the
+          // column writes it. If either fusion declines, its ordinary projection
+          // can use the same allocation. A fused column still takes precedence.
+          haveTgQkvg = LF_GRID_REUSE_TG80 && !SCRATCH_NS;
           pairfuse80::FUSE_GIN = { true, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                    Wh(qkvg), Wh(wb), qb, tgQkvg, tgBias, n, heads, stride };
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -5722,7 +5732,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
     }
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg); stage("grid.row");
     if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
     tout90::FUSE_GIN = {};
     pairfuse80::FUSE_GIN = {};
@@ -5839,7 +5849,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg); stage("grid.col");
 #if LF_GT3_TIN8
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (!gout90::FUSE_TIN8.done) gout90::FUSE_TIN8 = {};
