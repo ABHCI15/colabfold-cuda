@@ -1,12 +1,19 @@
-// af2triout12.h - Blackwell (sm_120 / sm_121) 4-CTA/SM NC=32 VST register-exchanged triangleOut for AlphaFold 2 (cf-af2).
+// af2triout12.h - 4-CTA/SM NC=32 VST register-exchanged triangleOut for AlphaFold 2 (cf-af2).
 // Separate translation unit (af2triout12_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_TRIOUT12=0 restores stock SASS bit-exact.
 //   - Register-exchanged 32-column epilogue (half the weight stages, 16-byte coalesced BF16 pair read/write, AF2 output bias).
 //   - Supports both E4M3 (--fp8) and FP16 (--no-fp8) gates; conflict-free 8-lane FP32 LayerNorm with cold 0x1p-72f overflow guard.
-//   - 0-ULP bit-exact to stock triangleOutK<128, 4, ..., BIAS=true> across normal finite inputs; extreme-magnitude rows recover FP64 oracle via cold 0x1p-72f rescaling.
+//   - Matches the reduction order of triangleOutK<128, 4, ..., BIAS=true> for finite statistics.
 // Set -DLF_AF2_TRIOUT12=0 for 0-diff opt-out.
 #pragma once
 #ifndef LF_AF2_TRIOUT12
 #define LF_AF2_TRIOUT12 1
+#endif
+// Add native targets to sm_120/121. Bit 0: sm_89 (both gates), bits 1/2: sm_86/80 (half only).
+#ifndef LF_AF2_TRIOUT12_8X
+#define LF_AF2_TRIOUT12_8X 0
+#endif
+#if (LF_AF2_TRIOUT12_8X) < 0 || (LF_AF2_TRIOUT12_8X) > 7
+#error "LF_AF2_TRIOUT12_8X must be in [0, 7]"
 #endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -21,6 +28,12 @@ constexpr int NC      = 32;
 constexpr size_t SMEM = (size_t)128 * 72 * 2 + (size_t)2 * 64 * 4 + (size_t)2 * 128 * 4;  // 19,968 B (4 CTAs/SM in 100 KB)
 
 #if LF_AF2_TRIOUT12
+#define AF2TRIOUT12_8X_ARCH(arch) (((arch) == 890 && ((LF_AF2_TRIOUT12_8X) & 1)) || \
+                                   ((arch) == 860 && ((LF_AF2_TRIOUT12_8X) & 2)) || \
+                                   ((arch) == 800 && ((LF_AF2_TRIOUT12_8X) & 4)))
+#if LF_AF2_TRIOUT12_8X
+bool ready8x(int dev, int cc);
+#endif
 bool ready();
 void launchF8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
               const half* Wout32, const __nv_fp8_e4m3* t2, __nv_bfloat16* pair,
