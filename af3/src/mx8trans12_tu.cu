@@ -532,7 +532,7 @@ __device__ __forceinline__ void q4Transpose(uint32_t (&w)[4], int lane) {
 }
 __device__ __forceinline__ int sw128(int r, int c) { return r * 128 + (c ^ ((r & 7) << 3)); }
 __device__ __forceinline__ int sw16(int k, int c)  { return k * 16 + (c ^ ((k & 1) << 3)); }
-__device__ __forceinline__ int zsw(int r, int c)   { return r * 128 + (c ^ ((r & 3) << 3)); }
+__device__ __forceinline__ int zsw(int r, int c)   { return r * 128 + (c ^ ((r & 1) << 5) ^ ((r & 2) << 3)); }
 __device__ __forceinline__ float  ldGblF(const float* p)  { float  r; asm("ld.global.f32 %0, [%1];" : "=f"(r) : "l"(p)); return r; }
 __device__ __forceinline__ float2 ldGblF2(const float* p) { float2 r; asm("ld.global.v2.f32 {%0,%1}, [%2];" : "=f"(r.x), "=f"(r.y) : "l"(p)); return r; }
 __device__ __forceinline__ float4 ldGblF4(const float* p) { float4 r; asm("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p)); return r; }
@@ -813,13 +813,13 @@ goutMx8Trans12K(const half* __restrict__ gathered, const half* __restrict__ Wout
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const float2 v = p2f(*reinterpret_cast<const P162*>(&ps[s]));
-        float rx = v.x + __uint_as_float(ov[0][s]);
-        float ry = v.y + __uint_as_float(ov[1][s]);
+        float ox = __uint_as_float(ov[0][s]);
+        float oy = __uint_as_float(ov[1][s]);
         if (ob) {
-          rx += (s == 0 ? ob0.x : s == 1 ? ob0.z : s == 2 ? ob1.x : ob1.z);
-          ry += (s == 0 ? ob0.y : s == 1 ? ob0.w : s == 2 ? ob1.y : ob1.w);
+          ox += (s == 0 ? ob0.x : s == 1 ? ob0.z : s == 2 ? ob1.x : ob1.z);
+          oy += (s == 0 ? ob0.y : s == 1 ? ob0.w : s == 2 ? ob1.y : ob1.w);
         }
-        const P162 b = f2p(rx, ry);
+        const P162 b = f2p(v.x + ox, v.y + oy);
         o[s] = *reinterpret_cast<const uint32_t*>(&b);
       }
       *reinterpret_cast<uint4*>(Zmid + zsw(warp * 16 + g + 8 * h, cBase)) = make_uint4(o[0], o[1], o[2], o[3]);
