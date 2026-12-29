@@ -873,6 +873,7 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
     cpCommit();
   };
   load(0);
+  bool ovf = false;
   uint32_t xa[4][4];
   if (warpLive) {
 #if LN8_DEVICE && __CUDA_ARCH__ != 890
@@ -900,7 +901,9 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
         v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
         s[i] = (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
       }
-      const float rstd = rsqrtf(tree(s) * (1.f / 128.f) + 1e-5f);
+      const float sumSq = tree(s);
+      ovf |= ok && !isfinite(sumSq);
+      const float rstd = rsqrtf(sumSq * (1.f / 128.f) + 1e-5f);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[i].x * rstd * sc[i].x + of[i].x, v[i].y * rstd * sc[i].y + of[i].y), __NV_SATFINITE, __NV_E4M3);
@@ -925,6 +928,7 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
         float var = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
 #pragma unroll
         for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+        ovf |= !isfinite(var);
         const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
         const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(d0 * rstd * sc[0] + of[0], d1 * rstd * sc[1] + of[1]), __NV_SATFINITE, __NV_E4M3);
         const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(d2 * rstd * sc[2] + of[2], d3 * rstd * sc[3] + of[3]), __NV_SATFINITE, __NV_E4M3);
@@ -989,7 +993,6 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
     St[(g + 8) * 64 + 4 * n + t] = acch[n][1];
   }
   __syncwarp();
-  bool ovf = false;
 #pragma unroll 4
   for (int r = 0; r < 16; ++r) {
     if (row0 + r >= rows) break;

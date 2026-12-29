@@ -99,6 +99,19 @@ M90_DEVI uint32_t hmul2(uint32_t a, uint32_t b) {
 M90_DEVI bool hOvfBad(uint32_t h) {
   return ((h & 0x7c00u) == 0x7c00u) || ((h & 0x7c000000u) == 0x7c000000u);
 }
+// A lane owns two rows eight apart. Reduce each independently so a dead
+// fragment cannot suppress or trigger a retry for its live partner.
+template <int K>
+M90_DEVI void checkMmaRows(uint32_t& ovfH, const uint32_t (&a)[K], long long row0, long long rows) {
+  uint32_t peak0 = 0u, peak1 = 0u;
+#pragma unroll
+  for (int i = 0; i < K; i += 2) {
+    peak0 = habsMax2(peak0, a[i]);
+    peak1 = habsMax2(peak1, a[i + 1]);
+  }
+  if (row0 < rows) ovfH = habsMax2(ovfH, peak0);
+  if (row0 + 8 < rows) ovfH = habsMax2(ovfH, peak1);
+}
 
 #ifndef LF_AF2_QKVG_E8_SWZ
 #define LF_AF2_QKVG_E8_SWZ 1
@@ -376,6 +389,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
 #pragma unroll
         for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q2 += d * d; }
         for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+        if (!isfinite(q2)) ovfH |= 0x7c00u;
         const float inv = rsqrtf(q2 * (1.f / 256.f) + 1e-5f);
         const uint32_t p0 = e8x2(((v[0] - mean) * inv * sc[0] + of[0]) * 16.f, ((v[1] - mean) * inv * sc[1] + of[1]) * 16.f) |
                            (e8x2(((v[2] - mean) * inv * sc[2] + of[2]) * 16.f, ((v[3] - mean) * inv * sc[3] + of[3]) * 16.f) << 16);
@@ -392,8 +406,6 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
 
     // Sequential WGMMA + warp-staged epilogue per 128-col weight slab (single acc0[32], 0 stack frame):
     auto storeJ = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
-#pragma unroll
-      for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
       const int kind = j >> 1, halfJ = j & 1;
       const float sc = (kind == 0) ? p.sQ : (kind == 1) ? p.sK : (kind == 2) ? p.sV : p.sG;
       if constexpr (ROW_LAYOUT) {
@@ -401,6 +413,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
           const uint32_t scH = packH(sc, sc);
 #pragma unroll
           for (int hh = 0; hh < 2; ++hh) {
+            uint32_t peak = 0u;
 #if LF_AF2_QKVG_E8_SWZ
             // Four adjacent 8x8 V fragments. Each octet supplies the eight row addresses
             // of one matrix, while each quad still supplies a row of four half2 values.
@@ -410,17 +423,25 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
               const int col = (nb + (lane >> 3)) * 16;
               const uint32_t dst = su(wStg + r * 256 + qkvgCol(r, col));
               const int k = 2 * nb + hh;
+              uint32_t v[4];
+#pragma unroll
+              for (int d = 0; d < 4; ++d) {
+                v[d] = hmul2(a[k + 2 * d], scH);
+                peak = habsMax2(peak, v[d]);
+              }
               asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
-                           :: "r"(dst), "r"(hmul2(a[k], scH)), "r"(hmul2(a[k + 2], scH)),
-                              "r"(hmul2(a[k + 4], scH)), "r"(hmul2(a[k + 6], scH)) : "memory");
+                           :: "r"(dst), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]) : "memory");
             }
 #else
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
               const int col = 8 * nb + 2 * tig;
-              *reinterpret_cast<uint32_t*>(wStg + g * 256 + col * 2) = hmul2(a[2 * nb + hh], scH);
+              const uint32_t v = hmul2(a[2 * nb + hh], scH);
+              peak = habsMax2(peak, v);
+              *reinterpret_cast<uint32_t*>(wStg + g * 256 + col * 2) = v;
             }
 #endif
+            if (wRow0 + g + 8 * hh < p.rows) ovfH = habsMax2(ovfH, peak);
             __syncwarp();
             const int sr = lane >> 4, sc16 = (lane & 15) * 16;
 #pragma unroll
@@ -433,6 +454,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
             __syncwarp();
           }
         } else {
+          checkMmaRows(ovfH, a, wRow0 + g, p.rows);
           const size_t baseOff = (kind == 0 ? 0u : kind == 1 ? 512u : 1536u) + (size_t)halfJ * 128u;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -456,6 +478,7 @@ __global__ void __launch_bounds__(LayQkvgE8Fit::NTHR, 1) msaQkvgE8K(const __grid
           __syncwarp();
         }
       } else {
+        checkMmaRows(ovfH, a, wRow0 + g, p.rows);
         const size_t baseOff = (size_t)j * 128u;
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -624,8 +647,7 @@ __global__ void __launch_bounds__(LayOutLnE8::NTHR, 1) outLn90E8K(const __grid_c
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (wiw == 0 && lane == 0) barArrive(oEmpty + s);
 
-#pragma unroll
-    for (int i = 0; i < 64; ++i) ovfH = habsMax2(ovfH, outH[i]);
+    checkMmaRows(ovfH, outH, rowBase + g, p.rows);
 
     float sc[8], of[8];
     *reinterpret_cast<float4*>(sc)     = __ldg(reinterpret_cast<const float4*>(p.lnS + c0));
@@ -683,6 +705,7 @@ __global__ void __launch_bounds__(LayOutLnE8::NTHR, 1) outLn90E8K(const __grid_c
 #pragma unroll
         for (int e = 0; e < 8; ++e) { const float d = rf[e] - mean; q2 += d * d; }
         for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+        if (!isfinite(q2)) ovfH |= 0x7c00u;
         const float inv = rsqrtf(q2 * (1.f / L::C) + 1e-5f);
         const uint32_t p0 = e8x2(((rf[0] - mean) * inv * sc[0] + of[0]) * 16.f, ((rf[1] - mean) * inv * sc[1] + of[1]) * 16.f) |
                            (e8x2(((rf[2] - mean) * inv * sc[2] + of[2]) * 16.f, ((rf[3] - mean) * inv * sc[3] + of[3]) * 16.f) << 16);
@@ -787,15 +810,14 @@ __global__ void __launch_bounds__(LayColF16::NTHR, 1) msaColFlash90F16K(const __
   const uint64_t dq1 = desc64(su(sQ) + (uint32_t)(2 * cw + 1) * L::QT_B);
   uint32_t u = 0, ovfH = 0u;
 
-  auto doSoftmax = [&](const uint32_t (&sc)[16], int kBase, bool hasTail, bool firstKt,
+  auto doSoftmax = [&](const uint32_t (&sc)[16], int qr, int kBase, bool hasTail, bool firstKt,
                        float& m0, float& m1, float& l0, float& l1,
                        uint32_t (&o)[8], uint32_t (&pf)[4][4]) __attribute__((always_inline)) {
+    checkMmaRows(ovfH, sc, qr, p.N);
     float s0[16], s1[16];
     float r0 = -1e30f, r1 = -1e30f;
 #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
-      ovfH = habsMax2(ovfH, sc[2 * nb]);
-      ovfH = habsMax2(ovfH, sc[2 * nb + 1]);
       const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&sc[2 * nb]));
       const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&sc[2 * nb + 1]));
       const int c0 = kBase + 8 * nb + 2 * tig;
@@ -871,7 +893,7 @@ __global__ void __launch_bounds__(LayColF16::NTHR, 1) msaColFlash90F16K(const __
       const int kBase = kt * 64;
       const bool hasTail = (kBase + 64 > p.N);
       uint32_t pf0[4][4], pf1[4][4];
-      doSoftmax(sc0, kBase, hasTail, kt == 0, m0a, m1a, l0a, l1a, o0, pf0);
+      doSoftmax(sc0, qBase + 128 * cw + wiw * 16 + g, kBase, hasTail, kt == 0, m0a, m1a, l0a, l1a, o0, pf0);
 
       // Retire Q1*K^T, then launch P0*V overlapped with Softmax(Q1)!
       wgWait0();
@@ -886,7 +908,7 @@ __global__ void __launch_bounds__(LayColF16::NTHR, 1) msaColFlash90F16K(const __
       mmaO_F16_RS_h(o0, pf0[3], desc64(vAddr + 3072));
       wgCommit();
 
-      doSoftmax(sc1, kBase, hasTail, kt == 0, m0b, m1b, l0b, l1b, o1, pf1);
+      doSoftmax(sc1, qBase + 128 * cw + 64 + wiw * 16 + g, kBase, hasTail, kt == 0, m0b, m1b, l0b, l1b, o1, pf1);
 
 #pragma unroll
       for (int k4 = 0; k4 < 4; ++k4) fenceR(pf1[k4]);
@@ -906,9 +928,6 @@ __global__ void __launch_bounds__(LayColF16::NTHR, 1) msaColFlash90F16K(const __
     }
     if (wiw == 0 && lane == 0) barArrive(qEmpty);
 
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { ovfH = habsMax2(ovfH, o0[i]); ovfH = habsMax2(ovfH, o1[i]); }
-
     const half* qkvgH = reinterpret_cast<const half*>(p.qkvg);
     __nv_bfloat16* outB = reinterpret_cast<__nv_bfloat16*>(p.out);
     auto writeTile = [&](int qOff, float l0, float l1, const uint32_t (&o)[8]) __attribute__((always_inline)) {
@@ -919,6 +938,10 @@ __global__ void __launch_bounds__(LayColF16::NTHR, 1) msaColFlash90F16K(const __
       for (int side = 0; side < 2; ++side) {
         const int rn = qBase + qOff + wiw * 16 + side * 8 + g;
         const bool on = rn < p.N;
+        if (on) {
+#pragma unroll
+          for (int et = 0; et < 4; ++et) ovfH = habsMax2(ovfH, o[2 * et + side]);
+        }
         uint32_t gw[4] = {0u, 0u, 0u, 0u};
         if (on) {
           const uint4 gv = *reinterpret_cast<const uint4*>(qkvgH + ((size_t)col * p.N + rn) * 1024 + 768 + h * 32 + tig * 8);
@@ -1070,15 +1093,14 @@ __global__ void __launch_bounds__(LayColE8::NTHR, 1) msaColFlash90E8K(const __gr
   const uint64_t dq1 = desc32(su(sQ) + (uint32_t)(2 * cw + 1) * L::QT_B);
   uint32_t u = 0, ovfH = 0u;
 
-  auto doSoftmaxE8 = [&](const uint32_t (&sc)[16], int kBase, bool hasTail, bool firstKt,
+  auto doSoftmaxE8 = [&](const uint32_t (&sc)[16], int qr, int kBase, bool hasTail, bool firstKt,
                          float& m0, float& m1, float& l0, float& l1,
                          uint32_t (&o)[8], uint32_t (&pf)[2][4]) __attribute__((always_inline)) {
+    checkMmaRows(ovfH, sc, qr, p.N);
     float s0[16], s1[16];
     float r0 = -1e30f, r1 = -1e30f;
 #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
-      ovfH = habsMax2(ovfH, sc[2 * nb]);
-      ovfH = habsMax2(ovfH, sc[2 * nb + 1]);
       const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&sc[2 * nb]));
       const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&sc[2 * nb + 1]));
       const int c0 = kBase + 8 * nb + 2 * tig;
@@ -1154,7 +1176,7 @@ __global__ void __launch_bounds__(LayColE8::NTHR, 1) msaColFlash90E8K(const __gr
       const int kBase = kt * 64;
       const bool hasTail = (kBase + 64 > p.N);
       uint32_t pf0[2][4], pf1[2][4];
-      doSoftmaxE8(sc0, kBase, hasTail, kt == 0, m0a, m1a, l0a, l1a, o0, pf0);
+      doSoftmaxE8(sc0, qBase + 128 * cw + wiw * 16 + g, kBase, hasTail, kt == 0, m0a, m1a, l0a, l1a, o0, pf0);
 
       wgWait0();
       fenceR(sc1);
@@ -1164,7 +1186,7 @@ __global__ void __launch_bounds__(LayColE8::NTHR, 1) msaColFlash90E8K(const __gr
       mmaO_E8_RS_h(o0, pf0[1], desc64(vtAddr + 32));
       wgCommit();
 
-      doSoftmaxE8(sc1, kBase, hasTail, kt == 0, m0b, m1b, l0b, l1b, o1, pf1);
+      doSoftmaxE8(sc1, qBase + 128 * cw + 64 + wiw * 16 + g, kBase, hasTail, kt == 0, m0b, m1b, l0b, l1b, o1, pf1);
 
       fenceR(pf1[0]); fenceR(pf1[1]); fenceR(o1);
       wgFence();
@@ -1179,9 +1201,6 @@ __global__ void __launch_bounds__(LayColE8::NTHR, 1) msaColFlash90E8K(const __gr
     }
     if (wiw == 0 && lane == 0) barArrive(qEmpty);
 
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { ovfH = habsMax2(ovfH, o0[i]); ovfH = habsMax2(ovfH, o1[i]); }
-
     const uint8_t* qkvg8 = reinterpret_cast<const uint8_t*>(p.qkvg);
     uint8_t* out8 = reinterpret_cast<uint8_t*>(p.out);
     auto writeTileE8 = [&](int qOff, float l0, float l1, const uint32_t (&o)[8]) __attribute__((always_inline)) {
@@ -1192,6 +1211,10 @@ __global__ void __launch_bounds__(LayColE8::NTHR, 1) msaColFlash90E8K(const __gr
       for (int side = 0; side < 2; ++side) {
         const int rn = qBase + qOff + wiw * 16 + side * 8 + g;
         const bool on = rn < p.N;
+        if (on) {
+#pragma unroll
+          for (int et = 0; et < 4; ++et) ovfH = habsMax2(ovfH, o[2 * et + side]);
+        }
         uint2 gw = make_uint2(0u, 0u);
         if (on) gw = *reinterpret_cast<const uint2*>(qkvg8 + ((size_t)col * p.N + rn) * 1024 + 768 + h * 32 + tig * 8);
         uint32_t g4[4] = { gw.x & 0xffffu, gw.x >> 16, gw.y & 0xffffu, gw.y >> 16 };
@@ -1352,6 +1375,7 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
 #pragma unroll
           for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q2 += d * d; }
           for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+          if (!isfinite(q2)) ovfH |= 0x7c00u;
           const float inv = rsqrtf(q2 * (1.f / 256.f) + 1e-5f);
           const uint32_t p0 = e8x2(((v[0] - mean) * inv * sc[0] + of[0]) * 16.f, ((v[1] - mean) * inv * sc[1] + of[1]) * 16.f) |
                              (e8x2(((v[2] - mean) * inv * sc[2] + of[2]) * 16.f, ((v[3] - mean) * inv * sc[3] + of[3]) * 16.f) << 16);
@@ -1370,8 +1394,7 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
     const uint64_t kGbase = (uint64_t)(p.kvPack + (size_t)slot0 * 16384u + (uint32_t)cw * 2048u);
 
     auto epilogueJ = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
-#pragma unroll
-      for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
+      uint32_t peak0 = 0u, peak1 = 0u;
       const int kind = j >> 1, halfJ = j & 1;
       uint8_t* Ys = myYs0 + ((kind == 1 || kind == 2) ? (halfJ * 8192) : 0);
       const uint32_t ysA = su(Ys);
@@ -1400,6 +1423,8 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
             asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(a[2 * nb]),     "r"(gScH), "r"(bh));
             asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(a[2 * nb + 1]), "r"(gScH), "r"(bh));
           }
+          peak0 = habsMax2(peak0, h0);
+          peak1 = habsMax2(peak1, h1);
           uint16_t e0, e1;
           asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
           asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
@@ -1426,8 +1451,12 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
           const int hh = nb >> 2;
           const uint32_t off = ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * tig;
           uint16_t e0, e1;
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(hmul2(a[2 * nb],     kScH)));
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(hmul2(a[2 * nb + 1], kScH)));
+          const uint32_t v0 = hmul2(a[2 * nb],     kScH);
+          const uint32_t v1 = hmul2(a[2 * nb + 1], kScH);
+          peak0 = habsMax2(peak0, v0);
+          peak1 = habsMax2(peak1, v1);
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(v0));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(v1));
           *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + rl * 32u + off)       = e0;
           *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + (rl + 8) * 32u + off) = e1;
         }
@@ -1446,8 +1475,12 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           uint16_t eA, eB;
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(hmul2(a[2 * nb],     vScH)));
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(hmul2(a[2 * nb + 1], vScH)));
+          const uint32_t v0 = hmul2(a[2 * nb],     vScH);
+          const uint32_t v1 = hmul2(a[2 * nb + 1], vScH);
+          peak0 = habsMax2(peak0, v0);
+          peak1 = habsMax2(peak1, v1);
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(v0));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(v1));
           const uint32_t z = (uint32_t)eA | ((uint32_t)eB << 16);
           const uint32_t o1 = __shfl_xor_sync(0xffffffffu, z, 4);
           const uint32_t u = (g & 1) ? __byte_perm(o1, z, sel1) : __byte_perm(z, o1, sel1);
@@ -1468,6 +1501,8 @@ __global__ void __launch_bounds__(LayQkvgE8Pack::NTHR, 1) msaQkvgE8PackK(const _
         }
         ++kvPending;
       }
+      if (rValid && k0 + rl < p.L) ovfH = habsMax2(ovfH, peak0);
+      if (rValid && k0 + rl + 8 < p.L) ovfH = habsMax2(ovfH, peak1);
     };
 
     // Double-buffered acc0/acc1 overlap per pair jp=0..3: epilogueJ(acc0) 100% hidden under acc1, ZERO C751x!

@@ -49,9 +49,9 @@ __device__ __forceinline__ uint32_t e4x4(float a, float b, float c, float d) {
 // Bitwise 0x7C007C00u non-finite check precedes fmaxf (safe under -O2 --use_fast_math).
 __device__ __forceinline__ void quantWarp128(uint2 packed, uint8_t* __restrict__ q8,
                                              uint32_t* __restrict__ sf, size_t row,
-                                             int kb, int Mp, unsigned* __restrict__ ovf) {
+                                             int kb, int Mp, unsigned* __restrict__ ovf, bool badVar) {
   const int lane = (int)(threadIdx.x & 31);
-  const bool bad = (__vcmpeq2(packed.x & 0x7C007C00u, 0x7C007C00u) != 0) ||
+  const bool bad = badVar || (__vcmpeq2(packed.x & 0x7C007C00u, 0x7C007C00u) != 0) ||
                    (__vcmpeq2(packed.y & 0x7C007C00u, 0x7C007C00u) != 0);
   if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
   const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&packed.x));
@@ -163,7 +163,9 @@ gatedAddAdaLnW32MxK(float* __restrict__ act, const half* __restrict__ y, const h
     }
   }
   const float mean = ((s[0] + s[1]) + s[2]) * (1.f / 768.f);
-  const float inv = rsqrtf(fmaxf(((ss[0] + ss[1]) + ss[2]) * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f);
+  // Vote on the unclamped moment once per row. fmaxf hides NaN and rsqrtf(+Inf) gives zero.
+  const float rawVar = ((ss[0] + ss[1]) + ss[2]) * (1.f / 768.f) - mean * mean;
+  const float inv = rsqrtf(fmaxf(rawVar, 0.f) + 1e-5f);
   const int rows = 5 * period;
   const int Mp = (rows + 127) & ~127;
 #pragma unroll
@@ -179,7 +181,7 @@ gatedAddAdaLnW32MxK(float* __restrict__ act, const half* __restrict__ y, const h
     if constexpr (DUAL_HALF) {
       *reinterpret_cast<uint2*>(out + base + (size_t)(h * 128)) = packed;
     }
-    quantWarp128(packed, q8, sf, row, h, Mp, ovf);
+    quantWarp128(packed, q8, sf, row, h, Mp, ovf, h == 0 && !isfinite(rawVar));
   }
   padScaleTail(sf, rows, Mp);
 #else
@@ -294,7 +296,8 @@ gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const h
 #pragma unroll
   for (int sm = 0; sm < NS; ++sm) {
     const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
-    const float inv = rsqrtf(fmaxf((red[0][sm].y + red[1][sm].y + red[2][sm].y) * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f);
+    const float rawVar = (red[0][sm].y + red[1][sm].y + red[2][sm].y) * (1.f / 768.f) - mean * mean;
+    const float inv = rsqrtf(fmaxf(rawVar, 0.f) + 1e-5f);
     const size_t row = (size_t)sm * (size_t)period + token;
     const size_t base = row * 768u + (size_t)c;
 #pragma unroll
@@ -308,7 +311,7 @@ gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const h
       if constexpr (DUAL_HALF) {
         *reinterpret_cast<uint2*>(out + base + (size_t)(h * 128)) = packed;
       }
-      quantWarp128(packed, q8, sf, row, warp * 2 + h, Mp, ovf);
+      quantWarp128(packed, q8, sf, row, warp * 2 + h, Mp, ovf, h == 0 && !isfinite(rawVar));
     }
   }
   padScaleTail(sf, rows, Mp);

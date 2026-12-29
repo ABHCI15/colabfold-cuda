@@ -207,6 +207,7 @@ __global__ void __launch_bounds__(Lay::NTHR, 1) rowqkvg90K(const __grid_constant
           for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q2 += d * d; }
 #pragma unroll
           for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+          if (!isfinite(q2)) ovfH |= 0x7c00u;
           const float inv = rsqrtf(q2 * (1.f / 256.f) + 1e-5f);
           const uint32_t p0 = e8x2(((v[0] - mean) * inv * sc[0] + of[0]) * 16.f, ((v[1] - mean) * inv * sc[1] + of[1]) * 16.f) |
                              (e8x2(((v[2] - mean) * inv * sc[2] + of[2]) * 16.f, ((v[3] - mean) * inv * sc[3] + of[3]) * 16.f) << 16);
@@ -238,8 +239,7 @@ __global__ void __launch_bounds__(Lay::NTHR, 1) rowqkvg90K(const __grid_constant
     };
 
     auto storeJ = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
-#pragma unroll
-      for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
+      uint32_t peak0 = 0u, peak1 = 0u;
       const int kind = j >> 1, halfJ = j & 1;
       const float sc = (kind == 0) ? p.sQ : (kind == 1) ? p.sK : (kind == 2) ? p.sV : p.sG;
       // The ring holds three pieces; V takes two. Leave in flight only as many as do not lie where this one goes
@@ -262,8 +262,12 @@ __global__ void __launch_bounds__(Lay::NTHR, 1) rowqkvg90K(const __grid_constant
         for (int nb = 0; nb < 16; ++nb) {
           uint8_t* y = nb < 8 ? y0 : y1;
           const uint32_t off = ((((uint32_t)nb ^ (uint32_t)g) & 7u) << 4) + 4u * tig;
-          *reinterpret_cast<uint32_t*>(y + lr * 128 + off)       = hmul2(a[2 * nb], scH);
-          *reinterpret_cast<uint32_t*>(y + (lr + 8) * 128 + off) = hmul2(a[2 * nb + 1], scH);
+          const uint32_t v0 = hmul2(a[2 * nb], scH);
+          const uint32_t v1 = hmul2(a[2 * nb + 1], scH);
+          peak0 = habsMax2(peak0, v0);
+          peak1 = habsMax2(peak1, v1);
+          *reinterpret_cast<uint32_t*>(y + lr * 128 + off)       = v0;
+          *reinterpret_cast<uint32_t*>(y + (lr + 8) * 128 + off) = v1;
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -279,6 +283,8 @@ __global__ void __launch_bounds__(Lay::NTHR, 1) rowqkvg90K(const __grid_constant
           if (kind == 3) { const float2 bv = *reinterpret_cast<const float2*>(sGb + halfJ * 128 + col); b0 = bv.x; b1 = bv.y; }
           const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb]));
           const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&a[2 * nb + 1]));
+          peak0 = habsMax2(peak0, a[2 * nb]);
+          peak1 = habsMax2(peak1, a[2 * nb + 1]);
           const uint32_t off = ((((uint32_t)(nb >> 1) ^ (uint32_t)g) & 7u) << 4) + 8u * (nb & 1) + 2u * tig;
           *reinterpret_cast<uint16_t*>(y0 + lr * 128 + off)       = (uint16_t)e8x2(fmaf(f0.x, sc, b0), fmaf(f0.y, sc, b1));
           *reinterpret_cast<uint16_t*>(y0 + (lr + 8) * 128 + off) = (uint16_t)e8x2(fmaf(f1.x, sc, b0), fmaf(f1.y, sc, b1));
@@ -288,6 +294,8 @@ __global__ void __launch_bounds__(Lay::NTHR, 1) rowqkvg90K(const __grid_constant
         if (elect && row0 < p.rows)
           outTile(&p.tm_o, su(y0), (kind == 0 ? 0 : kind == 1 ? 512 : 1536) + halfJ * 128, (int)row0);
       }
+      if (row0 + lr < p.rows) ovfH = habsMax2(ovfH, peak0);
+      if (row0 + lr + 8 < p.rows) ovfH = habsMax2(ovfH, peak1);
       if (elect) asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     };
 

@@ -80,6 +80,13 @@ FL90_DEVI void tokCheckApproxOvf(__half2 peaks, float l0, float l1, int i0, int 
   const bool bad1 = (i1 < n) && ((pc & 0x80000000u) || !isfinite(l1) || !(l1 > 0.f));
   if ((bad0 || bad1) && ovf) atomicExch(ovf, 1u);
 }
+// A finite positive sum can give an infinite half reciprocal. Check the
+// actual broadcast scale, since multiple keys at the same peak can be safe.
+FL90_DEVI void tokCheckHalfInv(__half2 a, __half2 b, int i0, int i1, int n, unsigned* ovf) {
+  const bool bad0 = i0 < n && (asU32(a) & 0x7c00u) == 0x7c00u;
+  const bool bad1 = i1 < n && (asU32(b) & 0x7c00u) == 0x7c00u;
+  if ((bad0 || bad1) && ovf) atomicExch(ovf, 1u);
+}
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a));
@@ -626,6 +633,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   if (B8 && p.g8) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+    tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
     const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
@@ -644,6 +652,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     }
   } else   if (p.halfEpi) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+    tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -1315,6 +1324,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     const float inv0 = scV / l0, inv1 = scV / l1;
     if (B8 && p.g8) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
       const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
@@ -1333,6 +1343,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       }
     } else     if (p.halfEpi) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
         const int e = et * 8 + tig * 2;
@@ -1995,6 +2006,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     const float inv0 = scV / l0, inv1 = scV / l1;
     if (B8 && p.g8) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
       const uint8_t* Gs8 = reinterpret_cast<const uint8_t*>(Gs);
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
@@ -2006,6 +2018,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
       }
     } else     if (p.halfEpi) {
       const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+      tokCheckHalfInv(inv0h, inv1h, i0, i1, n, p.pvOvf);
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
         const int e = et * 8 + tig * 2;

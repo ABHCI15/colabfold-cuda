@@ -395,8 +395,7 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
     };
     auto epilogueJE8 = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
       if (!ktValid) return;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
+      uint32_t peak0 = 0u, peak1 = 0u;
 
       // Wait for the older ping-pong buffer (2 steps ago) to finish TMA read!
       if (pending >= 2) {
@@ -415,8 +414,12 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
           const int hh = nb >> 2;
           const uint32_t off = ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * tig;
           uint16_t e0, e1;
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(hmul2(a[2 * nb],     scH)));
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(hmul2(a[2 * nb + 1], scH)));
+          const uint32_t v0 = hmul2(a[2 * nb],     scH);
+          const uint32_t v1 = hmul2(a[2 * nb + 1], scH);
+          peak0 = habsMax2(peak0, v0);
+          peak1 = habsMax2(peak1, v1);
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(v0));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(v1));
           *reinterpret_cast<uint16_t*>(Ys + hh * 2560u + rl * 32u + off)       = e0;
           *reinterpret_cast<uint16_t*>(Ys + hh * 2560u + (rl + 8) * 32u + off) = e1;
         }
@@ -436,8 +439,12 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           uint16_t eA, eB;
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(hmul2(a[2 * nb],     vScH)));
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(hmul2(a[2 * nb + 1], vScH)));
+          const uint32_t v0 = hmul2(a[2 * nb],     vScH);
+          const uint32_t v1 = hmul2(a[2 * nb + 1], vScH);
+          peak0 = habsMax2(peak0, v0);
+          peak1 = habsMax2(peak1, v1);
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(v0));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(v1));
           const uint32_t z = (uint32_t)eA | ((uint32_t)eB << 16);
           const uint32_t o1 = __shfl_xor_sync(0xffffffffu, z, 4);
           const uint32_t u = (g & 1) ? __byte_perm(o1, z, sel1) : __byte_perm(z, o1, sel1);
@@ -467,6 +474,8 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
           uint32_t h0, h1;
           asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(a[2 * nb]),     "r"(gScH), "r"(bh));
           asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(a[2 * nb + 1]), "r"(gScH), "r"(bh));
+          peak0 = habsMax2(peak0, h0);
+          peak1 = habsMax2(peak1, h1);
 #if LF_AF2_COLPACK_G8
           const uint16_t e0 = sigG8x2(h0), e1 = sigG8x2(h1);
 #else
@@ -490,6 +499,8 @@ msaColQkvgE8PackK(const __grid_constant__ ColQkvgE8PackParams p) {
         }
       }
       ++pending;
+      if (64 * kt + rl < p.N) ovfH = habsMax2(ovfH, peak0);
+      if (64 * kt + rl + 8 < p.N) ovfH = habsMax2(ovfH, peak1);
     };
 
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJ(7)!
@@ -1023,8 +1034,7 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
     };
     auto epilogueJF16 = [&](const uint32_t (&a)[32], int j) __attribute__((always_inline)) {
       if (!ktValid) return;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) ovfH = habsMax2(ovfH, a[k]);
+      uint32_t peak0 = 0u, peak1 = 0u;
 
       const int kind = j >> 1, halfJ = j & 1, h0 = halfJ * 4;
 #if LF_AF2_COLPACK_G8
@@ -1049,6 +1059,8 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
               const uint32_t bh = packH(bv.x, bv.y);
               const uint32_t v0 = hmul2(asU32(__hadd2(asH2(a[2 * nb]),     asH2(bh))), hHalf);
               const uint32_t v1 = hmul2(asU32(__hadd2(asH2(a[2 * nb + 1]), asH2(bh))), hHalf);
+              peak0 = habsMax2(peak0, v0);
+              peak1 = habsMax2(peak1, v1);
               *reinterpret_cast<uint16_t*>(dst + sub * 2048u + rl * 32u + lc)       = sigG8x2(v0);
               *reinterpret_cast<uint16_t*>(dst + sub * 2048u + (rl + 8) * 32u + lc) = sigG8x2(v1);
             }
@@ -1065,6 +1077,8 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
           }
           ++pending;
         }
+        if (64 * kt + rl < p.N) ovfH = habsMax2(ovfH, peak0);
+        if (64 * kt + rl + 8 < p.N) ovfH = habsMax2(ovfH, peak1);
         return;
       }
 #endif
@@ -1083,6 +1097,8 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
             uint32_t v0 = a[2 * nb], v1 = a[2 * nb + 1];
             if (kind == 0) { v0 = hmul2(v0, qScH); v1 = hmul2(v1, qScH); }
             else if (kind == 2) { v0 = hmul2(v0, vScH); v1 = hmul2(v1, vScH); }
+            peak0 = habsMax2(peak0, v0);
+            peak1 = habsMax2(peak1, v1);
             const uint32_t off = (((uint32_t)nh ^ sw64) << 4) + (uint32_t)tig * 4u;
             *reinterpret_cast<uint32_t*>(dst + rl * 64u + off)       = v0;
             *reinterpret_cast<uint32_t*>(dst + (rl + 8) * 64u + off) = v1;
@@ -1096,6 +1112,8 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
             const uint32_t bh = packH(bv.x, bv.y);
             const uint32_t v0 = asU32(__hadd2(asH2(a[2 * nb]),     asH2(bh)));
             const uint32_t v1 = asU32(__hadd2(asH2(a[2 * nb + 1]), asH2(bh)));
+            peak0 = habsMax2(peak0, v0);
+            peak1 = habsMax2(peak1, v1);
             *reinterpret_cast<uint32_t*>(dst + rl * 64u + lc * 2u)       = v0;
             *reinterpret_cast<uint32_t*>(dst + (rl + 8) * 64u + lc * 2u) = v1;
           }
@@ -1112,6 +1130,8 @@ msaColQkvgF16PackK(const __grid_constant__ ColQkvgF16PackParams p) {
         }
         ++pending;
       }
+      if (64 * kt + rl < p.N) ovfH = habsMax2(ovfH, peak0);
+      if (64 * kt + rl + 8 < p.N) ovfH = habsMax2(ovfH, peak1);
     };
 
     // Double-buffered acc0/acc1 overlap per pair jp=0..3 + early xEmpty release before epilogueJF16(7)!

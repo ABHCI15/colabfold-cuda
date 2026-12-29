@@ -261,6 +261,8 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
   __syncwarp();
 
   // Phase 1.5: Exact sm_89 pairTransition8hK LayerNorm from Zmid SMEM -> E4M3 xa8[4][4]
+  // A nonfinite sum of squares can yield a finite zero after rsqrtf.
+  bool ovf = false;
   uint32_t xa8[4][4] = {};
   {
     float sc[4], of[4];
@@ -285,6 +287,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
         float var = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
 #pragma unroll
         for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+        ovf |= !isfinite(var);
         const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
         const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(d0 * rstd * sc[0] + of[0], d1 * rstd * sc[1] + of[1]), __NV_SATFINITE, __NV_E4M3);
         const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(d2 * rstd * sc[2] + of[2], d3 * rstd * sc[3] + of[3]), __NV_SATFINITE, __NV_E4M3);
@@ -339,7 +342,6 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
   }
 
   // Phase 3: Register-direct q4Transpose epilogue + Zmid from SMEM -> coalesced uint4 pair stores
-  bool ovf = false;
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     const int cBase = nC * 32 + tig * 8;
@@ -463,6 +465,7 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
   P16* Zmid = reinterpret_cast<P16*>(smem);
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 
+  bool ovf = false;
   uint32_t ga[KS][4];
   if constexpr (MAKE_GATE) {
     // Prologue (go12::GATE_OUT12): prefetch Wg(0) while computing exact gridOutGK LN_att(pair) -> Ls [0..32 KB)
@@ -505,7 +508,9 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
           const float d0 = v[i].x - mean, d1 = v[i].y - mean, d2 = v[i].z - mean, d3 = v[i].w - mean;
           a.x += d0 * d0; a.y += d1 * d1; a.z += d2 * d2; a.w += d3 * d3;
         }
-        const float inv = rsqrtf(tree(q) / 128 + 1e-5f);
+        const float sumSq = tree(q);
+        ovf |= ok && !isfinite(sumSq);
+        const float inv = rsqrtf(sumSq / 128 + 1e-5f);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int c = tig * 4 + 16 * i;
@@ -547,6 +552,7 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
         for (int k = 0; k < 4; ++k) { const float d = v[k] - mean; q += d * d; }
 #pragma unroll
         for (int o = 16; o; o >>= 1) { q += __shfl_xor_sync(~0u, q, o); }
+        ovf |= rok && !isfinite(q);
         const float inv = rsqrtf(q / C + 1e-5f);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -740,7 +746,9 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
         v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
         s[i] = (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
       }
-      const float rstd = rsqrtf(tree(s) * (1.f / 128.f) + 1e-5f);
+      const float sumSq = tree(s);
+      ovf |= ok && !isfinite(sumSq);
+      const float rstd = rsqrtf(sumSq * (1.f / 128.f) + 1e-5f);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         uint32_t q = 0u;
@@ -784,6 +792,7 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
         float var = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
 #pragma unroll
         for (int o = 16; o; o >>= 1) { var += __shfl_xor_sync(~0u, var, o); }
+        ovf |= !isfinite(var);
         const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
         const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(d0 * rstd * sc[0] + of[0], d1 * rstd * sc[1] + of[1]), __NV_SATFINITE, __NV_E4M3);
         const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(d2 * rstd * sc[2] + of[2], d3 * rstd * sc[3] + of[3]), __NV_SATFINITE, __NV_E4M3);
@@ -850,7 +859,6 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
   }
 
   // Phase 3: Register-direct q4Transpose epilogue + Zmid from SMEM -> coalesced uint4 pair stores
-  bool ovf = false;
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     const int cBase = nC * 32 + tig * 8;
@@ -888,7 +896,6 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
       }
     }
   }
-  if (__any_sync(0xFFFFFFFFu, ovf) && lane == 0 && pvOvf) { atomicExch(pvOvf, 1u); }
 
   // Phase 4 (optional NH == 16): Exact lnHeadsK<128, 16, 8, P16> off Z_new in Zmid SMEM
   if constexpr (NH > 0) {
@@ -931,7 +938,9 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
         }
       }
       meanH[h] = mn;
-      invH[h] = rsqrtf(reduceScalar(qu) / C + 1e-5f);
+      const float sumSq = reduceScalar(qu);
+      ovf |= ok && !isfinite(sumSq);
+      invH[h] = rsqrtf(sumSq / C + 1e-5f);
     }
     uint32_t xaH[KS][4];
 #pragma unroll
@@ -995,6 +1004,7 @@ goutTrans8hSm12K(const half* __restrict__ gathered, const half* __restrict__ Wou
       }
     }
   }
+  if (__any_sync(0xFFFFFFFFu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #else
   (void)gathered; (void)Wout; (void)ob; (void)Wq; (void)goGamma; (void)goBeta; (void)qb;
   (void)pairF; (void)lnScale; (void)lnOffset; (void)W1t; (void)W2h;
