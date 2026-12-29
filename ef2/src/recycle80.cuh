@@ -116,11 +116,12 @@ recycle80K(const B16* __restrict__ lm, const TI* __restrict__ zi, const float* _
 template <class TI>
 inline bool run(const B16* lm, const TI* zi, B16* z, size_t rows) {
   // Match the loaded specialization as well as the device. A T4's PTX carries an empty body.
-  static const bool native = [] {
+  static LF_TLS const bool native = [] {
     const int cc = ccOf();
     if (cc != 80 && cc != 86 && cc != 89) return false;
     cudaFuncAttributes a;
-    return cudaFuncGetAttributes(&a, recycle80K<TI>) == cudaSuccess && a.ptxVersion == cc && a.binaryVersion == cc;
+    if (cudaFuncGetAttributes(&a, recycle80K<TI>) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    return a.ptxVersion == cc && a.binaryVersion == cc;
   }();
   if (!native || !rows || rows > (size_t)0x7fffffff * BM) return false;
   const uintptr_t l = (uintptr_t)lm, p = (uintptr_t)z;
