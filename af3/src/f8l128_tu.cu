@@ -441,9 +441,10 @@ bool ready() {
 }
 
 #if LF_F8L128_SM89
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 static bool prepKernelSm89(const void* fn) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89) {
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89 || a.numRegs <= 4) {
     (void)cudaGetLastError();
     return false;
   }
@@ -455,19 +456,16 @@ static bool prepKernelSm89(const void* fn) {
 }
 
 bool readySm89() {
-  // An sm_89 image made by an older compiler carries these kernels with an empty body (F8L128_DEV above), and its
-  // attributes look like the real ones': the compiler's version decides.
-#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
   return prepKernelSm89((const void*)flash8L128Sm12K<false, true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, false>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, false>);
-#else
-  return false;
-#endif
 }
+#else
+bool readySm89() { return false; }
+#endif
 #endif
 
 template <bool SPEC, bool LINES, bool NOGATE>

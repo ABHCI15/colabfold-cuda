@@ -43,12 +43,17 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
 #if LF_F8L128_SM89 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm89Ready() {
   if (ccOf() != 89 || !fitsSmem(f8l128::SMEM)) return false;
-  static LF_TLS int state = -1;
-  if (state < 0) {
-    if (capturingNow()) return false;
-    state = f8l128::readySm89() ? 1 : 0;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return state == 1;
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = f8l128::readySm89() ? 1 : -1;
+  }
+  return state[dev] > 0;
 }
 inline bool flash8L128Sm89Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
                               const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
