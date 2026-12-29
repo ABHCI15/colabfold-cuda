@@ -9,6 +9,9 @@
 #ifndef LF_ATOM12_FQ_ADALN2R
 #define LF_ATOM12_FQ_ADALN2R 1
 #endif
+#ifndef LF_ATOM12_FQ_START2R
+#define LF_ATOM12_FQ_START2R 1
+#endif
 
 #if LF_ATOM12_FQ
 
@@ -67,6 +70,150 @@ atomStartQkv12K(const StartQkvW8Args p) {
   PDL_WAIT();
   PDL_TRIGGER();
 
+#if LF_ATOM12_FQ_START2R
+  {
+    const int rStart = row0 + warp * 8;
+    int samp0 = 0, qr0 = 0;
+    if (rStart < p.A) {
+      const unsigned ru = (unsigned)rStart, q1u = (unsigned)p.q1;
+      samp0 = (rStart < p.q1) ? 0 : (int)(ru / q1u);
+      qr0 = (rStart < p.q1) ? rStart : (int)(ru - (unsigned)samp0 * q1u);
+    }
+    auto doLn = [&](bool ok, int row, float4 v, float4 qs, float4 qh, float4 ks, float4 kh, uint2& hq, uint2& hk) {
+      hq = make_uint2(0u, 0u); hk = make_uint2(0u, 0u);
+      if (!ok) return;
+      *reinterpret_cast<float4*>(p.act + (size_t)row * 128 + c4) = v;
+      float n0, n1, n2, n3;
+      if constexpr (!RAW && !CHAINED) {
+        // Matches encoderStart2DK / broadcastSkip2DK one-pass LayerNorm bit-for-bit.
+        float sum = (v.x + v.y) + (v.z + v.w);
+        float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+#pragma unroll
+        for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); ss += __shfl_xor_sync(~0u, ss, o); }
+        const float mean = sum * (1.f / 128.f);
+        const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + 1e-5f), mi = -mean * inv;
+        n0 = fmaf(v.x, inv, mi); n1 = fmaf(v.y, inv, mi); n2 = fmaf(v.z, inv, mi); n3 = fmaf(v.w, inv, mi);
+      } else {
+        float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+        const float mean = sum * (1.f / 128.f);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        float qv = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
+        const float inv = rsqrtf(qv * (1.f / 128.f) + adaEps<RAW>());
+        n0 = d0 * inv; n1 = d1 * inv; n2 = d2 * inv; n3 = d3 * inv;
+      }
+      const float q0v = qs.x * n0 + qh.x, q1v = qs.y * n1 + qh.y, q2v = qs.z * n2 + qh.z, q3v = qs.w * n3 + qh.w;
+      hq = f4u2(q0v, q1v, q2v, q3v);
+      if constexpr (CHAINED) {
+        float s2 = (q0v + q1v) + (q2v + q3v);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(~0u, s2, o);
+        const float m2 = s2 * (1.f / 128.f);
+        const float e0 = q0v - m2, e1 = q1v - m2, e2 = q2v - m2, e3 = q3v - m2;
+        float v2 = (e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v2 += __shfl_xor_sync(~0u, v2, o);
+        const float inv2 = rsqrtf(v2 * (1.f / 128.f) + adaEps<RAW>());
+        hk = f4u2(ks.x * (e0 * inv2) + kh.x, ks.y * (e1 * inv2) + kh.y, ks.z * (e2 * inv2) + kh.z, ks.w * (e3 * inv2) + kh.w);
+      } else {
+        hk = f4u2(ks.x * n0 + kh.x, ks.y * n1 + kh.y, ks.z * n2 + kh.z, ks.w * n3 + kh.w);
+      }
+    };
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const int srow0 = warp * 8 + bi * 2, srow1 = srow0 + 1;
+      const int rowA = row0 + srow0, rowB = row0 + srow1;
+      const int sampA = samp0, qrA = qr0;
+      if (++qr0 >= p.q1) { qr0 = 0; ++samp0; }
+      const int sampB = samp0, qrB = qr0;
+      if (++qr0 >= p.q1) { qr0 = 0; ++samp0; }
+      const bool okA = rowA < p.A, okB = rowB < p.A;
+
+      float gmA = 0.f, qmA = 0.f, gmB = 0.f, qmB = 0.f;
+      if (okA) { gmA = __ldg(p.stGm + qrA); qmA = __ldg(p.stQm + qrA); }
+      if (okB) { gmB = __ldg(p.stGm + qrB); qmB = __ldg(p.stQm + qrB); }
+
+      const bool nzA = okA && (gmA != 0.f), nzB = okB && (gmB != 0.f);
+      int idxA = 0, idxB = 0;
+      if (nzA) idxA = __ldg(p.stIdx + qrA);
+      if (nzB) idxB = __ldg(p.stIdx + qrB);
+
+      float4 qA{}, qB{};
+      if (okA) qA = __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)(START_SRC == 1 ? qrA : rowA) * 128 + c4));
+      if (okB) qB = __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)(START_SRC == 1 ? qrB : rowB) * 128 + c4));
+
+      float4 vA{}, vB{};
+      if constexpr (START_SRC == 1) {
+        float p0A = 0.f, p1A = 0.f, p2A = 0.f, p0B = 0.f, p1B = 0.f, p2B = 0.f;
+        if (nzA) {
+          const float* pp = p.stX + ((size_t)idxA + (size_t)sampA * p.stN) * 3;
+          p0A = __ldg(pp); p1A = __ldg(pp + 1); p2A = __ldg(pp + 2);
+        }
+        if (nzB) {
+          const float* pp = p.stX + ((size_t)idxB + (size_t)sampB * p.stN) * 3;
+          p0B = __ldg(pp); p1B = __ldg(pp + 1); p2B = __ldg(pp + 2);
+        }
+        if (okA) {
+          float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+          if (nzA) {
+            u.x = fmaf(p0A, wp0.x, fmaf(p1A, wp1.x, p2A * wp2.x));
+            u.y = fmaf(p0A, wp0.y, fmaf(p1A, wp1.y, p2A * wp2.y));
+            u.z = fmaf(p0A, wp0.z, fmaf(p1A, wp1.z, p2A * wp2.z));
+            u.w = fmaf(p0A, wp0.w, fmaf(p1A, wp1.w, p2A * wp2.w));
+          }
+          vA = make_float4(fmaf(u.x, qmA, qA.x), fmaf(u.y, qmA, qA.y), fmaf(u.z, qmA, qA.z), fmaf(u.w, qmA, qA.w));
+        }
+        if (okB) {
+          float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+          if (nzB) {
+            u.x = fmaf(p0B, wp0.x, fmaf(p1B, wp1.x, p2B * wp2.x));
+            u.y = fmaf(p0B, wp0.y, fmaf(p1B, wp1.y, p2B * wp2.y));
+            u.z = fmaf(p0B, wp0.z, fmaf(p1B, wp1.z, p2B * wp2.z));
+            u.w = fmaf(p0B, wp0.w, fmaf(p1B, wp1.w, p2B * wp2.w));
+          }
+          vB = make_float4(fmaf(u.x, qmB, qB.x), fmaf(u.y, qmB, qB.y), fmaf(u.z, qmB, qB.z), fmaf(u.w, qmB, qB.w));
+        }
+      } else {
+        float4 uA = make_float4(0.f, 0.f, 0.f, 0.f), uB = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (nzA) {
+          const int tokA = (p.stDense == 24) ? (int)((unsigned)idxA / 24u) : (int)((unsigned)idxA / (unsigned)p.stDense);
+          uA = __ldg(reinterpret_cast<const float4*>(p.stX + ((size_t)tokA + (size_t)sampA * p.stN) * 128 + c4));
+        }
+        if (nzB) {
+          const int tokB = (p.stDense == 24) ? (int)((unsigned)idxB / 24u) : (int)((unsigned)idxB / (unsigned)p.stDense);
+          uB = __ldg(reinterpret_cast<const float4*>(p.stX + ((size_t)tokB + (size_t)sampB * p.stN) * 128 + c4));
+        }
+        if (okA) vA = make_float4((uA.x + qA.x) * qmA, (uA.y + qA.y) * qmA, (uA.z + qA.z) * qmA, (uA.w + qA.w) * qmA);
+        if (okB) vB = make_float4((uB.x + qB.x) * qmB, (uB.y + qB.y) * qmB, (uB.z + qB.z) * qmB, (uB.w + qB.w) * qmB);
+      }
+
+      float4 qsA{}, qhA{}, ksA{}, khA{};
+      if (okA) {
+        qsA = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)qrA * 128 + c4));
+        qhA = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)qrA * 128 + c4));
+        ksA = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)qrA * 128 + c4));
+        khA = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)qrA * 128 + c4));
+      }
+      uint2 hqA, hkA, hqB, hkB;
+      doLn(okA, rowA, vA, qsA, qhA, ksA, khA, hqA, hkA);
+      float4 qsB{}, qhB{}, ksB{}, khB{};
+      if (okB) {
+        qsB = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)qrB * 128 + c4));
+        qhB = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)qrB * 128 + c4));
+        ksB = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)qrB * 128 + c4));
+        khB = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)qrB * 128 + c4));
+      }
+      doLn(okB, rowB, vB, qsB, qhB, ksB, khB, hqB, hkB);
+      *reinterpret_cast<uint2*>(sXq + xSw128(srow0, c4)) = hqA;
+      *reinterpret_cast<uint2*>(sXk + xSw128(srow0, c4)) = hkA;
+      *reinterpret_cast<uint2*>(sXq + xSw128(srow1, c4)) = hqB;
+      *reinterpret_cast<uint2*>(sXk + xSw128(srow1, c4)) = hkB;
+    }
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int srow = warp * 8 + i;
@@ -151,6 +298,7 @@ atomStartQkv12K(const StartQkvW8Args p) {
     *reinterpret_cast<uint2*>(sXq + xSw128(srow, c4)) = hq;
     *reinterpret_cast<uint2*>(sXk + xSw128(srow, c4)) = hk;
   }
+#endif
   __syncthreads();
 
   const int side = warp >> 2, mw = warp & 3;

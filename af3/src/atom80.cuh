@@ -44,6 +44,9 @@
 #ifndef LF_ATOM80_ATT2H_SM12
 #define LF_ATOM80_ATT2H_SM12 1
 #endif
+#ifndef LF_ATOM80_FFN_ADALN2R_SM12
+#define LF_ATOM80_FFN_ADALN2R_SM12 1
+#endif
 // Opt-in: Boltz-2 up-gated (UP=true) exact 16-bit W10 super-kernel on Ampere (sm_80..sm_88).
 // Default 0 until FoldBench-scored; enable with --define=LF_ATOM80_BOLTZ_W10=1.
 #ifndef LF_ATOM80_BOLTZ_W10
@@ -411,6 +414,69 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   }
 
   // Phase 2: gatedAddAdaLn (8 warps x 8 rows/warp, 1 warp/row coalesced float4) -> tn in sX
+#if LF_ATOM80_FFN_ADALN2R_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  {
+    const int rStart = row0 + warp * 8;
+    int pr0 = (rStart < A) ? ((rStart < q1) ? rStart : (int)((unsigned)rStart % (unsigned)q1)) : 0;
+    auto doRow = [&](bool ok, int srow, int row, float4 v, uint2 ayG, float4 gv, float4 sc, float4 sh) -> uint2 {
+      if (!ok) return make_uint2(0u, 0u);
+      if constexpr (NO_RES) {
+        if constexpr (HAS_TR2) {
+          if (attOut) *reinterpret_cast<uint2*>(attOut + (size_t)row * 128 + c4) = *reinterpret_cast<const uint2*>(sAtt + xSw128(srow, c4));
+        }
+      } else {
+        const uint2 ay = HAS_TR2 ? *reinterpret_cast<const uint2*>(sAtt + xSw128(srow, c4)) : ayG;
+        const float4 dv = u2f4(ay);
+        v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+        if constexpr (SACT) {
+          *reinterpret_cast<float4*>(sAct + (size_t)srow * 128 + c4) = v;
+        } else {
+          *reinterpret_cast<float4*>(act + (size_t)row * 128 + c4) = v;
+        }
+      }
+      float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+      const float mean = sum * (1.f / 128.f);
+      const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+      float qv = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
+      const float inv = rsqrtf(qv * (1.f / 128.f) + adaEps<RAW>());
+      return f4u2(sc.x * (d0 * inv) + sh.x, sc.y * (d1 * inv) + sh.y, sc.z * (d2 * inv) + sh.z, sc.w * (d3 * inv) + sh.w);
+    };
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const int srow0 = warp * 8 + bi * 2, srow1 = srow0 + 1;
+      const int rowA = row0 + srow0, rowB = row0 + srow1;
+      const int prA = pr0; if (++pr0 >= q1) pr0 = 0;
+      const int prB = pr0; if (++pr0 >= q1) pr0 = 0;
+      const bool okA = rowA < A, okB = rowB < A;
+      float4 vA{}, vB{}, gvA{}, gvB{}, scA{}, scB{}, shA{}, shB{};
+      uint2 ayA{}, ayB{};
+      if (okA) {
+        vA = *reinterpret_cast<const float4*>(act + (size_t)rowA * 128 + c4);
+        if constexpr (!NO_RES) {
+          if constexpr (!HAS_TR2) ayA = __ldg(reinterpret_cast<const uint2*>(y + (size_t)rowA * 128 + c4));
+          gvA = __ldg(reinterpret_cast<const float4*>(gate + (size_t)prA * 128 + c4));
+        }
+        scA = __ldg(reinterpret_cast<const float4*>(scale + (size_t)prA * 128 + c4));
+        shA = __ldg(reinterpret_cast<const float4*>(shift + (size_t)prA * 128 + c4));
+      }
+      if (okB) {
+        vB = *reinterpret_cast<const float4*>(act + (size_t)rowB * 128 + c4);
+        if constexpr (!NO_RES) {
+          if constexpr (!HAS_TR2) ayB = __ldg(reinterpret_cast<const uint2*>(y + (size_t)rowB * 128 + c4));
+          gvB = __ldg(reinterpret_cast<const float4*>(gate + (size_t)prB * 128 + c4));
+        }
+        scB = __ldg(reinterpret_cast<const float4*>(scale + (size_t)prB * 128 + c4));
+        shB = __ldg(reinterpret_cast<const float4*>(shift + (size_t)prB * 128 + c4));
+      }
+      *reinterpret_cast<uint2*>(sX + xSw128(srow0, c4)) = doRow(okA, srow0, rowA, vA, ayA, gvA, scA, shA);
+      *reinterpret_cast<uint2*>(sX + xSw128(srow1, c4)) = doRow(okB, srow1, rowB, vB, ayB, gvB, scB, shB);
+    }
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int srow = warp * 8 + i;
@@ -450,6 +516,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
     }
     *reinterpret_cast<uint2*>(sX + xSw128(srow, c4)) = htn;
   }
+#endif
   __syncthreads();
 
   // Load tn into registers xa[8][4] -> frees all of work[]
@@ -615,6 +682,74 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   const int rl0 = lane >> 4;
   const int cl = (lane & 15) * 4;
   const int c = nCol + cl;
+#if LF_ATOM80_FFN_ADALN2R_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  if (out) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int lr = rl0 + i * 2;
+      const int row = row0 + mw * 16 + lr;
+      if (row >= A) continue;
+      const float4 a4 = *reinterpret_cast<const float4*>(Yw + lr * 68 + cl);
+      *reinterpret_cast<uint2*>(out + (size_t)row * 128 + c) = f4u2(a4.x, a4.y, a4.z, a4.w);
+    }
+  } else {
+    const int rStart = row0 + mw * 16 + rl0;
+    int pr0 = (rStart < A) ? ((rStart < q1) ? rStart : (int)((unsigned)rStart % (unsigned)q1)) : 0;
+    auto step2 = [&](int& pr) {
+      if (q1 == 1) pr = 0;
+      else { pr += 2; if (pr >= q1) pr -= q1; }
+    };
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const int lrA = rl0 + bi * 4, lrB = lrA + 2;
+      const int srowA = mw * 16 + lrA, srowB = srowA + 2;
+      const int rowA = row0 + srowA, rowB = row0 + srowB;
+      const int prA = pr0; step2(pr0);
+      const int prB = pr0; step2(pr0);
+      const bool okA = rowA < A, okB = rowB < A;
+      float4 xvA{}, xvB{}, tgvA{}, tgvB{}, gvA{}, gvB{};
+      uint2 ayA{}, ayB{};
+      float pmA = 1.f, pmB = 1.f;
+      if (okA) {
+        if constexpr (SACT) xvA = *reinterpret_cast<const float4*>(sAct + (size_t)srowA * 128 + c);
+        else                xvA = *reinterpret_cast<const float4*>(act + (size_t)rowA * 128 + c);
+        if constexpr (NO_RES) {
+          gvA = __ldg(reinterpret_cast<const float4*>(gate + (size_t)prA * 128 + c));
+          ayA = HAS_TR2 ? *reinterpret_cast<const uint2*>(sAtt + xSw128(srowA, c))
+                        : __ldg(reinterpret_cast<const uint2*>(y + (size_t)rowA * 128 + c));
+        }
+        tgvA = __ldg(reinterpret_cast<const float4*>(tg + (size_t)prA * 128 + c));
+        if (postMask) pmA = __ldg(postMask + prA);
+      }
+      if (okB) {
+        if constexpr (SACT) xvB = *reinterpret_cast<const float4*>(sAct + (size_t)srowB * 128 + c);
+        else                xvB = *reinterpret_cast<const float4*>(act + (size_t)rowB * 128 + c);
+        if constexpr (NO_RES) {
+          gvB = __ldg(reinterpret_cast<const float4*>(gate + (size_t)prB * 128 + c));
+          ayB = HAS_TR2 ? *reinterpret_cast<const uint2*>(sAtt + xSw128(srowB, c))
+                        : __ldg(reinterpret_cast<const uint2*>(y + (size_t)rowB * 128 + c));
+        }
+        tgvB = __ldg(reinterpret_cast<const float4*>(tg + (size_t)prB * 128 + c));
+        if (postMask) pmB = __ldg(postMask + prB);
+      }
+      auto finishRow = [&](bool ok, int lr, int row, float4 xv, float4 tgv, float4 gv, uint2 ay, float pm) {
+        if (!ok) return;
+        float4 a4 = *reinterpret_cast<const float4*>(Yw + lr * 68 + cl);
+        if constexpr (NO_RES) {
+          const float4 av = u2f4(ay);
+          xv.x += av.x * gv.x; xv.y += av.y * gv.y; xv.z += av.z * gv.z; xv.w += av.w * gv.w;
+        }
+        if (roundOut) a4 = u2f4(f4u2(a4.x, a4.y, a4.z, a4.w));
+        xv.x += a4.x * tgv.x; xv.y += a4.y * tgv.y; xv.z += a4.z * tgv.z; xv.w += a4.w * tgv.w;
+        if (postMask) { xv.x *= pm; xv.y *= pm; xv.z *= pm; xv.w *= pm; }
+        *reinterpret_cast<float4*>(act + (size_t)row * 128 + c) = xv;
+        if (act16Out) *reinterpret_cast<uint2*>(act16Out + (size_t)row * 128 + c) = f4u2(xv.x, xv.y, xv.z, xv.w);
+      };
+      finishRow(okA, lrA, rowA, xvA, tgvA, gvA, ayA, pmA);
+      finishRow(okB, lrB, rowB, xvB, tgvB, gvB, ayB, pmB);
+    }
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int lr = rl0 + i * 2;
@@ -654,6 +789,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
       }
     }
   }
+#endif
 }
 
 #include "atomfew12.cuh"
