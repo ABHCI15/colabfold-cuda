@@ -100,8 +100,16 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
 
+#if LF_MXFP8_TRIIN_1P256_SM12 || LF_MXFP8_TRIIN_1PWIDE_SM12
+  const bool use1P =
 #if LF_MXFP8_TRIIN_1P256_SM12
-  if (C == 256) {
+      (C == 256) ||
+#endif
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+      (C == 320 || C == 384 || C == 512) ||
+#endif
+      false;
+  if (use1P) {
     const int liveAb = (K + 31) / 32;
     fl90::PV_HACC_USED = true;
     return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
