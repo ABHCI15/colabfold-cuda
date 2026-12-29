@@ -57,6 +57,11 @@ struct Fl16SmemCfg {
 // X85/X120: 16-bit R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=2, QSLOTS=1, 198,704 B SMEM).
 // When QWG=true, quads assign 1 query tile per consumer WG across 4 rows (4x fewer bias ldmatrix loads,
 // 16-word S + 16-word held bias, interleaved ex2 + PV MMA), while triplets either drain wg==3 (USE_4P) or keep row-per-WG.
+// WARP #1257. For two interleaved heads the combined sequence of query
+// groups and head indices repeats every 2*qtp items. Keep the divisor qtp.
+#ifndef LF_FL16_SEER_HP2
+#define LF_FL16_SEER_HP2 0
+#endif
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st) {
 #if LF_FL90
@@ -118,9 +123,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const int rotMode = IS_P8 ? 0 : st.rotMode;
 #else
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
-  const int rotMode = (IS_P8 || nTrip == 0 || gcdInt(G, qtp) == 1) ? 0
-                    : (gcdInt(G + 1, qtp) == 1) ? 1
-                    : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+  const bool pairedPeriod = LF_FL16_SEER_HP2 && SPARSE && ROW_HEADS && heads == 4 && st.headPair;
+  const int period = pairedPeriod ? 2 * qtp : qtp;
+  const int rotMode = (IS_P8 || nTrip == 0 || gcdInt(G, period) == 1) ? 0
+                    : (pairedPeriod && (G & 1)) ? (gcdInt(G + 2, period) == 1 ? 2 : 4)
+                    : (gcdInt(G + 1, period) == 1) ? 1
+                    : (gcdInt(G + 3, period) == 1) ? 3 : 5;
 #endif
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
@@ -1255,7 +1263,8 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
             auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, false, RF3, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
-            launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+            const bool pairedPeriod = LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;
+            launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse, pairedPeriod);
             return;
           }
         }

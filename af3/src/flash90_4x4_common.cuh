@@ -250,7 +250,7 @@ static void launchPdl4(K kernel, dim3 grid, dim3 block, size_t smem, const Param
 }
 
 #if LF_FL_FASTDIV
-static inline void fillFastDivs(SplitTail& st, const Params& p, int G) {
+static inline void fillFastDivs(SplitTail& st, const Params& p, int G, bool pairedPeriod = false) {
   const int qt1 = (p.n + BQ - 1) / BQ;
   const int nTrip = (4 - (qt1 & 3)) & 3;
   const int nQuad = (qt1 - 3 * nTrip) >> 2;
@@ -260,9 +260,12 @@ static inline void fillFastDivs(SplitTail& st, const Params& p, int G) {
   const int qFullP8 = (qt1 >= 2) ? ((qt1 - 2) >> 2) : 0;
   const int perRowP8 = qFullP8 + (((qt1 & 3) == 1) ? 1 : 0);
   const int perSgP8 = 2 * perRowP8 + 1;
-  st.rotMode = (nTrip == 0 || G <= 1 || gcdHost(G, qtp) == 1) ? 0
-             : (gcdHost(G + 1, qtp) == 1) ? 1
-             : (gcdHost(G + 3, qtp) == 1) ? 3 : 5;
+  const int period = pairedPeriod ? 2 * qtp : qtp;
+  st.rotMode = (nTrip == 0 || G <= 1 || gcdHost(G, period) == 1) ? 0
+             // On odd grids the three odd offsets all share a factor of two with 2*qtp.
+             : (pairedPeriod && (G & 1)) ? (gcdHost(G + 2, period) == 1 ? 2 : 4)
+             : (gcdHost(G + 1, period) == 1) ? 1
+             : (gcdHost(G + 3, period) == 1) ? 3 : 5;
   st.fdG     = FastDiv::make(G > 0 ? G : 1);
   st.fdQ     = FastDiv::make(qtp > 0 ? qtp : 1);
   st.fdQRem  = FastDiv::make(qtp > 3 ? (qtp - 3) : 1);
@@ -288,9 +291,12 @@ static inline void fillBalDivs(BalSched& b, const Params& p) {
 #endif
 
 template <class K>
-static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, SplitTail st, cudaStream_t stream, bool usePdl) {
+static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, SplitTail st, cudaStream_t stream, bool usePdl,
+                            bool pairedPeriod = false) {
 #if LF_FL_FASTDIV
-  fillFastDivs(st, p, (int)grid.x);
+  fillFastDivs(st, p, (int)grid.x, pairedPeriod);
+#else
+  (void)pairedPeriod;
 #endif
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
