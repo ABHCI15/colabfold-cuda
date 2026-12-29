@@ -2,23 +2,53 @@
 """nvcc with an object cache, put before the real one on PATH (setup.sh). Only `-c x.cu -o y.o` is cached; every other call
 goes straight through. Key: compiler versions, arguments (normalizing the tree path and skipping unused -DLF_ switches), and the raw text of every file
 the source can reach by #include, whatever #if it stands under. An #include through a macro turns the cache off for that file."""
-import hashlib, os, re, shutil, subprocess, sys
+import hashlib, os, re, shutil, socket, subprocess, sys
 real = os.environ['FASTCC_REAL']; cache = os.environ['FASTCC_DIR']; argv = sys.argv[1:]
 def through(): os.execv(real, [real] + argv)
 if '-c' not in argv or '-o' not in argv or argv.count('-o') != 1: through()
-# The include walk cannot see files found through the compiler environment.
+# The include walk and -DLF_ elision cannot track files or macros injected through the compiler environment.
 # Even an empty search-path element can name the working directory.
-if any(k in os.environ for k in ('CPATH', 'CPLUS_INCLUDE_PATH', 'C_INCLUDE_PATH')): through()
-o = argv.index('-o'); out = argv[o + 1]; args = argv[:o] + argv[o + 2:]
+ENV_THROUGH = (
+    'CPATH', 'CPLUS_INCLUDE_PATH', 'C_INCLUDE_PATH',
+    'INCLUDES', 'SYSTEM_INCLUDES',
+    'CUDAFE_FLAGS', 'PTXAS_FLAGS', 'NVVM_FLAGS', 'OCG_FLAGS', 'NV_NVVM_VERSION',
+    'DEPENDENCIES_OUTPUT', 'SUNPRO_DEPENDENCIES',
+    'COMPILER_PATH', 'GCC_EXEC_PREFIX', 'NVCC_CCBIN',
+)
+if any(k in os.environ for k in ENV_THROUGH) or any(os.environ.get(k) for k in ('NVCC_PREPEND_FLAGS', 'NVCC_APPEND_FLAGS')):
+    through()
+o = argv.index('-o')
+if o + 1 >= len(argv): through()
+out = argv[o + 1]; args = argv[:o] + argv[o + 2:]
 srcs = [a for a in args if a.endswith('.cu')]
 if len(srcs) != 1: through()
-src = os.path.realpath(srcs[0])
+# Bypass dependency generation, alternate/side-effect outputs, untracked include/compiler options, and response files.
+EXACT_THROUGH = {
+    '-I', '-E', '-M', '-MM', '-MD', '-MMD', '-MP', '-MG',
+    '-v', '--verbose', '--dryrun', '-dryrun', '--keep', '-keep', '--save-temps', '-save-temps',
+    '--preprocess', '-ptx', '--ptx', '-cubin', '--cubin', '-fatbin', '--fatbin',
+    '--resource-usage', '-res-usage',
+}
+PREFIX_THROUGH = (
+    '-include', '--pre-include', '-isystem', '-iquote', '-idirafter', '--include-path',
+    '-optf', '--options-file', '@',
+    '-ccbin', '--compiler-bindir',
+    '-Xcompiler', '--compiler-options', '-Xpreprocessor', '--preprocessor-options',
+    '--keep-dir', '-keep-dir', '--time',
+    '-MF', '-MT', '-MQ',
+    '--generate-dependencies', '--generate-nonsystem-dependencies',
+    '--dependency-output', '--dependency-target-name',
+)
+if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
+src_abs = os.path.abspath(srcs[0])
+src = os.path.realpath(src_abs)
 root = os.path.dirname(src)
-while root != '/' and not os.path.exists(os.path.join(root, 'build.sh')): root = os.path.dirname(root)
-if root == '/': through()
+while not os.path.exists(os.path.join(root, 'build.sh')):
+    parent = os.path.dirname(root)
+    if parent == root: through()
+    root = parent
 dirs = [os.path.realpath(a[2:]) for a in args if a.startswith('-I') and len(a) > 2]
-if '-I' in args or any(a.startswith(('-include', '-isystem', '-optf', '--options-file')) for a in args): through()
-seen = {}; todo = [src]
+seen = {}; visited = set(); todo = [(src_abs, src)]
 filter_lf = any(a.startswith('-DLF_') for a in args)
 lf_names = set()
 if filter_lf:
@@ -28,9 +58,12 @@ if filter_lf:
             break
         lf_names.update(re.findall(rb'\bLF_\w+\b', a.partition('=')[2].encode()))
 while todo:
-    f = todo.pop()
-    if f in seen: continue
-    text = open(f, 'rb').read(); seen[f] = hashlib.sha256(text).hexdigest()
+    logical, f = todo.pop()
+    ldir = os.path.dirname(logical)
+    if (ldir, f) in visited: continue
+    visited.add((ldir, f))
+    with open(f, 'rb') as fp: text = fp.read()
+    if f not in seen: seen[f] = hashlib.sha256(text).hexdigest()
     joined = re.sub(rb'\\\r?\n', b'', text)
     if filter_lf:
         if b'##' in joined or b'%:%:' in joined:   # a macro can assemble a name absent from the text
@@ -40,19 +73,29 @@ while todo:
     for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
         q = re.match(rb'(["<])([^">]+)[">]', m[1])
         if not q: through()
-        name = q[2].decode(); where = ([os.path.dirname(f)] if q[1] == b'"' else []) + dirs
+        name = os.fsdecode(q[2])
+        if q[1] == b'"':
+            rdir = os.path.dirname(f)
+            where = ([ldir] + ([rdir] if rdir != ldir else [])) + dirs
+        else:
+            where = dirs
         for d in where:                       # (every place it could come from, not only the first)
-            p = os.path.realpath(os.path.join(d, name))
-            if os.path.isfile(p): todo.append(p)
-rel = lambda p: os.path.relpath(p, root) if p.startswith(root + '/') else p
+            cand = os.path.normpath(os.path.join(d, name))
+            p = os.path.realpath(cand)
+            if os.path.isfile(p): todo.append((cand, p))
+rel = lambda p: os.path.relpath(p, root) if p.startswith(root + os.sep) else p
 # Only the tree's own LF_ switches can be elided. System headers can use
 # other names (e.g. NDEBUG). Keep -U, split arguments and unfamiliar forms.
 def counts(a):
     m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
     return not m or m[1].encode() in lf_names
 # Old entries for builds with and without a discarded -D may share one key.
-h = hashlib.sha256(b'fastcc-v2\0')
-for c in ([real, '--version'], ['g++', '--version']): h.update(subprocess.run(c, capture_output=True).stdout)
+h = hashlib.sha256(b'fastcc-v3\0')
+for c in ([real, '--version'], ['g++', '--version']):
+    try: vr = subprocess.run(c, capture_output=True)
+    except OSError: through()
+    if vr.returncode != 0: through()
+    h.update(vr.stdout + b'\0')
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
 h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else a.replace(root, '@') for a in args if counts(a)]).encode())
@@ -63,8 +106,12 @@ if os.path.isfile(obj) and not os.environ.get('FASTCC_FRESH'):
     shutil.copyfile(obj, out); note('reused'); sys.exit(0)
 r = subprocess.run([real] + argv)
 if r.returncode == 0:
+    t = f'{obj}.{socket.gethostname()}.{os.getpid()}'
     try:
-        os.makedirs(cache, exist_ok=True); t = f'{obj}.{os.uname().nodename}.{os.getpid()}'
+        os.makedirs(cache, exist_ok=True)
         shutil.copyfile(out, t); os.replace(t, obj); note('compiled')
-    except OSError as e: note(f'compiled, not kept ({e})')
+    except OSError as e:
+        try: os.unlink(t)
+        except OSError: pass
+        note(f'compiled, not kept ({e})')
 sys.exit(r.returncode)
