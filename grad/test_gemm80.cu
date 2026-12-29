@@ -605,6 +605,7 @@ static void checkGemmExAndLtZeroDimAndAlign() {
           ++fails;
         }
       }
+    GK(cudaMemcpy(dStr, hStr.data(), hStr.size() * sizeof(float), cudaMemcpyHostToDevice));
     gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16BF, sm, x, CUDA_R_16BF, 1, 2.f, dStr, CUDA_R_32F, slc, dSrc);
     GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
     got = hostv(dStr, slc * sn);
@@ -688,38 +689,77 @@ static void checkGemmExAndLtZeroDimAndAlign() {
   // ltLinear misaligned y+1 (2-byte aligned bf*) after warming the aligned plan for the same shape!
   {
     const int LM = 64, LK = 64, LN = 64;
-    std::vector<uint16_t> hX((size_t)LM * LK + 2, bfFromF32(0.25f));
-    std::vector<uint16_t> hW((size_t)LK * LN + 2, bfFromF32(0.5f));
+    const float wVals[5] = {0.25f, 0.5f, 0.0f, 0.25f, 0.5f};
+    std::vector<uint16_t> hX((size_t)LM * LK + 2);
+    std::vector<uint16_t> hW((size_t)LK * LN + 2);
+    for (size_t i = 0; i < hX.size(); ++i) hX[i] = bfFromF32(0.25f * (float)(i % 3));
+    for (size_t i = 0; i < hW.size(); ++i) hW[i] = bfFromF32(wVals[i % 5]);
     std::vector<uint16_t> hB(LN, 0);
-    for (int i = 0; i < LN; ++i) hB[i] = bfFromF32((float)(i % 5));
+    for (int i = 0; i < LN; ++i) hB[i] = bfFromF32(0.25f * (float)(i % 5));
+    const uint16_t ySent = bfFromF32(-99.f);
+    const std::vector<uint16_t> hYSent((size_t)LM * LN + 2, ySent);
+    auto refAt = [&](int xOff, int wOff, int m, int n) -> float {
+      float acc = f32FromBf(hB[n]);
+      for (int k = 0; k < LK; ++k)
+        acc += f32FromBf(hX[(size_t)m * LK + k + xOff]) * f32FromBf(hW[(size_t)k * LN + n + wOff]);
+      return acc;
+    };
     bf* dx = bfGet((size_t)LM * LK + 2);
     bf* dw = bfGet((size_t)LK * LN + 2);
     bf* db = bfGet(LN);
-    bf* dy = bfZeros((size_t)LM * LN + 2);
+    bf* dy = bfGet((size_t)LM * LN + 2);
     GK(cudaMemcpy(dx, hX.data(), hX.size() * sizeof(bf), cudaMemcpyHostToDevice));
     GK(cudaMemcpy(dw, hW.data(), hW.size() * sizeof(bf), cudaMemcpyHostToDevice));
     GK(cudaMemcpy(db, hB.data(), hB.size() * sizeof(bf), cudaMemcpyHostToDevice));
     // Warm aligned plan first, then call with 2-byte-aligned y+1 (and x+1, w+1).
     ltLinear(dx, dw, false, db, false, dy, LM, LK, LN, 0.f);
+    GK(cudaMemcpy(dy, hYSent.data(), hYSent.size() * sizeof(bf), cudaMemcpyHostToDevice));
     ltLinear(dx, dw, false, db, false, dy + 1, LM, LK, LN, 0.f);
     GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
-    const auto gotY1 = hostbf(dy + 1, (size_t)LM * LN);
-    for (size_t i = 0; i < gotY1.size(); ++i) {
-      const float exp = LK * 0.25f * 0.5f + (float)(i % LN % 5);
-      if (f32FromBf(gotY1[i]) != exp) {
-        fprintf(stderr, "  FAIL: ltLinear misaligned y+1 at %zu got %g expected %g\n", i, f32FromBf(gotY1[i]), exp);
-        ++fails; break;
-      }
+    const auto gotY1 = hostbf(dy, (size_t)LM * LN + 2);
+    if (gotY1[0] != ySent || gotY1[(size_t)LM * LN + 1] != ySent) {
+      fprintf(stderr, "  FAIL: ltLinear misaligned y+1 clobbered guard sentinels (%g, %g)\n",
+              f32FromBf(gotY1[0]), f32FromBf(gotY1[(size_t)LM * LN + 1]));
+      ++fails;
     }
+    for (int m = 0; m < LM; ++m) {
+      bool bad = false;
+      for (int n = 0; n < LN; ++n) {
+        const float exp = refAt(0, 0, m, n);
+        const float got = f32FromBf(gotY1[(size_t)m * LN + n + 1]);
+        if (got != exp) {
+          fprintf(stderr, "  FAIL: ltLinear misaligned y+1 at [%d,%d] got %g expected %g\n", m, n, got, exp);
+          ++fails; bad = true; break;
+        }
+      }
+      if (bad) break;
+    }
+    GK(cudaMemcpy(dy, hYSent.data(), hYSent.size() * sizeof(bf), cudaMemcpyHostToDevice));
     ltLinear(dx + 1, dw + 1, false, db, false, dy + 1, LM, LK, LN, 0.f);
     GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
-    const auto gotAll1 = hostbf(dy + 1, (size_t)LM * LN);
-    for (size_t i = 0; i < gotAll1.size(); ++i) {
-      const float exp = LK * 0.25f * 0.5f + (float)(i % LN % 5);
-      if (f32FromBf(gotAll1[i]) != exp) {
-        fprintf(stderr, "  FAIL: ltLinear misaligned x+1,w+1,y+1 at %zu got %g expected %g\n", i, f32FromBf(gotAll1[i]), exp);
-        ++fails; break;
+    const auto gotAll1 = hostbf(dy, (size_t)LM * LN + 2);
+    if (gotAll1[0] != ySent || gotAll1[(size_t)LM * LN + 1] != ySent) {
+      fprintf(stderr, "  FAIL: ltLinear misaligned x+1,w+1,y+1 clobbered guard sentinels (%g, %g)\n",
+              f32FromBf(gotAll1[0]), f32FromBf(gotAll1[(size_t)LM * LN + 1]));
+      ++fails;
+    }
+    int shiftedDiffs = 0;
+    for (int m = 0; m < LM; ++m) {
+      bool bad = false;
+      for (int n = 0; n < LN; ++n) {
+        const float exp = refAt(1, 1, m, n);
+        if (exp != refAt(0, 0, m, n)) ++shiftedDiffs;
+        const float got = f32FromBf(gotAll1[(size_t)m * LN + n + 1]);
+        if (got != exp) {
+          fprintf(stderr, "  FAIL: ltLinear misaligned x+1,w+1,y+1 at [%d,%d] got %g expected %g\n", m, n, got, exp);
+          ++fails; bad = true; break;
+        }
       }
+      if (bad) break;
+    }
+    if (shiftedDiffs == 0) {
+      fprintf(stderr, "  FAIL: misaligned x+1,w+1 test inputs did not change expected output\n");
+      ++fails;
     }
   }
 }
