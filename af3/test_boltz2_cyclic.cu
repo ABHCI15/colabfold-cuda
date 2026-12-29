@@ -48,6 +48,16 @@ static void testHostPolicy() {
     for (int i = 0; i < n; ++i) CHECK(p[(size_t)i] == 12.f);
   }
 
+  // Six residues spanning seven model positions. The closing delta -6 wraps to +1.
+  {
+    const int n = 6;
+    const std::vector<int> asym(n, 1), res = {1, 2, 3, 5, 6, 7}, lig(n, 0);
+    std::vector<float> bonds(n * n, 0.f);
+    bonds[n - 1] = 1.f;
+    const auto p = af3::resolveBoltz2CyclicPeriod(n, asym.data(), res.data(), lig.data(), bonds.data(), nullptr);
+    CHECK(p == std::vector<float>(n, 7.f));
+  }
+
   // 2. First-to-last disulfide (atomized multi-token terminals) -> cyclic; internal disulfide -> not cyclic.
   {
     const std::vector<int> asym = {1, 1, 1, 1, 1, 1, 1, 1};
@@ -68,7 +78,7 @@ static void testHostPolicy() {
 
   // 3. <= 2 residues NOT cyclic.
   {
-    const std::vector<int> asym = {1, 1}, res = {1, 2}, lig = {0, 0};
+    const std::vector<int> asym = {1, 1}, res = {1, 7}, lig = {0, 0};
     const std::vector<float> bonds = {0.f, 1.f, 1.f, 0.f};
     const auto p2 = af3::resolveBoltz2CyclicPeriod(2, asym.data(), res.data(), lig.data(), bonds.data(), nullptr);
     CHECK(!af3::hasPositiveCyclicPeriod(p2));

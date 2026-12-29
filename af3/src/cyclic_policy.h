@@ -8,7 +8,8 @@ namespace af3 {
 
 // Boltz-2 cyclic polymer period (jwohlwend/boltz featurizerv2.py:1030-1062):
 // for each non-ligand chain with > 2 distinct residues, any intra-chain bond between its first
-// (min residueIndex) and last (max residueIndex) residue marks the chain cyclic with period = res_num.
+// (min residueIndex) and last (max residueIndex) residue marks the chain cyclic.
+// Wrap in the same coordinates as dRes, including gaps in model numbering.
 // Combined elementwise with any explicit per-token cyclic period via max(explicit, inferred).
 // A cropped batch carries the full-chain period (absent for all-linear input).
 // Its first and last visible residues need not be the chain ends.
@@ -45,8 +46,7 @@ inline std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymI
     if (c.hasLigand || c.residues.empty()) continue;
     std::sort(c.residues.begin(), c.residues.end());
     c.residues.erase(std::unique(c.residues.begin(), c.residues.end()), c.residues.end());
-    const int resNum = (int)c.residues.size();
-    if (resNum <= 2) continue;
+    if (c.residues.size() <= 2) continue;
     const int minRes = c.residues.front();
     const int maxRes = c.residues.back();
 
@@ -67,7 +67,7 @@ inline std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymI
       if (cyclic) break;
     }
     if (!cyclic) continue;
-    const float p = (float)resNum;
+    const float p = (float)((long long)maxRes - minRes + 1);
     for (int t : c.tokens) {
       if (p > period[(size_t)t]) period[(size_t)t] = p;
     }
