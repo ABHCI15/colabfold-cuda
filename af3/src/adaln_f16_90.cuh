@@ -14,7 +14,7 @@
 #define LF_QKV_HAD256 2
 #endif
 #ifndef LF_QKV_HAD256_H2
-#define LF_QKV_HAD256_H2 0
+#define LF_QKV_HAD256_H2 1
 #endif
 namespace adaf16 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900

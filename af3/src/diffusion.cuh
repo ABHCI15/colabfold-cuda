@@ -677,7 +677,7 @@ inline void dtCondOffZero() {
 #define LF_QKV_HAD256 2
 #endif
 #ifndef LF_QKV_HAD256_H2
-#define LF_QKV_HAD256_H2 0
+#define LF_QKV_HAD256_H2 1
 #endif
 // Mode 0 stays unrotated, 1 rotates all models, and 2 follows the current model.
 #if LF_QKV_HAD256 == 2

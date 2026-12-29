@@ -2045,7 +2045,7 @@ struct QkvHybridP {
 #define LF_QKV_HAD256 2
 #endif
 #ifndef LF_QKV_HAD256_H2
-#define LF_QKV_HAD256_H2 0
+#define LF_QKV_HAD256_H2 1
 #endif
 #if LF_QKV_HAD256
 // Orthonormal 256-point Walsh-Hadamard transform (H_256 / 16) across one warp,
