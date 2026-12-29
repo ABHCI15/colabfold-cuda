@@ -1276,7 +1276,8 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
       WH[key] = d; WLEN[key] = (size_t)C * 2 * C;
     }
   } else {
-    if (!WF.count(key) && !WH.count(key)) {
+    // A previous half pass may have built only WH. A float pass needs its own operand.
+    if (!WF.count(key)) {
       float* d = dalloc((size_t)C * 2 * C);
       operandWeightK<float><<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(W(pre + ".projection"), W(pre + ".gate"), d, C, side);
       deviceWeight(key, d, (size_t)C * 2 * C);
