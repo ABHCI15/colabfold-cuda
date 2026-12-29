@@ -52,10 +52,12 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int ldw, 
   return &(cache[key] = e);
 }
 
+// (a GB10, sm_121a, has the same MXFP8 kernels: with LF_MX8DF12_OPT_SM12 alone)
+inline bool cardOk() { return ccOf() == 120 || (LF_MX8DF12_OPT_SM12 && ccOf() == 121); }
 inline bool active() {
   // Active on sm_120 (RTX 5090 / RTX PRO 6000) in `default` (--fp8, NO --approx, non-Chai-1).
   // Leaves --fp8 --approx (nvjet_qqhsh), --no-fp8, --no-fp8 --approx, --f32, and Chai-1 100% untouched!
-  return MXFP8_MODEL && fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return MXFP8_MODEL && fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && cardOk() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 
 inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, const std::string& wName, float alpha = 1.f) {
@@ -79,7 +81,7 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
 
 #if LF_DT_QKV12
 inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const std::string& wName) {
-  if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
+  if (!cardOk() || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
       lenW(wName) != (size_t)K * N) return false;
   const bool side = SCRATCH_NS != nullptr;
   const Qkv16 takes = takesQkv16((int)rows, N, K, side, STREAM);

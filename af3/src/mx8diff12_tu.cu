@@ -1,5 +1,5 @@
 // mx8diff12_tu.cu - GeForce Blackwell (sm_120a) Hybrid MXFP8 Denoiser GEMMs & Fused Up+SwiGLU+MXFP8-Quant kernel.
-// Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) so 7-arch builds (sm_75..121) stay 100% clean.
+// Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || (LF_MX8DF12_OPT_SM12 && defined(__CUDA_ARCH_FEAT_SM121_ALL)) so 7-arch builds (sm_75..121) stay 100% clean.
 // Zero stack frame / zero register spills / zero CALL.ABS on every kernel.
 #include "mx8diff12.h"
 #if LF_MXFP8_DIFF_SM12
@@ -11,7 +11,7 @@
 #include "tu_common.cuh"
 
 namespace mx8df12 {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || (LF_MX8DF12_OPT_SM12 && defined(__CUDA_ARCH_FEAT_SM121_ALL))
 #define MX8DF12_DEV 1
 static __global__ void __launch_bounds__(32) mx8df12ProbeK() {}
 #else
@@ -21,9 +21,21 @@ static __global__ void mx8df12ProbeK() {}
 
 #if MX8DF12_DEV
 __device__ __forceinline__ uint32_t e4x4(float a, float b, float c, float d) {
+#if LF_MX8DF12_OPT_SM12
+  uint32_t r;
+  asm("{\n\t"
+      ".reg .b16 lo, hi;\n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n\t"
+      "mov.b32 %0, {lo, hi};\n\t"
+      "}"
+      : "=r"(r) : "f"(a), "f"(b), "f"(c), "f"(d));
+  return r;
+#else
   const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
   const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
   return lo | (hi << 16);
+#endif
 }
 __device__ __forceinline__ uint32_t e4x2(float a, float b) {
   return (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
@@ -76,11 +88,18 @@ __global__ void __launch_bounds__(256)
 quantF16K(const half* __restrict__ src, uint8_t* __restrict__ q8, uint32_t* __restrict__ sf,
           int rows, int rows_pad, int K, unsigned* __restrict__ ovf) {
 #if MX8DF12_DEV
+#if LF_MX8DF12_OPT_SM12
+  const int r = (int)(blockIdx.x * 8u + (threadIdx.x >> 5));
+  const int kb = (int)blockIdx.y;
+  const int lane = (int)(threadIdx.x & 31);
+  if (r >= rows_pad) return;
+#else
   const int nk128 = K >> 7;
   const int w = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int lane = (int)(threadIdx.x & 31);
   if (w >= rows_pad * nk128) return;
   const int r = w / nk128, kb = w - r * nk128;
+#endif
   if (r >= rows) {
     if (lane == 0) sf[(size_t)kb * rows_pad + r] = 0x7F7F7F7Fu;
     return;
@@ -110,10 +129,16 @@ __global__ void __launch_bounds__(256)
 quantWeightKMK(const half* __restrict__ wInOut, uint8_t* __restrict__ w8, uint32_t* __restrict__ sfW,
                int inK, int outN, int Np, int ldw, int colOff) {
 #if MX8DF12_DEV
+#if LF_MX8DF12_OPT_SM12
+  const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int kb = (int)blockIdx.y;
+  if (n >= Np) return;
+#else
   const int nk128 = inK >> 7;
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= Np * nk128) return;
   const int n = idx / nk128, kb = idx - n * nk128;
+#endif
   if (n >= outN) {
     sfW[(size_t)kb * Np + n] = 0x7F7F7F7Fu;
     return;
@@ -141,10 +166,16 @@ quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t*
                 int inK, int I, int Np) {
 #if MX8DF12_DEV
   const int outN = 2 * I;
+#if LF_MX8DF12_OPT_SM12
+  const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int kb = (int)blockIdx.y;
+  if (n >= Np) return;
+#else
   const int nk128 = inK >> 7;
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= Np * nk128) return;
   const int n = idx / nk128, kb = idx - n * nk128;
+#endif
   if (n >= outN) {
     sfW[(size_t)kb * Np + n] = 0x7F7F7F7Fu;
     return;
@@ -555,6 +586,9 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   uint8_t* ew = sg + warp * WM * EPITCH;
   uint8_t* sScale = sg + NW * WM * EPITCH;
   const int colBase0 = ((t & 1) << 3) | ((t & 2) << 1);
+#if LF_MX8DF12_OPT_SM12
+  const uint32_t permSel = (t & 1) ? 0x3276u : 0x5410u;
+#endif
   bool bad = false;
 
 #pragma unroll
@@ -589,6 +623,16 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
       sScale[(wm * WM + rl1) * 2 + wn] = (uint8_t)chi;
     }
     auto storeRow = [&](int rl, int sub, float inv) {
+#if LF_MX8DF12_OPT_SM12
+      const uint32_t q01 = e4x4(af[mt][0][sub] * inv, af[mt][0][sub + 1] * inv,
+                                af[mt][1][sub] * inv, af[mt][1][sub + 1] * inv);
+      const uint32_t q23 = e4x4(af[mt][2][sub] * inv, af[mt][2][sub + 1] * inv,
+                                af[mt][3][sub] * inv, af[mt][3][sub + 1] * inv);
+      const uint32_t p01 = __shfl_xor_sync(~0u, q01, 1);
+      const uint32_t p23 = __shfl_xor_sync(~0u, q23, 1);
+      const uint32_t w0 = __byte_perm(q01, p01, permSel);
+      const uint32_t w1 = __byte_perm(q23, p23, permSel);
+#else
       const uint32_t q0 = e4x2(af[mt][0][sub] * inv, af[mt][0][sub + 1] * inv);
       const uint32_t q1 = e4x2(af[mt][1][sub] * inv, af[mt][1][sub + 1] * inv);
       const uint32_t q2 = e4x2(af[mt][2][sub] * inv, af[mt][2][sub + 1] * inv);
@@ -597,6 +641,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
       const uint32_t p23 = __shfl_xor_sync(~0u, (t & 1) ? q2 : q3, 1);
       const uint32_t w0 = (t & 1) ? (p01 | (q1 << 16)) : (q0 | (p01 << 16));
       const uint32_t w1 = (t & 1) ? (p23 | (q3 << 16)) : (q2 | (p23 << 16));
+#endif
       *reinterpret_cast<uint32_t*>(ew + rl * EPITCH + colBase0)      = w0;
       *reinterpret_cast<uint32_t*>(ew + rl * EPITCH + colBase0 + 16) = w1;
     };
@@ -738,21 +783,39 @@ bool ready() {
 }
 
 void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K, unsigned* ovf, cudaStream_t stream) {
+#if LF_MX8DF12_OPT_SM12
+  const int nk128 = K >> 7;
+  if (rows_pad <= 0 || nk128 <= 0) return;
+  quantF16K<<<dim3((unsigned)((rows_pad + 7) / 8), (unsigned)nk128), 256, 0, stream>>>(src, q8, sf, rows, rows_pad, K, ovf);
+#else
   const int totalW = rows_pad * (K >> 7);
   if (totalW <= 0) return;
   quantF16K<<<(unsigned)((totalW + 7) / 8), 256, 0, stream>>>(src, q8, sf, rows, rows_pad, K, ovf);
+#endif
 }
 
 void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream) {
+#if LF_MX8DF12_OPT_SM12
+  const int nk128 = inK >> 7;
+  if (Np <= 0 || nk128 <= 0) return;
+  quantWeightKMK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff);
+#else
   const int total = Np * (inK >> 7);
   if (total <= 0) return;
   quantWeightKMK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(wInOut, w8, sfW, inK, outN, Np, ldw, colOff);
+#endif
 }
 
 void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream) {
+#if LF_MX8DF12_OPT_SM12
+  const int nk128 = inK >> 7;
+  if (Np <= 0 || nk128 <= 0) return;
+  quantUpSwigluWK<<<dim3((unsigned)((Np + 255) / 256), (unsigned)nk128), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np);
+#else
   const int total = Np * (inK >> 7);
   if (total <= 0) return;
   quantUpSwigluWK<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(w1, w8, sfW, inK, I, Np);
+#endif
 }
 
 #if LF_DT_TILES12
