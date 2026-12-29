@@ -4597,11 +4597,31 @@ inline bool fg2rl2Ready(int cc) {
   }
   return FG2RL2_STATE != 0;
 }
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+inline bool fg2rl2RR4Ready() {
+  if (ccOf() != 120 || !fitsSmem(fg2rl2::SMEM_RR4)) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = fg2rl2::readyRR4() ? 1 : -1;
+  }
+  return state[dev] > 0;
+}
+#endif
 inline void fg2rl2Warm() {
   const int cc = ccOf();
   if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120))) return;
-  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc))
+  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc)) {
     (void)fl90::pvOvfDev();
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    if (cc == 120) (void)fg2rl2RR4Ready();
+#endif
+  }
 }
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4619,7 +4639,15 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     if (cc != 89 && blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    const bool useRR4 = (cc == 120 && n >= LF_FG2RL2_RR4_MIN_N &&
+                         ((size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) *
+                          ((rows + fg2rl2::RR4 - 1) / fg2rl2::RR4) * (size_t)heads) >= (size_t)5 * (size_t)gemm16Sms() &&
+                         fg2rl2RR4Ready());
+    if (!useRR4 && (!fitsSmem(fg2rl2::SMEM) || !fg2rl2Ready(cc))) return false;
+#else
     if (!fitsSmem(fg2rl2::SMEM) || !fg2rl2Ready(cc)) return false;
+#endif
     unsigned* ovf = nullptr;
     if (!fl90::PV_HACC_HOLD) {
       ovf = fl90::pvOvfSlot();
@@ -4629,6 +4657,16 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
       }
       fl90::PV_HACC_USED = true;
     }
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    if (useRR4) {
+      if constexpr (std::is_same_v<OT, half>)
+        fg2rl2::launchHalfRR4(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+      else
+        fg2rl2::launchBf16RR4(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+      CK(cudaGetLastError());
+      return true;
+    }
+#endif
     if constexpr (std::is_same_v<OT, half>)
       fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
     else
