@@ -1657,7 +1657,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
     int u = k * NT + threadIdx.x, qi = u / (BK / 8), c = (u % (BK / 8)) * 8, i = q0 + qi;
     bool valid = B_CHUNKS % NT == 0 || u < B_CHUNKS;
     bRow[k] = valid && i < n; bC[k] = valid ? c : 1 << 30; bOff[k] = valid ? qi * LDB + c : 0;
-    bSrc[k] = biasHead + (size_t)(bRow[k] ? i : 0) * biasStride + c;
+    bSrc[k] = NB ? nullptr : biasHead + (size_t)(bRow[k] ? i : 0) * biasStride + c;
   }
   // a whole tile's issue walks running pointers, a key tile on each call: the bounds and the 64-bit offsets
   // are the last tile's alone (they were ~70 of a tile's ~430 instructions a warp, for its 9 copies) -
