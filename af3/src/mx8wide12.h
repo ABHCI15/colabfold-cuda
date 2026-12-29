@@ -15,6 +15,9 @@
 #ifndef LF_MXFP8_WIDE256_SM12
 #define LF_MXFP8_WIDE256_SM12 0   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a; off until FoldBench-scored)
 #endif
+#ifndef LF_MXFP8_WIDE320_1P_SM12
+#define LF_MXFP8_WIDE320_1P_SM12 1  // 1: 2-CTA/SM single-pass zero-scratch C=320 (Mol-1, 0-ULP bit-exact to 2P_L2)
+#endif
 #ifndef LF_MXFP8_WIDE256_PROTENIX
 #define LF_MXFP8_WIDE256_PROTENIX 1  // (per-model sub-gates under LF_MXFP8_WIDE256_SM12 so Protenix-2 and Chai-1 toggle independently)
 #endif
@@ -35,12 +38,18 @@ namespace mx8w12 {
 #if LF_MXFP8_WIDE256_SM12
 inline constexpr size_t SMEM_1P_256 = 46256;
 #endif
+#if LF_MXFP8_WIDE320_1P_SM12
+inline constexpr size_t SMEM_1P_320 = 44144;  // BM=48, 3x2=6w (192 th), NST=3 -> <= 50,176 B (2 CTAs/SM, 0 spills, 0 scratch)
+#endif
 inline constexpr size_t SMEM_1P_384 = 54704;
 inline constexpr size_t SMEM_2P     = 49712;
 
 inline constexpr bool use1P(int C, int I) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return true;
+#endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320) return true;
 #endif
   return C == 384 && I <= 768;
 }
@@ -54,6 +63,9 @@ inline constexpr size_t smemFor(int C, int I) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return SMEM_1P_256;
 #endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320) return SMEM_1P_320;
+#endif
   return use1P(C, I) ? SMEM_1P_384 : SMEM_2P;
 }
 
@@ -61,7 +73,7 @@ inline constexpr size_t smemFor(int C, int I) {
 inline constexpr size_t w1Bytes1P(int C, int I)  { return (size_t)2 * (size_t)I * (size_t)C; }
 inline constexpr size_t sf1Count1P(int C, int I) { return (size_t)(I / 64) * (size_t)(C / 64) * 16u; }
 inline constexpr size_t w2Bytes1P(int C, int I)  { return (size_t)C * (size_t)I; }
-inline constexpr size_t sf2Count1P(int C, int I) { return (size_t)(I / 64) * (size_t)(C / 128) * 64u; }
+inline constexpr size_t sf2Count1P(int C, int I) { return (size_t)(I / 64) * (size_t)((C + 127) / 128) * 64u; }
 
 inline constexpr size_t w1Bytes2P(int C, int I)  { return (size_t)2 * (size_t)I * (size_t)C; }
 inline constexpr size_t sf1Count2P(int C, int I) { return (size_t)(C / 64) * (size_t)(2 * I); }
