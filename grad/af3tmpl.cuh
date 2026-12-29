@@ -66,6 +66,7 @@ struct TemplateSlot {
 };
 struct TemplateSave {
   real *qn = nullptr, *query = nullptr, *h = nullptr;   // BF16: qn, h held in bf16; h is the post-ReLU scaled sum
+  uint32_t* hMask = nullptr;                            // BF16: exact FP32 (x * scale > 0) mask for ReLU backward
   LnSave lq;
   std::vector<LnSave> lo;                               // per live slot: outLn's mean and rstd (its input is replayed)
   int n = 0, templates = 0, live = 0;
@@ -103,7 +104,8 @@ __global__ void tmplGeometryBwdK(const real* d, const int* bin, const real* pb, 
 }
 // fused nine-projection slot input: query (+ featBias) + W2[aa_j] + W3[aa_i] + W0[bin] + pb W1 + uv . W4..6 + bb W7
 __global__ void tmplInputK(real* __restrict__ act, const real* __restrict__ query, const real* __restrict__ featBias,
-                           const int* __restrict__ aatype, const real* __restrict__ W2, const real* __restrict__ W3,
+                           const int* __restrict__ aatype, const real* __restrict__ W2, bool w2Trans,
+                           const real* __restrict__ W3, bool w3Trans,
                            const int* __restrict__ bin, const real* __restrict__ pb, const real* __restrict__ uv,
                            const real* __restrict__ bb, const real* __restrict__ W0, const real* __restrict__ W1,
                            const real* __restrict__ W4, const real* __restrict__ W5, const real* __restrict__ W6,
@@ -113,14 +115,16 @@ __global__ void tmplInputK(real* __restrict__ act, const real* __restrict__ quer
   const int c = (int)(t % C);
   const size_t p = t / C;
   const int i = (int)(p / n), j = (int)(p % n);
-  real v = query[t] + (featBias ? featBias[c] : (real)0);
+  real v = featBias ? query[t] + featBias[c] : query[t];
   const int aj = aatype[j], ai = aatype[i];
-  if ((unsigned)aj < 31u) v += W2[(size_t)aj * C + c];
-  if ((unsigned)ai < 31u) v += W3[(size_t)ai * C + c];
+  const real r = (unsigned)aj < 31u ? W2[w2Trans ? (size_t)c * 31 + aj : (size_t)aj * C + c] : (real)0;
+  const real k = (unsigned)ai < 31u ? W3[w3Trans ? (size_t)c * 31 + ai : (size_t)ai * C + c] : (real)0;
+  v += r + k;
   if (bin) {
     const int b = bin[p];
-    if (b >= 0) v += W0[(size_t)b * C + c];
-    v += pb[p] * W1[c] + uv[p * 3] * W4[c] + uv[p * 3 + 1] * W5[c] + uv[p * 3 + 2] * W6[c] + bb[p] * W7[c];
+    real gv = b >= 0 ? W0[(size_t)b * C + c] : (real)0;
+    gv += pb[p] * W1[c] + uv[p * 3] * W4[c] + uv[p * 3 + 1] * W5[c] + uv[p * 3 + 2] * W6[c] + bb[p] * W7[c];
+    v += gv;
   }
   act[t] = v;
 }
@@ -139,17 +143,19 @@ __global__ void tmplInput4K(float4* __restrict__ act, const float4* __restrict__
   float4 v = query[t];
   if (featBias) { const float4 b = featBias[c]; v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w; }
   const int aj = aatype[j], ai = aatype[i];
-  if ((unsigned)aj < 31u) { const float4 r = W2[(size_t)aj * C4 + c]; v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w; }
-  if ((unsigned)ai < 31u) { const float4 k = W3[(size_t)ai * C4 + c]; v.x += k.x; v.y += k.y; v.z += k.z; v.w += k.w; }
+  const float4 r = (unsigned)aj < 31u ? W2[(size_t)aj * C4 + c] : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 k = (unsigned)ai < 31u ? W3[(size_t)ai * C4 + c] : make_float4(0.f, 0.f, 0.f, 0.f);
+  v.x += r.x + k.x; v.y += r.y + k.y; v.z += r.z + k.z; v.w += r.w + k.w;
   if (bin) {
     const int b = bin[p];
-    if (b >= 0) { const float4 w = W0[(size_t)b * C4 + c]; v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w; }
+    float4 gv = b >= 0 ? W0[(size_t)b * C4 + c] : make_float4(0.f, 0.f, 0.f, 0.f);
     const float pbf = pb[p], u0 = uv[p * 3], u1 = uv[p * 3 + 1], u2 = uv[p * 3 + 2], bbf = bb[p];
     const float4 w1 = W1[c], w4 = W4[c], w5 = W5[c], w6 = W6[c], w7 = W7[c];
-    v.x += pbf * w1.x + u0 * w4.x + u1 * w5.x + u2 * w6.x + bbf * w7.x;
-    v.y += pbf * w1.y + u0 * w4.y + u1 * w5.y + u2 * w6.y + bbf * w7.y;
-    v.z += pbf * w1.z + u0 * w4.z + u1 * w5.z + u2 * w6.z + bbf * w7.z;
-    v.w += pbf * w1.w + u0 * w4.w + u1 * w5.w + u2 * w6.w + bbf * w7.w;
+    gv.x += pbf * w1.x + u0 * w4.x + u1 * w5.x + u2 * w6.x + bbf * w7.x;
+    gv.y += pbf * w1.y + u0 * w4.y + u1 * w5.y + u2 * w6.y + bbf * w7.y;
+    gv.z += pbf * w1.z + u0 * w4.z + u1 * w5.z + u2 * w6.z + bbf * w7.z;
+    gv.w += pbf * w1.w + u0 * w4.w + u1 * w5.w + u2 * w6.w + bbf * w7.w;
+    v.x += gv.x; v.y += gv.y; v.z += gv.z; v.w += gv.w;
   }
   act[t] = v;
 }
@@ -202,14 +208,15 @@ __global__ void __launch_bounds__(64) tmplFeatBwd64K(const DA* __restrict__ da, 
   dst[65 * 64 + c] = a6; dst[66 * 64 + c] = a7; dst[67 * 64 + c] = aBias;
   for (int b = 0; b < bins; ++b) dst[(68 + b) * 64 + c] = sh[(62 + b) * 64 + c];
 }
-__global__ void tmplGradReduceK(const real* __restrict__ part, int G, int R, int bins, real* dW2, real* dW3, real* dW1,
-                                real* dW4, real* dW5, real* dW6, real* dW7, real* dBias, real* dW0) {
+__global__ void tmplGradReduceK(const real* __restrict__ part, int G, int R, int bins, real* dW2, bool w2Trans,
+                                real* dW3, bool w3Trans, real* dW1, real* dW4, real* dW5, real* dW6, real* dW7,
+                                real* dBias, real* dW0) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= R * 64) return;
   const int row = idx / 64, c = idx % 64;
   real* dst = nullptr;
-  if (row < 31) dst = dW2 ? dW2 + idx : nullptr;
-  else if (row < 62) dst = dW3 ? dW3 + (row - 31) * 64 + c : nullptr;
+  if (row < 31) dst = dW2 ? dW2 + (w2Trans ? c * 31 + row : idx) : nullptr;
+  else if (row < 62) dst = dW3 ? dW3 + (w3Trans ? c * 31 + (row - 31) : (row - 31) * 64 + c) : nullptr;
   else if (row == 62) dst = dW1 ? dW1 + c : nullptr;
   else if (row == 63) dst = dW4 ? dW4 + c : nullptr;
   else if (row == 64) dst = dW5 ? dW5 + c : nullptr;
@@ -261,17 +268,18 @@ __global__ void tmplScaleMaskK(real* __restrict__ dy, const real* __restrict__ d
   if (t < pairs * C) dy[t] = dsum[t] * (cov ? repeat * cov[t / C] : repeat);
 }
 #ifndef GRAD_F64
-__global__ void tmplReluScaleBf2K(const float2* __restrict__ x, __nv_bfloat162* __restrict__ y, float s, size_t n2) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n2) { const float2 v = x[i]; y[i] = __floats2bfloat162_rn(fmaxf(0.f, v.x * s), fmaxf(0.f, v.y * s)); }
-}
-__global__ void tmplReluScaleBfK(const float* __restrict__ x, bf* __restrict__ y, float s, size_t n) {
+__global__ void tmplReluScaleBfMaskK(const float* __restrict__ x, bf* __restrict__ y, uint32_t* __restrict__ mask,
+                                     float s, size_t n) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] = __float2bfloat16(fmaxf(0.f, x[t] * s));
+  const float v = t < n ? x[t] * s : 0.f;
+  const bool pos = v > 0.f;
+  if (t < n) y[t] = __float2bfloat16(pos ? v : 0.f);
+  const unsigned m = __ballot_sync(~0u, pos);
+  if ((threadIdx.x & 31) == 0 && (t >> 5) < ((n + 31) >> 5)) mask[t >> 5] = m;
 }
-__global__ void tmplReluScaleBwdFromBfHK(const bf* __restrict__ h, float* __restrict__ d, float s, size_t n) {
+__global__ void tmplReluScaleBwdMaskK(const uint32_t* __restrict__ mask, float* __restrict__ d, float s, size_t n) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) d[t] = __bfloat162float(h[t]) > 0.f ? d[t] * s : 0.f;
+  if (t < n) d[t] = (mask[t >> 5] & (1u << (t & 31))) ? d[t] * s : 0.f;
 }
 __global__ void tmplAddBf2ToFK(float2* __restrict__ y, const __nv_bfloat162* __restrict__ x, size_t n2) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -324,10 +332,12 @@ inline TriMulSave tmplTriMulForward64Bf(const TriMul& m, const float* pair, cons
   bf* W = packLinears(roles, 3, &bias);
   bf* gs = bfGet(rows * GS);
   bf* ab = bfGet(rows * I2);
-  static bool attr = false;
-  if (!attr) {
+  static int attrDev[64] = {};
+  int dev = 0;
+  GK(cudaGetDevice(&dev));
+  if (dev < 0 || dev >= 64 || !attrDev[dev]) {
     GK(cudaFuncSetAttribute(triProjK<64, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triProjSmem<64, 64>()));
-    attr = true;
+    if (dev >= 0 && dev < 64) attrDev[dev] = 1;
   }
   triProjK<64, 64><<<(unsigned)((rows + 63) / 64), 256, triProjSmem<64, 64>(), STREAM>>>(xn, W, bias,
       m.masked ? mask : nullptr, ab, gs, rows, I2, C, m.interleaved);
@@ -472,7 +482,7 @@ inline void templateInput(TemplateEmbedder& m, const TemplateSlot& k, const real
   const uintptr_t al = (uintptr_t)act | (uintptr_t)query | (uintptr_t)fb | (uintptr_t)m.w2.w.w | (uintptr_t)m.w3.w.w |
                        (uintptr_t)(k.bin ? ((uintptr_t)m.w0.w | (uintptr_t)m.w1.w | (uintptr_t)m.w4.w |
                                             (uintptr_t)m.w5.w | (uintptr_t)m.w6.w | (uintptr_t)m.w7.w) : 0);
-  if (m.Ct % 4 == 0 && !(al & 15)) {
+  if (!m.w2.trans && !m.w3.trans && m.Ct % 4 == 0 && !(al & 15)) {
     tmplInput4K<<<blocks(PC / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(act), reinterpret_cast<const float4*>(query),
         reinterpret_cast<const float4*>(fb), k.aatype, reinterpret_cast<const float4*>(m.w2.w.w),
         reinterpret_cast<const float4*>(m.w3.w.w), k.bin, k.pb, k.uv, k.bb, reinterpret_cast<const float4*>(m.w0.w),
@@ -482,7 +492,8 @@ inline void templateInput(TemplateEmbedder& m, const TemplateSlot& k, const real
     return;
   }
 #endif
-  tmplInputK<<<blocks(PC), 256, 0, STREAM>>>(act, query, fb, k.aatype, m.w2.w.w, m.w3.w.w, k.bin, k.pb, k.uv, k.bb,
+  tmplInputK<<<blocks(PC), 256, 0, STREAM>>>(act, query, fb, k.aatype, m.w2.w.w, m.w2.trans, m.w3.w.w, m.w3.trans,
+                                             k.bin, k.pb, k.uv, k.bb,
                                              m.w0.w, m.w1.w, m.w4.w, m.w5.w, m.w6.w, m.w7.w, n, m.Ct);
 }
 inline void tmplStackForward(TemplateEmbedder& m, real* z, const real* pairMask, int n) {
@@ -504,6 +515,7 @@ inline TemplateSave templateForward(TemplateEmbedder& m, const std::vector<Templ
     s.query = ARENA.get(PC);
     linearFwdBf(m.query, qnb, s.query, pairs);
     s.h = reinterpret_cast<real*>(bfGet(PC));
+    s.hMask = reinterpret_cast<uint32_t*>(ARENA.get((PC + 31) / 32));
   } else
 #endif
   {
@@ -534,10 +546,7 @@ inline TemplateSave templateForward(TemplateEmbedder& m, const std::vector<Templ
 #ifndef GRAD_F64
   if (s.bf) {
     bf* hb = reinterpret_cast<bf*>(s.h);
-    if (PC % 2 == 0)
-      tmplReluScaleBf2K<<<blocks(PC / 2), 256, 0, STREAM>>>(reinterpret_cast<const float2*>(summed),
-                                                            reinterpret_cast<__nv_bfloat162*>(hb), scale, PC / 2);
-    else tmplReluScaleBfK<<<blocks(PC), 256, 0, STREAM>>>(summed, hb, scale, PC);
+    tmplReluScaleBfMaskK<<<blocks(PC), 256, 0, STREAM>>>(summed, hb, s.hMask, scale, PC);
     linearFwdBf(m.outLin, hb, out, pairs, 1.f);
     return s;
   }
@@ -558,7 +567,12 @@ inline void tmplSlotFeaturesBwd(TemplateEmbedder& m, const TemplateSlot& sl, con
                                                            reinterpret_cast<const __nv_bfloat162*>(da), PC / 2);
       else tmplAddBfToFK<<<blocks(PC), 256, 0, STREAM>>>(dq, da, PC);
       if (m.hasFeatBias) colSumBf(m.featBias.g, da, pairs, m.Ct, m.Ct);
-      if (m.aProj.w.g) { Scratch sc; mmATBf(toBf(sl.dense, pairs * m.width), da, m.aProj.w.g, (int)pairs, m.width, m.Ct); }
+      if (m.aProj.w.g) {
+        Scratch sc;
+        const bf* x = toBf(sl.dense, pairs * m.width);
+        if (m.aProj.trans) mmATBf(da, x, m.aProj.w.g, (int)pairs, m.Ct, m.width);
+        else mmATBf(x, da, m.aProj.w.g, (int)pairs, m.width, m.Ct);
+      }
       return;
     }
 #endif
@@ -572,17 +586,20 @@ inline void tmplSlotFeaturesBwd(TemplateEmbedder& m, const TemplateSlot& sl, con
   const size_t smem = (size_t)(62 + m.bins) * 64 * sizeof(real);
   if (m.Ct == 64 && n > 0 && smem <= 80 * 1024) {
     Scratch sc;
-    static size_t maxSm = 0;
-    if (smem > 48 * 1024 && smem > maxSm) {
+    static int smemOk[64] = {};
+    int dev = 0;
+    GK(cudaGetDevice(&dev));
+    if (smem > 48 * 1024 && (dev < 0 || dev >= 64 || smem > (size_t)smemOk[dev])) {
       GK(cudaFuncSetAttribute(tmplFeatBwd64K<DA>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-      maxSm = smem;
+      if (dev >= 0 && dev < 64) smemOk[dev] = (int)smem;
     }
     const int js = std::max(1, std::min(4, 1024 / n)), G = std::min(n * js, 1024), R = 68 + m.bins;
     real* part = ARENA.get((size_t)G * R * 64);
     tmplFeatBwd64K<DA><<<(unsigned)G, 64, smem, STREAM>>>(da, dq, sl.aatype, sl.bin, sl.pb, sl.uv, sl.bb, part, n, m.bins, js);
-    tmplGradReduceK<<<blocks((size_t)R * 64), 256, 0, STREAM>>>(part, G, R, m.bins, m.w2.w.g, m.w3.w.g,
-        sl.bin ? m.w1.g : nullptr, sl.bin ? m.w4.g : nullptr, sl.bin ? m.w5.g : nullptr, sl.bin ? m.w6.g : nullptr,
-        sl.bin ? m.w7.g : nullptr, m.hasFeatBias ? m.featBias.g : nullptr, sl.bin ? m.w0.g : nullptr);
+    tmplGradReduceK<<<blocks((size_t)R * 64), 256, 0, STREAM>>>(part, G, R, m.bins, m.w2.w.g, m.w2.trans, m.w3.w.g,
+        m.w3.trans, sl.bin ? m.w1.g : nullptr, sl.bin ? m.w4.g : nullptr, sl.bin ? m.w5.g : nullptr,
+        sl.bin ? m.w6.g : nullptr, sl.bin ? m.w7.g : nullptr, m.hasFeatBias ? m.featBias.g : nullptr,
+        sl.bin ? m.w0.g : nullptr);
     return;
   }
   const real* daf = nullptr;
@@ -643,12 +660,14 @@ inline void templateBackward(TemplateEmbedder& m, const std::vector<TemplateSlot
   const bool prevBf = BF16;
   if (s.bf) BF16 = true;
 #ifndef GRAD_F64
-  const bool bfStack = s.bf && m.Ct % 32 == 0 && m.Ct <= 256 && (nb == 0 || !m.blocks[0].parallel);
+  bool anyParallel = false;
+  for (int b = 0; b < nb; ++b) anyParallel |= m.blocks[b].parallel;
+  const bool bfStack = s.bf && m.Ct % 32 == 0 && m.Ct <= 256 && !anyParallel;
   if (s.bf) {
     const bf* hb = reinterpret_cast<const bf*>(s.h);
     float* dsum = ARENA.get(PC);
     linearBwdBf(m.outLin, hb, toBf(dout, pairs * m.Cq), dsum, pairs);
-    tmplReluScaleBwdFromBfHK<<<blocks(PC), 256, 0, STREAM>>>(hb, dsum, scale, PC);
+    tmplReluScaleBwdMaskK<<<blocks(PC), 256, 0, STREAM>>>(s.hMask, dsum, scale, PC);
     real* dq = ARENA.zeros(PC);
     for (size_t k = 0; k < slots.size(); ++k) {
       if (slots[k].repeat == 0) continue;
