@@ -1063,8 +1063,37 @@ inline std::vector<double> samplerLevels(int steps, const DiffusionOptions& opt,
   return levels;
 }
 
+// Do not reserve the MX budget or decide the Ada weight layout here.
+// Those choices need the shapes and scratch budget of the first transformer.
+inline bool diffLow16Candidate() {
+  if (DENOISER16) return false;
+  if (fp8Denoiser() || diffi8::eligibleForFold() || diffE8LtEligible()) return true;
+#if LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80
+  if (diff16::w8Active() || diff16::gaW8Active()) return true;
+#endif
+  if (!fp8Tensor()) return false;
+#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (ccOf() == 89) return diff_ada_fp8::active();
+#endif
+  if (ccOf() != 120 && ccOf() != 121) return false;
+  if (diffOriginalAf3()) return true;  // immediate conditioning, even without --approx
+#if defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+#if LF_MXFP8_DIFF2_SM12
+#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
+  if (mx8df2::APPROX_READY) return true;
+#endif
+  if (mx8df2::defaultEligible()) return true;
+#endif
+#if LF_MXFP8_DIFF_SM12
+  if (MXFP8_MODEL && !lfmath::allowApprox() && mx8df12::cardOk()) return true;
+#endif
+#endif
+  return false;
+}
+
 inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
-  if (!(LF_DIFF_LOW16_LEVEL > 0) || !DIFF_HALF || !fp8Denoiser() || M.flag("trunk.dialect.chaiSampler"))
+  if (!(LF_DIFF_LOW16_LEVEL > 0) || !DIFF_HALF || M.flag("trunk.dialect.chaiSampler") || !diffLow16Candidate())
     return DiffLow16::Off;
   double gamma0 = 0.8, gammaMin = 1., noiseScale = 1.003, stepScale = 1.5;
   std::vector<float> hats;
@@ -1074,9 +1103,11 @@ inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
   if (LF_DIFF_LOW16_PREP_ONLY) return DiffLow16::PrepOnly;
   if (low == hats.size()) return DiffLow16::Full;
   // Like TOKW8, use the card or --memory limit. Free memory changes between a
-  // cold job and a served one. Below 32 GB, avoid retaining two weight forms.
-  if (cardBytes() < (size_t)32e9) {
-    fprintf(stderr, "diffusion: using 16 bits throughout below 32 GB (LF_DIFF_LOW16_LEVEL)\n");
+  // cold job and a served one. The extra TOKW8 bias is Hopper-only.
+  // The smaller floor keeps the mixed path available on 24 GB Ampere/Ada.
+  const int minGB = fp8Denoiser() ? 32 : 16;
+  if (cardBytes() < (size_t)minGB * 1000000000ull) {
+    fprintf(stderr, "diffusion: using 16 bits throughout below %d GB (LF_DIFF_LOW16_LEVEL)\n", minGB);
     return DiffLow16::Full;
   }
   return DiffLow16::Mixed;

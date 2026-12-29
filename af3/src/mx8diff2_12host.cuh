@@ -85,23 +85,27 @@ inline bool warmApprox() {
 inline bool approxMode() {
   // Preserve the existing Lt route for held groups. On overflow, stay on the
   // unquantized retry. Otherwise check the MX budget before dropping Lt or BF16.
-  return APPROX_READY && !fl90::PV_HACC_HOLD &&
+  return !diffStep16() && APPROX_READY && !fl90::PV_HACC_HOLD &&
          (fl90::PV_HACC_OFF || lever("diff.mx8df2", 256ull << 20));
 }
 #endif
+
+inline bool defaultEligible() {
+  // Blackwell default mode, with model exclusions shared with warmApprox.
+  if (!MODEL_ON || !fp8Tensor() || lfmath::allowApprox() || DENOISER16) return false;
+  if (ccOf() != 120 && ccOf() != 121) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (M.flag("trunk.dialect.seqIndexRope") || M.flag("confidence.hf3")) return false;
+  return fitsSmem(49712u);
+}
 
 inline bool active() {
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
   if (lfmath::allowApprox()) return !fl90::PV_HACC_OFF && approxMode();
 #endif
-  // Blackwell default mode, with model exclusions shared with warmApprox.
   //   - Uses lever("diff.mx8df2", 256 MiB) instead of !SCRATCH_DIRECT so wide models (OpenDDE/Mol-1/IF-2) run on
   //     32 GB RTX 5090 with one consistent per-fold decision (O(1) inside capture, zero mid-fold flip).
-  if (!MODEL_ON || !fp8Tensor() || lfmath::allowApprox() || DENOISER16) return false;
-  if (ccOf() != 120 && ccOf() != 121) return false;
-  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (M.flag("trunk.dialect.seqIndexRope") || M.flag("confidence.hf3")) return false;
-  if (!fitsSmem(49712u)) return false;
+  if (!defaultEligible()) return false;
   return lever("diff.mx8df2", 256ull << 20);
 }
 

@@ -1021,7 +1021,7 @@ inline LF_TLS AdaRoom ADA_ROOM = AdaRoom::Unset;
 inline void resetFold() { ADA_ROOM = AdaRoom::Unset; }
 inline bool prepareAda(const AdaShape& shape);
 
-inline bool active(const AdaShape* shape = nullptr) {
+inline bool eligibleForFold() {
 #if LF_DIFF_I8_SM80
   const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
 #if defined(LF_FL90)
@@ -1030,10 +1030,18 @@ inline bool active(const AdaShape* shape = nullptr) {
   const bool pvSafe = false;
 #endif
   const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
-  if (!pvSafe || !(DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok))) return false;
+  return pvSafe && DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok);
+#else
+  return false;
+#endif
+}
+
+inline bool active(const AdaShape* shape = nullptr) {
+#if LF_DIFF_I8_SM80
+  if (!eligibleForFold()) return false;
 #if LF_DIFF_I8_ROOM
   if (!SCRATCH_DIRECT) return true;
-  if (sm89Ok && !qkvEnabled()) {
+  if (ccOf() == 89 && !qkvEnabled()) {
     // The first eligible transformer decides. Later steps repeat that
     // decision even as the allocation generation changes. Overflow still
     // overrides it above, including a retry with FP32 accumulation.

@@ -3686,6 +3686,23 @@ inline bool adaTokGrid(bool a16) {
   static const int cc = ccOf();
   return hopperKernels() || (LF_ADA_TOKGRID && cc >= 100) || (LF_ADA_TOKGRID > 1 && a16 && cc == 89);
 }
+
+// ZUGO's item 5. The plan belongs to the fold, including later batches and retries.
+// Below this tHat in angstroms, use the 16-bit denoiser.
+// A mixed schedule also keeps native half attention bias and preG raw
+// conditioning at high noise. TOKW8 may still use its separate byte bias.
+// PREP_ONLY measures just the shared preparation without changing step precision.
+#ifndef LF_DIFF_LOW16_LEVEL
+#define LF_DIFF_LOW16_LEVEL 0.0f
+#endif
+#ifndef LF_DIFF_LOW16_PREP_ONLY
+#define LF_DIFF_LOW16_PREP_ONLY 0
+#endif
+// Some non-Hopper routes, including Lt, deliberately ignore DENOISER16.
+// Keep that policy for ordinary folds, including Chai-1.
+inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
+inline bool diffStep16() { return LF_DIFF_LOW16_LEVEL > 0 && DIFF_LOW16_ACTIVE; }
+
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
 #include "mx8diff2_12.h"
@@ -3697,8 +3714,11 @@ inline bool adaTokGrid(bool a16) {
 #ifndef LF_DIFF_E8_OB0_SM89
 #define LF_DIFF_E8_OB0_SM89 0
 #endif
+inline bool diffE8LtEligible() {
+  return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
+}
 inline bool diffE8Lt() {
-  const bool lt = LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
+  const bool lt = !diffStep16() && diffE8LtEligible();
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   return lt && !mx8df2::approxMode();
 #else
@@ -5106,7 +5126,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     size_t held8 = 0;
     for (auto& [k, v] : SCRATCH) if (!k.compare(0, 7, "dt.bh8.")) held8 += v.second;
     const int D = (int)M.meta(T + ".dimension");
-    const bool ok = DIFF_HALF && !tc.biasIsE8 && !tc.pn16 && tc.nblocks > 0 &&
+    const bool ok = DIFF_HALF && !keepBias16 && !tc.biasIsE8 && !tc.pn16 && tc.nblocks > 0 &&
                     tc.biasHalf.size() == (size_t)tc.nblocks &&
                     sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES &&
                     diffattn80::bias8Eligible(n, heads, D, tc.stride);
@@ -5857,6 +5877,20 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "diff_ada_fp8_host.cuh"
 #endif
+
+// The unmodified AF3 bundle alone takes the byte conditioning product by default.
+inline bool diffOriginalAf3() {
+  static int af3Own = -1;
+  static const bool ownHook = (FORGET_HOOKS.push_back([] { af3Own = -1; }), true);
+  (void)ownHook;
+  if (af3Own < 0) {
+    af3Own = 1;
+    for (auto& kv : M.index)
+      if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3Own = 0; break; }
+  }
+  return af3Own == 1;
+}
+
 #include "mx8glu3_12.h"
 #if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8glu3_12host.cuh"
@@ -5970,19 +6004,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // over six seeds where it was 0.024-0.038, its kitchen-sink case pLDDT 80.9 / 81.2 / 77.4 over eight seeds (as shipped /
       // with them / exact). Protenix-2, Boltz-2 and Chai-1 move 0.1-0.7 A, and five other dialects' 6mrr cases cross their
       // tolerance, so only the model with no dialect flag but translateConformers - a bundle that gains one falls back to f16.)
-      static int af3Own = -1;
-      static const bool ownHook = (FORGET_HOOKS.push_back([] { af3Own = -1; }), true);
-      (void)ownHook;
-      if (af3Own < 0) {
-        af3Own = 1;
-        for (auto& kv : M.index)
-          if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3Own = 0; break; }
-      }
       static const int c8env = -1;
       static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
       // (...and on a Hopper card, AlphaFold 3 itself, the same way - and, since the RTX PRO 6000 agent's retraction below, the
       // same HALF: the gates' product alone)
-      const bool on = c8env >= 0 ? c8env != 0 && (fp8Denoiser() || blackwell8) : (blackwell8 || fp8Denoiser()) && af3Own == 1;
+      const bool allow8 = !diffStep16() && (fp8Denoiser() || blackwell8);
+      const bool on = allow8 && (c8env >= 0 ? c8env != 0 : diffOriginalAf3());
       // 🔴 ...and by default only the SECOND product (the gates' and biases', wRaw: bit 2), the scale-and-shift product (wNorm:
       // bit 1) staying f16. With wNorm e4m3, AlphaFold 3's kitchen-sink case kept its pLDDT and its CA trace and lost LIGAND
       // BOND GEOMETRY: mean deviation over eight seeds 0.0478 A in f16, 0.0532 with both products e4m3 (worse on 6 of 8),
@@ -6119,8 +6146,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool hybQkBase = !tok && !shardedQ && useDiffI8 && LF_DIFF_I8_V2 && diffI8HybModel &&
                            !fp8Denoiser() && !diffE8Lt() && !diffBlk16Active() && C == 768 && Wd == 768 && krows >= 512;
     if (diff16Base) {
-      const bool w8On = diff16::w8Active();
-      useDiff16GaW8 = diff16::gaW8Active() && !noResidual && (ldr & 3) == 0 && (ldn & 3) == 0 &&
+      const bool w8On = !diffStep16() && diff16::w8Active();
+      useDiff16GaW8 = !diffStep16() && diff16::gaW8Active() && !noResidual && (ldr & 3) == 0 && (ldn & 3) == 0 &&
                       diff16::gaShapeOk(krows, n, Wd, I, true) &&
                       diff16::probeGaVariant(krows, I, ADA_RAW, useAct16, anyUp, true);
       useDiff16Ga = useDiff16GaW8 ||
@@ -8116,24 +8143,19 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
   o[i + 1] = (skip * x[i + 1] + out * upd[i + 1]) * m;
   o[i + 2] = (skip * x[i + 2] + out * upd[i + 2]) * m;
 }
-
-// ZUGO's item 5. The plan belongs to the fold, including later batches and retries.
-// Hopper FP8 only. Below this tHat in angstroms, use the 16-bit denoiser.
-// A mixed schedule also keeps native half attention bias and preG raw
-// conditioning at high noise. TOKW8 may still use its separate byte bias.
-// PREP_ONLY measures just the shared preparation with FP8 steps throughout.
-#ifndef LF_DIFF_LOW16_LEVEL
-#define LF_DIFF_LOW16_LEVEL 0.0f
-#endif
-#ifndef LF_DIFF_LOW16_PREP_ONLY
-#define LF_DIFF_LOW16_PREP_ONLY 0
-#endif
 enum class DiffLow16 { Off, Full, Mixed, PrepOnly };
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
-  explicit ScopedDenoiser16(bool full) { if (full) DENOISER16 = true; }
-  void use(bool low) { DENOISER16 = saved || low; }
-  ~ScopedDenoiser16() { if (DENOISER16 != saved) DENOISER16 = saved; }
+  const bool wasLow = diffStep16();
+  explicit ScopedDenoiser16(bool full) { if (full) use(true); }
+  void use(bool low) {
+    DENOISER16 = saved || low;
+    if (LF_DIFF_LOW16_LEVEL > 0) DIFF_LOW16_ACTIVE = wasLow || low;
+  }
+  ~ScopedDenoiser16() {
+    if (DENOISER16 != saved) DENOISER16 = saved;
+    if (LF_DIFF_LOW16_LEVEL > 0) DIFF_LOW16_ACTIVE = wasLow;
+  }
 };
 
 // Everything the denoiser computes once per fold.
