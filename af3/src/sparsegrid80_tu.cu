@@ -5,6 +5,9 @@
 // Embedded Tensor Core kernel `bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8` is emitted verbatim from
 // `af3/src/bean/pf_tri_dqkvg_cbias_rb8_bk8.bean` via bean-lang==0.5.3 (128 regs, 0 B spills, 8192 B smem on sm_86).
 #include "sparsegrid80.h"
+#if LF_SPARSE_GRID80_WIDE_S32
+#include "sparsegrid80_s32.h"
+#endif
 #if LF_SPARSE_GRID80
 #include <cmath>
 #include <cstdint>
@@ -3605,12 +3608,36 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
   float* b_pm = reinterpret_cast<float*>(base + m.offBpm);
   int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
 
+#if LF_SPARSE_GRID80_WIDE_S32
+  sparsegrid80_s32::launchPoolQk(
+      qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk, G, stream);
+  wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
+      bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+  sparsegrid80_s32::launchTopK(
+      Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, G, NK_KEEP_T, scale, stream);
+
+  if (sparsegrid80_s32::useS32Flash()) {
+    if constexpr (std::is_same_v<OT, half>) {
+      sparsegrid80_s32::launchFlashHalf(
+          qkvg, bias, stride, BlkIdx, out, n, heads, scale,
+          rows, rowStride, posStride, outRowStride, outPosStride,
+          NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
+    } else {
+      sparsegrid80_s32::launchFlashBf16(
+          qkvg, bias, stride, BlkIdx, out, n, heads, scale,
+          rows, rowStride, posStride, outRowStride, outPosStride,
+          NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
+    }
+    return true;
+  }
+#else
   wide_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk);
   wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
       bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
   wide_topk_k<NK_KEEP_T><<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, scale);
+#endif
 
   size_t per = (size_t)(65535 / heads) * 2;
   per &= ~(size_t)(WIDE_RB - 1);
@@ -4695,6 +4722,63 @@ inline bool launchWideImpl(const half* qkvg, const half* bias, int stride, OT* o
 
 bool wideReady() {
 #if LF_SPARSE_GRID80_WIDE_SM80
+#if LF_SPARSE_GRID80_WIDE_S32
+  int dev = -1, major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static thread_local int cachedDev = -1, cachedState = -1;
+  if (cachedDev == dev && cachedState >= 0) return cachedState != 0;
+  const int cc = major * 10 + minor;
+  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80 || cc == 86);
+  if (!ccOk) {
+    cachedDev = dev; cachedState = 0;
+    return false;
+  }
+  cudaFuncAttributes aA{};
+  bool ok = cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
+            aA.ptxVersion >= 80 && aA.ptxVersion < 89 &&
+            sparsegrid80_s32::ready(cc, WIDE_NK_KEEP, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP);
+  if (ok && cc != 86) {
+    ok = (size_t)maxSmemOptIn >= WIDE_SMEM_BYTES && (size_t)perSm >= 2 * WIDE_SMEM_BYTES;
+    cudaFuncAttributes aH{}, aB{};
+    ok = ok &&
+        cudaFuncGetAttributes(&aH, sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        cudaFuncGetAttributes(&aB, sparseFlash80K<__nv_bfloat16, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        aH.ptxVersion >= 80 && aH.ptxVersion < 89 &&
+        aB.ptxVersion >= 80 && aB.ptxVersion < 89;
+    if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
+      cudaFuncAttributes aHL{}, aBL{};
+      ok = ok &&
+          cudaFuncGetAttributes(&aHL, sparseFlash80K<half, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+          cudaFuncGetAttributes(&aBL, sparseFlash80K<__nv_bfloat16, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+          aHL.ptxVersion >= 80 && aHL.ptxVersion < 89 &&
+          aBL.ptxVersion >= 80 && aBL.ptxVersion < 89;
+    }
+    if (ok) {
+      ok = cudaFuncSetAttribute(sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess &&
+           cudaFuncSetAttribute(sparseFlash80K<__nv_bfloat16, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess;
+      if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
+        ok = ok &&
+            cudaFuncSetAttribute(sparseFlash80K<half, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess &&
+            cudaFuncSetAttribute(sparseFlash80K<__nv_bfloat16, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess;
+      }
+    }
+  }
+  if (!ok) (void)cudaGetLastError();
+  cachedDev = dev;
+  cachedState = ok ? 1 : 0;
+  return ok;
+#else
   static thread_local int state = -1;
   if (state >= 0) return state != 0;
   int dev = -1, major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
@@ -4759,6 +4843,7 @@ bool wideReady() {
   }
   state = 1;
   return true;
+#endif
 #else
   return false;
 #endif

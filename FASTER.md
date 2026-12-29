@@ -1245,6 +1245,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #432 to #435, #437, #445 | CubeJerry (#432, #435, #437), andorfc (MAIZE; #433, #434), kierandidi (#445) | input preparation | Linked ligands, aromatic rings in a user's own components for Boltz-2, empty JSON fields, `.` gaps in Stockholm files, skippable zstd frames, atom numbers past 99,999 in CONECT lines, and number flags out of range are handled. |
 | colabfold-cpp #448 | rdk; review CubeJerry | `--confidence=summary` | A number past the double range in the full confidence file is refused, as in the other modes. |
 | `LF_FL8_SEER_WIDE`, off until timed and scored | sacdallago (#1190's selector), GENIE (the gated kernel's sparse form) | Mol-1 (1), OpenDDE (2) on Hopper, `--fp8 --approx=2`, `LF_FL8_SEER_WIDE_MIN_N` tokens and up | Six of the 64-token key tiles for each head, chosen afresh in every block, for any number of heads. The selector reads the packed queries and keys itself. |
+| `LF_SPARSE_GRID80_WIDE_S32`, off until timed here | #1302 Chokyotager (CUBEANS) | Ampere: selector on sm_80 and sm_86, attention on sm_86; OpenBind-0, Boltz-2, RoseTTAFold3, Protenix-2, `--approx` | The wide sparse form's pooling and tile choice rewritten to read less, and its attention in 20 KB of shared memory, four blocks a multiprocessor. The author's RTX 3090, OpenBind-0: trunk −10 to −12% at 759 to 1,334 tokens. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
