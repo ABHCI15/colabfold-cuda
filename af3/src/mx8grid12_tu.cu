@@ -2171,7 +2171,18 @@ bool ready() {
   ready1P384 = prep1PWide<384>();
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
-  ready1PBigMask = (prep1PBig<320>() ? 1 : 0) | (prep1PBig<384>() ? 2 : 0) | (prep1PBig<512>() ? 4 : 0);
+  ready1PBigMask = 0;
+  {
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        maj == 12 && min == 0) {
+      ready1PBigMask = (prep1PBig<320>() ? 1 : 0) | (prep1PBig<384>() ? 2 : 0) | (prep1PBig<512>() ? 4 : 0);
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
 #endif
   return prepWidth<256>() && prepWidth<320>() && prepWidth<384>() && prepWidth<448>() && prepWidth<512>();
 }
@@ -2612,6 +2623,7 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
   if (biasStride < n || (biasStride & 7) != 0) return false;
   if ((((uintptr_t)pairP16 | (uintptr_t)qkvgOut | (uintptr_t)biasOut) & 15u) != 0) return false;
   if ((((uintptr_t)lnScale | (uintptr_t)lnOffset) & 7u) != 0) return false;
+  if ((((uintptr_t)wbT) & 3u) != 0) return false;
   if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
   if ((size_t)n > (size_t)UINT32_MAX / (size_t)n) return false;
   const size_t prs = (size_t)n * (size_t)n;

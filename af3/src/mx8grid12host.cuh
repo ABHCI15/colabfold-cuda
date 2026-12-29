@@ -127,17 +127,16 @@ inline bool can1P256(size_t prs) {
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
 // 1-CTA/SM BN=128 single-pass wide gridIn for sm_120 (C in {320, 384, 512}):
-//   C=320 (BM=192): require >= 3 full 1-CTA/SM waves (n >= 330 on 188 SMs; stays on 2-pass at n <= 300).
-//   C=384 (BM=192): require >= 2 full 1-CTA/SM waves (n >= 269 on 188 SMs).
-//   C=512 (BM=128): require >= 2 full 1-CTA/SM waves (n >= 220 on 188 SMs).
+// Require >= 3 full 1-CTA/SM waves so short 2-wave grids stay on 2-pass:
+//   C=320, 384 (BM=192): n >= 329 on 188 SMs (ceil(329^2/192) = 564 == 3*188).
+//   C=512      (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
 inline bool can1PBig(size_t prs, int C) {
   if (ccOf() != 120) return false;
   if (C != 320 && C != 384 && C != 512) return false;
   const int sms = gemm16Sms();
   if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
   const size_t bm = (C == 512) ? 128u : 192u;
-  const size_t minWaves = (C == 320) ? 3u : 2u;
-  return ((prs + bm - 1u) / bm) >= (size_t)sms * minWaves;
+  return ((prs + bm - 1u) / bm) >= (size_t)sms * 3u;
 }
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
