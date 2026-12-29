@@ -838,7 +838,8 @@ static int foldMain(int argc, char** argv) {
     tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
     tokw8::MODEL_ON = m == "protenix2" || ((LF_MOL1_DIFF & 2) && m == "mol1") || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
 #if LF_QKV_HAD256 == 2
-    QKV_HAD256_MODEL = m == "openbind0" || ((LF_MOL1_DIFF & 1) && m == "mol1" && lfmath::allowApprox());
+    QKV_HAD256_MOL1 = (LF_MOL1_DIFF & 1) && m == "mol1" && lfmath::allowApprox();
+    QKV_HAD256_MODEL = m == "openbind0" || QKV_HAD256_MOL1;
 #endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     diffqk::ob0Tokw8 = LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 && CUDART_VERSION >= 12040 &&

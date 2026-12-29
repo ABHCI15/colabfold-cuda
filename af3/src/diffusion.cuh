@@ -794,6 +794,7 @@ inline void dtCondOffZero() {
 // Mode 0 stays unrotated, 1 rotates all models, and 2 follows the current model.
 #if LF_QKV_HAD256 == 2
 inline LF_TLS bool QKV_HAD256_MODEL = false;
+inline LF_TLS bool QKV_HAD256_MOL1 = false;
 inline bool qkvHad256On() { return QKV_HAD256_MODEL; }
 using QkvPackKey = std::pair<const half*, bool>;
 inline QkvPackKey qkvPackKey(const half* w, bool had) { return {w, had}; }
@@ -6168,9 +6169,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     //  with x8+xSc fused into gatedAddAdaLnSamplesK/VecK; AF3_DT_QKV8=1 global-scale e4m3 diagnostic)
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     // A single choice for fused rows, fallback rows and both packed-weight caches.
-#if LF_MOL1_DIFF && !defined(LF_EF2_BUILD)
-    // (Mol-1: only at the lengths the byte attention takes. Alone the rotation costs 1.5% of the diffusion at 200 and 400 tokens)
-    const bool qkvHad = qkvHad256On() && (!tokw8::MODEL_ON || tokw8::takesTokens(n, tri90::smCount()));
+#if (LF_MOL1_DIFF & 1) && LF_QKV_HAD256 == 2 && !defined(LF_EF2_BUILD)
+    // Only Mol-1 follows the byte attention length window. Mode 1 always
+    // rotates and caches by pointer alone. OpenBind-0 rotates at every length.
+    const bool qkvHad = qkvHad256On() &&
+        (!QKV_HAD256_MOL1 || !tokw8::MODEL_ON || tokw8::takesTokens(n, tri90::smCount()));
 #else
     const bool qkvHad = qkvHad256On();
 #endif
