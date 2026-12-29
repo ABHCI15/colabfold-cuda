@@ -791,7 +791,15 @@ static int foldMain(int argc, char** argv) {
   if (!embeddingsOnly && !validateDiffusionOptions(diffusion, steps)) return 1;
   DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
-  bool seerOpenBind = false;
+  // The models whose pair attention may skip key tiles, by precision: 1 OpenBind-0, 2 Boltz-2, 4 RoseTTAFold3. A model joins
+  // after its own FoldBench.
+#ifndef LF_FL_SEER8_MODELS
+#define LF_FL_SEER8_MODELS 1
+#endif
+#ifndef LF_FL_SEER16_MODELS
+#define LF_FL_SEER16_MODELS 1
+#endif
+  bool seer8Model = false, seer16Model = false;
 #endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
@@ -802,7 +810,9 @@ static int foldMain(int argc, char** argv) {
         !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
-    seerOpenBind = m == "openbind0";
+    const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
+    seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
+    seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
@@ -1493,7 +1503,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL_SP_SEER != 0
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
-    const bool seer8Job = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
+    const bool seer8Job = seer8Model && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
 #if LF_FL_SP_QK
         !qkJob &&
 #endif
@@ -1505,7 +1515,7 @@ static int foldMain(int argc, char** argv) {
     }
 #if LF_FL16_SP_SEER != 0
     seer::FL16_CHAIN_FLOOR_MASK = 0;
-    const bool seer16Job = seerOpenBind && fast && approxAllowed(2) && lfmath::allowApprox() &&
+    const bool seer16Job = seer16Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C == 128 &&
         t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
