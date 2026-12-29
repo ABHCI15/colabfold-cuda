@@ -23,6 +23,11 @@
 #ifndef LF_TRANSDOWN_H16_SM12
 #define LF_TRANSDOWN_H16_SM12 1      // (FoldBench: Mol-1 and OpenDDE pass)
 #endif
+// Unlock 2x-rate f16-accum transition2 (transDownGemm80K) at C=384 (OpenDDE trunk I=1536 & refiner I=768)
+// on Blackwell sm_120 / sm_121 under --approx (--define=LF_TRANSDOWN_H16_C384_SM12=1; 0 restores base).
+#ifndef LF_TRANSDOWN_H16_C384_SM12
+#define LF_TRANSDOWN_H16_C384_SM12 0
+#endif
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 QKV/gate input projection for wide gridAttention
 // with inline register Inf/NaN guard (0 extra DRAM reads, --approx only; --define=LF_GRIDIN_H16_SM12=0 restores base).
 #ifndef LF_GRIDIN_H16_SM12
@@ -692,6 +697,12 @@ inline bool useTransition(int C, int I, size_t rows) {
   if (C == 320 || C == 448) return true;
   // (measured a card: at 384 channels -5% of OpenDDE's trunk on an A10G, +1% on an L40S, level on an RTX PRO 6000; at 512 -0.2 to
   // -1.3% on the RTX PRO 6000 and +0.5 to +0.9% on the L40S)
+#if LF_TRANSDOWN_H16_SM12 && LF_TRANSDOWN_H16_C384_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+  if (C == 384 && (ccOf() == 120 || ccOf() == 121) && lfmath::allowApprox() && haccAllowed() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+    return true;
+  }
+#endif
   if (C == 384) return ccOf() == 86;
   if (C == 512) return smemLimit() < 131072 && ccOf() != 89;
   return false;

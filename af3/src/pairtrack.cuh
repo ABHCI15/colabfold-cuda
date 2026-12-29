@@ -1071,6 +1071,17 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
                           bool neverWhole, size_t rowsMost) {
 #if LF_WIDEGEMM80
   if (!useTransition(C, I, rows)) return false;
+#if LF_TRANSDOWN_H16_SM12 && LF_TRANSDOWN_H16_C384_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+  if (C == 384 && ccOf() != 86) {
+    if (I < 64 || (I & 63) != 0 ||
+        pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0 ||
+        (reinterpret_cast<uintptr_t>(dst) & 15) != 0 ||
+        lenW(pre + ".transition2") != (size_t)I * (size_t)C ||
+        !h16KernReady<transDownGemm80K>() || !h16KernReady<transUpGemm80K<384, half>>()) {
+      return false;
+    }
+  }
+#endif
   const half* Wg = transUpWeights(Wh(pre + ".transition1"), C, I);
   // Budget accounts for BOTH gated [r, I] and xLn [r, C] (C = I/4 -> +25% of gated).
   const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)(I + C), neverWhole, CHUNK / 2, {"tr.gated", "tr.gatedbf", "tr.wg80ln"});
@@ -1089,12 +1100,20 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   unsigned* tdOvf = nullptr;
   const half* tdWd = nullptr;
   const std::string t2w = pre + ".transition2";
-  if (I >= 64 && (I & 63) == 0 && (C == 320 || C == 448 || C == 512) &&
+#if LF_TRANSDOWN_H16_C384_SM12
+  const bool tdWidthOk = (C == 320 || C == 384 || C == 448 || C == 512);
+#else
+  const bool tdWidthOk = (C == 320 || C == 448 || C == 512);
+#endif
+  if (I >= 64 && (I & 63) == 0 && tdWidthOk &&
       (ccOf() == 120 || ccOf() == 121 || (LF_WIDE_H16_SM89 && ccOf() == 89)) && lfmath::allowApprox() && haccAllowed() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(gated)) & 15) == 0 &&
       lenW(t2w) == (size_t)I * (size_t)C && h16KernReady<transDownGemm80K>()) {
     const bool upReady = (C == 320) ? h16KernReady<transUpGemm80K<320, half>>()
+#if LF_TRANSDOWN_H16_C384_SM12
+                       : (C == 384) ? h16KernReady<transUpGemm80K<384, half>>()
+#endif
                        : (C == 448) ? h16KernReady<transUpGemm80K<448, half>>()
                                     : h16KernReady<transUpGemm80K<512, half>>();
     const size_t maxRowTiles = (allocRows + 127) / 128;
@@ -1104,6 +1123,9 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
       if (tdWd) tdOvf = f8a::pvHaccAcquire();
     }
   }
+#if LF_TRANSDOWN_H16_C384_SM12
+  if (C == 384 && ccOf() != 86 && !tdOvf) return false;
+#endif
 #endif
   for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
     const size_t r = std::min(rowsPer, rows - r0);
@@ -1112,6 +1134,9 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
     if (tdOvf) {
       float* dstRow = pairRow(dst, r0, C);
       if (C == 320)      launchTransUpDownH16Chunk<320>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
+#if LF_TRANSDOWN_H16_C384_SM12
+      else if (C == 384) launchTransUpDownH16Chunk<384>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
+#endif
       else if (C == 448) launchTransUpDownH16Chunk<448>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
       else               launchTransUpDownH16Chunk<512>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
       continue;
