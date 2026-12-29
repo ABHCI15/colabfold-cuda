@@ -4078,6 +4078,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
           (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % spGroupRows;
 #endif
+#if LF_FL8_SP_SEER_SM100 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+      // Align chunk height to 4-row rg4 groups so chunked B200 sparse masks match unchunked #1190.
+      if (f8 && ccOf() == 100 && fl90::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) &&
+          seer::metaDev16().spBuf64 && !mg::splitting(pair) && R < (size_t)n && R > 4) R -= R % 4;
+#endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
       // Pick one Q/K width for the full grid, including a last chunk below MIN_BLOCKS.
@@ -4438,6 +4443,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_VSMOOTH_SM100
               , sm100VCorrUsed
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              , (fl90::SPARSE_PASS && fl90::GATE_OUT.sparseOk && seer::metaDev16().spBuf64 &&
+                 ccOf() == 100 && !mg::splitting(pair) && (r0 & 3) == 0 &&
+                 ((rows & 3) == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1
+#else
+              , -1
+#endif
 #endif
               );
         }

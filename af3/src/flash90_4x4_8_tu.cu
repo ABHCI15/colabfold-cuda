@@ -399,7 +399,7 @@ template <bool BIAS_T>
 __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
     const half* __restrict__ bias, int n, int stride,
     float* __restrict__ bMax) {
-#if LF_FL90
+#if LF_FL90 || (LF_FL8_SP_SEER_SM100 != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000)
   const int qt = blockIdx.x, kt = blockIdx.y, h = blockIdx.z;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int q0 = qt * 64, k0 = kt * 64;
@@ -439,7 +439,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     const half* __restrict__ seerK,
     const float* __restrict__ bMax,
     uint32_t* __restrict__ spBuf) {
-#if LF_FL90
+#if LF_FL90 || (LF_FL8_SP_SEER_SM100 != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000)
   const int g = blockIdx.x;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
@@ -536,6 +536,32 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
   else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
 }
+#if LF_FL8_SP_SEER_SM100 != 0
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+static __global__ void __launch_bounds__(32) seerSm100ProbeK() {}
+#else
+static __global__ void __launch_bounds__(1) seerSm100ProbeK() {}
+#endif
+bool meanSelectorSm100Ready() {
+  cudaFuncAttributes a0{}, a1{}, a2{};
+  if (cudaFuncGetAttributes(&a0, seerSm100ProbeK) != cudaSuccess ||
+      cudaFuncGetAttributes(&a1, biasMaxTile16K<false>) != cudaSuccess ||
+      cudaFuncGetAttributes(&a2, seerRg4MeanMaskK) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return a0.maxThreadsPerBlock == 32 && a1.ptxVersion == 100 && a2.ptxVersion == 100;
+}
+void launchMeanSelectorSm100TU(const half* bias, int n, int rows, int stride, int heads, int topK, uint64_t chainFloor,
+                               bool computeBias, half* qMean, const half* kMean, float* bMax,
+                               uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rows <= 0 || rg4 > MAX_RG4_16) return;
+  if (computeBias) biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(rows, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
+}
+#endif
 #endif
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
