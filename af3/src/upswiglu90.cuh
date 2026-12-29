@@ -14,6 +14,17 @@
 #define LF_UPSW90_PACKED_XPOSE 1
 #endif
 
+// Optional Hopper SwiGLU geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
+#ifndef LF_DG16_HYB_R2
+#define LF_DG16_HYB_R2 0
+#endif
+#ifndef LF_UP_E8_WRES_1W
+#define LF_UP_E8_WRES_1W 0
+#endif
+#ifndef LF_UP_1W_SMS
+#define LF_UP_1W_SMS 0
+#endif
+
 namespace upsw90 {
 
 struct Params {
@@ -4481,7 +4492,7 @@ UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int
     const int m192 = (T + 191) / 192;
     const int w192 = (m192 * 16 + sms - 1) / sms;
     const int w256 = (m192 * 12 + sms - 1) / sms;
-    if (w192 >= 4 && (w192 - 1) <= w256) {
+    if (w192 >= (LF_DG16_HYB_R2 ? 3 : 4) && (w192 - 1) <= w256) {
       const int wideRows = (16 * m192 - (w192 - 1) * sms + 3) / 4;
       if (wideRows >= 1 && wideRows * 12 <= sms && m192 > wideRows) {
         constexpr int smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
@@ -4524,7 +4535,7 @@ inline int oneWaveF16(int T, int K, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (!LF_UP_ONE_WAVE || K != 768 || Hd != 1536 || T <= 512) return 0;      // (300 rows: 1% slower)
   if ((T + 127) / 128 * 16 <= sms) return 1;
-  if (T > 1536 && (T + 191) / 192 * 12 <= sms) return 2;
+  if (T > (LF_UP_1W_SMS ? (sms / 16) * 192 : 1536) && (T + 191) / 192 * 12 <= sms) return 2;
   return 0;
 }
 // The rows a tile (by 192 columns, 96 of the output) that put every tile of an 8-bit widening on an SM of its own: 128 where the two-warp-group
@@ -4533,7 +4544,7 @@ inline int oneWaveE8(int T, int K, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (!LF_UP_ONE_WAVE || K != 768 || Hd != 1536) return 0;
   if (T > 448 && (T + 127) / 128 * 16 <= sms && (T + 127) / 128 * 24 > sms) return 128;
-  if (T > 1536 && (T + 255) / 256 * 16 <= sms) return 256;
+  if (T > (LF_UP_1W_SMS ? (sms / 16) * 192 : 1536) && (T + 255) / 256 * 16 <= sms) return 256;
   return 0;
 }
 #ifndef LF_UP_E8_WRES
@@ -4542,7 +4553,11 @@ inline int oneWaveE8(int T, int K, int Hd) {
 inline bool wResE8Takes(int T, int K, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   return LF_UP_E8_WRES && K == 768 && Hd == 1536 && sms >= 112 && !oneWaveE8(T, K, Hd) &&
-         ((T + 191) / 192) * 16 > sms && T > (sms / 16) * 256;
+         ((T + 191) / 192) * 16 > sms && T > (sms / 16) * 256
+#if LF_UP_E8_WRES_1W
+         && ((T + 191) / 192) * 12 > sms
+#endif
+         ;
 }
 #if !defined(LF_UPSWIGLU90_TU)
 inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
@@ -4556,7 +4571,7 @@ inline bool useExactCtF16(int T, int K, int Hd) {
   static const bool upHacc = haccAllowed();
   if (!mask || !upHacc || !hopperKernels() || K != 768 || Hd != 1536) return false;
   if ((mask & 1) && T > 896  && T <= 1008) return true; // L=200: 16x7=112 CTAs (1 wave)
-  if ((mask & 2) && T > 1792 && T <= 2016) return true; // L=400: 12x9=108 CTAs (1 wave)
+  if ((mask & 2) && T > (LF_UP_1W_SMS ? 1728 : 1792) && T <= 2016) return true; // L=400: 12x9=108 CTAs (1 wave)
   return false;
 }
 inline bool useCtF16(int T, int K, int Hd) {

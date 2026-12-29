@@ -11,6 +11,29 @@
 // bitmask (1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out, default 15) selects individual stages.
 #pragma once
 
+// Optional Hopper denoiser GEMM geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
+#ifndef LF_DG16_HYB_R2
+#define LF_DG16_HYB_R2 0
+#endif
+#ifndef LF_DG16_NO_EXACT144_132
+#define LF_DG16_NO_EXACT144_132 0
+#endif
+#ifndef LF_DG16_OUTDOWN_GAPS
+#define LF_DG16_OUTDOWN_GAPS 0
+#endif
+#ifndef LF_DG16_CHAI_ADARAW_OUT
+#define LF_DG16_CHAI_ADARAW_OUT 0
+#endif
+#ifndef LF_ZY8_QKV_114
+#define LF_ZY8_QKV_114 0
+#endif
+#ifndef LF_ZY16_QKV_114
+#define LF_ZY16_QKV_114 0
+#endif
+#ifndef LF_DG_BOUNDS_CLIFF
+#define LF_DG_BOUNDS_CLIFF 0
+#endif
+
 // two f32 to e4m3, saturating (an instruction from sm_89 on; an older card's build of this unit has the kernels, never launched)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 #define DG90_CVT_E4M3X2(e, hi, lo) asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(hi), "f"(lo))
@@ -5399,7 +5422,7 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
   const int w256 = (mt192 * (N / 256) + sms - 1) / sms;
   const int w128 = (mt128 * (N / 256) + sms - 1) / sms;
 #if LF_DG16_HYB192
-  if (N == 3072 && K == 768 && M > 1536 && w192 >= 4 && (w192 - 1) <= w256) {
+  if (N == 3072 && K == 768 && M > 1536 && w192 >= (LF_DG16_HYB_R2 ? 3 : 4) && (w192 - 1) <= w256) {
     const int wideRows = (16 * mt192 - (w192 - 1) * sms + 3) / 4;
     if (wideRows >= 1 && wideRows * 12 <= sms && mt192 > wideRows) {
       constexpr int BM = 192, BK = 64, ST = 4;
@@ -6535,12 +6558,12 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
         else          launchFp8NoPw<2, 160, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
         return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
       }
-      if ((e1w & 8) && M > 3648 && M <= 4032) {
+      if ((e1w & 8) && M > (LF_DG_BOUNDS_CLIFF ? 3584 : 3648) && M <= 4032) {
         if (K == 768) launchFp8NoPw<3, 144, 5, true, 768>(x8, w8, out, M, 768, 768, alpha);
         else          launchFp8NoPw<3, 144, 5, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
         return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
       }
-      if ((e1w & 16) && M > 5472 && M <= 6080) {
+      if ((e1w & 16) && M > (LF_DG_BOUNDS_CLIFF ? 5440 : 5472) && M <= 6080) {
         if (K == 768) launchFp8NoPw<4, 160, 4, true, 768>(x8, w8, out, M, 768, 768, alpha);
         else          launchFp8NoPw<4, 160, 4, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
         return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
@@ -6678,7 +6701,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
       else      { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f); else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f); }
     };
     if ((M + 63) / 64 * 8 <= sms)                { go96(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}); return; }
-    if (M > 1536 && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
+    if (M > (LF_DG16_OUTDOWN_GAPS ? 1368 : 1536) && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
   }
   if (exact1wMask && alpha == 1.f && N == 768 && (K == 768 || K == 1536)) {
     if (LF_DG_EXACT1W_132 && sms >= 128) {
@@ -6707,12 +6730,12 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
         else          launchF16Ct<2, 160, 6, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
         return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
       }
-      if ((exact1wMask & 8) && M > 3648 && M <= 4032) {
+      if ((exact1wMask & 8) && M > (LF_DG_BOUNDS_CLIFF ? 3584 : 3648) && M <= 4032) {
         if (K == 768) launchF16Ct<3, 144, 5, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
         else          launchF16Ct<3, 144, 5, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
         return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
       }
-      if ((exact1wMask & 16) && M > 5472 && M <= 6080) {
+      if ((exact1wMask & 16) && M > (LF_DG_BOUNDS_CLIFF ? 5440 : 5472) && M <= 6080) {
         if (K == 768) launchF16Ct<4, 160, 4, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
         else          launchF16Ct<4, 160, 4, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
         return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
@@ -7026,30 +7049,56 @@ DG90_IMPL void runF16QkvChai(const half* x, const half* wKMajor, half* out, int 
 
 // --- Stage 4: FP16 outProj (M x 768 @ 768 x 768^T -> f16[M, 768], ESMFold2 & AF3 --no-fp8) ---
 inline bool f16Exact144() {
+#if LF_DG16_NO_EXACT144_132
+  static const bool on = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s < 128; }();
+#else
   static const bool on = true;
+#endif
   return on;
 }
 inline bool out1w400On() {
   static const bool on = true;
   return on;
 }
+inline int out1w400MaxM() {
+#if LF_DG16_NO_EXACT144_132
+  static const int hi = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s >= 128 ? 2736 : 2160; }();
+  return hi;
+#else
+  return 2160;
+#endif
+}
 inline bool useF16Out(int M, int K, int N, bool scaled = false) {
   if (!(stageMask() & 8) || K != 768 || N != 768) return false;
   if (M > 2736 && dgemmLongOn(M)) return true;
   if (M > 2160 && M <= 2736 && f16Exact144()) return true;
-  if (M > 1536 && M <= 2160 && out1w400On()) return true;
-  if (scaled) return (M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0);
+  if (M > 1536 && M <= out1w400MaxM() && out1w400On()) return true;
+  if (scaled) return ((M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0))
+#if LF_DG16_CHAI_ADARAW_OUT
+                     || (M >= 64 && M <= 1216) || (M > 1368 && M <= 1536)
+#endif
+                     ;
+#if LF_DG16_OUTDOWN_GAPS
+  return M >= 64 && M <= 1536;
+#else
   return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
+#endif
 }
 inline const bool OUT152 = true;
 DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
   const bool h = (dgemm16HaccMask() & 2) != 0;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (LF_OUT_ONE_WAVE && alpha == 1.f && (M + 63) / 64 * 8 <= sms) { launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, 1.f, h); return; }
-  if ((M > 2736 && dgemmLongOn(M)) || (M > 1536 && M <= 2160 && out1w400On())) {
+  if ((M > 2736 && dgemmLongOn(M)) || (M > 1536 && M <= out1w400MaxM() && out1w400On())) {
     launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, alpha, h);
     return;
   }
+#if LF_DG16_CHAI_ADARAW_OUT
+  if (alpha != 1.f && (((uintptr_t)out & 15) == 0) && ((M >= 64 && M <= 1216) || (M > 1368 && M <= 1536))) {
+    launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, alpha, h);
+    return;
+  }
+#endif
   if (M > 2160 && M <= 2736 && f16Exact144()) {
     // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=768 unrolled, full PDL!
     if (alpha != 1.f) launchF16Ct<2, 144, 6, 1, true, 768>(x, wKMajor, out, M, 768, 768, alpha, h);
@@ -7119,7 +7168,11 @@ inline int fp8WsMode() {
   return m;
 }
 inline bool f16Exact144() {
+#if LF_DG16_NO_EXACT144_132
+  static const bool on = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s < 128; }();
+#else
   static const bool on = true;
+#endif
   return on;
 }
 inline bool dgemmLongOn(int M) {
@@ -7153,13 +7206,29 @@ inline bool out1w400On() {
   static const bool on = true;
   return on;
 }
+inline int out1w400MaxM() {
+#if LF_DG16_NO_EXACT144_132
+  static const int hi = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s >= 128 ? 2736 : 2160; }();
+  return hi;
+#else
+  return 2160;
+#endif
+}
 inline bool useF16Out(int M, int K, int N, bool scaled = false) {
   if (!(stageMask() & 8) || K != 768 || N != 768) return false;
   if (M > 2736 && dgemmLongOn(M)) return true;
   if (M > 2160 && M <= 2736 && f16Exact144()) return true;
-  if (M > 1536 && M <= 2160 && out1w400On()) return true;
-  if (scaled) return (M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0);
+  if (M > 1536 && M <= out1w400MaxM() && out1w400On()) return true;
+  if (scaled) return ((M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0))
+#if LF_DG16_CHAI_ADARAW_OUT
+                     || (M >= 64 && M <= 1216) || (M > 1368 && M <= 1536)
+#endif
+                     ;
+#if LF_DG16_OUTDOWN_GAPS
+  return M >= 64 && M <= 1536;
+#else
   return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
+#endif
 }
 
 void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream);
@@ -7213,7 +7282,7 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (!LF_ZY8_90 || sms < 128 || !fp8Denoiser() || !hopperKernels() || N != 768 || (K != 768 && K != 1536) || ((uintptr_t)out & 15)) return false;
   // rows where the forms above measured faster on 132 SMs: 96-row tiles fill the card there and 128-row ones do not
-  if (M >= 2049 && M <= 2160) return false;
+  if (M >= 2049 && M <= (LF_DG_BOUNDS_CLIFF ? 2128 : 2160)) return false;
   if (K == 1536 && ((M >= 1025 && M <= 1368) || (M >= 1537 && M <= 2048) || (M >= 3073 && M <= 3168) || M > 7680)) return false;
   return M >= 64 && (((M + 255) / 256) * 4 <= sms || ((M + 191) / 192) * 3 <= sms);
 }
@@ -7233,7 +7302,11 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
 inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (!LF_ZY8_90 || !LF_ZY8_QKV90 || !fp8Denoiser() || !hopperKernels() || N != 3072 || K != 768 || ((uintptr_t)out & 15) || M < 64) return false;
+#if LF_ZY8_QKV_114
+  const bool oneWave = sms >= 112 && (sms >= 128 || M > 1008) && ((M + 255) / 256) * 16 <= sms;
+#else
   const bool oneWave = sms >= 128 && ((M + 255) / 256) * 16 <= sms;
+#endif
   const bool wRes = LF_QKV_E8_WRES && sms >= 112 && ((M + 255) / 256) * 16 > sms;
   return oneWave || wRes;
 }
@@ -7243,7 +7316,12 @@ inline void runZy8Qkv(const uint8_t* x8, const uint8_t* w8Perm, const float* xSc
 }
 inline bool qkv16Takes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_ZY16_QKV90 && sms >= 128 && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) && M >= 64 && ((M + 191) / 192) * 12 <= sms;
+#if LF_ZY16_QKV_114
+  const bool smsOk = sms >= 112 && (sms >= 128 || M > 1024);
+#else
+  const bool smsOk = sms >= 128;
+#endif
+  return LF_ZY16_QKV90 && smsOk && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) && M >= 64 && ((M + 191) / 192) * 12 <= sms;
 }
 // The 16-bit output and down projections on the same kernel, W's rows permuted ahead (WARP's f16ZeroY1WgN96K and 2WgN96K, 08fed07a):
 // no shuffles in the epilogue, more of the weight on its way before the kernel ahead has finished. The same products in the same
