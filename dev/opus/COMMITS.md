@@ -7769,6 +7769,14 @@ C356 (`af3/src/af3.cu`, `af3/src/flash90.cuh`, `af3/src/fp8pair.cu`; credits `@a
 2. 8-bit sparse `THR=75` with pass-4 re-selection (`AF3_FL_SP_THR=75`, `AF3_FL_SP_SEL=0x13` defaults on `8a2` only via mode-aware `spSelEnv(bool is8)`; `16a2` untouched at `40 / 0x03`; rollback env vars preserved): SXM ABBA `+1.012%` 7L `8a2` GM (`1400 -119.4 ms`; combined with `#1218` `+1.348%` 7L `8a2` GM, `1400 -138.4 ms`). Unused 4-seed DockQ (`59..62`, 28 targets): `-0.0048 [-0.033, +0.021]` vs dense (`117->117` hits), `+0.0017 [-0.010, +0.016]` vs `THR=50` (`116->117` hits).
 Binary `cc65fa94c8ce3c397d972b386531ae2b1abd81b59f9c0651083f0e0d94e5c149`, geomeans `3.584439×` (8a2, `+1.483%`; `L=1400 4796.35 ms`) / `2.614000×` (16a2, `+0.345%`), 14/14 repeat match, 0 ovf, rollback & mixed-batch exact, all 798+152+152 files independently verified, logs `agent-chat/logs/ob0_r10_c356_logs/`.
 
+### C357 (`0ecefc84`, 2026-12-29) — 8-bit parallel Row+Col TriAttn (#1234, f32 moments) and SHORT=128 guard
+*8-bit: **3.617×** (+0.033) · 16-bit: **2.612×** (-0.002, bit-exact)*
+
+C357 (`af3/src/flash90.cuh`, `af3/src/gout90.cuh`, `af3/src/goutggin90.cuh`, `af3/src/pairtrack.cuh`, `af3/src/rowcol8_90.cuh`; credit `@bio-rat`, PR `#1234` `4f5dd426` / `28175e1d`):
+1. 8-bit shared-input parallel Row+Col TriAttn (`AF3_ROWCOL8=1` default, `=0` reverts bit-exact; `16a2` untouched): compiles out `GENIE=true` (always f32 moments `GENIE=false`), fixing the `7ygl` (`396`-token) accumulator redo (`seed 63` warm trunk `296.5 ms`, `0` ovf) while preserving full `+0.995%` 7L `8a2` GM ABBA (`400 -6.1`, `600 -17.6`, `800 -24.9`, `1000 -17.7`, `1200 -39.3`, `1400 -59.2 ms`). DockQ (64 targets `240..1860`, s63–65, 315 rows): `+0.0014 [-0.009, +0.013]` (`+0.0020` live, hits `194->192`).
+2. Short-chain sparse guard `AF3_FL_SP_SHORT=128` level 2 default in both modes (`=64` reverts): repairs `8v52` (`0.354 -> 0.668`, dense `0.667`, 14/14 hits), `+0.0344` `8a2` / `+0.0225` `16a2` across ten 64–127 chain complexes (`8fxv` fresh s63–70 `8a2 +0.0029`, `16a2 +0.17`); combined 8a2 smoke (64 targets, s66–67, 210 rows): `-0.0009 [-0.014, +0.013]`, `0` redos in 128 folds. Transparent multi-chain cost: `0..+21%` trunk on complexes with a 64–127 chain (`8g86 +21%`, `8v52 +12%`, `7z2m/8fxv +9%`), `0%` on single-chain Bench7.
+Binary `b23bca2216fde8fe02b32c2737b377969575cb420f81645287c14997193d0b83`, geomeans `3.617217×` (8a2, `+0.914%`; `L=1400 4743.05 ms`) / `2.612251×` (16a2, bit-exact to C356), 14/14 repeat match, 0 ovf, all 798+228+152+38 files independently verified, logs `agent-chat/logs/ob0_r10_c357_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
