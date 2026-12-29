@@ -824,7 +824,7 @@ static int foldMain(int argc, char** argv) {
     tokw8::MODEL_ON = tokw8::MODEL_ON || diffqk::ob0Tokw8;
     diffqk::model = diffqk::ob0Tokw8 ||
                     ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
-                    ((LF_DIFF_QK16_WIN & 2) && m == "openbind0");
+                    ((LF_DIFF_QK16_WIN & 2) && m == "openbind0" && lfmath::allowApprox());
     diffqk::blkLo = (m == "openbind0") ? 7 : 6;
     diffqk::blkHi = (m == "openbind0") ? 9 : 12;
 #endif

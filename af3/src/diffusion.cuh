@@ -4579,8 +4579,9 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 
 // WARP C340 (09bc0a5e), adapted to the mixed Q/K and V/gate projection below.
 // Mask 1 = Protenix-2, 2 = OpenBind-0, 3 = both. The sampler selects the mode before recording each graph.
+// OpenBind-0 with --approx alone: scored there (ligands +2.7 [+0.5,+5.4] points), not in plain --fp8.
 #ifndef LF_DIFF_QK16_WIN
-#define LF_DIFF_QK16_WIN 0
+#define LF_DIFF_QK16_WIN 2
 #endif
 // Unlock all-byte Hopper token attention (tokw8 + qkvw8 + H48) for OpenBind-0 --fp8 --approx by keeping
 // blocks 7..8 in 16-bit Q/K across the mid-sigma [8.2, 0.08] A window (WARP C341/C342: 24f9759d / f223b2ed).
