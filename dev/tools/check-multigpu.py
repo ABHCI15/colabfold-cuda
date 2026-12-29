@@ -150,18 +150,31 @@ def main():
         report["correctness"].append(row)
         print(json.dumps(row)[:400], flush=True)
     # scaling
-    speed = ["--steps=100", "--recycles=3"] if args.full else ["--steps=25", "--recycles=0"]
+    steps, recycles = (100, 3) if args.full else (25, 0)
+    seen = {}
     for copies in [int(x) for x in args.sizes.split(",") if x]:
         seq = ":".join([TIM] * copies)
+        seen[copies] = seen.get(copies, 0) + 1
+        suffix = "" if seen[copies] == 1 else f"-run{seen[copies]}"
+        one = None
         for g in counts:
-            r = fold(args, g, [f"--sequence={seq}", "--seed=1"] + speed, out / f"tim{copies}-{g}.pdb")
-            r.update(copies=copies, tokens=copies * len(TIM))
+            flags = [f"--sequence={seq}", "--seed=1", f"--steps={steps}", f"--recycles={recycles}"]
+            r = fold(args, g, flags, out / f"tim{copies}-{g}{suffix}.pdb")
+            r.update(copies=copies, tokens=copies * len(TIM), steps=steps, recycles=recycles)
+            if r["ok"] and r.get("total_ms"):
+                if g == 1:
+                    one = r["total_ms"]
+                if one:
+                    r["speedup"] = one / r["total_ms"]
             report["scaling"].append(r)
             print(json.dumps(r)[:400], flush=True)
     if args.big:
+        # A separate workload, even when its token count matches a scaling sweep.
         seq = ":".join([TIM] * args.big)
-        r = fold(args, most, [f"--sequence={seq}", "--seed=1", "--steps=100", "--recycles=0"], out / f"tim{args.big}-{most}.pdb")
-        r.update(copies=args.big, tokens=args.big * len(TIM), big=True)
+        suffix = "-big" if args.big in seen else ""
+        path = out / f"tim{args.big}-{most}{suffix}.pdb"
+        r = fold(args, most, [f"--sequence={seq}", "--seed=1", "--steps=100", "--recycles=0"], path)
+        r.update(copies=args.big, tokens=args.big * len(TIM), steps=100, recycles=0, big=True)
         report["scaling"].append(r)
         print(json.dumps(r)[:400], flush=True)
     (out / "multigpu-report.json").write_text(json.dumps(report, indent=1))
@@ -171,14 +184,13 @@ def main():
         lines.append(f"| {c['case']} | {c.get('one_vs_crystal')} | {c.get('many_vs_crystal')} | {c.get('many_vs_one')} | "
                      f"{c['one'].get('plddt')} / {c['many'].get('plddt')} |")
     lines += ["", "## Scaling", "",
-              "| tokens | GPUs | trunk ms | diffusion ms | confidence ms | total ms | wall s | x vs 1 GPU | peak MiB a GPU | ok |",
-              "|---:|---|---:|---:|---:|---:|---:|---:|---|---|"]
-    one = {r["tokens"]: r.get("total_ms") for r in report["scaling"] if r["gpus"] == 1 and r.get("total_ms")}
+              "| tokens | GPUs | steps / recycles | trunk ms | diffusion ms | confidence ms | total ms | wall s | x vs 1 GPU | peak MiB a GPU | ok |",
+              "|---:|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
     for r in report["scaling"]:
         pk = max(r["peak_mib"].values()) if r["peak_mib"] else None
-        x = f"{one[r['tokens']] / r['total_ms']:.2f}" if r.get("total_ms") and one.get(r["tokens"]) else ""
+        x = f"{r['speedup']:.2f}" if "speedup" in r else ""
         g = str(r["gpus"])
-        lines.append(f"| {r['tokens']} | {g} | {r.get('trunk_ms')} | {r.get('diffusion_ms')} | {r.get('confidence_ms')} | "
+        lines.append(f"| {r['tokens']} | {g} | {r['steps']} / {r['recycles']} | {r.get('trunk_ms')} | {r.get('diffusion_ms')} | {r.get('confidence_ms')} | "
                      f"{r.get('total_ms')} | {r.get('wall_s')} | {x} | {pk} | {r['ok']} |")
     (out / "multigpu-report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

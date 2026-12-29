@@ -76,6 +76,56 @@ class CheckMultiGpuTest(unittest.TestCase):
                 cm.main()
             self.assertEqual(seen_outs, ["5caj-1.pdb", "5caj-1b.pdb", "1tim-1.pdb", "1tim-1b.pdb"])
 
+    def scaling(self, options, timings, failed=None):
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+
+            def fake_fold(args, gpus, flags, out):
+                if any(f.startswith("--template=") for f in flags):
+                    return {"gpus": gpus, "ok": True}
+                i = len(paths)
+                paths.append(out.name)
+                return {"gpus": gpus, "ok": i != failed, "peak_mib": {}, "total_ms": timings[i]}
+
+            argv = ["check", "--skip-build", f"--out={td}", *options]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(cm, "chains", return_value={"A": "X", "B": "Y"}), \
+                 mock.patch.object(cm, "fold", side_effect=fake_fold), \
+                 mock.patch.object(cm, "rmsd", return_value=0.0), \
+                 mock.patch.object(cm.subprocess, "run", return_value=types.SimpleNamespace(stdout="GPU")), \
+                 mock.patch("builtins.print"):
+                if failed is None:
+                    cm.main()
+                else:
+                    with self.assertRaises(SystemExit) as ctx:
+                        cm.main()
+                    self.assertEqual(ctx.exception.code, 1)
+            table = (Path(td) / "multigpu-report.md").read_text().split("## Scaling")[1].strip().splitlines()
+            col = table[0].split("|").index(" x vs 1 GPU ")
+            ratios = [line.split("|")[col].strip() for line in table[2:]]
+            rows = json.loads((Path(td) / "multigpu-report.json").read_text())["scaling"]
+            self.assertEqual(ratios, [f"{r['speedup']:.2f}" if "speedup" in r else "" for r in rows])
+            return paths, ratios
+
+    def test_big_is_separate_even_at_the_same_size(self):
+        for extra in ([], ["--full"]):
+            for gpus, times, expected in [(1, [100, 200], ["1.00", ""]), (2, [100, 50, 200], ["1.00", "2.00", ""])]:
+                paths, ratios = self.scaling([f"--gpus={gpus}", "--sizes=4", "--big=4", *extra], times)
+                self.assertEqual(ratios, expected)
+                self.assertEqual(len(set(paths)), len(times))
+
+    def test_repeated_sizes_use_their_own_baselines(self):
+        paths, ratios = self.scaling(["--gpus=2", "--sizes=4,4"], [100, 50, 120, 30])
+        self.assertEqual(ratios, ["1.00", "2.00", "1.00", "4.00"])
+        self.assertEqual(len(set(paths)), 4)
+
+    def test_failed_scaling_timings_are_not_speedups(self):
+        options = ["--gpus=2", "--sizes=4"]
+        self.assertEqual(self.scaling(options, [100, 50], failed=0)[1], ["", ""])
+        self.assertEqual(self.scaling(options, [100, 50], failed=1)[1], ["1.00", ""])
+        self.assertEqual(self.scaling(options, [None, 50])[1], ["", ""])
+        self.assertEqual(self.scaling(options, [100, 0])[1], ["1.00", ""])
+
     def test_main_exits_nonzero_when_any_fold_fails(self):
         with tempfile.TemporaryDirectory() as td:
             def fail_fold(args, gpus, flags, out):
