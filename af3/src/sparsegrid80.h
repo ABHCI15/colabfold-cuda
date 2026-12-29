@@ -44,7 +44,17 @@
 //   LF_SPARSE_GRID80_WIDE_K_LONG : kept keys for wide kernel when N > 1536 (e.g. 2x structural.refine),
 //                                  multiple of 64 in [64, 256] (default 192)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
-//   LF_SPARSE_GRID80_WIDE_SM86   : 1 also permits sm_86 testing of wide kernel (default 0)
+//   LF_SPARSE_GRID80_WIDE_SM86   : 1 also permits sm_86..sm_88 testing of wide kernel (default 0)
+//   LF_SPARSE_GRID80_ADAPTIVE    : 1 enables Adaptive-K per-tile real-key budget (K in {128, 192, 256, dense})
+//                                  with all-row anisotropic Q/K pooling + per-query normalized bias mass for
+//                                  dense AF3 models not already on fixed K=128 (Protenix-2, Mol-1, OpenDDE/-v2,
+//                                  Chai-1); OpenBind-0, Boltz-2, and RoseTTAFold-3 remain on fixed K=128
+//                                  (default 0: compiled out, upstream fixed-K behavior unchanged)
+//   LF_SPARSE_GRID80_ADAPT_TAU128   : uninflated cov_avg floor [0..1000] to stay at K=128 (default 700 -> 0.700)
+//   LF_SPARSE_GRID80_ADAPT_TAU192   : uninflated cov_avg floor [0..1000] to stop at K=192 (default 800 -> 0.800)
+//   LF_SPARSE_GRID80_ADAPT_TAU_DENSE: K=256 uninflated cov_avg floor below which tile promotes to DENSE (default 450 -> 0.450)
+//   LF_SPARSE_GRID80_ADAPT_PEAK_GAP : max unselected single-query bias prob [0..1000] to bump K=128->192->256 (default 350 -> 0.350)
+//   LF_SPARSE_GRID80_ADAPT_HIST     : 1 prints per-tier (K128/K192/K256/DENSE) CTA histogram at exit (default 0)
 #pragma once
 #ifndef LF_SPARSE_GRID80
 #define LF_SPARSE_GRID80 1
@@ -108,6 +118,24 @@
 #ifndef LF_SPARSE_GRID80_WIDE_SM86
 #define LF_SPARSE_GRID80_WIDE_SM86 0
 #endif
+#ifndef LF_SPARSE_GRID80_ADAPTIVE
+#define LF_SPARSE_GRID80_ADAPTIVE 0
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_TAU128
+#define LF_SPARSE_GRID80_ADAPT_TAU128 700
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_TAU192
+#define LF_SPARSE_GRID80_ADAPT_TAU192 800
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_TAU_DENSE
+#define LF_SPARSE_GRID80_ADAPT_TAU_DENSE 450
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_PEAK_GAP
+#define LF_SPARSE_GRID80_ADAPT_PEAK_GAP 350
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_HIST
+#define LF_SPARSE_GRID80_ADAPT_HIST 0
+#endif
 
 #if LF_SPARSE_GRID80
 #include <cstddef>
@@ -147,6 +175,9 @@ constexpr int WIDE_NK_KEEP = WIDE_K_KEEP / BK;
 constexpr int WIDE_K_LONG = LF_SPARSE_GRID80_WIDE_K_LONG;
 constexpr int WIDE_NK_LONG = WIDE_K_LONG / BK;
 constexpr int WIDE_LONG_MIN_N = 1537;
+constexpr int WIDE_ADAPT_K_MIN = 128;
+constexpr int WIDE_ADAPT_K_MAX = 256;
+constexpr int WIDE_ADAPT_MAX_NK = WIDE_ADAPT_K_MAX / BK;  // 32 blocks (4 slabs of 64 real keys; 0 = dense)
 constexpr size_t WIDE_SMEM_BYTES = 40960;  // 2 x (16 KB K/V + 4 KB Bias) -> 4 CTAs/SM on 164 KB sm_80
 
 static_assert(K_KEEP >= BK && (K_KEEP % BK) == 0 && NK_KEEP <= 128,
@@ -184,6 +215,15 @@ inline bool isEarlyBlock(const char* pre) {
 // a capture answered "no" and that pass ran dense.
 inline bool ON = false;
 inline bool WIDE_ON = false;
+inline bool WIDE_ADAPT_ON = false;
+
+inline bool wideAdaptActive() {
+#if LF_SPARSE_GRID80_ADAPTIVE
+  return WIDE_ADAPT_ON;
+#else
+  return false;
+#endif
+}
 
 inline int minTokens(int cc) {
   if (cc == 80) return LF_SPARSE_GRID80_SM80 ? LF_SPARSE_GRID80_MIN_SM80 : LF_SPARSE_GRID80_MIN_A100;
@@ -203,10 +243,10 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
-  const bool archOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86) : (cc == 80);
+  const bool archOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80);
   if (!WIDE_ON || !archOk || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
-  const int kKeep = wideKKeep(n);
-  const int nkKeep = wideNkKeep(n);
+  const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
+  const int nkKeep = kKeep / BK;
   if (n < LF_SPARSE_GRID80_WIDE_MIN_N || n <= kKeep + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || nkKeep >= nkBlk) return false;
@@ -285,7 +325,36 @@ inline MetaLayout layoutWideFor(int n, size_t rows, int heads, int nkKeep) {
   return m;
 }
 
-inline MetaLayout layoutWide(int n, size_t rows, int heads) { return layoutWideFor(n, rows, heads, wideNkKeep(n)); }
+#if LF_SPARSE_GRID80_ADAPTIVE
+inline MetaLayout layoutWideAdapt(int n, size_t rows, int heads) {
+  const size_t G = (rows + WIDE_RB - 1) / WIDE_RB;
+  const size_t H = (size_t)heads;
+  const size_t nqBlk = (size_t)(n + WIDE_QB - 1) / WIDE_QB;
+  const size_t nkBlk = (size_t)(n + BK - 1) / BK;
+  MetaLayout m{};
+  size_t cur = 0;
+  // Adaptive-K layout: FP16 [mean[32], std[32]] (128 B/blk, identical footprint to 32 floats),
+  // exact per-query-normalized bias log-mass (b_qavg, b_qmax), per-tile BlkCnt (in offBpm),
+  // and up to WIDE_ADAPT_MAX_NK=32 real block indices (0 in BlkCnt signals full dense K=N).
+  m.offQblk  = cur; cur = align16(cur + G * H * nqBlk * (2 * D_HEAD) * sizeof(half));
+  m.offQrad  = cur; cur = align16(cur + G * H * nqBlk * sizeof(float));
+  m.offKblk  = cur; cur = align16(cur + G * H * nkBlk * (2 * D_HEAD) * sizeof(half));
+  m.offKrad  = cur; cur = align16(cur + G * H * nkBlk * sizeof(float));
+  m.offBlse  = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
+  m.offBmean = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
+  m.offBpm   = cur; cur = align16(cur + G * H * nqBlk * sizeof(uint8_t));
+  m.offBidx  = cur; cur = align16(cur + G * H * nqBlk * (size_t)WIDE_ADAPT_MAX_NK * sizeof(int32_t));
+  m.totalBytes = cur;
+  return m;
+}
+#endif
+
+inline MetaLayout layoutWide(int n, size_t rows, int heads) {
+#if LF_SPARSE_GRID80_ADAPTIVE
+  if (WIDE_ADAPT_ON) return layoutWideAdapt(n, rows, heads);
+#endif
+  return layoutWideFor(n, rows, heads, wideNkKeep(n));
+}
 inline size_t metaBytesWide(int n, size_t rows, int heads) { return layoutWide(n, rows, heads).totalBytes; }
 
 inline size_t biasSelElements(int n, size_t rows) {
@@ -313,6 +382,8 @@ inline size_t fixedBytesWide(int n, int heads) { return metaBytesWide(n, 0, head
 bool ready();
 // True iff the compiled binary contains sm_80 wide sparseFlash80K device code and SMEM attributes are set. Call outside capture.
 bool wideReady();
+// True iff the compiled binary contains sm_80..sm_88 Adaptive-K wide device code and SMEM attributes are set on the active device. Call outside capture.
+bool wideAdaptReady();
 
 #ifndef LF_SPARSE_GRID80_RECALL
 #define LF_SPARSE_GRID80_RECALL 0
