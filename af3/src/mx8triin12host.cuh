@@ -15,7 +15,7 @@ struct Packed {
   int C = 0;
 };
 
-inline bool ensureReady(int C, bool shortWide, unsigned*& ovfOut) {
+inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (state < 0) {
@@ -23,6 +23,10 @@ inline bool ensureReady(int C, bool shortWide, unsigned*& ovfOut) {
     state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
+  // Both widths now share the 128-row map and scales with the two-pass path.
+  if ((C == 384 || C == 512) && !(state & widthBit(C))) shortWide = true;
+#endif
   if (!(state & widthBit(C, shortWide)) || !ovf) return false;
   ovfOut = ovf;
   return true;
@@ -110,8 +114,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
 #else
       true;
 #endif
-  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && (n < minWide || !bigSmemOk) &&
-                         (C == 320 || C == 384 || C == 512);
+  bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && (n < minWide || !bigSmemOk) &&
+                   (C == 320 || C == 384 || C == 512);
   if (!ensureReady(C, shortWide, ovf)) return false;
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
@@ -128,8 +132,12 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   if (use1P) {
     const int liveAb = (K + 31) / 32;
     fl90::PV_HACC_USED = true;
-    return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
-                  nullptr, nullptr, 0, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
+    const bool launched = launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
+                                 nullptr, nullptr, 0, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
+    if (launched && (C == 384 || C == 512)) CK(cudaGetLastError());
+#endif
+    return launched;
   }
 #endif
   const int rChunk = std::max(128, (int)((CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
