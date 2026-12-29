@@ -1095,7 +1095,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       ? (dfOpt && LF_TOKW8 && lfmath::allowApprox() && hopperKernels() && tri90::smCount() >= 128 &&
          ns == 5 && DIFF_BIAS_E8_ROWS5 && TCACHE.nblocks == 24 &&
          tokw8::takesTokens(dfOpt->n, tri90::smCount()) && !TCACHE.biasW8.empty())
-      : (!LF_TOKW8 && !qkvHad256On() && TCACHE.nblocks >= 12);
+      : (!(LF_TOKW8 && tokw8::MODEL_ON && !TCACHE.biasW8.empty()) && TCACHE.nblocks >= 12);
   if (dfOpt && diffqk::model && LF_QKV_ALLE8 && qkModeOk && !LF_QKV_X16 &&
       DIFF_HALF && fp8Denoiser() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       sh::DLO < 0 && (size_t)dfOpt->n * ns >= 192 &&
