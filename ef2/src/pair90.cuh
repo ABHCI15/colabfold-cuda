@@ -1525,24 +1525,49 @@ struct DualParams {
 };
 
 template <int E8M, int SLOTS>
+struct DualLay {
+  static constexpr bool E8G = (E8M & 1) != 0;
+  static constexpr bool E8P = (E8M & 2) != 0;
+  static constexpr bool FZ_SMEM = !E8G && !E8P && (SLOTS == 2);
+  static constexpr int WG_BYTES = E8G ? 8192 : 16384;
+  static constexpr int WP_BYTES = E8P ? 8192 : 16384;
+  static constexpr int PAIR_BYTES = WG_BYTES + WP_BYTES;
+  static constexpr int O_SLOTS = (E8M == 3) ? 2 : 1;
+  static constexpr int SX_WG = 64 * CZ * 2;
+  static constexpr int SX_BOX = 8192;
+  static constexpr size_t SZ_OFF = (size_t)2 * SX_WG;
+  static constexpr size_t SW_OFF = SZ_OFF + (size_t)BMT * CZ * 2;
+  static constexpr size_t SO_OFF = SW_OFF + (size_t)SLOTS * PAIR_BYTES;
+  static constexpr size_t LN_OFF = SO_OFF + (size_t)8 * O_SLOTS * G_OUT;
+  static constexpr size_t BARS_OFF = LN_OFF + (size_t)8 * CZ * 4;
+  static constexpr size_t BARS_BYTES = (size_t)(4 + 2 * SLOTS) * 8;
+  static constexpr size_t BARS_END = BARS_OFF + BARS_BYTES;
+  static constexpr size_t SFZ_OFF = (BARS_END + 1023u) & ~size_t(1023u);
+  static constexpr size_t SFZ_BYTES = 8192u;  // FZ_SMEM only: 2x [64][32] f16 SWIZZLE_64B
+  static constexpr size_t SMEM = FZ_SMEM ? (SFZ_OFF + SFZ_BYTES) : (BARS_OFF + 256u);
+  static_assert(BARS_BYTES <= 256u, "triOutDual90K bars");
+  static_assert(!FZ_SMEM || (SFZ_OFF >= BARS_END && SFZ_OFF + SFZ_BYTES <= SMEM), "triOutDual90K sFz");
+  static_assert(SMEM <= 232448u, "triOutDual90K smem");
+};
+
+template <int E8M, int SLOTS>
 __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__ DualParams p) {
 #if LF_TRI90
-  constexpr bool E8G = E8M & 1, E8P = E8M & 2;
-  constexpr bool FZ_SMEM = !E8G && !E8P && (SLOTS == 2);
-  constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
-  constexpr int O_SLOTS = (E8M == 3) ? 2 : 1, SX_WG = 64 * CZ * 2, SX_BOX = 8192;
+  using Lay = DualLay<E8M, SLOTS>;
+  constexpr bool E8G = Lay::E8G, E8P = Lay::E8P, FZ_SMEM = Lay::FZ_SMEM;
+  constexpr int WG_BYTES = Lay::WG_BYTES, PAIR_BYTES = Lay::PAIR_BYTES;
+  constexpr int O_SLOTS = Lay::O_SLOTS, SX_WG = Lay::SX_WG, SX_BOX = Lay::SX_BOX;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                       // 64 KB: prod1, then src + delta1 (in sZ layout)
-  uint8_t* sZ = sX + 2 * SX_WG;                             // 64 KB: src, then prod2 (in sX layout)
-  uint8_t* sW = sZ + BMT * CZ * 2;                          // SLOTS * PAIR_BYTES (<= 72 KB)
-  uint8_t* sO = sW + SLOTS * PAIR_BYTES;                    // 8 * O_SLOTS * 2 KB (16 or 32 KB)
-  float* sGi1 = reinterpret_cast<float*>(sO + 8 * O_SLOTS * G_OUT);
+  uint8_t* sZ = smem + Lay::SZ_OFF;                         // 64 KB: src, then prod2 (in sX layout)
+  uint8_t* sW = smem + Lay::SW_OFF;                         // SLOTS * PAIR_BYTES (<= 72 KB)
+  uint8_t* sO = smem + Lay::SO_OFF;                         // 8 * O_SLOTS * 2 KB (16 or 32 KB)
+  float* sGi1 = reinterpret_cast<float*>(smem + Lay::LN_OFF);
   float *sBi1 = sGi1 + CZ, *sGo1 = sBi1 + CZ, *sBo1 = sGo1 + CZ;
   float *sGi2 = sBo1 + CZ, *sBi2 = sGi2 + CZ, *sGo2 = sBi2 + CZ, *sBo2 = sGo2 + CZ;
-  uint64_t* bars = reinterpret_cast<uint64_t*>(sBo2 + CZ);
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + Lay::BARS_OFF);
   uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 3, *wFull = bars + 4, *wEmpty = wFull + SLOTS;
-  constexpr size_t SFZ_OFF = ((size_t)(2 * SX_WG + BMT * CZ * 2 + SLOTS * PAIR_BYTES + 8 * O_SLOTS * G_OUT + 8 * CZ * 4 + (4 + 2 * SLOTS) * 8) + 1023u) & ~size_t(1023u);
-  uint8_t* sFz = smem + SFZ_OFF;                            // FZ_SMEM only: 2x [64][32] f16 SWIZZLE_64B = 8,192 B (1024B-aligned; 230,400 <= 232,448)
+  uint8_t* sFz = smem + Lay::SFZ_OFF;                       // FZ_SMEM only: 2x [64][32] f16 SWIZZLE_64B = 8,192 B (1024B-aligned; 230,400 <= 232,448)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   for (int i = tid; i < CZ; i += NTHR) {
@@ -1816,23 +1841,10 @@ inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, f
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, smem, "tri90::triOutDual90K");
     kernel<<<g, NTHR, smem, STREAM>>>(p);
   };
-  if (e8 == 1) {
-    constexpr size_t sm = 65536 + 65536 + 3 * 24576 + 8 * 1 * G_OUT + 8 * CZ * 4 + 256;
-    static_assert(sm <= 232448, "triOutDual90K<1,3> smem");
-    run(triOutDual90K<1, 3>, sm);
-  } else if (e8 == 3) {
-    constexpr size_t sm = 65536 + 65536 + 3 * 16384 + 8 * 2 * G_OUT + 8 * CZ * 4 + 256;
-    static_assert(sm <= 232448, "triOutDual90K<3,3> smem");
-    run(triOutDual90K<3, 3>, sm);
-  } else if (e8 == 2) {
-    constexpr size_t sm = 65536 + 65536 + 3 * 24576 + 8 * 1 * G_OUT + 8 * CZ * 4 + 256;
-    static_assert(sm <= 232448, "triOutDual90K<2,3> smem");
-    run(triOutDual90K<2, 3>, sm);
-  } else {
-    constexpr size_t sm = ((65536 + 65536 + 2 * 32768 + 8 * 1 * G_OUT + 8 * CZ * 4 + (4 + 2 * 2) * 8 + 1023) & ~size_t(1023)) + 8192;
-    static_assert(sm <= 232448, "triOutDual90K<0,2> smem");
-    run(triOutDual90K<0, 2>, sm);
-  }
+  if (e8 == 1)      run(triOutDual90K<1, 3>, DualLay<1, 3>::SMEM);
+  else if (e8 == 3) run(triOutDual90K<3, 3>, DualLay<3, 3>::SMEM);
+  else if (e8 == 2) run(triOutDual90K<2, 3>, DualLay<2, 3>::SMEM);
+  else              run(triOutDual90K<0, 2>, DualLay<0, 2>::SMEM);
 }
 
 // ---- 3-in-1 fused parallel dual triangle output + 512-wide e4m3 pair transition (Chai-1 8-bit):
