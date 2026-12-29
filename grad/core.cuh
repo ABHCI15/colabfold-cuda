@@ -1132,7 +1132,7 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
   }
 #else
   struct Plan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
-  static std::map<std::tuple<int, int, int, bool, bool, int, bool, uint32_t, uint32_t, uint32_t>, Plan> plans;
+  static std::map<std::tuple<int, int, int, bool, bool, int, uint32_t, uint32_t, uint32_t>, Plan> plans;
   void* ws = ltWorkspace();
   constexpr size_t WS = LT_WS;
   auto align = [](const void* p) -> uint32_t {
@@ -1140,7 +1140,7 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
     return (u & 15) == 0 ? 16u : (u & 7) == 0 ? 8u : (u & 3) == 0 ? 4u : 2u;
   };
   const uint32_t alA = align(w), alB = align(x), alC = align(y);
-  const auto key = std::make_tuple(M, K, N, trans, relu, (int)sizeof(Y), beta != 0.f, alA, alB, alC);
+  const auto key = std::make_tuple(M, K, N, trans, relu, (int)sizeof(Y), alA, alB, alC);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;

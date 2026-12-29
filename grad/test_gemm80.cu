@@ -545,7 +545,7 @@ static void checkGemmExAndLtZeroDimAndAlign() {
     fprintf(stderr, "  FAIL: mmBf with M=0 or N=0 modified output buffer\n"); ++fails;
   }
 
-  // mmBf with K=0: beta=0 zeroes even NaN output; beta=1 preserves C; beta=2.5 scales C.
+  // mmBf with K=0: beta=0 zeroes even NaN output; beta=1 preserves C; beta=2 scales C.
   std::vector<float> nanF(mn, NAN);
   std::vector<uint16_t> nanB(mn, 0x7fc0u);
   GK(cudaMemcpy(yF32, nanF.data(), mn * sizeof(float), cudaMemcpyHostToDevice));
@@ -571,15 +571,21 @@ static void checkGemmExAndLtZeroDimAndAlign() {
   for (float v : hostv(yF32, mn)) if (v != 6.5f) { fprintf(stderr, "  FAIL: mmBf K=0 beta=2 f32 got %g\n", v); ++fails; break; }
   for (uint16_t u : hostbf(yBf, mn)) if (f32FromBf(u) != 6.5f) { fprintf(stderr, "  FAIL: mmBf K=0 beta=2 bf16 got %g\n", f32FromBf(u)); ++fails; break; }
 
-  // Strided gemmEx (lc > m) with k=0 must only touch [0..m-1] of each column and preserve padding slots.
+  // Strided gemmEx (lc > m) with k=0 (beta=0, beta=1 with C_in!=C, beta=2 with C_in!=C) and CUDA_R_16F.
   {
     const int sm = 4, sn = 3, slc = 6;
     std::vector<float> hStr(slc * sn, 9.f);
+    std::vector<float> hSrc(slc * sn, 0.f);
+    for (int col = 0; col < sn; ++col)
+      for (int row = 0; row < sm; ++row)
+        hSrc[col * slc + row] = (float)(col * 10 + row + 1);
     float* dStr = ARENA.get(slc * sn);
+    float* dSrc = ARENA.get(slc * sn);
     GK(cudaMemcpy(dStr, hStr.data(), hStr.size() * sizeof(float), cudaMemcpyHostToDevice));
+    GK(cudaMemcpy(dSrc, hSrc.data(), hSrc.size() * sizeof(float), cudaMemcpyHostToDevice));
     gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16BF, sm, x, CUDA_R_16BF, 1, 0.f, dStr, CUDA_R_32F, slc);
     GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
-    const auto got = hostv(dStr, slc * sn);
+    auto got = hostv(dStr, slc * sn);
     for (int col = 0; col < sn; ++col)
       for (int row = 0; row < slc; ++row) {
         const float exp = row < sm ? 0.f : 9.f;
@@ -587,6 +593,48 @@ static void checkGemmExAndLtZeroDimAndAlign() {
           fprintf(stderr, "  FAIL: strided gemmEx k=0 beta=0 [%d,%d]=%g expected %g\n", row, col, got[col * slc + row], exp);
           ++fails;
         }
+      }
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16BF, sm, x, CUDA_R_16BF, 1, 1.f, dStr, CUDA_R_32F, slc, dSrc);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    got = hostv(dStr, slc * sn);
+    for (int col = 0; col < sn; ++col)
+      for (int row = 0; row < slc; ++row) {
+        const float exp = row < sm ? hSrc[col * slc + row] : 9.f;
+        if (got[col * slc + row] != exp) {
+          fprintf(stderr, "  FAIL: strided gemmEx k=0 beta=1 C_in!=C [%d,%d]=%g expected %g\n", row, col, got[col * slc + row], exp);
+          ++fails;
+        }
+      }
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16BF, sm, x, CUDA_R_16BF, 1, 2.f, dStr, CUDA_R_32F, slc, dSrc);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    got = hostv(dStr, slc * sn);
+    for (int col = 0; col < sn; ++col)
+      for (int row = 0; row < slc; ++row) {
+        const float exp = row < sm ? 2.f * hSrc[col * slc + row] : 9.f;
+        if (got[col * slc + row] != exp) {
+          fprintf(stderr, "  FAIL: strided gemmEx k=0 beta=2 C_in!=C [%d,%d]=%g expected %g\n", row, col, got[col * slc + row], exp);
+          ++fails;
+        }
+      }
+    // CUDA_R_16F k=0 beta=0 and beta=2
+    __half* dHalf = reinterpret_cast<__half*>(bfGet(sm * sn));
+    std::vector<__half> hHalf(sm * sn, __float2half(1.5f));
+    GK(cudaMemcpy(dHalf, hHalf.data(), hHalf.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16F, sm, x, CUDA_R_16F, 1, 2.f, dHalf, CUDA_R_16F, sm);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    GK(cudaMemcpy(hHalf.data(), dHalf, hHalf.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < hHalf.size(); ++i)
+      if (__half2float(hHalf[i]) != 3.f) {
+        fprintf(stderr, "  FAIL: gemmEx k=0 fp16 beta=2 [%zu]=%g expected 3\n", i, __half2float(hHalf[i]));
+        ++fails; break;
+      }
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, w, CUDA_R_16F, sm, x, CUDA_R_16F, 1, 0.f, dHalf, CUDA_R_16F, sm);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    GK(cudaMemcpy(hHalf.data(), dHalf, hHalf.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < hHalf.size(); ++i)
+      if (__half2float(hHalf[i]) != 0.f) {
+        fprintf(stderr, "  FAIL: gemmEx k=0 fp16 beta=0 [%zu]=%g expected 0\n", i, __half2float(hHalf[i]));
+        ++fails; break;
       }
   }
 
