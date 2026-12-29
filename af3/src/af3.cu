@@ -6,6 +6,11 @@
 #ifndef LF_PV_STAGE_RETRY
 #define LF_PV_STAGE_RETRY 0
 #endif
+// Keep the original stage-retry mode available. Set to 0 to check only
+// after a sampler batch, preserving overlap between confidence samples.
+#ifndef LF_PV_CONF_RETRY
+#define LF_PV_CONF_RETRY 1
+#endif
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...
@@ -2603,7 +2608,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_PV_PHASE_TRACE
         tracePhase("scored", c0 + k, 1);
 #endif
-#if LF_PV_STAGE_RETRY
+#if LF_PV_STAGE_RETRY && LF_PV_CONF_RETRY
         // Never consume the flag if the head could have overwritten the
         // trunk pair. The existing group retry handles that case below.
         if (retryStages && !consumePair && fl90::pvOverflowed()) {
