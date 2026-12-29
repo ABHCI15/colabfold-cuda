@@ -16,6 +16,10 @@
 #define LF_RFD4P_PAIR_BIAS_TILE 1
 #endif
 
+#ifndef LF_RFD4P_GRAPH80
+#define LF_RFD4P_GRAPH80 0
+#endif
+
 namespace rfd4p {
 
 // The compute type for the two GEMMs this port issues directly (the triangle's contraction and the
@@ -201,6 +205,55 @@ __global__ void rmsNormInGenericK(const TI* __restrict__ x, TO* __restrict__ y, 
 }
 
 // Dispatch on the width; fast register kernels for common widths and a generic warp fallback for any C.
+#if LF_RFD4P_GRAPH80
+// 16 lanes/row (half-warp), 16 rows/CTA: 3x uint4 LDG.128 (half) -> 6x float4 STG.128 (float) for C=384.
+__global__ void __launch_bounds__(256, 4)
+rmsNormIn80K(const __half* __restrict__ x, float* __restrict__ y, size_t rows,
+             const float* __restrict__ scale, float eps) {
+  constexpr int C = 384;
+  const int sw = threadIdx.x >> 4;
+  const int lane = threadIdx.x & 15;
+  const size_t row = (size_t)blockIdx.x * 16 + sw;
+  if (row >= rows) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + row * C);
+  float4* yr = reinterpret_cast<float4*>(y + row * C);
+  uint4 xv[3];
+  float v = 0.f;
+  #pragma unroll
+  for (int q = 0; q < 3; ++q) {
+    const uint4 u = __ldg(xr + q * 16 + lane);
+    xv[q] = u;
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+    v += (f0.x * f0.x + f0.y * f0.y) + (f1.x * f1.x + f1.y * f1.y) +
+         (f2.x * f2.x + f2.y * f2.y) + (f3.x * f3.x + f3.y * f3.y);
+  }
+  #pragma unroll
+  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v * (1.f / 384.f) + eps);
+  #pragma unroll
+  for (int q = 0; q < 3; ++q) {
+    const int idxF4 = (q * 16 + lane) * 2;
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv[q].x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv[q].y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xv[q].z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&xv[q].w));
+    float4 o0 = make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+    float4 o1 = make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv);
+    if (scale) {
+      const float4 s0 = __ldg(reinterpret_cast<const float4*>(scale) + idxF4);
+      const float4 s1 = __ldg(reinterpret_cast<const float4*>(scale) + idxF4 + 1);
+      o0.x *= s0.x; o0.y *= s0.y; o0.z *= s0.z; o0.w *= s0.w;
+      o1.x *= s1.x; o1.y *= s1.y; o1.z *= s1.z; o1.w *= s1.w;
+    }
+    yr[idxF4] = o0;
+    yr[idxF4 + 1] = o1;
+  }
+}
+#endif
+
 #define RFD4P_NORM_IN(NAME, KERNEL, GENERIC, ARGS)                                               \
   template <class TI, class TO>                                                                  \
   inline void NAME(const TI* x, TO* y, size_t rows, int C, const float* scale,                   \
@@ -215,7 +268,28 @@ __global__ void rmsNormInGenericK(const TI* __restrict__ x, TO* __restrict__ y, 
     }                                                                                            \
   }
 RFD4P_NORM_IN(layerNormIn, layerNormInK, layerNormInGenericK, (x, y, rows, C, scale, offset, eps))
+#if LF_RFD4P_GRAPH80
+template <class TI, class TO>
+inline void rmsNormIn(const TI* x, TO* y, size_t rows, int C, const float* scale,
+                      const float* offset, float eps = 1e-5f) {
+  (void)offset;
+  if constexpr (std::is_same_v<TI, __half> && std::is_same_v<TO, float>) {
+    if (C == 384 && rows > 0 && ((((uintptr_t)x | (uintptr_t)y | (uintptr_t)scale) & 15) == 0)) {
+      rmsNormIn80K<<<blocks(rows, 16), 256, 0, STREAM>>>(x, y, rows, scale, eps);
+      return;
+    }
+  }
+  const unsigned b = blocks(rows * 32, 256);
+  switch (C) {
+    case 768: rmsNormInK<24, TI, TO><<<b, 256, 0, STREAM>>>(x, y, rows, C, scale, eps); return;
+    case 384: rmsNormInK<12, TI, TO><<<b, 256, 0, STREAM>>>(x, y, rows, C, scale, eps); return;
+    case 256: rmsNormInK<8, TI, TO><<<b, 256, 0, STREAM>>>(x, y, rows, C, scale, eps); return;
+    default: rmsNormInGenericK<TI, TO><<<b, 256, 0, STREAM>>>(x, y, rows, C, scale, eps); return;
+  }
+}
+#else
 RFD4P_NORM_IN(rmsNormIn, rmsNormInK, rmsNormInGenericK, (x, y, rows, C, scale, eps))
+#endif
 #undef RFD4P_NORM_IN
 
 // The generic form, a warp a row, for a width the register kernel does not cover.
@@ -238,11 +312,68 @@ __global__ void rmsNormK(const float* x, TY* y, size_t rows, int C, const float*
   }
 }
 
+#if LF_RFD4P_GRAPH80
+// Vectorized C=768 RMSNorm: 6x float4 LDG.128 + 6x uint2/float4 STG.
+// Uses 1 warp/CTA (32 thr) for small row counts (N=128..512 -> 128..512 CTAs instead of 16..64)
+// and 8 warps/CTA (256 thr) for larger grids.
+template <class TY, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 2)
+rmsNormReg80K(const float* __restrict__ x, TY* __restrict__ y, size_t rows,
+              const float* __restrict__ scale, float eps, int ldx, int ldy) {
+  const size_t row = (size_t)blockIdx.x * WARPS + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const float4* xr = reinterpret_cast<const float4*>(x + row * ldx);
+  float4 xv[6];
+  float v = 0.f;
+  #pragma unroll
+  for (int q = 0; q < 6; ++q) {
+    const float4 val = __ldg(xr + q * 32 + lane);
+    xv[q] = val;
+    v += (val.x * val.x + val.y * val.y) + (val.z * val.z + val.w * val.w);
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v * (1.f / 768.f) + eps);
+  #pragma unroll
+  for (int q = 0; q < 6; ++q) {
+    const int idx = q * 32 + lane;
+    float4 r = make_float4(xv[q].x * inv, xv[q].y * inv, xv[q].z * inv, xv[q].w * inv);
+    if (scale) {
+      const float4 sc = __ldg(reinterpret_cast<const float4*>(scale) + idx);
+      r.x *= sc.x; r.y *= sc.y; r.z *= sc.z; r.w *= sc.w;
+    }
+    if constexpr (std::is_same_v<TY, __half>) {
+      const __half2 h0 = __floats2half2_rn(r.x, r.y);
+      const __half2 h1 = __floats2half2_rn(r.z, r.w);
+      uint2 out;
+      out.x = *reinterpret_cast<const uint32_t*>(&h0);
+      out.y = *reinterpret_cast<const uint32_t*>(&h1);
+      reinterpret_cast<uint2*>(y + row * ldy)[idx] = out;
+    } else {
+      reinterpret_cast<float4*>(y + row * ldy)[idx] = r;
+    }
+  }
+}
+#endif
+
 template <class TY = float>
 inline void rmsNorm(const float* x, TY* y, size_t rows, int C, const float* scale, float eps = 1e-5f,
                     int ldx = 0, int ldy = 0) {
   if (!ldx) ldx = C;
   if (!ldy) ldy = C;
+#if LF_RFD4P_GRAPH80
+  if (C == 768 && rows > 0 && (ldx & 3) == 0 && (ldy & 3) == 0 &&
+      ((((uintptr_t)x | (uintptr_t)scale) & 15) == 0) &&
+      (((uintptr_t)y & (std::is_same_v<TY, __half> ? 7 : 15)) == 0)) {
+    if (rows <= 512) {
+      rmsNormReg80K<TY, 1><<<(unsigned)rows, 32, 0, STREAM>>>(x, y, rows, scale, eps, ldx, ldy);
+    } else {
+      rmsNormReg80K<TY, 8><<<blocks(rows * 32, 256), 256, 0, STREAM>>>(x, y, rows, scale, eps, ldx, ldy);
+    }
+    return;
+  }
+#endif
   unsigned b = blocks(rows * 32, 256);
   // 768, 384, 256 and 32 are every width this model norms over, and all divide by 32.
   #define RFD4P_RMS(K) \
@@ -269,8 +400,29 @@ __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __re
                             const float* __restrict__ gammaBias, const float* __restrict__ beta,
                             const float* __restrict__ mask, float* __restrict__ out, size_t rows,
                             int C, bool broadcastCond) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C) return;
+  const size_t total = rows * (size_t)C;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+#if LF_RFD4P_GRAPH80
+  size_t r; int c;
+  if (C == 768 && total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / 768u;
+    c = (int)(u - (unsigned)r * 768u);
+  } else if (total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / (unsigned)C;
+    c = (int)(u - (unsigned)r * (unsigned)C);
+  } else {
+    r = i / (size_t)C;
+    c = (int)(i - r * (size_t)C);
+  }
+  if (mask && __ldg(mask + r) == 0.f) { out[i] = 0.f; return; }
+  const size_t ci = (broadcastCond ? 0 : r) * (size_t)C + c;
+  const float g = 1.f / (1.f + __expf(-(__ldg(gamma + ci) + (gammaBias ? __ldg(gammaBias + c) : 0.f))));
+  const float nx = __ldg(normedX + i);
+  out[i] = beta ? fmaf(nx, g, __ldg(beta + ci)) : nx * g;
+#else
   size_t r = i / C;
   int c = (int)(i - r * C);
   if (mask && mask[r] == 0.f) { out[i] = 0.f; return; }
@@ -278,6 +430,7 @@ __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __re
   float g = 1.f / (1.f + __expf(-(gamma[ci] + (gammaBias ? gammaBias[c] : 0.f))));
   // (written as the fused operation: with the choice of beta beside it the compiler rounds the product on its own)
   out[i] = beta ? fmaf(normedX[i], g, beta[ci]) : normedX[i] * g;
+#endif
 }
 
 // `residual += x * sigmoid(gamma + bias)` - AdaptiveOutputScale AND the residual add it always feeds,
@@ -286,11 +439,31 @@ __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __re
 __global__ void adaScaleAddK(const float* __restrict__ x, const float* __restrict__ gamma,
                              const float* __restrict__ bias, const float* __restrict__ mask,
                              float* __restrict__ residual, size_t rows, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C) return;
+  const size_t total = rows * (size_t)C;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+#if LF_RFD4P_GRAPH80
+  size_t r; int c;
+  if (C == 768 && total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / 768u;
+    c = (int)(u - (unsigned)r * 768u);
+  } else if (total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / (unsigned)C;
+    c = (int)(u - (unsigned)r * (unsigned)C);
+  } else {
+    r = i / (size_t)C;
+    c = (int)(i - r * (size_t)C);
+  }
+  if (mask && __ldg(mask + r) == 0.f) return;
+  const float g = __ldg(gamma + i) + (bias ? __ldg(bias + c) : 0.f);
+  residual[i] += __ldg(x + i) * (1.f / (1.f + __expf(-g)));
+#else
   if (mask && mask[i / C] == 0.f) return;
   const float g = gamma[i] + (bias ? bias[i % C] : 0.f);
   residual[i] += x[i] * (1.f / (1.f + __expf(-g)));
+#endif
 }
 
 // ---------------------------------------------------------------- SwiGLU
@@ -312,13 +485,37 @@ __global__ void adaScaleAddBroadcastK(const float* __restrict__ x, const float* 
 // kernel returns a tensor of the right shape and magnitude and the wrong answer.
 template <class T>
 __global__ void swiGluSecondK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int F) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)F) return;
+  const size_t total = rows * (size_t)F;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+#if LF_RFD4P_GRAPH80
+  size_t r; int c;
+  if (F == 3072 && total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / 3072u;
+    c = (int)(u - (unsigned)r * 3072u);
+  } else if (F == 512 && total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u >> 9;
+    c = (int)(u & 511u);
+  } else if (total <= UINT32_MAX) {
+    const unsigned u = (unsigned)i;
+    r = u / (unsigned)F;
+    c = (int)(u - (unsigned)r * (unsigned)F);
+  } else {
+    r = i / (size_t)F;
+    c = (int)(i - r * (size_t)F);
+  }
+  const T* w = wide + r * 2 * (size_t)F;
+  const float xPart = (float)__ldg(w + c), gate = (float)__ldg(w + F + c);
+  gated[i] = (T)((gate / (1.f + __expf(-gate))) * xPart);
+#else
   size_t r = i / F;
   int c = (int)(i - r * F);
   const T* w = wide + r * 2 * (size_t)F;
   const float xPart = (float)w[c], gate = (float)w[F + c];
   gated[i] = (T)((gate / (1.f + __expf(-gate))) * xPart);
+#endif
 }
 
 // float -> T, for narrowing a token-track activation on its way into an f16 GEMM.
@@ -487,9 +684,224 @@ __global__ void gateAddGenericK(const TA* __restrict__ a, const TG* __restrict__
   z[idx] = (TZ)((float)z[idx] + (float)a[idx] * act);
 }
 
+#if LF_RFD4P_GRAPH80
+__device__ __forceinline__ uint4 ldcsU4(const uint4* p) {
+  uint4 r;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ void stcsU4(uint4* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+// 2D SMEM-tiled hadamard/sum write + exact 2-pass LayerNorm stats (C=384, half z, out==nullptr).
+// Caches TILE rows of pi and TILE rows of pj in SMEM (TILE=16 -> 48 KB, TILE=8 -> 24 KB) and
+// streams z via 128-bit ld.global.cs / st.global.cs so z never evicts pij from L2.
+template <int TILE, bool SUM = false>
+__global__ void __launch_bounds__(256, TILE == 16 ? 3 : 4)
+hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict__ pairMask,
+                         __half* __restrict__ z, int n, float2* __restrict__ statsOut) {
+  constexpr int C = 384;
+  constexpr int C4 = C / 4;
+  __shared__ float4 sPi[TILE][C4];
+  __shared__ float4 sPj[TILE][C4];
+  const int tid = threadIdx.x;
+  const int i0 = (int)blockIdx.y * TILE;
+  const int j0 = (int)blockIdx.x * TILE;
+
+  for (int idx = tid; idx < TILE * C4; idx += 256) {
+    const int r = idx / C4;
+    const int c4 = idx - r * C4;
+    const int gi = i0 + r, gj = j0 + r;
+    if (gi < n) sPi[r][c4] = __ldg(reinterpret_cast<const float4*>(pij + ((size_t)gi * 2 + 1) * C) + c4);
+    if (gj < n) sPj[r][c4] = __ldg(reinterpret_cast<const float4*>(pij + (size_t)gj * (2 * C)) + c4);
+  }
+  __syncthreads();
+
+  const int sw = tid >> 4;
+  const int lane = tid & 15;
+  constexpr int SW_ROWS = (TILE < 16) ? (16 / TILE) : 1;
+  const int dj = (TILE < 16) ? (sw & (TILE - 1)) : sw;
+  const int diGroup = (TILE < 16) ? (sw / TILE) : 0;
+  const int j = j0 + dj;
+  if (j >= n) return;
+  constexpr int I_STEPS = TILE / SW_ROWS;
+
+  #pragma unroll 1
+  for (int s = 0; s < I_STEPS; ++s) {
+    const int di = diGroup * I_STEPS + s;
+    const int i = i0 + di;
+    if (i >= n) break;
+    const size_t row = (size_t)i * n + j;
+    const bool live = !pairMask || __ldg(pairMask + row) != 0.f;
+    uint4* zRow = reinterpret_cast<uint4*>(z + row * C);
+    uint4 zr[3];
+    float sum = 0.f;
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+      const int idx16 = q * 16 + lane;
+      const int idxF4 = idx16 * 2;
+      uint4 zv = ldcsU4(zRow + idx16);
+      if (live) {
+        const float4 a0 = sPj[dj][idxF4], a1 = sPj[dj][idxF4 + 1];
+        const float4 b0 = sPi[di][idxF4], b1 = sPi[di][idxF4 + 1];
+        float2 h0 = __half22float2(*reinterpret_cast<const __half2*>(&zv.x));
+        float2 h1 = __half22float2(*reinterpret_cast<const __half2*>(&zv.y));
+        float2 h2 = __half22float2(*reinterpret_cast<const __half2*>(&zv.z));
+        float2 h3 = __half22float2(*reinterpret_cast<const __half2*>(&zv.w));
+        if constexpr (SUM) {
+          h0.x += a0.x + b0.x; h0.y += a0.y + b0.y;
+          h1.x += a0.z + b0.z; h1.y += a0.w + b0.w;
+          h2.x += a1.x + b1.x; h2.y += a1.y + b1.y;
+          h3.x += a1.z + b1.z; h3.y += a1.w + b1.w;
+        } else {
+          h0.x += a0.x * b0.x; h0.y += a0.y * b0.y;
+          h1.x += a0.z * b0.z; h1.y += a0.w * b0.w;
+          h2.x += a1.x * b1.x; h2.y += a1.y * b1.y;
+          h3.x += a1.z * b1.z; h3.y += a1.w * b1.w;
+        }
+        const __half2 r0 = __floats2half2_rn(h0.x, h0.y);
+        const __half2 r1 = __floats2half2_rn(h1.x, h1.y);
+        const __half2 r2 = __floats2half2_rn(h2.x, h2.y);
+        const __half2 r3 = __floats2half2_rn(h3.x, h3.y);
+        zv.x = *reinterpret_cast<const uint32_t*>(&r0);
+        zv.y = *reinterpret_cast<const uint32_t*>(&r1);
+        zv.z = *reinterpret_cast<const uint32_t*>(&r2);
+        zv.w = *reinterpret_cast<const uint32_t*>(&r3);
+        stcsU4(zRow + idx16, zv);
+      }
+      zr[q] = zv;
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&zv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&zv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&zv.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&zv.w));
+      sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
+    }
+    #pragma unroll
+    for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+    const float mean = sum * (1.f / 384.f);
+    float var = 0.f;
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].w));
+      const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
+      const float d4 = f2.x - mean, d5 = f2.y - mean, d6 = f3.x - mean, d7 = f3.y - mean;
+      var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
+    }
+    #pragma unroll
+    for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+    if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
+  }
+}
+
+// Short-chain (n < 192) L2-friendly 1x16 SMEM-pi kernel: keeps z warm in L2 for triInK while
+// eliminating integer division and widening z loads/stores to 128-bit uint4.
+template <bool SUM = false>
+__global__ void __launch_bounds__(256, 4)
+hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__ pairMask,
+                        __half* __restrict__ z, int n, float2* __restrict__ statsOut) {
+  constexpr int C = 384;
+  __shared__ float4 sPi[C / 4];
+  const int i = (int)blockIdx.y;
+  const int tid = threadIdx.x;
+  if (tid < C / 4) sPi[tid] = __ldg(reinterpret_cast<const float4*>(pij + ((size_t)i * 2 + 1) * C) + tid);
+  __syncthreads();
+  const int sw = tid >> 4;
+  const int lane = tid & 15;
+  const int j = (int)blockIdx.x * 16 + sw;
+  if (j >= n) return;
+  const size_t row = (size_t)i * n + j;
+  const bool live = !pairMask || __ldg(pairMask + row) != 0.f;
+  const float4* pj4 = reinterpret_cast<const float4*>(pij + (size_t)j * (2 * C));
+  uint4* zRow = reinterpret_cast<uint4*>(z + row * C);
+  uint4 zr[3];
+  float sum = 0.f;
+  #pragma unroll
+  for (int q = 0; q < 3; ++q) {
+    const int idx16 = q * 16 + lane;
+    const int idxF4 = idx16 * 2;
+    uint4 zv = zRow[idx16];
+    if (live) {
+      const float4 a0 = __ldg(pj4 + idxF4), a1 = __ldg(pj4 + idxF4 + 1);
+      const float4 b0 = sPi[idxF4], b1 = sPi[idxF4 + 1];
+      float2 h0 = __half22float2(*reinterpret_cast<const __half2*>(&zv.x));
+      float2 h1 = __half22float2(*reinterpret_cast<const __half2*>(&zv.y));
+      float2 h2 = __half22float2(*reinterpret_cast<const __half2*>(&zv.z));
+      float2 h3 = __half22float2(*reinterpret_cast<const __half2*>(&zv.w));
+      if constexpr (SUM) {
+        h0.x += a0.x + b0.x; h0.y += a0.y + b0.y;
+        h1.x += a0.z + b0.z; h1.y += a0.w + b0.w;
+        h2.x += a1.x + b1.x; h2.y += a1.y + b1.y;
+        h3.x += a1.z + b1.z; h3.y += a1.w + b1.w;
+      } else {
+        h0.x += a0.x * b0.x; h0.y += a0.y * b0.y;
+        h1.x += a0.z * b0.z; h1.y += a0.w * b0.w;
+        h2.x += a1.x * b1.x; h2.y += a1.y * b1.y;
+        h3.x += a1.z * b1.z; h3.y += a1.w * b1.w;
+      }
+      const __half2 r0 = __floats2half2_rn(h0.x, h0.y);
+      const __half2 r1 = __floats2half2_rn(h1.x, h1.y);
+      const __half2 r2 = __floats2half2_rn(h2.x, h2.y);
+      const __half2 r3 = __floats2half2_rn(h3.x, h3.y);
+      zv.x = *reinterpret_cast<const uint32_t*>(&r0);
+      zv.y = *reinterpret_cast<const uint32_t*>(&r1);
+      zv.z = *reinterpret_cast<const uint32_t*>(&r2);
+      zv.w = *reinterpret_cast<const uint32_t*>(&r3);
+      zRow[idx16] = zv;
+    }
+    zr[q] = zv;
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&zv.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&zv.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&zv.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&zv.w));
+    sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
+  }
+  #pragma unroll
+  for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  const float mean = sum * (1.f / 384.f);
+  float var = 0.f;
+  #pragma unroll
+  for (int q = 0; q < 3; ++q) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&zr[q].w));
+    const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
+    const float d4 = f2.x - mean, d5 = f2.y - mean, d6 = f3.x - mean, d7 = f3.y - mean;
+    var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
+  }
+  #pragma unroll
+  for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+  if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
+}
+#endif
+
 template <class TZ, class TO, bool SUM = false>
 inline void hadamardThenLn(const float* pij, const float* pairMask, TZ* z, TO* out,
                            const float* lnW, const float* lnB, int n, int C, float2* statsOut = nullptr) {
+#if LF_RFD4P_GRAPH80
+  if constexpr (std::is_same_v<TZ, __half>) {
+    if (C == 384 && out == nullptr && statsOut != nullptr && n > 0 &&
+        ((((uintptr_t)pij | (uintptr_t)z) & 15) == 0)) {
+      if (n >= 384) {
+        dim3 g((unsigned)((n + 15) / 16), (unsigned)((n + 15) / 16));
+        hadamardThenStatsTile80K<16, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, n, statsOut);
+      } else if (n >= 192) {
+        dim3 g((unsigned)((n + 7) / 8), (unsigned)((n + 7) / 8));
+        hadamardThenStatsTile80K<8, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, n, statsOut);
+      } else {
+        dim3 g((unsigned)((n + 15) / 16), (unsigned)n);
+        hadamardThenStatsRow80K<SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, n, statsOut);
+      }
+      return;
+    }
+  }
+#endif
   const unsigned g = blocks((size_t)n * n * 32, 256);
   if (C == 384) hadamardThenLnK<TZ, TO, 12, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
   else if (C == 256) hadamardThenLnK<TZ, TO, 8, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
@@ -756,6 +1168,45 @@ __global__ void recycleInit4K(const T* __restrict__ init, const float* __restric
   store4(z + 4 * i, d);
 }
 
+#if LF_RFD4P_GRAPH80
+// 8 halves/thread: uint4 LDG.128 (init) + 2x float4 LDG.128 (delta) + uint4 STG.128 (z),
+// preserving exact __fadd_rn rounding order and compile-time C=384 (C8=48) fast modulo.
+__global__ void __launch_bounds__(256, 4)
+recycleInit80K(const __half* __restrict__ init, const float* __restrict__ delta,
+               const float* __restrict__ bias, __half* __restrict__ z, size_t n8, int C8) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n8) return;
+  const uint4 a = reinterpret_cast<const uint4*>(init)[i];
+  const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&a.x));
+  const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&a.y));
+  const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&a.z));
+  const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&a.w));
+  float4 d0 = reinterpret_cast<const float4*>(delta)[2 * i];
+  float4 d1 = reinterpret_cast<const float4*>(delta)[2 * i + 1];
+  if (bias) {
+    unsigned c8;
+    if (C8 == 48 && n8 <= UINT32_MAX) c8 = (unsigned)i % 48u;
+    else c8 = (unsigned)(n8 <= UINT32_MAX ? (unsigned)i % (unsigned)C8 : i % (size_t)C8);
+    const float4 b0 = __ldg(reinterpret_cast<const float4*>(bias) + 2 * c8);
+    const float4 b1 = __ldg(reinterpret_cast<const float4*>(bias) + 2 * c8 + 1);
+    d0.x = __fadd_rn(d0.x, b0.x); d0.y = __fadd_rn(d0.y, b0.y);
+    d0.z = __fadd_rn(d0.z, b0.z); d0.w = __fadd_rn(d0.w, b0.w);
+    d1.x = __fadd_rn(d1.x, b1.x); d1.y = __fadd_rn(d1.y, b1.y);
+    d1.z = __fadd_rn(d1.z, b1.z); d1.w = __fadd_rn(d1.w, b1.w);
+  }
+  const __half2 r0 = __floats2half2_rn(__fadd_rn(a0.x, d0.x), __fadd_rn(a0.y, d0.y));
+  const __half2 r1 = __floats2half2_rn(__fadd_rn(a1.x, d0.z), __fadd_rn(a1.y, d0.w));
+  const __half2 r2 = __floats2half2_rn(__fadd_rn(a2.x, d1.x), __fadd_rn(a2.y, d1.y));
+  const __half2 r3 = __floats2half2_rn(__fadd_rn(a3.x, d1.z), __fadd_rn(a3.y, d1.w));
+  uint4 out;
+  out.x = *reinterpret_cast<const uint32_t*>(&r0);
+  out.y = *reinterpret_cast<const uint32_t*>(&r1);
+  out.z = *reinterpret_cast<const uint32_t*>(&r2);
+  out.w = *reinterpret_cast<const uint32_t*>(&r3);
+  reinterpret_cast<uint4*>(z)[i] = out;
+}
+#endif
+
 // init, delta, bias and z are disjoint live buffers; C > 0 when bias is present.
 // n counts elements, not rows. No padding or vector alignment is required by the
 // caller: partial quads, odd C and naturally aligned offset views use the scalar path.
@@ -764,6 +1215,15 @@ inline void recycleInit(const T* init, const float* delta, const float* bias,
                         T* z, size_t n, int C) {
   static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>);
   if (n == 0) return;
+#if LF_RFD4P_GRAPH80
+  if constexpr (std::is_same_v<T, __half>) {
+    if ((n & 7) == 0 && ((((uintptr_t)init | (uintptr_t)z | (uintptr_t)delta) & 15) == 0) &&
+        (!bias || ((C & 7) == 0 && ((uintptr_t)bias & 15) == 0))) {
+      recycleInit80K<<<blocks(n >> 3), 256, 0, STREAM>>>(init, delta, bias, z, n >> 3, C >> 3);
+      return;
+    }
+  }
+#endif
   constexpr uintptr_t align = std::is_same_v<T, float> ? 15 : 7;
   if ((n & 3) == 0 && (((uintptr_t)init | (uintptr_t)z) & align) == 0 &&
       ((uintptr_t)delta & 15) == 0 &&
