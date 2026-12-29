@@ -151,7 +151,7 @@ static int compareBfTower(int R, const std::vector<int>& ids, const std::vector<
     const double errY = g::relRms(got.out, ref.out), errD = g::relRms(got.dhead, ref.dhead);
     const double errG = g::relRms(got.gradients, ref.gradients);
     const double errL = std::abs(got.loss - ref.loss) / std::max(1.0, std::abs(ref.loss));
-    const bool ok = errY <= 0.03 && errL <= 0.03 && errD <= 0.08 && errG <= 0.08;
+    const bool ok = errY <= 0.03 && errL <= 0.03 && errD <= 0.03 && errG <= 0.04;
     printf("%s C=%d D=%d seed=%u BF16 vs FP32 loss %.6g/%.6g relRMS out %.3g head-grad %.3g params %.3g %s\n",
            esm2 ? "ESM2" : "ESM-C", width, c.D, seed, got.loss, ref.loss, errY, errD, errG, ok ? "PASS" : "FAIL");
     if (!ok) ++failed;
