@@ -1681,7 +1681,7 @@ __global__ void sm80ProbeK(int* out) {
 #endif
 }
 // whether both the running device and compiled binary support sm_80+ (Ampere or newer, required for mma.sync tf32/bf16 and cp.async)
-inline bool sm80() {
+inline bool hasSm80() {
   static std::mutex mu;
   static std::array<int8_t, 64> cache{};   // 0: uninit, 1: ok, -1: unavailable
   int dev = 0;
@@ -1702,7 +1702,7 @@ inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const 
                           const __nv_bfloat16* v, int ldv, __nv_bfloat16* o, int ldo, float* lse,
                           __nv_bfloat16* gate = nullptr, int ldg = 0, __nv_bfloat16* og = nullptr, int ldog = 0,
                           bool tc = false) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   if (a.seqQ || a.seqK || a.clip || (a.D != 16 && a.D != 32) || a.bias[1].p) return false;
   if (a.bias[0].p && (a.bias[0].sb != 0 || a.bias[0].sq == 0)) return false;
   if (ldo % 2 || (gate && (ldg % 2 || ldog % 2))) return false;
@@ -2356,7 +2356,7 @@ inline int smemOptin() {
 // and 64 take 84-140 KB, past the 99 KB of an sm_120 (an RTX PRO 6000) or an sm_89 - the bmm path there (the
 // TF32 fallbacks take at most 70 KB, the bf16 kernels less)
 inline bool supported(int D) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   if (!(D == 8 || D == 16 || D == 24 || D == 32 || D == 48 || D == 64)) return false;
   if (BF16) return true;
   auto need = [](auto Dc) {
@@ -2376,7 +2376,7 @@ inline bool supported(int D) {
 }
 inline bool runForward(const Sdpa& a, const float* q, int ldq, const float* k, int ldk, const float* v, int ldv,
                        float* o, int ldo, float* lse) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   if (BF16 && a.D == 8) { forward<8, 2>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse); return true; }   // (m16n8k8 fits D 8 unpadded)
   if (BF16) { FLASH_DISPATCH(a.D, (forwardBf<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse))) }
   else if (TF32) { FLASH_DISPATCH(a.D, (forwardT<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse) || (forward<DD, 0>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse), true))) }
@@ -2385,7 +2385,7 @@ inline bool runForward(const Sdpa& a, const float* q, int ldq, const float* k, i
 inline bool runBackward(const Sdpa& a, const float* q, int ldq, const float* k, int ldk, const float* v, int ldv,
                         const float* dO, int lddo, const float* lse, const float* Di, float* dq, int lddq, float* dk,
                         int lddk, float* dv, int lddv, bool accK, bool accV) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   if (BF16 && a.D == 8) { backward<8, 2>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV); return true; }
   if (BF16) { FLASH_DISPATCH(a.D, (backwardBf<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV))) }
   else if (TF32) { FLASH_DISPATCH(a.D, (backwardT<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV) || (backward<DD, 0>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV), true))) }
@@ -2395,7 +2395,7 @@ inline bool runBackward(const Sdpa& a, const float* q, int ldq, const float* k, 
 template <class OT>
 inline bool runForwardBfIn(const Sdpa& a, const __nv_bfloat16* q, int ldq, const __nv_bfloat16* k, int ldk,
                            const __nv_bfloat16* v, int ldv, OT* o, int ldo, float* lse) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   FLASH_DISPATCH(a.D, (forwardBf<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse)))
 }
 template <class DKV, class DOT>
@@ -2403,7 +2403,7 @@ inline bool runBackwardBfIn(const Sdpa& a, const __nv_bfloat16* q, int ldq, cons
                             const __nv_bfloat16* v, int ldv, const DOT* dO, int lddo, const float* lse,
                             const float* Di, float* dq, int lddq, DKV* dk, int lddk, DKV* dv, int lddv, bool accK,
                             bool accV, __nv_bfloat16* dqo = nullptr, int ldqo = 0) {
-  if (!sm80()) return false;
+  if (!hasSm80()) return false;
   FLASH_DISPATCH(a.D, (backwardBf<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqo, ldqo)))
 }
 #undef FLASH_DISPATCH
