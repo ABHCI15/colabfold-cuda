@@ -1156,6 +1156,52 @@ inline void prepareModel() {
   GRID_CACHE.prepared = true;
 }
 
+#if LF_GRIDIN16_TC5
+// Vector loads from the pair and uint4 stores to QKVG. storeBias writes
+// individual halves, including any padding at the end of each row.
+inline bool canFuseGrid16(const float* pair, const half* qkvgOut, const half* bias, int n, int stride, bool first) {
+  return pair && qkvgOut && !(((uintptr_t)pair | (uintptr_t)qkvgOut) & 15u) &&
+         n > 0 && stride >= n && (!first || (bias && !((uintptr_t)bias & 1u)));
+}
+
+// Use the ordinary grid buffers. During capture a missing or undersized
+// slot cannot be allocated or grown, even when it belongs to another family.
+inline half* wideScratch(const char* name, size_t count) {
+  if (capturingNow()) {
+    const auto it = SCRATCH.find(SCRATCH_NS ? std::string(SCRATCH_NS) + name : heldAs(name));
+    if (it == SCRATCH.end() || !it->second.first || it->second.second < count * sizeof(half))
+      lfFailJob(std::string("tc5gridwide: scratch not sized before capture: ") + name);
+  }
+  half* p = scratch<half>(name, count, false);
+  if (!p) lfFailJob(std::string("tc5gridwide: out of device memory for ") + name);
+  return p;
+}
+
+template<class T> struct WideBuffers {
+  T *bias = nullptr, *qkvg = nullptr;
+  size_t rows = 0;
+
+  // The TC5 case of gridAttention's row budget: D=32, Wd=C, non-streaming,
+  // no wide8, gather or sparse workspace. Charge bias before asking for rows.
+  bool prepare(const float* pair, const std::string& pre, int n, int C, int heads, int stride) {
+    if (!pair || ((uintptr_t)pair & 15u) || stride < n) return false;
+    bias = wideScratch("grid.bias", (size_t)heads * n * stride);
+    const size_t minRows = LF_GRID_DIRECT && MASK_ALL_ONES && !hasW(pre + ".outputProjectionBias")
+        ? flashGrid2RDirectMinRows(n, heads, 32) : SIZE_MAX;
+    const bool direct = minRows <= (size_t)n;
+    const size_t row = (size_t)n * C, perRow = row * (5 * sizeof(half) + (direct ? 0 : sizeof(half) + 8));
+    const size_t spare = spareKept(cardBytes(), 16);
+    const size_t tail = direct && minRows > 1 ? (minRows - 1) * row * sizeof(half) : 0;
+    rows = std::max<size_t>(1, std::min<size_t>(n, CHUNK / (4 * row)));
+    rows = std::max(rows, leverRows("grid.rows", perRow, n, spare + tail));
+    if (direct && rows < minRows)
+      rows = std::min(rows, std::max<size_t>(1, leverRows("grid.rows", perRow + row * sizeof(half), n, spare)));
+    qkvg = wideScratch("grid.qkvg", (rows * n + 128) * 4 * C);
+    return canFuseGrid16(pair, qkvg, bias, n, stride, true);
+  }
+};
+#endif
+
 inline bool prepareGrid16(const std::string& pre, int n, int C, int Wd, int heads, size_t pairs) {
 #if LF_GRIDIN16_TC5
   if (ccOf() == 100) {
@@ -1257,37 +1303,23 @@ inline void runGrid16(const float* pair, const std::string& pre, const float* ga
                       bool tr, bool biasSwap, size_t q0, size_t count, size_t w0, size_t w1) {
 #if LF_GRIDIN16_TC5
   if (ccOf() == 100) {
-    // These addresses first become visible here. Stock allocations are aligned.
-    // For a sliced pair, copy to aligned storage before the stock vector LN.
-    if (stride < n || q0 != w0 || w1 <= w0 || w1 > (size_t)n * n ||
-        count != (w0 ? w1 - w0 : (size_t)n * n) || (!w0 && !bias)) CK(cudaErrorInvalidValue);
-    if ((((uintptr_t)pair | (uintptr_t)bias | (uintptr_t)qkvgOut | (uintptr_t)gateBias) & 15u) || (stride & 7)) {
-      const size_t pairs = (size_t)n * n;
-      half* norm = scratch<half>("grid.norm", pairs * C);
-      if ((uintptr_t)pair & 15u) {
-        auto* aligned = scratch<P16>("grid.aligned", pairs * C);
-        CK(cudaMemcpyAsync(aligned, pair, pairs * C * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
-        pair = reinterpret_cast<const float*>(aligned);
-      }
-      // An earlier window may have fused and never written grid.norm. Rebuild
-      // it on every fallback, directing later head results to private scratch.
-      float* raw = w0 ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;
-      if (!lnNormHeads(pair, norm, raw, pairs, C, heads, pre, tr ? n : 0,
-                       w0 ? nullptr : bias, n, stride, biasSwap, G16_LOG2E)) CK(cudaErrorInvalidValue);
-      const size_t rows = w1 - w0;
-      half* dst = ((uintptr_t)qkvgOut & 15u) ? scratch<half>("grid.alignedQKVG", rows * 4 * C) : qkvgOut;
-      linear<half, half>(norm + w0 * C, dst, rows, C, 4 * C, qkvgWeight(pre, C, C, true));
-      if (gateBias) launchAddGateBias(dst, gateBias, rows, C);
-      if (dst != qkvgOut)
-        CK(cudaMemcpyAsync(qkvgOut, dst, rows * 4 * C * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
-      return;
-    }
+    // No stock LN or concatenated weight was prepared for this pass. A
+    // broken launch contract must unwind the job, even on a later window.
+    const size_t pairs = (size_t)n * n;
+    if (!canFuseGrid16(pair, qkvgOut, bias, n, stride, w0 == 0) || ((uintptr_t)gateBias & 15u) ||
+        pairs > UINT32_MAX - 256u || q0 != w0 || w1 <= w0 || w1 > pairs ||
+        count != (w0 ? w1 - w0 : pairs))
+      lfFailJob("tc5gridwide: invalid buffers or grid window for " + pre);
     const half* packed = lookupGridPacked(pre, C, Wd, heads);
-    const auto& maps = GRID_CACHE.maps.at(packed);
+    const auto it = GRID_CACHE.maps.find(packed);
+    if (!packed || it == GRID_CACHE.maps.end())
+      lfFailJob("tc5gridwide: missing prepared weights for " + pre);
     tc5gridwide::Args p{pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), gateBias,
                         qkvgOut, w0 == 0 ? bias : nullptr, n, stride, (unsigned)w0,
-                        (unsigned)(w0 == 0 ? q0 + count : w1), (unsigned)w1, tr, biasSwap};
-    CK(tc5gridwide::launch(C, maps, p, STREAM));
+                        (unsigned)(q0 + count), (unsigned)w1, tr, biasSwap};
+    const cudaError_t err = tc5gridwide::launch(C, it->second, p, STREAM);
+    if (err != cudaSuccess)
+      lfFailJob("tc5gridwide: launch failed for " + pre + ": " + cudaGetErrorString(err));
     return;
   }
 #endif

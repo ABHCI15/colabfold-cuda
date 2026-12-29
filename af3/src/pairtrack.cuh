@@ -4748,10 +4748,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
   constexpr bool gridWaFull = false;
 #endif
+#if LF_GRIDIN16_TC5
+  grid16_80::WideBuffers<T> wide16;
+#endif
   bool g16Fused = false;
   if constexpr (std::is_same_v<T, half>) {
+#if LF_GRIDIN16_TC5
+    const bool ready = !rawBias && !gFused && !anyI8 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
+                       grid16_80::prepareGrid16(pre, n, C, Wd, heads, pairs);
+    // Check the actual chunk buffer before skipping LN and qkvgWeight. The
+    // stock path also uses vector accesses and may be cold during capture.
+    if (ready && ccOf() == 100 && !wide16.prepare(pair, pre, n, C, heads, gridBiasStride(n)))
+      lfFailJob("tc5gridwide: invalid grid buffers for " + pre);
+    g16Fused = ready;
+#else
     g16Fused = !rawBias && !gFused && !anyI8 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
                grid16_80::prepareGrid16(pre, n, C, Wd, heads, pairs);
+#endif
   }
   const bool anyFused80 = anyI8 || g16Fused;
   const unsigned char* wq8 = nullptr;
@@ -4771,7 +4784,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   T* norm = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
   int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
-  T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
+  T* bias =
+#if LF_GRIDIN16_TC5
+      wide16.bias ? wide16.bias :
+#endif
+      scratch<T>("grid.bias", (size_t)heads * n * stride);
   float* raw = i8In ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;      // (the forms below that write no bias of their own ask for it)
   bool headMajor = false, normTransposed = false, biasFused = false;
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
@@ -4913,6 +4930,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool anyStreamWhole = g80StreamWhole || g16StreamWhole;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;
+#if LF_GRIDIN16_TC5
+  if (wide16.rows) R = wide16.rows;  // already budgeted before committing to the producer
+  else
+#endif
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else {
     // (anyStreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
@@ -5020,7 +5041,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       act = g;
     }
-    T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
+    T* qkvgOut =
+#if LF_GRIDIN16_TC5
+        wide16.qkvg ? wide16.qkvg :
+#endif
+        scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
     if (tr && !streamNorm && !normTransposed && !gFused && !anyFused80 && !mx8PairIn && !gridWaFull) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)

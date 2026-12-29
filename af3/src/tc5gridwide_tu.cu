@@ -250,7 +250,7 @@ void gridWideK(const __grid_constant__ Maps maps, const __grid_constant__ Args p
 
   if (warp == 9) {
     asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(smAddr(base)) : "memory");
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
   }
   if (!tid) {
     init(ready, 16);
@@ -339,7 +339,7 @@ void gridWideK(const __grid_constant__ Maps maps, const __grid_constant__ Args p
   clusterSync();
   if (warp == 9) {
     afterSync();
-    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -356,6 +356,7 @@ template<int C> bool probeWidth() {
 }
 
 template<int C> cudaError_t run(const Maps& maps, Args args, cudaStream_t stream) {
+  if (args.end <= args.begin) return cudaSuccess;
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeClusterDimension;
   attr.val.clusterDim.x = 2;
