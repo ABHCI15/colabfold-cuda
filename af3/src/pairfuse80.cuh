@@ -2874,9 +2874,10 @@ inline bool v2CardOk() {
 
 // Allow single-chunk grid.chain on Ampere when gateBias/outBias are present (e.g. RoseTTAFold-3 N > 724):
 // both pairfuse80 (16-bit & INT8) and baseline gridInK/gridOutK natively support gateBias and outBias.
+inline LF_TLS bool BIAS_CHAIN_MODEL = false;      // set for each model: the one it was scored on
 inline bool allowBiasChain() {
 #if LF_RF3_PAIRFUSE80 && LF_PAIRFUSE80 && !LF_REG_STAGES
-  return v2AmpereCardOk();
+  return BIAS_CHAIN_MODEL && v2AmpereCardOk();
 #else
   return false;
 #endif
