@@ -48,7 +48,7 @@
 #include <vector>
 #if (defined(__AVX512F__) || defined(__AVX2__)) && !defined(__CUDACC__)
 #include <immintrin.h>
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
 #include "of3perm.h"
@@ -168,7 +168,7 @@ inline bool strEqFast(const std::string& a, const std::string& b) {
 
 inline uint64_t packSmallName8(std::string_view sv) {
   uint64_t v = 0;
-  std::memcpy(&v, sv.data(), sv.size());
+  if (!sv.empty()) std::memcpy(&v, sv.data(), sv.size());
   return v;
 }
 
@@ -997,8 +997,8 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       auto lookupLabelEnc = [&](int gi, int g, int mt) -> int {
         const LabelDense& ld = lblDense[gi];
         if (ld.dense) {
-          const int d = mt - ld.minMt;
-          return (d >= 0 && d < ld.span) ? lblDenseToks[ld.off + (uint32_t)d] : -1;
+          const int64_t d = (int64_t)mt - (int64_t)ld.minMt;
+          return (d >= 0 && d < (int64_t)ld.span) ? lblDenseToks[ld.off + (uint32_t)d] : -1;
         }
         const int u = labelTokTab.get(detail::packPairKey(g, mt));
         if (u < 0) return -1;
@@ -1126,8 +1126,8 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           const int minMt = ld.minMt, span = ld.span;
           const int* dToks = lblDenseToks.data() + ld.off;
           for (size_t i = 0; i < nMts; ++i) {
-            const int d = mtsP[i] - minMt;
-            const int enc = (d >= 0 && d < span) ? dToks[d] : -1;
+            const int64_t d = (int64_t)mtsP[i] - (int64_t)minMt;
+            const int enc = (d >= 0 && d < (int64_t)span) ? dToks[(size_t)d] : -1;
             if (enc == -1) { pairState[idx] = 2; return 2; }
             if (enc >= 0) {
               const size_t slot = (size_t)pCentrePtr[enc];
@@ -1458,7 +1458,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                 if (sArr[k] < secondD2) secondD2 = sArr[k];
               }
             }
-#elif defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
             if (nEntC >= 2) {
               const float64x2_t vqx = vdupq_n_f64(qx), vqy = vdupq_n_f64(qy), vqz = vdupq_n_f64(qz);
               float64x2_t vBest = vdupq_n_f64(kInf);
