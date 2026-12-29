@@ -3,7 +3,8 @@
 //     -DLF_GRIDIN16_80_SM89=1 (opt-out =0 compiles out with 0 SASS diff).
 //   - Ampere mma.sync (sm_80..sm_88, C in {320, 384, 448, 512}, 16-bit mode): on (LF_GRIDIN16_80). A100-SXM4-80GB, Mol-1, --no-fp8, whole
 //     fold at 400 / 1,000 tokens: -1.5 / -1.7%, 0.8 GB less at 1,000 (rdk). C == 256 stays off there: +0.7 / +0.5% (LF_GRIDIN16_80_C256).
-// Gated off on Turing (sm_75), Hopper (sm_90), and Blackwell (sm_100/sm_120).
+// The Ampere/Ada kernels exclude Turing, Hopper and Blackwell. The independent
+// AF3 sm_100a opt-in (LF_TC5_GRID_WIDE) shares only the model pack lifecycle.
 //
 // Pure 16-bit FP16-weight / FP32-accum HMMA.16816.F32 compute ONLY — zero 8-bit math.
 //
@@ -63,7 +64,15 @@
 #ifndef LF_GRIDIN16_80_SM89_MIN_N
 #define LF_GRIDIN16_80_SM89_MIN_N 192
 #endif
-#define LF_GRIDIN16_80_ANY (LF_GRIDIN16_80 || LF_GRIDIN16_80_SM89)
+#if defined(LF_AF3_MAIN_TU) && !defined(LF_GRIDIN16_80_STANDALONE)
+#include "tc5gridwide.h"
+#endif
+#if LF_TC5_GRID_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDIN16_80_STANDALONE)
+#define LF_GRIDIN16_TC5 1
+#else
+#define LF_GRIDIN16_TC5 0
+#endif
+#define LF_GRIDIN16_80_ANY (LF_GRIDIN16_80 || LF_GRIDIN16_80_SM89 || LF_GRIDIN16_TC5)
 #ifndef LF_GRIDIN16_STREAM_WHOLE
 #define LF_GRIDIN16_STREAM_WHOLE 1
 #endif
@@ -774,6 +783,9 @@ gridBias16Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
 #if LF_GRIDIN16_80_ANY
 
 inline bool eligibleCard() {
+#if LF_GRIDIN16_TC5
+  if (ccOf() == 100) return !proc().f32 && !M.flag("trunk.dialect.bf16TriAttBias");
+#endif
   static LF_TLS int ok = -1;
   if (ok < 0) {
     const int cc = ccOf();
@@ -808,6 +820,10 @@ struct GridPackCache {
   bool declined = false;  // no room at load-time ask: kept until FORGET_HOOKS so folds never depend on transient free VRAM
   std::map<GridKey, const half*> entries;
   bool hooked = false;
+#if LF_GRIDIN16_TC5
+  int device = -1;
+  std::map<const half*, tc5gridwide::Maps> maps;
+#endif
 
   void evict() {
     wide_ada_slab::freeHeldSlabOne(storage);
@@ -815,6 +831,10 @@ struct GridPackCache {
     prepared = false;
     declined = false;
     entries.clear();
+#if LF_GRIDIN16_TC5
+    maps.clear();
+    device = -1;
+#endif
   }
 
   void decline() {
@@ -884,6 +904,18 @@ inline bool ensureGridAttr() {
 // Single source of truth for per-card width eligibility (supportedC + sm_89 C==256 + 2-CTA SMEM + loaded ptxVersion).
 // Shared by warm(), prepareModel() pack filtering, and prepareGrid16() launch gating.
 inline bool cardCanLaunchC(int C) {
+#if LF_GRIDIN16_TC5
+  if (ccOf() == 100) {
+    if (C != 256 && C != 320 && C != 384) return false;
+    if (capturingNow()) return false;  // load/warm only, never probe in prepareGrid16
+    int device;
+    CK(cudaGetDevice(&device));
+    static LF_TLS std::map<std::pair<int, int>, bool> checked;
+    auto [it, fresh] = checked.emplace(std::make_pair(device, C), false);
+    if (fresh) it->second = tc5gridwide::probe(C);
+    return it->second;
+  }
+#endif
   if (ccOf() == 89 && C != 256) return false;
   if (ccOf() != 89 && C == 256 && !LF_GRIDIN16_80_C256) return false;
   switch (C) {
@@ -905,6 +937,12 @@ inline bool cardCanLaunchC(int C) {
 // Pre-probe loaded ptxVersion and smemAttr at model load time (outside any CUDA Graph capture).
 inline void warm() {
   if (!eligibleCard() || capturingNow()) return;
+#if LF_GRIDIN16_TC5
+  if (ccOf() == 100) {
+    for (int C : {256, 320, 384}) (void)cardCanLaunchC(C);
+    return;
+  }
+#endif
 #if LF_GRIDIN16_80
   for (int C : {256, 320, 384, 448, 512}) (void)cardCanLaunchC(C);
 #else
@@ -928,11 +966,26 @@ inline const half* lookupGridPacked(const std::string& pre, int C, int Wd, int h
   return (it != GRID_CACHE.entries.end()) ? it->second : nullptr;
 }
 
+#if LF_GRIDIN16_TC5
+inline bool makeWideMap(CUtensorMap& map, half* w, int C, int cols, int boxCols) {
+  if ((uintptr_t)w & 15u) return false;
+  const cuuint64_t dims[] = {(cuuint64_t)C, (cuuint64_t)cols}, strides[] = {(cuuint64_t)C * 2};
+  const cuuint32_t box[] = {64u, (cuuint32_t)boxCols}, step[] = {1u, 1u};
+  return tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, w, dims, strides, box, step,
+                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                         CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+#endif
+
 // Probe readiness & pre-pack ONLY card-launchable live wide grid-attention blocks into one contiguous
 // heldPool() slab ONCE at model load (and again after FORGET_HOOKS clears caches). Must run outside capture.
 // Declines cleanly (never lfFailJob/lfExit) when roomFor() or allocation fails, caching the decline for the
 // loaded model so fold arithmetic never depends on transient per-fold free memory.
 inline void prepareModel() {
+#if LF_GRIDIN16_TC5
+  const bool wide = ccOf() == 100;
+  if (wide && capturingNow()) return;
+#endif
   GRID_CACHE.ensureHook();
   if (GRID_CACHE.prepared || GRID_CACHE.declined) return;
   if (capturingNow()) return;
@@ -955,11 +1008,17 @@ inline void prepareModel() {
     if (!M.has(pre + ".heads") || !M.has(pre + ".dimension")) continue;
     const int heads = (int)M.meta(pre + ".heads"), D = (int)M.meta(pre + ".dimension");
     if (heads < 1 || heads > 16 || D <= 0) continue;
+#if LF_GRIDIN16_TC5
+    if (wide && D != 32) continue;
+#endif
     const int Wd = heads * D;
     if (Wd <= 0 || (Wd & 31) != 0) continue;
     const size_t wbLen = lenW(wbName);
     if (wbLen == 0 || (wbLen % (size_t)heads) != 0) continue;
     const int C = (int)(wbLen / (size_t)heads);
+#if LF_GRIDIN16_TC5
+    if (wide && (Wd != C || (C == 320 && !LF_LNH_MOL1))) continue;
+#endif
     if (!cardCanLaunchC(C)) continue;
     const std::string qName  = pre + ".qProjection";
     const std::string kName  = pre + ".kProjection";
@@ -971,6 +1030,14 @@ inline void prepareModel() {
     if (!hasW(qName) || !hasW(kName) || !hasW(vName) || !hasW(gName) || !hasW(scName) || !hasW(ofName)) continue;
     if (lenW(qName) != qLen || lenW(kName) != qLen || lenW(vName) != qLen || lenW(gName) != qLen) continue;
     if (lenW(scName) != (size_t)C || lenW(ofName) != (size_t)C) continue;
+#if LF_GRIDIN16_TC5
+    if (wide) {
+      const std::string gb = pre + ".gatingQueryBias";
+      if (hasW(gb) && lenW(gb) != (size_t)C) continue;
+      const float* gate = hasW(gb) ? W(gb) : nullptr;
+      if (((uintptr_t)W(scName) | (uintptr_t)W(ofName) | (uintptr_t)gate) & 15u) continue;
+    }
+#endif
     targets.push_back({pre, C, Wd, heads});
   }
   if (targets.empty()) {
@@ -1036,10 +1103,34 @@ inline void prepareModel() {
     return;
   }
 
+#if LF_GRIDIN16_TC5
+  decltype(GRID_CACHE.maps) maps;
+  if (wide) {
+    size_t off = 0;
+    for (const auto& s : specs) {
+      half* d = reinterpret_cast<half*>(guard.slab.ptr + off);
+      auto& m = maps[d];
+      if (!makeWideMap(m.proj, d, s.C, 4 * s.C, 128) ||
+          !makeWideMap(m.bias, d + 4 * s.C * s.C, s.C, 16, 16)) {
+        GRID_CACHE.decline();
+        return;
+      }
+      off += gridPackedBytes(s.C, s.Wd);
+    }
+    CK(cudaGetDevice(&GRID_CACHE.device));
+  }
+#endif
   size_t byteOff = 0;
   for (const auto& s : specs) {
     half* d = reinterpret_cast<half*>(guard.slab.ptr + byteOff);
     byteOff += gridPackedBytes(s.C, s.Wd);
+#if LF_GRIDIN16_TC5
+    if (wide) {
+      CK(tc5gridwide::pack(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, d, s.C, STREAM));
+      *s.slot = d;
+      continue;
+    }
+#endif
     const size_t nel = (size_t)4 * (size_t)s.Wd * (size_t)s.C + (size_t)16 * (size_t)s.C;
     const unsigned grid = (unsigned)((nel + 255) / 256);
     switch (s.C) {
@@ -1057,12 +1148,35 @@ inline void prepareModel() {
   }
   pdlMarkPack();
   GRID_CACHE.entries.swap(entries);
+#if LF_GRIDIN16_TC5
+  GRID_CACHE.maps.swap(maps);
+#endif
   GRID_CACHE.storage = guard.release();
   GRID_CACHE.slab = reinterpret_cast<half*>(GRID_CACHE.storage.ptr);
   GRID_CACHE.prepared = true;
 }
 
 inline bool prepareGrid16(const std::string& pre, int n, int C, int Wd, int heads, size_t pairs) {
+#if LF_GRIDIN16_TC5
+  if (ccOf() == 100) {
+    // gridAttention only asks for T=half, !rawBias, !JOIN and an unsharded pair.
+    // Short-pair QKVG can use a different LN reduction from the bias pass.
+    if (!PAIR16 || proc().f32 || int8Asked() || n < 400 || Wd != C || heads != C / 32 ||
+        (C != 256 && C != 320 && C != 384) || pairs != (size_t)n * n || pairs > UINT32_MAX - 256u ||
+        RESIDUAL_UNTRANSPOSED || !GRID_CACHE.prepared || GRID_CACHE.declined ||
+        !GRID_CACHE.slab || shortPair(pairs, C)) return false;
+    int device;
+    CK(cudaGetDevice(&device));
+    if (device != GRID_CACHE.device) return false;
+#if LF_WIDE_E8
+    // A fused input would suppress the caller's KV8 pack and flash8Run.
+    if (MASK_ALL_ONES && !FLASH_QHI && !hasW(pre + ".outputProjectionBias") && wideE8Attn(n, C))
+      return false;
+#endif
+    const half* packed = lookupGridPacked(pre, C, Wd, heads);
+    return packed && GRID_CACHE.maps.count(packed);
+  }
+#endif
   if (!eligibleCard() || !PAIR16 || int8Asked()) return false;
   if (!GRID_CACHE.prepared || GRID_CACHE.declined || GRID_CACHE.slab == nullptr) return false;
   if (heads < 1 || heads > 16 || Wd <= 0 || (Wd & 31) != 0) return false;
@@ -1141,6 +1255,42 @@ inline void runGrid16Width(const float* pair, const std::string& pre, const floa
 inline void runGrid16(const float* pair, const std::string& pre, const float* gateBias,
                       half* qkvgOut, half* bias, int n, int C, int stride, int heads, int Wd,
                       bool tr, bool biasSwap, size_t q0, size_t count, size_t w0, size_t w1) {
+#if LF_GRIDIN16_TC5
+  if (ccOf() == 100) {
+    // These addresses first become visible here. Stock allocations are aligned.
+    // For a sliced pair, copy to aligned storage before the stock vector LN.
+    if (stride < n || q0 != w0 || w1 <= w0 || w1 > (size_t)n * n ||
+        count != (w0 ? w1 - w0 : (size_t)n * n) || (!w0 && !bias)) CK(cudaErrorInvalidValue);
+    if ((((uintptr_t)pair | (uintptr_t)bias | (uintptr_t)qkvgOut | (uintptr_t)gateBias) & 15u) || (stride & 7)) {
+      const size_t pairs = (size_t)n * n;
+      half* norm = scratch<half>("grid.norm", pairs * C);
+      if ((uintptr_t)pair & 15u) {
+        auto* aligned = scratch<P16>("grid.aligned", pairs * C);
+        CK(cudaMemcpyAsync(aligned, pair, pairs * C * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+        pair = reinterpret_cast<const float*>(aligned);
+      }
+      // An earlier window may have fused and never written grid.norm. Rebuild
+      // it on every fallback, directing later head results to private scratch.
+      float* raw = w0 ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;
+      if (!lnNormHeads(pair, norm, raw, pairs, C, heads, pre, tr ? n : 0,
+                       w0 ? nullptr : bias, n, stride, biasSwap, G16_LOG2E)) CK(cudaErrorInvalidValue);
+      const size_t rows = w1 - w0;
+      half* dst = ((uintptr_t)qkvgOut & 15u) ? scratch<half>("grid.alignedQKVG", rows * 4 * C) : qkvgOut;
+      linear<half, half>(norm + w0 * C, dst, rows, C, 4 * C, qkvgWeight(pre, C, C, true));
+      if (gateBias) launchAddGateBias(dst, gateBias, rows, C);
+      if (dst != qkvgOut)
+        CK(cudaMemcpyAsync(qkvgOut, dst, rows * 4 * C * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+      return;
+    }
+    const half* packed = lookupGridPacked(pre, C, Wd, heads);
+    const auto& maps = GRID_CACHE.maps.at(packed);
+    tc5gridwide::Args p{pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), gateBias,
+                        qkvgOut, w0 == 0 ? bias : nullptr, n, stride, (unsigned)w0,
+                        (unsigned)(w0 == 0 ? q0 + count : w1), (unsigned)w1, tr, biasSwap};
+    CK(tc5gridwide::launch(C, maps, p, STREAM));
+    return;
+  }
+#endif
   switch (C) {
     case 256: runGrid16Width<256>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
 #if LF_GRIDIN16_80
