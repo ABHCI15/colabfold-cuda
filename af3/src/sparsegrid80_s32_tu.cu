@@ -821,11 +821,16 @@ static void initDevModes() {
   });
 }
 
+static bool archAttrOk(const cudaFuncAttributes& a) {
+  const int ver = (a.binaryVersion > 0) ? a.binaryVersion : a.ptxVersion;
+  return ver >= 80 && ver < 89;
+}
+
 template <int NK_T>
 bool checkTopkAttr() {
   cudaFuncAttributes a{};
   return cudaFuncGetAttributes(&a, wide_topk_s32_k<NK_T>) == cudaSuccess &&
-         a.ptxVersion >= 80 && a.ptxVersion < 89;
+         archAttrOk(a);
 }
 
 template <int NK_T>
@@ -833,8 +838,7 @@ bool checkAndSetFlashAttr() {
   cudaFuncAttributes aH{}, aB{};
   if (cudaFuncGetAttributes(&aH, sparseFlash80S32K<half, NK_T, WIDE_HYB_EXP>) != cudaSuccess ||
       cudaFuncGetAttributes(&aB, sparseFlash80S32K<__nv_bfloat16, NK_T, WIDE_HYB_EXP>) != cudaSuccess ||
-      aH.ptxVersion < 80 || aH.ptxVersion >= 89 ||
-      aB.ptxVersion < 80 || aB.ptxVersion >= 89) {
+      !archAttrOk(aH) || !archAttrOk(aB)) {
     return false;
   }
   return cudaFuncSetAttribute(sparseFlash80S32K<half, NK_T, WIDE_HYB_EXP>,
@@ -871,22 +875,25 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   (void)nkKeep; (void)nkLong; (void)hybExp;
   initDevModes();
   int dev = -1;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     gTls = { -1, 0, 0 };
     return false;
   }
+  if (dev < 0 || dev >= 64) {
+    gTls = { -1, 0, 0 };
+    return false;
+  }
   if (gTls.dev == dev && gTls.ok >= 0) return gTls.ok != 0;
-  if (dev < 64) {
-    const int cached = gDevMode[dev].load(std::memory_order_acquire);
-    if (cached >= 0) {
-      gTls = { dev, (cached == 2) ? 86 : ((cached == 1) ? 80 : 0), cached > 0 ? 1 : 0 };
-      return cached > 0;
-    }
+  const int cached = gDevMode[dev].load(std::memory_order_acquire);
+  if (cached >= 0) {
+    gTls = { dev, (cached == 2) ? 86 : ((cached == 1) ? 80 : 0), cached > 0 ? 1 : 0 };
+    return cached > 0;
   }
 
-  if (cc != 80 && cc != 86) {
-    if (dev < 64) gDevMode[dev].store(0, std::memory_order_release);
+  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80 || cc == 86);
+  if (!ccOk) {
+    gDevMode[dev].store(0, std::memory_order_release);
     gTls = { dev, cc, 0 };
     return false;
   }
@@ -895,7 +902,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   if (cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
     (void)cudaGetLastError();
-    if (dev < 64) gDevMode[dev].store(0, std::memory_order_release);
+    gDevMode[dev].store(0, std::memory_order_release);
     gTls = { dev, cc, 0 };
     return false;
   }
@@ -903,8 +910,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   bool ok = checkTopkAttr<WIDE_NK_KEEP>();
   if constexpr (LF_SPARSE_GRID80_WIDE_S32 != 2) {
     cudaFuncAttributes aP{};
-    ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess &&
-         aP.ptxVersion >= 80 && aP.ptxVersion < 89;
+    ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess && archAttrOk(aP);
   }
   if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
     ok = ok && checkTopkAttr<WIDE_NK_LONG>();
@@ -920,28 +926,28 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   }
   if (!ok) {
     (void)cudaGetLastError();
-    if (dev < 64) gDevMode[dev].store(0, std::memory_order_release);
+    gDevMode[dev].store(0, std::memory_order_release);
     gTls = { dev, cc, 0 };
     return false;
   }
-  if (dev < 64) gDevMode[dev].store((cc == 86) ? 2 : 1, std::memory_order_release);
+  gDevMode[dev].store((cc == 86) ? 2 : 1, std::memory_order_release);
   gTls = { dev, cc, 1 };
   return true;
 }
 
 bool useS32Flash() {
-  if constexpr (LF_SPARSE_GRID80_WIDE_S32 != 1) return false;
-  if (gTls.ok >= 0) return gTls.ok == 1 && gTls.cc == 86;
-  initDevModes();
   int dev = -1;
-  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-    const int mode = gDevMode[dev].load(std::memory_order_acquire);
-    if (mode >= 0) {
-      gTls = { dev, (mode == 2) ? 86 : ((mode == 1) ? 80 : 0), mode > 0 ? 1 : 0 };
-      return mode == 2;
-    }
-  } else {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return false;
+  if (gTls.dev == dev && gTls.ok >= 0) return gTls.ok == 1 && gTls.cc == 86;
+  initDevModes();
+  const int mode = gDevMode[dev].load(std::memory_order_acquire);
+  if (mode >= 0) {
+    gTls = { dev, (mode == 2) ? 86 : ((mode == 1) ? 80 : 0), mode > 0 ? 1 : 0 };
+    return mode == 2;
   }
   return false;
 }
@@ -956,7 +962,7 @@ void launchPoolQk(
       qkvg, q_mean_out, q_rad_out, k_mean_out, k_rad_out, B, N, heads, nqBlk, nkBlk);
 }
 
-void launchTopK(
+bool launchTopK(
     const float* Q_blk, const float* q_rad,
     const float* K_blk, const float* k_rad,
     const float* b_lse, const float* b_mean, const float* b_pmass,
@@ -967,17 +973,20 @@ void launchTopK(
   if (nkKeep == WIDE_NK_KEEP) {
     wide_topk_s32_k<WIDE_NK_KEEP><<<grid, 128, 0, stream>>>(
         Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pmass, BlkIdx, heads, nqBlk, nkBlk, scale);
+    return true;
   } else {
     if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
       if (nkKeep == WIDE_NK_LONG) {
         wide_topk_s32_k<WIDE_NK_LONG><<<grid, 128, 0, stream>>>(
             Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pmass, BlkIdx, heads, nqBlk, nkBlk, scale);
+        return true;
       }
     }
   }
+  return false;
 }
 
-void launchFlashHalf(
+bool launchFlashHalf(
     const half* qkvg, const half* bias, int biasStride,
     const int32_t* BlkIdx, half* out,
     int n, int heads, float scale,
@@ -989,18 +998,21 @@ void launchFlashHalf(
     launchFlashInst<half, WIDE_NK_KEEP>(
         qkvg, bias, biasStride, BlkIdx, out, n, heads, scale,
         rowsTotal, rowStride, posStride, outRowStride, outPosStride, pvOvf, stream);
+    return true;
   } else {
     if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
       if (nkKeep == WIDE_NK_LONG) {
         launchFlashInst<half, WIDE_NK_LONG>(
             qkvg, bias, biasStride, BlkIdx, out, n, heads, scale,
             rowsTotal, rowStride, posStride, outRowStride, outPosStride, pvOvf, stream);
+        return true;
       }
     }
   }
+  return false;
 }
 
-void launchFlashBf16(
+bool launchFlashBf16(
     const half* qkvg, const half* bias, int biasStride,
     const int32_t* BlkIdx, __nv_bfloat16* out,
     int n, int heads, float scale,
@@ -1012,15 +1024,18 @@ void launchFlashBf16(
     launchFlashInst<__nv_bfloat16, WIDE_NK_KEEP>(
         qkvg, bias, biasStride, BlkIdx, out, n, heads, scale,
         rowsTotal, rowStride, posStride, outRowStride, outPosStride, pvOvf, stream);
+    return true;
   } else {
     if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
       if (nkKeep == WIDE_NK_LONG) {
         launchFlashInst<__nv_bfloat16, WIDE_NK_LONG>(
             qkvg, bias, biasStride, BlkIdx, out, n, heads, scale,
             rowsTotal, rowStride, posStride, outRowStride, outPosStride, pvOvf, stream);
+        return true;
       }
     }
   }
+  return false;
 }
 
 }  // namespace sparsegrid80_s32
@@ -1031,9 +1046,9 @@ namespace sparsegrid80_s32 {
 bool ready(int, int, int, int) { return false; }
 bool useS32Flash() { return false; }
 void launchPoolQk(const half*, float*, float*, float*, float*, int, int, int, int, int, int, cudaStream_t) {}
-void launchTopK(const float*, const float*, const float*, const float*, const float*, const float*, const float*, int32_t*, int, int, int, int, int, float, cudaStream_t) {}
-void launchFlashHalf(const half*, const half*, int, const int32_t*, half*, int, int, float, size_t, size_t, size_t, size_t, size_t, int, int, unsigned*, cudaStream_t) {}
-void launchFlashBf16(const half*, const half*, int, const int32_t*, __nv_bfloat16*, int, int, float, size_t, size_t, size_t, size_t, size_t, int, int, unsigned*, cudaStream_t) {}
+bool launchTopK(const float*, const float*, const float*, const float*, const float*, const float*, const float*, int32_t*, int, int, int, int, int, float, cudaStream_t) { return false; }
+bool launchFlashHalf(const half*, const half*, int, const int32_t*, half*, int, int, float, size_t, size_t, size_t, size_t, size_t, int, int, unsigned*, cudaStream_t) { return false; }
+bool launchFlashBf16(const half*, const half*, int, const int32_t*, __nv_bfloat16*, int, int, float, size_t, size_t, size_t, size_t, size_t, int, int, unsigned*, cudaStream_t) { return false; }
 }  // namespace sparsegrid80_s32
 
 #endif

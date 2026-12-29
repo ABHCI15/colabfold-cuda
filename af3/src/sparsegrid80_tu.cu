@@ -3583,7 +3583,12 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
                            int n, int heads, size_t rows, float scale, bool trOut,
                            void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
   if (!bias || !metaBuf || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
+#if LF_SPARSE_GRID80_WIDE_S32
+  if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out | (uintptr_t)metaBuf) & 15) != 0) return false;
+  if (NK_KEEP_T != WIDE_NK_KEEP && NK_KEEP_T != WIDE_NK_LONG) return false;
+#else
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
+#endif
   const int nqBlk = (n + WIDE_QB - 1) / WIDE_QB;
   const int nkBlk = (n + BK - 1) / BK;
   if (stride < nkBlk * BK || nkBlk > MAX_NK_BLK || NK_KEEP_T >= nkBlk) return false;
@@ -3618,22 +3623,25 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
   wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
       bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
 #if LF_SPARSE_GRID80_WIDE_S32
-  sparsegrid80_s32::launchTopK(
-      Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, G, NK_KEEP_T, scale, stream);
+  if (!sparsegrid80_s32::launchTopK(
+          Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, G, NK_KEEP_T, scale, stream)) {
+    return false;
+  }
 #if LF_SPARSE_GRID80_WIDE_S32 == 1
   if (sparsegrid80_s32::useS32Flash()) {
+    bool okFlash = false;
     if constexpr (std::is_same_v<OT, half>) {
-      sparsegrid80_s32::launchFlashHalf(
+      okFlash = sparsegrid80_s32::launchFlashHalf(
           qkvg, bias, stride, BlkIdx, out, n, heads, scale,
           rows, rowStride, posStride, outRowStride, outPosStride,
           NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
     } else {
-      sparsegrid80_s32::launchFlashBf16(
+      okFlash = sparsegrid80_s32::launchFlashBf16(
           qkvg, bias, stride, BlkIdx, out, n, heads, scale,
           rows, rowStride, posStride, outRowStride, outPosStride,
           NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
     }
-    return true;
+    return okFlash;
   }
 #endif
 #else
@@ -4742,14 +4750,17 @@ bool wideReady() {
     cachedDev = dev; cachedState = 0;
     return false;
   }
+  auto attrArchOk = [](const cudaFuncAttributes& a) {
+    const int ver = (a.binaryVersion > 0) ? a.binaryVersion : a.ptxVersion;
+    return ver >= 80 && ver < 89;
+  };
   cudaFuncAttributes aA{};
   bool ok = cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
-            aA.ptxVersion >= 80 && aA.ptxVersion < 89 &&
+            attrArchOk(aA) &&
             sparsegrid80_s32::ready(cc, WIDE_NK_KEEP, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP);
 #if LF_SPARSE_GRID80_WIDE_S32 == 2
   cudaFuncAttributes aP{};
-  ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess &&
-       aP.ptxVersion >= 80 && aP.ptxVersion < 89;
+  ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess && attrArchOk(aP);
 #endif
   if (ok && (cc != 86 || LF_SPARSE_GRID80_WIDE_S32 != 1)) {
     ok = (size_t)maxSmemOptIn >= WIDE_SMEM_BYTES && (size_t)perSm >= 2 * WIDE_SMEM_BYTES;
@@ -4757,15 +4768,13 @@ bool wideReady() {
     ok = ok &&
         cudaFuncGetAttributes(&aH, sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
         cudaFuncGetAttributes(&aB, sparseFlash80K<__nv_bfloat16, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
-        aH.ptxVersion >= 80 && aH.ptxVersion < 89 &&
-        aB.ptxVersion >= 80 && aB.ptxVersion < 89;
+        attrArchOk(aH) && attrArchOk(aB);
     if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
       cudaFuncAttributes aHL{}, aBL{};
       ok = ok &&
           cudaFuncGetAttributes(&aHL, sparseFlash80K<half, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
           cudaFuncGetAttributes(&aBL, sparseFlash80K<__nv_bfloat16, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
-          aHL.ptxVersion >= 80 && aHL.ptxVersion < 89 &&
-          aBL.ptxVersion >= 80 && aBL.ptxVersion < 89;
+          attrArchOk(aHL) && attrArchOk(aBL);
     }
     if (ok) {
       ok = cudaFuncSetAttribute(sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
@@ -4973,7 +4982,7 @@ bool ready() {
   // A later Ampere device can load an SM80 cubin. Only select this tile
   // on the device family it was measured on. ready() runs before capture.
   int dev = -1, major = -1, minor = -1;
-  fixed80 = a.binaryVersion == 80 && a.ptxVersion >= 80 && a.numRegs > 4 &&
+  fixed80 = a.binaryVersion == 80 && a.ptxVersion == 80 &&
             cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
