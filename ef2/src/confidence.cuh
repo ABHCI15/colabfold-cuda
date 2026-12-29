@@ -9,6 +9,7 @@
 //   PAE = E[bin] over [0, 32] of z @ pae;  pTM / ipTM from the PAE logits (d0 from the live token count)
 #pragma once
 #include "trunk.cuh"
+#include "sampler.cuh"                 // (OutputFeatures)
 #include "../../af3/src/confidence_output.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "../../cpp/structure.h"       // (cifPath)
