@@ -52,6 +52,30 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0 && defined(LF_AF3_MAIN_TU)
+// The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
+// Allocate once before this trunk's first pass, never inside a captured graph.
+inline bool prepareSeer16(int n) {
+  auto& m = seer::metaDev16();
+  if (capturingNow() || m.qMean || n < 1 || n > seer::MAX_N16) return false;
+  const size_t elems = (size_t)n * ((n + 63) / 64) * 128u;
+  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t bytes = 2 * elems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES;
+  if (!roomFor(bytes)) return false;
+  half* q = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&q, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  auto* b = reinterpret_cast<float*>(q + 2 * elems);
+  m = {q, q + elems, b, reinterpret_cast<uint32_t*>(b + scores)};
+  return true;
+}
+inline void releaseSeer16() {
+  auto& m = seer::metaDev16();
+  if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
+}
+#endif
 #endif
 #if !defined(LF_FLASH90_TU)
 inline bool pvOverflowed() {
@@ -1932,8 +1956,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+                if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
+                    !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
+                    seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM)) {
+                  p.spBuf = seer::metaDev16().spBuf64;
+                  p.spPrebuilt = true;
+                }
+#if LF_FL16_4X2_BS
+                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+#endif
+#else
 #if LF_FL16_4X2_BS
                 if (!launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+#endif
 #endif
                   launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
               } else {

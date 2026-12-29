@@ -667,6 +667,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL_SP_SEER != 0
     fl90::SEER_READY = false;
+#if LF_FL16_SP_SEER != 0
+    seer::FL16_CHAIN_FLOOR_MASK = 0;
+#endif
 #endif
 #if LF_DIFF_BG80
     TCACHE.diffBg80Used = false; TCACHE.diffBg80MinRows = 0;
@@ -1468,16 +1471,45 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL_SP_SEER != 0
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
-    const bool seerJob = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
+    const bool seer8Job = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
 #if LF_FL_SP_QK
         !qkJob &&
 #endif
                          t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
-    if (seerJob) {
+    if (seer8Job) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
     }
+#if LF_FL16_SP_SEER != 0
+    seer::FL16_CHAIN_FLOOR_MASK = 0;
+    const bool seer16Job = seerOpenBind && fast && approxAllowed(2) && lfmath::allowApprox() &&
+        !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C == 128 &&
+        t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        fl90::kv16PackWillConsume(t.n, 4, 32) && M.has("batch.asymId") &&
+        M.len("batch.asymId") == (size_t)t.n && fl90::prepareSeer16(t.n);
+    if (seer16Job) {
+      // Modified residues can expand to several tokens with the polymer's asym ID.
+      // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
+      const int* asym = M.i("batch.asymId");
+      struct ChainTiles { uint64_t mask = 0; bool full = false; };
+      std::map<int, ChainTiles> chains;
+      for (int j0 = 0; j0 < t.n; j0 += 64) {
+        const int j1 = std::min(t.n, j0 + 64);
+        bool same = j1 == j0 + 64;
+        for (int j = j0; j < j1; ++j) {
+          chains[asym[j]].mask |= 1ull << (j0 / 64);
+          if (asym[j] != asym[j0]) same = false;
+        }
+        if (same) chains[asym[j0]].full = true;
+      }
+      for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
+    }
+    const bool seerJob = seer8Job || seer16Job;
+#else
+    const bool seerJob = seer8Job;
+#endif
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -1573,6 +1605,9 @@ static int foldMain(int argc, char** argv) {
     }
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+    seer::FL16_CHAIN_FLOOR_MASK = 0;
+#endif
 #if LF_FL_SP_QK
     fl90::SPARSE_QK_PASS = false;
 #endif
@@ -1580,6 +1615,9 @@ static int foldMain(int argc, char** argv) {
     TRI_PROD8.end();
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+    if (seer16Job) fl90::releaseSeer16();
+#endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }

@@ -1008,7 +1008,11 @@ template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool 
 __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
+#if LF_FL16_SP_SEER != 0
+  static_assert(!SEER || (((K8 && Q8) || (LF_FL16_SP_SEER && !K8 && !Q8)) && PACK_M == 2), "SEER requires packed rows");
+#else
   static_assert(!SEER || (K8 && Q8 && PACK_M == 2), "SEER requires packed 8-bit rows");
+#endif
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutGin90K R=3 requires PROD_E8");
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
   static_assert(!QKV_E8 || (GO_E8 && K8 && Q8 && LM == 3 && !HACC && K136), "toutGin90K QKV_E8 constraints");
@@ -1735,6 +1739,12 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                          :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+          if constexpr (SEER) {
+            seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, true);
+            barSync(1 + wg);
+          }
+#endif
           return;
         }
       }
@@ -2023,6 +2033,15 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      // All producer warps must finish reading K before the issuer can return.
+      if constexpr (SEER && !K8) {
+        if (blk == 1) {
+          seer::emitK16(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127, true);
+          barSync(1 + wg);
+        }
+      }
+#endif
       if (issuer) {
         if constexpr (PACKED) {
           if constexpr (!K8) {
@@ -2073,6 +2092,14 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      if constexpr (SEER && !K8) {
+        if (blk == 0) {
+          seer::emitQ16(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, PACKED && p.qPk, p.q16s != 0.f ? 1.f : 0.25503981f);
+          barSync(1 + wg);
+        }
+      }
+#endif
       if constexpr (K8 && Q8) {
         if (blk == 2 && p.v8t && !isEdge) {
         uint32_t vr[32];
@@ -2381,7 +2408,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const bool canDeferV = lm == 3 && pv8 >= 6;
   const bool wantRowV8t = pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && (fl90::pv8ApproxOn() || canDeferV) &&
                           fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+  const bool wantSeer16Whole = lm == 3 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && fl90::SPARSE_PASS &&
+      FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && approxAllowed(2) && !fp8Asked90() &&
+      L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
+  const bool useEdge = !(wantRowV8t && pv8 >= 6) && !wantSeer16Whole && ((L % 64) >= 1 && (L % 64) <= 16);
+#else
   const bool useEdge = !(wantRowV8t && pv8 >= 6) && ((L % 64) >= 1 && (L % 64) <= 16);
+#endif
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   static const int tgE8Env = 1;
@@ -2548,6 +2582,17 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.seerT = (L + 63) / 64;
     fl90::SEER_READY = true;
   }
+#if LF_FL16_SP_SEER != 0
+  else if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+           FUSE_GIN.heads == 4 && !useEdge && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
+           L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && tgHaccHost && !p.q16b) {
+    auto& sm = seer::metaDev16();
+    p.seerQ = sm.qMean;
+    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+    p.seerT = (L + 63) / 64;
+    fl90::SEER_READY = sm.qMean != nullptr;
+  }
+#endif
 #endif
 #endif
   { static const int pf = 1; p.pf = pf; }

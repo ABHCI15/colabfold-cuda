@@ -309,7 +309,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   using namespace tr90;
   using L = LayGG_<RW>;
   constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
+#if LF_FL16_SP_SEER != 0
+  static_assert(!SEER || (((K8 && Q8) || (LF_FL16_SP_SEER && !K8 && !Q8)) && PACKED && !EDGE), "SEER requires packed columns");
+#else
   static_assert(!SEER || (K8 && Q8 && PACKED && !EDGE), "SEER requires packed 8-bit columns");
+#endif
   constexpr bool BIASED = gridbias90::biased<PT>;
   static_assert(!QKV_E8 || !EDGE || (RW == 3 && !X_E8), "goutgGin90K QKV_E8 edge requires 3-WG FP16 X");
   constexpr bool SEP_X = QKV_E8 && (RW == 3);
@@ -1514,6 +1518,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               issueP(k + NST_BUF);
             }
           }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+          if constexpr (SEER) {
+            seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, true);
+            barSync(1 + cw);
+          }
+#endif
           return;
         }
       }
@@ -1810,6 +1820,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      // All producer warps must finish reading K before the issuer can return.
+      if constexpr (SEER && !K8) {
+        if (blk == 1) {
+          seer::emitK16(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127, true);
+          barSync(1 + cw);
+        }
+      }
+#endif
       if (issuer) {
         if constexpr (PACKED) {
           if constexpr (!K8) {
@@ -1872,6 +1891,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           issueP(k + NST_BUF);
         }
       }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      if constexpr (SEER && !K8) {
+        if (blk == 0) {
+          seer::emitQ16(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, PACKED && p.qPk, p.q16s != 0.f ? 1.f : 0.25503981f);
+          barSync(1 + cw);
+        }
+      }
+#endif
       if constexpr (K8 && Q8) {
         if (blk == 2 && p.v8t && !(EDGE && isEdge)) {
         uint32_t vr[32];
@@ -2469,6 +2496,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.seerT = (n + 63) / 64;
     fl90::SEER_READY = true;
   }
+#if LF_FL16_SP_SEER != 0
+  else if (!gg3wg && ggK136_2 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 &&
+           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && p.tt && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
+           n >= LF_FL16_SEER_MIN_N && n <= seer::MAX_N16 && !k8 && !q8 && ggFold && ggHacc && !biased && !go.gatherE8 && !p.q16b) {
+    auto& sm = seer::metaDev16();
+    p.seerQ = sm.qMean;
+    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+    p.seerT = (n + 63) / 64;
+    fl90::SEER_READY = sm.qMean != nullptr;
+  }
+#endif
 #endif
   const unsigned grid = (unsigned)std::min((p.tiles + (gg3wg ? 3 : LayGG::RW) - 1) / (gg3wg ? 3 : LayGG::RW), sms);
   if (go.gatherE8 && !(k8 && q8 && goE8 && ggFold && (ggHacc || ggE8F32) && qkvE8 && p.kvPack != nullptr) &&
