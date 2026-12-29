@@ -1,4 +1,7 @@
 #pragma once
+#ifndef LF_FL16_4X4_TH
+#define LF_FL16_4X4_TH 7.f
+#endif
 #include "vsmooth_wide.h"
 // Separate translation unit for Hopper 4-row x 4-query (4x4) PV_HACC triangle attention kernels.
 #include <cuda_fp16.h>
@@ -429,7 +432,7 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
     else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
   }
   if constexpr (APPROX) {
-    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
+    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : LF_FL16_4X4_TH;
     constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
     constexpr uint32_t ADD_TH = (P_SH == 9) ? 0x00300030u : (P_SH == 8) ? 0x00600060u : (P_SH == 6) ? 0x01800180u : 0x06000600u;
     if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
@@ -967,7 +970,7 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
     else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
   }
   if constexpr (APPROX) {
-    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
+    constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : LF_FL16_4X4_TH;
     constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
     constexpr uint32_t ADD_TH = (P_SH == 9) ? 0x00300030u : (P_SH == 8) ? 0x00600060u : (P_SH == 6) ? 0x01800180u : 0x06000600u;
     if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {

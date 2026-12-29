@@ -87,8 +87,12 @@ static inline bool pv8ApproxOn() {
 #ifndef LF_FL_LONG_VSCALE
 #define LF_FL_LONG_VSCALE 1
 #endif
+// V is written as 2^-LF_PV_VSCALE_K (WARP: V / 256 with 9.5 of headroom, LF_FL16_4X4_TH, before the running sums are rescaled)
+#ifndef LF_PV_VSCALE_K
+#define LF_PV_VSCALE_K 5
+#endif
 static inline int pvHaccVScaleK(int n = 0) {
-  static const int kEnv = 5;
+  static const int kEnv = LF_PV_VSCALE_K;
   int k = kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
   if (LF_FL_LONG_VSCALE && k > 0 && n > 2048 && n <= 4096 && pv8ApproxOn()) {
     k = k < 6 ? 6 : k;

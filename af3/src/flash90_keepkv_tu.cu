@@ -1553,6 +1553,18 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
 // (CL2 2-CTA multicast bias, 11/11/11 lockstep 1/3-split across 132 SMs, NST=5 KV ring + 4D TMA, static 96 regs, 0 spills).
 // Folds the <=16-query singleton tail tile (q6) into idle producer warps 1 & 2 using exact mma.sync.m16n8k16.f16 QK +
 // EF24 192s + warpPV16_H FP16 PV. Off: --define=LF_FL_Q6FOLD=0 / LF_Q6FOLD_NST5=0 / LF_Q6FOLD_TMA4=0
+// LF_Q6FOLD_CEIL 1: whole-number peaks, as in WARP C334 and in our kernels for longer rows: cheaper rescales of the running half
+// sums, and LF_Q6FOLD_TH of headroom instead of 7, so fewer (WARP has 9.5 with V / 256; every sum is still checked for overflow).
+// LF_Q6FOLD_QT: the key tile after which the next queries are asked for
+#ifndef LF_Q6FOLD_CEIL
+#define LF_Q6FOLD_CEIL 1
+#endif
+#ifndef LF_Q6FOLD_TH
+#define LF_Q6FOLD_TH 8.f
+#endif
+#ifndef LF_Q6FOLD_QT
+#define LF_Q6FOLD_QT 3
+#endif
 #ifndef LF_Q6FOLD_NST5
 #define LF_Q6FOLD_NST5 1
 #endif
@@ -1794,7 +1806,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             if (!biasRestSent) { issueBiasRest(); biasRestSent = true; }
 #endif
             if (need6) q6SlotPend |= (1u << s);
-            if (t == 2) issueQ(k + 1);
+            if (t == LF_Q6FOLD_QT) issueQ(k + 1);
             ++pS; if (pS == NST) { pS = 0; pPh ^= 1u; wrapped = true; }
           }
           if (need6) ++u6;
@@ -1861,6 +1873,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       if (lane == 0) barArrive(q6Empty);
 
       uint32_t o6[8] = {}, l6[2] = {};
+      constexpr bool CEIL = LF_Q6FOLD_CEIL && APPROX;
       __half2 peaks = __float2half2_rn(-65504.f), threshold = __float2half2_rn(-65504.f);
       uint32_t bFold = 0u, ovfBad = 0u;
       const uint32_t onesW6 = *reinterpret_cast<const uint32_t*>(smem + L::O_ONES);
@@ -1924,6 +1937,33 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+            if constexpr (CEIL) {
+              const __half2 kOff = __float2half2_rn(LF_Q6FOLD_TH), kLow = __float2half2_rn(-1025.f);
+              __half2 cOld = kLow;
+              if (t > 0) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+              const float2 nf = __half22float2(both);
+              if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+              if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+              const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+              if (t > 0) {
+                uint32_t sc;      // 2^(old - new) in halves
+                asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                    : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+                asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+                const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+                const __half2 c0h = __low2half2(sch), c1h = __high2half2(sch);
+#pragma unroll
+                for (int et = 0; et < 4; ++et) {
+                  o6[2 * et]     = asU32(__hmul2(asH2(o6[2 * et]), c0h));
+                  o6[2 * et + 1] = asU32(__hmul2(asH2(o6[2 * et + 1]), c1h));
+                }
+                l6[0] = asU32(__hmul2(asH2(l6[0]), c0h));
+                l6[1] = asU32(__hmul2(asH2(l6[1]), c1h));
+              }
+              threshold = __hadd2(cNew, kOff);
+              bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+              peaks = cNew;
+            } else {
             if (t > 0) both = __hmax2_nan(both, peaks);
             const float2 nf = __half22float2(both);
             const bool emptyX = (nf.x == -INFINITY), emptyY = (nf.y == -INFINITY);
@@ -1953,6 +1993,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
                                        emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 7.0f));
             peaks = both;
             bFold = newB;
+            }
           }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
 #pragma unroll
@@ -2115,6 +2156,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     if (lane == 0) barArrive(qEmpty);
 
     uint32_t oh[8] = {}, lh[2] = {};
+    constexpr bool CEIL = LF_Q6FOLD_CEIL && APPROX;
     __half2 peaks = __float2half2_rn(-65504.f), threshold = __float2half2_rn(-65504.f);
     uint32_t bFold = 0u, ovfBad = 0u;
     auto fenceAcc = [&]() {
@@ -2183,6 +2225,26 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+          if constexpr (CEIL) {
+            const __half2 kOff = __float2half2_rn(LF_Q6FOLD_TH), kLow = __float2half2_rn(-1025.f);
+            __half2 cOld = kLow;
+            if (FIRST_MODE == 0 || (FIRST_MODE == -1 && t > 0)) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+            const float2 nf = __half22float2(both);
+            if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+            if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+            const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+            if (FIRST_MODE == 0 || (FIRST_MODE == -1 && t > 0)) {
+              uint32_t sc;      // 2^(old - new) in halves
+              asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                  : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+              asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+              const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+              scaleAccH(__low2half2(sch), __high2half2(sch));
+            }
+            threshold = __hadd2(cNew, kOff);
+            bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+            peaks = cNew;
+          } else {
           if constexpr (FIRST_MODE != 1) {
             if (FIRST_MODE == 0 || t > 0) both = __hmax2_nan(both, peaks);
           }
@@ -2209,6 +2271,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
                                      emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 7.0f));
           peaks = both;
           bFold = newB;
+          }
         }
       } else {
         if (FIRST_MODE == 1 || (FIRST_MODE == -1 && t == 0) || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
