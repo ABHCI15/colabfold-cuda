@@ -572,6 +572,13 @@ inline bool finiteXYZ(const std::vector<double>& xyz, int atom) {
 inline double dist(const std::vector<double>& x, size_t a, size_t b) {
   double d2 = 0; for (int p = 0; p < 3; ++p) { double e = x[a * 3 + p] - x[b * 3 + p]; d2 += e * e; } return std::sqrt(EPS + d2);
 }
+// Match dist()'s rolled 3-term sum so -O2 -mfma and -O3 -march=native agree bit-for-bit with dist().
+inline double distSq3(double e0, double e1, double e2) {
+  const double e[3] = {e0, e1, e2};
+  double d2 = 0;
+  for (int p = 0; p < 3; ++p) d2 += e[p] * e[p];
+  return d2;
+}
 
 // Algorithm 28: the rotation R and translation t that map `a` onto `b` (weights w), by Horn's quaternion method
 inline void weightedAlign(const std::vector<double>& a, const std::vector<double>& b, const std::vector<double>& w,
@@ -828,11 +835,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
                       if (ca.b == (uint32_t)a) continue;
                       if (W.rf3Lddt && tl == ca.tok) continue;
                       const double cut = (W.rf3Lddt ? L.nucleotide(std::min(tl, ca.tok)) : nucA) ? 30.0 : 15.0;
-                      const double e0 = ax - ca.x, e1 = ay - ca.y, e2 = az - ca.z;
-                      double d2 = 0;
-                      d2 += e0 * e0;
-                      d2 += e1 * e1;
-                      d2 += e2 * e2;
+                      const double d2 = distSq3(ax - ca.x, ay - ca.y, az - ca.z);
                       const double g2 = EPS + d2;
                       if (!(g2 < cut * cut)) continue;
                       const double dg = std::sqrt(g2);
@@ -989,11 +992,7 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
                 for (int p = bk.start; p < end; ++p) {
                   const CellPt& cp = cellAtoms[(size_t)p];
                   if (cp.idx == l) continue;
-                  const double e0 = lx - cp.x, e1 = ly - cp.y, e2 = lz - cp.z;
-                  double d2 = 0;
-                  d2 += e0 * e0;
-                  d2 += e1 * e1;
-                  d2 += e2 * e2;
+                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
                   const double g2 = EPS + d2;
                   if (!(g2 < cutSq)) continue;
                   const double dg = std::sqrt(g2);
@@ -1170,7 +1169,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
       const size_t rowBase = (size_t)i * (size_t)L.n;
       for (size_t q = 0; q < nOk; ++q) {
         const double e0 = xi0 - rxt0[q], e1 = xi1 - rxt1[q], e2 = xi2 - rxt2[q];
-        double d2 = 0; d2 += e0 * e0; d2 += e1 * e1; d2 += e2 * e2;
+        const double d2 = e0 * e0 + e1 * e1 + e2 * e2;
         const int bin = nearestBin(std::sqrt(d2), 2, 22, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
@@ -1310,11 +1309,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
                 for (int p = bk.start; p < end; ++p) {
                   const CellPt& cp = cellRefs[(size_t)p];
                   if (cp.idx == l) continue;
-                  const double e0 = lx - cp.x, e1 = ly - cp.y, e2 = lz - cp.z;
-                  double d2 = 0;
-                  d2 += e0 * e0;
-                  d2 += e1 * e1;
-                  d2 += e2 * e2;
+                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
                   const double g2 = EPS + d2;
                   if (!(g2 < cutSq)) continue;
                   const double dg = std::sqrt(g2);
@@ -1395,8 +1390,8 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
       for (size_t q = 0; q < nOk; ++q) {
         const double px0 = xi0 - rx0[q], px1 = xi1 - rx1[q], px2 = xi2 - rx2[q];
         const double tx0 = ti0 - rxt0[q], tx1 = ti1 - rxt1[q], tx2 = ti2 - rxt2[q];
-        double pd2 = 0; pd2 += px0 * px0; pd2 += px1 * px1; pd2 += px2 * px2;
-        double td2 = 0; td2 += tx0 * tx0; td2 += tx1 * tx1; td2 += tx2 * tx2;
+        const double pd2 = distSq3(px0, px1, px2);
+        const double td2 = distSq3(tx0, tx1, tx2);
         const double dp = std::sqrt(EPS + pd2);
         const double dg = std::sqrt(EPS + td2);
         const int bin = nearestBin(std::fabs(dp - dg), 0, 32, K);
