@@ -333,13 +333,13 @@ inline MetaLayout layoutWideAdapt(int n, size_t rows, int heads) {
   const size_t nkBlk = (size_t)(n + BK - 1) / BK;
   MetaLayout m{};
   size_t cur = 0;
-  // Adaptive-K layout: FP16 [mean[32], std[32]] (128 B/blk, identical footprint to 32 floats),
-  // exact per-query-normalized bias log-mass (b_qavg, b_qmax), per-tile BlkCnt (in offBpm),
-  // and up to WIDE_ADAPT_MAX_NK=32 real block indices (0 in BlkCnt signals full dense K=N).
+  // Each Q/K block holds 32 half means, 32 half standard deviations and one
+  // nonfinite flag at the corresponding radius offset. Counts of zero request
+  // all real keys. Other counts index up to WIDE_ADAPT_MAX_NK real blocks.
   m.offQblk  = cur; cur = align16(cur + G * H * nqBlk * (2 * D_HEAD) * sizeof(half));
-  m.offQrad  = cur; cur = align16(cur + G * H * nqBlk * sizeof(float));
+  m.offQrad  = cur; cur = align16(cur + G * H * nqBlk * sizeof(uint8_t));
   m.offKblk  = cur; cur = align16(cur + G * H * nkBlk * (2 * D_HEAD) * sizeof(half));
-  m.offKrad  = cur; cur = align16(cur + G * H * nkBlk * sizeof(float));
+  m.offKrad  = cur; cur = align16(cur + G * H * nkBlk * sizeof(uint8_t));
   m.offBlse  = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
   m.offBmean = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
   m.offBpm   = cur; cur = align16(cur + G * H * nqBlk * sizeof(uint8_t));

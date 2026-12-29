@@ -3634,19 +3634,19 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
 
 #if LF_SPARSE_GRID80_ADAPTIVE
 // ---------------------------------------------------------------------------
-// Adaptive-K Wide Kernel 1: All-Row Single-Pass Anisotropic [mean, std] + Max-Dev Pooler
-//   - Pools ALL WIDE_RB=8 rows (zero skipped odd rows / single-token ligands / short chains).
-//   - Uses shifted moments + Chan's exact parallel variance across 4 warps (zero cancellation).
-//   - Packs K_env transposed [G*H, 8, NK_BLK, 8] half (4 mean + 4 std = 16 B uint4 per 4-ch slice).
-//   - Propagates any non-finite Q, K, or V into q_rad/k_rad = NaN -> forces exact dense fallback.
+// Pool all rows using shifted moments and merge the four warps' variances.
+// K_env is [G*H, 8, NK_BLK, 8] in groups of four means and four standard deviations.
+// Ranking used each radius only to check finiteness. Half samples bound the
+// squared deviation sum over 32 channels by about 5.5e11, well inside float range.
+// Keep the individual Q/K/V and moment checks and carry just their failure bits.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 4)
 wide_adapt_pool_qk_k(
     const half* __restrict__ qkvg,     // [B, N, 4 * heads, 32]
     half* __restrict__ q_env_out,      // [G*H, NQ_BLK, 64] ([mean[32], std[32]])
-    float* __restrict__ q_rad_out,     // [G*H, NQ_BLK] (max-dev L2 radius, NaN if non-finite)
+    uint8_t* __restrict__ q_bad_out,     // [G*H, NQ_BLK]
     half* __restrict__ k_env_out,      // [G*H, 8, NK_BLK, 8] (transposed 4 mean + 4 std)
-    float* __restrict__ k_rad_out,     // [G*H, NK_BLK] (max-dev L2 radius, NaN if non-finite)
+    uint8_t* __restrict__ k_bad_out,     // [G*H, NK_BLK]
     int B, int N, int heads, int NQ_BLK, int NK_BLK) {
 #if SPARSEGRID80_WIDE_DEV
   const int warp = threadIdx.x >> 5;
@@ -3671,13 +3671,11 @@ wide_adapt_pool_qk_k(
 
   __shared__ float sQmu[4][32];
   __shared__ float sQm2[4][32];
-  __shared__ float sQlo[4][32];
-  __shared__ float sQhi[4][32];
   __shared__ int sQcnt[4];
   __shared__ int sQbad[4];
 
-  float q0 = 0.0f, qS1 = 0.0f, qS2 = 0.0f, qLo = 0.0f, qHi = 0.0f;
-  float k0v = 0.0f, kS1 = 0.0f, kS2 = 0.0f, kLo = 0.0f, kHi = 0.0f;
+  float q0 = 0.0f, qS1 = 0.0f, qS2 = 0.0f;
+  float k0v = 0.0f, kS1 = 0.0f, kS2 = 0.0f;
   bool qBad = false, kBad = false;
   bool first = true;
 
@@ -3691,20 +3689,16 @@ wide_adapt_pool_qk_k(
         if (!isfinite(qv)) qBad = true;
         if (!isfinite(kv) || (vu & 0x7C00u) == 0x7C00u) kBad = true;
         if (first) {
-          q0 = qv; qLo = qv; qHi = qv;
-          k0v = kv; kLo = kv; kHi = kv;
+          q0 = qv;
+          k0v = kv;
           first = false;
         } else {
           const float dq = qv - q0;
           qS1 += dq;
           qS2 = fmaf(dq, dq, qS2);
-          qLo = fminf(qLo, qv);
-          qHi = fmaxf(qHi, qv);
           const float dk = kv - k0v;
           kS1 += dk;
           kS2 = fmaf(dk, dk, kS2);
-          kLo = fminf(kLo, kv);
-          kHi = fmaxf(kHi, kv);
         }
       }
     }
@@ -3714,18 +3708,13 @@ wide_adapt_pool_qk_k(
     const float kMu = k0v + kOff;
     const float kVar = fmaxf(0.0f, kS2 * inv - kOff * kOff);
     const float kStd = sqrtf(kVar);
-    const float kDev = fmaxf(kHi - kMu, kMu - kLo);
-    float kDev2 = kDev * kDev;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) kDev2 += __shfl_xor_sync(0xffffffffu, kDev2, mask);
-    const float kRad = sqrtf(fmaxf(kDev2, 0.0f));
-    const bool anyKBad = __any_sync(0xffffffffu, kBad || !isfinite(kMu) || !isfinite(kStd) || !isfinite(kRad));
+    const bool anyKBad = __any_sync(0xffffffffu, kBad || !isfinite(kMu) || !isfinite(kStd));
 
     half* kDst = k_env_out + (((size_t)gh * 8 + (d >> 2)) * NK_BLK + kb) * 8;
     kDst[d & 3] = __float2half_rn(kMu);
     kDst[4 + (d & 3)] = __float2half_rn(kStd);
     if (d == 0) {
-      k_rad_out[(size_t)gh * NK_BLK + kb] = anyKBad ? __int_as_float(0x7fc00000) : kRad;
+      k_bad_out[(size_t)gh * NK_BLK + kb] = (uint8_t)anyKBad;
     }
 
     const float qOff = qS1 * inv;
@@ -3733,13 +3722,9 @@ wide_adapt_pool_qk_k(
     const float qM2 = fmaxf(0.0f, qS2 - qS1 * qOff);
     sQmu[warp][d] = qMu;
     sQm2[warp][d] = qM2;
-    sQlo[warp][d] = qLo;
-    sQhi[warp][d] = qHi;
   } else {
     sQmu[warp][d] = 0.0f;
     sQm2[warp][d] = 0.0f;
-    sQlo[warp][d] = 0.0f;
-    sQhi[warp][d] = 0.0f;
   }
 
   const bool anyQBadW = __any_sync(0xffffffffu, qBad);
@@ -3751,21 +3736,13 @@ wide_adapt_pool_qk_k(
 
   if (warp == 0) {
     const int totCnt = sQcnt[0] + sQcnt[1] + sQcnt[2] + sQcnt[3];
-    float qMu = 0.0f, qStd = 0.0f, qDev = 0.0f;
+    float qMu = 0.0f, qStd = 0.0f;
     if (totCnt > 0) {
       float wSum = 0.0f;
-      float lo = 0.0f, hi = 0.0f;
-      bool have = false;
 #pragma unroll
       for (int w = 0; w < 4; ++w) {
         if (sQcnt[w] > 0) {
           wSum += (float)sQcnt[w] * sQmu[w][d];
-          if (!have) {
-            lo = sQlo[w][d]; hi = sQhi[w][d]; have = true;
-          } else {
-            lo = fminf(lo, sQlo[w][d]);
-            hi = fmaxf(hi, sQhi[w][d]);
-          }
         }
       }
       qMu = wSum / (float)totCnt;
@@ -3778,23 +3755,18 @@ wide_adapt_pool_qk_k(
         }
       }
       qStd = sqrtf(fmaxf(0.0f, m2 / (float)totCnt));
-      qDev = fmaxf(hi - qMu, qMu - lo);
     }
-    float qDev2 = qDev * qDev;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) qDev2 += __shfl_xor_sync(0xffffffffu, qDev2, mask);
-    const float qRad = sqrtf(fmaxf(qDev2, 0.0f));
-    const bool anyQBad = ((sQbad[0] | sQbad[1] | sQbad[2] | sQbad[3]) != 0) ||
-                         __any_sync(0xffffffffu, !isfinite(qMu) || !isfinite(qStd) || !isfinite(qRad));
+    const bool badMoment = __any_sync(0xffffffffu, !isfinite(qMu) || !isfinite(qStd));
+    const bool anyQBad = badMoment || (sQbad[0] | sQbad[1] | sQbad[2] | sQbad[3]);
     half* qDst = q_env_out + ((size_t)gh * NQ_BLK + qb) * 64;
     qDst[d] = __float2half_rn(qMu);
     qDst[32 + d] = __float2half_rn(qStd);
     if (d == 0) {
-      q_rad_out[(size_t)gh * NQ_BLK + qb] = anyQBad ? __int_as_float(0x7fc00000) : qRad;
+      q_bad_out[(size_t)gh * NQ_BLK + qb] = (uint8_t)anyQBad;
     }
   }
 #else
-  (void)qkvg; (void)q_env_out; (void)q_rad_out; (void)k_env_out; (void)k_rad_out;
+  (void)qkvg; (void)q_env_out; (void)q_bad_out; (void)k_env_out; (void)k_bad_out;
   (void)B; (void)N; (void)heads; (void)NQ_BLK; (void)NK_BLK;
 #endif
 }
@@ -3989,9 +3961,9 @@ inline void armAdaptHist() {
 __global__ void __launch_bounds__(128, 4)
 wide_adapt_topk_k(
     const half* __restrict__ Q_env,      // [G*H, NQ_BLK, 64]
-    const float* __restrict__ q_rad,     // [G*H, NQ_BLK]
+    const uint8_t* __restrict__ q_bad,     // [G*H, NQ_BLK]
     const half* __restrict__ K_env,      // [G*H, 8, NK_BLK, 8]
-    const float* __restrict__ k_rad,     // [G*H, NK_BLK]
+    const uint8_t* __restrict__ k_bad,     // [G*H, NK_BLK]
     const float* __restrict__ b_qavg,    // [H, NQ_BLK, NK_BLK]
     const float* __restrict__ b_qmax,    // [H, NQ_BLK, NK_BLK]
     int32_t* __restrict__ BlkIdx,        // [G*H, NQ_BLK, 32]
@@ -4032,7 +4004,6 @@ wide_adapt_topk_k(
   __shared__ int s_chosen;
 
   const half* q_ptr = Q_env + ghq * 64;
-  const float qr = q_rad[ghq];
   const size_t b_off = ((size_t)h * NQ_BLK + qb) * NK_BLK;
   if (tid < 32) {
     const float qm = __half2float(q_ptr[tid]);
@@ -4041,7 +4012,7 @@ wide_adapt_topk_k(
     s_qs[tid] = qs;
     const bool qBad = __any_sync(0xffffffffu, !isfinite(qm) || !isfinite(qs));
     if (tid == 0) {
-      s_force_dense = (qBad || !isfinite(qr) || !isfinite(b_qavg[b_off])) ? 1 : 0;
+      s_force_dense = (qBad || q_bad[ghq] || !isfinite(b_qavg[b_off])) ? 1 : 0;
     }
   }
   __syncthreads();
@@ -4058,7 +4029,7 @@ wide_adapt_topk_k(
   __syncthreads();
 
   const uint4* k_base4 = reinterpret_cast<const uint4*>(K_env + (size_t)gh * NK_BLK * 64);
-  const float* kr_base = k_rad + (size_t)gh * NK_BLK;
+  const uint8_t* k_bad_base = k_bad + (size_t)gh * NK_BLK;
 
   float locMaxC = -1e30f;
   int locBad = 0;
@@ -4085,7 +4056,6 @@ wide_adapt_topk_k(
       var_qk += a0 * a0 + b0 * b0 + c0 * c0 + a1 * a1 + b1 * b1 + c1 * c1 +
                 a2 * a2 + b2 * b2 + c2 * c2 + a3 * a3 + b3 * b3 + c3 * c3;
     }
-    const float kr = kr_base[kb];
     const float sig = sqrtf(fmaxf(var_qk, 0.0f)) * scale;
     const float ba = b_qavg[b_off + kb];
     const float bp = b_qmax[b_off + kb];
@@ -4093,7 +4063,7 @@ wide_adapt_topk_k(
     const float lc = dot_c * scale + ba;
     // Anisotropic + buried-query-aware ranking score (does NOT inflate Z_cov!):
     const float lr = dot_c * scale + 0.65f * sig + fmaxf(ba, bp - 1.5f);
-    if (!isfinite(lc) || !isfinite(lr) || !isfinite(kr) || !isfinite(bp)) {
+    if (!isfinite(lc) || !isfinite(lr) || k_bad_base[kb] || !isfinite(bp)) {
       locBad = 1;
     } else {
       s_Lcov[kb] = lc;
@@ -4288,7 +4258,7 @@ wide_adapt_topk_k(
   if (w2 & bit) out_idx[b2 + __popc(w2 & (bit - 1u))] = tid + 256;
   if (w3 & bit) out_idx[b3 + __popc(w3 & (bit - 1u))] = tid + 384;
 #else
-  (void)Q_env; (void)q_rad; (void)K_env; (void)k_rad; (void)b_qavg; (void)b_qmax;
+  (void)Q_env; (void)q_bad; (void)K_env; (void)k_bad; (void)b_qavg; (void)b_qmax;
   (void)BlkIdx; (void)BlkCnt; (void)heads; (void)NQ_BLK; (void)NK_BLK; (void)scale;
 #endif
 }
@@ -4632,20 +4602,20 @@ inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, 
   const MetaLayout m = layoutWideAdapt(n, rows, heads);
   char* base = static_cast<char*>(metaBuf);
   half* Q_env = reinterpret_cast<half*>(base + m.offQblk);
-  float* q_rad = reinterpret_cast<float*>(base + m.offQrad);
+  uint8_t* q_bad = reinterpret_cast<uint8_t*>(base + m.offQrad);
   half* K_env = reinterpret_cast<half*>(base + m.offKblk);
-  float* k_rad = reinterpret_cast<float*>(base + m.offKrad);
+  uint8_t* k_bad = reinterpret_cast<uint8_t*>(base + m.offKrad);
   float* b_qavg = reinterpret_cast<float*>(base + m.offBlse);
   float* b_qmax = reinterpret_cast<float*>(base + m.offBmean);
   uint8_t* BlkCnt = reinterpret_cast<uint8_t*>(base + m.offBpm);
   int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
 
   wide_adapt_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
-      qkvg, Q_env, q_rad, K_env, k_rad, B, n, heads, nqBlk, nkBlk);
+      qkvg, Q_env, q_bad, K_env, k_bad, B, n, heads, nqBlk, nkBlk);
   wide_adapt_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
       bias, b_qavg, b_qmax, n, stride, nqBlk, nkBlk);
   wide_adapt_topk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
-      Q_env, q_rad, K_env, k_rad, b_qavg, b_qmax, BlkIdx, BlkCnt, heads, nqBlk, nkBlk, scale);
+      Q_env, q_bad, K_env, k_bad, b_qavg, b_qmax, BlkIdx, BlkCnt, heads, nqBlk, nkBlk, scale);
 #if LF_SPARSE_GRID80_ADAPT_HIST
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
