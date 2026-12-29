@@ -235,11 +235,11 @@ it folds a fixed set of cases, scores them against the deposited crystal structu
 to a recorded baseline.
 
 ```
-python3 af3/gate.py       # ten of the eleven AF3-lineage models (not Chai-1), ligands, nucleic acids, templates, a complex
+python3 af3/gate.py       # fifteen of cf-af3's sixteen models (not Nucleo), ligands, nucleic acids, templates, a complex
 python3 af2/gate.py
 python3 ef2/gate.py
 python3 bioemu2/gate.py
-python3 rfd4p/gate.py     # forty RFD4-Proteina jobs from the published int8 bundle, and its refusals
+python3 rfd4p/gate.py     # forty-one RFD4-Proteina jobs from the published int8 bundle, and its refusals
 bash grad/run_gates.sh    # the training graph (hours; needs the reference environments, grad/README.md)
 ```
 
