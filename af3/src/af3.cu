@@ -1473,6 +1473,9 @@ static int foldMain(int argc, char** argv) {
     auto trunkRoom = [&] {     // (after trunkMsa where there is a trunk: the room is what its MSA leaves)
       LEVERS.clear(); MEM_PHASE = "trunk";
       TRANS_HEADS = {};      // (a served job that threw inside a block leaves it armed with its own buffers)
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+      mx8w12::FUSE_GOUT256 = {};
+#endif
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
@@ -2908,6 +2911,9 @@ static int foldMain(int argc, char** argv) {
         pairfuse80::FUSE_TRANS = {};
 #if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12) && defined(LF_AF3_MAIN_TU)
         gout_trans8h_ada::FUSE = {};
+#endif
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+        mx8w12::FUSE_GOUT256 = {};
 #endif
 #if LF_GT3_TIN8
         gout90::FUSE_TIN8 = {};
