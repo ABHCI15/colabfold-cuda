@@ -250,8 +250,11 @@ static inline bool qPackedOn(int n) {
   }
   return true;
 }
+#ifndef LF_FL16_QPACKED_576
+#define LF_FL16_QPACKED_576 1
+#endif
 static inline bool q16PackedOn(int n) {
-  static const int lo = 1345;
+  const int lo = (LF_FL16_QPACKED_576 && pv8ApproxOn()) ? 576 : 1345;
   return lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0;
 }
 inline int qHintMode() { static const int v = 1; return v; }
