@@ -618,7 +618,7 @@ __device__ __forceinline__ uint32_t word(const uint16_t* s, int i) { return *rei
 __device__ __forceinline__ void ldT(uint32_t& b0, uint32_t& b1, const uint16_t* s, int k, int n, int ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(s + (k + (threadIdx.x & 15)) * ld + n);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(a));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(a) : "memory");
 #else
   b0 = b1 = 0;
   __trap();
@@ -629,7 +629,7 @@ __device__ __forceinline__ void ldT4(uint32_t* r, const uint16_t* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   r[0] = r[1] = r[2] = r[3] = 0;
   __trap();
@@ -638,7 +638,7 @@ __device__ __forceinline__ void ldT4(uint32_t* r, const uint16_t* p) {
 __device__ __forceinline__ void cp16(void* d, const void* s, bool on) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(d);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s), "r"(on ? 16 : 0));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(a), "l"(s), "r"(on ? 16 : 0) : "memory");
 #else
   __trap();
 #endif
@@ -646,21 +646,21 @@ __device__ __forceinline__ void cp16(void* d, const void* s, bool on) {
 __device__ __forceinline__ void cp4(void* d, const void* s, bool on) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(d);
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(s), "r"(on ? 4 : 0));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(a), "l"(s), "r"(on ? 4 : 0) : "memory");
 #else
   __trap();
 #endif
 }
 __device__ __forceinline__ void cpCommit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;");
+  asm volatile("cp.async.commit_group;" ::: "memory");
 #else
   __trap();
 #endif
 }
 __device__ __forceinline__ void cpWait1() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group 1;");
+  asm volatile("cp.async.wait_group 1;" ::: "memory");
 #else
   __trap();
 #endif
@@ -1434,7 +1434,7 @@ inline void forwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, c
 __device__ __forceinline__ void ldsm2(uint32_t* r, const uint16_t* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a) : "memory");
 #else
   r[0] = r[1] = 0;
   __trap();
@@ -1443,7 +1443,7 @@ __device__ __forceinline__ void ldsm2(uint32_t* r, const uint16_t* p) {
 __device__ __forceinline__ void ldsm4(uint32_t* r, const uint16_t* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   r[0] = r[1] = r[2] = r[3] = 0;
   __trap();

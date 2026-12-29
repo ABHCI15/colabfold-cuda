@@ -44,7 +44,7 @@ __device__ __forceinline__ uint64_t sdesc(const void* p, uint32_t lbo, uint32_t 
 __device__ __forceinline__ void mma(uint32_t c, uint64_t a, uint64_t b, uint32_t id, bool acc) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t}\n"
-               :: "r"(c), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(c), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 __device__ __forceinline__ void commit(uint64_t* m) {
@@ -92,7 +92,7 @@ __device__ __forceinline__ void ld32nw(uint32_t addr, uint32_t* r) {
                  "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]),
                  "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]), "=r"(r[22]), "=r"(r[23]),
                  "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]), "=r"(r[29]), "=r"(r[30]), "=r"(r[31])
-               : "r"(addr));
+               : "r"(addr) : "memory");
 #endif
 }
 __device__ __forceinline__ void ldWait() {
@@ -230,8 +230,8 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
   }
   cpCommit();
   if (warp == MW) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(tc5::sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(tc5::sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int s = 0; s < TS; ++s) { tc5::barInitN(kvFull + s, 32); tc5::barInitN(kvFree + s, 1); }
@@ -405,7 +405,7 @@ __global__ void __launch_bounds__(32 * tcWarps<NG>(), 1) gridFwdTc(Sdpa a, BiasT
   __syncthreads();
   if (warp == MW) {
     tc5::fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -447,13 +447,13 @@ __device__ __forceinline__ void ld16nw(uint32_t addr, uint32_t* r) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
-                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]) : "r"(addr));
+                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]) : "r"(addr) : "memory");
 #endif
 }
 __device__ __forceinline__ void mmaTs(uint32_t d, uint32_t a, uint64_t b, uint32_t id, bool acc) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n\t}\n"
-               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 __device__ __forceinline__ void barExpect(uint64_t* m, uint32_t bytes) {
@@ -593,8 +593,8 @@ gridFwdTcTma(Sdpa a,
   const bool qHM = (flags & 4) != 0, kHM = (flags & 8) != 0, vHM = (flags & 16) != 0;
 
   if (warp == MW) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(tc5::sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(tc5::sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int s = 0; s < TS_; ++s) { tc5::barInitN(kvFull + s, 1); tc5::barInitN(kvFree + s, R); }
@@ -894,7 +894,7 @@ gridFwdTcTma(Sdpa a,
   __syncthreads();
   if (warp == MW) {
     tc5::fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -1025,8 +1025,8 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
   const uint32_t base = sa(smB);
   const size_t bh = (size_t)b * a.H + h;
   if (warp == 1) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     barInitN(kvFull, 1);
@@ -1242,7 +1242,7 @@ __global__ void __launch_bounds__(32 * tcb::WARPS, 1) bwdTc(const __grid_constan
   fenceBefore();
   __syncthreads();
   fenceAfter();
-  if (warp == 1) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+  if (warp == 1) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   // dqo: the last of a (b, h)'s key blocks narrows its dQ into the bf16 copy (bwdBf's)
   if (dqo) {
     __threadfence();
