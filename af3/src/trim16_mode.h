@@ -10,7 +10,7 @@
 #define LF_TRIM16_OB0 1
 #endif
 #ifndef LF_TRIM16_SM89
-#define LF_TRIM16_SM89 0
+#define LF_TRIM16_SM89 1
 #endif
 #ifndef LF_TRIM16_SM89_LN
 #define LF_TRIM16_SM89_LN 0
