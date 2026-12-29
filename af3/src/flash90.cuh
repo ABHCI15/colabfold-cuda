@@ -141,6 +141,22 @@ inline uint32_t spSelEnv(bool is8 = true) {
 }
 inline bool spReuse() { return spSelEnv() != 0u && spModeEnv() == 2 && spLm64Env() <= 0; }
 inline LF_TLS bool SPARSE_SELECT_PASS = true;
+// (fable #1269: the masks of the LAST selection pass are reused by every later sparse pass (SEL 0x03: 10 of 11 passes in 16-bit, 0x13: 6 of 10
+//  in 8-bit), so sampling noise there is paid many times. AF3_FL_SP_NR_LAST=1: that pass alone samples two rows of each group of four
+//  (rows 0 and 2) with staggered query positions (8 / 40 and 24 / 56; ChatGPT's pattern) on the plain soft kernel, at the threshold
+//  AF3_FL_SP_THR_LAST (0 = AF3_FL_SP_THR). GH200 dumps at 1,000: 15-20 pct less error at equal tiles. Default on (THR_LAST=80) in 16-bit, off in 8-bit.)
+inline LF_TLS int SP_REM_SEL = 0;     // selection passes left in this trunk, the current one included (af3.cu)
+inline int spNrLastEnv(bool is8) {
+  static const int set = getenv("AF3_FL_SP_NR_LAST") != nullptr;
+  static const int ev  = set ? atoi(getenv("AF3_FL_SP_NR_LAST")) : 0;
+  return set ? ev : (is8 ? 0 : 1);
+}
+inline int spThrLastEnv(bool is8) {
+  static const int set = getenv("AF3_FL_SP_THR_LAST") != nullptr;
+  static const int ev  = set ? atoi(getenv("AF3_FL_SP_THR_LAST")) : 0;
+  return set ? ev : (is8 ? 0 : 80);
+}
+inline int spStagEnv()    { static const int v = getenv("AF3_FL_SP_STAG") ? atoi(getenv("AF3_FL_SP_STAG")) : 1; return v; }
 // (a slot belongs to a block and a direction, not to a running count: a block held in its safe form is dense in some passes only)
 inline LF_TLS int SP_SLOT = -1;
 inline LF_TLS bool SP_CHOSEN[SP_SLOTS] = {};     // this fold's selectors have written the slot
@@ -1465,7 +1481,8 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
   uint32_t* qtMaskG = buf + 16;
   const int spMode = p.tailE, spK = p.tailHA, spDiag = p.tailHB;
-  const bool softOnly = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && lmAlphaPct == -2);
+  const bool softOnly = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && (lmAlphaPct == -2 || lmAlphaPct == -3));
+  const int smpStep = (lmBiasOut == nullptr && lmAlphaPct <= -3) ? 1 : 2;     // (#1269: -3 / -4 = positions 24 and 56 too)
   const float spTau = p.pv8Th, rowTileFrac = p.scale;
   auto warpMax = [](float v) {
 #pragma unroll
@@ -1509,7 +1526,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
       const uint8_t* tPtr = smem + warp * 8192;
       if (p.qBias != nullptr) {     // (#1247)
         half* smp = reinterpret_cast<half*>(const_cast<float*>(p.qBias));
-        for (int q = 0; q < 4; q += 2) {
+        for (int q = 0; q < 4; q += smpStep) {
           const int ql = (q * 16 + 8 < qcnt) ? q * 16 + 8 : qcnt - 1;
           for (int e = 0; e < 2; ++e) {
             const int kl = lane * 2 + e;
@@ -2116,7 +2133,7 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
     const __grid_constant__ Params p,
     const void* qPtr, const void* kPtr,
     int qLayout, int kInfo, int kvRg4,
-    int pStep, int rStep, float massTarget, float qkScale) {
+    int pStep, int rStep, float massTarget, float qkScale, int nr = 1, int stag = 0) {
 #if LF_FL90
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = tid >> 7;
   const int h = (int)blockIdx.y, n = p.n, tiles = (n + 63) / 64;
@@ -2155,11 +2172,12 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
     return r;
   };
   const uint8_t* biasG = reinterpret_cast<const uint8_t*>(p.qBias);
+  int ph = 0;     // (#1269: query position phase of the sampled row: 0 = positions 8 / 40, 1 = 24 / 56)
   auto loadBias = [&](int k0, int cnt) {                    // the sampled rows' keys [k0, k0 + cnt) (16 B = 8 keys a load)
     const int per = cnt >> 3, tot = rowsQ * per;
     for (int i = tid; i < tot; i += 512) {
       const int r = i / per, c = i - r * per;
-      const int smpRow = (h * 32 + (r >> 1)) * 4 + (r & 1) * 2;
+      const int smpRow = (h * 32 + (r >> 1)) * 4 + (r & 1) * 2 + ph;
       *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(sB) + ((size_t)r * (size_t)L.pitch + (size_t)(c * 8)) * 2u) =
           *reinterpret_cast<const uint4*>(biasG + ((size_t)smpRow * 2048u + (size_t)(k0 + c * 8)) * 2u);
     }
@@ -2184,15 +2202,26 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
   __syncthreads();
   if (tid == 0) sBad = sBadH[0];
   const int nLiveHf = (8 * g8 + 4 < n) ? 2 : 1;
-  for (int hf = 0; hf < nLiveHf; ++hf) {
-    const int rg = 2 * g8 + hf, row = rg * 4;
+  for (int hfs = 0; hfs < nLiveHf * nr; ++hfs) {     // (#1269: nr sampled rows a group of four)
+    const int hf = hfs / nr, si = hfs % nr;
+    const int rg = 2 * g8 + hf, srw = si * (4 / nr);
+    if (rg * 4 + srw >= n) continue;
+    const int row = rg * 4 + srw;
+    if (stag && nr > 1) {     // phases 0, 1, 1, 0 over a group of eight: the bias is reloaded only when the phase changes (ChatGPT)
+      const int phN = (hf ^ si) & 1;
+      const bool phCh = phN != ph;
+      ph = phN;
+      if (phCh && L.fit) { loadBias(0, tiles * 64); }
+    }
+    int nrLive = 0;
+    for (int s2 = 0; s2 < nr; ++s2) if (rg * 4 + s2 * (4 / nr) < n) ++nrLive;
     const uint8_t* qRow = qPacked ? (qU8 + ((size_t)h * (size_t)n + (size_t)row) * (size_t)n * 32u)
                                   : (qU8 + (size_t)row * (size_t)n * qPosStride + (size_t)h * 32u);
     for (int i = tid; i < 64 * 4; i += 512) {
       const int r = i >> 2, c = i & 3;
       uint4 v = make_uint4(0u, 0u, 0u, 0u);
       if (r < rowsQ) {
-        const int q0 = (r >> 1) * 64, qc = (q0 + 64 <= n) ? 64 : (n - q0), ql = (r & 1) * 32 + 8;
+        const int q0 = (r >> 1) * 64, qc = (q0 + 64 <= n) ? 64 : (n - q0), ql = ((r & 1) * 2 + ph) * 16 + 8;
         v = cvt8(*reinterpret_cast<const uint2*>(qRow + (size_t)(q0 + (ql < qc ? ql : qc - 1)) * qPosStride + (size_t)(c * 8)));
       }
       *reinterpret_cast<uint4*>(sQ + (r >> 3) * 512 + c * 128 + (r & 7) * 16) = v;
@@ -2205,10 +2234,10 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (pos < n) {
           if (is8 && kSpec) {
-            const uint8_t* k8Row = kU8 + (((size_t)h * (size_t)kvRg4 + (size_t)rg) * (size_t)kT + (size_t)t) * 16384u;
+            const uint8_t* k8Row = kU8 + (((size_t)h * (size_t)kvRg4 + (size_t)rg) * (size_t)kT + (size_t)t) * 16384u + (size_t)srw * 2048u;
             v = cvt8(*reinterpret_cast<const uint2*>(k8Row + ks * 32 + ((c * 8) ^ (((ks >> 2) & 1) << 4))));
           } else if (!is8 && kSpec) {
-            v = *reinterpret_cast<const uint4*>(kU8 + (((size_t)(rg * 4 + h) * (size_t)kT + (size_t)t) * 8u) * 4096u + (size_t)(ks * 64 + c * 16));
+            v = *reinterpret_cast<const uint4*>(kU8 + (((size_t)(rg * 4 + h) * (size_t)kT + (size_t)t) * 8u + (size_t)(2 * srw)) * 4096u + (size_t)(ks * 64 + c * 16));
           } else if (!is8) {
             v = *reinterpret_cast<const uint4*>(kU8 + ((size_t)row * (size_t)n * 512u + 128u + (size_t)h * 32u + (size_t)pos * 512u) * 2u + (size_t)(c * 16));
           }
@@ -2267,7 +2296,7 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
         if (!(z > 0.f) || !(z < 1e30f)) bad = true; else w += e / z;
       }
       if (bad && lane == 0) atomicOr(&sBad, 1u);
-      sW[hf][qt][lane] = 0.5f * w;
+      sW[hf][qt][lane] = (si == 0 ? 0.f : sW[hf][qt][lane]) + 0.5f * w / (float)nrLive;
     }
     __syncthreads();
   }
@@ -11781,6 +11810,12 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
+  // (#1269) two staggered rows in the last selection pass of the pairformer slots
+  const bool spLast2 = spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
+                       spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
+  const bool spLastStag = spLast2 && spStagEnv() > 0;
+  const int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8);
+  if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
     auto kernel = streamRows_spSelK<BTV>;
@@ -11788,7 +11823,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     if (!sReady) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SEL_SMEM)); sReady = true; }
     // trunkPdlLaunchMask forwards (psSel, qPtr, kPtr, qLayout, kStrideInfo) identically to BOTH PDL and non-PDL launches.
     const bool s1Fast = (spLm64Env() <= 0 && psSel.tailE == 2 && psSel.qBias != nullptr && spS1FastEnv() > 0);
-    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : (s1Fast ? -2 : -1);
+    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : (s1Fast ? (spLastStag ? -3 : -2) : (spLastStag ? -4 : -1));
     const unsigned selThr = s1Fast ? 256u : 640u;
     trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(selThr), SEL_SMEM,
                           psSel, qPtr, kPtr, qLayout, selKInfo);
@@ -11800,7 +11835,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
-      if (spSoftWgmmaSelect && spSoftWgmmaSelect(
+      if (!spLast2 && spSoftWgmmaSelect && spSoftWgmmaSelect(
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
@@ -11811,7 +11846,8 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
       trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
-                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc);
+                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorEnv() * 0.01f, qkSc,
+                            spLast2 ? 2 : 1, spLastStag ? 1 : 0);
     } else trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
                           dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
                           psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
