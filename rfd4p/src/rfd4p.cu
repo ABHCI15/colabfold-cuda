@@ -54,6 +54,7 @@ struct Opts {
   int seed = 0;      // a later design draws its own noise from seed + design
   int designs = 1;   // generate this many times, so a WARM one can be timed
   bool fast = true;  // TF32 and f16 on the tensor cores (the one path); --f32: float32 throughout, the reference
+  bool pairOverlay = true;  // reuse recycle banks as pair-update workspace (--no-pair-overlay disables)
 };
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
@@ -215,6 +216,7 @@ int run(const Opts& o) {
   d.hasSeqReadout = hasW(rfd4p::wn("nn.sequence_readout.1.weight"));
   d.hasInsertion = hasW(rfd4p::wn("nn.insertion_q_proj.weight")) && hasW(rfd4p::wn("nn.insertion_k_proj.weight"));
   d.hasRecycle = hasW(rfd4p::wn("nn.s_cycle_proj.weight"));
+  d.pairOverlay = o.pairOverlay;
   if (d.P > 0) {
     d.hasPairUpdate.resize((size_t)d.nlayers, 0);
     d.hasPairToSingle.resize((size_t)d.nlayers, 0);
@@ -1596,6 +1598,7 @@ int foldMain(int argc, char** argv) {
       if (!designsFlag(f.c_str() + 10, o.designs)) return 1;
     }
     else if (f == "--f32") {}   // (above)
+    else if (f == "--no-pair-overlay") o.pairOverlay = false;
     else if (!f.compare(0, 14, "--dump-sample=")) o.dumpSample = f.substr(14);
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);
     else if (f == "--refold") o.refold = "af3";
