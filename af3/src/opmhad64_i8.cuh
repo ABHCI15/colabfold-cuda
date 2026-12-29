@@ -38,6 +38,9 @@
 #ifndef LF_OPM_HAD64_SR4
 #define LF_OPM_HAD64_SR4 0
 #endif
+#ifndef LF_OPM_HAD64_FUSED_OUT
+#define LF_OPM_HAD64_FUSED_OUT 0
+#endif
 #ifndef LF_OPM_HAD64_MIN_S
 #define LF_OPM_HAD64_MIN_S 128
 #endif
@@ -545,6 +548,35 @@ inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
   }
 #else
   (void)p; (void)i0; (void)bi; (void)down; (void)P;
+#endif
+}
+
+
+template <class OutFn>
+inline void runChunkFused(Plan& p, int i0, int bi, OutFn&& outFn) {
+#if LF_OPM_HAD64_I8 && LF_OPM_HAD64_FUSED_OUT
+  const int32_t ia = 1, ib = 0;
+  const int nSub = OPM_BISUB * p.O; // 1024
+  const int overlap = p.tileRow0 + OPM_BISUB - i0;
+  const int needed = (bi - 1) % OPM_BISUB + 1;
+  int j0 = 0;
+  if (overlap >= needed && overlap < OPM_BISUB) {
+    j0 = std::min(bi, overlap);
+    outFn(i0, j0, p.Pi32 + (size_t)(OPM_BISUB - overlap) * p.O * p.Mp, p.SL + i0 * p.O, p.SR, p.Mp, p.ovf);
+  }
+  for (; j0 < bi; j0 += OPM_BISUB) {
+    const int sub = std::min(OPM_BISUB, bi - j0);
+    const int rOff = (i0 + j0) * p.O;
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, p.Mp, nSub, p.Sp, &ia,
+                    p.Rq, CUDA_R_8I, p.Sp,
+                    p.Lq + (size_t)rOff * (size_t)p.Sp, CUDA_R_8I, p.Sp,
+                    &ib, p.Pi32, CUDA_R_32I, p.Mp,
+                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    p.tileRow0 = i0 + j0;
+    outFn(i0 + j0, sub, p.Pi32, p.SL + rOff, p.SR, p.Mp, p.ovf);
+  }
+#else
+  (void)p; (void)i0; (void)bi; (void)outFn;
 #endif
 }
 

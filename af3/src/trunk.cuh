@@ -2643,6 +2643,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true);
     } else if (opmI8.active) {
       if constexpr (std::is_same_v<T, half>) {
+#if LF_OPM_HAD64_I8 && LF_OPM_HAD64_FUSED_OUT
+        if (fusedOut80 && (C == 128 || C == 256)) {
+          opmhad64_i8::runChunkFused(opmI8, i0, bi, [&](int rOff, int sub, const int32_t* Pi32, const float* SL, const float* SR, int Mp, unsigned* ovf) {
+            msa80::runOpmOutI32(t.p16, C, Pi32, SL, SR, Wh(pre + ".outputW"), W(pre + ".outputB"), norm,
+                                 pairBase(t), keep80, rOff, sub, n, Mp, down, up, after, ovf);
+          });
+          continue;
+        }
+#endif
         opmhad64_i8::runChunk(opmI8, i0, bi, down, P);
       }
     } else {
