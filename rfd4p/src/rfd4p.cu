@@ -765,14 +765,12 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* x1Bb = scratch<float>("gen.x1bb", (size_t)n * 3);
   float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * latent);
-#if LF_RFD4P_GRAPH80
-  float* noiseDev = noise.empty() ? nullptr : scratch<float>("gen.noise", noise.size());
-  if (noiseDev) {
-    CK(cudaMemcpyAsync(noiseDev, Fdev("g/noise"), noise.size() * sizeof(float),
-                       cudaMemcpyDeviceToDevice, STREAM));
-  }
-#else
-  float* epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
+  // The first pass can read g/noise in place. Later passes may have a
+  // different number of draws. Keep the per-step buffer as a fallback.
+  const float* noiseDev = nullptr;
+  float* epsBuf = nullptr;
+#if !LF_RFD4P_GRAPH80
+  epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
 #endif
   // The features are the exporter's, with the two state blocks overwritten each step.
   float* seqF = scratch<float>("gen.seq", (size_t)n * d.seqF);
@@ -1211,13 +1209,14 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int totalDesigns = std::max(1, o.designs);
 #if LF_RFD4P_GRAPH80
   rfd4p::graph80::TrunkGraphCache graphCache;
-  {
+  if (!STAGES) {
     std::vector<uint8_t> hasBucket((size_t)std::max(0, d.recycleCondDim), 0);
     for (int b = 0; b < d.recycleCondDim; ++b) {
       if (M.has("g/condRem" + std::to_string(b))) hasBucket[(size_t)b] = 1;
     }
     graphCache.init(n, condDim, d.pairCondF, d.recycleCondDim, hasPair, hasBucket);
   }
+  if (graphCache.enabled() && !noise.empty()) noiseDev = Fdev("g/noise");
   auto countRemainingCalls = [&](int curDesign, int curStep, int depth, bool wantIns) -> int {
     int rem = 0;
     for (int st = curStep; st < steps; ++st) {
@@ -1288,9 +1287,13 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                          cudaMemcpyDeviceToDevice, STREAM));
     }
 #if LF_RFD4P_GRAPH80
-    if (noiseDev && !noise.empty()) {
-      CK(cudaMemcpyAsync(noiseDev, noise.data(), noise.size() * sizeof(float),
-                         cudaMemcpyHostToDevice, STREAM));
+    noiseDev = nullptr;
+    if (graphCache.enabled() && !noise.empty()) {
+      float* draws = scratch<float>("gen.noise", noise.size(), false);
+      if (draws) {
+        CK(cudaMemcpyAsync(draws, noise.data(), noise.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        noiseDev = draws;
+      }
     }
 #endif
   }
@@ -1405,26 +1408,22 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       stepCondBuckets[(size_t)b] = Fdev(key) + (size_t)s * n * condDim;
       hasStepBucket = true;
     }
+    const bool wantIns = s == steps - 1;
+    const float* cond0Src = Fdev("g/cond") + (size_t)s * n * condDim;
+    const float* cond1Src = Fdev("g/cond1") + (size_t)s * n * condDim;
+    const auto* buckets = hasStepBucket ? &stepCondBuckets : nullptr;
 #if LF_RFD4P_GRAPH80
-    {
-      const bool wantIns = (s == steps - 1);
-      const float* cond0Src = Fdev("g/cond") + (size_t)s * n * condDim;
-      const float* cond1Src = Fdev("g/cond1") + (size_t)s * n * condDim;
-      graphCache.stageInputs(cond0Src, cond1Src, pairCondStep,
-                             hasStepBucket ? &stepCondBuckets : nullptr);
-      const bool allowGraph = !STAGES;
-      const int remCalls = countRemainingCalls(design, s, depths[s], wantIns);
-      graphCache.run(depths[s], wantIns, remCalls, allowGraph, [&] {
-        rfd4p::forward(t, seqF, graphCache.cond0Buf, graphCache.cond1Buf, pairF,
-                       graphCache.pairCondBuf, depths[s], wantIns, nullptr,
-                       hasStepBucket ? &graphCache.bucketPtrs : nullptr);
-      });
-    }
+    const int remCalls = graphCache.enabled() ? countRemainingCalls(design, s, depths[s], wantIns) : 0;
+    graphCache.run(depths[s], wantIns, remCalls, [&] {
+      graphCache.stageInputs(cond0Src, cond1Src, pairCondStep, buckets);
+    }, [&](bool staged) {
+      rfd4p::forward(t, seqF, staged ? graphCache.cond0Buf : cond0Src,
+                     staged ? graphCache.cond1Buf : cond1Src, pairF,
+                     staged ? graphCache.pairCondBuf : pairCondStep, depths[s], wantIns, nullptr,
+                     staged && hasStepBucket ? &graphCache.bucketPtrs : buckets);
+    });
 #else
-    rfd4p::forward(t, seqF, Fdev("g/cond") + (size_t)s * n * condDim,
-                   Fdev("g/cond1") + (size_t)s * n * condDim, pairF, pairCondStep,
-                   depths[s], s == steps - 1, nullptr,
-                   hasStepBucket ? &stepCondBuckets : nullptr);
+    rfd4p::forward(t, seqF, cond0Src, cond1Src, pairF, pairCondStep, depths[s], wantIns, nullptr, buckets);
 #endif
     passes += depths[s];
     rfd4p::maskEmitK<<<blocks((size_t)n * 3), 256, 0, STREAM>>>(t.bbCa, emitBbDev, n, 3);
@@ -1439,21 +1438,19 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       const float* eps = nullptr;
       if (stochastic[s * 2 + dm]) {
         rfd4p::requireNoise(at, count, noise.size(), "stochastic simulation step");
-#if LF_RFD4P_GRAPH80
-        eps = noiseDev + at;
-#else
-        CK(cudaMemcpyAsync(epsBuf, noise.data() + at, count * sizeof(float),
-                           cudaMemcpyHostToDevice, STREAM));
-        eps = epsBuf;
-#endif
+        if (noiseDev) {
+          eps = noiseDev + at;
+        } else {
+          if (!epsBuf) epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
+          CK(cudaMemcpyAsync(epsBuf, noise.data() + at, count * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+          eps = epsBuf;
+        }
         at += count;
       }
       rfd4p::simulationStep(dm == 0 ? xBb : xLl, dm == 0 ? t.bbCa : t.localLatents,
                             dm == 0 ? x1Bb : x1Ll, eps, dm == 0 ? emitBbDev : emitLlDev, count, dim,
                             tt, dt, sc.gt[s], sc.step, outParam[dm]);
-#if !LF_RFD4P_GRAPH80
-      CK(cudaStreamSynchronize(STREAM));   // epsBuf is reused by the next modality
-#endif
+      if (!noiseDev) CK(cudaStreamSynchronize(STREAM));   // original per-step reuse path
     }
     // The resampled target comes after BOTH modalities have stepped, and the last step takes the
     // clean target as it is rather than a noised draw of it.
