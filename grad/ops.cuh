@@ -870,8 +870,9 @@ __global__ void dropCopyBf8K(const uint4* x, uint4* y, const unsigned char* keep
   for (int i = 0; i < 4; ++i) {
     const unsigned k2 = kw[i >> 1] >> (16 * (i & 1));
     const __nv_bfloat162 x2 = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
-    const __nv_bfloat162 r = __floats2bfloat162_rn((float)(k2 & 0xff) * __low2float(x2) / (1 - rate),
-                                                   (float)((k2 >> 8) & 0xff) * __high2float(x2) / (1 - rate));
+    const __nv_bfloat162 r = __floats2bfloat162_rn(
+        (k2 & 0xff) ? __low2float(x2) / (1 - rate) : 0.f,
+        ((k2 >> 8) & 0xff) ? __high2float(x2) / (1 - rate) : 0.f);
     o[i] = *reinterpret_cast<const uint32_t*>(&r);
   }
   y[t] = make_uint4(o[0], o[1], o[2], o[3]);
@@ -879,7 +880,7 @@ __global__ void dropCopyBf8K(const uint4* x, uint4* y, const unsigned char* keep
 __global__ void dropCopyBfK(const bf* x, bf* y, const unsigned char* keep, int A, int B, int C, bool perRow, float rate) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)A * B * C) return;
-  y[t] = __float2bfloat16((float)keep[dropAt(t, B, C, perRow)] * __bfloat162float(x[t]) / (1 - rate));
+  y[t] = __float2bfloat16(keep[dropAt(t, B, C, perRow)] ? __bfloat162float(x[t]) / (1 - rate) : 0.f);
 }
 #endif
 enum { DROP3_TRI_OUT = 1, DROP3_TRI_IN, DROP3_START, DROP3_END, DROP3_MSA };

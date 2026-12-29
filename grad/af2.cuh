@@ -149,6 +149,7 @@ __global__ void af2LnPairBiasFwdK(const X* __restrict__ x, const real* __restric
 
 template <class Y, class X>
 inline LnSave af2LnFwd(const LayerNorm& ln, const X* x, Y* y, size_t rows, int inner = 0) {
+  if (!rows || ln.C <= 0) return {};
 #ifndef GRAD_F64
   const bool sb = BF16 && (ln.saveBf || sizeof(X) == 2);
   if (sb) {
@@ -484,11 +485,13 @@ __global__ void af2GateMulBf8K(uint4* __restrict__ og, const uint4* __restrict__
   og[t] = bf8(y);
 }
 inline void af2GateFwdBf(bf* g, const float* b, size_t rows, int HD, int ld) {
+  if (!rows || HD <= 0) return;
   if (HD % 8 == 0 && ld % 8 == 0 && !(((uintptr_t)g | (uintptr_t)b) & 15))
     af2GateFwdBf8K<<<blocks(rows * (HD / 8)), 256, 0, STREAM>>>(g, b, rows, HD / 8, ld / 8);
   else gateFwdBfK<<<blocks(rows * HD), 256, 0, STREAM>>>(g, b, rows, HD, ld);
 }
 inline void af2GateMulBf(bf* og, const bf* ob, const bf* g, size_t rows, int HD, int ld) {
+  if (!rows || HD <= 0) return;
   if (HD % 8 == 0 && ld % 8 == 0 && !(((uintptr_t)og | (uintptr_t)ob | (uintptr_t)g) & 15))
     af2GateMulBf8K<<<blocks(rows * (HD / 8)), 256, 0, STREAM>>>(reinterpret_cast<uint4*>(og),
         reinterpret_cast<const uint4*>(ob), reinterpret_cast<const uint4*>(g), rows, HD / 8, ld / 8);
@@ -511,6 +514,7 @@ __global__ void gaMixBf8K(const float* __restrict__ wa, const uint4* __restrict_
 
 inline GaSave gaForwardBf(const GlobalAttention& a, const bf* xb, const real* mask, real* out, int B, int S,
                           bool addBias = true) {
+  if (B <= 0 || S <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0) return {};
   const size_t rows = (size_t)B * S;
   const int HD = a.H * a.D, P = 2 * a.D + HD;
   const size_t n1 = (size_t)a.C * P, wOff = align256(n1 * sizeof(bf)) / sizeof(bf), nWo = (size_t)HD * a.C;
@@ -540,6 +544,7 @@ inline GaSave gaForwardBf(const GlobalAttention& a, const bf* xb, const real* ma
 template <class DOUT, class DX>
 inline void gaBackwardBf(GlobalAttention& a, const GaSave& s, const real* mask, const DOUT* dout, DX* dx,
                          bool accumulate) {
+  if (s.B <= 0 || s.S <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0) return;
   Scratch scratch;
   const int B = s.B, S = s.S, HD = a.H * a.D, P = 2 * a.D + HD;
   const size_t rows = (size_t)B * S;
@@ -584,6 +589,7 @@ inline void gaBackwardBf(GlobalAttention& a, const GaSave& s, const real* mask, 
 
 inline GaSave gaForward(const GlobalAttention& a, const real* x, const real* mask, real* out, int B, int S,
                         bool addBias = true) {
+  if (B <= 0 || S <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0) return {};
   const size_t rows = (size_t)B * S;
   const int HD = a.H * a.D, P = 2 * a.D + HD;
   real* W = ARENA.get((size_t)a.C * P);
@@ -603,6 +609,7 @@ inline GaSave gaForward(const GlobalAttention& a, const real* x, const real* mas
 }
 inline void gaBackward(GlobalAttention& a, const GaSave& s, const real* mask, const real* dout, real* dx,
                        bool accumulate) {
+  if (s.B <= 0 || s.S <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0) return;
 #ifndef GRAD_F64
   if (s.bf) { gaBackwardBf(a, s, mask, dout, dx, accumulate); return; }
 #endif
@@ -673,6 +680,7 @@ __global__ void addMaskBiasK(real* nb, const real* pairMask, int H, size_t LL) {
 template <int HB, class Y, class X>
 inline LnSave af2LnPairBiasFwd(const LayerNorm& ln, const X* x, Y* y, size_t rows, const real* w, real* nb,
                                const real* pairMask = nullptr, int inner = 0) {
+  if (!rows || ln.C <= 0) return {};
   const unsigned gr = (unsigned)std::min<size_t>((rows + 63) / 64, 1024);
 #ifndef GRAD_F64
   const bool sb = BF16 && (ln.saveBf || sizeof(X) == 2);
@@ -815,7 +823,7 @@ __global__ void dropoutK(T* x, int A, int B, int C, bool perRow, bool trans, flo
 enum DropMod { DROP_ROW = 1, DROP_TRI_OUT, DROP_TRI_IN, DROP_TRI_START, DROP_TRI_END };
 inline float dropRateOf(DropMod m) { return m == DROP_ROW ? 0.15f : 0.25f; }
 inline const unsigned char* af2DropKeep(const Block& b, DropMod m, int A, int Bd, int C) {
-  if (!b.dropout) return nullptr;
+  if (!b.dropout || A <= 0 || Bd <= 0 || C <= 0) return nullptr;
   return dropTable(A, Bd, C, m != DROP_TRI_END, dropRateOf(m), mix64(b.dropSeed * 8 + m));
 }
 inline Resid af2Resid(const Block& b, DropMod m, const real* in, int A, int Bd, int C) {
@@ -825,7 +833,7 @@ inline Resid af2Resid(const Block& b, DropMod m, const real* in, int A, int Bd, 
 }
 template <class T>
 inline void dropout(const Block& b, DropMod m, T* x, int A, int Bd, int C, bool trans) {
-  if (!b.dropout) return;
+  if (!b.dropout || A <= 0 || Bd <= 0 || C <= 0) return;
   const float rate = dropRateOf(m);
   dropoutK<<<blocks((size_t)A * Bd * C), 256, 0, STREAM>>>(x, A, Bd, C, m != DROP_TRI_END, trans, rate,
                                                           mix64(b.dropSeed * 8 + m));
@@ -936,8 +944,9 @@ __global__ void af2SwapBf8K(const uint4* __restrict__ in, uint4* __restrict__ ou
     for (int i = 0; i < 4; ++i) {
       const unsigned k2 = kw[i >> 1] >> (16 * (i & 1));
       const __nv_bfloat162 x2 = *reinterpret_cast<const __nv_bfloat162*>(&vw[i]);
-      const __nv_bfloat162 r = __floats2bfloat162_rn((float)(k2 & 0xff) * __low2float(x2) / (1.f - rate),
-                                                     (float)((k2 >> 8) & 0xff) * __high2float(x2) / (1.f - rate));
+      const __nv_bfloat162 r = __floats2bfloat162_rn(
+          (k2 & 0xff) ? __low2float(x2) / (1.f - rate) : 0.f,
+          ((k2 >> 8) & 0xff) ? __high2float(x2) / (1.f - rate) : 0.f);
       vw[i] = *reinterpret_cast<const uint32_t*>(&r);
     }
   }
@@ -960,6 +969,7 @@ __global__ void af2SwapBf8K(const uint4* __restrict__ in, uint4* __restrict__ ou
 template <class Y, class BaseT>
 inline void af2BiasResAdd(Y* out, const real* u, const BaseT* base, const real* bias, const unsigned char* keep,
                           int A, int B, int C, bool perRow, float rate) {
+  if (A <= 0 || B <= 0 || C <= 0) return;
 #ifndef GRAD_F64
   if constexpr (std::is_same<Y, float>::value && std::is_same<BaseT, float>::value) {
     if (C % 4 == 0 && !(((uintptr_t)out | (uintptr_t)u | (uintptr_t)base | (uintptr_t)bias) & 15)) {
@@ -976,6 +986,7 @@ inline void af2BiasResAdd(Y* out, const real* u, const BaseT* base, const real* 
 template <class Y, class BaseT>
 inline void af2SwapBiasResAdd(const real* u, Y* out, int A, int B, int C, const BaseT* base, const real* bias,
                               const unsigned char* keep, bool perRow, float rate) {
+  if (A <= 0 || B <= 0 || C <= 0) return;
 #ifndef GRAD_F64
   if constexpr (std::is_same<Y, float>::value && std::is_same<BaseT, float>::value) {
     const int C4 = C / 4;
@@ -1008,15 +1019,14 @@ __global__ void af2SwapDropScalarK(const PD* __restrict__ in, PD* __restrict__ o
     float v = k == 0 ? 0.f : __bfloat162float(in[t]) / (1.f - rate);
     if (accumulate) v += __bfloat162float(out[o]);
     out[o] = __float2bfloat16(v);
-    return;
-  }
+  } else
 #endif
   if constexpr (sizeof(PD) == 4) {
     PD v = k == 0 ? (PD)0 : (PD)((float)in[t] / (1.f - rate));
     if (accumulate) v += out[o];
     out[o] = v;
   } else {
-    PD v = k == 0 ? (PD)0 : (PD)(in[t] / (PD)(1.f - rate));
+    PD v = k == 0 ? (PD)0 : in[t] / ((PD)1 - (PD)rate);
     if (accumulate) v += out[o];
     out[o] = v;
   }
@@ -1025,6 +1035,7 @@ __global__ void af2SwapDropScalarK(const PD* __restrict__ in, PD* __restrict__ o
 template <class PD>
 inline void af2Swap01(const PD* in, PD* out, int A, int B, int C, bool accumulate = false,
                       const unsigned char* keep = nullptr, bool perRow = false, float rate = 0.f) {
+  if (A <= 0 || B <= 0 || C <= 0) return;
 #ifndef GRAD_F64
   if constexpr (sizeof(PD) == 2) {
     const int C8 = C / 8;
@@ -1083,6 +1094,7 @@ __global__ void unpackAttnGradK(const float* __restrict__ dW, float* g0, float* 
 // BF16 attention forward taking pre-normalised bf16 xb directly (no float staging or toBf pass)
 inline AttnSave af2AttnForwardBf(const Attention& a, const bf* xb, const real* mask, const real* nb, real* out,
                                  int B, int Q, bool addBias = true) {
+  if (B <= 0 || Q <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0 || a.O <= 0) return {};
   const int HD = a.H * a.D, roles = a.gating ? 4 : 3, P = roles * HD;
   const size_t rows = (size_t)B * Q;
   const size_t n1 = (size_t)a.C * P, wOff = align256(n1 * sizeof(bf)) / sizeof(bf), nWo = (size_t)HD * a.O;
@@ -1116,6 +1128,7 @@ inline AttnSave af2AttnForwardBf(const Attention& a, const bf* xb, const real* m
 template <class DOUT, class DX = real>
 inline void af2AttnBackwardBf(Attention& a, const AttnSave& s, const real* mask, const real* nb, const DOUT* dout,
                               DX* dx, real* dnb, bool accumulate) {
+  if (s.B <= 0 || s.Q <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0 || a.O <= 0) return;
   Scratch scratch;
   const int B = s.B, Q = s.Q, HD = a.H * a.D, roles = a.gating ? 4 : 3, P = roles * HD;
   const size_t rows = (size_t)B * Q;
@@ -1172,6 +1185,7 @@ inline void af2AttnBackwardBf(Attention& a, const AttnSave& s, const real* mask,
 
 inline AttnSave af2AttnForwardFp(const Attention& a, const real* x, const real* mask, const real* nb, real* out,
                                  int B, int Q, bool addBias = true) {
+  if (B <= 0 || Q <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0 || a.O <= 0) return {};
   const int HD = a.H * a.D, roles = a.gating ? 4 : 3, P = roles * HD;
   const size_t rows = (size_t)B * Q;
   AttnSave s{x, ARENA.get(rows * P), ARENA.get(rows * HD), ARENA.get(rows * HD), B, Q, ARENA.get(2 * rows * a.H),
@@ -1191,6 +1205,7 @@ inline AttnSave af2AttnForwardFp(const Attention& a, const real* x, const real* 
 // Transition forward with l2's bias and the residual link out = x + l2(relu(l1(LN(x)))) fused into one epilogue pass
 template <class Y, class X>
 inline TransSave af2TransForwardRes(const Transition& t, const X* x, Y* out, real* tmpU, size_t rows) {
+  if (!rows || t.l2.N <= 0) return {};
 #ifndef GRAD_F64
   if (BF16) {
     TransSave s; s.rows = rows; s.bf = true;
@@ -1798,10 +1813,6 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
 }
 inline BlockSave blockForward(Block& b, const real* msa, const real* pair, const real* msaMask, const real* pairMask,
                               real* msaOut, real* pairOut, int S, int L, char* extScratch = nullptr) {
-#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
-  (void)extScratch;
-  return blockForwardGemm80T<T>(b, msa, pair, msaMask, pairMask, msaOut, pairOut, S, L);
-#endif
 #ifndef GRAD_F64
   if (BF16 && b.bf16Res && !b.extra) return blockForwardT<bf>(b, msa, pair, msaMask, pairMask, msaOut, pairOut, S, L, extScratch);
 #endif
@@ -1832,6 +1843,7 @@ inline void fromP(const real* x, real* y, size_t n) { GK(cudaMemcpyAsync(y, x, n
 template <class DOUT, class DX>
 inline void af2AttnBackward(Attention& a, const AttnSave& s, const real* mask, const real* nb, const DOUT* dout,
                             DX* dx, real* dnb, bool accumulate) {
+  if (s.B <= 0 || s.Q <= 0 || a.C <= 0 || a.H <= 0 || a.D <= 0 || a.O <= 0) return;
 #if LF_GRAD_GEMM80 && !defined(GRAD_F64)
   attnBackward(a, s, mask, nb, dout, dx, dnb, accumulate);
   return;
@@ -1855,7 +1867,7 @@ inline void blockBackwardRun(Block& b, const BlockSave& s, const real* msaMask, 
   constexpr bool BP = sizeof(PD) == 2;
   auto getP = [&](size_t n) { return reinterpret_cast<PD*>(BP ? (real*)bfGetT(n) : ARENA.get(n)); };
   auto dropCopyP = [&](const PD* x, int A, int Bd, int C, DropMod m) -> const PD* {
-    if (!b.dropout) return x;
+    if (!b.dropout || A <= 0 || Bd <= 0 || C <= 0) return x;
     const size_t n = (size_t)A * Bd * C;
     PD* y = getP(n);
     const float rate = dropRateOf(m);
