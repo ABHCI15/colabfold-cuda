@@ -48,7 +48,7 @@ __device__ __forceinline__ void ldsm4u(uint32_t* r, uint32_t off) {
 }
 __device__ __forceinline__ uint32_t lds32u(uint32_t off) {
   uint32_t v;
-  asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(off));
+  asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(off) : "memory");
   return v;
 }
 __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -336,6 +336,7 @@ af2Flash8_12K(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 
 bool ready(int cc) {
   RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
   int dev = 0, major = 0, minor = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -344,12 +345,12 @@ bool ready(int cc) {
     cudaGetLastError();
     return false;
   }
-  if (!guard.active || major * 10 + minor != cc || maxSmem < (int)SMEM) return false;
+  if (major * 10 + minor != cc || maxSmem < (int)SMEM) return false;
   cudaFuncAttributes attr{};
   if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Flash8_12ProbeK)) || attr.maxThreadsPerBlock != 32) return false;
 #if AF2GRID12_ADA
   if (cc == 89)
-    return attr.binaryVersion == 89 && attr.ptxVersion == 89 &&
+    return attr.binaryVersion == 89 && attr.ptxVersion >= 89 &&
            af2grid12::configure89(af2Flash8_12K<false>, SMEM, maxSmem, true) &&
            af2grid12::configure89(af2Flash8_12K<true>, SMEM, maxSmem, true);
 #endif

@@ -30,6 +30,7 @@ static_assert(LF_AF2_GRID12_SM89 == 0 || LF_AF2_GRID12_SM89 == 1, "LF_AF2_GRID12
 #include <cuda_fp8.h>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace af2grid12 {
 constexpr size_t IN_SMEM  = 32768;  // 2 * 8192 (W stages) + 8 * 2048 (per-warp Xw) per CTA, before the driver reservation
@@ -42,12 +43,18 @@ inline bool checked(cudaError_t status) {
 }
 
 #if AF2GRID12_ADA
+inline std::mutex& attr89Mu() {
+  static std::mutex mu;
+  return mu;
+}
+
 // The empty probe marks the device pass by its launch bound. Check registers
 // on each actual kernel, and verify the dynamic limit after opting in.
 template <class K>
 inline bool configure89(K kernel, int bytes, int limit, bool rr4 = false) {
+  std::lock_guard<std::mutex> lock(attr89Mu());
   cudaFuncAttributes a{};
-  if (!checked(cudaFuncGetAttributes(&a, kernel)) || a.binaryVersion != 89 || a.ptxVersion != 89 ||
+  if (!checked(cudaFuncGetAttributes(&a, kernel)) || a.binaryVersion != 89 || a.ptxVersion < 89 ||
       a.numRegs <= 4 || a.maxThreadsPerBlock < 256 || a.sharedSizeBytes + bytes > (size_t)limit) return false;
   if (a.maxDynamicSharedSizeBytes < bytes &&
       (!checked(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)) ||

@@ -31,6 +31,7 @@ struct GateState {
   const float* lnS = nullptr;
   const float* lnO = nullptr;
   const float* qb = nullptr;
+  int sms = 0;
 };
 inline LF_TLS GateState STATE;
 
@@ -67,7 +68,7 @@ inline bool runIn(const std::string& key, bool f8, bool& usedQ8Out, const float*
                   const half* Wb, half* bias, int heads, int stride, bool swap,
                   uint8_t* kv8, uint8_t* vt8, float q8s) {
   usedQ8Out = false;
-  if (!pair || !lnS || !lnO || !Wq || !out || n <= 0 || nRows <= 0) return false;
+  if (deviceSms <= 0 || !pair || !lnS || !lnO || !Wq || !out || n <= 0 || nRows <= 0) return false;
   if ((((uintptr_t)pair | (uintptr_t)lnS | (uintptr_t)lnO | (uintptr_t)out) & 15) != 0) return false;
   if (qb && (((uintptr_t)qb & 15) != 0)) return false;
   if (f8 && (!kv8 || !vt8 || (((uintptr_t)kv8 | (uintptr_t)vt8) & 15) != 0)) return false;
@@ -83,18 +84,21 @@ inline bool runIn(const std::string& key, bool f8, bool& usedQ8Out, const float*
            bias, heads, stride, swap, kv8, vt8, q8 ? q8s : 0.f, STREAM);
   go12::GATE_OUT12.in = true;
   usedQ8Out = q8;
-  STATE = GateState{ true, w.wt + (size_t)384 * 128, alpha, lnS, lnO, qb ? qb + 384 : nullptr };
+  STATE = GateState{ true, w.wt + (size_t)384 * 128, alpha, lnS, lnO, qb ? qb + 384 : nullptr, deviceSms };
   return true;
 }
 
 inline bool runOut(const half* gathered, const half* Wout, const float* ob, float* pair,
                    int n, size_t q0, size_t rows, bool tr) {
   if (!STATE.active) return false;
-  if (!go12::GATE_OUT12.att || !gathered || !Wout || !pair || !STATE.wg8) {
+  if (!go12::GATE_OUT12.att || !gathered || !Wout || !pair || !STATE.wg8 || STATE.sms <= 0) {
+    STATE = GateState{};
+    go12::GATE_OUT12 = go12::GateOut12{};
     lfFailJob("af2grid12: ungated attention handoff mismatch");
   }
+  const int sms = STATE.sms;
   launchOutG(gathered, Wout, STATE.wg8, STATE.alphaG, STATE.lnS, STATE.lnO, STATE.qb, ob,
-             pair, n, q0, rows, tr, deviceSms, STREAM);
+             pair, n, q0, rows, tr, sms, STREAM);
   go12::GATE_OUT12.out = true;
   STATE = GateState{};
   return true;

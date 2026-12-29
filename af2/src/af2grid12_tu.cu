@@ -592,6 +592,7 @@ af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alph
 
 bool ready(int cc, int& sms) {
   RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
   int dev = 0, major = 0, minor = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -601,12 +602,12 @@ bool ready(int cc, int& sms) {
     cudaGetLastError();
     return false;
   }
-  if (!guard.active || major * 10 + minor != cc || maxSmem < (int)OUT_SMEM || sms <= 0) return false;
+  if (major * 10 + minor != cc || maxSmem < (int)OUT_SMEM || sms <= 0) return false;
   cudaFuncAttributes attr{};
   if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Grid12ProbeK)) || attr.maxThreadsPerBlock != 32) return false;
 #if AF2GRID12_ADA
   if (cc == 89)
-    return attr.binaryVersion == 89 && attr.ptxVersion == 89 &&
+    return attr.binaryVersion == 89 && attr.ptxVersion >= 89 &&
            configure89(af2Grid12InK<true, true>, IN_SMEM, maxSmem) &&
            configure89(af2Grid12InK<true, false>, IN_SMEM, maxSmem) &&
            configure89(af2Grid12OutGK, OUT_SMEM, maxSmem);
