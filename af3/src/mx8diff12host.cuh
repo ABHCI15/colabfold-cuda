@@ -55,7 +55,16 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int ldw, 
 inline bool active() {
   // Active on sm_120 (RTX 5090 / RTX PRO 6000) in `default` (--fp8, NO --approx, non-Chai-1).
   // Leaves --fp8 --approx (nvjet_qqhsh), --no-fp8, --no-fp8 --approx, --f32, and Chai-1 100% untouched!
+#if LF_MX8DF12_OPT_SM12
+  static const bool envOn = [] {
+    const char* s = std::getenv("LF_MX8DF12_OPT_SM12");
+    return !s || std::atoi(s) != 0;
+  }();
+  const bool ccOk = envOn ? (ccOf() == 120 || ccOf() == 121) : (ccOf() == 120);
+  return MXFP8_MODEL && fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && ccOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
   return MXFP8_MODEL && fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
 }
 
 inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, const std::string& wName, float alpha = 1.f) {
@@ -80,8 +89,18 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
 #if LF_DT_QKV12
 inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const std::string& wName) {
   static LF_TLS int asked = 0;      // (ready() loads kernels: not inside a capture)
+#if LF_MX8DF12_OPT_SM12
+  static const bool envOn = [] {
+    const char* s = std::getenv("LF_MX8DF12_OPT_SM12");
+    return !s || std::atoi(s) != 0;
+  }();
+  const bool ccOk = envOn ? (ccOf() == 120 || ccOf() == 121) : (ccOf() == 120);
+  if (!ccOk || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
+      lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
+#else
   if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
       lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
+#endif
   const bool side = SCRATCH_NS != nullptr;
   const Qkv16 takes = takesQkv16((int)rows, N, K, side);
   if (takes == Qkv16::no) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
