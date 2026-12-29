@@ -934,6 +934,7 @@ inline float* widenCols(const bf* x, int ld, size_t rows, int C) {
   else widenColsK<<<blocks(n), 256, 0, STREAM>>>(x, y, ld, rows, C);
   return y;
 }
+inline float* widen(const bf* x, size_t n) { return widenCols(x, 1, n, 1); }   // (a dense array)
 template <class OT>   // (o float, or bf16 for a module that keeps it so)
 inline void sdpaForwardBf(const Sdpa& a, const bf* q, int ldq, const bf* k, int ldk, const bf* v, int ldv, OT* o,
                           int ldo, float* lse) {

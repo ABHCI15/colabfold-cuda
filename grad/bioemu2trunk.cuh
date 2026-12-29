@@ -69,7 +69,8 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
                                                           wn[2]->w, wn[3]->w, y->v, N, Ca);
   }, [=, wn0 = wn[0], wn1 = wn[1], wn2 = wn[2], wn3 = wn[3], pC = &wC, pE = &wE](Node* y) {
     { FxScope fxs({{pC->g, pC->n}, {pE->g, pE->n}, {wn0->g, wn0->n}, {wn1->g, wn1->n}, {wn2->g, wn2->n}, {wn3->g, wn3->n}});
-      if (pC->g) atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
+      if (pC->g || pE->g || wn0->g || wn1->g || wn2->g || wn3->g)
+        atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
                                                            wn1->g, wn2->g, wn3->g, N, Ca); }
   });
   const int CP = W.dim(IE + "embed_atompair_ref_pos/weight", 0);
@@ -78,7 +79,8 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
   Node* geo = t.custom((size_t)N * WK, CP, [&](Node* y) {
     pairGeomK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(b.ref, b.uid, b.atomPad, wP.w, wD.w, wM.w, y->v, N, CP);
   }, [=, pP = &wP, pD = &wD, pM = &wM](Node* y) {
-    if (pP->g) pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
+    if (pP->g || pD->g || pM->g)
+      pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
   });
   Node* rc = t.relu(c);
   Node* cq = t.linear(rc, W.get(IE + "c_to_p_trans_q_1/weight"), nullptr, CP);
@@ -100,7 +102,7 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
   for (int i = 0; i < 3; ++i) {
     const std::string lp = IE + "atom_encoder_layers_" + std::to_string(i) + "/transformer_layer/";
     Node* pb = t.linear(t.layerNorm(p, &W.get(lp + a + "norm_z/weight"), nullptr), W.get(lp + a + "proj_z/weight"), nullptr, Ha);
-    Node* bias = t.custom((size_t)N * WK * Ha, 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(pb->v, y->v, N, Ha, false); },
+    Node* bias = t.custom(windowBiasElements(N, Ha), 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(pb->v, y->v, N, Ha, false); },
                           [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(y->g, pb->g, N, Ha, true); });
     Node* cond = layerCondition(g, c, lp, -1, 6 * Ca);
     q = conditioned(g, q, cond, lp, a, -1, bias, AttnShape{true, N, Ha, Ca / Ha, WK, b.atomPad});
@@ -304,7 +306,8 @@ inline void initBackward(Trunk& m, const TrunkBatch& b, const real* sIn, const r
     if (m.methEmb.g) methAddBK<<<blocks((size_t)T * m.Cs), 256, 0, STREAM>>>(dsInit, b.meth, m.methEmb.g, T, m.Cs); }
   m.sInit.backward(sIn, dsInit, dsIn, T, true);
   { FxScope fxs({{m.rP.g, m.rP.n}, {m.rT.g, m.rT.n}, {m.rE.g, m.rE.n}, {m.rC.g, m.rC.n}});
-    if (m.rP.g) relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(dzInit, b.asym, b.ent, b.res, b.sym, m.rP.g, m.rT.g, m.rE.g, m.rC.g, T, C); }
+    if (m.rP.g || m.rT.g || m.rE.g || m.rC.g)
+      relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(dzInit, b.asym, b.ent, b.res, b.sym, m.rP.g, m.rT.g, m.rE.g, m.rC.g, T, C); }
   if (m.methPair.g) zInitTermsBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.meth, b.bonds, b.cls, b.thr, m.fw.w, m.fb.w, m.methPair.g, m.bondW.g,
                                                  m.ccEnc.g, m.ccEncB.g, m.unspec.g, m.unsel.g, T, C);
   if (m.fw.g) zInitFourierBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.cls, b.thr, m.ccEnc.w, m.fw.w, m.fb.w, m.fw.g, m.fb.g, T, C);
