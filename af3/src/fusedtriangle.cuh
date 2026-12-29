@@ -2765,6 +2765,9 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #if LF_GRID_QG_PACK
                                                      , false
 #endif
+#if LF_VSMOOTH_SM89
+                                                     , vCorr
+#endif
                                                      );
           return;
         }
@@ -2773,6 +2776,9 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
                                                   kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f
 #if LF_GRID_QG_PACK
                                                   , kv8 && GRID_Q8.qs != 0.f && GRID_Q8.qgPack
+#endif
+#if LF_VSMOOTH_SM89
+                                                  , vCorr
 #endif
                                                   );
     };
