@@ -147,8 +147,11 @@ __global__ void shimMapTokensK(const int* t2r, float* zeroMask, int* rowTok, int
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= T) return;
   const int r = t2r[t];
-  if (r < 0) zeroMask[t] = 1.f;
-  else { zeroMask[t] = 0.f; if (r < R) rowTok[r] = t; }
+  zeroMask[t] = r < 0 ? 1.f : 0.f;
+  if (r < 0) return;
+  // Match the host shim's one-token-per-row check before scatterTokensK reads rows[r].
+  // Fail on the device for a malformed map so the valid path needs no host round trip.
+  if (r >= R || atomicCAS(rowTok + r, -1, t) != -1) __trap();
 }
 // per-(state, row) LayerNorm stats across all S hidden states in one launch (saved for backward)
 __global__ void shimStatsK(const float* const* __restrict__ states, float* __restrict__ mean, float* __restrict__ rstd,
@@ -399,6 +402,10 @@ inline void shimBackwardBf(Shim& m, const ShimSave& s, const real* dlmZ, const r
   linearBwdBf(m.proj, static_cast<const bf*>(s.offBf), dz1Bf, m.norm.b.g ? doff : (real*)nullptr, 1);
   if (m.norm.b.g) add(m.norm.b.g, doff, Cm);
   if (R == 0) return;
+  if (dstates.size() < (size_t)S) {
+    fprintf(stderr, "the shim expects at least %d state gradient pointers, %zu given\n", S, dstates.size());
+    exit(1);
+  }
   real* dsingle = ARENA.get((size_t)R * P);
   gatherTokensK<<<blocks((size_t)R * P), 256, 0, STREAM>>>(ds, s.rowTok, dsingle, R, P);
   bf* daccBf = bfGet((size_t)R * P);
