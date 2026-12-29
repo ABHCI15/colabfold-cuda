@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
-#include <string>
 
 namespace triwa {
 
@@ -52,11 +51,6 @@ inline int chunkRows(int C) {
 inline size_t chunkPadRows(int C, size_t cs) {
   return ((size_t)std::min<size_t>((size_t)chunkRows(C), cs) + 127) & ~(size_t)127;
 }
-
-// Defined in triwide_ada_host.cuh, which only the main TU includes: everything the launch tests
-// that needs neither the call's pointers nor its shape. The scratch lever calls it; translation
-// units that never instantiate the lever never need the definition.
-bool readyIn(const std::string& pre, int C, int K);
 
 constexpr uint32_t IN_A_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_B_BYTES = 128u * 64u;     // 8,192 B

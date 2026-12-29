@@ -1951,7 +1951,8 @@ inline bool triangleWhole(float* pair, int n, int C, int np
     return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
                                           {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
   }
-#if LF_TRI_WIDE_ADA
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  // (triwa::readyIn and runIn exist only in the main TU, so outside it these buffers are never taken.)
   // triwide_ada chunks every width isWideC() admits - 256, 320, 384, 448, 512 - not only 256, and takes
   // tri.adax and tri.adari for that chunk. Count them at every width, in one place, and ask triwa itself
   // whether the launch would run rather than restating its test here. Its form is the two e4m3 input
