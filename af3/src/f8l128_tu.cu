@@ -455,12 +455,18 @@ static bool prepKernelSm89(const void* fn) {
 }
 
 bool readySm89() {
+  // An sm_89 image made by an older compiler carries these kernels with an empty body (F8L128_DEV above), and its
+  // attributes look like the real ones': the compiler's version decides.
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
   return prepKernelSm89((const void*)flash8L128Sm12K<false, true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, false>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, false>);
+#else
+  return false;
+#endif
 }
 #endif
 
