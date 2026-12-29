@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstring>
+#include <mutex>
 #include "ln8.cuh"
 
 namespace goutgin12 {
@@ -87,8 +88,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   auto wAt = [](int k, int c) { return k * NC * 2 + (((c >> 3) ^ (k & 7)) << 4); };
   auto yAt = [](int r, int c) { return r * NC + (((c >> 4) ^ ((r >> 1) & 3)) << 4) + (c & 15); };
   auto zOff = [](int jl, int il, int c) -> int {
-    // Four 16-byte stores per row. Adjacent rows use opposite halves of the 32 banks.
-    const int ch = (c >> 3) ^ ((jl & 1) << 2) ^ (il & 7);
+    const int ch = (c >> 3) ^ (jl & 7) ^ ((jl & 1) << 2) ^ (il & 7);
     return ((jl * 16 + il) * 16 + ch) * 16 + (c & 7) * 2;
   };
   unsigned char* const sBuf = smem + 2 * STAGE;
@@ -138,7 +138,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) ldsm4(la[ks], Xw + xAt(lane & 15, ks * 16 + (lane >> 4) * 8));
     __syncwarp();
-#pragma unroll 1
+#pragma unroll
     for (int it = 0; it < 8; ++it) {
       const int u = it * 32 + lane, r = u >> 4, c = (u & 15) * 8;
       const bool ok = (r < lenJ);
@@ -240,9 +240,13 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
           mma16816(acc[2 * n2], la[ks], f[cur][0], f[cur][1]);
           mma16816(acc[2 * n2 + 1], la[ks], f[cur][2], f[cur][3]);
         }
-      const bool liveA = (g < lenJ), liveB = (g + 8 < lenJ);
-      const __nv_bfloat16* const pA = pair + (liveA ? (rowBase + (size_t)g) * C : 0);
-      const __nv_bfloat16* const pB = pair + (liveB ? (rowBase + (size_t)(g + 8)) * C : 0);
+      const int j0h = (int)blockIdx.x * 16, iWh = (int)blockIdx.y * 16 + warp;
+      const bool iLiveH = (iWh < n);
+      const int lenJh = iLiveH ? ((j0h + 16 > n) ? (n - j0h) : 16) : 0;
+      const size_t rowBaseH = iLiveH ? ((size_t)iWh * (size_t)n + (size_t)j0h) : 0;
+      const bool liveA = (g < lenJh), liveB = (g + 8 < lenJh);
+      const __nv_bfloat16* const pA = pair + (liveA ? (rowBaseH + (size_t)g) * C : 0);
+      const __nv_bfloat16* const pB = pair + (liveB ? (rowBaseH + (size_t)(g + 8)) * C : 0);
 #pragma unroll
       for (int b32 = 0; b32 < 2; ++b32) {
         const int cBase = hh * 64 + b32 * 32;
@@ -311,7 +315,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   const unsigned nk = ((unsigned)n + 63u) & ~63u;
   unsigned char* const Xs = Xw;
   uint8_t* const Ys = Xw;
-  const int wSwz = (warp & 1) << 2;  // zOff(warp, r, c) relative to the warp slice.
+  const int wSwz = (warp & 7) ^ ((warp & 1) << 2);
   auto xAt2 = [&](int r, int c) { return r * C * 2 + (((c >> 3) ^ (r & 7) ^ wSwz) << 4) + (c & 7) * 2; };
   {
     float4 scC[8], ofC[8];
@@ -427,22 +431,21 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
     if (ks + 1 < KS) ldsm4t(fb[cur ^ 1], wb + ((ks + 1) * 16 + kl) * 24 + cl);
     mma16816(bAcc, xa[ks], fb[cur][0], fb[cur][1]);
   }
+  half* const Bs = reinterpret_cast<half*>(Ys);
+  Bs[tig * 40 + g] = __float2half(LOG2E * bAcc[0]);
+  Bs[tig * 40 + 20 + g] = __float2half(LOG2E * bAcc[1]);
+  Bs[tig * 40 + g + 8] = __float2half(LOG2E * bAcc[2]);
+  Bs[tig * 40 + 20 + g + 8] = __float2half(LOG2E * bAcc[3]);
+  __syncwarp();
+  const int h = lane & 7, e = (lane >> 3) * 4;
   if constexpr (SWAP) {
-    half* const Bs = reinterpret_cast<half*>(Ys);
-    Bs[tig * 40 + g] = __float2half(LOG2E * bAcc[0]);
-    Bs[tig * 40 + 20 + g] = __float2half(LOG2E * bAcc[1]);
-    Bs[tig * 40 + g + 8] = __float2half(LOG2E * bAcc[2]);
-    Bs[tig * 40 + 20 + g + 8] = __float2half(LOG2E * bAcc[3]);
-    __syncwarp();
-    const int h = lane & 7, e = (lane >> 3) * 4;
     if (h < heads && e < len)
       *reinterpret_cast<uint2*>(bias + ((size_t)h * n + G) * stride + i0 + e) = *reinterpret_cast<const uint2*>(Bs + h * 20 + e);
-  } else {
+  } else if (h < heads && G < n) {
+    half* dst = bias + ((size_t)h * n + i0 + e) * stride + G;
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int h = tig * 2 + (e & 1), r = g + (e >> 1) * 8;
-      if (h < heads && r < len) bias[((size_t)h * n + i0 + r) * stride + G] = __float2half(LOG2E * bAcc[e]);
-    }
+    for (int k = 0; k < 4; ++k)
+      if (e + k < len) dst[(size_t)k * stride] = Bs[h * 20 + e + k];
   }
 #endif
 }
@@ -470,10 +473,14 @@ bool ready() {
   if ((size_t)a0.sharedSizeBytes + SMEM > (size_t)maxSmem ||
       (size_t)a1.sharedSizeBytes + SMEM > (size_t)maxSmem)
     return false;
-  if (cudaFuncSetAttribute(goutGin12K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess ||
-      cudaFuncSetAttribute(goutGin12K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
+  {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (cudaFuncSetAttribute(goutGin12K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess ||
+        cudaFuncSetAttribute(goutGin12K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
   }
   return true;
 }
@@ -487,7 +494,7 @@ bool launch(const half* gathered, const half* Wout, const half* WqRow,
             uint8_t* outQ8, uint8_t* k8, uint8_t* vt8, half* bias,
             int n, int heads, int stride, bool swap, float q8s,
             cudaStream_t stream) {
-  if (n <= 0 || heads <= 0 || heads > 8 || (stride & 7) != 0 || q8s == 0.f) return false;
+  if (n <= 0 || heads <= 0 || heads > 8 || stride < n || (stride & 7) != 0 || q8s == 0.f) return false;
   if (!gathered || !Wout || !WqRow || !lnScaleRow || !lnOffsetRow || !pair ||
       !lnScaleCol || !lnOffsetCol || !WqCol || !WbCol || !outQ8 || !k8 || !vt8 || !bias)
     return false;

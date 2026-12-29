@@ -73,6 +73,9 @@ inline bool tryRun(const half* gathered, const half* Wout, const half* WqRow,
     return false;
   if (!readyDev()) return false;
   CK(cudaGetLastError());
+  // When n < stride, match stock's zeroed bias tail columns [n..stride-1] on reused grid.bias (covers both swap modes).
+  if (n < stride)
+    CK(cudaMemsetAsync(biasBuf, 0, (size_t)heads * (size_t)n * (size_t)stride * sizeof(half), STREAM));
   if (!launch(gathered, Wout, WqRow, lnScaleRow, lnOffsetRow, qbRow, obRow, pair,
               FUSE.lnScaleCol, FUSE.lnOffsetCol, FUSE.WqCol, FUSE.WbCol,
               reinterpret_cast<uint8_t*>(outBuf), kv8Buf, vt8Buf, biasBuf,
