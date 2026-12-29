@@ -197,10 +197,11 @@ constexpr float H_SCALE = 16.f;
 // (`w1`..`b2`: the four tensors' resolved names - the trunk's wn(); bias names may be absent)
 inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, size_t rows, int P, int hidden,
                              const std::string& tr, const std::string& w1n, const std::string& b1n,
-                             const std::string& w2n, const std::string& b2n) {
+                             const std::string& w2n, const std::string& b2n,
+                             F8* h8Ext = nullptr, half* o16Ext = nullptr) {
   (void)tr;
   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
-  F8* h8 = scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
+  F8* h8 = h8Ext ? h8Ext : scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
   half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
   const __nv_bfloat16* b1 = biasAs<__nv_bfloat16>(b1n);
   lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
@@ -210,7 +211,7 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
   if (PAIRS_ALL_LIVE) {
     lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z, CUDA_R_16F, z, CUDA_R_16F, epi2, b2, CUDA_R_16F);
   } else {
-    half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
+    half* o = o16Ext ? o16Ext : scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
     lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 0.f, o, CUDA_R_16F, o, CUDA_R_16F, epi2, b2, CUDA_R_16F);
     maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
   }
