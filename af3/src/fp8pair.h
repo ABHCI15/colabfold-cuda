@@ -28,6 +28,9 @@ constexpr size_t triIn8Smem() {
 #ifndef LF_TRIOUT_G8_SM89
 #define LF_TRIOUT_G8_SM89 1
 #endif
+#ifndef LF_TRIOUT_G8_HI_SM12
+#define LF_TRIOUT_G8_HI_SM12 1  // 1: enable triOutG8 on high-SM sm_120 (sms >= 170) once triangle working set exceeds L2
+#endif
 constexpr size_t triOutG8Smem() { return (size_t)32768 + 16384 + 1024 + 8 * 6144; }
 bool triOutG8Compiled();      // (the kernel for this card is in the binary; its shared memory is set)
 // pair += (LN_c(prod) Wout) sigmoid(LN(pair) Wg): Wo Wout's 32-column tiles, Wg8 the gating linear's part of triIn8K's e4m3 tiles, tr: triIn8K read the pair transposed
