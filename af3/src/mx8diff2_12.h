@@ -33,6 +33,9 @@
 #ifndef LF_MX8DF2_WAVES_SM12
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
+#ifndef LF_MX8DF2_1P_SM12
+#define LF_MX8DF2_1P_SM12 1       // 1: 2-CTA single-pass zero-scratch half->MXFP8 GEMM on sms >= 170 when tiles64 <= 2*sms
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +76,15 @@ void quantUpSwiglu2W(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I,
 bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha,
                 unsigned* ovf, cudaStream_t stream, bool side = false);
+
+#if LF_MX8DF2_1P_SM12
+// Single-pass zero-scratch 2-CTA TMA half->MXFP8 GEMM (32x192 / 64x192, ST=2, 0-ULP bit-exact to
+// quantF16 + launchGemm). Active on sms >= 170 when !side, N % 192 == 0, K % 128 == 0, and
+// tiles64 <= 2 * sms (one full 2-CTA/SM wave). Returns false to fall back to 2-pass quantF16 + launchGemm.
+bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
+                  half* Y, int M, int N, int K, int Np, int ldy, float alpha,
+                  unsigned* ovf, cudaStream_t stream, bool side = false);
+#endif
 
 // Multi-CTA 49.7 KB Fused 2-way Up + FP32 SwiGLU + Per-32 UE8M0 MXFP8 Quantizer (U2_128x128_ST3):
 //   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (I%128==0, Mp=(M+127)&~127).

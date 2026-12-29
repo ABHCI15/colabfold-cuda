@@ -134,6 +134,10 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
                     X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
   fl90::PV_HACC_USED = true;
+#if LF_MX8DF2_1P_SM12
+  if (!quantized && launchGemm1P(X, p.weVG->w8, p.weVG->sf, qkvg + nHalf, M, nHalf, C, p.weVG->Np, ldy, 1.f, p.ovf, STREAM, SCRATCH_NS != nullptr))
+    return true;
+#endif
   if (!quantized) quantF16(X, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
   return launchGemm(p.x8, p.sfX, p.weVG->w8, p.weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, p.weVG->Np, ldy, 1.f, p.ovf, STREAM);
 }
@@ -152,6 +156,12 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
   const WEntry* we = packedWeight(wPtr, inK, outN, outN, 0, 0, ovf);
   if (!we) return false;
   const int M = (int)rows;
+#if LF_MX8DF2_1P_SM12
+  if (launchGemm1P(X, we->w8, we->sf, Y, M, outN, inK, we->Np, outN, alpha, ovf, STREAM, SCRATCH_NS != nullptr)) {
+    fl90::PV_HACC_USED = true;
+    return true;
+  }
+#endif
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
   uint8_t* x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)inK);
