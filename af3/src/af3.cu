@@ -1555,12 +1555,21 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
-#if LF_FL8_SP_SEER_SM12 != 0 && LF_FL_SEER_MEAN64
+#if LF_FL8_SP_SEER_SM12 != 0 && LF_FL_SEER_MEAN64 && LF_FLASH8H_SM12 && LF_FP8_ATTN
     const bool seer8Sm12Model = (LF_FL8_SP_SEER_SM12 >= 2) ? true : seer8Model;
-    const bool wantMean8Sm12 = seer8Sm12Model && fast &&
+    const bool seer8Sm12HeadsOk =
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == seer::SELECTOR_HEADS &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == 32;
+    const bool wantMean8Sm12 = seer8Sm12Model && seer8Sm12HeadsOk && fast &&
         (ccOf() == 120 || ccOf() == 121) && fp8Attn() &&
         approxAllowed(2) && lfmath::allowApprox() && flSpLimit > 0 &&
         t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+        !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n) &&
+#endif
         !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         (MASK_ALL_ONES || !t.pairMask) && seer::meanSelectorSm12Ready() &&

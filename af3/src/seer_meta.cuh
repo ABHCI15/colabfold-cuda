@@ -27,7 +27,7 @@
 #ifndef LF_FL8_SP_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 0   // opt-in Blackwell sm_120/sm_121 port of #1190 (1: OpenBind-0/Boltz-2/RF3; 2: all C=128 models)
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL8_SP_SEER_SM12 != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
