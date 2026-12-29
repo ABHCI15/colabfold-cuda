@@ -23,6 +23,7 @@ inline constexpr int    NC       = 64;
 inline constexpr int    WARPS    = 16;
 inline constexpr size_t STAGE    = (size_t)C * NC * 2;                     // 16,384 B
 inline constexpr size_t SMEM     = 2 * STAGE + (size_t)WARPS * 16 * C * 2; // 98,304 B (<= 101,376 B, 1 CTA/SM)
+static_assert(SMEM == 98304 && SMEM + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
 
 // Per-device SMEM + sm_120 SASS readiness check (call outside CUDA Graph capture).
 bool ready();

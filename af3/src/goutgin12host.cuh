@@ -69,21 +69,22 @@ inline bool tryRun(const half* gathered, const half* Wout, const half* WqRow,
         (uintptr_t)FUSE.WqCol | (uintptr_t)FUSE.WbCol | (uintptr_t)outBuf | (uintptr_t)kv8Buf |
         (uintptr_t)vt8Buf | (uintptr_t)biasBuf) & 15u) != 0)
     return false;
-  if ((qbRow && (((uintptr_t)qbRow & 7u) != 0)) || (obRow && (((uintptr_t)obRow & 15u) != 0)))
+  if ((qbRow && (((uintptr_t)qbRow & 7u) != 0)) || (obRow && (((uintptr_t)obRow & 7u) != 0)))
     return false;
   if (!readyDev()) return false;
-  const bool ok = launch(gathered, Wout, WqRow, lnScaleRow, lnOffsetRow, qbRow, obRow, pair,
-                         FUSE.lnScaleCol, FUSE.lnOffsetCol, FUSE.WqCol, FUSE.WbCol,
-                         reinterpret_cast<uint8_t*>(outBuf), kv8Buf, vt8Buf, biasBuf,
-                         n, heads, stride, FUSE.swap, FUSE.q8s, STREAM);
-  if (ok) {
-    FUSE.out = outBuf;
-    FUSE.kv8 = kv8Buf;
-    FUSE.vt8 = vt8Buf;
-    FUSE.bias = biasBuf;
-    FUSE.done = true;
-  }
-  return ok;
+  CK(cudaGetLastError());
+  if (!launch(gathered, Wout, WqRow, lnScaleRow, lnOffsetRow, qbRow, obRow, pair,
+              FUSE.lnScaleCol, FUSE.lnOffsetCol, FUSE.WqCol, FUSE.WbCol,
+              reinterpret_cast<uint8_t*>(outBuf), kv8Buf, vt8Buf, biasBuf,
+              n, heads, stride, FUSE.swap, FUSE.q8s, STREAM))
+    return false;
+  CK(cudaGetLastError());
+  FUSE.out = outBuf;
+  FUSE.kv8 = kv8Buf;
+  FUSE.vt8 = vt8Buf;
+  FUSE.bias = biasBuf;
+  FUSE.done = true;
+  return true;
 }
 
 }  // namespace goutgin12
