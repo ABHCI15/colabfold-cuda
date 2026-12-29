@@ -1123,12 +1123,9 @@ inline bool runSwigluFp8(const float* h, __nv_fp8_e4m3* x8, float* sxOut, size_t
   return false;
 }
 
-// --fast and ONE chain (every query attends every key): the attention as af3's flash kernel - f16 operands, f32
-// accumulation, the scores never written - where it was two f32 SGEMMs round a softmax of [heads, R, R] f32 scores in
-// memory (ESM-C 6B at 1,026 rows: 168 MB of scores a layer, moved four times, in 80 layers). flashGrid reads a
-// [q | k | v | gate] row of 4C a position and a bias: the gate at f16's largest (sigmoid of it is 1.0 in f32) and a
-// single zero bias row read at stride 0 by every head and query. Not byte-identical to the f32 path: biohub's own
-// model runs ESM-C in bf16 on CUDA. Several chains (keys of another chain excluded) keep the f32 path.
+// The fast tower uses flash within one chain, optionally also for disjoint runs of chains. The packed
+// [q | k | v | gate] rows have f16's largest gate (sigmoid is 1 in f32). The 2R form accumulates QK in
+// f16, the general form in f32. Both accumulate PV in f32 and return f16, so rounding differs from SGEMM.
 inline LF_TLS bool ESMC_ONE_CHAIN = false;
 __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ qkv,
                               half* __restrict__ qkvg, size_t R, int C) {
@@ -1141,13 +1138,50 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   row[2 * C + c] = __float2half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
   row[3 * C + c] = __float2half(65504.f);
 }
+
+#ifndef LF_ESMC_CHAIN_FLASH
+#define LF_ESMC_CHAIN_FLASH 0
+#endif
+
+struct EsmcChainBatch { size_t start; int len; size_t count; };
+
+inline bool esmcFlash2R() {
+  return !flashRegStaged() && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>());
+}
+
+// Only distinct runs partition the keys exactly as softmaxSeq does. Plan once for the whole tower.
+inline std::vector<EsmcChainBatch> esmcChainBatches(const std::vector<int>& seq, const Esmc& e) {
+  const int heads = e.heads;
+  // grid.y is batch * heads. Keep even the generic ropeK index (rows * heads * 32) in int.
+  if (heads <= 0 || heads > 65535 || seq.size() > INT32_MAX / 32u / heads) return {};
+  if (e.model != heads * 64 || FLASH_QLO || FLASH_QHI) return {};
+  // flashGridHalfLaunch checks two stages even when using register staging.
+  if (!esmcFlash2R() && !fitsSmem(2 * faStage<64, 4, FA_BK>())) return {};
+  const size_t maxBatch = 65535 / heads;
+  std::set<int> seen;
+  std::vector<EsmcChainBatch> batches;
+  for (size_t start = 0, end; start < seq.size(); start = end) {
+    if (!seen.insert(seq[start]).second) return {};
+    end = start + 1;
+    while (end < seq.size() && seq[end] == seq[start]) ++end;
+    const int len = (int)(end - start);
+    if (!batches.empty() && batches.back().len == len && batches.back().count < maxBatch)
+      ++batches.back().count;
+    else
+      batches.push_back({start, len, 1});
+  }
+  return batches;
+}
+
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
-                      bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false) {
+                      bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false,
+                      const std::vector<EsmcChainBatch>* chainRuns = nullptr) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   bool useHalf = FAST;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
-  const bool flashHere = useHalf && ESMC_ONE_CHAIN && C == e.heads * 64;
+  const bool segmented = LF_ESMC_CHAIN_FLASH && chainRuns && !chainRuns->empty();
+  const bool flashHere = useHalf && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64;
   const bool fuseQkvEpi = fp8 && flashHere && cosSin && (C == 960 || C == 1152 || C == 2560);
   float* qkv = nullptr;
   const float* qkvSw = nullptr;
@@ -1216,16 +1250,23 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
     half* ctxh = scratch<half>("esmc.ctxh", R * C);
-    // flashGrid2R's 64-wide form with no bias tile (NB) where cp.async staging fits: one chain's [R x R] attention a head,
-    // 64 queries a block. flashGrid's general kernel (a zero bias row read every key tile) took 14.0 ms of a 750-residue
-    // fold's ESM-C 6B on a GH200 (80 layers, 40 heads) against cuDNN's 2.5 in biohub's esm
-    if (!flashRegStaged() && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
-      flashGrid2RRun<64, 4, 48, 1, 1, true>(qkvg, nullptr, 0, ctxh, (int)R, e.heads, 1, 0.125f, nullptr);
-    } else {
-      half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
+    const bool twoR = esmcFlash2R();
+    half* zeroBias = nullptr;
+    if (!twoR) {
+      zeroBias = scratch<half>("esmc.zerobias", R + 256);
       CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
-      flashGrid<half>(qkvg, zeroBias, 0, nullptr, ctxh, (int)R, e.heads, 64, 0, 1, false, 0.125f);
     }
+    // RoPE and packing use global positions. Only attention sees local rows. Both launchers advance
+    // by len * 4C inputs and len * C outputs per batch member, aligned since C is a multiple of 64.
+    auto attend = [&](size_t start, int len, size_t count) {
+      const half* in = qkvg + start * 4 * C;
+      half* out = ctxh + start * C;
+      if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true>(in, nullptr, 0, out, len, e.heads, count, 0.125f, nullptr);
+      else flashGrid<half>(in, zeroBias, 0, nullptr, out, len, e.heads, 64, 0, count, false, 0.125f);
+    };
+    if (segmented) {
+      for (const auto& run : *chainRuns) attend(run.start, run.len, run.count);
+    } else attend(0, (int)R, 1);
     if (fp8 && !afterAttention) {
       auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
       float* sx = scratch<float>("esmc.x8scale", R);
@@ -1315,6 +1356,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       int lastState = -1, bool singleChain = false, bool matchFold = false) {
   size_t R = e.rows; int C = e.model;
+  std::vector<EsmcChainBatch> chainRuns;
   ESMC_ONE_CHAIN = singleChain;
   if (!singleChain) {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
@@ -1323,6 +1365,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
       CK(cudaMemcpyAsync(h.data(), seq, R * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
       ESMC_ONE_CHAIN = std::all_of(h.begin(), h.end(), [&](int v) { return v == h[0]; });
+      if (LF_ESMC_CHAIN_FLASH && !ESMC_ONE_CHAIN && FAST) chainRuns = esmcChainBatches(h, e);
     }
   }
   float* x = scratch<float>("esmc.x", R * C);
@@ -1359,7 +1402,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
     onState(l, x);
     if (l == lastState) return;
-    esmcBlock(e, x, seq, l, cosSin, foldNorm);
+    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, &chainRuns);
   }
   float* last = scratch<float>("esmc.last", R * C);
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);
