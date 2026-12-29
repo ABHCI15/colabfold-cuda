@@ -34,6 +34,13 @@ inline State& state() {
 
 inline void clearCache() {
   State& s = state();
+#if LF_AF2_OPM_ADA_SM12
+  int restore = -1;
+  if (!s.cache.empty()) {
+    CK(cudaGetDevice(&restore));
+    if (restore != s.device) CK(cudaSetDevice(s.device));
+  }
+#endif
   for (auto& kv : s.cache) {
     if (kv.second.w8) CK(lfFree(kv.second.w8));
     if (kv.second.scW) CK(lfFree(kv.second.scW));
@@ -41,10 +48,9 @@ inline void clearCache() {
   s.cache.clear();
   s.prepared = false;
 #if LF_AF2_OPM_ADA_SM12
-  if (s.device >= 0) {
-    s.device = s.readySt = -1;
-    s.ovf = nullptr;
-  }
+  if (restore >= 0 && restore != s.device) CK(cudaSetDevice(restore));
+  s.device = s.readySt = -1;
+  s.ovf = nullptr;
 #endif
 }
 
@@ -83,19 +89,33 @@ inline void prepareModel() {
 #if LF_AF2_OPM_ADA_SM12
   const int cc = ccOf();
   const bool sm12 = sm12Enabled(cc);
-  if (cc != 89) {
-    if (!sm12 || cudaPeekAtLastError() != cudaSuccess || !fp8Tensor() || LF_FP8_EMULATE ||
-        !f8m::on() || !fitsSmem(ADA_SMEM)) return;
-    int dev;
-    if (!probeOk(cudaGetDevice(&dev)) || !readySm12(cc, dev)) return;
-    unsigned* ovf = fl90::pvOvfDev();
-    cudaPointerAttributes attr{};
-    if (!ovf || !probeOk(cudaPointerGetAttributes(&attr, ovf)) || attr.device != dev) return;
-    s.device = dev;
-    s.ovf = ovf;
-    s.readySt = 1;
+  if (!sm12 && cc != 89) return;
+  if (cc == 89 && LF_AF2_OPM_ADA < 2 && lfmath::allowApprox()) return;
+  if (!FAST || !fp8Tensor() || LF_FP8_EMULATE || !f8m::on() || !fitsSmem(ADA_SMEM)) return;
+
+  // Both builds of the probe have 32 threads. ccOf() is process-wide.
+  int dev;
+  if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaGetDevice(&dev))) return;
+  if (sm12) {
+    if (!readySm12(cc, dev)) return;
   } else {
-#endif
+    int major, minor;
+    if (!probeOk(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev)) ||
+        !probeOk(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev)) ||
+        10 * major + minor != cc || !ready()) return;
+  }
+  unsigned* ovf = fl90::pvOvfDev();
+  cudaPointerAttributes attr{};
+  if (!ovf || !probeOk(cudaPointerGetAttributes(&attr, ovf)) || attr.device != dev) return;
+  s.device = dev;
+  s.ovf = ovf;
+  s.readySt = 1;
+  auto allocated = [&](cudaError_t e) {
+    if (e == cudaSuccess) return true;
+    if (e == cudaErrorMemoryAllocation && cudaPeekAtLastError() == e) (void)cudaGetLastError();
+    return false;
+  };
+#else
   if (LF_AF2_OPM_ADA < 2 && lfmath::allowApprox()) return;     // (a flag of the process: af2_msa_ada.h)
   if (ccOf() != 89 || !FAST || !fp8Tensor() || LF_FP8_EMULATE || !f8m::on() || !fitsSmem(ADA_SMEM)) return;
   if (s.readySt < 0) {
@@ -105,13 +125,6 @@ inline void prepareModel() {
       if (!s.ovf) s.readySt = 0;
     }
   }
-#if LF_AF2_OPM_ADA_SM12
-  }
-  auto allocated = [&](cudaError_t e) {
-    if (e == cudaSuccess) return true;
-    if (!sm12 || (e == cudaErrorMemoryAllocation && cudaPeekAtLastError() == e)) (void)cudaGetLastError();
-    return false;
-  };
 #endif
   if (s.readySt != 1 || !s.ovf) return;
 
@@ -137,7 +150,7 @@ inline void prepareModel() {
       uint8_t* w8 = nullptr;
       float* scW = nullptr;
 #if LF_AF2_OPM_ADA_SM12
-      if (sm12 && cudaPeekAtLastError() != cudaSuccess) return false;
+      if (cudaPeekAtLastError() != cudaSuccess) return false;
       if (!allocated(keptMalloc(&w8, (size_t)128 * 1024))) return false;
       if (!allocated(keptMalloc(&scW, (size_t)4 * 128 * sizeof(float)))) {
 #else
@@ -158,7 +171,7 @@ inline void prepareModel() {
       }
       s.cache[key] = pw;
 #if LF_AF2_OPM_ADA_SM12
-      if (sm12 && cudaPeekAtLastError() != cudaSuccess) return false;
+      CK(cudaGetLastError());
 #endif
     }
     return true;
@@ -184,11 +197,6 @@ inline bool runHost(const std::string& key, const half* L, const half* R,
   } else {
     if (!sm12Enabled(cc) || (PAIR16 && LF_PAIR_FP16) || ((uintptr_t)norm & 3) ||
         S > 65535 * 128 || n > 4 * 65535) return false;
-    // ccOf() is process-wide. A device switch must never reuse a worker's
-    // packed weights, launch configuration or overflow flag.
-    int dev;
-    if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaGetDevice(&dev)) ||
-        dev != state().device || state().ovf != fl90::pvOvfSlot()) return false;
   }
 #else
   if (ccOf() != 89 || O != 32 || n < 192 || S <= OPM_SHALLOW) return false;
@@ -203,6 +211,12 @@ inline bool runHost(const std::string& key, const half* L, const half* R,
 
   const State& s = state();
   if (!s.prepared || s.readySt != 1 || !s.ovf) return false;
+#if LF_AF2_OPM_ADA_SM12
+  // The mirrors and the overflow slot must belong to the executing device.
+  int dev;
+  if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaGetDevice(&dev)) ||
+      dev != s.device || s.ovf != fl90::pvOvfSlot()) return false;
+#endif
 
   auto it = s.cache.find(key);
   if (it == s.cache.end() || it->second.srcW != wOut) return false;
@@ -223,7 +237,14 @@ inline bool runHost(const std::string& key, const half* L, const half* R,
   float* scL = scratch<float>("fopm.scl89", nLrows);
   float* scR = scratch<float>("fopm.scr89", nRrows);
   fl90::PV_HACC_USED = true;
+#if LF_AF2_OPM_ADA_SM12
+  const bool ran = run(PAIR16, L, R, Lt8, Rt8, scL, scR, it->second, bias, norm, pair, n, S, s.ovf, STREAM);
+  // Never fall through to a second residual update after a failed launch.
+  CK(cudaGetLastError());
+  return ran;
+#else
   return run(PAIR16, L, R, Lt8, Rt8, scL, scR, it->second, bias, norm, pair, n, S, s.ovf, STREAM);
+#endif
 }
 
 }  // namespace af2opm89

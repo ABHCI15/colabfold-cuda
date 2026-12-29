@@ -842,9 +842,15 @@ bool run(bool pair16, const half* L, const half* R,
   } else {
     opmAmaxLRAdaK<<<dim3((unsigned)(nI * 8), 2u), 256, 0, stream>>>(
         L, R, scL, scR, n, S, nI, nJ, ovf);
+#if LF_AF2_OPM_ADA_SM12
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+#endif
     opmQuantTransLRAdaK<<<dim3((unsigned)(nI * 8), (unsigned)(Sp >> 7)), 256, 0, stream>>>(
         L, R, scL, scR, Lt8, Rt8, n, S, Sp, nI, nJ);
   }
+#if LF_AF2_OPM_ADA_SM12
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
+#endif
 
   const float invNorm = 1.f / (1e-3f + (float)S);
   const unsigned grid = (unsigned)(nI * nJ);
