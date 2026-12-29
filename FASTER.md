@@ -1027,6 +1027,9 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `LF_DT_F16_WAVE12` 1 | Osyden (#1039) | the same cards, `--no-fp8`, and in `--fp8` the 16-bit query and key product up to 3,000 rows | The denoiser's 16-bit products choose among their four tiles by costs measured on 188 SMs. Same bytes. RTX PRO 6000, `--no-fp8`, denoiser: OpenBind-0 -3.3, -2.7, -1.8 and -3.5% at 800, 1,000, 1,200 and 1,400 tokens, level at 600; Boltz-2 -2.2% at 1,000; Protenix-2 -3.2% at 800. |
 | `LF_MX8TR_WAVES_SM12` 1 | Osyden (#1040) | the same cards, `--fp8`, pair transition at about 150 to 220 tokens | One block an SM where two would leave some SMs doubled up. Same bytes. RTX PRO 6000 at 200 tokens, trunk: OpenBind-0 -0.8%, Boltz-2 -0.4%. |
 | Training: the B200 backward attention in every build | an0308x (#1037), CODEX | `grad/`, B200 | Builds without the AF3 headers fell back to the older kernel. A Pairformer block's backward pass in 16-bit: 8.3 to 6.9 ms at 512 tokens, 21.6 to 16.6 ms at 768. |
+| #1043 | AKSHAY; review, test and shared-memory layout CODEX | the trainers, 16-bit pair, every card | The triangle product's centre norm reads and writes the 16-bit planes itself, with no 32-bit copy between. Gradients of the norm's own weights differ in the last digits (another order of the sums). One Pairformer block at 768 tokens, forward and backward: B200 25.4 to 24.7 ms, A100 77.2 to 75.7 ms. |
+| `visibleGpus()` | PLUMB | every card, `--gpus` | The cards are counted from their device files where a container hides `/proc/driver` (on `main` as #1045). |
+| (this batch) | CODEX | AF3-type models over several cards | The confidence head no longer computes, copies or gathers the predicted distance error, which no output reads. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
