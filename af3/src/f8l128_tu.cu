@@ -1,8 +1,8 @@
-// f8l128_tu.cu - GeForce Blackwell (sm_120 / sm_121) 128x2 BK=64 swizzled-Bias FP8 (e4m3) grid attention.
-// Guarded strictly by #if LF_F8L128_SM12 (empty TU when 0) and device body guarded by sm_120/sm_121 (CUDA >= 12.8)
-// so 7-arch builds (sm_75,80,89,90a,100a,120,121) stay 100% clean.
+// f8l128_tu.cu - GeForce Blackwell (sm_120 / sm_121) and Ada (sm_89) 128x2 BK=64 swizzled-Bias FP8 (e4m3) grid attention.
+// Guarded strictly by #if LF_F8L128_SM12 || LF_F8L128_SM89 (empty TU when both 0) and device body guarded by sm_120/sm_121/sm_89 (CUDA >= 12.8)
+// so 7-arch builds (sm_75,80,86,89,90a,100a,120a) stay 100% clean.
 #include "f8l128.h"
-#if LF_F8L128_SM12
+#if LF_F8L128_SM12 || LF_F8L128_SM89
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
@@ -11,7 +11,9 @@ namespace f8l128 {
 static_assert(SMEM <= 101376 && 2 * (SMEM + 1024) <= 101376, "fits sm_12x 99 KB max dynamic SMEM at 2 CTAs/SM");
 static_assert((size_t)WARPS * RR * 16 * (32 * 4 + 32) <= SMEM, "epilogue Es fits stages");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210) && \
+#if defined(__CUDA_ARCH__) && \
+    ((LF_F8L128_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
+     (LF_F8L128_SM89 && __CUDA_ARCH__ == 890)) && \
     defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 #define F8L128_DEV 1
 #else
@@ -437,6 +439,30 @@ bool ready() {
          prepKernel((const void*)flash8L128Sm12K<false, false, false>) &&
          prepKernel((const void*)flash8L128Sm12K<true,  false, false>);
 }
+
+#if LF_F8L128_SM89
+static bool prepKernelSm89(const void* fn) {
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+bool readySm89() {
+  return prepKernelSm89((const void*)flash8L128Sm12K<false, true,  true>) &&
+         prepKernelSm89((const void*)flash8L128Sm12K<true,  true,  true>) &&
+         prepKernelSm89((const void*)flash8L128Sm12K<false, false, true>) &&
+         prepKernelSm89((const void*)flash8L128Sm12K<true,  false, true>) &&
+         prepKernelSm89((const void*)flash8L128Sm12K<false, false, false>) &&
+         prepKernelSm89((const void*)flash8L128Sm12K<true,  false, false>);
+}
+#endif
 
 template <bool SPEC, bool LINES, bool NOGATE>
 static void launchImpl(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias,
