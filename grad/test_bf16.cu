@@ -322,6 +322,9 @@ int main(int argc, char** argv) {
       setBf16(arm >= 1);
       ps.zeroGrad(); ARENA.reset();
       auto s = af3::pairformerForward(b, d, pair, sing, pm, pm, seq, nullptr, po, so, n);
+      if (s.sa.bf != (arm != 0) || (s.sa.bf && (!s.sa.W || !s.sa.og))) {
+        fprintf(stderr, "pairformer missed single attention precision arm %d\n", arm); ++fails;
+      }
       af3::pairformerBackward(b, d, s, pm, pm, seq, ctp, cts, dp, ds, nullptr);
       GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
       r[arm].out = {hostv(po, nn * Cz), hostv(so, (size_t)n * Cs), hostv(dp, nn * Cz), hostv(ds, (size_t)n * Cs)};
@@ -338,6 +341,30 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < ps.all.size(); ++i) { Acc a; rms(r[2].grads[i], r[1].grads[i], &a); all.e += a.e; all.y += a.y;
       const double t = sqrt(a.e / std::max(a.y, 1e-30)); if (t > worst) { worst = t; wn = ps.all[i]->name; } }
     printf("  %-60s %.2e\n  worst tensor (%s) %.2e\n", "every parameter gradient", sqrt(all.e / all.y), wn.c_str(), worst);
+
+    // Isolate the parallel single track (constant gate offset, float pair gradient), an odd tail,
+    // and a separate additive bias and its head-summed gradient. Reuse prefixes of the n=80 inputs.
+    const int m = 37;
+    const size_t mm = (size_t)m * m, sc = (size_t)m * Cs, pc = mm * Cz;
+    b.single.gateConst = 1;
+    Run one[2];
+    const bool oldDet = DETERMINISTIC;
+    setDeterministic(true);
+    for (int arm = 0; arm < 2; ++arm) {
+      setBf16(arm != 0);
+      ARENA.reset(); ps.zeroGrad();
+      float *out = ARENA.zeros(sc), *dx = ARENA.zeros(sc), *dz = ARENA.zeros(pc), *de = ARENA.zeros(mm);
+      auto s = af3::singleForward(b.single, sing, pair, seq, ctp, out, m);
+      if (s.bf != (arm != 0)) { fprintf(stderr, "single attention missed requested precision\n"); ++fails; }
+      af3::singleBackward(b.single, s, seq, cts, dx, dz, de);
+      GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+      one[arm].out = {hostv(out, sc), hostv(dx, sc), hostv(dz, pc), hostv(de, mm),
+                      hostv(b.single.q.b.g, Hs * Ds), hostv(b.single.pairProj.w.g, Cz * Hs)};
+    }
+    setDeterministic(oldDet);
+    const char* what[] = {"update", "d single", "d pair", "d extra", "d query bias", "d pair projection"};
+    printf("AF3 single attention (n 37, gate +1, extra, fixed reductions)\n");
+    for (int i = 0; i < 6; ++i) report(what[i], rms(one[1].out[i], one[0].out[i]), 3e-2);
   }
   // Count only launches from the existing AF2/AF3 blocks here, before invoking the helpers directly.
   if (!triCenterFwdRuns || !triCenterBwdRuns) {
