@@ -3235,9 +3235,9 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
                         !fusedRowGin && !fusedColGin && tc5af2grid::ready();
-    uint8_t* vt8 = ((f8 && ccMajor() == 12 && (L >= 512 || useAf2Grid12)) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    uint8_t* vt8 = ((f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12)) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
 #else
-    uint8_t* vt8 = f8 && ccMajor() == 12 && (L >= 512 || useAf2Grid12) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    uint8_t* vt8 = f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
 #endif
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
