@@ -29,6 +29,11 @@
 #ifndef LF_DIFF_I8_SM89
 #define LF_DIFF_I8_SM89 1
 #endif
+// #1139. Ada OpenBind-0 under --approx, with QKVg still in FP16 by default.
+// An explicit LF_DIFF_E8_OB0_SM89=1 selects the E4M3 experiment instead.
+#ifndef LF_DIFF_I8_ADA_APPROX_OB0
+#define LF_DIFF_I8_ADA_APPROX_OB0 0
+#endif
 // On Ada (sm_89), keep QKVg in exact FP16 by default when LF_DIFF_I8_SM89=1 (running Out,
 // SwiGLU Up, and Down in INT8 IMMA). Ablation across 6 complexes x 2 seeds showed V/G INT8 was the
 // dominant drift source on OpenBind-0 and Protenix-2; keeping QKVg in FP16 cuts RMSD drift 39-60%
