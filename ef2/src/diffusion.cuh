@@ -84,12 +84,13 @@ joinPairRelNorm256K(const float* __restrict__ z, RelIdx rel, float* __restrict__
     yr[c] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
   }
 }
-__global__ void siluMulK(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n) {
+// out may replace a (transitionLayer passes a for both). b has its own storage.
+__global__ void siluMulK(const float* a, const float* __restrict__ b, float* out, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)out) & 15) == 0) {
     size_t n4 = n >> 2;
     if (t < n4) {
-      float4 av = __ldg(reinterpret_cast<const float4*>(a) + t);
+      float4 av = reinterpret_cast<const float4*>(a)[t];
       float4 bv = __ldg(reinterpret_cast<const float4*>(b) + t);
       reinterpret_cast<float4*>(out)[t] = make_float4(siluF(av.x) * bv.x, siluF(av.y) * bv.y, siluF(av.z) * bv.z, siluF(av.w) * bv.w);
     }
@@ -307,8 +308,9 @@ __global__ void decoderOutEdm128K(const float* __restrict__ q, const float* __re
     xDenoised[base + 2] = fmaf(l2, __ldg(xNoisy + base + 2), l3 * d2);
   }
 }
-__global__ void addRowK(float* __restrict__ x, const float* __restrict__ row, size_t rows, int C,
-                        const float* __restrict__ base = nullptr) {
+// base defaults to null (in-place on x); avoid __restrict__/__ldg on src/x.
+__global__ void addRowK(float* x, const float* __restrict__ row, size_t rows, int C,
+                        const float* base = nullptr) {
   const float* src = base ? base : x;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)x | (uintptr_t)src | (uintptr_t)row) & 15) == 0) {
@@ -316,7 +318,7 @@ __global__ void addRowK(float* __restrict__ x, const float* __restrict__ row, si
     size_t n4 = rows * (size_t)c4;
     if (t < n4) {
       int c = (int)((unsigned)t % (unsigned)c4);
-      float4 xv = __ldg(reinterpret_cast<const float4*>(src) + t);
+      float4 xv = reinterpret_cast<const float4*>(src)[t];
       float4 rv = __ldg(reinterpret_cast<const float4*>(row) + c);
       reinterpret_cast<float4*>(x)[t] = make_float4(xv.x + rv.x, xv.y + rv.y, xv.z + rv.z, xv.w + rv.w);
     }
@@ -362,7 +364,7 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
   if (C == 768 && (((uintptr_t)xr | (uintptr_t)(g + grow * ld) | (uintptr_t)gb | (uintptr_t)(sh + grow * ld) | (uintptr_t)o | (uintptr_t)(og ? og + grow * ld : nullptr) | (uintptr_t)ogb) & 15) == 0 && ((uintptr_t)(out + row * 768) & outAlign) == 0) {
     float4 x4, g4, gb4, sh4;
     if (tid < 192) {
-      x4 = __ldg(reinterpret_cast<const float4*>(xr) + tid);
+      x4 = o ? reinterpret_cast<const float4*>(xr)[tid] : __ldg(reinterpret_cast<const float4*>(xr) + tid);
       if (o) {
         float4 o4 = __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);
         float4 og4 = __ldg(reinterpret_cast<const float4*>(og + grow * ld) + tid);
