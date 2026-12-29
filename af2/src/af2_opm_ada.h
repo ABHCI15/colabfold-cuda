@@ -6,13 +6,23 @@
 // Separate translation unit (af2_opm_ada_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_OPM_ADA=0 restores
 // stock SASS 100% bit-exact across every architecture.
 //
-// Compile-time switch:
+// LF_AF2_OPM_ADA (master switch and sm_89 policy):
 //   0 : compiled out (empty TU, 0-instruction SASS diff)
 //   1 : active on sm_89 for deep OPM (S > 128, n >= 192, O=32, C=128) in FP8 mode (exact FP32 mma8f, CUDA 12.4+), but not with --approx (af2_msa_ada.h)
 //   2 : with --approx too
 #pragma once
 #ifndef LF_AF2_OPM_ADA
 #define LF_AF2_OPM_ADA 1
+#endif
+
+// With the master enabled, sm_120a/sm_121a have their own policy:
+// 0 = off, 1 = FP8 without --approx, 2 = FP8 with or without --approx.
+// MXFP8 (LF_AF2_OPM12) still has first choice in outerProductMean.
+#ifndef LF_AF2_OPM_ADA_SM12
+#define LF_AF2_OPM_ADA_SM12 0
+#endif
+#if LF_AF2_OPM_ADA_SM12 < 0 || LF_AF2_OPM_ADA_SM12 > 2
+#error "LF_AF2_OPM_ADA_SM12 must be 0, 1 or 2"
 #endif
 
 #if LF_AF2_OPM_ADA
@@ -43,6 +53,18 @@ struct PackedW {
 // Runtime probe: returns true iff this binary carries sm_89 SASS (verified via 32-thread launch-bound probe)
 // and configures dynamic SMEM (ADA_SMEM) for both BF16 and FP32 pair instantiations.
 bool ready();
+#if LF_AF2_OPM_ADA_SM12
+bool readySm12(int cc, int dev);
+
+// Only consume a matching error from an optional probe with a clean entry.
+inline bool probeOk(cudaError_t e) {
+  if (e == cudaSuccess) return true;
+  if ((e == cudaErrorInvalidValue || e == cudaErrorInvalidDeviceFunction ||
+       e == cudaErrorNoKernelImageForDevice || e == cudaErrorNotSupported) &&
+      cudaPeekAtLastError() == e) (void)cudaGetLastError();
+  return false;
+}
+#endif
 
 // Zero-sync async W_out [1024][128] FP16 -> slab-major E4M3 w8[16][128][64] + per-(cb, col) scW[4][128].
 // Checks elementwise !isfinite strictly before fmaxf reduction; sets *ovf=1 and poisons w8=0x7F + scW=NaN
