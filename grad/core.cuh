@@ -10,11 +10,14 @@
 // N block inputs, never N blocks of activations. Arena::reset() between blocks returns the saves.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <unordered_map>
 #include <cuda.h>
@@ -589,10 +592,17 @@ inline cublasLtHandle_t LT = nullptr;
 constexpr size_t LT_WS = 32u << 20;
 inline void* ltWorkspace() {
   static void* ws = nullptr;
-  if (!LT) { cublasLtCreate(&LT); GK(cudaMalloc(&ws, LT_WS)); }
+  if (!LT) { GB(cublasLtCreate(&LT)); GK(cudaMalloc(&ws, LT_WS)); }
   return ws;
 }
 #if LF_GRAD_GEMM80
+// Unconditional stream-capture check (handles STREAM == 0 under --default-stream per-thread, matching flash_tc5.cuh).
+inline bool ltStreamCapturing() {
+  cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
+  GK(cudaStreamIsCapturing(STREAM, &capSt));
+  if (capSt == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
+  return capSt == cudaStreamCaptureStatusActive;
+}
 struct LtPlan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
 struct LtPlanKey {
   int opA, opB, m, n, k, tA, la, tB, lb, tC, lc;
@@ -635,24 +645,23 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
                          cudaDataType tC, uint32_t alA, uint32_t alB, uint32_t alC, uint32_t alD,
                          const void* A, const void* B, const void* C_in, void* C_out, float beta,
                          size_t outBytes, bool hasEpilogue, cublasLtMatmulAlgo_t& outAlgo) {
+  const bool capturing = ltStreamCapturing();
+  if (capturing && !LT) return false;
   void* ws = ltWorkspace();
-  cublasLtMatmulPreference_t pr;
-  GB(cublasLtMatmulPreferenceCreate(&pr));
-  GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &LT_WS, sizeof LT_WS));
-  GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alA, 4));
-  GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alB, 4));
-  GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alC, 4));
-  GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alD, 4));
+  cublasLtMatmulPreference_t pr = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pr) != CUBLAS_STATUS_SUCCESS) { (void)cudaGetLastError(); return false; }
+  const bool prefOk =
+      cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &LT_WS, sizeof LT_WS) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alA, 4) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alB, 4) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alC, 4) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alD, 4) == CUBLAS_STATUS_SUCCESS;
   cublasLtMatmulHeuristicResult_t h[16]; int nh = 0;
-  GB(cublasLtMatmulAlgoGetHeuristic(LT, d, ma, mb, mc, mc, pr, 16, h, &nh));
+  const cublasStatus_t hSt = prefOk ? cublasLtMatmulAlgoGetHeuristic(LT, d, ma, mb, mc, mc, pr, 16, h, &nh)
+                                    : CUBLAS_STATUS_INTERNAL_ERROR;
   cublasLtMatmulPreferenceDestroy(pr);
-  if (!nh) return false;
-  outAlgo = h[0].algo;
-  cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
-  if (STREAM) {
-    if (cudaStreamIsCapturing(STREAM, &capSt) != cudaSuccess) { (void)cudaGetLastError(); capSt = cudaStreamCaptureStatusNone; }
-  }
-  if (DETERMINISTIC || capSt != cudaStreamCaptureStatusNone) return true;
+  if (hSt != CUBLAS_STATUS_SUCCESS || nh <= 0) { (void)cudaGetLastError(); return false; }
+  if (DETERMINISTIC || capturing) { outAlgo = h[0].algo; return true; }
 
   std::vector<cublasLtMatmulAlgo_t> cands;
   cands.reserve(24);
@@ -720,7 +729,7 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
     }
   }
   const size_t nc = cands.size();
-  if (nc <= 1) return true;
+  if (nc <= 1 || outBytes == 0) { outAlgo = cands[0]; return true; }
 
   char* sc = nullptr;
   GK(cudaMallocAsync(&sc, outBytes + 16, STREAM));
@@ -729,7 +738,8 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
   const void* srcC = (C_in && C_in != C_out && beta != 0.f) ? C_in : tc;
   const float one = 1.f;
   // Pass 1: 1 warmup + screen all candidates back-to-back with 1 GPU sync.
-  (void)cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[0], ws, LT_WS, STREAM);
+  if (cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[0], ws, LT_WS, STREAM) != CUBLAS_STATUS_SUCCESS)
+    (void)cudaGetLastError();
   std::vector<cudaEvent_t> ev(2 * nc);
   for (size_t i = 0; i < 2 * nc; ++i) GK(cudaEventCreate(&ev[i]));
   std::vector<size_t> okIdx;
@@ -739,7 +749,9 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
     const cublasStatus_t st = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[i], ws, LT_WS, STREAM);
     GK(cudaEventRecord(ev[2 * i + 1], STREAM));
     if (st == CUBLAS_STATUS_SUCCESS) okIdx.push_back(i);
+    else (void)cudaGetLastError();
   }
+  bool found = false;
   if (!okIdx.empty()) {
     GK(cudaEventSynchronize(ev[2 * okIdx.back() + 1]));
     std::vector<std::pair<float, size_t>> scored;
@@ -751,34 +763,56 @@ inline bool ltSelectAlgo(cublasLtMatmulDesc_t d, cublasLtMatrixLayout_t ma, cubl
     }
     std::sort(scored.begin(), scored.end());
     outAlgo = cands[scored[0].second];
+    found = true;
     // Pass 2: verify top-3 fastest candidates with 2 back-to-back timed runs and 1 GPU sync.
     const size_t nTop = std::min<size_t>(3, scored.size());
     if (nTop > 1) {
       cudaEvent_t ev2[12];
       for (size_t i = 0; i < 4 * nTop; ++i) GK(cudaEventCreate(&ev2[i]));
+      bool pass2Ok[3][2] = {{false, false}, {false, false}, {false, false}};
+      int lastEv2 = -1;
       for (size_t ti = 0; ti < nTop; ++ti) {
         const size_t idx = scored[ti].second;
         for (int r = 0; r < 2; ++r) {
           GK(cudaEventRecord(ev2[4 * ti + 2 * r], STREAM));
-          (void)cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[idx], ws, LT_WS, STREAM);
+          const cublasStatus_t st2 = cublasLtMatmul(LT, d, &one, A, ma, B, mb, &beta, srcC, mc, tc, mc, &cands[idx], ws, LT_WS, STREAM);
           GK(cudaEventRecord(ev2[4 * ti + 2 * r + 1], STREAM));
+          if (st2 == CUBLAS_STATUS_SUCCESS) {
+            pass2Ok[ti][r] = true;
+            lastEv2 = (int)(4 * ti + 2 * r + 1);
+          } else {
+            (void)cudaGetLastError();
+          }
         }
       }
-      GK(cudaEventSynchronize(ev2[4 * nTop - 1]));
-      float best = INFINITY;
-      for (size_t ti = 0; ti < nTop; ++ti) {
-        float t0 = INFINITY, t1 = INFINITY;
-        GK(cudaEventElapsedTime(&t0, ev2[4 * ti], ev2[4 * ti + 1]));
-        GK(cudaEventElapsedTime(&t1, ev2[4 * ti + 2], ev2[4 * ti + 3]));
-        const float mn = std::min(t0, t1);
-        if (mn < best) { best = mn; outAlgo = cands[scored[ti].second]; }
+      if (lastEv2 >= 0) {
+        GK(cudaEventSynchronize(ev2[lastEv2]));
+        float best = INFINITY;
+        bool bestFound = false;
+        for (size_t ti = 0; ti < nTop; ++ti) {
+          float mn = INFINITY;
+          if (pass2Ok[ti][0]) {
+            float t0 = INFINITY;
+            GK(cudaEventElapsedTime(&t0, ev2[4 * ti], ev2[4 * ti + 1]));
+            mn = std::min(mn, t0);
+          }
+          if (pass2Ok[ti][1]) {
+            float t1 = INFINITY;
+            GK(cudaEventElapsedTime(&t1, ev2[4 * ti + 2], ev2[4 * ti + 3]));
+            mn = std::min(mn, t1);
+          }
+          if (mn < best) { best = mn; outAlgo = cands[scored[ti].second]; bestFound = true; }
+        }
+        if (!bestFound) found = false;
+      } else {
+        found = false;
       }
       for (size_t i = 0; i < 4 * nTop; ++i) GK(cudaEventDestroy(ev2[i]));
     }
   }
   for (size_t i = 0; i < 2 * nc; ++i) GK(cudaEventDestroy(ev[i]));
   GK(cudaFreeAsync(sc, STREAM));
-  return true;
+  return found;
 }
 #endif
 // cublasGemmEx's contract (column-major, alpha 1, float compute) on cuBLASLt, the algorithm TIMED: the first call of
@@ -790,32 +824,43 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
                    const void* C_in = nullptr) {
 #if LF_GRAD_GEMM80
   static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
-  void* ws = ltWorkspace();
   const void* srcC = (C_in && beta != 0.f) ? C_in : C;
-  const uint32_t alA = ltAlignBytes(A), alB = ltAlignBytes(B), alC = ltAlignBytes(srcC), alD = ltAlignBytes(C);
-  const int flags = (beta != 0.f ? 1 : 0) | (DETERMINISTIC ? 2 : 0) | ((srcC != C) ? 4 : 0);
-  const int alignBits = (int)(alA | (alB << 5) | (alC << 10) | (alD << 15));
-  const LtPlanKey key{(int)a, (int)b, m, n, k, (int)tA, la, (int)tB, lb, (int)tC, lc, 0, 0, 0, 1, flags, alignBits};
-  auto it = plans.find(key);
-  if (it == plans.end()) {
-    LtPlan p{};
-    GB(cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &a, sizeof a));
-    GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSB, &b, sizeof b));
-    GB(cublasLtMatrixLayoutCreate(&p.a, tA, a == CUBLAS_OP_N ? m : k, a == CUBLAS_OP_N ? k : m, la));
-    GB(cublasLtMatrixLayoutCreate(&p.b, tB, b == CUBLAS_OP_N ? k : n, b == CUBLAS_OP_N ? n : k, lb));
-    GB(cublasLtMatrixLayoutCreate(&p.c, tC, m, n, lc));
-    const size_t es = tC == CUDA_R_32F ? 4 : 2;
-    const size_t outBytes = ((size_t)lc * (size_t)(n > 0 ? n - 1 : 0) + (size_t)m) * es;
-    if (!ltSelectAlgo(p.d, p.a, p.b, p.c, m, n, k, tA, tB, tC, alA, alB, alC, alD, A, B, srcC, C, beta, outBytes, false, p.algo)) {
-      fprintf(stderr, "gemmEx: no cuBLASLt algorithm for %d x %d x %d\n", m, n, k); exit(1);
+  const size_t es = tC == CUDA_R_32F ? 4 : 2;
+  const size_t outBytes = ((size_t)lc * (size_t)(n > 0 ? n - 1 : 0) + (size_t)m) * es;
+  const bool capturing = ltStreamCapturing();
+  if (!capturing || LT) {
+    void* ws = ltWorkspace();
+    const uint32_t alA = ltAlignBytes(A), alB = ltAlignBytes(B), alC = ltAlignBytes(srcC), alD = ltAlignBytes(C);
+    const int flags = (beta != 0.f ? 1 : 0) | (DETERMINISTIC ? 2 : 0) | ((srcC != C) ? 4 : 0);
+    const int alignBits = (int)(alA | (alB << 5) | (alC << 10) | (alD << 15));
+    const LtPlanKey key{(int)a, (int)b, m, n, k, (int)tA, la, (int)tB, lb, (int)tC, lc, 0, 0, 0, 1, flags, alignBits};
+    auto it = plans.find(key);
+    if (it == plans.end()) {
+      LtPlan p{};
+      GB(cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &a, sizeof a));
+      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSB, &b, sizeof b));
+      GB(cublasLtMatrixLayoutCreate(&p.a, tA, a == CUBLAS_OP_N ? m : k, a == CUBLAS_OP_N ? k : m, la));
+      GB(cublasLtMatrixLayoutCreate(&p.b, tB, b == CUBLAS_OP_N ? k : n, b == CUBLAS_OP_N ? n : k, lb));
+      GB(cublasLtMatrixLayoutCreate(&p.c, tC, m, n, lc));
+      if (ltSelectAlgo(p.d, p.a, p.b, p.c, m, n, k, tA, tB, tC, alA, alB, alC, alD, A, B, srcC, C, beta, outBytes, false, p.algo)) {
+        it = plans.emplace(key, p).first;
+      } else {
+        cublasLtMatrixLayoutDestroy(p.a); cublasLtMatrixLayoutDestroy(p.b); cublasLtMatrixLayoutDestroy(p.c); cublasLtMatmulDescDestroy(p.d);
+      }
     }
-    it = plans.emplace(key, p).first;
+    if (it != plans.end()) {
+      LtPlan& p = it->second;
+      const float one = 1.f;
+      const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, srcC, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
+      if (st == CUBLAS_STATUS_SUCCESS) return;
+      fprintf(stderr, "gemmEx %d x %d x %d: cublasLt %d\n", m, n, k, (int)st); exit(1);
+    }
   }
-  LtPlan& p = it->second;
+  if (srcC != C) GK(cudaMemcpyAsync(C, srcC, outBytes, cudaMemcpyDeviceToDevice, STREAM));
   const float one = 1.f;
-  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, A, p.a, B, p.b, &beta, srcC, p.c, C, p.c, &p.algo, ws, LT_WS, STREAM);
-  if (st != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "gemmEx %d x %d x %d: cublasLt %d\n", m, n, k, (int)st); exit(1); }
+  GB(cublasGemmEx(BLAS, a, b, m, n, k, &one, A, tA, la, B, tB, lb, &beta, C, tC, lc,
+                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 #else
   (void)C_in;
   struct Plan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
@@ -904,11 +949,13 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
                      float beta) {
 #if LF_GRAD_GEMM80
   static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
+  const bool capturing = ltStreamCapturing();
+  if (capturing && !LT) { fprintf(stderr, "ltLinear: cuBLASLt handle uninitialized during stream capture\n"); exit(1); }
   void* ws = ltWorkspace();
   const cublasOperation_t ta = trans ? CUBLAS_OP_T : CUBLAS_OP_N;
-  const uint32_t alA = ltAlignBytes(w), alB = ltAlignBytes(x), alC = ltAlignBytes(y);
+  const uint32_t alA = ltAlignBytes(w), alB = ltAlignBytes(x), alC = ltAlignBytes(y), alBias = ltAlignBytes(bias);
   const int flags = (relu ? 1 : 0) | (beta != 0.f ? 2 : 0) | (DETERMINISTIC ? 4 : 0) | 8;
-  const int alignBits = (int)(alA | (alB << 5) | (alC << 10));
+  const int alignBits = (int)(alA | (alB << 5) | (alC << 10) | (alBias << 15));
   const LtPlanKey key{(int)ta, (int)CUBLAS_OP_N, N, M, K, CUDA_R_16BF, trans ? K : N, CUDA_R_16BF, K, (int)dtype<Y>(), N, 0, 0, 0, 1, flags, alignBits};
   auto it = plans.find(key);
   if (it == plans.end()) {
@@ -925,6 +972,7 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
     GB(cublasLtMatrixLayoutCreate(&p.c, dtype<Y>(), N, M, N));
     const size_t outBytes = (size_t)N * (size_t)M * sizeof(Y);
     if (!ltSelectAlgo(p.d, p.a, p.b, p.c, N, M, K, CUDA_R_16BF, CUDA_R_16BF, dtype<Y>(), alA, alB, alC, alC, w, x, y, y, beta, outBytes, true, p.algo)) {
+      cublasLtMatrixLayoutDestroy(p.a); cublasLtMatrixLayoutDestroy(p.b); cublasLtMatrixLayoutDestroy(p.c); cublasLtMatmulDescDestroy(p.d);
       fprintf(stderr, "ltLinear: no algorithm for %d x %d x %d\n", M, K, N); exit(1);
     }
     it = plans.emplace(key, p).first;
@@ -1040,7 +1088,7 @@ inline bf* packLinears(const Linear* const* L, int n, bf** bias) {
   const int K = L[0]->K, Nt = p.off[n];
   bf* W = bfGet((size_t)K * Nt);
 #if LF_GRAD_GEMM80
-  if (n <= 4 && K > 0 && Nt > 0) {
+  if (n <= 4 && K > 0 && K <= 65535 && Nt > 0) {
     dim3 gr((unsigned)((Nt + 255) / 256), (unsigned)K);
     packLin80K<<<gr, 256, 0, STREAM>>>(p, W, nullptr, K, false);
   } else
@@ -1061,7 +1109,7 @@ inline bf* packLinears(const Linear* const* L, int n, bf** bias) {
 inline void unpackLinearGrads(const Linear* const* L, int n, const float* dW) {
   const Pack4 p = pack4(L, n);
 #if LF_GRAD_GEMM80
-  if (n <= 4 && L[0]->K > 0 && p.off[n] > 0) {
+  if (n <= 4 && L[0]->K > 0 && L[0]->K <= 65535 && p.off[n] > 0) {
     dim3 gr((unsigned)((p.off[n] + 255) / 256), (unsigned)L[0]->K);
     packLin80K<<<gr, 256, 0, STREAM>>>(p, nullptr, dW, L[0]->K, true);
     return;
@@ -1108,30 +1156,49 @@ inline void linearFwdBfAdd(const Linear& l, const bf* x, const Y* base, Y* y, si
   else mmBfAdd(x, w, base, y, (int)rows, l.K, l.N);
 }
 
-// Runtime sm_80..sm_88 hardware AND loaded PTX version in [80, 89) check (T4 sm_75 binary & Hopper/Blackwell portability, 100% capture-safe).
-inline bool gemm80CanRunSm80(const void* fn) {
-  static int devCc = -1;
-  if (devCc < 0) {
-    int dev = 0, maj = 0, min = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-      devCc = 0;
-    } else {
-      devCc = maj * 10 + min;
-    }
+// Runtime sm_80 (A100/A30) hardware AND loaded PTX version in [80, 89) check, keyed per device ID
+// (multi-GPU / T4 sm_75 binary / Hopper-Blackwell portability, thread-safe, 100% capture-safe).
+inline int gemm80DeviceCc(int dev) {
+  static std::array<std::atomic<int>, 64> ccCache{};  // 0 = uninit, >0 = cc, -1 = error
+  if (dev >= 0 && dev < (int)ccCache.size()) {
+    const int cached = ccCache[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0 ? cached : 0;
   }
-  if (devCc < 80 || devCc >= 89) return false;
-  static std::unordered_map<const void*, bool> cache;
-  auto it = cache.find(fn);
-  if (it != cache.end()) return it->second;
+  int maj = 0, min = 0, cc = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+    cc = maj * 10 + min;
+  } else {
+    (void)cudaGetLastError();
+  }
+  if (dev >= 0 && dev < (int)ccCache.size()) ccCache[dev].store(cc > 0 ? cc : -1, std::memory_order_release);
+  return cc;
+}
+template <int SLOT>
+inline bool gemm80CanRunSm80Slot(const void* fn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  // Restrict to sm_80 (A100/A30) — the measured targets whose 164 KB SMEM / 108-SM wave constants apply.
+  if (gemm80DeviceCc(dev) != 80) return false;
+  static std::array<std::atomic<int8_t>, 64> ready{};  // 0 = uninit, 1 = ok, -1 = no
+  static std::mutex mu;
+  if (dev < (int)ready.size()) {
+    const int8_t st = ready[dev].load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  if (dev < (int)ready.size()) {
+    const int8_t st = ready[dev].load(std::memory_order_relaxed);
+    if (st != 0) return st > 0;
+  }
   cudaFuncAttributes attr{};
   bool ok = false;
   if (cudaFuncGetAttributes(&attr, fn) == cudaSuccess) ok = attr.ptxVersion >= 80 && attr.ptxVersion < 89;
   else (void)cudaGetLastError();
-  cache.emplace(fn, ok);
+  if (dev < (int)ready.size()) ready[dev].store(ok ? 1 : -1, std::memory_order_release);
   return ok;
 }
+inline thread_local int GEMM80_LAST_MM128 = 0;
 
 // Flat POD parameters for unified K=128, N=128 epilogue-fused BF16 mma.sync GEMM (48 KB static SMEM, XOR-swizzled).
 struct Mm128Epi80Params {
@@ -1211,9 +1278,11 @@ mm128x128Epi80K(Mm128Epi80Params p) {
   __syncthreads();
 
   float bv[4] = {0.f, 0.f, 0.f, 0.f};
-  if (p.bias) {
-    const float4 b4 = *reinterpret_cast<const float4*>(p.bias + lane * 4);
-    bv[0] = b4.x; bv[1] = b4.y; bv[2] = b4.z; bv[3] = b4.w;
+  if constexpr (MODE != 0) {
+    if (p.bias) {
+      const float4 b4 = *reinterpret_cast<const float4*>(p.bias + lane * 4);
+      bv[0] = b4.x; bv[1] = b4.y; bv[2] = b4.z; bv[3] = b4.w;
+    }
   }
 
   const size_t nTiles = (p.rows + BM - 1) / BM;
@@ -1277,8 +1346,9 @@ mm128x128Epi80K(Mm128Epi80Params p) {
       for (int j = 0; j < 8; ++j) {
         const int c = wn * 64 + j * 8 + 2 * t;
         const int c8 = c >> 3, cl = c & 7;
-        const float b0 = p.bias ? p.bias[c] : 0.f;
-        const float b1 = p.bias ? p.bias[c + 1] : 0.f;
+        // Match base linearFwdBf(Y=bf) -> ltLinear(bias=toBf(l.b.w)): round bias to BF16 before adding.
+        const float b0 = p.bias ? __bfloat162float(__float2bfloat16(p.bias[c])) : 0.f;
+        const float b1 = p.bias ? __bfloat162float(__float2bfloat16(p.bias[c + 1])) : 0.f;
         const __nv_bfloat162 r0v = __floats2bfloat162_rn(acc[j][0] + b0, acc[j][1] + b1);
         const __nv_bfloat162 r1v = __floats2bfloat162_rn(acc[j][2] + b0, acc[j][3] + b1);
         *reinterpret_cast<uint32_t*>(u.As + rA * 128 + ((c8 ^ (rA & 7)) << 3) + cl) = *reinterpret_cast<const uint32_t*>(&r0v);
@@ -1385,8 +1455,10 @@ inline bool mm128TriOutGateResid80(const Linear& l, const bf* cn, const bf* gs, 
   if (l.K != 128 || l.N != 128 || !rows || (gsStride & 7) || (keep && rate >= 1.f)) return false;
   if (((uintptr_t)cn | (uintptr_t)gs | (uintptr_t)po | (uintptr_t)out) & 15) return false;
   if ((base && ((uintptr_t)base & 15)) || (l.hasBias && ((uintptr_t)l.b.w & 15)) || (keep && ((uintptr_t)keep & 3))) return false;
-  auto fn = l.trans ? mm128x128Epi80K<true, 0, false> : mm128x128Epi80K<false, 0, false>;
-  if (!gemm80CanRunSm80(reinterpret_cast<const void*>(fn))) return false;
+  const bool canRun = l.trans
+      ? gemm80CanRunSm80Slot<0>(reinterpret_cast<const void*>(mm128x128Epi80K<true, 0, false>))
+      : gemm80CanRunSm80Slot<1>(reinterpret_cast<const void*>(mm128x128Epi80K<false, 0, false>));
+  if (!canRun) return false;
   Scratch sc;
   const bf* W = toBf(l.w.w, (size_t)128 * 128);
   if ((uintptr_t)W & 15) return false;
@@ -1397,6 +1469,7 @@ inline bool mm128TriOutGateResid80(const Linear& l, const bf* cn, const bf* gs, 
                      perRow ? 1 : 0, tpc, keep ? 1.f / (1.f - rate) : 1.f};
   if (l.trans) mm128x128Epi80K<true,  0, false><<<gr, 256, 0, STREAM>>>(p);
   else         mm128x128Epi80K<false, 0, false><<<gr, 256, 0, STREAM>>>(p);
+  GEMM80_LAST_MM128 = 1;
   return true;
 }
 
@@ -1407,11 +1480,12 @@ inline bool mm128GridOutResid80(const bf* og, const float* wFloat, bool trans, c
   if (!rows || (keep && rate >= 1.f)) return false;
   if (((uintptr_t)og | (uintptr_t)out) & 15) return false;
   if ((base && ((uintptr_t)base & 15)) || (bias && ((uintptr_t)bias & 15)) || (keep && ((uintptr_t)keep & 3))) return false;
-  const void* fn = trans ? (swap ? reinterpret_cast<const void*>(mm128x128Epi80K<true, 1, true>)
-                                 : reinterpret_cast<const void*>(mm128x128Epi80K<true, 1, false>))
-                         : (swap ? reinterpret_cast<const void*>(mm128x128Epi80K<false, 1, true>)
-                                 : reinterpret_cast<const void*>(mm128x128Epi80K<false, 1, false>));
-  if (!gemm80CanRunSm80(fn)) return false;
+  const bool canRun = trans
+      ? (swap ? gemm80CanRunSm80Slot<2>(reinterpret_cast<const void*>(mm128x128Epi80K<true, 1, true>))
+              : gemm80CanRunSm80Slot<3>(reinterpret_cast<const void*>(mm128x128Epi80K<true, 1, false>)))
+      : (swap ? gemm80CanRunSm80Slot<4>(reinterpret_cast<const void*>(mm128x128Epi80K<false, 1, true>))
+              : gemm80CanRunSm80Slot<5>(reinterpret_cast<const void*>(mm128x128Epi80K<false, 1, false>)));
+  if (!canRun) return false;
   Scratch sc;
   const bf* W = toBf(wFloat, (size_t)128 * 128);
   if ((uintptr_t)W & 15) return false;
@@ -1427,6 +1501,7 @@ inline bool mm128GridOutResid80(const bf* og, const float* wFloat, bool trans, c
     if (swap) mm128x128Epi80K<false, 1, true> <<<gr, 256, 0, STREAM>>>(p);
     else      mm128x128Epi80K<false, 1, false><<<gr, 256, 0, STREAM>>>(p);
   }
+  GEMM80_LAST_MM128 = 2;
   return true;
 }
 #endif

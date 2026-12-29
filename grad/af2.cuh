@@ -610,7 +610,7 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
         if (!done) {
           if (!addBiasResidFloat(pair4, pair3, pair4, b.triStart.at.bo.w, pr, Cz)) {
             biasAddFloat(pair4, b.triStart.at.bo.w, pr, Cz);
-            resAdd(pair4, pair3, pair4, pr * Cz);
+            add(pair4, pair3, pr * Cz);
           }
         }
       } else {

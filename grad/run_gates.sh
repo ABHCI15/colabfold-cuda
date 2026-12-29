@@ -2,21 +2,28 @@
 # Every grad gate, built and run. Float32: the training forward against each port; float64 (-DGRAD_F64): the
 # backward against central differences of the same forward. Needs the bundles under the repository root and the AF2
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
-#   bash grad/run_gates.sh [--sm=80] [--jobs=16]     (from the repository root)
-#     --sm=<cc>    the card the tests are compiled for (sm_80 by default: an A100)
-#     --jobs=<n>   builds at a time (below)
+#   bash grad/run_gates.sh [--sm=80] [--jobs=16] [--define=NAME[=VAL]]...  (from the repository root)
+#     --sm=<cc>            the card the tests are compiled for (sm_80 by default: an A100)
+#     --jobs=<n>           builds at a time (below)
+#     --define=NAME[=VAL]  extra -D macro passed to nvcc (repeatable)
 set -u
-SM=80; J=16
+SM=80; J=16; DEFS=()
 for a in "$@"; do
   case "$a" in
     --sm=[0-9]*) SM="${a#--sm=}" ;;
     --jobs=[1-9]*) J="${a#--jobs=}" ;;
-    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>)" >&2; exit 1 ;;
+    --define=*)
+      d="${a#--define=}"
+      case "$d" in
+        ''|*[!A-Za-z0-9_=.-]*) echo "invalid --define= value: $d" >&2; exit 1 ;;
+      esac
+      DEFS+=("-D$d") ;;
+    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>, --define=NAME[=VAL])" >&2; exit 1 ;;
   esac
 done
 case "$SM/$J" in *[!0-9a]*/*|*/*[!0-9]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
 cd "$(dirname "$0")/.."   # (this repository's root)
-NV="nvcc -std=c++17 -arch=sm_$SM"
+NV=(nvcc -std=c++17 "-arch=sm_$SM" ${DEFS[@]+"${DEFS[@]}"})
 fail=0
 run() {
   echo "== $*"
@@ -35,7 +42,7 @@ build() {
   while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
   rm -f "$out"   # (a failed build must not leave a stale binary for the runs)
   # wait -n may reap this job before built(). Only a successful compiler writes the marker.
-  ( $NV "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
+  ( "${NV[@]}" "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
 }
 built() {   # every build finished, its errors printed
   wait
@@ -50,6 +57,8 @@ built() {   # every build finished, its errors printed
 }
 build grad/test-flash -O1 grad/test_flash.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
+build grad/test-bf16-gemm80 -O1 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 grad/test_bf16.cu
+build grad/test-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/test_gemm80.cu
 build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
 build grad/test-af2-block -O2 grad/test_af2_block.cu
@@ -64,6 +73,7 @@ build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
+build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu -lnccl
@@ -132,6 +142,8 @@ built
 # the arithmetic's last bit, not a defect: it moved with an unrelated change of rounding, see README.)
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
+run grad/test-bf16-gemm80                               # BF16 mode with LF_GRAD_GEMM80=1 against float32, whole blocks
+run grad/test-gemm80                                    # sm_80 fused epilogue GEMM, autotuner capture, lnBwdVec128_80K, dropout/gridBiases gate
 run grad/test-af2-frozen --L=128 --S=64 --blocks=4      # frozen weights, DETERMINISTIC, forwardOnly
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks
 run grad/test-droplines   # (the AF3 lineage's dropout masks: OpenFold's and Boltz-2's shapes)

@@ -176,8 +176,9 @@ lnFwdRegS32_80K(const X* __restrict__ x, const float* __restrict__ g, const floa
 // (Kept IN ADDITION to the float x it was 0.1-0.7 ms off a block's backward and as much onto its forward; replacing it,
 // written by the kernel that reads x anyway, it is the float x's memory that goes.)
 inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, bool saveBf = false, int inner = 0) {
-  LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
   const bool wantXb = BF16 && (ln.saveBf || saveBf);
+  if (inner && !wantXb) { fprintf(stderr, "lnForward: a transposed read needs BF16 and saveBf\n"); exit(1); }
+  LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
   bf* xb = wantXb ? bfGet(rows * ln.C) : nullptr;
   if (xb) { s.xb = xb; s.x = nullptr; }
 #if LF_GRAD_GEMM80
@@ -361,9 +362,9 @@ __device__ __forceinline__ void st4Vec80(__nv_bfloat16* p, const float v[4], boo
       make_uint2(*reinterpret_cast<const uint32_t*>(&r0), *reinterpret_cast<const uint32_t*>(&r1));
 }
 // Vectorized C == 128 LayerNorm + pair-bias backward (HB == 4 or HB == 8): 4 contiguous channels/lane (float4/uint2),
-// algebraic beta factoring (HB=4: 64 regs, 4 CTAs/SM; HB=8: 118 regs, 2 CTAs/SM; 0 B spills), warp-local
-// 32-row coalesced prefetch via __shfl_sync (zero inner-loop __syncthreads()), exact balanced per-warp [rStart, rEnd)
-// partitioning (eliminates 11-20% chunk-tail imbalance), incremental swapY (zero inner div).
+// exact per-row affine accumulation y = xh * g + beta before multiplying by dnb (matching lnBwdRegK: zero factored
+// overflow or 0*Inf=NaN, 0 B spills, HB=4: 4 CTAs/SM; HB=8: 2 CTAs/SM), warp-local 32-row coalesced prefetch via
+// __shfl_sync (zero inner-loop __syncthreads()), exact balanced per-warp [rStart, rEnd) partitioning, incremental swapY.
 template <class X, class DY, class DX, int HB, int MIN_CTAS>
 __global__ void __launch_bounds__(256, MIN_CTAS)
 lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float* __restrict__ g,
@@ -373,12 +374,16 @@ lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float*
   constexpr int C = 128;
   __shared__ float sh[8][2 * C];
   __shared__ float Ws[HB][4][32];
-  __shared__ float nbSumS[8][HB];
+  __shared__ float bbS[4][32];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int c0 = lane * 4;
   for (int i = threadIdx.x; i < HB * C; i += 256) {
     const int c = i / HB, h = i % HB;
     Ws[h][c & 3][c >> 2] = pbias.w[i];
+  }
+  if (threadIdx.x < C) {
+    const int c = threadIdx.x;
+    bbS[c & 3][c >> 2] = pbias.beta ? pbias.beta[c] : 0.f;
   }
   __syncthreads();
   float gg[4], pg[4] = {0.f, 0.f, 0.f, 0.f}, pb[4] = {0.f, 0.f, 0.f, 0.f};
@@ -387,7 +392,6 @@ lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float*
   float pw[4][HB];
 #pragma unroll
   for (int h = 0; h < HB; ++h) {
-    if (lane == 0) nbSumS[warp][h] = 0.f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) pw[k][h] = 0.f;
   }
@@ -411,11 +415,7 @@ lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float*
         ? (rr % (size_t)pbias.swapN) * (size_t)pbias.swapN + rr / (size_t)pbias.swapN : rr;
 #pragma unroll
     for (int h = 0; h < HB; ++h) {
-      const float v = valid ? pbias.dnb[(size_t)h * rows + src] : 0.f;
-      nbLane[h] = v;
-      float s = v;
-      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-      if (lane == 0) nbSumS[warp][h] += s;
+      nbLane[h] = valid ? pbias.dnb[(size_t)h * rows + src] : 0.f;
     }
     for (int j = 0; j < nRows; ++j) {
       const size_t r = rBase + (size_t)j;
@@ -428,17 +428,20 @@ lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float*
         ld4Vec80(dy + yr * C + c0, dv);
       } else { dv[0] = dv[1] = dv[2] = dv[3] = 0.f; }
       if (pbias.swapY && ++rj == pbias.swapY) { rj = 0; ++ri; }
-      float xh[4];
+      float xh[4], yv[4];
       float s1 = 0.f, s2 = 0.f;
 #pragma unroll
-      for (int k = 0; k < 4; ++k) xh[k] = (xv[k] - mu) * rs;
+      for (int k = 0; k < 4; ++k) {
+        xh[k] = (xv[k] - mu) * rs;
+        yv[k] = __fmaf_rn(xh[k], gg[k], bbS[k][lane]);
+      }
 #pragma unroll
       for (int h = 0; h < HB; ++h) {
         const float nbh = __shfl_sync(0xffffffffu, nbLane[h], j);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           dv[k] = __fmaf_rn(nbh, Ws[h][k][lane], dv[k]);
-          pw[k][h] = __fmaf_rn(xh[k], nbh, pw[k][h]);
+          pw[k][h] = __fmaf_rn(yv[k], nbh, pw[k][h]);
         }
       }
 #pragma unroll
@@ -475,14 +478,11 @@ lnBwdVec128_80K(const X* __restrict__ x, const DY* __restrict__ dy, const float*
     if (db) addFx(&db[c], fb ? fb + c : nullptr, b);
   }
   if (pbias.part) {
-    float bb[4];
-    if (pbias.beta) ld4Vec80(pbias.beta + c0, bb);
-    else { bb[0] = bb[1] = bb[2] = bb[3] = 0.f; }
 #pragma unroll
     for (int h = 0; h < HB; ++h) {
       __syncthreads();
 #pragma unroll
-      for (int k = 0; k < 4; ++k) sh[warp][c0 + k] = gg[k] * pw[k][h] + bb[k] * nbSumS[warp][h];
+      for (int k = 0; k < 4; ++k) sh[warp][c0 + k] = pw[k][h];
       __syncthreads();
       for (int c = threadIdx.x; c < C; c += 256) {
         float a = 0.f;
@@ -1947,7 +1947,7 @@ inline void bmmBf(bool ta, bool tb, int M, int N, int K, const bf* A, long long 
   const int lda = ta ? M : K, ldb = tb ? K : N;
   const float zero = 0.f;
 #if LF_GRAD_GEMM80
-  if (count > 0 && M > 0 && N > 0 && K > 0 && sa >= 0 && sb >= 0 && sc >= 0) {
+  if (count > 0 && M > 0 && N > 0 && K > 0 && sa >= 0 && sb >= 0 && sc >= 0 && (!ltStreamCapturing() || LT)) {
     static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
     void* ws = ltWorkspace();
     const cublasOperation_t opA = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -1958,24 +1958,29 @@ inline void bmmBf(bool ta, bool tb, int M, int N, int K, const bf* A, long long 
     auto it = plans.find(key);
     if (it == plans.end()) {
       LtPlan p{};
-      GB(cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof opA));
-      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof opB));
-      GB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16BF, opA == CUBLAS_OP_N ? N : K, opA == CUBLAS_OP_N ? K : N, ldb));
-      GB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16BF, opB == CUBLAS_OP_N ? K : M, opB == CUBLAS_OP_N ? M : K, lda));
-      GB(cublasLtMatrixLayoutCreate(&p.c, dtype<Y>(), N, M, N));
-      GB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
-      GB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof sb));
-      GB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
-      GB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof sa));
-      GB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count));
-      GB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof sc));
+      const bool descOk =
+          cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof opA) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof opB) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16BF, opA == CUBLAS_OP_N ? N : K, opA == CUBLAS_OP_N ? K : N, ldb) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16BF, opB == CUBLAS_OP_N ? K : M, opB == CUBLAS_OP_N ? M : K, lda) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.c, dtype<Y>(), N, M, N) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof sb) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof sa) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof count) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof sc) == CUBLAS_STATUS_SUCCESS;
       const size_t totalElems = (count > 1 ? (size_t)(count - 1) * (size_t)sc : 0) + (size_t)N * (size_t)M;
       const size_t outBytes = totalElems * sizeof(Y);
-      if (ltSelectAlgo(p.d, p.a, p.b, p.c, N, M, K, CUDA_R_16BF, CUDA_R_16BF, dtype<Y>(), alA, alB, alC, alC, B, A, C, C, 0.f, outBytes, false, p.algo)) {
+      if (descOk && ltSelectAlgo(p.d, p.a, p.b, p.c, N, M, K, CUDA_R_16BF, CUDA_R_16BF, dtype<Y>(), alA, alB, alC, alC, B, A, C, C, 0.f, outBytes, false, p.algo)) {
         it = plans.emplace(key, p).first;
       } else {
-        cublasLtMatrixLayoutDestroy(p.a); cublasLtMatrixLayoutDestroy(p.b); cublasLtMatrixLayoutDestroy(p.c); cublasLtMatmulDescDestroy(p.d);
+        if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+        if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+        if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+        if (p.d) cublasLtMatmulDescDestroy(p.d);
+        (void)cudaGetLastError();
       }
     }
     if (it != plans.end()) {

@@ -211,7 +211,7 @@ inline Sdpa gridSdpa(const GridAttn& g, int n, const real* keyMask, const real* 
 // transposed, [C, HD] otherwise); back: dW [C, 4 HD] (float) added into each role's gradient in its own layout
 __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, const float* w2, const float* w3,
                           float* g0, float* g1, float* g2, float* g3, bool t0, bool t1, bool t2, bool t3, int C,
-                          int HD, bool back) {
+                          int HD, bool back, bool disjoint = false) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)C * 4 * HD) return;
   const int col = (int)(i % (4 * HD)), c = (int)(i / (4 * HD)), r = col / HD, j = col % HD;
@@ -220,7 +220,10 @@ __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, co
   if (back) {
     float* dst = r == 0 ? g0 : r == 1 ? g1 : r == 2 ? g2 : g3;
 #if LF_GRAD_GEMM80
-    if (dst) dst[at] += dW[i];
+    if (dst) {
+      if (disjoint) dst[at] += dW[i];
+      else atomicAdd(dst + at, dW[i]);
+    }
 #else
     if (dst) atomicAdd(dst + at, dW[i]);
 #endif
@@ -229,8 +232,18 @@ __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, co
 inline void packQkvg(const GridAttn& g, bf* W, float* dW, bool back) {
   const int HD = g.H * g.D;
   const Linear* L[4] = {&g.q, &g.k, &g.v, &g.gate};
+  bool disjoint = true;
+#if LF_GRAD_GEMM80
+  if (back) {
+    const uintptr_t bytes = (uintptr_t)g.C * (uintptr_t)HD * sizeof(float);
+    const uintptr_t gs[4] = {(uintptr_t)L[0]->w.g, (uintptr_t)L[1]->w.g, (uintptr_t)L[2]->w.g, (uintptr_t)L[3]->w.g};
+    for (int a = 0; a < 4 && disjoint; ++a)
+      for (int b = a + 1; b < 4 && disjoint; ++b)
+        if (gs[a] && gs[b] && !(gs[a] + bytes <= gs[b] || gs[b] + bytes <= gs[a])) disjoint = false;
+  }
+#endif
   packQkvgK<<<blocks((size_t)g.C * 4 * HD), 256, 0, STREAM>>>(W, dW, L[0]->w.w, L[1]->w.w, L[2]->w.w, L[3]->w.w,
-      L[0]->w.g, L[1]->w.g, L[2]->w.g, L[3]->w.g, L[0]->trans, L[1]->trans, L[2]->trans, L[3]->trans, g.C, HD, back);
+      L[0]->w.g, L[1]->w.g, L[2]->w.g, L[3]->w.g, L[0]->trans, L[1]->trans, L[2]->trans, L[3]->trans, g.C, HD, back, disjoint);
 }
 #ifdef LF_TEST_GRID_BIAS
 inline unsigned gridBiasFwdSeen = 0, gridBiasBwdSeen = 0;   // row bit 0, column bit 1

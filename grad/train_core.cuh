@@ -2335,7 +2335,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
           auto save = ckpt && k < nPf - pfKeep ? g::af3::pairformerForward(pf[k], dl, a.pairs[nMsa + k], a.singles[k], d.pairMask, d.pairMaskT, d.seqMask, nullptr, op, os, n)
                                                : pfS[k];
           rB_.reset(); rB_.emplace("bw.pf.backward");
-          g::real* dsi = g::ARENA.get((size_t)n * Cs);
+          g::real* dsi = g::ARENA.zeros((size_t)n * Cs);
           g::af3::pairformerBackwardRunBf(pf[k], dl, save, d.pairMask, d.pairMaskT, d.seqMask, dpb, dsg, dsi, nullptr);
           g::BF16 = prevBf;
           GK(cudaMemcpyAsync(dsg, dsi, (size_t)n * Cs * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
