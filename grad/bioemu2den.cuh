@@ -148,10 +148,10 @@ __global__ void atomFeatBK(const real* g, const real* ref, const real* charge, c
   size_t a = t / C; int k = t % C;
   if (!pad[a]) return;
   const real in[4] = {ref[a * 3], ref[a * 3 + 1], ref[a * 3 + 2], charge[a]};
-  for (int q = 0; q < 4; ++q) addFxT(&gC[k * 4 + q], g[t] * in[q]);
-  addFxT(&gE[(size_t)element[a] * C + k], g[t]);
+  if (gC) for (int q = 0; q < 4; ++q) addFxT(&gC[k * 4 + q], g[t] * in[q]);
+  if (gE) addFxT(&gE[(size_t)element[a] * C + k], g[t]);
   real* tb[4] = {g0, g1, g2, g3};
-  for (int q = 0; q < 4; ++q) addFxT(&tb[q][(size_t)names[a * 4 + q] * C + k], g[t]);
+  for (int q = 0; q < 4; ++q) if (tb[q]) addFxT(&tb[q][(size_t)names[a * 4 + q] * C + k], g[t]);
 }
 // the windowed pair's geometry: (W_pos disp + W_dist / (1 + |disp|^2) + W_mask same) same
 __device__ inline void geomOf(const real* ref, const int* uid, const int* pad, int N, size_t t, real d[3], real& inv, real& same) {
@@ -182,8 +182,9 @@ __global__ void pairGeomBK(const real* g, const real* ref, const int* uid, const
     for (int k = 0; k < 3; ++k) sp[k] += gv * d[k];
     sd += gv * inv; sm += gv;
   }
-  for (int k = 0; k < 3; ++k) gP[c * 3 + k] += sp[k];
-  gD[c] += sd; gM[c] += sm;
+  if (gP) for (int k = 0; k < 3; ++k) gP[c * 3 + k] += sp[k];
+  if (gD) gD[c] += sd;
+  if (gM) gM[c] += sm;
 }
 // multi-CTA geometry backward for CP == 16: 16 half-warps per CTA, partials reduced in block order
 __global__ void pairGeomPar16BK(const real* g, const real* ref, const int* uid, const int* pad, real* part, int N) {
@@ -449,9 +450,10 @@ __global__ void relEmbBK(const real* g, const int* asym, const int* ent, const i
   if (t >= (size_t)T * T * C) return;
   int c = t % C; size_t ij = t / C; int i = ij / T, j = ij % T;
   int dR, dT, dC; bool se; relRows(asym, ent, res, sym, i, j, dR, dT, dC, se);
-  addFxT(&gP[(size_t)dR * C + c], g[t]); addFxT(&gT[(size_t)dT * C + c], g[t]);
-  if (se) addFxT(&gE[c], g[t]);
-  addFxT(&gC[(size_t)dC * C + c], g[t]);
+  if (gP) addFxT(&gP[(size_t)dR * C + c], g[t]);
+  if (gT) addFxT(&gT[(size_t)dT * C + c], g[t]);
+  if (se && gE) addFxT(&gE[c], g[t]);
+  if (gC) addFxT(&gC[(size_t)dC * C + c], g[t]);
 }
 // cos(2 pi (t w + b)), one row; its parameters' gradient (t a constant here)
 __global__ void fourK(const real* w, const real* b, real tt, real* y, int F) {
@@ -462,7 +464,8 @@ __global__ void fourBK(const real* w, const real* b, real tt, const real* g, rea
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= F) return;
   real s = -g[k] * sin(2 * (real)M_PI * (tt * w[k] + b[k])) * 2 * (real)M_PI;
-  gw[k] += s * tt; gb[k] += s;
+  if (gw) gw[k] += s * tt;
+  if (gb) gb[k] += s;
 }
 
 // ---------------------------------------------------------------- fast norms, conditioning, and attentions
@@ -1230,7 +1233,8 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
                                                           wn[2]->w, wn[3]->w, y->v, N, Ca);
   }, [=, wn0 = wn[0], wn1 = wn[1], wn2 = wn[2], wn3 = wn[3], pC = &wC, pE = &wE](Node* y) {
     { FxScope fxs({{pC->g, pC->n}, {pE->g, pE->n}, {wn0->g, wn0->n}, {wn1->g, wn1->n}, {wn2->g, wn2->n}, {wn3->g, wn3->n}});
-      if (pC->g) atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
+      if (pC->g || pE->g || wn0->g || wn1->g || wn2->g || wn3->g)
+        atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
                                                            wn1->g, wn2->g, wn3->g, N, Ca); }
   });
   x.q0 = c;
@@ -1245,7 +1249,7 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
   Node* geo = t.custom((size_t)N * WK, CP, [&](Node* y) {
     pairGeomK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(b.ref, b.uid, b.atomPad, wP.w, wD.w, wM.w, y->v, N, CP);
   }, [=, pP = &wP, pD = &wD, pM = &wM](Node* y) {
-    if (!pP->g) return;
+    if (!pP->g && !pD->g && !pM->g) return;
     if (CP == 16 && N > 0) {
       Scratch scs;
       int G = (int)std::min<size_t>(blocks((size_t)N * WK, 16), 256);
@@ -1325,7 +1329,8 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
     relEmbK<<<blocks(P * C), 256, 0, STREAM>>>(b.asym, b.ent, b.res, b.sym, rP.w, rT.w, rE.w, rC.w, y->v, T, C);
   }, [=, gP = &rP, gT = &rT, gE = &rE, gC = &rC](Node* y) {
     { FxScope fxs({{gP->g, gP->n}, {gT->g, gT->n}, {gE->g, gE->n}, {gC->g, gC->n}});
-      if (gP->g) relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(y->g, b.asym, b.ent, b.res, b.sym, gP->g, gT->g, gE->g, gC->g, T, C); }
+      if (gP->g || gT->g || gE->g || gC->g)
+        relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(y->g, b.asym, b.ent, b.res, b.sym, gP->g, gT->g, gE->g, gC->g, T, C); }
   });
   Node* z = be2Linear(t, be2CatLn(t, zTrunk, rel, &W.get(SM + pc + "dim_pairwise_init_proj_0/weight"),
                                   W.opt(SM + pc + "dim_pairwise_init_proj_0/bias")),
@@ -1360,7 +1365,7 @@ inline Node* denoise(Graph& g, const Ctx& c, Node* x, double sigma, int layers) 
   const int F = W.dim(SM + sc + "fourier_embed/proj/bias", 0);
   Param &fw = W.get(SM + sc + "fourier_embed/proj/weight"), &fb = W.get(SM + sc + "fourier_embed/proj/bias");
   Node* four = t.custom(1, F, [&](Node* y) { fourK<<<blocks(F), 256, 0, STREAM>>>(fw.w, fb.w, (real)tt, y->v, F); },
-                        [=, pw = &fw, pb = &fb](Node* y) { if (pw->g) fourBK<<<blocks(F), 256, 0, STREAM>>>(pw->w, pb->w, (real)tt, y->g, pw->g, pb->g, F); });
+                        [=, pw = &fw, pb = &fb](Node* y) { if (pw->g || pb->g) fourBK<<<blocks(F), 256, 0, STREAM>>>(pw->w, pb->w, (real)tt, y->g, pw->g, pb->g, F); });
   four = be2Ln(t, four, &W.get(SM + sc + "norm_fourier/weight"), W.opt(SM + sc + "norm_fourier/bias"));
   Node* fr = be2Linear(t, four, W.get(SM + sc + "fourier_to_single/weight"), nullptr, Dt);
   Node* condTok = be2Add(t, c.sc0, fr);
