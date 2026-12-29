@@ -797,12 +797,12 @@ static int foldMain(int argc, char** argv) {
   // The models whose pair attention may skip key tiles, by precision: 1 OpenBind-0, 2 Boltz-2, 4 RoseTTAFold3. A model joins
   // after its own FoldBench.
 #ifndef LF_FL_SEER8_MODELS
-#define LF_FL_SEER8_MODELS 1
+#define LF_FL_SEER8_MODELS 7
 #endif
 #ifndef LF_FL_SEER16_MODELS
 #define LF_FL_SEER16_MODELS 1
 #endif
-  bool seer8Model = false, seer16Model = false;
+  bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
@@ -819,6 +819,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
+    seer8Box = seer8Model && seerBit == 1;
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
@@ -1556,7 +1557,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     // Keep the previous selector outside the new policy. On allocation
     // refusal stay dense instead of trying the old fatal allocation.
-    const bool seer8BoxJob = seer8Base && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
+    const bool seer8BoxJob = seer8Base && seer8Box && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
     const bool seer8Job = seer8MeanJob || seer8BoxJob;
     if (seer8BoxJob) {
       (void)fl90::spBufDev();
