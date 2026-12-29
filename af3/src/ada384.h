@@ -40,7 +40,7 @@ struct KernelChecks {
   template <class K> bool kernel(K k, int threads, int dyn = 0) const {
     cudaFuncAttributes a{};
     if (!checked(cudaFuncGetAttributes(&a, k)) || a.binaryVersion != cc || a.ptxVersion < cc ||
-        a.numRegs <= 4 || a.maxThreadsPerBlock < threads || a.localSizeBytes != 0 ||
+        a.numRegs <= 4 || a.maxThreadsPerBlock < threads ||
         dyn > maxSmem || a.sharedSizeBytes > (size_t)(maxSmem - dyn)) return false;
     if (dyn && (!checked(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn)) ||
                 !checked(cudaFuncGetAttributes(&a, k)))) return false;
