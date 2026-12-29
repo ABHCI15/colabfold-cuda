@@ -2122,6 +2122,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_GT3_TIN8
     if (outgoing) gout90::FUSE_TIN8 = {};
 #endif
+#if LF_TOUTW90_TIN8
+    toutw90::FUSE_TIN8 = {};
+#endif
     if (tin90::LNH.want) tin90::lnhStandalone();      // (the block before's pair logits, asked of this triangle: made before an update writes the pair - CODEX's finding)
     return;
   }
@@ -2261,7 +2264,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           triangle256(pair, mask, n, np8, pre, outgoing, pb, into(pair));
           return;
         }
+#if LF_TOUTW90_TIN8
+        int abSlots8 = slots8;
+        if (outgoing && toutw90::FUSE_TIN8.want && toutw90::FUSE_TIN8.C == C && toutw90::FUSE_TIN8.slots8 > abSlots8)
+          abSlots8 = toutw90::FUSE_TIN8.slots8;
+        const size_t abElems8 = triPlaneElements<F8>(cs8, C, abSlots8);
+#else
         const size_t abElems8 = triPlaneElements<F8>(cs8, C, slots8);
+#endif
         F8* a8 = scratch<F8>("tri.a8", abElems8); F8* b8 = scratch<F8>("tri.b8", abElems8);
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read;
         //  with FUSE_TIN8, TriOut's toutgTin90K8 also produces TriIn's e4m3 planes in registers, eliminating the 70 MB pair read)
@@ -2436,8 +2446,21 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
+#if LF_TOUTW90_TIN8
+          const int incomingLive = inputPlanes ? inputPlanes : K;
+          const bool skipTinW8 = !outgoing && (CC == 320 || CC == 448) &&
+                                 toutw90::FUSE_TIN8.done && toutw90::FUSE_TIN8.C == CC &&
+                                 toutw90::FUSE_TIN8.n == n && toutw90::FUSE_TIN8.np == np8 &&
+                                 toutw90::FUSE_TIN8.liveIn == incomingLive &&
+                                 toutw90::FUSE_TIN8.a8 == (uint8_t*)a8 && toutw90::FUSE_TIN8.b8 == (uint8_t*)b8 &&
+                                 toutw90::FUSE_TIN8.t2 == t2;
+          if (!outgoing) toutw90::FUSE_TIN8 = {};
+          if (!skipTinW8 && !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                 pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
+#else
           if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
+#endif
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
             wideWarps<CC>(C, [&](auto warps) {
@@ -2450,14 +2473,25 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn, /*m8tile=*/false LF_TRIIN_NO_OVF));
             });
           }
+#if LF_TOUTW90_TIN8
+          const bool fuseTinW8 = outgoing && CC == 320 && K <= 128 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide &&
+                                 into(pair) == pair && toutw90::canFuseTin8(CC, n, np8, a8, b8, t2, pair);
+          if (fuseTinW8) {
+            toutw90::FUSE_TIN8.a8 = (uint8_t*)a8;
+            toutw90::FUSE_TIN8.b8 = (uint8_t*)b8;
+            toutw90::FUSE_TIN8.t2 = t2;
+          }
+#else
+          constexpr bool fuseTinW8 = false;
+#endif
 #if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448) {
             if (products < K) {
 #if LF_MOL1_TMA_LIVE >= 3
-              triContractTN(np8, cs8, products, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, true);
+              triContractTN(np8, cs8, products, alpha, (outgoing && !fuseTinW8) ? a8 : b8, (outgoing && !fuseTinW8) ? b8 : a8, pb, true);
 #else
-              fp8GemmTN(np8, np8, np8, alpha, outgoing ? b8 : a8, np8, (long long)cs8,
-                        outgoing ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
+              fp8GemmTN(np8, np8, np8, alpha, (outgoing && !fuseTinW8) ? b8 : a8, np8, (long long)cs8,
+                        (outgoing && !fuseTinW8) ? a8 : b8, np8, (long long)cs8, pb, np8, (long long)cs8, products);
 #endif
               const float* g = W(pre + ".centerNormScale");
               const float* z = W(pre + ".centerNormOffset");
@@ -2467,6 +2501,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 toutw90::zeroPlanes(pb, cs8, products, K);
                 triangleOutRun<CC, WO, __nv_bfloat16>(pb, g, z, w, t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
               }
+#if LF_TOUTW90_TIN8
+              if (fuseTinW8 && !toutw90::FUSE_TIN8.done) {
+                fprintf(stderr, "toutw90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
+              }
+#endif
 #ifdef LF_MOL1_TMA_LOG
               if (!capturingNow()) fprintf(stderr, "mol1-tma %s n=%d width=%d padded=%d input=%d batch=%d direct=%d\n",
                   pre.c_str(), n, C, K, inputPlanes ? inputPlanes : K, products, (int)direct);
@@ -2488,10 +2527,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
             triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
-          else if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
+          else if (outgoing && !fuseTinG8 && !fuseMx12 && !fuseTinW8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, prodLim);
 #else
-          if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
+          if (outgoing && !fuseTinG8 && !fuseMx12 && !fuseTinW8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, prodLim);
 #endif
           if (fuseTinG8) {
@@ -2518,6 +2557,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                                                         Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
+#if LF_TOUTW90_TIN8
+          if (fuseTinW8 && !toutw90::FUSE_TIN8.done) {
+            fprintf(stderr, "toutw90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
+          }
+#endif
         });
         return;
       }
@@ -5962,6 +6006,40 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
       }
     }
+#if LF_TOUTW90_TIN8 && LF_TINW90_W40K_STM && defined(LF_AF3_MAIN_TU)
+    if (hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && toutw90::willUseFp8T2E8() &&
+        C == 320 && live::planes(pre + ".triangleMultiplicationOutgoing", C) <= 128 &&
+        !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
+        !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+        !TIGHT_STACK && n >= h90TriMin() && n >= LF_TOUTW90_TIN8_MIN && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const int np8 = np8Tri;
+      if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        int slotsIn = C;
+        int liveIn = live::planes(inPre, C);
+#if LF_MOL1_TMA_LIVE
+        if (approxAllowed(1) && M.flag("trunk.dialect.pairMixer") && (liveIn == 64 || liveIn == 128)) {
+          const int lb = std::max(8, (live::products(inPre, C) + 7) & ~7);
+#if LF_MOL1_TMA_LIVE >= 2
+          if (lb < liveIn) slotsIn = liveIn;
+          liveIn = (lb + 31) & ~31;
+#endif
+        }
+#endif
+        if (liveIn > 0 && liveIn <= C && (liveIn & 31) == 0) {
+          const half* wTilesIn = triInGemmWeights(inPre, C);
+          const bool okAlloc = !capturingNow();
+          const auto w40In = tinw90::getPackedW40K<320>(wTilesIn, inPre, okAlloc);
+          if (w40In.first && w40In.second) {
+            toutw90::FUSE_TIN8 = { true, false, C, n, np8, liveIn, slotsIn,
+                                   W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                   MASK_ALL_ONES ? nullptr : mask, w40In.first, w40In.second,
+                                   nullptr, nullptr, nullptr };
+          }
+        }
+      }
+    }
+#endif
     if (pairfuse80::onAmpere() && !((ccOf() == 120 || ccOf() == 121) && LF_TRICONTRACT_H16_SM12 && lfmath::allowApprox() && haccAllowed() && n >= 256) &&
         PAIR16 && !fp8Tensor() && !fp8TriHopper() && C == 128 &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
@@ -6028,6 +6106,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (tin90::LNH.deferMode == 1) tin90::lnhFlushDeferred();
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
+#if LF_TOUTW90_TIN8
+  if (!toutw90::FUSE_TIN8.done) toutw90::FUSE_TIN8 = {};
+#endif
   if (!pairfuse80::FUSE_TIN.done) pairfuse80::FUSE_TIN = {};
   if (!f8a::FUSE_TIN_G8.done) f8a::FUSE_TIN_G8 = {};
 #if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
@@ -6205,6 +6286,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (tin90::LNH.deferMode == 2) tin90::lnhFlushDeferred();
   tout90::FUSE_TIN16 = {};
   tout90::FUSE_TIN8 = {};
+#if LF_TOUTW90_TIN8
+  toutw90::FUSE_TIN8 = {};
+#endif
   pairfuse80::FUSE_TIN = {};
   f8a::FUSE_TIN_G8 = {};
 #if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
