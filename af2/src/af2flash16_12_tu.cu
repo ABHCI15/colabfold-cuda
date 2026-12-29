@@ -79,8 +79,6 @@ __device__ __forceinline__ int bSwz48(int row, int c8) {
 }
 #endif
 
-__global__ void af2Flash16_12ProbeK() {}
-
 template <bool NB, class OT, bool NOGATE>
 __global__ void __launch_bounds__(WARPS * (NB ? RR_NOBIAS : RR_BIAS) * 32, NB ? 4 : 2)
 af2Flash16_12K(const half* qkvg, const half* bias, int biasStride, OT* out,

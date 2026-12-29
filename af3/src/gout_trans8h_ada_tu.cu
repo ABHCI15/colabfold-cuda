@@ -1018,7 +1018,7 @@ bool readySm12() {
   auto one = [](auto* k) {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if ((a.ptxVersion == 120 || a.ptxVersion == 121) &&
+    if ((a.binaryVersion == 120 || a.binaryVersion == 121) && a.ptxVersion >= 120 && a.numRegs > 4 &&
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess) {
       return true;
     }
