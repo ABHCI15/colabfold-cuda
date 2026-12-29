@@ -37,6 +37,14 @@
 #include <vector>
 #endif
 
+// Independent of the INT8 modes. 1 enables all three layouts for BF16 pairs on sm_100a.
+#ifndef LF_TC5_GRIDOUT_WIDE
+#define LF_TC5_GRIDOUT_WIDE 0
+#endif
+#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDOUT80_STANDALONE)
+#include "tc5gridout.h"
+#endif
+
 #ifndef LF_GRIDOUT80_I8
 #define LF_GRIDOUT80_I8 0
 #endif
@@ -943,9 +951,85 @@ inline bool runTypedWidth(const std::string& pre, const void* O, const float* ou
 }
 #endif  // LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
 
+#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+inline bool wideMap(CUtensorMap& map, bool isHalf, const void* ptr, unsigned C, unsigned rows, unsigned tile) {
+  const cuuint64_t shape[] = {C, rows}, pitch[] = {2u * C};
+  const cuuint32_t box[] = {64, tile}, step[] = {1, 1};
+  const auto type = isHalf ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+  return tc5a::encoder()(&map, type, 2, const_cast<void*>(ptr), shape, pitch, box, step,
+                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                         CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+// Wh and Wbf own the allocations. Cache only the validated descriptor and launch capacity.
+// A hit during capture never calls either mirror builder or changes function attributes.
+struct WideWeight {
+  CUtensorMap map;
+  int device, width, clusters;
+};
+
+template <bool O_IS_HALF>
+inline const WideWeight* wideWeight(const std::string& pre, int C) {
+  static LF_TLS std::map<std::string, WideWeight> cache;
+  static LF_TLS bool hooked = false;
+  int dev;
+  CK(cudaGetDevice(&dev));
+  auto it = cache.find(pre);
+  if (it != cache.end() && it->second.device == dev && it->second.width == C) return &it->second;
+  cudaStreamCaptureStatus status;
+  if (cudaStreamIsCapturing(STREAM, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) return nullptr;
+  const std::string name = pre + ".outputProjection";
+  if (hasW(pre + ".outputProjectionTransposed") || !hasW(name) || lenW(name) != (size_t)C * C) return nullptr;
+  const int clusters = tc5gridout::configure(C, O_IS_HALF);
+  if (!clusters) return nullptr;
+  const void* w = O_IS_HALF ? (const void*)Wh(name) : (const void*)Wbf(name);
+  WideWeight entry{};
+  if (!w || ((uintptr_t)w & 15u) || !wideMap(entry.map, O_IS_HALF, w, C, C, 64)) return nullptr;
+  entry.device = dev;
+  entry.width = C;
+  entry.clusters = clusters;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { cache.clear(); });
+    hooked = true;
+  }
+  return &cache.insert_or_assign(pre, entry).first->second;
+}
+
+template <bool O_IS_HALF>
+inline bool wideRun(int layout, const std::string& pre, const void* O, const float* outBias, float* pairRaw,
+                    int Wd, int C, int n, size_t r0, size_t chunkRows, size_t prs) {
+  // All seven sites are inside gridAttention<half> (its constexpr fast arm).
+  // The scatter fallback uses grid.out16 without bias and grid.out (FP32) with bias.
+  if (proc().f32 || !PAIR16 || Wd != C || (C != 256 && C != 320 && C != 384)) return false;
+  if (!O || !pairRaw || (((uintptr_t)O | (uintptr_t)pairRaw | (uintptr_t)outBias) & 15u)) return false;
+  if (n <= 0 || r0 >= (size_t)n || !chunkRows || chunkRows > (size_t)n - r0 ||
+      prs != chunkRows * n || prs > INT_MAX || (size_t)n * n > SIZE_MAX / (2u * C)) return false;
+  const WideWeight* w = wideWeight<O_IS_HALF>(pre, C);
+  if (!w) return false;
+  tc5gridout::Params p{};
+  if (!wideMap(p.x, O_IS_HALF, O, C, (unsigned)prs, 128)) return false;
+  p.w = w->map;
+  p.pair = reinterpret_cast<__nv_bfloat16*>(pairRaw);
+  p.bias = outBias;
+  p.n = n;
+  p.first = (unsigned)r0;
+  p.rows = (unsigned)chunkRows;
+  p.count = (unsigned)prs;
+  p.layout = layout;
+  CK(tc5gridout::launch(p, C, O_IS_HALF, w->clusters, STREAM));
+  return true;
+}
+#endif
+
 template <int LAYOUT, bool O_IS_HALF>
 inline bool tryRun(const std::string& pre, const void* O, const float* outBias, float* pairRaw,
                    int Wd, int C, int n, size_t r0, size_t chunkRows, size_t prs) {
+#if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+  static_assert(LAYOUT_CONTIG == 0 && LAYOUT_TR_CHUNK == 1 && LAYOUT_TR_SCATTER == 2);
+  static_assert(LAYOUT >= LAYOUT_CONTIG && LAYOUT <= LAYOUT_TR_SCATTER);
+  if (ccOf() == 100)
+    return wideRun<O_IS_HALF>(LAYOUT, pre, O, outBias, pairRaw, Wd, C, n, r0, chunkRows, prs);
+#endif
 #if LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
   const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && !lfmath::allowApprox())
                                      : (LF_GRIDOUT80_I8 && int8Asked());
