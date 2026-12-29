@@ -652,9 +652,6 @@ static int foldMain(int argc, char** argv) {
     SHORT_PAIR_TIMES = 18;
     SHORT_PAIR_KEEP = 0;
     LEVERS.clear();
-#if LF_TRI_PURE32_I8
-    trimul_pure32_i8::foldChoice = {};
-#endif
     ROOM_ANSWERED.clear();
     diffi8::resetFold();
     MEM_PHASE = "setup";
@@ -1734,16 +1731,6 @@ static int foldMain(int argc, char** argv) {
     memReport("trunk: passes done");
     }
     auto retryGroup = [&]() {
-#if LF_TRI_PURE32_I8
-      if (trimul_pure32_i8::foldChoice.retry) {
-        trimul_pure32_i8::foldChoice.retry = false;
-        if (pvRedo) lfFailJob("INT8 triangle workspace unavailable during replay");
-        fprintf(stderr, "warning: seed %llu: INT8 triangle workspace unavailable, retrying the group with wider precision\n",
-                (unsigned long long)seedGroups[gi][0]);
-        fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
-        return true;
-      }
-#endif
       if (!fl90::pvOverflowed()) return false;
       if (mg::WORLD > 1) { fprintf(stderr, "half-precision accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
       if (pvRedo) lfFailJob("half-precision accumulators overflowed in a group's second run");

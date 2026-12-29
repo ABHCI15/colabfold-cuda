@@ -253,7 +253,7 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
   }
   if (lane == 0) {
     const float corr = use256 ? 1.0f : 1.4142135623730951f;
-    *sOut  = (amax * corr * invPreScale) * (1.f / 127.f);
+    *sOut  = (amax * (corr * (1.f / 127.f))) * invPreScale;
     *muOut = mu;
   }
 }
@@ -661,7 +661,7 @@ triPure32_128x128_3st_k(const int8_t* __restrict__ A,
 }  // namespace
 
 bool eligible(int cc, int np, size_t cs, int C) {
-  if (cc != 80 && cc != 86 && cc != 89) return false;
+  if (cc != 80 && cc != 86) return false;   // (INT8 is Ampere's 8-bit mode: Ada and newer cards run FP8)
   if (np <= 0 || np < LF_TRI_PURE32_MIN_NP || np > maxNp) return false;
   if (C <= 0 || C > 256) return false;
   if (cs != (size_t)np * (size_t)np) return false;

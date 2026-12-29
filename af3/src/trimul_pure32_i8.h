@@ -21,7 +21,10 @@ namespace trimul_pure32_i8 {
 
 inline constexpr const char* workKey = "tripure32.ws";
 inline constexpr int maxNp = 3072;
-inline bool modelOn = false;
+#ifndef LF_TLS
+#define LF_TLS
+#endif
+inline LF_TLS bool modelOn = false;
 
 bool eligible(int cc, int np, size_t cs, int C);
 bool ready();
